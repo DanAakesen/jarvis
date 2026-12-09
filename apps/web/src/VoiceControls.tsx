@@ -28,7 +28,7 @@ const wakeNeedsClick = 'Heard “Wake up Jarvis”. Click the orb to start voice
 const missingAccessToken = async (): Promise<string> => {
   throw new Error('Your sign-in needs attention. Try again.');
 };
-/** How long a wake waits for the bridge to bring the Jarvis tab forward. */
+/** How long a wake waits for a hidden Jarvis tab to become visible. */
 const wakeVisibleWait = 4_000;
 function MenuGlyph({ name }: { name: 'microphone' | 'microphone-off' | 'screen' | 'camera' }) {
   const common = { 'aria-hidden': true as const, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
@@ -375,7 +375,7 @@ export function VoiceControls({
     }
   };
 
-  // Wake word (P9-17): a detection starts voice here, on the computer the bridge brought forward. Phones ignore it,
+  // Wake word (P9-17): a detection starts voice in a visible tab on a computer. Phones ignore it,
   // a hidden tab waits briefly to be focused, and a page the browser will not let play sound asks for one click.
   const wakeSession = useRef<string | null>(null);
   const startRef = useRef(start);

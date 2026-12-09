@@ -97,7 +97,7 @@ export function isAppearanceFieldValue(key, value) {
 
 export const generatedViewVersion = 1;
 export const systemSmokeCheckIds = Object.freeze([
-  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',
+  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'desktop_app', 'agent_contract',
   'chat_canary', 'chat_identity', 'chat_capabilities', 'chat_github_read', 'chat_jobs',
   'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ]);

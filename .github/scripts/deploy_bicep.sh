@@ -136,13 +136,6 @@ if [[ -n "${GITHUB_APP_ID:-}" ]]; then
 elif [[ "$vault_mirror_requested" == true ]]; then
   vault_mirror_required_failure "The GitHub App ID is missing; set it before deploying."
 fi
-if [[ -n "${JARVIS_PC_BRIDGE_CLIENT_ID:-}" ]]; then
-  [[ "$JARVIS_PC_BRIDGE_CLIENT_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || {
-    echo "::error::JARVIS_PC_BRIDGE_CLIENT_ID must be a UUID"
-    exit 1
-  }
-  parameters+=(pcBridgeClientId="$JARVIS_PC_BRIDGE_CLIENT_ID")
-fi
 if [[ -n "${JARVIS_AZURE_MCP_CLIENT_ID:-}" ]]; then
   [[ "$JARVIS_AZURE_MCP_CLIENT_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || {
     echo "::error::JARVIS_AZURE_MCP_CLIENT_ID must be a UUID"

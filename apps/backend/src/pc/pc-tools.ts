@@ -1,5 +1,5 @@
 import { refuseGmailComputerAccess } from '../core/gmail-access-policy.js';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyRequest } from 'fastify';
 import {
   isClipboardReadResult,
   isClipboardText,
@@ -202,23 +202,9 @@ export interface PcModuleOptions {
     action: () => Promise<T>,
     signal: AbortSignal,
   ) => Promise<T>;
-  /** The .NET tray app, which serves whatever the desktop app does not advertise yet. Goes away with `pc-bridge/`. */
-  readonly legacyBridge?: (onChange: () => void) => LegacyPcHost;
 }
 
-/** The older PC host. It answers with a checked result or throws the refusal or failure itself. */
-export interface LegacyPcHost {
-  readonly connected: boolean;
-  readonly controlPaused: boolean;
-  execute(command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>>;
-  registerRoutes(app: FastifyInstance): void;
-  close(): Promise<void>;
-}
-
-export interface PcStatus extends DesktopPcStatus {
-  /** Which program on the PC is connected: the desktop app, the older tray app, or nothing. */
-  readonly host: 'desktop' | 'bridge' | null;
-}
+export type PcStatus = DesktopPcStatus;
 
 export interface PcModule extends BackendModule {
   readonly pc: PcDispatcher;
@@ -226,10 +212,9 @@ export interface PcModule extends BackendModule {
 
 type PcTimingLogger = Pick<FastifyRequest['log'], 'info'>;
 
-/** Sends each command to the desktop app when it serves it, and to the older tray app otherwise. */
+/** Sends each command to the desktop app on Dan's PC, and keeps the Now feed told whether it is there. */
 export class PcDispatcher {
   private desktop: DesktopPcChannel | undefined;
-  private readonly legacy: LegacyPcHost | undefined;
   private unsubscribe: (() => void) | undefined;
   private reported: { online: boolean; paused: boolean } | undefined;
   private statusUpdate = Promise.resolve();
@@ -238,7 +223,6 @@ export class PcDispatcher {
   private closed = false;
 
   constructor(private readonly options: PcModuleOptions = {}) {
-    this.legacy = options.legacyBridge?.(() => this.statusChanged());
     if (options.desktop) this.bind(options.desktop);
   }
 
@@ -262,34 +246,26 @@ export class PcDispatcher {
     this.startupTimer.unref();
   }
 
-  registerLegacyRoutes(app: FastifyInstance): void { this.legacy?.registerRoutes(app); }
-
   async close(): Promise<void> {
     this.closed = true;
     clearTimeout(this.startupTimer);
     this.startupTimer = undefined;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    await this.legacy?.close();
     await this.statusUpdate;
   }
 
   readStatus(): PcStatus {
-    const desktop = this.desktop?.readStatus();
-    if (desktop?.connected) return { ...desktop, host: 'desktop' };
-    const tray = this.legacy?.connected === true;
-    return {
-      connected: tray, controlPaused: tray ? this.legacy!.controlPaused : null, appVersion: null,
-      chromeExtensionVersion: null, wakeWordEnabled: null, capabilities: [], host: tray ? 'bridge' : null,
+    return this.desktop?.readStatus() ?? {
+      connected: false, controlPaused: null, appVersion: null, chromeExtensionVersion: null, wakeWordEnabled: null, capabilities: [],
     };
   }
 
   async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
     let outcome: 'ok' | 'refused' | 'error' = 'error';
-    const host = this.desktop?.serves(command.name) ? 'desktop' : this.legacy?.connected ? 'bridge' : undefined;
     try {
-      const result = await this.run(host, command, signal);
+      const result = await this.run(command, signal);
       outcome = 'ok';
       return result;
     } catch (error) {
@@ -304,12 +280,11 @@ export class PcDispatcher {
     }
   }
 
-  private async run(host: 'desktop' | 'bridge' | undefined, command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
-    if (host === 'bridge') return this.legacy!.execute(command, signal);
-    if (host !== 'desktop') {
+  private async run(command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
+    if (!this.desktop?.serves(command.name)) {
       throw new ToolRefusal(this.desktop?.connected ? 'This version of Jarvis on the PC cannot do that yet.' : pcNotOpen);
     }
-    const desktop = this.desktop!;
+    const desktop = this.desktop;
     if (desktop.controlPaused && controlActions.has(command.name)) throw new ToolRefusal(pcPaused);
     return readPcReply(command, await desktop.request(command.name, command.arguments, signal));
   }
@@ -665,7 +640,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       if (!options.desktop) pc.bind(app.workspaceCommands.desktopPc);
       // Run before the WebSocket plugin closes clients and emits disconnects.
       app.addHook('preClose', async () => { await pc.close(); });
-      pc.registerLegacyRoutes(app);
       app.addHook('onReady', async () => { pc.initialize(); });
       app.addHook('onClose', async () => { await pc.close(); });
     },

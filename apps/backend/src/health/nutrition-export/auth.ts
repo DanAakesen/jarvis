@@ -34,6 +34,6 @@ export function validateExportDevice(device: NutritionExportDevice | null, owner
   } catch { throw new AuthenticationDenied(403); }
 }
 export function resolveExportDevice(request: FastifyRequest): NutritionExportDevice {
-  if (request.principal || request.agentPrincipal || request.runnerPrincipal || request.pcBridgePrincipal || request.phoneEventGridPrincipal || request.deployPrincipal) throw new AuthenticationDenied(403);
+  if (request.principal || request.agentPrincipal || request.runnerPrincipal || request.phoneEventGridPrincipal || request.deployPrincipal) throw new AuthenticationDenied(403);
   return validateExportDevice(request.nutritionExportPrincipal,request.server.ownerObjectId);
 }

@@ -31,7 +31,7 @@ export interface NowFeedStreamOptions {
   onActivity?: (event: JarvisActivityEvent) => void;
   /** Receives the raw mode from mode_changed events; the presence store validates it. */
   onPresenceMode?: (mode: string) => void;
-  /** The PC bridge heard the wake word (P9-17); receives the detection time. */
+  /** The desktop app heard the wake word (P9-17); receives the detection time. */
   onVoiceWake?: (at: string) => void;
   /** Receives raw job event payloads for the jobs chip. */
   onJob?: (job: unknown) => void;

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-// Wake word (P9-17): the PC bridge hears "Wake up Jarvis", the backend sends `voice-wake` on the Now stream, and the
+// Wake word (P9-17): the desktop app hears "Wake up Jarvis", the backend sends `voice-wake` on the Now stream, and the
 // mounted voice controls start voice. The last detection and its outcome are kept for status.
 
 export type WakeOutcome = 'heard' | 'ignored' | 'started' | 'already-active' | 'needs-click' | 'unavailable' | 'error';

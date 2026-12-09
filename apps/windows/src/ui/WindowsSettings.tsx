@@ -7,6 +7,19 @@ export function WindowsSettings(){
   const [devices,setDevices]=useState<MediaDeviceInfo[]>([]);
   const [languages,setLanguages]=useState<string[]>([]);
   const [error,setError]=useState("");
+  const [pc,setPc]=useState<PcHostState|null>(null);
+  const [pcFailed,setPcFailed]=useState(false);
+  useEffect(()=>{
+    const api=window.jarvisWindow;
+    if(!api?.pcSettings)return;
+    let active=true;
+    void api.pcSettings().then(value=>{if(active)setPc(value);}).catch(()=>{if(active)setPcFailed(true);});
+    const off=api.onPcState(value=>{if(active)setPc(value);});
+    return ()=>{active=false;off();};
+  },[]);
+  const changePc=(patch:Parameters<NonNullable<typeof window.jarvisWindow>["changePcSettings"]>[0])=>{
+    void window.jarvisWindow?.changePcSettings(patch).then(value=>{setPc(value);setError("");}).catch(()=>setError("Could not save this PC helper setting."));
+  };
   useEffect(()=>{
     let active=true;
     const media=navigator.mediaDevices;
@@ -21,6 +34,15 @@ export function WindowsSettings(){
     catch{setError("Windows could not remember this preference.");}
   };
   const names=new Intl.DisplayNames(undefined,{type:"language"});
+  const pcNote=!pc?(pcFailed?"The PC helper settings could not be read.":"Reading the PC helper…")
+    :(!pc.installed?"The PC helper is not part of this build."
+      :!pc.running?"The PC helper is not running."
+      :!pc.connected?"Waiting for the Jarvis service to accept this app as the PC host."
+      :"Jarvis can act on this PC while the app is running, also from the iPhone.")
+      +(pc.running?(pc.extension?" Chrome extension connected.":" Chrome extension not connected: pages open in Chrome, but Jarvis cannot read or act in them."):"");
+  const wakeHelp=!pc?"":!pc.wakeWordModelPath?"No keyword model is set up. Place one at %APPDATA%\\@jarvis\\windows\\pc-host\\wake-word.table and restart Jarvis."
+    :pc.listening?"Listening for “Wake up Jarvis”. Audio stays on this PC until the phrase is heard."
+    :"Say “Wake up Jarvis” to start Voice. Keeps the microphone open, which lowers music quality on a Bluetooth headset.";
   return <div>
     {error&&<p role="alert">{error}</p>}
     <fieldset className="settings-fields">
@@ -46,5 +68,21 @@ export function WindowsSettings(){
       <option value="">{languages.includes("mul")?"Automatic · Handy on this PC":"Windows default"}</option>
       {languages.map(code=><option key={code} value={code}>{code==="mul"?"Handy · Danish, English and more":names.of(code)??code}</option>)}
     </SelectField>
+    {window.jarvisWindow?.pcSettings&&<>
+      <h3>Jarvis on this PC</h3>
+      <p aria-live="polite">{pcNote}</p>
+      <fieldset className="settings-fields" disabled={!pc}>
+        <PcToggle name="controlPaused" label="Pause Jarvis control" help="Jarvis can still read, but opens, clicks, types and captures nothing." checked={pc?.controlPaused??false} onChange={changePc}/>
+        <PcToggle name="chrome" label="Act in Chrome" help="Read and act in your Chrome tabs through the Jarvis extension." checked={pc?.chrome??false} onChange={changePc}/>
+        <PcToggle name="wakeWord" label="Wake word" help={wakeHelp} checked={pc?.wakeWord??false} disabled={!pc?.wakeWordModelPath} onChange={changePc}/>
+      </fieldset>
+    </>}
   </div>;
+}
+
+type PcChoice="controlPaused"|"chrome"|"wakeWord";
+function PcToggle({name,label,help,checked,disabled,onChange}:{name:PcChoice;label:string;help:string;checked:boolean;disabled?:boolean;onChange:(patch:{[key in PcChoice]?:boolean})=>void}){
+  const id="pc-help-"+name;
+  return <label className="settings-toggle"><span>{label}{help&&<small id={id}>{help}</small>}</span>
+    <input type="checkbox" aria-label={label} aria-describedby={help?id:undefined} checked={checked} disabled={disabled} onChange={e=>onChange({[name]:e.target.checked})}/></label>;
 }

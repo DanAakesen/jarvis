@@ -90,7 +90,7 @@ def deploy_parts(path: str) -> set[str]:
             or path.startswith(".github/scripts/tests/")
             or path in {".github/dependabot.yml", ".github/copilot-instructions.md"}):
         return set()
-    if path.startswith(("runner/", "scripts/", "pc-bridge/", "templates/")):
+    if path.startswith(("runner/", "scripts/", "templates/")):
         return set()
     if path in {".gitignore", ".gitattributes", ".editorconfig", ".python-version"}:
         return set()
@@ -120,8 +120,6 @@ def checks_for(path: str) -> set[str]:
         return {"backend"}
     if path.startswith("runner/"):
         return {"runner", "python", "backend", "database"}
-    if path.startswith("pc-bridge/"):
-        return {"backend"}
     # Workflow/planner/shared/unknown changes qualify all consumers. They do
     # not become application build inputs merely by living under .github.
     return set(CHECKS)

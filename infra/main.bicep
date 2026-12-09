@@ -46,9 +46,6 @@ param inboxEnabled bool = false
 @description('Loose Ends follow-up nudges, daily missed-capture audit and weekly review at eligible Background PI slots. Requires inboxEnabled and proactive checks.')
 param inboxNudgesEnabled bool = false
 
-@description('The public client ID reserved for Dan’s local PC bridge. Empty disables bridge sign-in.')
-param pcBridgeClientId string = ''
-
 @description('Client ID of the Entra app that guards the Azure MCP server of the PI agent (created by infra/setup-azure-mcp.ps1). Empty leaves the server out.')
 param azureMcpClientId string = ''
 
@@ -1136,11 +1133,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'GITHUB_APP_ID'
               value: githubAppId
-            }
-          ], empty(pcBridgeClientId) ? [] : [
-            {
-              name: 'ENTRA_PC_BRIDGE_CLIENT_ID'
-              value: pcBridgeClientId
             }
           ], empty(jarvisGoogleTimeZone) ? [] : [
             {

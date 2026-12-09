@@ -8,7 +8,7 @@ const checkedAt = () => new Date().toISOString();
 function snapshot(): SystemStatus {
   const ids = [
     'database', 'foundry.chat', 'foundry.voice', 'foundry.embeddings', 'vault_index',
-    'github_app', 'google', 'pc_bridge', 'runner', 'deployed_commit', 'last_error',
+    'github_app', 'google', 'desktop_app', 'runner', 'deployed_commit', 'last_error',
   ] as const;
   return {
     checkedAt: checkedAt(),

@@ -7,9 +7,9 @@ import { healthUploadRoutes } from '../health/health-upload/server.js';
 import { healthMcpMetadataPaths, healthMcpPaths } from '../health/mcp/paths.js';
 import {
   AuthenticationDenied, createTokenVerifier, isAgentPrincipal, isRunnerPrincipal,
-  isPcBridgePrincipal, isPhoneEventGridPrincipal, isDeployPrincipal,
+  isPhoneEventGridPrincipal, isDeployPrincipal,
   isHealthConnectorPrincipal, type HealthConnectorPrincipal,
-  type AgentPrincipal, type DeployPrincipal, type PcBridgePrincipal, type PhoneEventGridPrincipal, type RunnerPrincipal,
+  type AgentPrincipal, type DeployPrincipal, type PhoneEventGridPrincipal, type RunnerPrincipal,
   type TokenVerifier, type UserPrincipal,
 } from './verify.js';
 import { auditOwnerSessionRefreshFailed, auditOwnerSessionRejected } from './session/audit.js';
@@ -28,7 +28,6 @@ declare module 'fastify' {
     principal: UserPrincipal | null;
     agentPrincipal: AgentPrincipal | null;
     runnerPrincipal: RunnerPrincipal | null;
-    pcBridgePrincipal: PcBridgePrincipal | null;
     phoneEventGridPrincipal: PhoneEventGridPrincipal | null;
     deployPrincipal: DeployPrincipal | null;
     healthConnectorPrincipal: HealthConnectorPrincipal | null;
@@ -41,7 +40,6 @@ declare module 'fastify' {
   interface FastifyContextConfig {
     jarvisAgent?: boolean;
     jarvisRunner?: boolean;
-    jarvisPcBridge?: boolean;
     githubWebhook?: boolean;
     jarvisPhoneEvents?: boolean;
     jarvisPhoneMedia?: boolean;
@@ -77,7 +75,6 @@ export function installAuthentication<Logger extends FastifyBaseLogger>(app: Fas
   app.decorateRequest('principal', null);
   app.decorateRequest('agentPrincipal', null);
   app.decorateRequest('runnerPrincipal', null);
-  app.decorateRequest('pcBridgePrincipal', null);
   app.decorateRequest('phoneEventGridPrincipal', null);
   app.decorateRequest('deployPrincipal', null);
   app.decorateRequest('healthConnectorPrincipal', null);
@@ -187,9 +184,6 @@ export function installAuthentication<Logger extends FastifyBaseLogger>(app: Fas
       } else if (isRunnerPrincipal(principal)) {
         if (request.routeOptions.config?.jarvisRunner !== true) throw new AuthenticationDenied(403);
         request.runnerPrincipal = principal;
-      } else if (isPcBridgePrincipal(principal)) {
-        if (request.routeOptions.config?.jarvisPcBridge !== true) throw new AuthenticationDenied(403);
-        request.pcBridgePrincipal = principal;
       } else if (isPhoneEventGridPrincipal(principal)) {
         if (request.method !== 'POST' || request.routeOptions.url !== '/phone/events' ||
             request.routeOptions.config?.jarvisPhoneEvents !== true) {
@@ -205,7 +199,6 @@ export function installAuthentication<Logger extends FastifyBaseLogger>(app: Fas
         request.deployPrincipal = principal;
       } else {
         if (request.routeOptions.config?.jarvisRunner === true ||
-            request.routeOptions.config?.jarvisPcBridge === true ||
             request.routeOptions.config?.jarvisPhoneEvents === true) throw new AuthenticationDenied(403);
         // The deploy smoke route exists for the deployment identity. An owner session never satisfies it.
         if (request.ownerSession !== null && request.routeOptions.config?.jarvisDeploySmoke === true) throw new AuthenticationDenied(403);

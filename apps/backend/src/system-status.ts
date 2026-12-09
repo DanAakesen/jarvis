@@ -66,7 +66,7 @@ export interface SystemStatusProbes {
   readonly vault_index?: SystemStatusProbe;
   readonly github_app?: SystemStatusProbe;
   readonly google?: SystemStatusProbe;
-  readonly pc_bridge?: SystemStatusProbe;
+  readonly desktop_app?: SystemStatusProbe;
   readonly runner?: SystemStatusProbe;
 }
 
@@ -94,7 +94,7 @@ const subsystems: readonly SystemStatusSubsystem[] = [
   'vault_index',
   'github_app',
   'google',
-  'pc_bridge',
+  'desktop_app',
   'runner',
   'deployed_commit',
   'last_error',
@@ -654,7 +654,7 @@ export function createSystemSmokeReader(
   const sourceFor: Readonly<Partial<Record<SystemSmokeCheckId, SystemStatusSubsystem>>> = {
     google: 'google',
     github_app: 'github_app',
-    pc_bridge: 'pc_bridge',
+    desktop_app: 'desktop_app',
   };
   return {
     async run() {

@@ -18,7 +18,6 @@ read [DESIGN.md](DESIGN.md), the [UI map](ui.md) and the [style guide](docs/ui/s
 | `packages` | Shared TypeScript contracts |
 | `agents` | PI definitions and skills, plus the hosted Python agent still used by CI and deployment |
 | `runner` | Python adapter that runs coding tools over ACP |
-| `pc-bridge` | Windows companion (.NET) and browser extension |
 | `db` | SQL migrations and test fixtures |
 | `infra` | Azure infrastructure and setup |
 | `scripts`, `.github` | Local tools, GitHub Actions and workflow tests |
@@ -50,8 +49,8 @@ The root lockfile covers the root workspaces: `packages/contracts`, `apps/web`,
 a backend, use local fixtures rather than the configured production origin; see
 [agent context](docs/agent-context.md).
 
-The PC bridge in `pc-bridge` is .NET code that the npm scripts do not cover. With
-the .NET SDK 10 installed, run its tests and build as the
+The PC host in `apps/windows/pc-host` is .NET code that the npm scripts at the root
+do not cover. With the .NET SDK 10 installed, run its tests and build as the
 [offline checks](docs/agent-context.md#offline-checks) list them.
 
 ## Contributing

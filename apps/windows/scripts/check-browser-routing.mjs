@@ -116,7 +116,7 @@ async function check(){
   assert(link);
   const request={principal:{objectId:owner},server:{ownerObjectId:owner,workspaceCommands:{
     requestWindowsBrowser:broker.requestWindowsBrowser.bind(broker),execute:async()=>undefined},
-    jarvisTools:{get:()=>{throw Error("Unexpected PC bridge request");}}},
+    jarvisTools:{get:()=>{throw Error("Unexpected PC request");}}},
     requireSharedScreenContext:true,sharedScreenContext:submitted.sharedScreenContext,log:{info(){},warn(){}}};
   const reached=()=>tabs[0].getURL()==="https://example.org/forecast";
   let verified=false;

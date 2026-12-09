@@ -89,7 +89,7 @@
 "insights.statusCheckVault" = "Vault index";
 "insights.statusCheckGitHub" = "GitHub App";
 "insights.statusCheckGoogle" = "Google";
-"insights.statusCheckBridge" = "PC bridge";
+"insights.statusCheckDesktopApp" = "Desktop app";
 "insights.statusCheckRunner" = "Agent runner";
 "insights.statusCheckCommit" = "Backend commit";
 "insights.statusCheckError" = "Last backend error";
@@ -111,7 +111,7 @@
 "insights.statusReasonVaultSyncFailed" = "The latest vault sync attempt failed.";
 "insights.statusReasonVaultSyncStale" = "The last successful sync is not fresh.";
 "insights.statusReasonVaultEmpty" = "The vault index has no content chunks.";
-"insights.statusReasonBridgeDisconnected" = "The PC bridge was disconnected.";
+"insights.statusReasonDesktopAppClosed" = "Jarvis is not open on the PC.";
 "insights.statusReasonHistoryUnavailable" = "The service status record is unavailable.";
 "insights.statusReasonNotEstablished" = "This check does not establish runtime health.";
 "insights.statusReasonFailed" = "The check failed; no further reason was reported.";

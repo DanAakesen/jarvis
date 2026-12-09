@@ -299,13 +299,13 @@ const healthy: SystemStatusProbe = async () => ({ status: 'ok', details: { confi
 export function createSystemStatusFake(): SystemStatusReader {
   return createSystemStatusReader({
     database: healthy, 'foundry.chat': healthy, 'foundry.voice': healthy, 'foundry.embeddings': healthy, vault_index: healthy,
-    github_app: healthy, google: healthy, pc_bridge: async () => ({ status: 'ok', details: { configured: true, connected: true } }), runner: healthy,
+    github_app: healthy, google: healthy, desktop_app: async () => ({ status: 'ok', details: { configured: true, connected: true } }), runner: healthy,
   }, '0123456789abcdef0123456789abcdef01234567');
 }
 
 /** Every deploy smoke check answers healthy. */
 export const systemSmokeProbesFake = Object.fromEntries([
-  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract', 'chat_canary', 'chat_identity',
+  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'desktop_app', 'agent_contract', 'chat_canary', 'chat_identity',
   'chat_capabilities', 'chat_github_read', 'chat_jobs', 'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ].map((id) => [id, healthy])) as Record<string, SystemStatusProbe>;
 

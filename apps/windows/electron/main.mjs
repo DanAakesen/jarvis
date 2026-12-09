@@ -6,6 +6,7 @@ import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
 import { createArtifactStore } from "./artifact-store.mjs";
 import { registerOwnerService } from "./owner-service.mjs";
+import { createPcHost } from "./pc-host.mjs";
 import {
   app,
   BrowserWindow, Tray,
@@ -242,7 +243,23 @@ else {
       const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,WebContentsView,session});
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
-      const ownerService=registerOwnerService({ owns, userData, artifacts, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
+      // The app is the PC host: it acts on the PC for Jarvis. A wake phrase brings the window forward and starts Voice.
+      const toWindow=(channel,value)=>{ if (win && !win.isDestroyed()) win.webContents.send(channel, value); };
+      const pcHost=createPcHost({
+        userData,
+        appVersion:app.getVersion(),
+        legacySettings:process.env.LOCALAPPDATA?resolve(process.env.LOCALAPPDATA,"Jarvis","PcBridge","settings.json"):null,
+        emit:value=>toWindow("owner:pc-state",value),
+        onWake:at=>{
+          if(!win||win.isDestroyed())return;
+          if(win.isMinimized())win.restore();
+          win.show();
+          win.focus();
+          toWindow("owner:pc-wake",at);
+        },
+      });
+      void pcHost.registerChromeHost().catch(()=>{});
+      const ownerService=registerOwnerService({ owns, userData, artifacts, pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
       windowChrome = createWindowChrome(
         win,
         () => screen.getDisplayMatching(win.getBounds()).workArea,

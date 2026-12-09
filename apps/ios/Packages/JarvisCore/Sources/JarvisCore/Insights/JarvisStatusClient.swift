@@ -36,7 +36,7 @@ public enum JarvisStatusCheckID: String, CaseIterable, Sendable {
     case vaultIndex = "vault_index"
     case githubApp = "github_app"
     case google
-    case pcBridge = "pc_bridge"
+    case desktopApp = "desktop_app"
     case runner
     case deployedCommit = "deployed_commit"
     case lastError = "last_error"
@@ -50,7 +50,7 @@ public enum JarvisStatusCheckID: String, CaseIterable, Sendable {
         case .vaultIndex: .statusCheckVault
         case .githubApp: .statusCheckGitHub
         case .google: .statusCheckGoogle
-        case .pcBridge: .statusCheckBridge
+        case .desktopApp: .statusCheckDesktopApp
         case .runner: .statusCheckRunner
         case .deployedCommit: .statusCheckCommit
         case .lastError: .statusCheckError
@@ -396,8 +396,8 @@ public enum JarvisStatusLogic {
         switch displayStatus(for: entry, now: now) {
         case .unknown: return .key(.statusReasonNotEstablished)
         case .down:
-            if id == .pcBridge, flag(details["connected"]) == false {
-                return .key(.statusReasonBridgeDisconnected)
+            if id == .desktopApp, flag(details["connected"]) == false {
+                return .key(.statusReasonDesktopAppClosed)
             }
             return .key(.statusReasonFailed)
         case .degraded: return .key(.statusReasonDegraded)

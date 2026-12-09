@@ -26,6 +26,10 @@ interface Window {
     onMediaStop:(cb:()=>void)=>()=>void;
     prepareMicrophone:()=>Promise<{id:string;title:string}|null>;
     startVoice:()=>Promise<void>;
+    pcSettings:()=>Promise<PcHostState>;
+    changePcSettings:(patch:{controlPaused?:boolean;chrome?:boolean;wakeWord?:boolean})=>Promise<PcHostState>;
+    onPcState:(callback:(state:PcHostState)=>void)=>()=>void;
+    onPcWake:(callback:(at:string)=>void)=>()=>void;
     stopVoice:()=>Promise<void>;
     voiceFrame:(frame:Record<string,unknown>)=>void;
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
@@ -83,3 +87,6 @@ interface Window {
     onReveal: (callback: () => void) => () => void;
   };
 }
+
+/** The app as the PC host: what the owner switched, and what is working right now. */
+type PcHostState={controlPaused:boolean;chrome:boolean;wakeWord:boolean;wakeWordModelPath:string|null;installed:boolean;running:boolean;extension:boolean;listening:boolean;connected:boolean};

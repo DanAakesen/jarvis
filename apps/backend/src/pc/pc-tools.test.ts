@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { DesktopPcChannel, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
-import { createPcModule, PcDispatcher, type LegacyPcHost } from './pc-tools.js';
+import { createPcModule, PcDispatcher } from './pc-tools.js';
 
 const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
@@ -30,27 +30,19 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
 }
 
 describe('where a PC command goes', () => {
-  it('goes to the desktop app for what it serves, to the older tray app for the rest, and is refused the same way when neither is there', async () => {
+  it('goes to the desktop app for what it serves, and is refused the same way when Jarvis is not open on the PC', async () => {
     const app = desktopApp(['media']);
-    const tray: LegacyPcHost = {
-      connected: true, controlPaused: false, registerRoutes: () => undefined, close: async () => undefined,
-      execute: vi.fn(async () => ({ opened: true, app: 'Spotify' })),
-    };
-    const pc = new PcDispatcher({ desktop: app.channel, legacyBridge: () => tray });
+    const pc = new PcDispatcher({ desktop: app.channel });
 
     const muted = pc.execute(mute, live(), logger);
     expect(app.frames.at(-1)).toMatchObject({ event: 'pc-command', data: { command: 'media', arguments: { action: 'mute' } } });
     app.answer({ type: 'result', result: { controlled: true, action: 'mute' } });
     expect(await muted).toEqual({ controlled: true, action: 'mute' });
-    expect(tray.execute).not.toHaveBeenCalled();
-
-    expect(await pc.execute(openSpotify, live(), logger)).toEqual({ opened: true, app: 'Spotify' });
-    expect(pc.readStatus()).toMatchObject({ connected: true, host: 'desktop' });
+    expect((await rejection(pc.execute(openSpotify, live(), logger))).message).toMatch(/cannot do that yet/u);
 
     app.close();
-    const alone = new PcDispatcher({ desktop: app.channel });
     for (const command of [mute, openSpotify]) {
-      const refused = await rejection(alone.execute(command, live(), logger));
+      const refused = await rejection(pc.execute(command, live(), logger));
       expect(refused).toBeInstanceOf(ToolRefusal);
       expect(refused.message).toBe('Jarvis is not open on the PC.');
     }

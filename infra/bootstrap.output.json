@@ -28,10 +28,6 @@
       "https://ambitious-mushroom-0161f9503.2.azurestaticapps.net/redirect.html"
     ]
   },
-  "pcBridge": {
-    "appId": "611a3cb7-59d2-45c0-82c1-205cf7993439",
-    "signIn": "device code; delegated access_as_user"
-  },
   "backendIdentity": {
     "resourceId": "/subscriptions/0ac7d719-89bc-4100-be87-a79d33e953a7/resourcegroups/rg-jarvis/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-jarvis-backend",
     "clientId": "2d3e0ff3-0ddc-47b5-b47f-74333c200d96",

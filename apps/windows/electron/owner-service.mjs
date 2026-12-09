@@ -22,7 +22,7 @@ import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
-export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab }) {
+export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab, pcHost }) {
   const file = join(userData, "owner-session.dat");
   let session;
   let connected=true;
@@ -134,7 +134,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     dictation.start(id,language);
   });
   handle("dictation-stop",dictation.stop);
-  const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab);
+  const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab,pcHost);
+  handle("pc-settings",()=>pcHost.settings());
+  handle("pc-settings-change",patch=>pcHost.change(patch));
   const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,emit:event=>send("owner:voice-event",event)});
   let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
   handle("display-list",async()=>{
@@ -176,7 +178,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   });
   handle("voice-stop",voice.stop);
   ipcMain.on("owner:voice-frame",(event,frame)=>{if(owns(event))voice.send(frame);});
-  handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");feed.start(lease);});
+  handle("workspace-connect",async lease=>{if(!await current())throw Error("Sign in to connect your workspace.");await pcHost?.start();feed.start(lease);});
   handle("workspace-disconnect",lease=>feed.stop(lease));
   handle("workspace-snapshot",feed.publish);
   handle("workspace-receipt",feed.ack);
@@ -259,7 +261,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     voice.reset();
     send("owner:media-stop",null);
   }
-  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();chat.reset();feed.stop();artifacts.clear();}
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();}
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-stop",chat.stop);

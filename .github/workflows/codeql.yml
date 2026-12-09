@@ -65,9 +65,9 @@ jobs:
         with:
           dotnet-version: 10.0.402
 
-      - name: Build production PC bridge for CodeQL
+      - name: Build PC host for CodeQL
         if: matrix.language == 'csharp'
-        run: dotnet build pc-bridge/Jarvis.PcBridge/Jarvis.PcBridge.csproj --configuration Release
+        run: dotnet build apps/windows/pc-host/Jarvis.PcHost.csproj --configuration Release
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1

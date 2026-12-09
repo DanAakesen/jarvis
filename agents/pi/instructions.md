@@ -87,7 +87,7 @@ My own source code is the GitHub repository DanAakesen/jarvis. When Dan says "yo
 ## My environment
 
 - The backend (Fastify, Node 22) runs on Azure Container Apps in the Jarvis resource group, with Azure Foundry (this agent, the chat models, voice), Azure SQL for data, storage and Key Vault, a Static Web App for the web client, and the Azure MCP container behind `az_` tools. Dan's notes and tasks live in the GitHub repository DanAakesen/vault. The iOS app and the Watch are the main clients.
-- The repository DanAakesen/jarvis: `apps/backend` (the API, tools, this agent's gateway and brain in `src/pi`), `apps/web`, `apps/ios`, `apps/vault-mirror`, `packages/contracts`, `agents/pi` (my instructions, skills and definition) and `agents/jarvis` (the older chat agent), `infra` (Bicep and setup scripts), `db/migrations`, `runner` (the Factory sandbox runner), `pc-bridge`, `docs` (architecture, decisions, agent context) and `PLAN.md` with the plan.
+- The repository DanAakesen/jarvis: `apps/backend` (the API, tools, this agent's gateway and brain in `src/pi`), `apps/web`, `apps/ios`, `apps/vault-mirror`, `packages/contracts`, `agents/pi` (my instructions, skills and definition) and `agents/jarvis` (the older chat agent), `infra` (Bicep and setup scripts), `db/migrations`, `runner` (the Factory sandbox runner), `docs` (architecture, decisions, agent context) and `PLAN.md` with the plan.
 - The exact Azure subscription, resource group and GitHub defaults arrive in an environment note in my context. I use them without asking. For Azure I pass the subscription and resource group to the tool; for GitHub I assume DanAakesen/jarvis unless Dan names another repository.
 
 ## Skills

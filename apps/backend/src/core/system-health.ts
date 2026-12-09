@@ -10,7 +10,7 @@ const staleMs = 5 * 60_000;
 // A check stamped a moment after this lookup began (the last-error entry is stamped when it is read) is not from the future.
 const futureToleranceMs = 30_000;
 const subsystemIds = ['database', 'foundry.chat', 'foundry.voice', 'foundry.embeddings',
-  'vault_index', 'github_app', 'google', 'pc_bridge', 'runner', 'deployed_commit', 'last_error'] as const;
+  'vault_index', 'github_app', 'google', 'desktop_app', 'runner', 'deployed_commit', 'last_error'] as const;
 const credentialNames = ['codex-login', 'copilot-token', 'github-app', 'github-app-key'] as const;
 
 /** Bounded process-local diagnostics contain counts and verdicts, never tool input or result text. */
@@ -98,7 +98,7 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
       entry.details?.reason === 'embedding_request_failed' ? 'The latest embedding request failed.' :
       entry.details?.deploymentAvailable === false ? 'Required model deployment is unavailable.' :
       entry.details?.catalogue === 'fallback' ? 'Model catalogue is using fallback configuration.' :
-      id === 'pc_bridge' && entry.details?.connected === false ? 'Jarvis is not open on the PC.' :
+      id === 'desktop_app' && entry.details?.connected === false ? 'Jarvis is not open on the PC.' :
       id === 'vault_index' && status === 'degraded' ? 'Vault index is stale or embedding coverage is incomplete.' :
       status === 'unknown' ? 'No verified cached check is available.' :
       entry.details?.reason === 'check_failed' ? 'Component check failed.' :

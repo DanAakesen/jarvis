@@ -8,7 +8,7 @@ type Tone="down"|"degraded"|"unknown"|"ok";
 type Check={id:string;status:Tone;checkedAt:string;details?:Record<string,unknown>;reason?:string};
 type Mirror={state:string;lastSuccessAt?:string;lastRunAt?:string;reason?:string;guardReasons?:string[];counts?:Record<string,number>;conflictPaths?:string[]};
 type Snapshot={checkedAt:string;entries:Check[];smoke?:{entries:Check[];checkedAt:string};vaultMirror?:Mirror};
-const names:Record<string,string>={database:"Database","foundry.chat":"Chat","foundry.voice":"Voice","foundry.embeddings":"Embeddings",vault_index:"Vault index",github_app:"GitHub",google:"Google",pc_bridge:"PC bridge",runner:"Runner",deployed_commit:"Deployed revision",last_error:"Last error"};
+const names:Record<string,string>={database:"Database","foundry.chat":"Chat","foundry.voice":"Voice","foundry.embeddings":"Embeddings",vault_index:"Vault index",github_app:"GitHub",google:"Google",desktop_app:"Desktop app",runner:"Runner",deployed_commit:"Deployed revision",last_error:"Last error"};
 const ranks:Tone[]=["down","degraded","unknown","ok"];
 const labels:Record<Tone,string>={ok:"Healthy",down:"Down",degraded:"Degraded",unknown:"Unconfirmed"};
 const pretty=(s:string)=>s.replace(/([a-z])([A-Z])/g,"$1 $2").replace(/[._-]/g," ");
@@ -16,7 +16,7 @@ const when=(s:string)=>new Date(s).toLocaleString();
 function valid(r:Snapshot) {const check=(e:Check)=>e && typeof e.id==="string" && ranks.includes(e.status) && Number.isFinite(Date.parse(e.checkedAt));return !!r && Number.isFinite(Date.parse(r.checkedAt)) && Array.isArray(r.entries) && r.entries.length>0 && r.entries.every(check) && (!r.smoke || Array.isArray(r.smoke.entries) && r.smoke.entries.every(check));}
 function sample():Snapshot {
   const checkedAt=new Date().toISOString();
-  return {checkedAt,entries:Object.keys(names).map(id=>({id,checkedAt,status:id==="pc_bridge"?"degraded":"ok",details:id==="pc_bridge"?{reason:"Waiting for the desktop bridge heartbeat"}:{}})),vaultMirror:{state:"healthy",lastSuccessAt:checkedAt,counts:{conflicts:0,pendingWriteBack:0}}};
+  return {checkedAt,entries:Object.keys(names).map(id=>({id,checkedAt,status:id==="desktop_app"?"degraded":"ok",details:id==="desktop_app"?{reason:"Waiting for the desktop app heartbeat"}:{}})),vaultMirror:{state:"healthy",lastSuccessAt:checkedAt,counts:{conflicts:0,pendingWriteBack:0}}};
 }
 function tone(e:Check):Tone {
   const d=e.details;

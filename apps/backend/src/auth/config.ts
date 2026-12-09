@@ -7,7 +7,6 @@ export interface AuthConfig {
   deployObjectId: string;
   // Hosted Jarvis agent identity; only routes that opt in accept it.
   agentObjectId?: string;
-  pcBridgeClientId?: string;
   phoneEventGridObjectId?: string;
   /** Explicit inactive connector composition only; no environment activation. */
   healthConnectorClientId?: string;
@@ -62,11 +61,6 @@ export function loadAuthConfig(env: NodeJS.ProcessEnv): AuthConfig {
       throw new ConfigurationError('ENTRA_PHONE_EVENT_GRID_OBJECT_ID must identify a separate service principal');
     }
     values.phoneEventGridObjectId = phoneEventGrid.toLowerCase();
-  }
-  const pcBridgeClientId = env.ENTRA_PC_BRIDGE_CLIENT_ID;
-  if (pcBridgeClientId !== undefined && pcBridgeClientId !== '') {
-    if (!uuid.test(pcBridgeClientId)) throw new ConfigurationError('ENTRA_PC_BRIDGE_CLIENT_ID must be a UUID');
-    values.pcBridgeClientId = pcBridgeClientId.toLowerCase();
   }
   return values;
 }

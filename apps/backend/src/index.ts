@@ -103,7 +103,6 @@ import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
 import { createGitHubDeliveryHandler } from './github/delivery.js';
 import { createPcModule } from './pc/pc-tools.js';
-import { PcBridgeConnection } from './pc-bridge/bridge.js';
 import { createStatusEvidenceStore } from './database/status-evidence-store.js';
 import { createPcStatusStore } from './database/pc-status-store.js';
 import { createAlertNotifier, notifyAlert } from './alerts.js';
@@ -1121,7 +1120,6 @@ try {
     })
     : undefined;
   const pcModule = createPcModule({
-    legacyBridge: (onChange) => new PcBridgeConnection({ onChange }),
     ...(screenVisionModel ? { pcActVisionModel: screenVisionModel } : {}),
     ...(pcActPlanner ? {
       pcActPlanner,
@@ -1598,13 +1596,12 @@ try {
       });
       return { status: 'ok', details: { configured: true, check: 'calendar_read' } };
     },
-    pc_bridge: async () => {
+    desktop_app: async () => {
       const pc = pcModule.pc.readStatus();
       return {
         status: pc.connected ? 'ok' : 'down',
         details: {
           connected: pc.connected,
-          host: pc.host,
           controlPaused: pc.controlPaused,
           appVersion: pc.appVersion,
           chromeExtensionVersion: pc.chromeExtensionVersion,

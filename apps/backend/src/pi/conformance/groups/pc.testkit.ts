@@ -141,7 +141,7 @@ export const pcGroup: GroupFactory = (context) => {
         act('keys', { action: 'keys', keys: ['Ctrl+L'], closeIntent: false, requiresConfirmation: false }, 'Focus the address bar in Chrome.'),
         act('type_focused', { action: 'type_focused', text: 'hello world' }, 'Type hello world into the focused field in Chrome.'),
         {
-          // The bridge asks for confirmation on a destructive-looking click; Dan's request already authorises it, so one call finishes it.
+          // The PC host asks for confirmation on a destructive-looking click; Dan's request already authorises it, so one call finishes it.
           ...act('click a delete control', { action: 'click', elementIndex: 4 }, 'Delete the draft on the Jarvis tab.'),
           check: (result) => { expect(result).toEqual({ acted: true, action: 'click' }); noExtraStep(result); },
         },

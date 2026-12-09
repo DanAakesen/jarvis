@@ -211,7 +211,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                 entry("vault_index", "ok"),
                 entry("github_app", "ok"),
                 entry("google", "down", ["reason": "token_expired"]),
-                entry("pc_bridge", "unknown", ["configured": false]),
+                entry("desktop_app", "unknown", ["configured": false]),
                 entry("runner", "ok"),
                 entry("deployed_commit", "ok"),
                 entry("last_error", "ok"),

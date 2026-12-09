@@ -20,6 +20,7 @@ npm start
 `setup:electron` downloads the pinned Electron runtime from its official release
 source. It is needed once after installing dependencies; repeated runs reuse it.
 `npm start` opens the built native app without a development server.
+`npm run build` also publishes the [PC host](#jarvis-on-this-pc) with `dotnet publish`, so building on Windows needs the .NET SDK 10.
 
 For development, run `npm run dev` in one terminal and `npm run start:dev` in
 another. The same renderer is also reviewable at http://127.0.0.1:5178. That
@@ -154,3 +155,28 @@ The attachment retracts once the row expands, leaving a closed floating frame. T
 Resize an expanded view by dragging its free edges or corners. The docked side stays anchored; top/bottom docks grow symmetrically around the orb. A focused resize edge also accepts arrow keys (Shift for larger steps), and Escape cancels a pointer resize. The app remembers the expanded size locally, retaining drafts and conversation when resized or collapsed. Resting Orb/Mini sizes are unchanged.
 
 Collapsed replies fade away after five seconds once work finishes. Hover or keyboard focus pauses that countdown. Open Chat whenever you want the full conversation; hiding a preview never deletes a message.
+
+## Jarvis on this PC
+
+While the app runs, it is the PC for Jarvis, whether Dan asks on this PC, on the iPhone or by voice. It takes the backend's PC commands from the workspace feed and answers each with one receipt. It serves five groups: apps, media, clipboard, windows and chrome ([commands and receipts](../../docs/ios/integration-contract.md#windows-desktop-as-the-pc)). With the app closed, every PC tool answers "Jarvis is not open on the PC."
+
+A .NET helper in [`pc-host/`](pc-host) does the work. The app starts it, exchanges JSON lines on stdin and stdout, restarts it after a crash (waiting 1 to 30 seconds), and closing the app ends it. `npm run build` publishes the helper to `dist/native/pc-host`, and `npm run package:windows` keeps it unpacked from the archive. It is framework-dependent: the PC needs the .NET 10 Desktop Runtime, and building needs the .NET SDK 10.
+
+**Settings → Windows → Jarvis on this PC** has three switches, saved in `%APPDATA%\@jarvis\windows\pc-host.json`:
+
+- **Pause Jarvis control** (off by default). Jarvis can still read, but opens, clicks, types and captures nothing.
+- **Act in Chrome** (on by default). Jarvis reads and acts in Chrome tabs through the Jarvis extension. It never uses a Chrome debugging port.
+- **Wake word** (off by default). The helper listens for "Wake up Jarvis", plays the Windows chime, brings the app forward and starts a Voice session. It needs a keyword model at `%APPDATA%\@jarvis\windows\pc-host\wake-word.table`; without one the switch is disabled and says why. Listening keeps the microphone open, which lowers music quality on a Bluetooth headset.
+
+**Chrome extension.** The app writes the native-messaging host `com.jarvis.desktop` (a manifest in `%APPDATA%\@jarvis\windows\chrome-host` and the key `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.jarvis.desktop`) and keeps the extension in `%APPDATA%\@jarvis\windows\chrome-extension`. Load that folder once with **chrome://extensions → Developer mode → Load unpacked**, and reload it after an app update that changes the extension. Its ID is fixed by the `key` in [`chrome-extension/manifest.json`](chrome-extension/manifest.json): `emeeijaopandgohikamdpjajpmkkdlbg`. The extension reaches the running helper through the pipe `Jarvis.Desktop.ChromeExtension`, which only the signed-in Windows user can open.
+
+**From the retired PC bridge.** On the first start the app carries over the bridge's Pause and Chrome switches when they are set, and copies its wake word model out of `%LOCALAPPDATA%\Jarvis\PcBridge`, so deleting that folder loses nothing. The bridge's Entra sign-in is retired, and the backend refuses tokens from its client.
+
+The helper's tests run on any machine with the .NET SDK 10, and the `pc-host` job in `.github/workflows/backend-ci.yml` runs the same commands:
+
+```powershell
+dotnet test pc-host.tests\Jarvis.PcHost.Core.Tests.csproj --configuration Release
+dotnet build pc-host\Jarvis.PcHost.csproj --configuration Release
+```
+
+The settings, migration and command-receipt logic have `tests/pc-host.test.mjs`. Nothing automated drives the live helper, Chrome or a microphone.

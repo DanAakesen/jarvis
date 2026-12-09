@@ -211,9 +211,9 @@ SAFE_REASONS = {
     "chat_plain_approval": SHARED | {"catalogue_unavailable", "plain_approval_failed"},
 }
 CHECK_IDS = frozenset(SAFE_REASONS) | {
-    "google", "github_app", "vault", "foundry.embeddings", "research", "pc_bridge", "agent_contract",
+    "google", "github_app", "vault", "foundry.embeddings", "research", "desktop_app", "agent_contract",
 }
-NONBLOCKING = {"pc_bridge", "chat_identity", "chat_no_timestamp"}
+NONBLOCKING = {"desktop_app", "chat_identity", "chat_no_timestamp"}
 
 
 def safe_report(report: object) -> dict:

@@ -14,7 +14,7 @@ const checks: Readonly<Record<SystemStatusSubsystem, string>> = {
   vault_index: 'Vault index',
   github_app: 'GitHub App',
   google: 'Google',
-  pc_bridge: 'PC bridge',
+  desktop_app: 'Desktop app',
   runner: 'Agent runner',
   deployed_commit: 'Backend commit',
   last_error: 'Last backend error',
@@ -154,7 +154,7 @@ function reason(entry: SystemStatusEntry, now: number): string | undefined {
     }
   }
   if (status === 'unknown') return 'Runtime health is not established by this check.';
-  if (status === 'down') return entry.id === 'pc_bridge' && entry.details?.connected === false
+  if (status === 'down') return entry.id === 'desktop_app' && entry.details?.connected === false
     ? undefined : 'The check failed; no further reason was reported.';
   if (status === 'degraded') return 'The check reports degraded status. See its recorded details.';
   return undefined;
@@ -291,7 +291,7 @@ export function StatusPage({ backendUrl, getAccessToken }: AreaProps) {
               <strong>{checks[entry.id]}</strong><StatusBadge value={statusAt(entry, now)} />
             </div>
             {reason(entry, now) && <p className="system-status-reason">{reason(entry, now)}</p>}
-            {entry.id === 'pc_bridge' && <p className="system-status-reason">
+            {entry.id === 'desktop_app' && <p className="system-status-reason">
               {entry.details?.connected === true ? 'Connected at check time.' :
                 entry.details?.connected === false ? 'Disconnected at check time.' : 'Connection state was not reported.'}
               {typeof entry.details?.controlPaused === 'boolean' && (entry.details.controlPaused ? ' PC control is paused.' : ' PC control is not paused.')}

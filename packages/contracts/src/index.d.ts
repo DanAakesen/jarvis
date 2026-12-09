@@ -753,7 +753,7 @@ export type JarvisActivityEvent =
 
 export function isJarvisActivityEvent(value: unknown): value is JarvisActivityEvent;
 
-/** The PC bridge heard Dan's offline wake word; `at` is the detection time as an ISO 8601 UTC timestamp. */
+/** The desktop app heard Dan's offline wake word; `at` is the detection time as an ISO 8601 UTC timestamp. */
 export interface JarvisVoiceWakeEvent {
   type: 'voice.wake';
   at: string;
@@ -1050,7 +1050,7 @@ export interface PhoneStatus {
 }
 
 export const systemSmokeCheckIds: readonly [
-  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',
+  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'desktop_app', 'agent_contract',
   'chat_canary', 'chat_identity', 'chat_capabilities', 'chat_github_read', 'chat_jobs',
   'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ];
@@ -1083,7 +1083,7 @@ export type SystemStatusSubsystem =
   | 'vault_index'
   | 'github_app'
   | 'google'
-  | 'pc_bridge'
+  | 'desktop_app'
   | 'runner'
   | 'deployed_commit'
   | 'last_error';

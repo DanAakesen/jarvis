@@ -6,7 +6,7 @@ export function resolveHealthOwner(request: FastifyRequest): string {
   const owner = request.server.ownerObjectId;
   const user = request.principal;
   const connector = request.healthConnectorPrincipal;
-  if (!owner || request.nutritionExportPrincipal || request.runnerPrincipal || request.pcBridgePrincipal ||
+  if (!owner || request.nutritionExportPrincipal || request.runnerPrincipal ||
       request.phoneEventGridPrincipal || request.deployPrincipal ||
       (user && request.agentPrincipal) || (connector && (user || request.agentPrincipal))) throw new AuthenticationDenied(403);
   if (connector?.kind === 'jarvis-daily-connector' && connector.objectId.toLowerCase() === owner.toLowerCase()) return owner;
