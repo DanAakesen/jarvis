@@ -1,0 +1,192 @@
+/* The Windows widget on the Jarvis design system: the resting mark, the mini bar, the open widget with its top bar,
+   the reply card, the More menu, and the widget's own fit of Chat, voice, Notes and Tasks. */
+
+/* The window is click-through except where a part asks for the pointer. */
+.jv-wg { z-index: 10; isolation: isolate; pointer-events: none; user-select: none; contain: layout style; font-size: 13.5px; color: var(--ink); }
+.jv-wg[data-resizing=true], .jv-wg[data-resizing=true] * { user-select: none !important; }
+.jv-wg [data-interactive], .jv-wg .widget-resize { pointer-events: auto; }
+
+/* One drawn surface for all three shapes. The parts inside are placed by the geometry, so the surface is a layer under
+   them: a disc at rest, a pill for the mini bar, a panel when open. */
+.jv-wg::before { content: ""; position: absolute; z-index: -1; inset: 4px; border-radius: 28px; background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line-strong), 0 10px 24px -10px #000000c0; transition: box-shadow var(--jv-fast); }
+.jv-wg[data-mode=hover]::before { inset: 8px 0; border-radius: 24px; box-shadow: inset 0 0 0 1px var(--line-strong), 0 12px 28px -12px #000000c0; }
+.jv-wg[data-mode=open]::before { inset: 0; border-radius: 18px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong), 0 16px 30px -18px #000000d0; }
+/* Working, or waiting for an answer: the ring warms. Only the folded widget shows it; open, the thread says it. */
+.jv-wg[data-warm=true]:not([data-mode=open])::before { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent), 0 0 18px -4px color-mix(in srgb, var(--jv-glow, var(--accent)) 55%, transparent), 0 10px 24px -10px #000000c0; }
+.jv-wg.is-dragging::before { box-shadow: inset 0 0 0 1px var(--line-strong), 0 20px 40px -14px #000000e0; }
+html[data-theme=light] .jv-wg::before { box-shadow: inset 0 0 0 1px var(--line-strong), 0 10px 26px -12px #00000055; }
+
+/* The mark. It is the handle too: click to open or fold, drag to dock. */
+.jv-wg .orb-button { position: absolute; z-index: 3; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: transparent; touch-action: none; cursor: grab; transition: width var(--jv-fast), height var(--jv-fast), left var(--jv-fast); }
+.jv-wg.is-dragging .orb-button { cursor: grabbing; }
+.jv-wg .orb-button .orb-canvas { width: 100%; height: 100%; }
+.jv-wg .orb-button:focus-visible { outline-offset: -2px; }
+.jv-wg__n { position: absolute; right: -2px; top: -2px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 11px; line-height: 18px; font-weight: 700; text-align: center; box-shadow: 0 0 0 2px var(--surface-raised); pointer-events: none; }
+
+.jv-wg__surface { position: absolute; inset: 0; border-radius: 18px; overflow: hidden; pointer-events: none; }
+.jv-wg[data-mode=rest] .jv-wg__surface { visibility: hidden; }
+
+/* Top bar of the open widget, and the mini bar. Both are 48 high and leave room for the mark at their start. */
+.jv-wg__head, .jv-wbar { position: absolute; left: 0; right: 0; z-index: 2; display: flex; align-items: center; gap: 2px; height: 48px; padding: 0 6px; }
+.jv-wg__head { border-bottom: 1px solid var(--line); }
+.jv-wg[data-edge=bottom] .jv-wg__head { border-bottom: 0; border-top: 1px solid var(--line); }
+.jv-wg__orbroom { flex: none; width: 38px; height: 36px; }
+.jv-wbar > .jv-wg__orbroom { width: 40px; }
+.jv-wg__tabs { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.jv-wg__tab { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 32px; padding: 0 10px; border: 0; border-radius: 16px; background: none; color: var(--ink-muted); font-size: 13px; font-weight: 500; white-space: nowrap; transition: background var(--jv-fast), color var(--jv-fast); }
+.jv-wg__tab:hover { color: var(--ink); background: var(--fill-control); }
+.jv-wg__tab[aria-selected=true] { background: var(--fill-selected); color: var(--ink); } .jv-wg__tab[aria-selected=true] svg { color: var(--accent-ink); }
+.jv-wg__tab em { font-style: normal; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--fill-control); font-size: 10.5px; line-height: 16px; color: var(--ink-muted); text-align: center; font-variant-numeric: tabular-nums; }
+/* The empty stretch of the top bar moves the widget, like the mark does. */
+.jv-wg__grab { flex: 1; min-width: 8px; align-self: stretch; touch-action: none; cursor: grab; } .jv-wg.is-dragging .jv-wg__grab { cursor: grabbing; }
+.jv-wg__head .jv-icon-btn { width: 30px; height: 30px; }
+.jv-wg[data-compact=true] .jv-wg__tabname { display: none; } .jv-wg[data-compact=true] .jv-wg__tab { padding: 0 9px; }
+
+.jv-wbar .jv-icon-btn { width: 32px; height: 32px; border-radius: 16px; }
+.jv-wbar .jv-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
+.jv-wbar > u { flex: none; width: 1px; height: 20px; margin: 0 3px; background: var(--line-strong); }
+.jv-wbar .jv-icon-btn.is-n::after { content: ""; position: absolute; right: 5px; top: 5px; width: 6px; height: 6px; border-radius: 3px; background: var(--accent); }
+.jv-wbar__ask { flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px; }
+.jv-wbar__ask textarea { flex: 1; min-width: 0; height: 32px; padding: 6px 4px; border: 0; outline: 0; resize: none; overflow: hidden; background: none; font-size: 14px; line-height: 20px; color: var(--ink); white-space: nowrap; scrollbar-width: none; user-select: text; }
+.jv-wbar__ask textarea::placeholder { color: var(--ink-faint); } .jv-wbar__ask textarea:focus-visible { outline: 0; }
+.jv-wbar:has(textarea:focus-visible) { border-radius: 24px; box-shadow: inset 0 0 0 1.5px var(--focus); }
+.jv-wbar__bad { display: grid; place-items: center; flex: none; width: 24px; height: 24px; color: var(--critical); }
+.jv-wg[data-compact=true] .jv-wbar > u, .jv-wg[data-compact=true] .jv-wbar > u ~ .jv-icon-btn:not(.jv-wg__more) { display: none; }
+
+.jv-wg__body { position: absolute; left: 0; right: 0; overflow: hidden; }
+.jv-wg[data-mode=open] .jv-wg__body { pointer-events: auto; }
+.jv-wg__panel { position: absolute; display: flex; flex-direction: column; min-height: 0; outline: 0; user-select: text; }
+.jv-wg__panel > .sync-state { flex: none; padding: 4px 12px 0; color: var(--caution); font-size: 11.5px; }
+.jv-wg__panel > .widget-attention { flex: none; align-self: stretch; height: 28px; margin: 8px 10px 0; border: 0; border-radius: 8px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12.5px; font-weight: 500; }
+/* The More menu belongs to the bar; what is behind it steps back. */
+.jv-wg[data-more=true][data-mode=open] .jv-wg__body { opacity: .45; transition: opacity var(--jv-fast); }
+
+/* Chat in the widget: the same thread and composer as the app, fitted to a narrow column. No mark behind the text. */
+.jv-wg .chat-view { position: relative; flex: 1; min-height: 0; }
+.jv-chat--widget .jv-chatscroll { padding: 12px 12px 92px; }
+.jv-chat--widget .jv-thread { gap: 14px; font-size: 13.5px; line-height: 19px; max-width: none; }
+.jv-chat--widget .jv-thread > :first-child { margin-top: auto; }
+.jv-chat--widget .jv-reply { max-width: 100%; } .jv-chat--widget .jv-bubble { max-width: 84%; }
+.jv-chat--widget .jv-reply .jarvis-markdown { font-size: 13.5px; line-height: 19px; }
+.jv-chat--widget .jv-empty { padding: 24px 12px; text-align: center; } .jv-chat--widget .jv-empty .jv-row { flex-wrap: wrap; justify-content: center; }
+.jv-chat--widget .jv-dock { bottom: 10px; width: calc(100% - 20px); border-radius: 16px; }
+.jv-chat--widget .jv-dock__row textarea { font-size: 14px; }
+.jv-chat--widget .jv-chat__jump { bottom: 70px; }
+.jv-chat--widget .jv-tools { width: 100%; }
+
+/* Voice in the widget keeps the voice orb and its functions; the frame and the controls are the design system's. */
+.jv-wg .voice-view { padding: 0 16px 14px; }
+.jv-wg .voice-view .chat-activity { color: var(--ink-faint); font-size: 12px; }
+.jv-wg .voice-view .state-shimmer { color: var(--ink-muted); }
+.jv-wg .voice-transcript { width: 100%; max-height: none; padding: 8px 4px 14px; }
+.jv-wg .voice-transcript p { color: var(--ink); font-size: 15px; line-height: 21px; }
+.jv-wg .voice-transcript .voice-reply { color: var(--ink-muted); font-size: 13.5px; line-height: 19px; }
+.jv-wg .transcript-caret { background: var(--accent); }
+.jv-wg .voice-controls { gap: 10px; margin-top: 0; }
+.jv-wg .voice-controls :is(.ui-icon, .ui-action) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 44px; height: 44px; min-height: 44px; padding: 0 12px; border: 0; border-radius: 22px; background: var(--fill-control); box-shadow: none; color: var(--ink); font-size: 12px; font-weight: 600; }
+.jv-wg .voice-controls .ui-icon { width: 44px; padding: 0; }
+.jv-wg .voice-controls :is(.ui-icon, .ui-action):hover { background: var(--fill-selected); }
+.jv-wg .voice-controls [aria-pressed=true] { background: var(--accent-soft); color: var(--accent-ink); }
+.jv-wg .voice-controls :disabled { opacity: .45; cursor: not-allowed; }
+.jv-wg .voice-controls .voice-end { width: 76px; background: color-mix(in srgb, var(--critical) 26%, var(--surface)); color: var(--critical); }
+.jv-wg .voice-controls .voice-end:hover { background: color-mix(in srgb, var(--critical) 36%, var(--surface)); }
+.jv-wg .voice-sharing { color: var(--ink-muted); font-size: 12.5px; } .jv-wg .voice-sharing button { color: var(--accent-ink); }
+.jv-wg .chat-footnote { color: var(--ink-faint); font-size: 11px; }
+.jv-wg .voice-view [role=alert] { margin: 6px 0 0; color: var(--critical); font-size: 12px; text-align: center; }
+
+/* What Jarvis says while the widget is folded. */
+.jv-wpop { position: absolute; z-index: 9; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 14px; background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line-strong), 0 14px 30px -14px #000000d0; font-size: 13px; line-height: 18px; color: var(--ink); pointer-events: auto; overflow: hidden; }
+.jv-wpop[data-above=true] { translate: 0 -100%; }
+.jv-wpop .orb-reply-list { display: flex; flex-direction: column; gap: 2px; min-height: 0; margin: 0 -6px; padding: 0; list-style: none; overflow: hidden; }
+.jv-wpop .orb-reply-row { display: block; width: 100%; padding: 4px 6px; border: 0; border-radius: 8px; background: none; color: inherit; text-align: left; }
+.jv-wpop .orb-reply-row:hover { background: var(--fill-control); }
+.jv-wpop li + li .orb-reply-row { color: var(--ink); } .jv-wpop li:not(:last-child) .orb-reply-row { color: var(--ink-muted); }
+.jv-wpop .orb-reply-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.jv-wpop li:last-child .orb-reply-text { -webkit-line-clamp: 4; }
+.jv-wpop .chat-activity { color: var(--ink-muted); font-size: 12.5px; gap: 8px; } .jv-wpop .activity-mark { color: var(--accent); }
+.jv-wpop .state-shimmer { color: var(--ink-muted); }
+.jv-wpop__row { flex: none; display: flex; align-items: center; gap: 6px; min-height: 28px; margin: 0 -4px -2px; }
+.jv-wpop__row .jv-btn { height: 28px; font-size: 12.5px; } .jv-wpop__row .jv-faint { font-size: 11.5px; }
+.jv-wpop__row > .chat-activity { padding-left: 4px; }
+
+/* More: what the widget is when folded, where it docks, and the two ways out. */
+.jv-wmenu { position: absolute; z-index: 30; padding: 6px; border-radius: 14px; background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line-strong), 0 20px 40px -16px #000000e0; -webkit-backdrop-filter: none; backdrop-filter: none; pointer-events: auto; }
+.jv-wmenu .jv-menu-row { height: 32px; min-height: 32px; font-size: 13px; gap: 8px; } .jv-wmenu .jv-menu-row > svg { flex: none; }
+.jv-wmenu hr { height: 1px; margin: 5px 4px; border: 0; background: var(--line); }
+.jv-wmenu .jv-menu-head { padding: 6px 8px 2px; }
+.jv-wmenu__note { padding: 2px 8px 4px; color: var(--caution); font-size: 11.5px; }
+.jv-wdock { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 4px 6px 6px; }
+.jv-wdock button { position: relative; height: 34px; padding: 0; border: 0; border-radius: 7px; background: var(--fill-field); box-shadow: inset 0 0 0 1px var(--line); }
+.jv-wdock button:hover { background: var(--fill-control); }
+.jv-wdock button[aria-pressed=true] { box-shadow: inset 0 0 0 1.5px var(--accent); }
+.jv-wdock button i { position: absolute; border-radius: 2px; background: var(--ink-faint); } .jv-wdock button[aria-pressed=true] i { background: var(--accent); }
+.jv-wdock [data-to=right] i { right: 4px; top: 6px; bottom: 6px; width: 9px; } .jv-wdock [data-to=left] i { left: 4px; top: 6px; bottom: 6px; width: 9px; }
+.jv-wdock [data-to=top] i { top: 4px; left: 12px; right: 12px; height: 8px; } .jv-wdock [data-to=bottom] i { bottom: 4px; left: 12px; right: 12px; height: 8px; }
+
+/* Notes and Tasks in the widget: a list, and the note or the task opened in the list's place. */
+.jv-wlib { flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: 13.5px; }
+.jv-wg__sub { flex: none; display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 10px 8px 8px 12px; }
+.jv-wg__sub .jv-chip { flex: none; height: 26px; padding: 0 10px; border-radius: 13px; max-width: 140px; } .jv-wg__sub .jv-chip > span { overflow: hidden; text-overflow: ellipsis; }
+.jv-wg__chips { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; } .jv-wg__chips::-webkit-scrollbar { display: none; }
+.jv-wg__sub .jv-field { flex: 1; min-width: 0; height: 28px; } .jv-wg__sub .jv-field svg { flex: none; }
+.jv-wg__sub .jv-icon-btn { width: 28px; height: 28px; }
+.jv-wg__back { display: inline-flex; align-items: center; gap: 2px; flex: none; height: 28px; margin-left: -6px; padding: 0 8px 0 4px; border: 0; border-radius: 8px; background: none; color: var(--ink-muted); font-size: 13px; font-weight: 500; } .jv-wg__back:hover { background: var(--fill-control); color: var(--ink); }
+.jv-wg__state { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ink-faint); } .jv-wg__state.is-bad { color: var(--critical); }
+.jv-wg__scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.jv-wg__grp { display: flex; align-items: center; gap: 6px; padding: 10px 12px 4px; font-size: 11.5px; font-weight: 600; color: var(--ink-muted); }
+.jv-wg__grp.is-late { color: var(--critical); } .jv-wg__grp span { font-weight: 500; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.jv-wg__grp > button { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; font: inherit; color: inherit; }
+.jv-wnote { display: flex; flex-direction: column; gap: 1px; width: 100%; min-width: 0; padding: 8px 12px 9px; border: 0; border-bottom: 1px solid var(--line); background: none; text-align: left; }
+.jv-wnote:hover { background: var(--fill-control); } .jv-wnote:focus-visible { outline-offset: -2px; }
+.jv-wnote b { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13.5px; font-weight: 600; } .jv-wnote b > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-wnote b svg { flex: none; width: 12px; height: 12px; color: var(--accent-ink); }
+.jv-wnote b small { flex: none; margin-left: auto; font-size: 11px; font-weight: 400; color: var(--ink-faint); }
+.jv-wnote > span { font-size: 12.5px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jv-wlib .jv-task { min-height: 40px; padding: 0 8px 0 12px; } .jv-wlib .jv-task:last-child { border-bottom: 1px solid var(--line); }
+.jv-wlib .jv-task__open { min-height: 40px; }
+.jv-wlib .jv-task__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+.jv-wlib .jv-task__meta { margin-left: auto; flex: none; } .jv-wlib .jv-task__meta svg { width: 12px; height: 12px; }
+.jv-wlib .jv-check:disabled { opacity: .45; cursor: not-allowed; }
+.jv-wlib .jv-empty { padding: 28px 16px; text-align: center; }
+.jv-wlib .jv-icon-btn:disabled, .jv-wlib .jv-btn:disabled { opacity: .4; cursor: not-allowed; }
+.jv-wg__quick { flex: none; display: flex; align-items: center; gap: 8px; min-height: 40px; margin: 8px 10px 10px; padding: 0 4px 0 12px; border: 0; border-radius: 12px; background: var(--fill-field); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink-faint); font-size: 13.5px; text-align: left; }
+.jv-wg__quick > svg { flex: none; } .jv-wg__quick:focus-within { box-shadow: inset 0 0 0 1.5px var(--focus); }
+.jv-wg__quick input { flex: 1; min-width: 0; height: 38px; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); font-size: 13.5px; } .jv-wg__quick input::placeholder { color: var(--ink-faint); }
+.jv-wg__quick input:focus-visible { outline: 0; }
+button.jv-wg__quick { width: calc(100% - 20px); } button.jv-wg__quick:hover { color: var(--ink-muted); background: var(--fill-control); }
+.jv-wg__quick .jv-icon-btn { width: 30px; height: 30px; border-radius: 9px; }
+
+/* A note, written where the list was. */
+.jv-wg__doc { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 2px 12px 10px; overflow-y: auto; scrollbar-width: thin; }
+.jv-wlib .jv-titlein { font-size: 20px; line-height: 26px; }
+.jv-wlib .jv-titlein:focus-visible, .jv-wlib .jv-area:focus-visible, .jv-wlib .jv-field input:focus-visible { outline: 0; }
+.jv-wg__meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--ink-faint); } .jv-wg__meta .jv-select { max-width: 180px; color: var(--ink); }
+.jv-wg__doc .jv-area { flex: 1; min-height: 140px; padding: 8px 10px; font: 13px/20px var(--font-mono); field-sizing: fixed; }
+.jv-wg__doc .jarvis-markdown { flex: 1; font-size: 13.5px; line-height: 20px; color: var(--ink); overflow-wrap: anywhere; } .jv-wg__doc .jarvis-markdown > :first-child { margin-top: 0; }
+.jv-wg__doc .jarvis-markdown h1 { font-size: 18px; line-height: 24px; } .jv-wg__doc .jarvis-markdown h2 { font-size: 14.5px; } .jv-wg__doc .jarvis-markdown h3 { font-size: 13.5px; }
+.jv-wg__bar { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-top: 1px solid var(--line); }
+.jv-wg__bar [role=group] > button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 30px; height: 28px; padding: 0 8px; border: 0; border-radius: 8px; background: var(--fill-control); color: var(--ink); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.jv-wg__bar [role=group] > button:hover { background: var(--fill-selected); } .jv-wg__bar [role=group] > button svg { color: var(--ink-muted); }
+.jv-wg__bar .jv-btn { height: 28px; font-size: 12.5px; }
+.jv-wg__warn { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 10px; background: color-mix(in srgb, var(--caution) 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--caution) 40%, transparent); font-size: 12.5px; line-height: 18px; }
+.jv-wg__warn .jv-row { flex-wrap: wrap; gap: 6px; }
+
+/* A task, opened inside the list. */
+.jv-wg__edit { display: flex; flex-direction: column; gap: 10px; margin: 4px 8px; padding: 10px 12px 12px; border-radius: 12px; background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line-strong); }
+.jv-wg__edit > header { display: flex; align-items: center; gap: 8px; }
+.jv-wg__edit > header input { flex: 1; min-width: 0; height: 28px; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); font-size: 14px; font-weight: 600; } .jv-wg__edit > header input:focus-visible { outline: 0; }
+.jv-wg__edit dl { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: 8px 10px; margin: 0; font-size: 12.5px; }
+.jv-wg__edit dt { color: var(--ink-muted); font-size: 12px; } .jv-wg__edit dd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; margin: 0; }
+.jv-wg__edit .jv-chip { height: 24px; padding: 0 8px; } .jv-wg__edit .jv-chip svg { width: 12px; height: 12px; flex: none; }
+.jv-wg__edit input[type=date], .jv-wg__edit input[type=time], .jv-wg__edit input[type=datetime-local] { height: 24px; padding: 0 6px; border: 1px solid var(--line); border-radius: var(--jv-r-control); background: var(--fill-field); color: var(--ink); font-size: 12px; color-scheme: inherit; }
+.jv-wg__edit .jv-select { height: 24px; max-width: 100%; color: var(--ink); }
+.jv-wg__edit .jv-area { min-height: 52px; font-size: 13px; }
+.jv-wg__edit > footer { display: flex; align-items: center; gap: 6px; } .jv-wg__edit > footer .jv-btn { height: 28px; font-size: 12.5px; }
+
+html[data-transparency=solid] .jv-wg::before, html[data-transparency=solid] .jv-wpop, html[data-transparency=solid] .jv-wmenu { -webkit-backdrop-filter: none; backdrop-filter: none; }
+html[data-motion=reduced] .jv-wg::before, html[data-motion=reduced] .jv-wg .orb-button, html[data-motion=reduced] .jv-wg__tab { transition: none; }
+@media (prefers-reduced-motion: reduce) { .jv-wg::before, .jv-wg .orb-button, .jv-wg__tab { transition: none; } }
+@media (forced-colors: active) { .jv-wg::before, .jv-wpop, .jv-wmenu { border: 1px solid CanvasText; } }
+/* The first icon of a menu row names the row; only a trailing tick carries the accent. */
+.jv-wmenu .jv-menu-row > svg:first-child { color: var(--ink-muted); }
+.jv-wg__date { display: inline-flex; align-items: center; gap: 2px; } .jv-wg__date .jv-datebtn { margin-left: 0; }

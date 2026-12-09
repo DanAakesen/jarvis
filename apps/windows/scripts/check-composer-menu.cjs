@@ -19,7 +19,7 @@ void app.whenReady().then(async()=>{
    await wc.executeJavaScript("window.jarvisWindow={onMediaStop:()=>()=>{}};true");
    await click("Add to conversation");
    const rect=await wc.executeJavaScript(`(()=>{
-     const menu=document.querySelector('.composer-menu'),rect=menu.getBoundingClientRect();
+     const menu=document.querySelector('.jv-dock__menu'),rect=menu.getBoundingClientRect();
      const icons=[...menu.querySelectorAll('button svg')].map(i=>i.getBoundingClientRect().left);
      if(icons.length!==5||Math.max(...icons)-Math.min(...icons)>1)throw Error("Misaligned icons");
      for(const b of menu.querySelectorAll('button')){

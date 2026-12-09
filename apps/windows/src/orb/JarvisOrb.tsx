@@ -1,50 +1,73 @@
-import {useEffect,useRef} from "react";
-import idleHeader from "./idle-112.webp";
-import idleStage from "./idle-360.webp";
-import type {OrbInput} from "./orb-worker";
-import type {JarvisOrbState} from "./shared/voice-presentation";
+import { useEffect, useRef } from "react";
+import { createOrbPainter, type OrbColours } from "./filament-orb";
+import type { JarvisOrbState } from "./orb-state";
 
-export function JarvisOrb({awake,reduced,activity="idle",levels,large=false}:{
-  awake:boolean; reduced:boolean; activity?:JarvisOrbState; large?:boolean; levels?:()=>{input:number;playback:number};
-}){
-  const reactive=activity!=="idle"||!!levels;
-  const host=useRef<HTMLSpanElement>(null);
-  const current=useRef({awake,reduced,activity,levels});
-  current.current={awake,reduced,activity,levels};
-  const refresh=useRef(()=>{});
-  useEffect(()=>{refresh.current();},[awake,reduced,activity,levels]);
-  useEffect(()=>{
-    const parent=host.current;
-    if(!parent||!reactive)return;
-    const canvas=document.createElement("canvas");
-    canvas.style.cssText="display:block;width:100%;height:100%";
-    let worker:Worker,surface:OffscreenCanvas;
-    try{
-      worker=new Worker(new URL("./orb-worker.ts",import.meta.url),{type:"module"});
-      surface=canvas.transferControlToOffscreen();
-    }catch{return;}
-    worker.onmessage=event=>{if(event.data==="painted")parent!.dataset.painted="true";};
-    worker.onerror=()=>{delete parent!.dataset.painted;canvas.hidden=true;worker.terminate();};
-    parent.append(canvas);
-    let size=parent.clientWidth;
-    let inView=true;
-    function values():OrbInput{
-      const state=current.current;
-      return {awake:state.awake,reduced:state.reduced,activity:state.activity,...(state.levels?.()??{input:0,playback:0}),size,dpr:Math.min(devicePixelRatio,2),visible:inView&&!document.hidden};
-    }
-    worker.postMessage({surface,settings:values()},[surface]);
-    const send=()=>worker.postMessage({settings:values()});
-    refresh.current=send;
-    const resize=new ResizeObserver(([entry])=>{size=entry.contentRect.width;send();});
-    resize.observe(parent);
-    const visibility=new IntersectionObserver(([entry])=>{inView=entry.isIntersecting;send();});
-    visibility.observe(parent);
-    document.addEventListener("visibilitychange",send);
-    const audioTimer=window.setInterval(()=>{if(current.current.levels&&inView&&!document.hidden)send();},80);
-    return ()=>{
-      refresh.current=()=>{};resize.disconnect();visibility.disconnect();clearInterval(audioTimer);
-      document.removeEventListener("visibilitychange",send);worker.terminate();canvas.remove();delete parent!.dataset.painted;
+type Rgb = [number, number, number];
+
+/** A theme colour as numbers. The browser resolves the token, whatever notation the theme wrote it in. */
+function themeColour(host: HTMLElement, probe: CanvasRenderingContext2D, token: string, fallback: string): Rgb {
+  const sample = document.createElement("span");
+  sample.style.cssText = `display:none;color:var(${token},${fallback})`;
+  host.append(sample);
+  const colour = getComputedStyle(sample).color;
+  sample.remove();
+  probe.clearRect(0, 0, 1, 1);
+  probe.fillStyle = fallback; probe.fillStyle = colour;
+  probe.fillRect(0, 0, 1, 1);
+  const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+  return [r, g, b];
+}
+
+/** The Jarvis orb at any size, from the mark of the widget to the voice stage. It fills its parent's box.
+ *  `levels` feeds it the live voice; without it a voiced state plays a simulated level. */
+export function JarvisOrb({ reduced, activity = "idle", levels }: {
+  reduced: boolean; activity?: JarvisOrbState; levels?: () => { input: number; playback: number };
+}) {
+  const host = useRef<HTMLSpanElement>(null);
+  const current = useRef({ reduced, activity, levels });
+  current.current = { reduced, activity, levels };
+  const redraw = useRef(() => {});
+  useEffect(() => { redraw.current(); }, [reduced, activity]);
+  useEffect(() => {
+    const parent = host.current, canvas = parent?.querySelector("canvas");
+    const context = canvas?.getContext("2d"), probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    if (!parent || !canvas || !context || !probe) return;
+    const paint = createOrbPainter(context);
+    let size = 0, colours: OrbColours | null = null, coloursAt = -Infinity, last = 0, request = 0, inView = true;
+    const frame = (now: number) => {
+      request = 0;
+      const { reduced, activity, levels } = current.current;
+      if (!size || !inView || document.hidden) return;
+      // A mark moves little, so half the frames are enough for it.
+      if (!reduced && size < 72 && now - last < 30) { request = requestAnimationFrame(frame); return; }
+      if (!colours || now - coloursAt > 500) {
+        coloursAt = now;
+        colours = { ink: themeColour(parent, probe, "--ink", "#f2f0ec"), accent: themeColour(parent, probe, "--accent", "#f5b461"), caution: themeColour(parent, probe, "--caution", "#e0a03a"), critical: themeColour(parent, probe, "--critical", "#e5484d") };
+      }
+      const scale = Math.min(2, devicePixelRatio || 1), pixels = Math.round(size * scale);
+      if (canvas.width !== pixels) { canvas.width = canvas.height = pixels; }
+      context.setTransform(scale, 0, 0, scale, 0, 0);
+      const heard = levels?.();
+      paint({ size, state: activity, still: reduced, colours, level: heard && (activity === "speaking" ? heard.playback : heard.input) }, last ? (now - last) / 1000 : 0.016);
+      last = now;
+      parent.dataset.painted = "true";
+      if (!reduced) request = requestAnimationFrame(frame);
     };
-  },[reactive]);
-  return <span ref={host} className="orb-canvas" style={{display:"block"}} aria-hidden="true"><img className="orb-poster" src={reduced?"./jarvis-orb.png":large?idleStage:idleHeader} alt=""/></span>;
+    const wake = () => { if (!request) { last = 0; coloursAt = -Infinity; request = requestAnimationFrame(frame); } };
+    redraw.current = wake;
+    const resize = new ResizeObserver(([entry]) => { size = Math.min(entry.contentRect.width, entry.contentRect.height); wake(); });
+    resize.observe(parent);
+    const visibility = new IntersectionObserver(([entry]) => { inView = entry.isIntersecting; wake(); });
+    visibility.observe(parent);
+    // A still orb is drawn once, so it is drawn again when the theme changes.
+    const theme = new MutationObserver(wake);
+    theme.observe(document.documentElement, { attributes: true });
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      redraw.current = () => {};
+      cancelAnimationFrame(request); resize.disconnect(); visibility.disconnect(); theme.disconnect();
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, []);
+  return <span ref={host} className="orb-canvas" aria-hidden="true"><canvas /></span>;
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ConversationSearchHit, ConversationSearchPage } from "@jarvis/contracts";
-import { CaretDown, CaretRight, ChatCircleText, Microphone, Phone } from "@phosphor-icons/react";
-import { Button, SelectField } from "../ui/Controls";
+import { ChatCircleText, Microphone, Phone } from "@phosphor-icons/react";
+import "./desktop-overview.css";
 import { MarkdownText } from "../ui/MarkdownText";
 import type { PreviewChat } from "./usePreviewChat";
 
@@ -31,19 +31,16 @@ export function Context({hit}:{hit:ConversationSearchHit}) {
     </article>):<p role="status">Loading context…</p>}
   </div>;
 }
-const sources={chat:"Chat",voice:"Voice",phone:"Phone"};
-const icons={chat:ChatCircleText,voice:Microphone,phone:Phone};
-export function ConversationSearch({query,chat,account,onHit}:{onHit?:(hit:ConversationSearchHit)=>void;query:string;chat:PreviewChat;account:string|null}) {
-  const [source,setSource]=useState("");
-  const [range,setRange]=useState("");
-  const [expanded,setExpanded]=useState("");
-  const [limit,setLimit]=useState(5);
+export const sources={chat:"Chat",voice:"Voice",phone:"Phone"};
+export const sourceIcons={chat:ChatCircleText,voice:Microphone,phone:Phone};
+/** Searches the whole conversation for the query, after a short pause in typing. */
+export function useConversationHits(query:string,chat:PreviewChat,account:string|null,source:string,range:string) {
   const [report,setReport]=useState<ConversationSearchPage>();
   const [error,setError]=useState("");
   const [retry,setRetry]=useState(0);
   const preview=window.jarvisWindow?null:chat.state.messages;
   useEffect(()=>{
-    setReport(undefined);setError("");setExpanded("");setLimit(5);
+    setReport(undefined);setError("");
     const q=query.trim();
     if(!q)return;
     let active=true;
@@ -68,35 +65,5 @@ export function ConversationSearch({query,chat,account,onHit}:{onHit?:(hit:Conve
     const timer=setTimeout(()=>void load().catch(e=>{if(active)setError(e.message);}),320);
     return ()=>{active=false;clearTimeout(timer);};
   },[query,source,range,account,retry,preview]);
-  if(!query.trim())return null;
-  return <section className="conversation-search">
-    <header><h2>Conversation</h2>
-      <SelectField label="Source" value={source} onChange={setSource}>
-        <option value="">All sources</option>
-        {Object.entries(sources).map(([id,name])=><option key={id} value={id}>{name}</option>)}
-      </SelectField>
-      <SelectField label="Date" value={range} onChange={setRange}>
-        <option value="">Any time</option><option value="7">Past week</option>
-        <option value="30">Past month</option><option value="365">Past year</option>
-      </SelectField>
-    </header>
-    {error?<p role="alert">{error} <Button variant="quiet" onClick={()=>setRetry(n=>n+1)}>Retry</Button></p>
-      :!report?<p role="status">Searching the conversation…</p>
-      :!report.results.length?<p>No matching messages.</p>
-      :report.results.slice(0,limit).map(hit=>{
-        const open=expanded===hit.messageId;
-        const Icon=icons[hit.source]??ChatCircleText;
-        const stamp=hit.at?new Date(hit.at).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"}):"";
-        return <div key={hit.messageId}>
-          <Button variant="row" aria-expanded={open} onClick={()=>onHit?onHit(hit):setExpanded(open?"":hit.messageId)}>
-            <Icon size={20}/>
-            <span className="library-row-text"><strong>{hit.snippet}</strong><small>{[hit.role==="dan"?"You":"Jarvis",sources[hit.source],stamp].filter(Boolean).join(" · ")}</small></span>
-            {open?<CaretDown size={15}/>:<CaretRight size={15}/>}
-          </Button>
-          {open&&<Context hit={hit}/>}
-        </div>;
-      })}
-    {report&&report.results.length>limit?<Button variant="quiet" onClick={()=>setLimit(n=>n+10)}>More messages</Button>
-      :report?.hasMore&&<small>Refine your search for more matches.</small>}
-  </section>;
+  return {report,error,retry:()=>setRetry(n=>n+1)};
 }

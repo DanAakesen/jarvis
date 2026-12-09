@@ -1,0 +1,24 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {ballOf,floorRows,onTheLine} from "../src/factory/delivery.ts";
+
+const task=(id,state,extra={})=>({id,projectId:"1",title:"Task "+id,request:"",state,agent:"codex",attemptCount:1,createdAt:"2026-01-0"+id+"T08:00:00Z",startedAt:"2026-01-01T09:00:00Z",...extra});
+const report=(taskId,flowStep,extra={})=>({taskId,flowStep,headline:"",explanation:null,checkedAt:"2026-01-01T10:00:00Z",pullRequest:null,canMerge:false,canRerun:false,...extra});
+
+test("The floor puts the task furthest along first and says who has the ball",()=>{
+  const tasks=[task("1","Ready",{startedAt:null}),task("2","Running"),task("3","Done",{pullRequest:{number:7,state:"open"}}),task("4","Running"),task("5","Done",{pullRequest:{number:8,state:"open"}})];
+  const rows=floorRows(tasks,{
+    "2":report("2","working"),
+    "3":report("3","review",{canMerge:true}),
+    "4":report("4","checks",{flowStages:[{id:"checks",label:"Checks",state:"blocked"}]}),
+    "5":report("5","merged"),
+  });
+  assert.deepEqual(rows.map(row=>[row.task.id,row.step,row.ball]),[["5","merged","ok"],["3","review","you"],["4","checks","bad"],["2","working","run"],["1","queued","wait"]]);
+});
+
+test("A task without a delivery report is placed by its own record",()=>{
+  assert.deepEqual(floorRows([task("1","Done",{pullRequest:{number:7,state:"open"}})],{}).map(row=>[row.step,row.ball]),[["pull_request","wait"]]);
+  assert.equal(ballOf(task("2","NeedsAttention"),null),"bad");
+  assert.equal(ballOf(task("3","Paused"),null),"you");
+  assert.deepEqual([task("4","Done",{pullRequest:{number:7,state:"merged"}}),task("5","Cancelled"),task("6","Done"),task("7","Done",{pullRequest:{number:9,state:"open"}})].map(onTheLine),[false,false,false,true]);
+});

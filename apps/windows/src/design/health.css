@@ -1,0 +1,106 @@
+/* Health of the Jarvis design system: a tab row over a twelve-column grid of panels. The page body scrolls;
+   tables scroll inside their own panel. Colour is spent on data only. */
+.jv-health-page > .jv-pagehead .jv-row { gap: var(--space-2); }
+.jv-hl-tabs { flex: none; display: flex; flex-wrap: wrap; gap: 2px; }
+.jv-hl-tabs button { height: 28px; padding: 0 var(--space-3); border: 0; border-radius: var(--jv-r-control); background: transparent; color: var(--ink-muted); font-size: 13px; font-weight: 500; transition: background var(--jv-fast), color var(--jv-fast); }
+.jv-hl-tabs button:hover { color: var(--ink); background: var(--fill-control); }
+/* The open tab is a filled pill: an underline would be a one-sided mark. */
+.jv-hl-tabs button[aria-pressed="true"] { color: var(--ink); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent); }
+.jv-hl-body { display: flex; flex-direction: column; gap: var(--jv-gap); margin: 0 calc(var(--space-5) * -1) calc(var(--space-4) * -1); padding: 2px var(--space-5) var(--space-5); }
+.jv-hl-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); grid-auto-flow: row dense; gap: var(--jv-gap); align-items: stretch; }
+.jv-hl-panel { grid-column: span var(--w, 12); }
+.jv-hl-panel > .jv-panel__head { padding-right: var(--space-3); }
+.jv-hl-panel > .jv-panel__foot { min-height: 30px; padding-block: 6px; } .jv-hl-panel > .jv-panel__foot span { white-space: normal; }
+.jv-hl-head { flex: none; display: flex; align-items: center; min-height: 40px; margin: 0; padding: 0 var(--jv-pad); border-bottom: 1px solid var(--line); font-size: 13px; line-height: 18px; font-weight: 600; }
+.jv-hl-wrap { white-space: normal; } .jv-hl-pad { padding: var(--space-2) var(--jv-pad); }
+.jv-hl-tall { max-height: 372px; }
+
+.jv-hl-stats { display: flex; flex-wrap: wrap; gap: var(--space-3) var(--space-5); }
+.jv-hl-stat { display: flex; flex-direction: column; min-width: 0; }
+.jv-hl-stat > span { font-size: 12px; color: var(--ink-muted); white-space: nowrap; }
+.jv-hl-stat > b { display: flex; align-items: baseline; flex-wrap: wrap; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.jv-hl-stat > em { font-style: normal; font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.jv-hl-step { display: flex; align-items: center; gap: 2px; } .jv-hl-step b { min-width: 64px; text-align: center; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.jv-hl-step button:disabled { opacity: .35; cursor: not-allowed; }
+.jv-hl-pairs { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px var(--space-3); margin: 0; font-size: 12px; } .jv-hl-pairs > div { display: contents; }
+.jv-hl-pairs dt { color: var(--ink-muted); } .jv-hl-pairs dd { margin: 0; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.jv-hl-pr { display: inline-block; margin-right: 6px; padding: 0 4px; border-radius: 3px; background: var(--accent); color: var(--on-accent); font-size: 10px; line-height: 15px; font-weight: 700; vertical-align: 2px; }
+.jv-hl-ring { display: inline-block; width: 7px; height: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--ink-faint); }
+
+/* Charts */
+.jv-hl-plot { outline: 0; border-radius: var(--jv-r-tiny); } .jv-hl-plot:focus-visible { box-shadow: 0 0 0 2px var(--focus); }
+.jv-hl-need { fill: none; stroke: var(--ink-muted); stroke-width: 1; stroke-dasharray: 3 2; }
+.jv-hl-goaltext { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; fill: var(--ink-muted); }
+.jv-hl-on { fill: var(--ink); } .jv-hl-off { fill: none; stroke: var(--ink-faint); stroke-width: 1; }
+.jv-health-page .jv-legend b { margin-left: -2px; }
+.jv-hl-keyneed { background: none; box-shadow: inset 0 0 0 1px var(--ink-muted); } .jv-hl-keyring { background: none; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--ink-faint); } .jv-hl-keyweek { height: 4px; background: var(--accent); }
+.jv-health-page .jv-key.is-dash { border-top-style: solid; }
+.jv-health-page .jv-split { height: 8px; }
+
+/* One square per day, weeks as columns. */
+.jv-hl-year { position: relative; display: grid; grid-template-columns: 30px repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: auto; gap: 2px; align-items: center; }
+.jv-hl-year__m, .jv-hl-year__d { font-size: 11px; line-height: 14px; color: var(--ink-faint); white-space: nowrap; } .jv-hl-year__m { width: 0; overflow: visible; grid-row: 1; } .jv-hl-year__d { grid-column: 1; }
+.jv-hl-cell { display: block; width: 100%; aspect-ratio: 1; max-height: 20px; padding: 0; border: 0; border-radius: 3px; background: var(--track); }
+.jv-hl-cell.is-on { background: color-mix(in oklab, var(--data-1) calc(var(--v) * 100%), var(--surface)); }
+.jv-hl-cell.is-today { box-shadow: inset 0 0 0 1.5px var(--ink); } .jv-hl-cell.is-selected { box-shadow: inset 0 0 0 2px var(--ink), 0 0 0 1px var(--surface); }
+button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 0; }
+.jv-hl-week { display: block; height: 4px; margin-top: 2px; border-radius: 2px; background: var(--track); } .jv-hl-week.is-met { background: var(--accent); }
+.jv-hl-year__tip { min-width: 0; }
+.jv-hl-side { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-4); align-items: center; } .jv-hl-side .jv-hl-year { max-width: 240px; } .jv-hl-side .jv-hl-stat em { white-space: normal; max-width: 150px; }
+
+/* Tables and rows */
+.jv-health-page .jv-table td b { font-weight: 600; }
+.jv-hl-two { line-height: 16px; } .jv-hl-two b, .jv-hl-two small { display: block; } .jv-hl-two small { font-size: 12px; color: var(--ink-faint); } .jv-health-page .jv-table td.jv-hl-two { height: 44px; }
+.jv-hl-bullet { position: relative; display: inline-block; vertical-align: middle; width: min(120px, 60%); height: 6px; border-radius: 2px; background: var(--track); }
+.jv-hl-bullet i { position: absolute; inset: 0 auto 0 0; border-radius: 2px; background: var(--data-1); } .jv-hl-bullet u { position: absolute; top: -3px; bottom: -3px; width: 1px; background: var(--ink-faint); }
+.jv-hl-x { margin-left: 8px; font-variant-numeric: tabular-nums; }
+.jv-hl-pick { cursor: pointer; } .jv-health-page .jv-table tr[aria-selected="true"] { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.jv-hl-dots { display: inline-flex; gap: 3px; } .jv-hl-dots i { width: 8px; height: 8px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--ink-faint); } .jv-hl-dots i.is-on { background: var(--c); box-shadow: none; }
+.jv-hl-weeks { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.jv-hl-weeks caption { padding-bottom: 4px; text-align: left; color: var(--ink-faint); } .jv-hl-weeks th { font-weight: 400; text-align: left; color: var(--ink-muted); white-space: nowrap; }
+.jv-hl-weeks td, .jv-hl-weeks th { height: 22px; padding: 0 4px 0 0; white-space: nowrap; } .jv-hl-weeks .is-num { text-align: right; } .jv-hl-weeks .is-dim { color: var(--ink-faint); } .jv-hl-weeks td:last-child { padding-right: 0; }
+.jv-hl-rowbtn { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 44px; padding: 6px var(--jv-pad); border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; }
+.jv-hl-rowbtn:hover { background: var(--fill-control); } .jv-hl-rowbtn > span { flex: 1; min-width: 0; display: flex; flex-direction: column; } .jv-hl-rowbtn b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-hl-rowbtn small, .jv-hl-rowbtn em { font-size: 12px; font-style: normal; color: var(--ink-faint); white-space: nowrap; } .jv-hl-rowbtn > svg { flex: none; color: var(--ink-faint); }
+.jv-hl-metric { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-hl-metric:last-child { border-bottom: 0; }
+.jv-hl-thirds { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: 1; } .jv-hl-thirds > div { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; padding: var(--jv-pad); } .jv-hl-thirds > div + div { border-left: 1px solid var(--line); }
+.jv-hl-thirds .jv-chart { margin-top: auto; }
+.jv-hl-bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px var(--space-3); align-items: center; font-size: 12px; } .jv-hl-bars > div { display: contents; }
+.jv-hl-bars span { color: var(--ink-muted); } .jv-hl-bars b { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; } .jv-hl-bars .jv-kpi__bar { display: block; margin: 0; }
+.jv-hl-months { display: flex; flex-wrap: wrap; gap: 4px; } .jv-hl-months .jv-chip { cursor: pointer; }
+.jv-hl-subhead { display: flex; align-items: baseline; gap: var(--space-2); font-weight: 600; }
+.jv-hl-readings { display: flex; flex-direction: column; gap: var(--space-2); max-height: 320px; overflow: auto; margin: 0 calc(var(--jv-pad) * -1); scrollbar-width: thin; } .jv-hl-readings > p, .jv-hl-readings > button { margin: 0 var(--jv-pad); align-self: flex-start; }
+.jv-hl-measure { display: grid; grid-template-columns: minmax(0, 3fr) minmax(220px, 2fr); gap: var(--space-4); } .jv-hl-measure > .jv-scroll { margin: calc(var(--jv-pad) * -1) calc(var(--jv-pad) * -1) calc(var(--jv-pad) * -1) 0; border-left: 1px solid var(--line); }
+
+/* Chart goals: the shared settings form, laid out for a narrow panel. */
+.jv-hl-goals > summary { cursor: pointer; font-size: 12px; color: var(--ink-muted); }
+.jv-health-page .chart-goals { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); } .jv-health-page .chart-goals p { font-size: 12px; color: var(--ink-faint); }
+.jv-health-page .chart-goals > div { display: flex; flex-direction: column; gap: var(--space-2); }
+.jv-health-page .chart-goals label { display: grid; grid-template-columns: minmax(0, 1fr) 88px; align-items: center; gap: 2px var(--space-2); font-size: 12px; font-weight: 500; color: var(--ink-muted); }
+.jv-health-page .chart-goals input { all: unset; box-sizing: border-box; width: 88px; height: var(--size-control-sm); padding: 0 var(--space-2); border-radius: var(--jv-r-control); background: var(--fill-field); border: 1px solid var(--line); color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
+.jv-health-page .chart-goals input:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); } .jv-health-page .chart-goals input[aria-invalid=true] { border-color: var(--critical); }
+.jv-health-page .chart-goals small { grid-column: 1 / -1; color: var(--critical); }
+
+/* Logging and changing an entry */
+.health-capture { flex: none; container-type: inline-size; } .health-capture > .jv-panel__head { padding-right: var(--space-2); }
+.health-capture fieldset { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: var(--space-3); min-width: 0; margin: 0; padding: var(--jv-pad); border: 0; }
+.health-capture fieldset:has([name=exercise]) { grid-template-columns: repeat(3, minmax(0, 1fr)); } .health-capture label { min-width: 0; }
+.health-capture fieldset:has([name=exercise]):not(:has(select)) label:has([name=exercise]) { grid-column: span 2; }
+.health-capture fieldset:has([name=exercise]):not(:has([name=time])) label:has([name=exercise]) { grid-column: 1 / -1; }
+@container (max-width: 770px) { .health-capture fieldset:has([name=exercise]) label:is(:has(select), :has([name=time]), :has([name=exercise])) { grid-column: 1 / -1 !important; } }
+.health-capture :is(input, select).jv-field { display: block; width: 100%; min-width: 0; color: var(--ink); font-size: 13px; outline: 0; color-scheme: inherit; } .health-capture :is(input, select).jv-field:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.health-capture select.jv-field option { background: var(--surface-raised); color: var(--ink); }
+.lift-recent { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; } .lift-recent small { color: var(--ink-muted); font-size: 12px; } .lift-recent .jv-chip { max-width: 100%; cursor: pointer; } .lift-recent .jv-chip:hover { color: var(--ink); background: var(--fill-control); }
+.health-capture fieldset > small { grid-column: 1 / -1; color: var(--ink-faint); font-size: 12px; }
+.health-capture__error { padding: 0 var(--jv-pad) var(--space-2); color: var(--critical); } .health-capture > .jv-panel__foot { min-height: 48px; }
+.health-receipt { align-self: flex-start; flex: none; } .health-receipt > svg { color: var(--positive); }
+
+/* Narrower windows: small panels pair up, then everything stacks. */
+@container (max-width: 1180px) {
+  .jv-hl-panel[data-size=s] { grid-column: span 6; } .jv-hl-panel:is([data-size=m], [data-size=l]) { grid-column: span 12; }
+  .jv-hl-measure { grid-template-columns: minmax(0, 1fr); } .jv-hl-measure > .jv-scroll { margin: 0 calc(var(--jv-pad) * -1) calc(var(--jv-pad) * -1); border-left: 0; border-top: 1px solid var(--line); }
+}
+@container (max-width: 760px) {
+  .jv-hl-panel[data-size=s] { grid-column: span 12; } .jv-hl-thirds { grid-auto-flow: row; } .jv-hl-thirds > div + div { border-left: 0; border-top: 1px solid var(--line); }
+  .jv-hl-year { gap: 1px; } .jv-hl-year__d { font-size: 9px; }
+}

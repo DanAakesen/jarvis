@@ -26,6 +26,10 @@ interface Window {
     onMediaStop:(cb:()=>void)=>()=>void;
     prepareMicrophone:()=>Promise<{id:string;title:string}|null>;
     startVoice:()=>Promise<void>;
+    pcSettings:()=>Promise<PcHostState>;
+    changePcSettings:(patch:{controlPaused?:boolean;chrome?:boolean;wakeWord?:boolean})=>Promise<PcHostState>;
+    onPcState:(callback:(state:PcHostState)=>void)=>()=>void;
+    onPcWake:(callback:(at:string)=>void)=>()=>void;
     stopVoice:()=>Promise<void>;
     voiceFrame:(frame:Record<string,unknown>)=>void;
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
@@ -34,7 +38,7 @@ interface Window {
     onPanelBrowser:(cb:(event:{id:string;openUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
     openWebLink:(url:string)=>Promise<void>;
     downloadAttachment:(id:string,name:string,size:number)=>Promise<boolean>;
-    prepareArtifact:(kind:"html"|"image"|"saved-image"|"attachment",id:string)=>Promise<{url:string;title?:string}>;
+    prepareArtifact:(kind:"html"|"image"|"saved-image"|"attachment",id:string,theme?:{dark:boolean;ink:string;accent:string;surface:string})=>Promise<{url:string;title?:string}>;
     releaseArtifact:(url:string)=>Promise<void>;
     connectWorkspace:(lease:string)=>Promise<void>;
     disconnectWorkspace:(lease:string)=>Promise<void>;
@@ -63,6 +67,10 @@ interface Window {
     getPlacement: () => Promise<Placement>;
     setFullApp: (value: boolean) => Promise<boolean>;
     titleDrag: (phase:"start"|"move"|"end")=>void;
+    reportUnsaved?: (what: string) => void;
+    updateState?: () => Promise<boolean>;
+    applyUpdate?: () => Promise<boolean>;
+    onUpdate?: (cb: (available: boolean) => void) => () => void;
     windowAction: (
       action: "minimize" | "maximize" | "close",
     ) => Promise<boolean>;
@@ -74,6 +82,7 @@ interface Window {
     endDrag: () => void;
     resizeWidget: (size: WidgetSize, active: boolean) => void;
     contextMenu: () => void;
+    dockTo?: (edge: Edge) => void;
     onPlacement: (callback: (placement: Placement) => void) => () => void;
     onDismiss: (callback: () => void) => () => void;
     backgroundAlerts?:(enabled:boolean)=>void;
@@ -83,3 +92,6 @@ interface Window {
     onReveal: (callback: () => void) => () => void;
   };
 }
+
+/** The app as the PC host: what the owner switched, and what is working right now. */
+type PcHostState={controlPaused:boolean;chrome:boolean;wakeWord:boolean;wakeWordModelPath:string|null;installed:boolean;running:boolean;extension:boolean;listening:boolean;connected:boolean};
