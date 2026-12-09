@@ -1,5 +1,8 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
+
+interface Reminders { useDefault?: boolean; minutes?: number[] }
 
 interface Appointment {
   subject: string;
@@ -9,11 +12,17 @@ interface Appointment {
   location?: string;
   description?: string;
   recurrence?: string[];
+  reminders?: Reminders;
+  transparency?: 'busy' | 'free';
+  /** A Jarvis note this event is tied to; null removes the link. */
+  noteId?: string | null;
 }
 
+const noteProperty = 'jarvisNoteId';
 const date = { type: 'string', format: 'date' };
 const instant = { type: 'string', format: 'date-time' };
 const boundary = { anyOf: [date, instant] };
+const calendarId = { type: 'string', pattern: calendarIdPattern };
 const fields = {
   subject: { type: 'string', minLength: 1, maxLength: 500, pattern: '\\S' },
   start: boundary,
@@ -22,8 +31,17 @@ const fields = {
   location: { type: 'string', maxLength: 500 },
   description: { type: 'string', maxLength: 8000 },
   recurrence: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 7, maxLength: 500, pattern: '^(RRULE|RDATE|EXRULE|EXDATE)(;[^:\\r\\n]+)?:[^\\r\\n]+$' } },
+  calendarId,
+  reminders: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      useDefault: { type: 'boolean' },
+      minutes: { type: 'array', maxItems: 5, items: { type: 'integer', minimum: 0, maximum: 40320 } },
+    },
+  },
+  transparency: { enum: ['busy', 'free'] },
 };
-const collection = '/calendars/primary/events';
+const noteId = { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' };
 const params = {
   type: 'object', required: ['id'],
   properties: { id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,1024}$' } },
@@ -33,11 +51,29 @@ const conditionalHeaders = {
   properties: { 'if-match': { type: 'string', pattern: '^"[^"\\r\\n]{1,180}"$' } },
 };
 
+/** What an event says about its reminders, busy/free and linked note, in the shape the routes accept. */
+export function eventExtras(event: Record<string, unknown>): Record<string, unknown> {
+  const reminders = typeof event.reminders === 'object' && event.reminders !== null ? event.reminders as Record<string, unknown> : undefined;
+  const overrides = Array.isArray(reminders?.overrides) ? reminders.overrides as { minutes?: unknown }[] : [];
+  const privateProperties = (event.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private;
+  const note = privateProperties?.[noteProperty];
+  return {
+    transparency: event.transparency === 'transparent' ? 'free' : 'busy',
+    ...(reminders ? { reminders: { useDefault: reminders.useDefault === true, minutes: overrides.map((item) => item.minutes).filter((value): value is number => typeof value === 'number') } } : {}),
+    ...(typeof note === 'string' ? { noteId: note } : {}),
+  };
+}
+
 function eventBody(input: Appointment, defaultTimeZone: string): Record<string, unknown> | undefined {
   const optional = {
     ...(input.location !== undefined ? { location: input.location } : {}),
     ...(input.description !== undefined ? { description: input.description } : {}),
     ...(input.recurrence !== undefined && input.recurrence.length ? { recurrence: input.recurrence } : {}),
+    ...(input.reminders !== undefined ? { reminders: input.reminders.useDefault === true
+      ? { useDefault: true }
+      : { useDefault: false, overrides: (input.reminders.minutes ?? []).map((minutes) => ({ method: 'popup', minutes })) } } : {}),
+    ...(input.transparency !== undefined ? { transparency: input.transparency === 'free' ? 'transparent' : 'opaque' } : {}),
+    ...(input.noteId !== undefined ? { extendedProperties: { private: { [noteProperty]: input.noteId } } } : {}),
   };
   if (input.allDay) {
     if (input.start.length !== 10 || input.end.length !== 10 || input.start >= input.end) return undefined;
@@ -53,6 +89,7 @@ function eventBody(input: Appointment, defaultTimeZone: string): Record<string, 
 }
 
 function mutationError(error: unknown, reply: FastifyReply) {
+  if (error instanceof SeriesRefusal) return reply.code(400).send({ error: error.message });
   if (!(error instanceof GoogleApiError)) throw error;
   const status = error.statusCode;
   if (status === 409 || status === 412) return reply.code(409).send({ error: 'Refresh the calendar to see the current event.' });
@@ -65,16 +102,16 @@ function mutationError(error: unknown, reply: FastifyReply) {
 
 /** Direct owner gestures edit the same Google resource as the conversational Calendar tools. */
 export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiClient, defaultTimeZone: string) {
-  app.post<{ Body: Appointment & { id: string } }>('/calendar/events', {
+  app.post<{ Body: Appointment & { id: string; calendarId?: string } }>('/calendar/events', {
     schema: { body: {
       type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay', 'id'],
-      properties: { ...fields, id: { type: 'string', pattern: '^[a-f0-9]{32}$' } },
+      properties: { ...fields, noteId, id: { type: 'string', pattern: '^[a-f0-9]{32}$' } },
     } },
   }, async (request, reply) => {
     const body = eventBody(request.body, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     try {
-      await google.request('calendar', collection, {
+      await google.request('calendar', eventsPath(request.body.calendarId), {
         method: 'POST', body: { ...body, id: request.body.id }, signal: AbortSignal.timeout(20_000),
       });
       app.nowEventHub.publish({ type: 'refresh' });
@@ -82,9 +119,11 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
     } catch (error) { return mutationError(error, reply); }
   });
 
-  app.patch<{ Params: { id: string }; Body: Appointment }>('/calendar/events/:id', {
+  type Change = Appointment & { calendarId?: string; scope?: 'following' };
+  app.patch<{ Params: { id: string }; Body: Change }>('/calendar/events/:id', {
     schema: { params, headers: conditionalHeaders, body: {
-      type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay'], properties: fields,
+      type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay'],
+      properties: { ...fields, noteId: { anyOf: [noteId, { type: 'null' }] }, scope: { enum: ['following'] } },
     } },
   }, async (request, reply) => {
     const body = eventBody({
@@ -95,10 +134,43 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
       ...(request.body.location !== undefined ? { location: request.body.location } : {}),
       ...(request.body.description !== undefined ? { description: request.body.description } : {}),
       ...(request.body.recurrence !== undefined ? { recurrence: request.body.recurrence } : {}),
+      ...(request.body.reminders !== undefined ? { reminders: request.body.reminders } : {}),
+      ...(request.body.transparency !== undefined ? { transparency: request.body.transparency } : {}),
+      ...(request.body.noteId !== undefined && (request.body.scope !== 'following' || request.body.noteId !== null) ? { noteId: request.body.noteId } : {}),
     }, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
-    if (request.body.recurrence?.length === 0) body.recurrence = [];
+    const collection = eventsPath(request.body.calendarId);
+    const ifMatch = String(request.headers['if-match']);
     try {
+      if (request.body.scope === 'following') {
+        const signal = AbortSignal.timeout(30_000);
+        const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal);
+        const zone = (split.master.start as { timeZone?: unknown } | undefined)?.timeZone;
+        const timeZone = typeof zone === 'string' && zone !== 'UTC' ? zone : defaultTimeZone;
+        if (!request.body.allDay) {
+          body.start = { ...(body.start as object), timeZone };
+          body.end = { ...(body.end as object), timeZone };
+        }
+        const later = request.body.recurrence !== undefined ? request.body.recurrence
+          : laterRecurrence(split.recurrence, split.splitDay, split.remainingCount);
+        if (later.length) body.recurrence = later; else delete body.recurrence;
+        const note = (split.instance.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private?.[noteProperty];
+        for (const [key, value] of Object.entries({
+          location: split.instance.location, description: split.instance.description, reminders: split.instance.reminders,
+          transparency: split.instance.transparency,
+          extendedProperties: typeof note === 'string' ? { private: { [noteProperty]: note } } : undefined,
+        })) if (body[key] === undefined && value !== undefined) body[key] = value;
+        // The new series goes in first under a fixed id: if closing the old one fails, a retry finds it and finishes the job.
+        try {
+          await google.request('calendar', collection, { method: 'POST', body: { ...body, id: split.newId }, signal });
+        } catch (error) {
+          if (!(error instanceof GoogleApiError) || error.statusCode !== 409) throw error;
+        }
+        await endSeries(google, request.body.calendarId ?? 'primary', split, signal);
+        app.nowEventHub.publish({ type: 'refresh' });
+        return reply.code(200).send({ id: split.newId });
+      }
+      if (request.body.recurrence?.length === 0) body.recurrence = [];
       const existing = await google.request('calendar', collection + '/' + request.params.id, { signal: AbortSignal.timeout(20_000) });
       if (request.body.recurrence !== undefined) {
         if (typeof existing.recurringEventId === 'string') {
@@ -117,20 +189,29 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
         body.end = { ...end, timeZone: rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone };
       }
       await google.request('calendar', collection + '/' + request.params.id, {
-        method: 'PATCH', body, ifMatch: String(request.headers['if-match']), signal: AbortSignal.timeout(20_000),
+        method: 'PATCH', body, ifMatch, signal: AbortSignal.timeout(20_000),
       });
       app.nowEventHub.publish({ type: 'refresh' });
       return reply.code(204).send();
     } catch (error) { return mutationError(error, reply); }
   });
 
-  app.delete<{ Params: { id: string } }>('/calendar/events/:id', {
-    schema: { params, headers: conditionalHeaders },
+  app.delete<{ Params: { id: string }; Querystring: { calendarId?: string; scope?: 'following' } }>('/calendar/events/:id', {
+    schema: {
+      params, headers: conditionalHeaders,
+      querystring: { type: 'object', additionalProperties: false, properties: { calendarId, scope: { enum: ['following'] } } },
+    },
   }, async (request, reply) => {
     try {
-      await google.request('calendar', collection + '/' + request.params.id, {
-        method: 'DELETE', ifMatch: String(request.headers['if-match']), signal: AbortSignal.timeout(20_000),
-      });
+      const signal = AbortSignal.timeout(30_000);
+      if (request.query.scope === 'following') {
+        const split = await readSplit(google, request.query.calendarId ?? 'primary', request.params.id, String(request.headers['if-match']), signal);
+        await endSeries(google, request.query.calendarId ?? 'primary', split, signal);
+      } else {
+        await google.request('calendar', eventsPath(request.query.calendarId) + '/' + request.params.id, {
+          method: 'DELETE', ifMatch: String(request.headers['if-match']), signal,
+        });
+      }
       app.nowEventHub.publish({ type: 'refresh' });
       return reply.code(204).send();
     } catch (error) { return mutationError(error, reply); }
