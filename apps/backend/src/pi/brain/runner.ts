@@ -6,7 +6,7 @@ import {
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
 import {
-  backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt,
+  afterHoldReceipt, backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt, isCorrectableHold, outreachRefusalReason, returnedHold,
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
@@ -23,6 +23,7 @@ import { proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import { shouldRedact } from '../../vault/index.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainCommsSend } from './comms.js';
@@ -50,6 +51,31 @@ const diagnosticReadMs = 5_000;
 const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
 
 type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'certainty' | 'confirmation'>;
+
+/** A notice that could not be stored is tried again on later claims, at most this many claims in all, then given up. */
+const MAX_NOTICE_ATTEMPTS = MAX_EVENT_ATTEMPTS + 2;
+type HeldEvent = { readonly event: QueuedEvent; readonly held: { reason: OutreachHoldReason; code?: OutreachRefusalCode } };
+
+/** The one message for a batch of events whose held message PI could not complete (#2263): from their stored source and summary, never PI's draft; a generic push. */
+export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend {
+  const shown = new Map(events.map(event => {
+    const summary = Array.from(event.summary.replace(/\s+/gu, ' ').trim()).slice(0, 300).join('');
+    return [event.id, summary && !shouldRedact(summary) ? summary : `a ${event.source} ${event.kind} event (details withheld)`];
+  }));
+  const listed = events.slice(0, 3).map(({ id }) => shown.get(id)).join('; ') + (events.length > 3 ? ` and ${events.length - 3} more` : '');
+  const [only] = events.length === 1 ? events : [];
+  return {
+    text: only ? `I could not complete my message to you about this ${only.source} item, so please look at it yourself: ${listed}`
+      : `I could not complete my message to you about ${events.length} items, so please look at them yourself: ${listed}`,
+    notificationTitle: 'Please check this yourself',
+    notificationBody: 'Open Chat for details.',
+    evidence: activationEvidence(events).map(({ source, ref, identity, observedAt, verifiedAt, materialHash }) => ({
+      source, ref, identity, label: shown.get(ref ?? '') ?? source, observedAt, verifiedAt, origin: 'event' as const,
+      materialHash: materialHash ?? null,
+    })),
+    followUpIds: [],
+  };
+}
 
 const allConfirmed = (actions: readonly ActionReceiptDetails[]) => actions.every(action => action.certainty === 'confirmed');
 
@@ -327,6 +353,70 @@ export function createBrain(options: BrainOptions) {
     return held ? digestHeldReceipt(held.reason, held.code) : 'digest chose silence';
   }
 
+  /**
+   * Settles a wake's events. Every event a refused call of the wake was about, for a reason PI can correct (#2263), comes back
+   * unless a later sent message cited it; when the last call was refused naming none and nothing was sent, all of them do. The
+   * rest settle as without the hold, and one that came back held and is now passed over settles quiet with its hold on record.
+   * Out of tries, the server tells the owner once.
+   */
+  async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, finalMessageSent = false) {
+    const decision = digestResult(outcome, finalMessageSent);
+    const held = finalMessageSent ? undefined : heldOutreach(outcome);
+    const correctable = held && isCorrectableHold(held.reason) ? held : undefined;
+    const told = new Set(outcome.run.sent.flatMap(message => message.eventRefs ?? []));
+    const spoke = outcome.run.sent.length > 0 || finalMessageSent;
+    const unnamed = correctable && !spoke && !outcome.run.heldEventIds?.length ? correctable : undefined;
+    const returning = events.flatMap((event): HeldEvent[] => {
+      const code = outcome.run.heldEvents?.[event.id];
+      const hold = isDigestChange(event) || told.has(event.id) ? undefined : unnamed ?? (code && { reason: outreachRefusalReason(code), code });
+      return hold ? [{ event, held: hold }] : [];
+    });
+    const outreach = correctable ? backgroundOutreachReceipt(spoke ? 'sent' : 'quiet') : outreachResult(outcome, finalMessageSent);
+    const passedOver = outreach === backgroundOutreachReceipt('quiet') || (outreach === backgroundOutreachReceipt('sent') && !finalMessageSent);
+    const ending = (event: QueuedEvent, earlier = passedOver && !told.has(event.id) && returnedHold(event.heldOutreach)) =>
+      isDigestChange(event) ? decision : earlier ? afterHoldReceipt('quiet_after_hold', earlier) : outreach;
+    await queue.settle(events.filter(event => !returning.some(item => item.event === event))
+      .map(event => ({ id: event.id, outcome: ending(event), batchId: runId })), at);
+    const again = returning.filter(({ event }) => event.attempts < MAX_EVENT_ATTEMPTS);
+    const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
+    for (const { event, held: hold } of again) await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', hold.reason, hold.code));
+    if (again.length > 0) {
+      wake(retryAt);
+      log('info', { reason: 'held_outreach_returned', events: again.length, ...(again[0]?.held.code ? { holdCode: again[0].held.code } : {}) });
+    }
+    await tellOwnerHeld(returning.filter(({ event }) => event.attempts >= MAX_EVENT_ATTEMPTS), at);
+  }
+
+  /**
+   * The server's one notice for a batch, by the ordinary outreach path: stored with PI's other messages (so "Already told" shows it),
+   * under the daily limit and repeat check. A repeat counts as told, the daily limit settles them held by it, any other failure retries.
+   */
+  async function tellOwnerHeld(all: readonly HeldEvent[], at: Date) {
+    // An X watch match the owner did not choose to have pushed is never pushed by the server either: it settles with its hold.
+    const quietX = all.filter(({ event }) => event.source === 'x' && event.detail.delivery !== 'push');
+    if (quietX.length) await queue.settle(quietX.map(({ event, held }) => ({ id: event.id, outcome: backgroundOutreachReceipt('held', held.reason, held.code) })), at);
+    const items = all.filter(item => !quietX.includes(item));
+    const events = items.map(({ event }) => event);
+    if (!events[0]) return;
+    let refusal: string | undefined;
+    try {
+      await options.comms.send(heldEventNotice(events), { runId: events[0].id, sent: [], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+    } catch (error) {
+      refusal = error instanceof BrainCommsRefusal ? error.reason : 'failed';
+    }
+    log(refusal ? 'warn' : 'info', { reason: refusal ? 'held_notice_failed' : 'held_notice_sent', events: events.length });
+    const retryAt = new Date(at.getTime() + RETRY_MS);
+    for (const { event, held } of items) {
+      if (refusal === undefined || refusal === 'duplicate') await queue.settle([{ id: event.id, outcome: afterHoldReceipt('held_notice_sent', held) }], at);
+      else if (refusal === 'daily_limit') await queue.settle([{ id: event.id, outcome: backgroundOutreachReceipt('held', 'message_limit', 'daily_limit') }], at);
+      else await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', held.reason, held.code));
+    }
+    if (refusal && refusal !== 'duplicate' && refusal !== 'daily_limit') wake(retryAt);
+  }
+
+  /** A claimed event past its tries that came back held (only a correctable hold comes back) is still owed the server's notice. */
+  const owedNotice = (event: QueuedEvent) => event.attempts > MAX_EVENT_ATTEMPTS && event.attempts <= MAX_NOTICE_ATTEMPTS ? returnedHold(event.heldOutreach) : undefined;
+
   function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
     if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
     const held = heldOutreach(outcome);
@@ -375,17 +465,21 @@ export function createBrain(options: BrainOptions) {
         : await queue.claim(at, room, LEASE_MS);
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
+    const owed: HeldEvent[] = [];
     for (const entry of [...digest, ...waiting]) {
       const contextOnly = waiting.includes(entry) ? contextOnlyReason(entry) : undefined;
+      const held = owedNotice(entry);
       if (contextOnly) rejected.push({ id: entry.id, outcome: contextOnly });
-      else if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
-      } else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+      } else if (held) owed.push({ event: entry, held });
+      else if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+      else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
     if (rejected.length) await queue.settle(rejected, at);
+    await tellOwnerHeld(owed, at);
     return survivors;
   }
 
@@ -680,13 +774,16 @@ export function createBrain(options: BrainOptions) {
     const heldDigestIds: string[] = [];
     const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
+    const owed: HeldEvent[] = [];
     for (const event of claimed) {
       const contextOnly = contextOnlyReason(event);
+      const held = owedNotice(event);
       if (contextOnly) settled.push({ id: event.id, outcome: contextOnly });
-      else if (event.attempts > MAX_EVENT_ATTEMPTS) settled.push({ id: event.id, outcome: 'gave up after retries' });
       else if (eventSourceSwitches(event).some((source) => !settings.sources[source])) {
         settled.push({ id: event.id, outcome: 'source disabled', reopenable: true });
       }
+      else if (held) owed.push({ event, held });
+      else if (event.attempts > MAX_EVENT_ATTEMPTS) settled.push({ id: event.id, outcome: 'gave up after retries' });
       else if (event.receivedAt.getTime() - event.occurredAt.getTime() > defaultMaxAgeMs) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
@@ -711,6 +808,7 @@ export function createBrain(options: BrainOptions) {
       wake(retryAt);
     }
     if (settled.length > 0) await queue.settle(settled, current);
+    await tellOwnerHeld(owed, current);
     if (survivors.length === 0 && !extraNow) return result('filtered', claimed.length);
 
     let extra: WatchContext = { sections: [], lines: [], due: [] };
@@ -805,11 +903,7 @@ export function createBrain(options: BrainOptions) {
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
-      const decision = digestResult(outcome);
-      const outreach = outreachResult(outcome);
-      await queue.settle(survivors.map(event => ({
-        id: event.id, outcome: isDigestChange(event) ? decision : outreach, batchId: runId,
-      })), at);
+      await settleWake(survivors, outcome, runId, at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
       const retryAt = new Date(at.getTime() + attempts * 5 * 60_000);
@@ -964,11 +1058,7 @@ export function createBrain(options: BrainOptions) {
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {
       if (outcome.ok) {
-        const decision = digestResult(outcome, morningMessageSent);
-        const outreach = outreachResult(outcome, morningMessageSent);
-        await queue.settle(folded.map((event) => ({
-          id: event.id, outcome: isDigestChange(event) ? decision : outreach, batchId: claim.run.id,
-        })), at);
+        await settleWake(folded, outcome, claim.run.id, at, morningMessageSent);
       } else {
         const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
         await queue.retryLater(folded.map(({ id }) => id), retryAt);

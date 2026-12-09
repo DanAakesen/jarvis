@@ -50,7 +50,7 @@ and when this file no longer matches the registry.
 | 8 | `health_show` | 498 | 498 | 1065 |
 | 9 | `health_saved_food` | 489 | 489 | 686 |
 | 10 | `health_nutrition_history` | 447 | 447 | 686 |
-| 11 | `message_dan` | 441 | 441 | 831 |
+| 11 | `message_dan` | 441 | 441 | 847 |
 | 12 | `health_query` | 391 | 391 | 1182 |
 | 13 | `health_food` | 340 | 340 | 542 |
 | 14 | `proactive_preferences` | 340 | 340 | 431 |

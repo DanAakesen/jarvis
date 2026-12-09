@@ -49,7 +49,7 @@ function stateOf(record: EventPriorityRecord): DecisionState {
   if (record.processedAt === null) return 'waiting';
   if (record.outcome === PRIORITY_FLOOR_OUTCOME) return 'closed_below_floor';
   if (record.collapsedInto !== null || record.outcome?.startsWith(COLLAPSED_OUTCOME_PREFIX)) return 'collapsed';
-  return record.outcome?.startsWith('background_outreach:') || record.outcome?.startsWith('digest ')
+  return ['background_outreach:', 'digest ', 'quiet_after_hold:', 'held_notice_sent:'].some(prefix => record.outcome?.startsWith(prefix))
     ? 'handled' : 'closed_other';
 }
 
