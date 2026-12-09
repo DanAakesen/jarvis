@@ -1592,7 +1592,7 @@ try {
     },
     google: async () => {
       if (!googleApiClient) return { status: 'down', details: { configured: false } };
-      // Jarvis holds calendar.events only; calendarList needs a broader scope and always 403s (L125).
+      // Jarvis holds calendar.events only; this probe stays on it. The calendar list needs a separate scope (see /calendar/calendars).
       await googleApiClient.request('calendar', '/calendars/primary/events?maxResults=1&singleEvents=true', {
         signal: AbortSignal.timeout(5_000),
       });

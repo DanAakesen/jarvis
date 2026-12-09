@@ -25,6 +25,14 @@ The iPhone shared layer follows the `jarvis-design` skill ([#2287](https://githu
 - **Tokens.** Five themes (Orange by default, Red, Teal, Blue, Custom), each in dark and light, live in `JarvisCore/Theme/JarvisDesignTokens.swift`. The stored Appearance accent picks the theme: a built-in primary maps to its theme and drops the old cyan secondary; any other primary is Custom. Geist and Geist Mono are bundled under the SIL Open Font License.
 - **Navigation.** The drawer is gone. A bottom bar holds Home, Chat, up to two pins and More; More is a wheel of the other pages with Settings behind its gear. Page actions move from the header into a floating bar at the bottom, so nothing to press sits at the top.
 - **The old look is removed from the shared layer.** Glass, the neural network background, navy and amber no longer render on iPhone; the old API names stay so existing screens compile, and screens are redesigned in later sessions.
+### 2026-12-09 · Calendar routes read several calendars; the proactive reader and PI tools stay on primary ([#2291](https://github.com/DanAakesen/jarvis/issues/2291))
+
+The backend gains `GET /calendar/calendars`, optional `calendarIds` and `q` on reading events, optional `calendarId` on every event route, `reminders`, `transparency` and a note link on create and edit, and "this and later" for a repeating event ([contract](ios/integration-contract.md#calendar)).
+
+- **Nothing passed means `primary`.** The installed app, the proactive calendar reader and the PI calendar tools are unchanged; the last two stay on `primary` until a follow-up moves them.
+- **Needs consent is a state, not an error.** A 403 from the calendar list means the stored sign-in predates `calendar.calendarlist.readonly`; the route answers `200 { status: "needs_consent" }` so the app can say so. The owner re-runs `infra/setup-google.ps1` once. The old "calendarList always 403s" comment is gone.
+- **Read-only comes from Google.** An event's `readOnly` is the access role Google reports on its calendar (`reader`, `freeBusyReader`); writes to such calendars are left to Google to refuse. Events do not move between calendars.
+- **Splitting a series** creates the new series first under a fixed id, then closes the old one, so a failed second step is repaired by repeating the call. Series with guests are refused rather than risking invitations. Google stores a deleted occurrence as a cancelled exception event, not a date on the master, so the split reads the series' exceptions with `showDeleted` and carries each later cancelled one as an `EXDATE` on the new series; a later occurrence that was moved or edited makes the split refuse with 400, since it would otherwise lose that change. The new series keeps only the listed fields (colour, visibility and conference data are not carried over).
 
 ### 2026-12-09 · The desktop app takes over the PC bridge
 
