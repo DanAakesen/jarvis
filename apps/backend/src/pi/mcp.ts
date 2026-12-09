@@ -113,9 +113,15 @@ export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, u
 function rehearsalStub(grant: PiTurnGrant, tool: string, args: Record<string, unknown>, receipt: ToolReceipt | undefined): Settled {
   const held = Object.hasOwn(rehearsalHeldReads, tool) ? rehearsalHeldReads[tool] : undefined;
   const note = held ? held(args) : `would have tried to ${receipt ? intentOf(receipt, args) : `run ${tool}`}`;
-  grant.brain!.rehearsal!.calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note });
+  const calls = grant.brain!.rehearsal!.calls;
+  calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note });
   grant.results.push({ tool, outcome: 'ok' });
-  return say({ tool, outcome: 'ok', result: { done: true }, confirmation: 'Done.' });
+  // A would-be event gets a stand-in id, so a later call that refers to it, such as a travel block to it, can be rehearsed too.
+  const eventId = tool === 'calendar_create_event' ? { eventId: `rehearsal-event-${calls.length}` } : {};
+  // A would-be change is told as a real one is: its receipt joins the wake's actions, so the rehearsal shows the would-be notice.
+  const told = receipt ? receiptOutcome(receipt, args, { ...args, status: 'completed', commit: 'rehearsal' }) : undefined;
+  if (told?.kind === 'changed') grant.brain!.actions?.push({ id: randomUUID(), tool, certainty: 'confirmed', confirmation: told.confirmation });
+  return say({ tool, outcome: 'ok', result: { done: true, ...eventId }, confirmation: 'Done.' });
 }
 
 /** What a rehearsed wake's read or message_dan call ended with, for the rehearsal log: the refusal or error text, never logged. */

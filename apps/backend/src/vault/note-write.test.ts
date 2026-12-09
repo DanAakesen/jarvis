@@ -435,15 +435,20 @@ describe('natural-language Vault export intent', () => {
     expect(vault.files.get('Personal/Task inbox.md')).toContain('- [ ] Call the clinic');
   });
 
-  it('refuses a freeform background task when no stored owner request is supplied', async () => {
-    const { call, write } = await fixture();
-    const wakeRequest = {
-      ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': 'unattributed-wake' },
-    } as unknown as FastifyRequest;
+  it('lets a wake add its own task once, without an owner request or a reminder time, and only as a new task', async () => {
+    const { call, write, vault } = await fixture();
+    const wake = (run: string) => ({ ...request, jarvisPi: 'wake', headers: { 'x-jarvis-brain': run } }) as unknown as FastifyRequest;
+    const task = { text: 'Pay the invented invoice', due: '2026-11-30' };
 
-    await expect(call('vault_task_create', { text: 'Record a personal detail from an email.' }, wakeRequest))
-      .rejects.toThrow(/needs a stored owner request/u);
-    expect(write).not.toHaveBeenCalled();
+    await expect(call('vault_task_create', { ...task, time: '09:00', remindAtDue: true }, wake('first-wake')))
+      .rejects.toThrow('A background task cannot set an exact-time reminder. Nothing was written.');
+    await expect(call('vault_task_create', task, wake('first-wake')))
+      .resolves.toMatchObject({ text: 'Pay the invented invoice', path: 'Personal/Task inbox.md', commit: expect.any(String), confirmation: 'Added task: Pay the invented invoice.' });
+    // A later wake with the same wording finds the first task, whatever note it writes.
+    await expect(call('vault_task_create', { ...task, notes: 'Reworded note from a later mail.' }, wake('later-wake')))
+      .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Pay the invented invoice.' });
+    expect(write).toHaveBeenCalledOnce();
+    expect(vault.files.get('Personal/Task inbox.md')?.match(/Pay the invented invoice/gu)).toHaveLength(1);
   });
 });
 
@@ -510,6 +515,8 @@ describe('vault_search straight after vault_write', () => {
     await expect(callTool(module, 'vault_write', {
       path: 'General/Memory.md', append: 'Wake capture.', reason: 'background summary', automaticCapture: false,
     }, wakeRequest)).rejects.toThrow('Background wakes cannot export notes to the Vault');
+    await expect(callTool(module, 'vault_delete', { path: 'General/Memory.md' }, wakeRequest))
+      .rejects.toThrow('A background check never deletes notes from Dan’s Vault. Nothing was deleted.');
     await expect(call('vault_read', { path: 'PI/Log/old.md' })).rejects.toThrow('dedicated route');
     await expect(call('vault_read', { path: 'PI/Notes/Personal/owner.md' })).resolves.toMatchObject({
       content: '# Owner authored\n\nThis nested owner note is not a managed PI document.',

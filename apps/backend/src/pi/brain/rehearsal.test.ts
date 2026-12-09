@@ -275,6 +275,43 @@ describe('PI rehearsal', () => {
     expect(run.rehearsal).toBeUndefined();
   });
 
+  it('shows a would-be calendar entry, the travel to it and a would-be task with their full arguments, the travel referring to a stand-in event id', async () => {
+    const door = createDoor();
+    const run: PiBrainRun = { runId: 'rehearsed', sent: [], wrote: [], looked: [], actions: [], evidence: [deployEvidence], rehearsal: { calls: [], messages: [] } };
+    const grant = door.registry.open({
+      ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, activation: await door.activation(), signal: new AbortController().signal,
+    });
+    await door.tool('find_tools', { turn: grant.turn, query: 'probe calendar_create_event calendar_add_travel_buffer vault_task_create' });
+    await door.tool('find_tools', { turn: grant.turn, query: 'message dan' });
+    const stay = { subject: 'Invented stay', startDate: '2026-11-17', endDate: '2026-11-19', location: 'Invented place', description: 'From the confirmation mail in thread invented-1.' };
+    const created = await door.tool('call_tool', { turn: grant.turn, name: 'calendar_create_event', arguments: stay });
+    expect(created).toMatchObject({ outcome: 'ok', result: { done: true, eventId: expect.stringMatching(/^rehearsal-event-\d+$/u) } });
+    const travel = {
+      toEventId: created.result.eventId, summary: 'Travel to Invented stay (30-minute estimate)',
+      startDateTime: '2026-11-17T14:30:00+01:00', endDateTime: '2026-11-17T15:00:00+01:00',
+    };
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'calendar_add_travel_buffer', arguments: travel })).toMatchObject({ outcome: 'ok' });
+    const task = { text: 'Pay the invented invoice', due: '2026-11-30', notes: 'From the mail in thread invented-2.' };
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'vault_task_create', arguments: task })).toMatchObject({ outcome: 'ok' });
+    expect(door.calls).toEqual([]);
+    expect(run.rehearsal?.calls.map(({ tool, arguments: args, handling }) => [tool, args, handling])).toEqual([
+      ['calendar_create_event', stay, 'stubbed'],
+      ['calendar_add_travel_buffer', travel, 'stubbed'],
+      ['vault_task_create', task, 'stubbed'],
+    ]);
+    // The would-be calendar changes are told as real ones are: in the wake's one message, recorded as covering them, so the end of
+    // the wake does not tell them again.
+    expect(run.actions?.map(({ confirmation }) => confirmation)).toEqual([
+      'I added "Invented stay" to your calendar.', 'I added "Travel to Invented stay (30-minute estimate)" to your calendar.',
+    ]);
+    const told = await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) });
+    expect(told).toMatchObject({ outcome: 'ok' });
+    expect(run.rehearsal?.messages.map(({ text }) => text)).toEqual([
+      'The deploy failed.\n\nI made these changes on my own during a background check:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (30-minute estimate)" to your calendar.',
+    ]);
+    expect(run.sent[0]?.actionIds).toEqual(run.actions?.map(({ id }) => id));
+  });
+
   it('holds the real brain while a rehearsal runs, and only answers on loopback without forwarding headers', async () => {
     let rehearsing = true;
     const ticks: string[] = [];
@@ -315,14 +352,19 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 
 /**
  * The real PI MCP door with the real message_dan and situation tools, over in-memory Chat, push, receipts and situation store, and
- * invented probes under the names of a read, a write, a paid read and a PC read.
+ * invented probes under the names of a read, a write, a paid read, a PC read, two calendar writes and a task write.
  */
 function createDoor() {
   const calls: string[] = [];
-  const probes: JarvisTool[] = ['list_projects', 'create_issue', 'search_x', 'pc_clipboard_read'].map((name) => ({
+  const probes: JarvisTool[] = ['list_projects', 'create_issue', 'search_x', 'pc_clipboard_read', 'calendar_create_event', 'calendar_add_travel_buffer', 'vault_task_create'].map((name) => ({
     name, description: `Probe ${name}. Keyword: probe.`,
     ...(name === 'search_x' ? { execution: { defaultEffect: 'read' as const } } : {}),
     inputSchema: { type: 'object', properties: { title: { type: 'string' }, query: { type: 'string' } }, additionalProperties: false },
+    ...(name.startsWith('calendar_') ? { receipt: {
+      intent: () => 'add to your calendar',
+      changed: (result: Record<string, unknown>, input: Record<string, unknown>) =>
+        result.status === 'completed' ? `I added "${String(input.subject ?? input.summary)}" to your calendar.` : undefined,
+    } } : {}),
     execute: async () => { calls.push(name); return { ok: true }; },
   }));
   const proactive = createMemoryProactiveStore(doorConfig.auth.ownerObjectId);

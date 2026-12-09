@@ -204,15 +204,53 @@ describe('repeating a write', () => {
     });
   });
 
-  it('keeps explicitly supplied guests on a wake-created event without sending Google updates', async () => {
-    const { call, calls } = tools();
-    expect(await call('calendar_create_event', {
-      subject: 'Confirmed appointment', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:30:00+01:00',
-      attendees: ['guest@example.com'],
-    }, null, '00000000-0000-4000-8000-000000000702')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
-    expect(calls.find(item => item.method === 'POST')).toMatchObject({
-      sendUpdates: 'none', body: { attendees: [{ email: 'guest@example.com' }] },
-    });
+  it('lets a wake create a guest-free event once, without Google updates, and refuses guests or a same-titled event at that time', async () => {
+    const wake = '00000000-0000-4000-8000-000000000702';
+    const stay = { subject: 'Invented stay', startDate: '2026-11-26', endDate: '2026-11-28', location: 'Invented place' };
+    const { call, calls } = tools({ normalizeCalendarWrite: (body) => ({ id: 'created-stay', ...body }) });
+    const guest = (input: Json) => ({ ...input, attendees: ['guest@example.com'] });
+    expect(await call('calendar_create_event', guest(stay), null, wake))
+      .toEqual({ outcome: 'refused', result: { refused: 'Background calendar changes cannot change guests or send invitations.' } });
+    expect(writes(calls)).toHaveLength(0);
+
+    expect(await call('calendar_create_event', stay, null, wake))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed', eventId: 'created-stay' } });
+    expect(writes(calls)).toEqual([expect.objectContaining({ method: 'POST', sendUpdates: 'none', body: { summary: 'Invented stay', start: { date: '2026-11-26' }, end: { date: '2026-11-28' }, location: 'Invented place' } })]);
+    // A later wake finds the entry, whatever form it was saved in, and adds nothing.
+    expect(await call('calendar_create_event', { ...stay, subject: ' invented STAY ', location: 'Elsewhere' }, null, '00000000-0000-4000-8000-000000000705'))
+      .toEqual({ outcome: 'refused', result: { refused: 'An event with this title is already on the calendar at that time. Nothing was created.' } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('keys a wake entry to its mail thread, so a reworded or later entry from the same thread is never added, even after a deletion', async () => {
+    const { call, calls, events } = tools({ normalizeCalendarWrite: (body) => ({ id: 'thread-stay', ...body }) });
+    const stay = { subject: 'Invented stay', startDate: '2026-12-20', endDate: '2026-12-22', mailThreadId: 'thread1a' };
+    expect(await call('calendar_create_event', stay, null, '00000000-0000-4000-8000-000000000707')).toMatchObject({ outcome: 'ok' });
+    expect(writes(calls)[0]?.body).toMatchObject({ extendedProperties: { private: { jarvisMailThread: 'thread1a' } } });
+    // Google returns a deleted event for the thread key, but without its properties.
+    events[0]!.status = 'cancelled';
+    delete events[0]!.extendedProperties;
+    expect(await call('calendar_create_event', { ...stay, subject: 'Reworded stay', startDate: '2026-12-21' }, null, '00000000-0000-4000-8000-000000000708'))
+      .toEqual({ outcome: 'refused', result: { refused: 'Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.' } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('never sends mail, deletes, moves or batch-creates for Dan in a wake, and leaves the owner path as it was', async () => {
+    const { call, calls } = tools({ events: [event('planning', 'Planning', '10:00', '11:00', { etag: '"v1"' })] });
+    const wake = '00000000-0000-4000-8000-000000000709';
+    const refusals = await Promise.all([
+      call('mail_send', { to: ['someone@example.com'], subject: 'Invented', body: 'Invented.' }, null, wake),
+      call('calendar_delete_event', { eventId: 'planning' }, null, wake),
+      call('calendar_move_event', { eventId: 'planning', startDateTime: '2026-11-23T12:00:00+01:00', endDateTime: '2026-11-23T13:00:00+01:00' }, null, wake),
+      call('mail_delete_draft', { draftId: 'draft-1' }, null, wake),
+      call('calendar_create_events', { events: [
+        { subject: 'One', startDate: '2026-12-01', endDate: '2026-12-02' }, { subject: 'Two', startDate: '2026-12-03', endDate: '2026-12-04' },
+      ] }, null, wake),
+    ]);
+    expect(refusals.map(({ outcome }) => outcome)).toEqual(Array(5).fill('refused'));
+    expect(calls).toEqual([]);
+    expect(await call('mail_send', { to: ['someone@example.com'], subject: 'Invented', body: 'Invented.' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
   });
 
   it('tries again when Google refused the first attempt before changing anything', async () => {
@@ -391,6 +429,15 @@ describe('travel calendar buffers', () => {
       { eventId: 'busy', summary: 'Board review', start: '2026-11-23T09:30:00.000Z', end: '2026-11-23T10:30:00.000Z' },
     ] } });
     expect(writes(calls)).toEqual([]);
+  });
+
+  it('does not count the all-day stay a leg leads to as being in its way', async () => {
+    const stay = { id: 'stay', summary: 'Invented stay', start: { date: '2026-11-23' }, end: { date: '2026-11-25' }, etag: '"stay-v1"' };
+    const { call } = tools({ events: [stay] });
+    expect(await call('calendar_add_travel_buffer', {
+      toEventId: 'stay', summary: 'Travel to Invented stay (30-minute estimate)',
+      startDateTime: '2026-11-23T13:30:00Z', endDateTime: '2026-11-23T14:00:00Z',
+    }, null, '00000000-0000-4000-8000-000000000706')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
   });
 });
 describe('recurring calendar events', () => {

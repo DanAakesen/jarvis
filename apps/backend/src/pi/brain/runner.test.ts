@@ -28,7 +28,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, eventWakeScope, mailCalendarCheck } from './wake.js';
+import { MAX_WAKE_EVENTS, actionRule, eventWakeScope, mailCalendarCheck } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
@@ -1041,6 +1041,25 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
+  it('puts what a 07:00 look added into its check-in: one message and one push that cover the receipts', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push(
+        { id: 'action-stay', tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'I added the event "Invented stay" to your calendar.' },
+        { id: 'action-travel', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'I added the travel block "Travel to Invented stay" to your calendar.' },
+      );
+      return { text: JSON.stringify({ title: 'Stay added', message: 'Good morning, Dan.' }) };
+    } });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'Good morning, Dan.\n\nI made these changes on my own during a background check:\n• I added the event "Invented stay" to your calendar.\n• I added the travel block "Travel to Invented stay" to your calendar.',
+    ]);
+    expect(t.pushes).toHaveLength(1);
+    // The lock screen shows the check-in's own words, not what was added.
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence).toMatchObject({ notificationBody: 'Good morning, Dan.' });
+    expect((await t.proactive.runs.latest())?.status).toBe('done');
+  });
+
   it('fails the morning sweep when PI returns no message', async () => {
     const t = setup({ decide: async () => ({ text: '' }) });
     await t.ready;
@@ -1777,7 +1796,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(look.gateway.wakes[0]!.body).not.toContain(eventWakeScope);
   });
 
-  it('carries Coming up in mail, its comparison and what Dan was already told in an event wake and a scheduled look alike', async () => {
+  it('carries Coming up in mail, its comparison, the action rule and what Dan was already told in an event wake and a scheduled look alike', async () => {
     const google: GoogleApiClient = {
       async request(api, path) {
         if (api === 'calendar') return { items: [] };
@@ -1799,6 +1818,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     for (const { body } of t.gateway.wakes) {
       expect(body).toContain('Coming up in mail (source data');
       expect(body).toContain(mailCalendarCheck);
+      expect(body).toContain(actionRule);
       expect(body).toContain('Already told (what PI sent Dan in the last 3 days, newest first, for deduplication only)');
       expect(body).toContain('Invented earlier message');
     }

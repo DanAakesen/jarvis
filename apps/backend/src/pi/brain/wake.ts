@@ -43,10 +43,17 @@ const morningCheckInInstructions = [
 ].join(' ');
 
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
-export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and at what this wake already shows (watches, calendar, tasks, priorities, Coming up in mail). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its related records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. The 07:00 and 18:00 looks do the general review. Run independent lookups together in one step. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up. When an event confirms a dated commitment and you say nothing now, use watch_create with nextLook shortly before the date.';
+export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and what this wake already shows (watches, calendar, tasks, priorities, mail). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. Run independent lookups together. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up.';
 
-/** Follows the server-built Coming up in mail section in every wake, event or scheduled; the event-wake scope does not limit it. */
-export const mailCalendarCheck = 'In every wake, events or not: compare Coming up in mail with the calendar for those days. A confirmed commitment or stay there that the calendar does not show is always worth telling Dan once, with the mail as evidence (at the 07:00 look, in the check-in). Read its thread with mail_search first, and skip it if Already told covers it.';
+/** Follows the server-built Coming up in mail section when both the mail and the calendar were read: case 1 of the action rule, in detail. */
+export const mailCalendarCheck = 'Compare Coming up in mail with the calendar for those days. For a confirmation there that the calendar shows in no form, read its thread with mail_search and add it as the mail states (place, all-day or timed, the mail in the description, its mailThreadId). When Dan’s home (from his records) and the place are known, add travel with the eventId it returned: there, ending at the arrival the mail implies (check-in or start), and back, starting at its end (check-out or end). Use a time a ticket or booking states, else a realistic door-to-door estimate for that distance, by the way he travels if a record says so, else by car, with estimate in the title; never the routine’s 30-minute default for a trip to another town. If home or the place is unknown, add the entry alone and tell Dan why the travel is missing. If the mail lacks what a correct entry needs, tell Dan what is missing.';
+
+/**
+ * In every wake, event or scheduled; the event-wake scope does not limit it. It replaces the event wake's old watch for a silent
+ * confirmation: a confirmation is now acted on or told. The server refuses calendar guests, a second event from the same mail thread
+ * or with the same title at that time, adds a task once per wording, and tells Dan what was added (the action receipts).
+ */
+export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s own booking or appointment the calendar shows in no form: calendar_create_event, then calendar_add_travel_buffer there and back (stated time, else door-to-door estimate titled so, not the 30-minute default); home or place unknown: no travel, say why. A task for Dan no open task covers: vault_task_create. Offer, quote, request, open invitation, reminder to book, others’ booking, cancellation, past date or doubt: change nothing; tell Dan in a line if Already told lacks it. The server reports additions.';
 
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
@@ -131,6 +138,7 @@ export function formatWake(input: WakeInput): string {
   }
   if (events.length > 0 && input.activationType !== 'scheduled') lines.push('', eventWakeScope);
   for (const section of input.sections ?? []) lines.push('', section);
+  lines.push('', actionRule);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
   if (input.feedback) {

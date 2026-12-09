@@ -18,7 +18,7 @@ import type { PiBackgroundSlotStatus } from '../activation-slots.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
 import type { PiStore } from '../store.js';
-import type { PiRehearsalLog } from '../turns.js';
+import type { PiBrainRun, PiRehearsalLog } from '../turns.js';
 import type { BrainComms, BrainCommsSend } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { createBrain, heldEventNotice, type BrainOptions, type BrainTick } from './runner.js';
@@ -209,8 +209,11 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   };
   const tickMessages: BrainCommsSend[] = [];
   const comms = {
-    async send(message: BrainCommsSend) {
+    async send(message: BrainCommsSend, run: PiBrainRun) {
       tickMessages.push(message);
+      // Recorded as sent, as the real sender does, so the receipts a message covers are not told again at the end of the wake.
+      run.sent.push({ title: message.notificationTitle ?? null, text: message.text, messageId: 'rehearsal',
+        ...(message.actionIds?.length ? { actionIds: [...message.actionIds] } : {}) });
       return { messageId: 'rehearsal', sessionId: 'rehearsal', delivery: 'disabled' as const };
     },
   } satisfies BrainComms;
