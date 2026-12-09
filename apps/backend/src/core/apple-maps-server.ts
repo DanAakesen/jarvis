@@ -70,14 +70,23 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
 
   async function call(path: string, headers: Record<string, string>, signal: AbortSignal): Promise<{ status: number; body: Json }> {
     let response: Response;
+    let raw: string;
     try {
+      // The timeout covers reading the body too, so a stalled body is a failure, not an empty answer.
       response = await fetcher(base + path, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(callTimeoutMs)]) });
+      raw = await response.text();
     } catch {
       if (signal.aborted) throw new ToolFailure('The Apple Maps lookup was cancelled.');
       throw new ToolFailure('Apple Maps on the server did not answer in time. Try again shortly.');
     }
-    const body = await response.json().catch(() => ({})) as Json;
-    return { status: response.status, body: body && typeof body === 'object' ? body : {} };
+    // Only a success body is read; an error is judged by its status alone.
+    if (!response.ok) return { status: response.status, body: {} };
+    let body: unknown;
+    try { body = JSON.parse(raw); } catch { body = undefined; }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new ToolFailure('Apple Maps on the server could not answer. Try again shortly.');
+    }
+    return { status: response.status, body: body as Json };
   }
 
   async function mint(signal: AbortSignal): Promise<string> {
@@ -87,7 +96,9 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
       .setIssuer(config.teamId).setIssuedAt(issuedAt).setExpirationTime(issuedAt + 3600)
       .sign(key);
     const { status, body } = await call('/v1/token', { authorization: `Bearer ${assertion}` }, signal);
-    const accessToken = text(body.accessToken);
+    // The access token is a JWT: kept whole, only checked to be a sane bearer value.
+    const accessToken = typeof body.accessToken === 'string' && /^[A-Za-z0-9._~+/=-]{1,8192}$/u.test(body.accessToken)
+      ? body.accessToken : undefined;
     const lifetime = finite(body.expiresInSeconds);
     if (status === 429) throw new ToolFailure('Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.');
     if (status !== 200 || !accessToken || !lifetime) {

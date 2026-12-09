@@ -22,8 +22,9 @@ describe('Apple Maps Server API client', () => {
 
   it('exchanges the signed key for an access token once and plans a route that arrives on time', async () => {
     let clock = Date.parse('2027-03-01T07:00:00Z');
+    const access = `eyJ.${'a'.repeat(600)}.sig`; // longer than any display-text bound
     const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith('/v1/token')
-      ? json(200, { accessToken: 'access-1', expiresInSeconds: 1800 }) : json(200, directions));
+      ? json(200, { accessToken: access, expiresInSeconds: 1800 }) : json(200, directions));
     const maps = await createAppleMapsServer(config, fetcher, () => clock);
     const request = { origin: 'Invented Hotel', destination: 'Invented Office', arriveBy: '2027-03-01T09:00:00+01:00', bufferMinutes: 10 };
     const found = await maps.route(request, AbortSignal.timeout(1000));
@@ -37,7 +38,7 @@ describe('Apple Maps Server API client', () => {
       .map(part => JSON.parse(Buffer.from(part, 'base64url').toString()) as Record<string, unknown>);
     expect(header).toEqual({ alg: 'ES256', kid: 'KEY1234567', typ: 'JWT' });
     expect(claims).toMatchObject({ iss: 'TEAM123456', scope: 'server_api' });
-    expect(fetcher.mock.calls[1]![1]!.headers).toEqual({ authorization: 'Bearer access-1' });
+    expect(fetcher.mock.calls[1]![1]!.headers).toEqual({ authorization: `Bearer ${access}` });
     expect(Object.fromEntries(urls[1]!.searchParams)).toEqual({
       origin: 'Invented Hotel', destination: 'Invented Office', transportType: 'Automobile', arrivalDate: '2027-03-01T08:00:00Z',
     });
@@ -57,5 +58,13 @@ describe('Apple Maps Server API client', () => {
     await expect(limited.search('Invented Museum', AbortSignal.timeout(1000))).rejects.toThrow(new ToolFailure('Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.'));
     const silent = await createAppleMapsServer(config, async () => { throw new DOMException('timed out', 'TimeoutError'); });
     await expect(silent.search('Invented Museum', AbortSignal.timeout(1000))).rejects.toThrow('did not answer in time');
+    // A 200 whose body breaks off or is not JSON is a failure, never "no matches".
+    const token = json(200, { accessToken: 'access-1', expiresInSeconds: 1800 });
+    const stalled = new Response(new ReadableStream({ start(controller) { controller.error(new DOMException('timed out', 'TimeoutError')); } }), { status: 200 });
+    const cutOff = await createAppleMapsServer(config, vi.fn<typeof fetch>().mockResolvedValueOnce(token).mockResolvedValueOnce(stalled));
+    await expect(cutOff.search('Invented Museum', AbortSignal.timeout(1000))).rejects.toThrow('did not answer in time');
+    const garbled = await createAppleMapsServer(config, vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json(200, { accessToken: 'access-1', expiresInSeconds: 1800 })).mockResolvedValueOnce(new Response('<html>', { status: 200 })));
+    await expect(garbled.search('Invented Museum', AbortSignal.timeout(1000))).rejects.toThrow('Apple Maps on the server could not answer. Try again shortly.');
   });
 });
