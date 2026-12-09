@@ -1,4 +1,5 @@
 import { nextSlotAfter } from '../../time.js';
+import { returnedHold } from '../event-queue.js';
 import { compareEventsForClaim, isOwnerEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
@@ -145,7 +146,8 @@ function shouldClose(
   now: Date,
   unsaved: ReadonlySet<string>,
 ): boolean {
-  return effective < policy.floorScore && closeBlock(event, policy, now, unsaved) === undefined;
+  // An event given back with a held message (#2263) waits for its next try; neither the floor nor decay closes it in between.
+  return effective < policy.floorScore && !returnedHold(event.heldOutreach) && closeBlock(event, policy, now, unsaved) === undefined;
 }
 
 /**
@@ -194,7 +196,7 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
     let count = lead!.collapsedCount ?? 0;
     let folding = 0;
     for (const member of rest) {
-      if (!restsOnStoredModelScore(member, unsaved)) continue;
+      if (!restsOnStoredModelScore(member, unsaved) || returnedHold(member.heldOutreach)) continue;
       const weight = 1 + (member.collapsedCount ?? 0);
       count += weight;
       folding += 1;

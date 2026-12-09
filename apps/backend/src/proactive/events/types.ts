@@ -171,6 +171,8 @@ export interface QueuedEvent {
   collapsedCount?: number | undefined;
   /** Set on rows that were already waiting when scoring began: they are scored but never closed or folded away. */
   priorityProtected?: boolean | undefined;
+  /** The receipt of the wake that held a message about this event and gave it back to wait (`returnedHold` reads it). */
+  heldOutreach?: string | undefined;
 }
 
 export interface ProactiveEventSink {

@@ -1,16 +1,29 @@
 export const maxPriorityPolicyLength = 4_000;
 export const minPriorityPolicyLength = 20;
 
-/** Owner-editable text that says what matters, plus the numbers the code applies. The owner's priorities live only in this text. */
-export const DEFAULT_PRIORITY_POLICY_TEXT = [
+const defaultRules = [
   'What matters to the owner, most important first.',
   '1. Things that just happened come first. A mail, a calendar change or a reminder from the last hours beats anything older.',
   '2. Anything that concerns the owner directly, such as their mail, calendar and reminders, matters more than automated activity.',
   '3. P0 items in the Vault matter. A change to the P0 note, or to a note marked critical, should reach the owner the same day.',
   '4. Things in the past lose priority. An event whose subject has already happened is rarely worth a message.',
   '5. Very little from GitHub matters. Pushes, workflow runs and routine repository activity score low. A failed deployment, or an event that carries a high importance marker, is the exception.',
-  'Everything else scores low unless the track record shows that the owner found similar events useful.',
+] as const;
+const defaultClosing = 'Everything else scores low unless the track record shows that the owner found similar events useful.';
+
+/** Owner-editable text that says what matters, plus the numbers the code applies. The owner's priorities live only in this text. */
+export const DEFAULT_PRIORITY_POLICY_TEXT = [
+  ...defaultRules,
+  '6. A mail that confirms or changes something dated in the coming days, such as a booking, reservation, appointment, travel, or a payment or cancellation deadline, scores at least 60, also when the sender is automated.',
+  defaultClosing,
 ].join('\n');
+
+/**
+ * Earlier built-in defaults, word for word. A stored policy whose text is still one of them was never edited by the owner, so
+ * reading it stores the current default as a new version (#2263); a policy the owner edited is never touched.
+ */
+const previousDefaultTexts: readonly string[] = [[...defaultRules, defaultClosing].join('\n')];
+export const isPreviousDefaultPolicyText = (text: string): boolean => previousDefaultTexts.includes(text);
 
 /**
  * Every whole-number setting in one table: its policy column, its range and its default. Validation, parsing, the
@@ -133,7 +146,10 @@ export function parsePriorityPolicyPatch(value: unknown, extraKeys: readonly str
 
 /** Append-only: every change is a new version and old versions stay readable, so decisions can be traced. */
 export interface PriorityPolicyStore {
-  /** The current version. The first read stores the built-in default as version 1. */
+  /**
+   * The current version. The first read stores the built-in default as version 1, and a read of an unedited earlier default
+   * stores the current default as the next version.
+   */
   current(): Promise<PriorityPolicy>;
   at(version: number): Promise<PriorityPolicy | undefined>;
   /** Stores a new version when the patch changes anything. A stale `expectedVersion` is refused. */
@@ -147,7 +163,14 @@ export function createMemoryPriorityPolicyStore(): PriorityPolicyStore {
     return versions.at(-1)!;
   };
   return {
-    async current() { return { ...seed(new Date()) }; },
+    async current() {
+      const now = new Date();
+      const current = seed(now);
+      if (isPreviousDefaultPolicyText(current.text)) {
+        versions.push({ ...current, text: DEFAULT_PRIORITY_POLICY_TEXT, version: current.version + 1, updatedAt: now });
+      }
+      return { ...versions.at(-1)! };
+    },
     async at(version) {
       seed(new Date());
       const found = versions.find((entry) => entry.version === version);
