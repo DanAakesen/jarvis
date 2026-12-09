@@ -348,8 +348,15 @@ export function createBrain(options: BrainOptions) {
     return { reason: outreachHeld ?? 'delivery_error', ...(holdCode ? { code: holdCode } : {}) };
   }
 
+  /**
+   * The wake told the owner something: a message of its own, or the receipt of what it changed. A stored action receipt is sent
+   * on a run of its own, so it is not in `run.sent`; a wake that acted must not be recorded as silence.
+   */
+  const reachedOwner = (outcome: PiBrainRunResult, finalMessageSent = false) =>
+    outcome.run.sent.length > 0 || (outcome.run.actions?.length ?? 0) > 0 || finalMessageSent;
+
   function digestResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
-    if (outcome.run.sent.length || finalMessageSent) return 'digest sent outreach';
+    if (reachedOwner(outcome, finalMessageSent)) return 'digest sent outreach';
     const held = heldOutreach(outcome);
     return held ? digestHeldReceipt(held.reason, held.code) : 'digest chose silence';
   }
@@ -365,7 +372,7 @@ export function createBrain(options: BrainOptions) {
     const held = finalMessageSent ? undefined : heldOutreach(outcome);
     const correctable = held && isCorrectableHold(held.reason) ? held : undefined;
     const told = new Set(outcome.run.sent.flatMap(message => message.eventRefs ?? []));
-    const spoke = outcome.run.sent.length > 0 || finalMessageSent;
+    const spoke = reachedOwner(outcome, finalMessageSent);
     const unnamed = correctable && !spoke && !outcome.run.heldEventIds?.length ? correctable : undefined;
     const returning = events.flatMap((event): HeldEvent[] => {
       const code = outcome.run.heldEvents?.[event.id];
@@ -419,7 +426,7 @@ export function createBrain(options: BrainOptions) {
   const owedNotice = (event: QueuedEvent) => event.attempts > MAX_EVENT_ATTEMPTS && event.attempts <= MAX_NOTICE_ATTEMPTS ? returnedHold(event.heldOutreach) : undefined;
 
   function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
-    if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
+    if (reachedOwner(outcome, finalMessageSent)) return backgroundOutreachReceipt('sent');
     const held = heldOutreach(outcome);
     if (held) return backgroundOutreachReceipt('held', held.reason, held.code);
     return backgroundOutreachReceipt('quiet');
@@ -427,7 +434,7 @@ export function createBrain(options: BrainOptions) {
 
   /** The refusal code of an outreach this wake held, for the run's log line. */
   function holdLogFields(outcome: PiBrainRunResult, finalMessageSent = false): LogFields {
-    const held = outcome.run.sent.length > 0 || finalMessageSent ? undefined : heldOutreach(outcome);
+    const held = reachedOwner(outcome, finalMessageSent) ? undefined : heldOutreach(outcome);
     return held?.code ? { holdCode: held.code } : {};
   }
 

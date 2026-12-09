@@ -18,6 +18,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The Proactive page drops one bad element instead of failing the list, and a receipt counts as outreach
+
+[#2271](https://github.com/DanAakesen/jarvis/issues/2271): the Proactive page showed "Invalid server response" and a retry that changed nothing, and "Chose silence" for a wake that had changed the calendar and told the owner. Decisions: (1) the Findings, Recent checks and Inbox lists decode element by element; an element that does not decode or fails its checks is left out and the rest is shown, a bad evidence entry no longer hides its finding, and the Inbox no longer rejects a file name that merely contains two dots. Settings keep their exact checks, because writes depend on them. (2) A retry under a list error clears the error first, so the reload is visible. (3) `reachedOwner` in `pi/brain/runner.ts` records a wake as `sent` when it sent a message, made a durable action or delivered the final message. An action receipt is stored in Chat through the receipt queue, not through the run's `sent` list, so it was recorded as `background_outreach:quiet`. Not proven from code: which response made the page fail. The raw `GET /proactive/settings`, `/proactive/items?state=open` and `/proactive/runs?limit=10` bodies, with content removed, would settle it.
+
 ### 2026-12-09 · Missing travel is a gap of its own, in every wake kind
 
 [#2269](https://github.com/DanAakesen/jarvis/issues/2269): with a confirmed stay in another town already in the calendar, no travel blocks and home on record, an event wake added travel, but a scheduled look and a manual look said "the booking matches the calendar, I made no changes". The cause: the rule and `mailCalendarCheck` tied travel to the entry PI had just created, and the look's calendar section did not show which entries already had PI's travel.

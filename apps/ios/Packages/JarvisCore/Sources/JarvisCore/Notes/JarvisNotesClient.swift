@@ -35,13 +35,13 @@ public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
     public var isValid: Bool {
         id.range(of: "^[0-9a-f]{8,32}$", options: .regularExpression) != nil &&
             path.hasPrefix("Inbox/") && path.hasSuffix(".md") && path.count <= 180 &&
-            !path.contains("..") && title.count <= 120 && excerpt.count <= 280 &&
+            !path.split(separator: "/").contains("..") && title.count <= 120 && excerpt.count <= 280 &&
             (date.map { $0.range(of: "^\\d{4}-\\d{2}-\\d{2}$", options: .regularExpression) != nil } ?? true)
     }
 }
 
 private struct InboxItemsEnvelope: Decodable {
-    let items: [JarvisInboxItem]
+    let items: JarvisLossyArray<JarvisInboxItem>
     let truncated: Bool
 }
 
@@ -349,11 +349,11 @@ public final class JarvisNotesClient: Sendable {
             idempotent: true
         )
         guard response.body.count <= 512 * 1024,
-              let envelope = try? JSONDecoder().decode(InboxItemsEnvelope.self, from: response.body),
-              envelope.items.count <= 200, envelope.items.allSatisfy(\.isValid) else {
+              let envelope = try? JSONDecoder().decode(InboxItemsEnvelope.self, from: response.body) else {
             throw JarvisNotesClientError.invalidResponse
         }
-        return envelope.items
+        // One note that does not fit the app's checks is left out; it does not hide the rest of the Inbox.
+        return Array(envelope.items.elements.filter(\.isValid).prefix(200))
     }
 
     private static func parseTree(_ body: Data) throws -> VaultNoteTree {

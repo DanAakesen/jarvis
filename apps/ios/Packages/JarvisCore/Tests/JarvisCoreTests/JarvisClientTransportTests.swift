@@ -138,6 +138,22 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
     }
 
+    func testInboxItemsKeepTheListWhenOneItemIsMalformedOrHasDotsInItsName() async throws {
+        let body: [String: Any] = [
+            "items": [
+                ["id": "11111111", "path": "Inbox/Thinking about it... later.md", "title": "Thinking...",
+                 "excerpt": "", "closed": false],
+                ["id": "not-hex", "path": "Inbox/Bad.md", "title": "Bad", "excerpt": "", "closed": false],
+                ["id": "33333333", "title": "No path", "excerpt": "", "closed": false],
+            ],
+            "truncated": false,
+        ]
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: body))])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let items = try await notes.inboxItems()
+        XCTAssertEqual(items.map(\.id), ["11111111"])
+    }
+
     func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {
         let data = Data(#"{"localDate":"2026-05-02","kcal":{"restingKcal":1950,"activeKcal":null,"deficitKcal":0,"remainingKcal":null}}"#.utf8)
         let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: data)

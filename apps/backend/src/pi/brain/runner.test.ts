@@ -413,6 +413,20 @@ describe('autonomous durable action receipts', () => {
     expect(t.pushes).toHaveLength(1);
   });
 
+  it('records a wake that changed something and told the owner by receipt as sent, not as silence', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, decide: async ({ run }) => {
+      const action = receiptFor(72, 71, { runId: run.runId, confirmation: 'Updated the 10:00 meeting title.' });
+      await receipts.record(action);
+      run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(910));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(await t.queue.lastOutreach()).toEqual({ at: t.now(), outcome: 'sent' });
+  });
+
   it('withholds sensitive confirmation details from Chat and queued push content', async () => {
     const secret = 'ghp_' + 'A'.repeat(36);
     const t = setup({ decide: async ({ run }) => {
