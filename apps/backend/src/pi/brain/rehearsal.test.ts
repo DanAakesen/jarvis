@@ -286,28 +286,33 @@ describe('PI rehearsal', () => {
     const stay = { subject: 'Invented stay', startDate: '2026-11-17', endDate: '2026-11-19', location: 'Invented place', description: 'From the confirmation mail in thread invented-1.' };
     const created = await door.tool('call_tool', { turn: grant.turn, name: 'calendar_create_event', arguments: stay });
     expect(created).toMatchObject({ outcome: 'ok', result: { done: true, eventId: expect.stringMatching(/^rehearsal-event-\d+$/u) } });
-    const travel = {
-      toEventId: created.result.eventId, summary: 'Travel to Invented stay (30-minute estimate)',
+    // A block the server refuses in a wake, here one with an unknown end, is refused in the rehearsal too, not stubbed (#2267).
+    const placeholder = {
+      toEventId: created.result.eventId, summary: 'Travel to Invented stay (30-minute placeholder)', from: 'origin unknown',
       startDateTime: '2026-11-17T14:30:00+01:00', endDateTime: '2026-11-17T15:00:00+01:00',
     };
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'calendar_add_travel_buffer', arguments: placeholder }))
+      .toMatchObject({ outcome: 'refused', result: { refused: 'Name both ends.' } });
+    const travel = { ...placeholder, summary: 'Travel to Invented stay (estimate)', from: 'Invented Home Town', startDateTime: '2026-11-17T13:00:00+01:00' };
     expect(await door.tool('call_tool', { turn: grant.turn, name: 'calendar_add_travel_buffer', arguments: travel })).toMatchObject({ outcome: 'ok' });
     const task = { text: 'Pay the invented invoice', due: '2026-11-30', notes: 'From the mail in thread invented-2.' };
     expect(await door.tool('call_tool', { turn: grant.turn, name: 'vault_task_create', arguments: task })).toMatchObject({ outcome: 'ok' });
     expect(door.calls).toEqual([]);
     expect(run.rehearsal?.calls.map(({ tool, arguments: args, handling }) => [tool, args, handling])).toEqual([
       ['calendar_create_event', stay, 'stubbed'],
+      ['calendar_add_travel_buffer', placeholder, 'ran'],
       ['calendar_add_travel_buffer', travel, 'stubbed'],
       ['vault_task_create', task, 'stubbed'],
     ]);
     // The would-be calendar changes are told as real ones are: in the wake's one message, recorded as covering them, so the end of
     // the wake does not tell them again.
     expect(run.actions?.map(({ confirmation }) => confirmation)).toEqual([
-      'I added "Invented stay" to your calendar.', 'I added "Travel to Invented stay (30-minute estimate)" to your calendar.',
+      'I added "Invented stay" to your calendar.', 'I added "Travel to Invented stay (estimate)" to your calendar.',
     ]);
     const told = await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) });
     expect(told).toMatchObject({ outcome: 'ok' });
     expect(run.rehearsal?.messages.map(({ text }) => text)).toEqual([
-      'The deploy failed.\n\nI made these changes on my own during a background check:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (30-minute estimate)" to your calendar.',
+      'The deploy failed.\n\nI made these changes on my own during a background check:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (estimate)" to your calendar.',
     ]);
     expect(run.sent[0]?.actionIds).toEqual(run.actions?.map(({ id }) => id));
   });
@@ -365,6 +370,7 @@ function createDoor() {
       changed: (result: Record<string, unknown>, input: Record<string, unknown>) =>
         result.status === 'completed' ? `I added "${String(input.subject ?? input.summary)}" to your calendar.` : undefined,
     } } : {}),
+    ...(name === 'calendar_add_travel_buffer' ? { wakeRefusal: (input: Record<string, unknown>) => /unknown/u.test(String(input.from)) ? 'Name both ends.' : undefined } : {}),
     execute: async () => { calls.push(name); return { ok: true }; },
   }));
   const proactive = createMemoryProactiveStore(doorConfig.auth.ownerObjectId);

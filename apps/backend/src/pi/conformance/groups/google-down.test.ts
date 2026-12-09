@@ -36,7 +36,9 @@ describe('the google tools with Google down', () => {
       const guestFree = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'attendees'));
       const wakeArgs = name === 'calendar_update_event' || name === 'calendar_create_event' ? guestFree(args)
         : name === 'calendar_create_events' ? { ...args, events: (args.events as Record<string, unknown>[]).map(guestFree) }
-          : args;
+          // A wake's travel block names both ends, or it is refused before any Google call.
+          : name === 'calendar_add_travel_buffer' ? { ...args, from: 'Office', to: 'Clinic' }
+            : args;
       return tools.get(name)!.execute(wakeArgs, wake, new AbortController().signal);
     };
     if (variant.warm) await run('calendar_today_agenda');
