@@ -313,6 +313,12 @@ export class WorkspaceCommandBroker {
     return { lookupId, ...receipt };
   }
 
+  /** Whether an iPhone that runs Apple Maps lookups is connected; the nearby and nearest capabilities are checked at dispatch. */
+  hasAppleMapsPhone(ownerId: string): boolean {
+    return [...this.connections.get(ownerId)?.values() ?? []]
+      .some((connection) => connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true);
+  }
+
   async currentLocation(ownerId: string, signal: AbortSignal): Promise<CurrentLocationReceipt> {
     const commandId = randomUUID();
     let fix: CurrentLocationReceipt | undefined;

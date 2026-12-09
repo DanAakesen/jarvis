@@ -1,6 +1,8 @@
 import { isNowSseEvent } from '@jarvis/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
+import type { AppleMapsServer } from '../core/apple-maps-server.js';
+import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
@@ -17,7 +19,7 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
-function setup(channel: 'chat' | 'voice' = 'chat') {
+function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsServer) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
   const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
@@ -29,6 +31,7 @@ function setup(channel: 'chat' | 'voice' = 'chat') {
     conversationStore: store,
     toolCallStore: { record: async () => {} },
     piAuth: auth,
+    ...(appleMapsServer ? { appleMapsServer } : {}),
   });
   apps.push(app);
   let id = 0;
@@ -107,8 +110,11 @@ describe('show_in_chat through the PI door', () => {
 });
 
 describe('Apple Maps through the shared PI door', () => {
+  // The server is configured but never asked: every lookup here needs the iPhone, so the device path is unchanged.
+  const unusedServer: AppleMapsServer = { route: () => { throw new Error('server called'); }, search: () => { throw new Error('server called'); } };
+
   it.each(['chat', 'voice'] as const)('shows the phone lookup in %s and returns only the receipt', async channel => {
-    const { app, registry, tool, saveVoiceWindow } = setup(channel);
+    const { app, registry, tool, saveVoiceWindow } = setup(channel, unusedServer);
     const owner = config.auth.ownerObjectId;
     const activation = { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1,
       stateHash: null, policyRevision: '1', staleSources: 0, disabledSources: [] } as const;
@@ -147,7 +153,7 @@ describe('Apple Maps through the shared PI door', () => {
       sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true, appleMapsNearby: true },
     })).statusCode).toBe(204);
     const result = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: query });
-    expect(result).toMatchObject({ outcome: 'ok', result: { matches: 2, nearbyRadiusMeters: 10_000, spoken: channel === 'voice' } });
+    expect(result).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 2, nearbyRadiusMeters: 10_000, spoken: channel === 'voice' } });
     expect(commands[0]).toMatchObject({ ...query, commandId: expect.any(String), operation: 'apple-maps', target: 'phone',
       ...(channel === 'voice' ? { speakResult: true } : {}) });
     expect(result.result.lookupId).toBe(commands[0]!.commandId);
@@ -211,5 +217,37 @@ describe('Apple Maps through the shared PI door', () => {
     const unverified = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Missing Evidence', nearby: 'name' } });
     expect(unverified).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('did not verify') } });
     expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+
+  const route = {
+    from: { name: 'Invented Hotel' }, to: { name: 'Invented Office', latitude: 55.1, longitude: 12.2 },
+    mode: 'driving' as const, distanceMeters: 18_400, durationSeconds: 1_440,
+  };
+  const mapsUrl = 'https://maps.apple.com/directions?source=Invented+Hotel&destination=55.1%2C12.2&mode=driving';
+
+  it('answers a route between two given places on the server when no iPhone is connected', async () => {
+    const server = { route: vi.fn<AppleMapsServer['route']>().mockResolvedValue({ route, mapsUrl }), search: vi.fn<AppleMapsServer['search']>() };
+    const { app, registry, tool } = setup('chat', server);
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
+    const called = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
+    expect(called).toMatchObject({ outcome: 'ok', result: { source: 'server', matches: 1, route, mapsUrl },
+      confirmation: `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: ${mapsUrl}` });
+    expect(server.route).toHaveBeenCalledWith({ origin: 'Invented Hotel', destination: 'Invented Office' }, expect.any(AbortSignal));
+    expect(app.chatBlocks.take('7')).toEqual([]);
+
+    const nearby = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Bakery', nearby: 'name' } });
+    expect(nearby).toMatchObject({ outcome: 'refused', result: { refused: deviceOnlyRefusal } });
+    const here = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office' } });
+    expect(here).toMatchObject({ outcome: 'refused', result: { refused: deviceOnlyRefusal } });
+    expect(server.search).not.toHaveBeenCalled();
+  });
+
+  it("keeps today's iPhone-only refusal when no Apple Maps key is configured", async () => {
+    const { registry, tool } = setup('chat');
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
+    const called = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
+    expect(called).toMatchObject({ outcome: 'refused', result: { refused: 'No phone workspace is connected. Connected devices: none.' } });
   });
 });
