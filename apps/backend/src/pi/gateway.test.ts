@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import { defaultAwayModeState } from '../core/away-mode.js';
@@ -616,6 +617,39 @@ describe('PI gateway', () => {
     turnFirst.setSituation('NEWER SITUATION');
     expect(await turnFirst.gateway.warm(new AbortController().signal)).toMatchObject({ alreadyWarm: false });
     expect(inputs(turnFirst.calls)[1]).toContain('NEWER SITUATION');
+  });
+
+  it('hands Chat and Voice their live turn reference on the first line, where the instructions say it is, after a warm-up too', async () => {
+    const instructions = readFileSync(new URL('../../../../agents/pi/instructions.md', import.meta.url), 'utf8');
+    expect(instructions).toContain('Each message from Dan starts with one line: `[Turn jt-... | local time]`.');
+    expect(instructions).toContain('Only the first line of a message counts');
+    const live: boolean[] = [];
+    const answer = (text: string) => (call: Call) => { live.push(registry.resolve(turnOf(call)) !== undefined); return sse(delta(text), completed(1, 0, 1)); };
+    const { gateway, calls, registry, setSituation } = setup([() => sse(delta('ready'), completed(1, 0, 1)), answer('Sunny'), answer('Sunny')]);
+    await gateway.warm(new AbortController().signal);
+    // New situation: the turn carries the whole context between its turn line and Dan's words.
+    setSituation('SITUATION BLOCK');
+    const replies: ConversationAgentChunk[] = [];
+    for (const channel of ['chat', 'voice'] as const) {
+      for await (const chunk of gateway.stream({
+        messageId: '42', sessionId: '7', text: 'Weather tomorrow?', channel, proactiveContext: 'PI told Dan about the calendar.',
+      }, 'Bearer x', new AbortController().signal)) replies.push(chunk);
+    }
+    expect(replies).toEqual(['Sunny', 'Sunny']);
+    const [warmup, ...turns] = calls.filter(call => call.url.includes('/responses'))
+      .map(call => (call.body!.input as Array<{ content: string }>)[0]!.content.split('\n'));
+    // A cancelled warm-up stays in the owner's conversation right before Dan's next message: it has no turn line, and says so first.
+    expect(warmup![0]).toBe('[Session start | 2026-11-15 17:00 Europe/Copenhagen]');
+    expect(warmup!.slice(0, 2).join('\n')).toContain('Each message from Dan starts with its own [Turn jt-... | local time] line.');
+    expect(warmup!.some(line => line.startsWith('[Turn '))).toBe(false);
+    expect(turns).toHaveLength(2);
+    for (const lines of turns) {
+      expect(lines[0]).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]$/u);
+      expect(lines.filter(line => line.startsWith('[Turn ')).length).toBe(1);
+      expect(lines.at(-1)).toBe('Weather tomorrow?');
+    }
+    expect(turns[0]).toContain('SITUATION BLOCK');
+    expect(live).toEqual([true, true]);
   });
 
   it('never lets a warm-up and a chat turn overlap on the one conversation, whichever starts first', async () => {

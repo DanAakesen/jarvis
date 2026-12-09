@@ -18,6 +18,15 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The warm-up and the tools say where PI's turn reference is
+
+[#2273](https://github.com/DanAakesen/jarvis/issues/2273): from 9 December PI in Chat answered every tool request by saying its turn reference was missing or in the wrong position, in every client, while wakes used tools. No commit changed what a Chat turn sends: from the last good turn to the fix, `prompt.ts`, `context.ts`, `core/conversation.ts`, the Chat branch of `gateway.ts`, the instruction seed and the `find_tools`/`call_tool` descriptions are unchanged. Wakes and the Deploy smoke run in fresh conversations; Chat and Voice share one owner conversation, so a wrong belief written there repeats.
+
+- **Warm-up shape.** The warm-up is a user message in that owner conversation, and a cancelled one is left unanswered right before Dan's next message. It started with the persona and situation context and put its own `[Session start | local time]` line after them, so the following `[Turn …]` line was no longer the first line of the text the model read. `formatWarmup` now puts its marker first, says it is not from Dan and carries no turn reference, says that each message from Dan starts with its own `[Turn jt-... | local time]` line, and puts the context after that.
+- **Tools say it too.** The live instructions are Foundry's and the repo cannot check them. `find_tools`, `call_tool` and the `turn` schema error now say the reference is the jt- value of the `[Turn jt-... | local time]` line that opens the latest message, also when context and notes follow that line. Those descriptions are listed with every request. The server check of the reference is unchanged.
+- **Recovery.** A conversation that already holds PI's refusals is ended once by deleting the owner's `dbo.pi_conversation` row ([runbook](runbook.md#triage)).
+- **Not changed.** The turn format, wake text and wake rules, and the instruction seed. The seed's line that a wake "starts with `[Brain wake ...]`" does not match the wake text, where the `[Turn …]` line comes first. Wakes use tools, the live text is Foundry's, and editing the seed changes nothing.
+
 ### 2026-12-09 · Missing travel is a gap of its own, in every wake kind
 
 [#2269](https://github.com/DanAakesen/jarvis/issues/2269): with a confirmed stay in another town already in the calendar, no travel blocks and home on record, an event wake added travel, but a scheduled look and a manual look said "the booking matches the calendar, I made no changes". The cause: the rule and `mailCalendarCheck` tied travel to the entry PI had just created, and the look's calendar section did not show which entries already had PI's travel.
