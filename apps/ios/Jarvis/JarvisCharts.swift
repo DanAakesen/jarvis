@@ -347,19 +347,22 @@ struct JarvisHeatmap: View {
     var cellHeight: CGFloat = 16
     @Environment(\.jarvisDesign) private var design
 
+    /// The row-label column; labels scale down rather than wrap or widen the page.
+    private static let labelWidth: CGFloat = 30
+
     var body: some View {
         let palette = design.palette
-        Grid(horizontalSpacing: 2, verticalSpacing: 2) {
+        let hasLabels = !rowLabels.isEmpty
+        VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                GridRow {
-                    if !rowLabels.isEmpty {
+                HStack(spacing: 2) {
+                    if hasLabels {
                         Text(rowIndex < rowLabels.count ? rowLabels[rowIndex] : "")
                             .font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkFaint)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .frame(width: 30, alignment: .leading)
+                            .minimumScaleFactor(0.7)
+                            .frame(width: Self.labelWidth, alignment: .leading)
                             .padding(.trailing, 4)
-                            .gridColumnAlignment(.leading)
                     }
                     ForEach(Array(row.enumerated()), id: \.offset) { _, value in
                         cell(value)
@@ -367,12 +370,17 @@ struct JarvisHeatmap: View {
                 }
             }
             if !columnLabels.isEmpty {
-                GridRow {
-                    if !rowLabels.isEmpty { Color.clear.gridCellUnsizedAxes([.horizontal, .vertical]) }
+                HStack(spacing: 2) {
+                    if hasLabels { Color.clear.frame(width: Self.labelWidth).padding(.trailing, 4) }
                     ForEach(Array(columnLabels.enumerated()), id: \.offset) { _, label in
-                        Text(label).font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkFaint)
-                            .fixedSize()
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // Each label starts at its column and may run into the next, empty, one.
+                        Color.clear
+                            .frame(maxWidth: .infinity, minHeight: 14)
+                            .overlay(alignment: .leading) {
+                                Text(label).font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkFaint)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
                     }
                 }
             }

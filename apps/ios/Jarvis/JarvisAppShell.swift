@@ -705,7 +705,7 @@ struct JarvisSearchBar: View {
             .accessibilityIdentifier("search.close")
         }
         .padding(.leading, 4)
-        .padding(.trailing, 2)
+        .padding(.trailing, 8)
         .frame(height: JarvisShellMetrics.floatingBarHeight + 6)
         .background { JarvisFloatingBarChrome() }
         .onAppear { if focusesOnAppear { isFocused = true } }
