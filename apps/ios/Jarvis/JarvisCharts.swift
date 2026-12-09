@@ -133,8 +133,21 @@ struct JarvisTimeSeries: View {
     var height: CGFloat = 140
     @Environment(\.jarvisDesign) private var design
 
+    /// The y range fits the readings and the goal with a little room, not zero: a weight of 82 kg reads as a line,
+    /// not a flat bar at the top of an empty chart.
+    private var domain: ClosedRange<Double> {
+        var values: [Double] = []
+        for point in points { if let value = point.value { values.append(value) } }
+        for point in comparison { if let value = point.value { values.append(value) } }
+        if let goal { values.append(goal) }
+        guard let low = values.min(), let high = values.max() else { return 0...1 }
+        let room = max((high - low) * 0.15, abs(high) * 0.01, 0.5)
+        return (low - room)...(high + room)
+    }
+
     var body: some View {
         let palette = design.palette
+        let range = domain
         Chart {
             ForEach(comparison) { point in
                 if let value = point.value, let date = point.date {
@@ -145,7 +158,7 @@ struct JarvisTimeSeries: View {
             }
             ForEach(points) { point in
                 if let value = point.value, let date = point.date {
-                    AreaMark(x: .value("Date", date), y: .value("Value", value))
+                    AreaMark(x: .value("Date", date), yStart: .value("Base", range.lowerBound), yEnd: .value("Value", value))
                         .foregroundStyle(LinearGradient(colors: [palette.data1.opacity(0.24 * design.gradient), palette.data1.opacity(0)],
                                                         startPoint: .top, endPoint: .bottom))
                     LineMark(x: .value("Date", date), y: .value("Value", value), series: .value("Series", "current"))
@@ -159,8 +172,9 @@ struct JarvisTimeSeries: View {
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
         }
+        .chartYScale(domain: range)
         .chartYAxis {
-            AxisMarks(position: .leading) { _ in
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { _ in
                 AxisGridLine().foregroundStyle(palette.grid)
                 AxisValueLabel().font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkFaint)
             }

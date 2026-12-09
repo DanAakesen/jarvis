@@ -45,7 +45,6 @@ struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisHeaderSlot) private var slot
     @Environment(\.jarvisSearchPlacement) private var searchPlacement
-    @Environment(\.jarvisShell) private var shell
     let title: String
     let language: JarvisAppLanguage
     let leading: AnyView?
@@ -73,8 +72,10 @@ struct JarvisPageHeader<Actions: View>: View {
                 .padding(.vertical, theme.spacing.small)
             }
         case .bottom:
-            if hasControls || (searchPlacement == .bar && shell != nil) {
-                JarvisFloatingBar(isHug: true, hasContent: hasControls) {
+            // Pages that are not rebuilt yet keep their own docks, so a bar appears only for header actions;
+            // Search joins it there. Each page's own floating bar carries Search once the page is rebuilt.
+            if hasControls {
+                JarvisFloatingBar(isHug: true) {
                     if let leading { leading }
                     actions
                 }

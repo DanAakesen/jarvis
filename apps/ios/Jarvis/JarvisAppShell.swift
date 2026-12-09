@@ -271,7 +271,7 @@ struct JarvisBottomNavigation: View {
 
     private func icon(_ systemName: String, isCurrent: Bool) -> some View {
         Image(systemName: systemName)
-            .font(.system(size: JarvisShellMetrics.navIcon, weight: .regular))
+            .font(.system(size: JarvisShellMetrics.navIcon, weight: .light))
             .foregroundStyle(isCurrent ? design.palette.ink : design.palette.inkFaint)
             .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
             .contentShape(Rectangle())
@@ -393,9 +393,10 @@ struct JarvisMoreSheet: View {
         .opacity(isHeld ? 0.18 : 1)
         .frame(maxWidth: .infinity, alignment: .leading)
         .visualEffect { content, proxy in
-            let frame = proxy.frame(in: .scrollView)
-            let half = JarvisShellMetrics.wheelHeight / 2
-            let distance = min(1, abs(frame.midY - half) / half)
+            // How far this row's centre is from the middle of the visible wheel, from 0 (middle) to 1 (an end).
+            let visible = proxy.bounds(of: .scrollView) ?? CGRect(origin: .zero, size: proxy.size)
+            let half = max(1, visible.height / 2)
+            let distance = min(1, abs(visible.midY - proxy.size.height / 2) / half)
             return content
                 .scaleEffect(1 - 0.52 * distance, anchor: .leading)
                 .opacity(1 - 0.72 * distance)

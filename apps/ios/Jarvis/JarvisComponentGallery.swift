@@ -57,7 +57,7 @@ struct JarvisComponentGallery: View {
         ProcessInfo.processInfo.arguments.contains("--gallery-accessibility-size") ? .accessibility2 : nil
     }
 
-    /// `--gallery-page=controls|data|states-empty|states-offline|states-failed|messages` shows one page of the
+    /// `--gallery-page=controls|selection|data|charts|messages|states-empty|states-offline|states-failed` shows one page of the
     /// approved design's components instead of the legacy kit, for the screenshot comparison with the cards.
     private static var launchDesignPage: JarvisDesignGallery.Page? {
         ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--gallery-page=") })
@@ -399,7 +399,7 @@ struct JarvisComponentGallery: View {
 /// comparison with the design cards; no screen ships it.
 struct JarvisDesignGallery: View {
     enum Page: String {
-        case controls, data, messages
+        case controls, selection, data, charts, messages
         case statesEmpty = "states-empty"
         case statesOffline = "states-offline"
         case statesFailed = "states-failed"
@@ -428,7 +428,9 @@ struct JarvisDesignGallery: View {
                 VStack(alignment: .leading, spacing: 12) {
                     switch page {
                     case .controls: controls
+                    case .selection: selection
                     case .data: data
+                    case .charts: charts
                     case .messages: messages
                     case .statesEmpty: statesEmpty
                     case .statesOffline: statesOffline
@@ -439,12 +441,11 @@ struct JarvisDesignGallery: View {
                 .padding(.bottom, Self.pagePad * 2)
             }
             .jarvisPageHeader { JarvisPageHeader(title: title, language: .en) }
-            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar.environment(\.jarvisSearchPlacement, .bar) }
             .jarvisPageBackground()
             .toolbar(.hidden, for: .navigationBar)
         }
         .environment(\.jarvisShell, JarvisShellModel())
-        .environment(\.jarvisSearchPlacement, .bar)
         .overlay(alignment: .topLeading) {
             Color.clear
                 .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible gallery accessibility marker
@@ -456,7 +457,9 @@ struct JarvisDesignGallery: View {
     private var title: String {
         switch page {
         case .controls: "Controls"
+        case .selection: "Selection"
         case .data: "Data"
+        case .charts: "Charts"
         case .messages: "Messages"
         case .statesEmpty, .statesOffline, .statesFailed: "Notes"
         }
@@ -466,9 +469,9 @@ struct JarvisDesignGallery: View {
         switch page {
         case .statesEmpty, .statesFailed, .statesOffline:
             VStack(spacing: 8) {
-                JarvisFloatingBar {
-                    JarvisFloatingBarTabs(title: "Notes", items: ["Tasks", "Notes", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
-                                          selection: $barTab)
+                JarvisFloatingBar(isHug: true) {
+                    JarvisFloatingBarTabs(title: "Notes", items: ["Notes", "Tasks", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
+                                          selection: $barTab, isHug: true)
                 }
                 JarvisBottomNavigation(current: .notes, isMoreOpen: false, language: .en,
                                        onNavigate: { _ in }, onMore: {})
@@ -481,16 +484,8 @@ struct JarvisDesignGallery: View {
                 .padding(.horizontal, Self.pagePad)
                 JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, onNavigate: { _ in }, onMore: {})
             }
-        case .controls, .data:
-            VStack(spacing: 8) {
-                JarvisSearchBar(text: $search, focusesOnAppear: false, onClose: {})
-                    .padding(.horizontal, Self.pagePad)
-                JarvisFloatingBar(isHug: true) {
-                    JarvisFloatingBarTabs(title: "Range", items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
-                                          selection: $segment, isHug: true)
-                }
-            }
-            .padding(.bottom, Self.pagePad)
+        case .controls, .selection, .data, .charts:
+            EmptyView()
         }
     }
 
@@ -544,6 +539,11 @@ struct JarvisDesignGallery: View {
                 JarvisSlider(title: "Glass", value: $slider)
             }
         }
+    }
+
+    // MARK: Selection
+
+    @ViewBuilder private var selection: some View {
         JarvisPanel(title: "Selection") {
             JarvisSegmentedBar(title: "Range", identifierPrefix: "design.segment",
                                items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) }, selection: $segment)
@@ -556,6 +556,15 @@ struct JarvisDesignGallery: View {
                 JarvisSlider(title: "Glass", value: $slider)
             }
         }
+        JarvisGroupHeading(title: "Floating bar and search")
+        VStack(spacing: 12) {
+            JarvisFloatingBar(isHug: true) {
+                JarvisFloatingBarTabs(title: "Range", items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
+                                      selection: $segment, isHug: true)
+            }
+            JarvisSearchBar(text: $search, focusesOnAppear: false, onClose: {})
+        }
+        .environment(\.jarvisSearchPlacement, .bar)
     }
 
     // MARK: Data
@@ -578,6 +587,11 @@ struct JarvisDesignGallery: View {
             JarvisTimeSeries(points: sampleSeries(base: 82, drift: -0.08),
                              comparison: sampleSeries(base: 83, drift: -0.02), goal: 80, unit: "kg")
         }
+    }
+
+    // MARK: Charts
+
+    @ViewBuilder private var charts: some View {
         JarvisPanel(title: "Goals") {
             JarvisBulletMeter(name: "Protein", value: 128, goal: 150, valueText: "128", goalText: "150 g")
             JarvisBulletMeter(name: "Water", value: 2.6, goal: 2.5, valueText: "2.6", goalText: "2.5 l",

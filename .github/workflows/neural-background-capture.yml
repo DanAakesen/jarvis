@@ -87,7 +87,7 @@ jobs:
             done
             run --screenshot-settings-fixture; sleep 4; shot "shell-settings-$mode"
             # The components and the three states (ScreenPhoneStates), from the debug gallery.
-            for page in controls data messages states-empty states-offline states-failed; do
+            for page in controls selection data charts messages states-empty states-offline states-failed; do
               run --component-gallery --gallery-page="$page"; sleep 3; shot "gallery-$page-$mode"
             done
           done
