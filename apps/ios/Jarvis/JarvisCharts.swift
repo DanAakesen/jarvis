@@ -307,6 +307,7 @@ struct JarvisBulletMeter: View {
                 + Text(goalText.map { " / " + $0 } ?? "").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint))
                 .monospacedDigit()
                 .lineLimit(1)
+                .fixedSize()
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(name), \(valueText)" + (goalText.map { ", goal \($0)" } ?? ""))
@@ -354,6 +355,8 @@ struct JarvisHeatmap: View {
                     if !rowLabels.isEmpty {
                         Text(rowIndex < rowLabels.count ? rowLabels[rowIndex] : "")
                             .font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkFaint)
+                            .lineLimit(1)
+                            .fixedSize()
                             .padding(.trailing, 6)
                             .gridColumnAlignment(.leading)
                     }

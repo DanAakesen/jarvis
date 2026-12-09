@@ -262,14 +262,15 @@ struct ContentView: View {
                                 .environment(\.jarvisSearchPlacement, destination == .today ? .header : .bar)
                         }
                     }
+                    // Reserve the navigation row inside the stack's root page: an inset set outside the stack does
+                    // not reach it, and the page's own bottom docks (the Home composer, floating bars) must sit above
+                    // the navigation.
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        Color.clear.frame(height: showsNavigation ? JarvisShellMetrics.navHeight : 0)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                     .jarvisSwipeBack()
-                }
-                // Reserve the navigation row as a safe-area inset: unlike padding, an inset reaches the pages inside
-                // the stack, so their own bottom docks (the Home composer, floating bars) sit above the navigation.
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    Color.clear.frame(height: showsNavigation ? JarvisShellMetrics.navHeight : 0)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
                 }
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
