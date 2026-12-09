@@ -192,6 +192,27 @@ function recurrenceRules(value: unknown): string[] {
 
 const wakeGuestRefusal = 'Background calendar changes cannot change guests or send invitations.';
 
+/** What a background wake never does for Dan; each says so in plain words, before any Google call. */
+function refuseInWake(request: FastifyRequest, refusal: string): void {
+  if (isPiWake(request)) throw new ToolRefusal(refusal);
+}
+
+/** The private event property that ties an event a wake created to the mail thread it came from. */
+const mailThreadProperty = 'jarvisMailThread';
+
+/** A wake adds an event from a mail thread once: any event that thread already produced, even one Dan deleted, is the one to keep. */
+async function refuseThreadDuplicate(google: GoogleApiClient, threadId: string, signal: AbortSignal): Promise<void> {
+  const params = new URLSearchParams({
+    privateExtendedProperty: `${mailThreadProperty}=${threadId}`, showDeleted: 'true', maxResults: '10',
+    fields: 'items(id,status,extendedProperties)',
+  });
+  const payload = await google.request('calendar', `/calendars/primary/events?${params}`, { signal });
+  if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
+  if (payload.items.some((item) => object(object(object(item)?.extendedProperties)?.private)?.[mailThreadProperty] === threadId)) {
+    throw new ToolRefusal('Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created.');
+  }
+}
+
 /** A wake adds an event once: an event with the same title already in that time is the one to keep, in any form. */
 async function refuseWakeDuplicate(google: GoogleApiClient, subject: string, window: { start: Date; end: Date }, signal: AbortSignal): Promise<void> {
   const title = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -904,8 +925,11 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested.',
-      inputSchema: createEventSchema,
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId so it is never added twice.',
+      inputSchema: {
+        ...createEventSchema,
+        properties: { ...createEventSchema.properties, mailThreadId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' } },
+      },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       receipt: {
@@ -916,6 +940,11 @@ export function createGoogleModule(
         const event = createEvent(raw, timeZone);
         const wake = isPiWake(request);
         if (wake && 'attendees' in event.body) throw new ToolRefusal(wakeGuestRefusal);
+        const threadId = object(raw)?.mailThreadId;
+        if (threadId !== undefined && (typeof threadId !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/u.test(threadId))) {
+          throw new ToolRefusal('mailThreadId must be the Gmail thread id.');
+        }
+        const body = threadId ? { ...event.body, extendedProperties: { private: { [mailThreadProperty]: threadId } } } : event.body;
         const source = await currentDanMessage(request);
         return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -925,11 +954,12 @@ export function createGoogleModule(
           summary: event.summary,
           execute: async (signal) => {
             try {
+              if (wake && threadId) await refuseThreadDuplicate(google, threadId, signal);
               if (wake) await refuseWakeDuplicate(google, event.subject, event.window, signal);
               const created = await google.request('calendar', wake ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
                 method: 'POST',
                 signal,
-                body: event.body,
+                body,
               });
               // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
               return { status: 'completed', detail: 'The event was created in Google Calendar.', ...(typeof created.id === 'string' ? { eventId: created.id } : {}) };
@@ -1093,8 +1123,8 @@ export function createGoogleModule(
         if (!Array.isArray(input?.events) || input.events.length < 2 || input.events.length > 10) {
           throw new ToolRefusal('Provide between 2 and 10 calendar events in one request.');
         }
+        refuseInWake(request, 'A background check adds Google Calendar events one at a time with calendar_create_event, so each is checked against the calendar first. Nothing was created.');
         const events = input.events.map((item) => createEvent(item, timeZone));
-        if (isPiWake(request) && events.some((event) => 'attendees' in event.body)) throw new ToolRefusal(wakeGuestRefusal);
         const keys = events.map((event) => JSON.stringify(event.body));
         if (new Set(keys).size !== keys.length) {
           throw new ToolRefusal('The request contains the same calendar event more than once. Nothing was created.');
@@ -1324,6 +1354,7 @@ export function createGoogleModule(
         changed: (result) => result.status === 'completed' ? `I moved ${about('event', result.event)} to a new time on your calendar.` : undefined,
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never moves events on Dan’s Google Calendar. Nothing was moved.');
         const input = object(raw);
         const eventId = string(input?.eventId, 'eventId', 1, 512);
         const start = dateTime(input?.startDateTime, 'startDateTime');
@@ -1378,6 +1409,7 @@ export function createGoogleModule(
         changed: (result) => result.status === 'completed' ? `I deleted ${about('event', result.event)} from your calendar.` : undefined,
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never deletes events from Dan’s Google Calendar. Nothing was deleted.');
         const eventId = string(object(raw)?.eventId, 'eventId', 1, 512);
         const scope = object(raw)?.scope;
         if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
@@ -1626,6 +1658,7 @@ export function createGoogleModule(
         changed: (result) => result.status === 'completed' ? `I deleted ${about('email draft', result.subject)}.` : undefined,
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never deletes drafts in Dan’s Google mail. Nothing was deleted.');
         const draftId = string(object(raw)?.draftId, 'draftId', 1, 512);
         const source = await currentDanMessage(request);
         const path = `/users/me/drafts/${encodeURIComponent(draftId)}`;
@@ -1865,6 +1898,7 @@ export function createGoogleModule(
         },
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never sends mail from Dan’s Google account. Nothing was sent.');
         const input = object(raw);
         const recipients = input?.to;
         const subject = string(input?.subject, 'subject', 1, 200);

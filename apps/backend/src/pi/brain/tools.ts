@@ -471,7 +471,8 @@ export function createBrainTools(options: {
             proactiveRunId: deliveryRun.runId, proactiveCategory: category,
           });
           brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
-          brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal' });
+          brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal',
+            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}) });
           return { sent: true, messageId: 'rehearsal', ...sourceNote };
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot

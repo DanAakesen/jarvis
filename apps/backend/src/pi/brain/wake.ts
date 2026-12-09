@@ -43,16 +43,17 @@ const morningCheckInInstructions = [
 ].join(' ');
 
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
-export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and at what this wake already shows (watches, calendar, tasks, priorities, Coming up in mail). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its related records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. The 07:00 and 18:00 looks do the general review. Run independent lookups together in one step. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up. When an event confirms a dated commitment and you say nothing now, use watch_create with nextLook shortly before the date.';
+export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and at what this wake already shows (watches, calendar, tasks, priorities, Coming up in mail). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its related records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. The 07:00 and 18:00 looks do the general review. Run independent lookups together in one step. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up.';
 
 /** Follows the server-built Coming up in mail section when both the mail and the calendar were read: case 1 of the action rule, in detail. */
-export const mailCalendarCheck = 'Compare Coming up in mail with the calendar for those days. For a confirmation there that the calendar shows in no form, read its thread with mail_search and add it as the mail states (place, all-day or timed, the mail in the description), then the travel to and from it with the eventId it returned, under the travel rule. If the mail lacks what a correct entry needs, tell Dan what is missing.';
+export const mailCalendarCheck = 'Compare Coming up in mail with the calendar for those days. For a confirmation there that the calendar shows in no form, read its thread with mail_search and add it as the mail states (place, all-day or timed, the mail in the description, its mailThreadId). Add travel to and from it, with the eventId it returned, only when a record states the journey time (a ticket, a booking); this replaces the routine’s 30-minute estimate for such a trip. Otherwise, and when the mail lacks what a correct entry needs, tell Dan what is missing.';
 
 /**
- * In every wake, event or scheduled; the event-wake scope does not limit it. The server refuses calendar guests and a same-titled
- * event at that time, adds a task once per wording, and tells Dan what was added (the action receipts), so PI does not repeat it.
+ * In every wake, event or scheduled; the event-wake scope does not limit it. It replaces the event wake's old watch for a silent
+ * confirmation: a confirmation is now acted on or told. The server refuses calendar guests, a second event from the same mail thread
+ * or with the same title at that time, adds a task once per wording, and tells Dan what was added (the action receipts).
  */
-export const actionRule = 'Act on what comes in, on real evidence, never twice. Dan must be somewhere at a time the calendar shows in no form: add it with calendar_create_event, no guests, then calendar_add_travel_buffer. Dan must do something no open task covers: vault_task_create. Unsure: change nothing, tell Dan in one line. The server tells Dan what you added.';
+export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s own booking or appointment the calendar shows in no form: calendar_create_event, no guests; calendar_add_travel_buffer only with a journey time a record states, else say it is missing. A task for Dan no open task covers: vault_task_create. Offer, quote, request, open invitation, reminder to book, others’ booking, cancellation, past date or doubt: change nothing, at most one line to Dan. The server reports what you add.';
 
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();

@@ -277,11 +277,12 @@ describe('PI rehearsal', () => {
 
   it('shows a would-be calendar entry, the travel to it and a would-be task with their full arguments, the travel referring to a stand-in event id', async () => {
     const door = createDoor();
-    const run: PiBrainRun = { runId: 'rehearsed', sent: [], wrote: [], looked: [], actions: [], rehearsal: { calls: [], messages: [] } };
+    const run: PiBrainRun = { runId: 'rehearsed', sent: [], wrote: [], looked: [], actions: [], evidence: [deployEvidence], rehearsal: { calls: [], messages: [] } };
     const grant = door.registry.open({
       ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, activation: await door.activation(), signal: new AbortController().signal,
     });
     await door.tool('find_tools', { turn: grant.turn, query: 'probe calendar_create_event calendar_add_travel_buffer vault_task_create' });
+    await door.tool('find_tools', { turn: grant.turn, query: 'message dan' });
     const stay = { subject: 'Invented stay', startDate: '2026-11-17', endDate: '2026-11-19', location: 'Invented place', description: 'From the confirmation mail in thread invented-1.' };
     const created = await door.tool('call_tool', { turn: grant.turn, name: 'calendar_create_event', arguments: stay });
     expect(created).toMatchObject({ outcome: 'ok', result: { done: true, eventId: expect.stringMatching(/^rehearsal-event-\d+$/u) } });
@@ -298,10 +299,17 @@ describe('PI rehearsal', () => {
       ['calendar_add_travel_buffer', travel, 'stubbed'],
       ['vault_task_create', task, 'stubbed'],
     ]);
-    // The would-be calendar changes are told as real ones are, in the wake's one change notice.
+    // The would-be calendar changes are told as real ones are: in the wake's one message, recorded as covering them, so the end of
+    // the wake does not tell them again.
     expect(run.actions?.map(({ confirmation }) => confirmation)).toEqual([
       'I added "Invented stay" to your calendar.', 'I added "Travel to Invented stay (30-minute estimate)" to your calendar.',
     ]);
+    const told = await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) });
+    expect(told).toMatchObject({ outcome: 'ok' });
+    expect(run.rehearsal?.messages.map(({ text }) => text)).toEqual([
+      'The deploy failed.\n\nI made these changes on my own during a background check:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (30-minute estimate)" to your calendar.',
+    ]);
+    expect(run.sent[0]?.actionIds).toEqual(run.actions?.map(({ id }) => id));
   });
 
   it('holds the real brain while a rehearsal runs, and only answers on loopback without forwarding headers', async () => {

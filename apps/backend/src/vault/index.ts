@@ -4,7 +4,7 @@ import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { approvalDeciderFor, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits } from '../core/approval-interpreter.js';
 import {
-  createTaskWriter, TaskWriteError, type TaskCreateInput, type TaskEditInput,
+  createTaskWriter, TaskWriteError, WAKE_TASK_SOURCE, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
   validateTaskCreateInput, validateTaskCompleteInput, validateTaskEditInput,
 } from './task-writes.js';
@@ -1929,7 +1929,7 @@ export function createVaultModule(options: {
       }
       const needsIntent = !wakeOwnTask && (definition.name === 'vault_task_create' ||
         definition.name === 'vault_task_edit' && Boolean(editArgs && (editArgs.input.newText !== editArgs.input.text || editArgs.input.notes !== undefined)));
-      let actionSourceId = wakeOwnTask ? 'pi-wake' : source.id;
+      let actionSourceId = wakeOwnTask ? WAKE_TASK_SOURCE : source.id;
       if (needsIntent) {
         let intentSource: VerifiedOwnerSource;
         if (isPiWake(request)) {

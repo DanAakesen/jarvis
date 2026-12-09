@@ -241,6 +241,9 @@ export interface TaskWriteResult {
 const changedMessage = 'This task changed in the vault. Refresh the list.';
 const unknownMessage = 'The task save outcome is unknown. Refresh the task list and read the note before trying again; do not blindly retry.';
 
+/** The source of a task a background wake adds itself (no owner message): its identity is its wording and dates. */
+export const WAKE_TASK_SOURCE = 'pi-wake';
+
 export function createTaskWriter(options: TaskWriterOptions) {
   function persisted(content: string, path: string, line: number, commit: string | null): TaskWriteResult {
     const task = parseTodosWithContext(content, path).find((candidate) => candidate.line === line);
@@ -398,7 +401,9 @@ export function createTaskWriter(options: TaskWriterOptions) {
         }
         if (submissionId !== undefined && !/^[0-9a-f-]{36}$/u.test(submissionId)) throw new TaskWriteError(400, 'Invalid task submission identifier.');
         const identity: unknown[] = [sourceMessageId, input.scope ?? 'personal', text, input.due, input.time, input.priority, input.remindAtDue === true];
-        if (input.notes !== undefined || input.timeZone !== undefined || input.dueAt !== undefined) identity.push({ notes: input.notes, timeZone: input.timeZone, dueAt: input.dueAt });
+        // A wake's own task is the same task whatever note it carries: a reworded note from a later wake must not add it again.
+        const notes = sourceMessageId === WAKE_TASK_SOURCE ? undefined : input.notes;
+        if (notes !== undefined || input.timeZone !== undefined || input.dueAt !== undefined) identity.push({ notes, timeZone: input.timeZone, dueAt: input.dueAt });
         const stableId = submissionId ?? (sourceMessageId ? createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24) : undefined);
         const metadata = encodeTaskMetadata({ notes: input.notes, timeZone: input.timeZone, dueAt: input.dueAt });
         const taskLine = `- [ ] ${text}${priority}${input.due ? ` 📅 ${input.due}${input.time ? ` ${input.time}` : ''}` : ''}${input.remindAtDue ? ' [reminder:: at_due_time]' : ''}${stableId ? ` 🆔 ${stableId}` : ''}${metadata ? ` ${metadata}` : ''}`;

@@ -1055,6 +1055,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       'Good morning, Dan.\n\nI made these changes on my own during a background check:\n• I added the event "Invented stay" to your calendar.\n• I added the travel block "Travel to Invented stay" to your calendar.',
     ]);
     expect(t.pushes).toHaveLength(1);
+    // The lock screen shows the check-in's own words, not what was added.
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence).toMatchObject({ notificationBody: 'Good morning, Dan.' });
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 

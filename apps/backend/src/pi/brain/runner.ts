@@ -24,6 +24,7 @@ import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { shouldRedact } from '../../vault/index.js';
+import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainCommsSend } from './comms.js';
@@ -1050,7 +1051,9 @@ export function createBrain(options: BrainOptions) {
         const actions = outcome.run.actions ?? [];
         const told = actions.length ? `${message.text}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
-          ? { ...message, text: told, actionIds: actions.map(action => action.id) } : undefined;
+          // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
+          ? { ...message, text: told, actionIds: actions.map(action => action.id),
+            notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
           await (withActions
             ? options.comms.send(withActions, outcome.run, signal).catch(() => options.comms.send(message, outcome.run, signal))

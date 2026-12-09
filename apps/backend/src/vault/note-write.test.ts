@@ -444,8 +444,8 @@ describe('natural-language Vault export intent', () => {
       .rejects.toThrow('A background task cannot set an exact-time reminder. Nothing was written.');
     await expect(call('vault_task_create', task, wake('first-wake')))
       .resolves.toMatchObject({ text: 'Pay the invented invoice', path: 'Personal/Task inbox.md', commit: expect.any(String), confirmation: 'Added task: Pay the invented invoice.' });
-    // A later wake with the same wording finds the first task.
-    await expect(call('vault_task_create', task, wake('later-wake')))
+    // A later wake with the same wording finds the first task, whatever note it writes.
+    await expect(call('vault_task_create', { ...task, notes: 'Reworded note from a later mail.' }, wake('later-wake')))
       .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Pay the invented invoice.' });
     expect(write).toHaveBeenCalledOnce();
     expect(vault.files.get('Personal/Task inbox.md')?.match(/Pay the invented invoice/gu)).toHaveLength(1);

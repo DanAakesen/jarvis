@@ -211,8 +211,6 @@ describe('repeating a write', () => {
     const guest = (input: Json) => ({ ...input, attendees: ['guest@example.com'] });
     expect(await call('calendar_create_event', guest(stay), null, wake))
       .toEqual({ outcome: 'refused', result: { refused: 'Background calendar changes cannot change guests or send invitations.' } });
-    expect(await call('calendar_create_events', { events: [stay, guest({ ...stay, subject: 'Second' })] }, null, wake))
-      .toMatchObject({ outcome: 'refused' });
     expect(writes(calls)).toHaveLength(0);
 
     expect(await call('calendar_create_event', stay, null, wake))
@@ -222,6 +220,35 @@ describe('repeating a write', () => {
     expect(await call('calendar_create_event', { ...stay, subject: ' invented STAY ', location: 'Elsewhere' }, null, '00000000-0000-4000-8000-000000000705'))
       .toEqual({ outcome: 'refused', result: { refused: 'An event with this title is already on the calendar at that time. Nothing was created.' } });
     expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('keys a wake entry to its mail thread, so a reworded or later entry from the same thread is never added, even after a deletion', async () => {
+    const { call, calls, events } = tools({ normalizeCalendarWrite: (body) => ({ id: 'thread-stay', ...body }) });
+    const stay = { subject: 'Invented stay', startDate: '2026-12-20', endDate: '2026-12-22', mailThreadId: 'thread1a' };
+    expect(await call('calendar_create_event', stay, null, '00000000-0000-4000-8000-000000000707')).toMatchObject({ outcome: 'ok' });
+    expect(writes(calls)[0]?.body).toMatchObject({ extendedProperties: { private: { jarvisMailThread: 'thread1a' } } });
+    events[0]!.status = 'cancelled';
+    expect(await call('calendar_create_event', { ...stay, subject: 'Reworded stay', startDate: '2026-12-21' }, null, '00000000-0000-4000-8000-000000000708'))
+      .toEqual({ outcome: 'refused', result: { refused: 'Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created.' } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('never sends mail, deletes, moves or batch-creates for Dan in a wake, and leaves the owner path as it was', async () => {
+    const { call, calls } = tools({ events: [event('planning', 'Planning', '10:00', '11:00', { etag: '"v1"' })] });
+    const wake = '00000000-0000-4000-8000-000000000709';
+    const refusals = await Promise.all([
+      call('mail_send', { to: ['someone@example.com'], subject: 'Invented', body: 'Invented.' }, null, wake),
+      call('calendar_delete_event', { eventId: 'planning' }, null, wake),
+      call('calendar_move_event', { eventId: 'planning', startDateTime: '2026-11-23T12:00:00+01:00', endDateTime: '2026-11-23T13:00:00+01:00' }, null, wake),
+      call('mail_delete_draft', { draftId: 'draft-1' }, null, wake),
+      call('calendar_create_events', { events: [
+        { subject: 'One', startDate: '2026-12-01', endDate: '2026-12-02' }, { subject: 'Two', startDate: '2026-12-03', endDate: '2026-12-04' },
+      ] }, null, wake),
+    ]);
+    expect(refusals.map(({ outcome }) => outcome)).toEqual(Array(5).fill('refused'));
+    expect(calls).toEqual([]);
+    expect(await call('mail_send', { to: ['someone@example.com'], subject: 'Invented', body: 'Invented.' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
   });
 
   it('tries again when Google refused the first attempt before changing anything', async () => {
