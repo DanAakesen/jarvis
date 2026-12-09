@@ -5,7 +5,7 @@ import { GoogleApiError, type GoogleApiClient, type GoogleReadSession } from '..
 import { gmailHeaders } from '../../google/tools.js';
 import { cleanSourceText } from '../sources/shared.js';
 import { decodeHeaderWords } from '../sources/mail.js';
-import { contentField, EVENT_CONTENT_KEY, eventContent } from './content.js';
+import { contentField, EVENT_CONTENT_KEY, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
 import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventSink } from './types.js';
 import { groupKey } from './priority/signals.js';
 
@@ -178,7 +178,8 @@ export function createGoogleChanges(options: {
             const content = echo || !detail ? undefined : eventContent(
               contentField('From', decodeHeaderWords(headers.from ?? ''), 100),
               contentField('Subject', decodeHeaderWords(headers.subject ?? ''), 140),
-              contentField('Snippet', snippetText(detail.snippet), 160),
+              // The snippet comes last and fills what the 400-byte content cap leaves, so a date in the first lines reaches the scorer.
+              contentField('Snippet', snippetText(detail.snippet), EVENT_CONTENT_MAX_BYTES),
             );
             const ownerDirect = echo ? true : detail ? !isBulkMail(headers, labels(detail.labelIds)) : undefined;
             await sink.enqueue({ source: 'mail', kind, dedupeKey: 'gmail:' + key, material: key,

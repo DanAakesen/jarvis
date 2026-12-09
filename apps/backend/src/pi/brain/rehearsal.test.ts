@@ -185,6 +185,43 @@ describe('PI rehearsal', () => {
     expect(report.costDkk).toBeGreaterThanOrEqual(0.05);
   });
 
+  it('reports that a wake ending held gives its event back, and the notice the server would send once the tries run out, sending nothing', async () => {
+    const live = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
+    await live.enqueue({
+      source: 'mail', kind: 'message.new', dedupeKey: 'invented:held', summary: 'Inbox new: Invented booking confirmed — Front Desk',
+      occurredAt: minutes(-5), signals: { ownerDirect: true },
+    }, minutes(-5));
+    const recorded = (await live.peekDue(at, 10)).map((event) => ({ event, processedAt: null, outcome: null }));
+    const before = await live.explain({ limit: 10 });
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
+    const report = await rehearse({
+      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      policies: createMemoryPriorityPolicyStore(), wallClock: () => at,
+      slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
+      async wake(input): Promise<PiBrainRunResult> {
+        const run: PiBrainRun = {
+          runId: input.runId, sent: [], wrote: [], looked: [], outreachHeld: 'missing_evidence', holdCode: 'no_match',
+          rehearsal: { calls: [], messages: [] },
+        };
+        return {
+          ok: true, text: 'Held.', usage: { inputTokens: 1, cachedTokens: 0, outputTokens: 1 }, costDkk: 0, estimated: false, outcome: 'ok',
+          firstTextMs: 1, totalMs: 2, toolResults: [{ tool: 'message_dan', outcome: 'refused' }], run,
+        } as PiBrainRunResult;
+      },
+    });
+    expect(report.events.map(({ rehearsal }) => rehearsal)).toEqual(['in the wake (#1), would return for another wake: its message was held by no_match']);
+    expect(report.messages).toEqual([{
+      from: 'held_notice', pushTitle: 'Please check this yourself', pushBody: expect.any(String),
+      chat: 'I could not complete my message to you about this mail item, so please look at it yourself: Inbox new: Invented booking confirmed — Front Desk',
+    }]);
+    expect(formatRehearsal(report)).toContain('Only if the message about this event is still held after 4 tries');
+    expect(await live.explain({ limit: 10 })).toEqual(before);
+    expect(piStore.messages).toHaveLength(0);
+  });
+
   it('leaves a real wake as it was: the same door runs the write and paid tools, stores the lookup authority and delivers the message', async () => {
     const door = createDoor();
     const run: PiBrainRun = { runId: 'real', sent: [], wrote: [], looked: [], evidence: [deployEvidence] };

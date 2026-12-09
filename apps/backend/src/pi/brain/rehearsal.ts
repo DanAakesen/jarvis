@@ -1,6 +1,7 @@
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
 import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
-import { createMemoryEventQueueStore, type EventQueueStore } from '../../proactive/events/event-queue.js';
+import { createMemoryEventQueueStore, returnedHold, type EventQueueStore } from '../../proactive/events/event-queue.js';
+import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import type { PriorityPolicyStore } from '../../proactive/events/priority/policy.js';
 import { scorerWorstCaseDkk } from '../../proactive/events/priority/model-scorer.js';
 import {
@@ -19,7 +20,7 @@ import type { PiStore } from '../store.js';
 import type { PiRehearsalLog } from '../turns.js';
 import type { BrainComms, BrainCommsSend } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
-import { createBrain, type BrainOptions, type BrainTick } from './runner.js';
+import { createBrain, heldEventNotice, type BrainOptions, type BrainTick } from './runner.js';
 
 /**
  * A PI rehearsal: recorded events are copied into an in-memory queue and the real brain tick runs over the copies, with the real
@@ -80,7 +81,8 @@ export interface RehearsedEvent {
 }
 
 export interface WouldBeMessage {
-  readonly from: 'message_dan' | 'x_watch' | 'tick';
+  /** `held_notice`: what the server would tell the owner itself if every try of the held message about an event is held too. */
+  readonly from: 'message_dan' | 'x_watch' | 'tick' | 'held_notice';
   readonly chat: string;
   readonly pushTitle: string | null;
   readonly pushBody: string | null;
@@ -243,7 +245,10 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       receivedAt: row.receivedAt,
       production: production(recorded),
       score: row.priority ? `${row.priority.score} ${row.priority.method} ${row.priority.reasons.join(',')}` : 'unscored',
-      rehearsal: position !== undefined ? `in the wake (#${position})${result ? `, settled ${row.outcome ?? 'pending'}` : ''}`
+      rehearsal: position !== undefined ? `in the wake (#${position})${!result ? ''
+        : row.processedAt === null && returnedHold(row.outcome)
+          ? `, would return for another wake: its message was held by ${returnedHold(row.outcome)!.code ?? returnedHold(row.outcome)!.reason}`
+          : `, settled ${row.outcome ?? 'pending'}`}`
         : lead ? `folded into ${lead}`
           : row.processedAt ? row.outcome ?? 'settled'
             : 'still waiting',
@@ -265,6 +270,14 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const fromWake = (log?.messages ?? []).map((message): WouldBeMessage => ({
     from: message.channel === 'chat' ? 'message_dan' : 'x_watch', chat: message.text, pushTitle: message.pushTitle, pushBody: message.pushBody,
   }));
+  // An event the wake gave back with a held message: the server's own notice it would send once the tries run out. Nothing is sent.
+  const returned = new Set((await memory.explain({ limit: Number.MAX_SAFE_INTEGER }))
+    .filter((row) => woken.has(row.id) && row.processedAt === null && returnedHold(row.outcome)).map(({ id }) => id));
+  const fromHeld = result ? [...returned].flatMap((id) => recordedById.get(original.get(id) ?? id)?.event ?? []).map((event): WouldBeMessage => {
+    const notice = heldEventNotice(event);
+    const alert = proactiveNotificationAlert({ text: notice.text, notificationTitle: notice.notificationTitle ?? null, notificationBody: null });
+    return { from: 'held_notice', chat: notice.text, pushTitle: alert.title, pushBody: alert.body };
+  }) : [];
   return {
     at: options.at, loaded: options.recorded.length,
     processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
@@ -278,7 +291,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
         calls: log?.calls ?? [], refusalCodes: result.run.refusalCodes ?? [],
       } } : {}),
     } : undefined,
-    messages: [...fromWake, ...fromTick],
+    messages: [...fromWake, ...fromTick, ...fromHeld],
     costDkk,
   };
 }
@@ -349,6 +362,7 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
   if (report.messages.length === 0) add('Would-be messages: none.');
   for (const [index, message] of report.messages.entries()) {
     add(`Would-be message ${index + 1} (${message.from}):`);
+    if (message.from === 'held_notice') add(`   Only if the message about this event is still held after ${MAX_EVENT_ATTEMPTS} tries; until then the event returns to a later wake.`);
     add(`   Chat: ${message.chat}`);
     add(message.pushTitle === null && message.pushBody === null
       ? '   Push: none'

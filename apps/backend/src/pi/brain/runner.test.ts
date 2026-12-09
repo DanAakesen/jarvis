@@ -648,24 +648,25 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   });
 
   it('records a bounded reason for a held ordinary event outreach and keeps silence distinct', async () => {
+    // The owner's own limit is not retried: the event settles as held by it.
     const held = setup({ decide: async ({ run }) => {
-      run.outreachHeld = 'missing_evidence';
+      run.outreachHeld = 'message_limit';
       return { text: 'I reviewed the change.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
     } });
     await held.enqueue(event(100));
     expect((await held.tick()).outcome).toBe('done');
     expect(await held.queue.lastOutreach()).toEqual({
-      at: held.now(), outcome: 'held', reason: 'The source evidence could not be verified.',
+      at: held.now(), outcome: 'held', reason: 'The daily notification limit was reached.',
     });
 
+    // A failed delivery is one PI can try again: the event is not settled, so nothing is the last outreach yet.
     const rejected = setup({ decide: async () => ({
       text: 'I could not deliver the update.', tools: [{ tool: 'message_dan', outcome: 'refused' }],
     }) });
     await rejected.enqueue(event(103));
     expect((await rejected.tick()).outcome).toBe('done');
-    expect(await rejected.queue.lastOutreach()).toEqual({
-      at: rejected.now(), outcome: 'held', reason: 'Jarvis could not add the update to Chat.',
-    });
+    expect(await rejected.queue.lastOutreach()).toBeNull();
+    expect((await rejected.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:delivery_error' });
 
     const quiet = setup();
     await quiet.enqueue(event(101));
@@ -684,16 +685,16 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const stored = (queue: ReturnType<typeof setup>['queue']) => vi.spyOn(queue, 'settle');
     const outcomes = (spy: ReturnType<typeof stored>) => spy.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
 
-    const held = setup({ decide: refusedWith('missing_evidence', 'no_match') });
+    const held = setup({ decide: refusedWith('source_policy', 'policy_off') });
     const heldSettles = stored(held.queue);
     await held.enqueue(event(100));
     expect((await held.tick()).outcome).toBe('done');
-    expect(outcomes(heldSettles)).toEqual(['background_outreach:held:missing_evidence:no_match']);
-    expect(held.log()).toContain('Delivery held: missing_evidence (no_match).');
-    expect(held.log()).toContain('Delivery refusals in order: no_match.');
+    expect(outcomes(heldSettles)).toEqual(['background_outreach:held:source_policy:policy_off']);
+    expect(held.log()).toContain('Delivery held: source_policy (policy_off).');
+    expect(held.log()).toContain('Delivery refusals in order: policy_off.');
     // Readers that predate the code see the same decision.
     expect(await held.queue.lastOutreach()).toEqual({
-      at: held.now(), outcome: 'held', reason: 'The source evidence could not be verified.',
+      at: held.now(), outcome: 'held', reason: 'The source, category or scope is turned off.',
     });
 
     const digest = setup({ start: '2026-11-16T08:30:00Z', decide: refusedWith('missing_evidence', 'no_match') });
@@ -714,6 +715,55 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await scheduled.brain.lastOutreach()).toEqual({
       at: scheduled.now(), outcome: 'held', reason: 'The source, category or scope is turned off.',
     });
+  });
+
+  it('gives an event back when its message was held for a reason PI can correct, and the next wake says which check held it', async () => {
+    const logs = captureLogs();
+    const t = setup({ logger: logs.logger, decide: async ({ run }) => {
+      if (t.gateway.wakes.length === 1) {
+        run.outreachHeld = 'missing_evidence';
+        run.holdCode = 'no_match';
+        return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+      }
+      await t.comms.send({ text: 'Dan, one change needs a look.' }, run, signal());
+      return { text: 'Sent.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue(event(110));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(settles.mock.calls.flatMap(([items]) => items)).toEqual([]);
+    expect(logs.named('pi.brain').map(({ data }) => data)).toContainEqual({ reason: 'held_outreach_returned', events: 1, holdCode: 'no_match' });
+    // It is due again once the minimum gap has passed, and the next wake takes it without a new trigger.
+    expect(t.brain.nextDueAt).toEqual(new Date(t.now().getTime() + MIN_WAKE_GAP_MS));
+    t.advance(MIN_WAKE_GAP_MS);
+    expect((await t.tick()).outcome).toBe('done');
+    const line = t.gateway.wakes[1]!.body.split('\n').find(text => text.includes('Meeting 110 changed'));
+    expect(line).toContain("an earlier wake's message about this event was held by no_match: The source evidence could not be verified.");
+    expect(line).toContain('try 2 of 4');
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['background_outreach:sent']);
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it('tells the owner itself, once, when every try of the message about an event is held, and settles the event as told', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'no_match';
+      return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue({ ...event(111, 'mail'), kind: 'message.new', summary: 'Inbox new: Booking confirmed — Front Desk <desk@example.test>' });
+    for (let wake = 0; wake < 6; wake += 1) {
+      await t.tick();
+      t.advance(MIN_WAKE_GAP_MS);
+    }
+    expect(t.gateway.wakes).toHaveLength(4);
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I could not complete my message to you about this mail item, so please look at it yourself: Inbox new: Booking confirmed — Front Desk <desk@example.test>',
+    ]);
+    expect(t.pushes).toHaveLength(1);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:missing_evidence:no_match']);
+    const [receipt] = [...t.conversations.proactiveReceipts.values()];
+    expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
   });
 
   it('does not hold an outreach when the last message_dan call of the wake succeeded after a refusal', async () => {
