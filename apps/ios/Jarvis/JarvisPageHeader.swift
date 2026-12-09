@@ -44,6 +44,8 @@ struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisHeaderSlot) private var slot
+    @Environment(\.jarvisSearchPlacement) private var searchPlacement
+    @Environment(\.jarvisShell) private var shell
     let title: String
     let language: JarvisAppLanguage
     let leading: AnyView?
@@ -61,10 +63,18 @@ struct JarvisPageHeader<Actions: View>: View {
     var body: some View {
         switch slot {
         case .top:
-            if !title.isEmpty { titleView.padding(.horizontal, theme.spacing.large).padding(.vertical, theme.spacing.small) }
+            // Home and Chat keep one magnifier beside the title; nothing else to press sits at the top.
+            if !title.isEmpty || searchPlacement == .header {
+                HStack(alignment: .center, spacing: theme.spacing.small) {
+                    if title.isEmpty { Spacer(minLength: 0) } else { titleView }
+                    if searchPlacement == .header { JarvisHeaderSearchButton() }
+                }
+                .padding(.horizontal, theme.spacing.large)
+                .padding(.vertical, theme.spacing.small)
+            }
         case .bottom:
-            if hasControls {
-                JarvisFloatingBar(isHug: true) {
+            if hasControls || (searchPlacement == .bar && shell != nil) {
+                JarvisFloatingBar(isHug: true, hasContent: hasControls) {
                     if let leading { leading }
                     actions
                 }
