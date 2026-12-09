@@ -8,7 +8,8 @@ import type { SourceContext } from '../../proactive/types.js';
 import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
 import { comingUpMailQueries, dateForms, shortDateForms } from './coming-up.js';
 import { copenhagenDateStart } from '../../proactive/time.js';
-import { mailCalendarCheck } from './wake.js';
+import { calendarTravelCheck, mailCalendarCheck } from './wake.js';
+import { travelLegIds } from '../../google/tools.js';
 
 function context(): SourceContext {
   const settings = defaultProactiveSettings();
@@ -149,7 +150,7 @@ describe('sources on an admitted review', () => {
     for (let i = 0; i < 2; i++) expect((await source.read(ctx)).reason).toBe('rate_limited');
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
-  it('carries the whole-days calendar and the mail that mentions those days, however old, in every wake', async () => {
+  it('carries the whole-days calendar with PI\'s travel marked, and the mail that mentions those days, however old, in every wake', async () => {
     // Forms with the year or the month's name, a Danish-only month, an English ordinal with "of", and a range by proximity.
     expect(dateForms('2026-05-10')).toEqual(expect.arrayContaining(['2026-05-10', '10.5.2026', '10.05.26', '5/10/2026', '10 maj', 'may 10', '10th of may']));
     expect(shortDateForms('2026-05-10')).toEqual(['10.5', '10/5', '10.05', '10/05']);
@@ -181,8 +182,16 @@ describe('sources on an admitted review', () => {
     const google = (failMail = false): GoogleApiClient => ({
       async request(api, path) {
         if (api === 'calendar') {
-          // An all-day stay is free by default in Google Calendar; it must still count.
-          return { items: [{ id: 'e1', summary: 'Invented stay', transparency: 'transparent', start: { date: '2026-11-29' }, end: { date: '2026-11-30' } }] };
+          // An all-day stay is free by default in Google Calendar; it must still count. It ends after these days, so its leg back
+          // (PI's block, its id derived from the stay) is found by a second read from the end of the days.
+          const legs = travelLegIds('e1');
+          if (new URL(path, 'https://calendar.test').searchParams.get('timeMin') === '2026-11-29T23:00:00.000Z') {
+            return { items: [{ id: legs.back, summary: 'Travel home (estimate)', start: { dateTime: '2026-12-02T09:00:00Z' }, end: { dateTime: '2026-12-02T11:00:00Z' } }] };
+          }
+          return { items: [
+            { id: 'e1', summary: 'Invented stay', location: 'Invented Town', transparency: 'transparent', start: { date: '2026-11-29' }, end: { date: '2026-12-02' } },
+            { id: legs.there, summary: 'Travel to Invented Town (estimate)', start: { dateTime: '2026-11-29T12:00:00Z' }, end: { dateTime: '2026-11-29T14:00:00Z' } },
+          ] };
         }
         if (failMail) throw new GoogleApiError('forbidden', 403);
         const url = new URL(path, 'https://gmail.test');
@@ -198,8 +207,12 @@ describe('sources on an admitted review', () => {
     const [section] = await readWakeSources([], ctx, undefined, undefined, google());
     // Per day one phrase search and one proximity search per month name (november, nov), then the short forms to fill.
     expect(lists).toHaveLength(12);
-    const [calendar, mail, check] = section!.split('\n');
-    expect(calendar).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data\): .*Invented stay/u);
+    const [calendar, travel, mail, check] = section!.split('\n');
+    expect(calendar).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data; an eventId is its ref after calendar-event:/u);
+    expect(JSON.parse(/: (\[.*\])/u.exec(calendar!)![1]!)).toMatchObject([
+      { ref: 'calendar-event:e1', text: 'Invented stay | Invented Town', travel: 'there and back' }, { travelBlock: true },
+    ]);
+    expect(travel).toBe(calendarTravelCheck);
     const rows = JSON.parse(/: (\[.*\])/u.exec(mail!)![1]!) as { threadId: string; mentions: string; snippet: string; from: string; matchedBy?: string }[];
     // In turn from each day, named forms first and the short ones after; one row per thread; t4 carries a credential, t6 was deleted.
     expect(rows.map(({ threadId, mentions, matchedBy }) => [threadId, mentions, matchedBy ?? 'named'])).toEqual([

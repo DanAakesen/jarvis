@@ -13,6 +13,8 @@ export interface CalendarEvent {
   endsAt: Date;
   allDay: boolean;
   attendeeCount: number;
+  /** The series slot of a recurring instance (Google's `originalStartTime`), part of its travel block ids. */
+  originalStart?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -57,8 +59,11 @@ function normalizeEvent(value: unknown, includeFree = false): CalendarEvent | un
   if (!start || !end || start.allDay !== end.allDay || end.date <= start.date) return undefined;
   const title = typeof event.summary === 'string' ? event.summary : '';
   const location = typeof event.location === 'string' ? event.location : '';
+  const original = record(event.originalStartTime);
+  const originalStart = typeof original?.dateTime === 'string' ? original.dateTime : typeof original?.date === 'string' ? original.date : '';
   return {
     ...(typeof event.id === 'string' && event.id ? { id: event.id } : {}),
+    ...(originalStart ? { originalStart } : {}),
     title,
     location,
     startsAt: start.date,

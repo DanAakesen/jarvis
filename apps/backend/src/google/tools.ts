@@ -375,6 +375,14 @@ function travelEventId(identity: string): string {
   return createHash('sha256').update(`jarvis-primary-travel:${identity}`).digest('hex');
 }
 
+/**
+ * The ids of the one-sided travel legs this tool writes for an entry: `there` ends at it (toEventId), `back` leaves it
+ * (fromEventId). The wake's calendar uses them to show which entries already have PI's travel (#2269).
+ */
+export function travelLegIds(eventId: string, originalStart = ''): { readonly there: string; readonly back: string } {
+  return { there: travelEventId(`to:${eventId}:${originalStart}`), back: travelEventId(`from:${eventId}:${originalStart}`) };
+}
+
 function eventTimes(event: Record<string, unknown>, timeZone: string): { start: Date; end: Date } | undefined {
   const start = object(event.start);
   const end = object(event.end);
