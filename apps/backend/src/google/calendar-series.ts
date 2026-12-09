@@ -4,7 +4,7 @@ import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 type Json = Record<string, unknown>;
 
 /** Google calendar ids are addresses or opaque ids; `#` appears in the shared holiday calendars. */
-export const calendarIdPattern = '^[A-Za-z0-9._@#+-]{1,256}$';
+export const calendarIdPattern = '^(?!\\.+$)[A-Za-z0-9._@#+-]{1,256}$';
 
 /** The events collection of one calendar; `primary` is the owner's main calendar and what every caller used before. */
 export function eventsPath(calendarId = 'primary'): string {
@@ -54,6 +54,8 @@ export interface SeriesSplit {
   readonly instance: Json;
   readonly master: Json;
   readonly recurrence: string[];
+  /** EXDATE lines for the occurrences deleted on or after the split, which the new series must not bring back. */
+  readonly deleted: string[];
   readonly until: string;
   readonly splitDay: string;
   readonly first: boolean;
@@ -79,8 +81,22 @@ export async function readSplit(
   const guests = (event: Json) => Array.isArray(event.attendees) && event.attendees.some((guest) => record(guest)?.self !== true);
   if (guests(master) || guests(instance)) throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
   const split = instantOf(original);
-  const count = recurrence.map((line) => /^RRULE:.*(?:^|;)COUNT=(\d+)/u.exec(line)?.[1]).find((value) => value !== undefined);
+  const day = (typeof original!.date === 'string' ? original!.date : String(original!.dateTime).slice(0, 10)).replaceAll('-', '');
+  // Google keeps a deleted or moved single occurrence as an exception event of the series, not as a date on the master.
+  if (typeof master.iCalUID !== 'string' || !master.iCalUID) throw new SeriesRefusal('Calendar did not identify this series. Refresh and try again.');
+  const exceptions = await google.request('calendar', `${path}?${new URLSearchParams({
+    iCalUID: master.iCalUID, showDeleted: 'true', maxResults: '2500', fields: 'items(id,status,recurringEventId,originalStartTime)',
+  })}`, { signal });
+  const later = (Array.isArray(exceptions.items) ? exceptions.items : []).map(record)
+    .filter((item): item is Json => item !== undefined && item.recurringEventId === master.id && item.id !== instance.id && instantOf(record(item.originalStartTime)) >= split);
+  if (later.some((item) => item.status !== 'cancelled')) {
+    throw new SeriesRefusal('A later occurrence of this series was moved or edited, and splitting here would lose that change. Change the whole series instead, or undo that edit first.');
+  }
+  const deleted = later.map((item) => record(item.originalStartTime)!).map((time) => typeof time.date === 'string'
+    ? `EXDATE;VALUE=DATE:${time.date.replaceAll('-', '')}`
+    : `EXDATE:${new Date(instantOf(time)).toISOString().replace(/[-:]|\.\d{3}/gu, '')}`);
   let remainingCount: number | undefined;
+  const count = recurrence.map((line) => /^RRULE:.*(?:^|;)COUNT=(\d+)/u.exec(line)?.[1]).find((value) => value !== undefined);
   if (count !== undefined) {
     const params = new URLSearchParams({
       showDeleted: 'true', maxResults: '2500', timeMax: new Date(split + 36 * 3_600_000).toISOString(), fields: 'items(originalStartTime)',
@@ -90,9 +106,8 @@ export async function readSplit(
     remainingCount = Number(count) - before;
     if (remainingCount < 1) throw new SeriesRefusal('Calendar did not return the occurrences of this series. Refresh and try again.');
   }
-  const day = (typeof original!.date === 'string' ? original!.date : String(original!.dateTime).slice(0, 10)).replaceAll('-', '');
   return {
-    instance, master, recurrence, until: untilBefore(original!), splitDay: day,
+    instance, master, recurrence, deleted, until: untilBefore(original!), splitDay: day,
     first: instantOf(record(master.start)) === split,
     ...(remainingCount !== undefined ? { remainingCount } : {}),
     newId: createHash('sha256').update(`jarvis-series-split:${calendarId}:${String(master.id)}:${split}`).digest('hex').slice(0, 32),

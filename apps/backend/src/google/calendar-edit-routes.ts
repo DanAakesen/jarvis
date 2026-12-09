@@ -152,13 +152,13 @@ export function registerCalendarEdits(app: FastifyInstance, google: GoogleApiCli
           body.end = { ...(body.end as object), timeZone };
         }
         const later = request.body.recurrence !== undefined ? request.body.recurrence
-          : laterRecurrence(split.recurrence, split.splitDay, split.remainingCount);
+          : [...laterRecurrence(split.recurrence, split.splitDay, split.remainingCount), ...split.deleted];
         if (later.length) body.recurrence = later; else delete body.recurrence;
         const note = (split.instance.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private?.[noteProperty];
         for (const [key, value] of Object.entries({
           location: split.instance.location, description: split.instance.description, reminders: split.instance.reminders,
           transparency: split.instance.transparency,
-          extendedProperties: typeof note === 'string' ? { private: { [noteProperty]: note } } : undefined,
+          extendedProperties: typeof note === 'string' && request.body.noteId !== null ? { private: { [noteProperty]: note } } : undefined,
         })) if (body[key] === undefined && value !== undefined) body[key] = value;
         // The new series goes in first under a fixed id: if closing the old one fails, a retry finds it and finishes the job.
         try {

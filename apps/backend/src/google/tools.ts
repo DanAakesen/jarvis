@@ -2154,7 +2154,11 @@ export function createGoogleModule(
           let truncated = false;
           results.forEach((result, index) => {
             const calendarId = ids[index] ?? 'primary';
-            if (result.status === 'rejected') { failedCalendarIds.push(calendarId); return; }
+            if (result.status === 'rejected') {
+              request.log.warn({ kind: result.reason instanceof GoogleApiError ? result.reason.kind : 'error' }, 'calendar.events_partial_failure');
+              failedCalendarIds.push(calendarId);
+              return;
+            }
             truncated ||= result.value.truncated;
             const readOnly = result.value.accessRole === 'reader' || result.value.accessRole === 'freeBusyReader';
             for (const event of result.value.events) {
