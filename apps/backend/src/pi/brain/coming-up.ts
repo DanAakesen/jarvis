@@ -1,11 +1,11 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
-import { gmailHeaders } from '../../google/tools.js';
-import { readCalendarEvents } from '../../proactive/sources/calendar-reader.js';
+import { gmailHeaders, travelLegIds } from '../../google/tools.js';
+import { readCalendarEvents, type CalendarEvent } from '../../proactive/sources/calendar-reader.js';
 import { decodeHeaderWords, senderName } from '../../proactive/sources/mail.js';
 import { calendarFact, cleanSourceText, sourceFailureReason } from '../../proactive/sources/shared.js';
 import { copenhagenDateStart, dayKey, shiftDate } from '../../proactive/time.js';
-import { mailCalendarCheck } from './wake.js';
+import { calendarTravelCheck, mailCalendarCheck } from './wake.js';
 
 /**
  * What every wake carries about the next days (#2261): the whole Copenhagen days of today and the next two, the calendar for
@@ -195,22 +195,63 @@ async function readComingUpMail(google: GoogleApiClient, dates: readonly string[
   }
 }
 
+/** How far after these days a leg back is looked for, so a stay that ends later still shows whether PI's travel back exists. */
+const LATER_TRAVEL_DAYS = 14;
+/** `readCalendarEvents` returns at most this many; a full read may have left a leg back out. */
+const MAX_LATER_EVENTS = 50;
+
+/**
+ * PI's own one-sided travel legs (#2269): their ids are derived from the entry they serve (`travelLegIds`), so the calendar shows
+ * which entries already have travel there or back and which rows are such legs. An entry with a place that ends after these days
+ * has its leg back looked for in one further read.
+ */
+async function travelMarks(google: GoogleApiClient, events: readonly CalendarEvent[], until: Date, signal: AbortSignal) {
+  const latest = Math.max(...events.filter((event) => event.id && event.location).map((event) => event.endsAt.getTime()));
+  let later: CalendarEvent[] = [];
+  let laterUnread = false;
+  if (latest > until.getTime()) {
+    const cap = until.getTime() + LATER_TRAVEL_DAYS * 86_400_000;
+    try {
+      later = await readCalendarEvents(google, { from: until, to: new Date(Math.min(latest, cap) + 86_400_000), signal });
+      // A stay that ends after the cap, or a read that filled its rows, may hide a leg back: say so rather than call it missing.
+      laterUnread = latest > cap || later.length >= MAX_LATER_EVENTS;
+    } catch { laterUnread = true; }
+  }
+  const ids = new Set([...events, ...later].flatMap((event) => event.id ? [event.id] : []));
+  const legs = new Map<string, string>();
+  const blocks = new Set<string>();
+  for (const event of events) {
+    if (!event.id) continue;
+    const { there, back } = travelLegIds(event.id, event.originalStart);
+    const found = [...(ids.has(there) ? ['there'] : []), ...(ids.has(back) ? ['back'] : [])];
+    if (found.length) legs.set(event.id, found.join(' and '));
+    blocks.add(there).add(back);
+  }
+  return { legs, blocks, laterUnread };
+}
+
 async function readComingUpCalendar(google: GoogleApiClient, now: Date, dates: readonly string[], signal: AbortSignal) {
   const days = dates.join(', ');
   try {
+    const until = copenhagenDateStart(shiftDate(dates.at(-1)!, 1));
     // Free events count: Google marks an all-day event, such as a stay, as free by default.
-    const events = await readCalendarEvents(google, {
-      from: copenhagenDateStart(dates[0]!), to: copenhagenDateStart(shiftDate(dates.at(-1)!, 1)), signal, includeFree: true,
-    });
+    const events = await readCalendarEvents(google, { from: copenhagenDateStart(dates[0]!), to: until, signal, includeFree: true });
     const observedAt = now.toISOString();
-    const rows = events.map((event) => calendarFact(event, 'Calendar', observedAt))
-      .filter((fact) => !hasCredentialMarker(fact.ref) && !hasCredentialMarker(fact.text))
-      .map((fact) => ({ ref: fact.ref, text: fact.text.slice(0, 200), startsAt: fact.startsAt, endsAt: fact.endsAt, allDay: fact.allDay === true }));
+    const { legs, blocks, laterUnread } = await travelMarks(google, events, until, signal);
+    const rows = events.map((event) => ({ event, fact: calendarFact(event, 'Calendar', observedAt) }))
+      .filter(({ fact }) => !hasCredentialMarker(fact.ref) && !hasCredentialMarker(fact.text))
+      .map(({ event, fact }) => ({
+        ref: fact.ref, text: fact.text.slice(0, 200), startsAt: fact.startsAt, endsAt: fact.endsAt, allDay: fact.allDay === true,
+        ...(event.free ? { free: true } : {}), ...(event.response ? { response: event.response } : {}),
+        ...(event.id && blocks.has(event.id) ? { travelBlock: true } : event.id && legs.has(event.id) ? { travel: legs.get(event.id) } : {}),
+      }));
     if (!rows.length) return { ok: true, text: `Calendar for ${days} (whole days): no events.` };
     return {
       ok: true,
-      text: `Calendar for ${days} (whole days, source data): ${JSON.stringify(rows.slice(0, MAX_CALENDAR_ROWS))}` +
-        (rows.length > MAX_CALENDAR_ROWS ? ` ${rows.length - MAX_CALENDAR_ROWS} later events are not shown.` : ''),
+      text: `Calendar for ${days} (whole days, source data; travel: PI's legs for an entry, travelBlock: such a leg; response: his answer to an invitation): ${JSON.stringify(rows.slice(0, MAX_CALENDAR_ROWS))}` +
+        (rows.length > MAX_CALENDAR_ROWS ? ` ${rows.length - MAX_CALENDAR_ROWS} later events are not shown.` : '') +
+        (laterUnread ? ' Travel after these days could not be read; add no leg back after them.' : ''),
+      entries: true,
     };
   } catch (error) {
     return { ok: false, text: `Calendar context unavailable (${sourceFailureReason(error, signal)}).` };
@@ -218,8 +259,9 @@ async function readComingUpCalendar(google: GoogleApiClient, now: Date, dates: r
 }
 
 /**
- * The sections for the wake, in order: the calendar of the whole days, the mail that mentions them, and the instruction to compare
- * them, which follows only when both were read. Without the calendar the wake is told that the comparison could not be made.
+ * The sections for the wake, in order: the calendar of the whole days and, when it has entries or the mail may add one, the
+ * travel check; the mail that mentions them, and the instruction to compare them, which follows only when both were read. Without
+ * the calendar the wake is told that the comparison could not be made.
  */
 export async function readComingUp(google: GoogleApiClient, now: Date, signal: AbortSignal,
   sources: { readonly calendar: boolean; readonly mail: boolean }): Promise<string[]> {
@@ -231,5 +273,8 @@ export async function readComingUp(google: GoogleApiClient, now: Date, signal: A
   const compare = mail?.state !== 'rows' ? []
     : calendar?.ok ? [mailCalendarCheck]
       : [`The comparison with the calendar could not be made (${calendar ? 'calendar unavailable' : 'the Calendar source is off'}); do not call a commitment missing from the calendar.`];
-  return [calendar?.text, mail?.text, ...compare].filter((text): text is string => Boolean(text));
+  // The travel check follows a calendar that has entries, and any read calendar the mail comparison may add an entry to.
+  const travel = calendar?.ok && (calendar.entries || compare.length) ? [calendarTravelCheck] : [];
+  return [calendar?.text, ...travel, mail?.text, ...compare]
+    .filter((text): text is string => Boolean(text));
 }

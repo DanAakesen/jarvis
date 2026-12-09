@@ -7,7 +7,7 @@ import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { createGoogleModule } from './tools.js';
+import { createGoogleModule, travelLegIds } from './tools.js';
 
 type Json = Record<string, unknown>;
 interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly sendUpdates?: string | null; readonly body?: unknown }
@@ -434,13 +434,19 @@ ${selected.description}`,
     expect(writes(calls)).toEqual([]);
   });
 
-  it('does not count the all-day stay a leg leads to as being in its way', async () => {
+  it('writes the leg to an all-day stay, ignoring the stay as in its way, under the id the wake calendar marks; a block Dan removed stays removed', async () => {
     const stay = { id: 'stay', summary: 'Invented stay', start: { date: '2026-11-23' }, end: { date: '2026-11-25' }, etag: '"stay-v1"' };
-    const { call } = tools({ events: [stay] });
-    expect(await call('calendar_add_travel_buffer', {
-      toEventId: 'stay', summary: 'Travel to Invented stay (estimate)', from: 'Invented Home Town', to: 'Invented Stay Town',
+    const { call, events } = tools({ events: [stay] });
+    // PI may copy the row's ref; the prefix is not part of the id.
+    const leg = {
+      toEventId: 'calendar-event:stay', summary: 'Travel to Invented stay (estimate)', from: 'Invented Home Town', to: 'Invented Stay Town',
       startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z',
-    }, null, '00000000-0000-4000-8000-000000000706')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    };
+    expect(await call('calendar_add_travel_buffer', leg, null, '00000000-0000-4000-8000-000000000706'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed', eventId: travelLegIds('stay').there } });
+    events.find(({ id }) => id === travelLegIds('stay').there)!.status = 'cancelled';
+    expect(await call('calendar_add_travel_buffer', leg, null, '00000000-0000-4000-8000-000000000708')).toMatchObject({ outcome: 'ok',
+      result: { status: 'conflict', detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' } });
   });
 
   it('in a wake writes no block without two known ends, and tells what it changed in a block it patches', async () => {

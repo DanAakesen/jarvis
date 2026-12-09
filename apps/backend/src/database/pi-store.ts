@@ -214,7 +214,7 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
     async recentOutreach(owner, before, signal) {
       const result = await query<{ at: Date; text: string }>(databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('before', sql.DateTime2, before),
-      `SELECT TOP (12) receipt.at, LEFT(receipt.message_text, 160) AS text
+      `SELECT TOP (8) receipt.at, LEFT(receipt.message_text, 240) AS text
         FROM dbo.pi_message AS receipt
         WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
           AND receipt.at BETWEEN DATEADD(day, -3, @before) AND @before
