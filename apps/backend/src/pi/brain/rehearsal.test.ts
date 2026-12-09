@@ -19,7 +19,7 @@ import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry, type PiBrainRun } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
-import { formatRehearsal, holdWhileRehearsing, rehearse } from './rehearsal.js';
+import { formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse } from './rehearsal.js';
 import { isLocalRequest } from './rehearsal-server.js';
 import { createBrainTools } from './tools.js';
 
@@ -81,6 +81,40 @@ describe('PI rehearsal', () => {
     expect(report.costDkk).toBeGreaterThan(0);
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'scoring')).toBe(0);
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'turn')).toBe(85);
+  });
+
+  it('rehearses the scheduled look at a given time with the real look message, and writes no run row, turn or Chat message', async () => {
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
+    const morning = new Date('2026-11-16T06:00:00Z'); // 07:00 in Copenhagen
+    const live = createMemoryEventQueueStore();
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => morning });
+    const report = await rehearse({
+      recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      policies: createMemoryPriorityPolicyStore(), slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
+      wallClock: () => morning,
+      async wake(input): Promise<PiBrainRunResult> {
+        return {
+          ok: true, text: JSON.stringify({ title: 'Invented title', message: 'Invented check-in' }), outcome: 'ok', estimated: false,
+          usage: { inputTokens: 100, cachedTokens: 0, outputTokens: 10 }, costDkk: 0.01, firstTextMs: 1, totalMs: 1, toolResults: [],
+          run: { runId: input.runId, sent: [], actions: [], wrote: [], looked: [] },
+        };
+      },
+    });
+
+    expect(report).toMatchObject({ look: '2026-11-16T07:00', tick: 'done', claimed: 0 });
+    expect(report.wake).toMatchObject({ activationType: 'scheduled', activationSource: 'timer' });
+    expect(report.wake?.body).toContain('Why: a scheduled look or Check now. No new events.');
+    // The 07:00 check-in the server would deliver is reported, not delivered.
+    expect(report.messages).toEqual([expect.objectContaining({ from: 'look', chat: 'Invented check-in' })]);
+    expect(formatRehearsal(report)).toContain('Scheduled look of slot 2026-11-16T07:00');
+    expect(await proactive.runs.latest()).toBeNull();
+    expect(piStore.messages).toHaveLength(0);
+    expect(piStore.turns).toHaveLength(0);
+    expect(await proactive.spend.monthTotalOfKind(monthKey(morning), 'rehearsal')).toBeCloseTo(0.01, 8);
+    expect(() => parseRehearsalRequest({ look: true })).toThrow('--look needs --at');
+    expect(parseRehearsalRequest({ look: true, at: morning.toISOString() })).toMatchObject({ look: true, at: morning });
   });
 
   it('runs a dry wake through the real MCP door: reads run, writes, paid and on-screen tools are stubbed, message_dan is checked, nothing is delivered', async () => {

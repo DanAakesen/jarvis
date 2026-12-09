@@ -111,6 +111,8 @@ export interface PiStore {
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
   latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
   recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
+  /** What PI sent Dan in the three days before `before`, the 07:00 check-ins included: newest first, at most 12, 160 characters each. */
+  recentOutreach(owner: string, before: Date, signal: AbortSignal): Promise<readonly { readonly at: Date; readonly text: string }[]>;
   /** One look at a standing watch, recorded when the wake records it. The cost is filled in when the wake ends. */
   recordLook(watch: string, runId: string, at: Date, signal: AbortSignal): Promise<void>;
   /** Gives every look of a wake its share of what the wake cost. */
@@ -179,6 +181,13 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       return true;
     },
     async recentMorningCheckIns() { return []; },
+    async recentOutreach(owner, before) {
+      const from = before.getTime() - 3 * 86_400_000;
+      return messages.filter(message => message.ownerObjectId?.toLowerCase() === owner.toLowerCase() && message.text &&
+        message.at.getTime() >= from && message.at <= before)
+        .sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 12)
+        .map(message => ({ at: message.at, text: Array.from(message.text!).slice(0, 160).join('') }));
+    },
     async latestProactiveMessageFeedback(owner) {
       const latest = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
         .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
