@@ -341,7 +341,7 @@ describe('the receipts the Google tools declare', () => {
   it('says in plain words what was done and to what, and never shows an internal tool name', async () => {
     const dentist = { subject: 'Dentist', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:45:00+01:00' };
     const cases: [string, Json, Parameters<typeof tools>[0], string][] = [
-      ['calendar_create_event', dentist, {}, 'I added the event "Dentist" to your calendar.'],
+      ['calendar_create_event', dentist, {}, 'I added the event "Dentist" to your calendar, 26 Nov 14:00–14:45.'],
       ['calendar_update_event', { eventId: 'weekly-sync', startDateTime: '2026-11-23T11:00:00+01:00', endDateTime: '2026-11-23T12:00:00+01:00', location: 'Room 4B' },
         { events: [meeting()] }, 'I changed the event "Planning" on your calendar: time from 23 Nov 10:00–11:00 to 23 Nov 11:00–12:00; place from none to "Room 4B".'],
       ['calendar_delete_event', { eventId: 'weekly-sync' }, { events: [meeting()] }, 'I deleted the event "Planning" from your calendar.'],
@@ -459,8 +459,13 @@ ${selected.description}`,
     expect(writes(calls)).toEqual([]);
     const ends = { from: 'Invented Home Town', to: 'Invented Stay Town' };
     const added = await call('calendar_add_travel_buffer', { ...leg, ...ends }, null, wake);
+    // The title does not name the ends, so they are added once; the time comes from the request in the calendar's own zone.
     expect(receiptOutcome(declared('calendar_add_travel_buffer'), { ...leg, ...ends }, added.result)).toEqual({ kind: 'changed',
-      confirmation: 'I added the travel block "Travel to the invented stay (estimate)" from Invented Home Town to Invented Stay Town to your calendar.' });
+      confirmation: 'I added the travel block "Travel to the invented stay (estimate)" to your calendar, Invented Home Town to Invented Stay Town, 23 Nov 13:00–15:00.' });
+    // A title that already carries the route says it once.
+    const routed = { ...leg, ...ends, summary: 'Drive Invented Home Town to Invented Stay Town' };
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), routed, added.result)).toEqual({ kind: 'changed',
+      confirmation: 'I added the travel block "Drive Invented Home Town to Invented Stay Town" to your calendar, 23 Nov 13:00–15:00.' });
     const later = { ...leg, ...ends, startDateTime: '2026-11-23T11:30:00Z' };
     const patched = await call('calendar_add_travel_buffer', later, null, wake);
     expect(receiptOutcome(declared('calendar_add_travel_buffer'), later, patched.result)).toEqual({ kind: 'changed',

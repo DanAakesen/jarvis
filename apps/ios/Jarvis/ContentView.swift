@@ -176,6 +176,9 @@ struct ContentView: View {
             await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
         }
         .onDisappear { workspaceRuntime.resetSession() }
+        .onChange(of: navigation.currentDestination, initial: true) { _, destination in
+            JarvisApprovalNotificationCoordinator.shared.isChatOpen = destination == .chat
+        }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }

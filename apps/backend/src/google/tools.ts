@@ -453,6 +453,14 @@ function calendarChanges(before: Record<string, unknown> | undefined, patch: Rec
   return changes;
 }
 
+/** `, 12 Dec 14:00–15:30` for the time a create request asks for, or nothing when it names none. */
+function requestedWhen(input: Record<string, unknown>, timeZone: string): string {
+  const when = whenText(typeof input.startDateTime === 'string'
+    ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
+    : { start: { date: input.startDate }, end: { date: input.endDate } }, timeZone);
+  return when === undefined ? '' : `, ${when}`;
+}
+
 /** `: time from … to …; place from … to …` for a receipt, or nothing when the result names no change. */
 function changesText(value: unknown): string {
   const changes = Array.isArray(value) ? value.filter((change): change is string => typeof change === 'string' && change.length > 0) : [];
@@ -1021,7 +1029,7 @@ export function createGoogleModule(
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       receipt: {
         intent: (input) => `add ${about('event', input.subject)} to your calendar`,
-        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.subject)} to your calendar.` : undefined,
+        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
@@ -1085,9 +1093,12 @@ export function createGoogleModule(
           if (result.status !== 'completed') return undefined;
           const changes = changesText(result.changes);
           if (changes) return `I changed ${about('travel block', input.summary)} on your calendar${changes}.`;
+          // The title usually names the route already; the ends are added only when it does not, so the route is said once.
           const from = receiptName(input.from, 60);
           const to = receiptName(input.to, 60);
-          return `I added ${about('travel block', input.summary)}${from && to ? ` from ${from} to ${to}` : ''} to your calendar.`;
+          const title = String(input.summary ?? '').toLowerCase();
+          const route = from && to && !(title.includes(from.toLowerCase()) && title.includes(to.toLowerCase())) ? `, ${from} to ${to}` : '';
+          return `I added ${about('travel block', input.summary)} to your calendar${route}${requestedWhen(input, timeZone)}.`;
         },
       },
       execute: async (raw, request, signal) => {
