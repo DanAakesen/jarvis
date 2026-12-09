@@ -372,14 +372,15 @@ export function createBrain(options: BrainOptions) {
     const held = finalMessageSent ? undefined : heldOutreach(outcome);
     const correctable = held && isCorrectableHold(held.reason) ? held : undefined;
     const told = new Set(outcome.run.sent.flatMap(message => message.eventRefs ?? []));
-    const spoke = reachedOwner(outcome, finalMessageSent);
+    // Only a real message settles events or switches off the retry; a durable action alone does not.
+    const spoke = outcome.run.sent.length > 0 || finalMessageSent;
     const unnamed = correctable && !spoke && !outcome.run.heldEventIds?.length ? correctable : undefined;
     const returning = events.flatMap((event): HeldEvent[] => {
       const code = outcome.run.heldEvents?.[event.id];
       const hold = isDigestChange(event) || told.has(event.id) ? undefined : unnamed ?? (code && { reason: outreachRefusalReason(code), code });
       return hold ? [{ event, held: hold }] : [];
     });
-    const outreach = correctable ? backgroundOutreachReceipt(spoke ? 'sent' : 'quiet') : outreachResult(outcome, finalMessageSent);
+    const outreach = correctable ? backgroundOutreachReceipt(reachedOwner(outcome, finalMessageSent) ? 'sent' : 'quiet') : outreachResult(outcome, finalMessageSent);
     const passedOver = outreach === backgroundOutreachReceipt('quiet') || (outreach === backgroundOutreachReceipt('sent') && !finalMessageSent);
     const ending = (event: QueuedEvent, earlier = passedOver && !told.has(event.id) && returnedHold(event.heldOutreach)) =>
       isDigestChange(event) ? decision : earlier ? afterHoldReceipt('quiet_after_hold', earlier) : outreach;
@@ -434,7 +435,7 @@ export function createBrain(options: BrainOptions) {
 
   /** The refusal code of an outreach this wake held, for the run's log line. */
   function holdLogFields(outcome: PiBrainRunResult, finalMessageSent = false): LogFields {
-    const held = reachedOwner(outcome, finalMessageSent) ? undefined : heldOutreach(outcome);
+    const held = outcome.run.sent.length > 0 || finalMessageSent ? undefined : heldOutreach(outcome);
     return held?.code ? { holdCode: held.code } : {};
   }
 
