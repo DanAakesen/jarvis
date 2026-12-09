@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
 import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
 import { createMemoryEventQueueStore, type EventQueueStore } from '../../proactive/events/event-queue.js';
@@ -10,7 +11,7 @@ import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import type { EventConsumer } from '../../proactive/events/wiring.js';
 import { contentOf } from '../../proactive/events/content.js';
 import type { ProactiveStore } from '../../proactive/store.js';
-import { monthKey } from '../../proactive/time.js';
+import { latestSlotAtOrBefore, monthKey } from '../../proactive/time.js';
 import { proactiveNotificationAlert } from '../../push/reply-notifications.js';
 import type { PiBackgroundSlotStatus } from '../activation-slots.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
@@ -30,6 +31,9 @@ import { createBrain, type BrainOptions, type BrainTick } from './runner.js';
  * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the hosted agent: the MCP door
  * runs read-only tools for real and stubs the rest, and `message_dan` runs its checks and records the message instead of sending it.
  * Without it the wake is captured, not run. Every model call is stored as spend of kind `rehearsal`.
+ *
+ * With `look` the brain's own scheduled-look path runs once instead of a tick, for the 07:00 or 18:00 slot at or before `at`, over
+ * the same copies (often none): the same wake message as the real look, with its run row and delivery held back as well.
  */
 
 type LogFields = Record<string, string | number | boolean>;
@@ -37,7 +41,7 @@ type LogFields = Record<string, string | number | boolean>;
 /** The context readers of the real brain, so a rehearsed wake gets the context a real one would. */
 export type BrainContextReaders = Pick<BrainOptions,
   'readWakeSources' | 'readLooseEnds' | 'takeLiveSourceContext' | 'readXWatchlist' | 'readChangeRecall' | 'readIndexedContext' |
-  'readOwnerContext'>;
+  'readOwnerContext' | 'readMorningProfileSeed'>;
 
 export interface RehearsalOptions {
   readonly recorded: readonly RecordedEvent[];
@@ -49,7 +53,7 @@ export interface RehearsalOptions {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs'>;
   /** Read-only: a missing policy is not stored. */
   readonly policies: Pick<PriorityPolicyStore, 'current' | 'at'>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
   /** The production turn count, spacing and recovery figures as of `at` (read-only). */
   readonly slotStatus: (at: Date) => Promise<PiBackgroundSlotStatus>;
   /** How earlier events of each class ended in production (read-only). */
@@ -60,6 +64,8 @@ export interface RehearsalOptions {
   readonly wake?: PiGateway['runBrain'] | undefined;
   /** Pretend a turn is free now (no spacing, daily turn fuse or spend today), to see what the wake would get. */
   readonly freeTurn?: boolean;
+  /** Rehearse the scheduled look of the slot at or before `at` instead of a tick. */
+  readonly look?: boolean;
   /** Ends the tick, the scoring and the wake. */
   readonly signal?: AbortSignal | undefined;
   /** The wall clock the spend is dated by. */
@@ -80,7 +86,7 @@ export interface RehearsedEvent {
 }
 
 export interface WouldBeMessage {
-  readonly from: 'message_dan' | 'x_watch' | 'tick';
+  readonly from: 'message_dan' | 'x_watch' | 'tick' | 'look';
   readonly chat: string;
   readonly pushTitle: string | null;
   readonly pushBody: string | null;
@@ -114,8 +120,11 @@ export interface RehearsalReport {
   readonly processedInProduction: number;
   readonly copied: number;
   readonly screening: ScreenResult | undefined;
-  readonly tick: BrainTick['outcome'];
+  /** For a look: `done` when it reached the wake, else `skipped` (the reason is in the notes). */
+  readonly tick: BrainTick['outcome'] | 'skipped';
   readonly claimed: number;
+  /** The slot of a rehearsed scheduled look. */
+  readonly look?: string | undefined;
   readonly wake: RehearsedWake | undefined;
   readonly events: readonly RehearsedEvent[];
   readonly messages: readonly WouldBeMessage[];
@@ -171,7 +180,8 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       costDkk += entry.estimatedDkk;
     },
   };
-  const proactive = { ...options.proactive, spend };
+  // The run row of a rehearsed look is not written; nothing else of the runs store writes.
+  const proactive = { ...options.proactive, spend, runs: { ...options.proactive.runs, async finish() { return true; } } };
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
@@ -227,8 +237,17 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     priority: { async screen(input) { screening = await service.screen(input); return screening; } },
     logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
   });
-  brain.wake();
-  const tick = await brain.tick(options.signal ?? AbortSignal.timeout(REHEARSAL_DEADLINE_MS));
+  const signal = options.signal ?? AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
+  const look = options.look ? latestSlotAtOrBefore(options.at).key : undefined;
+  let tick: Pick<RehearsalReport, 'tick' | 'claimed'>;
+  if (look) {
+    await brain.runScheduled({ run: { id: randomUUID(), slot: look, trigger: 'scheduled' }, generation: 0 }, signal);
+    tick = { tick: wake ? 'done' : 'skipped', claimed: decisions[0]?.events.length ?? 0 };
+  } else {
+    brain.wake();
+    const result = await brain.tick(signal);
+    tick = { tick: result.outcome, claimed: result.claimed };
+  }
 
   const woken = new Map((decisions[0]?.events ?? []).map(({ id }, index) => [id, index + 1]));
   const recordedById = new Map(options.recorded.map((entry) => [entry.event.id, entry]));
@@ -260,7 +279,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       text: message.text, notificationTitle: message.notificationTitle ?? null, notificationBody: message.notificationBody ?? null,
       proactiveRunId: 'budget',
     });
-    return { from: 'tick', chat: message.text, pushTitle: alert?.title ?? null, pushBody: alert?.body ?? null };
+    return { from: look ? 'look' : 'tick', chat: message.text, pushTitle: alert?.title ?? null, pushBody: alert?.body ?? null };
   });
   const fromWake = (log?.messages ?? []).map((message): WouldBeMessage => ({
     from: message.channel === 'chat' ? 'message_dan' : 'x_watch', chat: message.text, pushTitle: message.pushTitle, pushBody: message.pushBody,
@@ -268,7 +287,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   return {
     at: options.at, loaded: options.recorded.length,
     processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
-    copied: original.size, screening, tick: tick.outcome, claimed: tick.claimed, events, notes,
+    copied: original.size, screening, ...tick, look, events, notes,
     wake: wake ? {
       ...wake, events: decisions[0]?.events.length ?? 0,
       ...(result ? { run: {
@@ -305,7 +324,9 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
   } else {
     add('- The wake was not run (add --wake), so no tool ran and no message_dan check was made.');
   }
-  add('- Not rehearsed: watches, the evening reflection and the scheduled looks.');
+  add(report.look
+    ? '- Not rehearsed: watches and the evening reflection. The look\'s run row was not written; its 07:00 check-in is a would-be message.'
+    : '- Not rehearsed: watches, the evening reflection and the scheduled looks (rehearse one with --look).');
   add();
   add(`Loaded ${report.loaded} recorded events (${report.processedInProduction} already processed in production); ${report.copied} copied into an in-memory queue.`);
   add();
@@ -318,7 +339,8 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
     ? `   ${screen.closed} closed below the floor, ${screen.collapsed} folded into a burst lead, ${screen.held} closures held back, ${screen.ordered.length} ordered for the wake.`
     : '   Not reached.');
   add('3. Claim, admission and the gates of a wake');
-  add(`   Tick outcome: ${report.tick}${report.tick === 'done' ? ' (the tick reached the wake)' : ''}; ${report.claimed} claimed.`);
+  if (report.look) add(`   Scheduled look of slot ${report.look} (Copenhagen time), run as the real look runs.`);
+  add(`   ${report.look ? 'Look' : 'Tick'} outcome: ${report.tick}${report.tick === 'done' ? ' (it reached the wake)' : ''}; ${report.claimed} claimed.`);
   add('4. PI wake');
   if (report.wake) {
     add(`   ${report.wake.activationType}/${report.wake.activationSource} with ${report.wake.events} events and a ${report.wake.body.length}-character message${options.showWake ? ':' : ' (--show-wake prints it).'}`);
@@ -377,6 +399,7 @@ export interface RehearsalRequest {
   readonly freeTurn: boolean;
   readonly showWake: boolean;
   readonly wake: boolean;
+  readonly look: boolean;
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
@@ -392,14 +415,16 @@ function instant(value: unknown, name: string): Date | undefined {
 export function parseRehearsalRequest(value: unknown): RehearsalRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RangeError('The request is not an object.');
   const input = value as Record<string, unknown>;
-  const allowed = ['ids', 'since', 'until', 'limit', 'at', 'freeTurn', 'showWake', 'wake'];
+  const allowed = ['ids', 'since', 'until', 'limit', 'at', 'freeTurn', 'showWake', 'wake', 'look'];
   if (Object.keys(input).some((key) => !allowed.includes(key))) throw new RangeError('The request has an unknown field.');
   const ids = input.ids === undefined ? undefined
     : Array.isArray(input.ids) && input.ids.length > 0 && input.ids.length <= SCREEN_WINDOW &&
       input.ids.every((id) => typeof id === 'string' && uuid.test(id))
       ? (input.ids as string[]).map((id) => id.toLowerCase())
       : (() => { throw new RangeError('--ids takes event ids separated by commas.'); })();
-  if ((ids === undefined) === (input.since === undefined) || (ids && input.until !== undefined)) {
+  const look = input.look === true;
+  if (look && input.at === undefined) throw new RangeError('--look needs --at, the time the look runs at.');
+  if ((ids && input.since !== undefined) || (!look && ids === undefined && input.since === undefined) || (ids && input.until !== undefined)) {
     throw new RangeError('Give either --since (with an optional --until) or --ids.');
   }
   const limit = input.limit === undefined ? 50 : input.limit;
@@ -415,7 +440,7 @@ export function parseRehearsalRequest(value: unknown): RehearsalRequest {
   const at = instant(input.at, 'at');
   return {
     ...(ids ? { ids } : {}), ...(since ? { since } : {}), ...(until ? { until } : {}), ...(at ? { at } : {}),
-    limit, freeTurn: flag('freeTurn'), showWake: flag('showWake'), wake: flag('wake'),
+    limit, freeTurn: flag('freeTurn'), showWake: flag('showWake'), wake: flag('wake'), look: flag('look'),
   };
 }
 
@@ -464,8 +489,9 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
 
   async function attemptRun(request: RehearsalRequest, signal: AbortSignal): Promise<{ readonly status: 'done' | 'refused'; readonly text: string }> {
     const refused = (text: string) => ({ status: 'refused' as const, text: `Refused: ${text}\n` });
-    const recorded = await options.load(request);
-    if (recorded.length === 0) return { status: 'done', text: 'No recorded events match. Nothing was rehearsed.\n' };
+    // A look needs no recorded events: without --ids or --since it runs over an empty queue.
+    const recorded = request.ids || request.since ? await options.load(request) : [];
+    if (recorded.length === 0 && !request.look) return { status: 'done', text: 'No recorded events match. Nothing was rehearsed.\n' };
     const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
     const [settings, policy] = await Promise.all([options.proactive.settings.read(), options.policies.current()]);
     const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
@@ -476,7 +502,7 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
       return refused(`${spentDkk.toFixed(2)} of ${limitDkk.toFixed(2)} DKK is spent this month and the rehearsal could cost up to ${worstCaseDkk.toFixed(4)} DKK.`);
     }
     const report = await rehearse({
-      ...options, recorded, at, signal, freeTurn: request.freeTurn, wake: request.wake ? options.wake : undefined,
+      ...options, recorded, at, signal, freeTurn: request.freeTurn, look: request.look, wake: request.wake ? options.wake : undefined,
     });
     return { status: 'done', text: formatRehearsal(report, { showWake: request.showWake }) };
   }

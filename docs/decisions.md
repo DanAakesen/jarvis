@@ -18,6 +18,17 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · A scheduled look checks mail against the calendar, and a look can be rehearsed
+
+The owner's benchmark case failed: a confirmation mail for something happening the next day was in the mailbox, the calendar had no entry and PI said nothing ([#2261](https://github.com/DanAakesen/jarvis/issues/2261)). Mail reached PI only as an arrival event, the 07:00 and 18:00 looks carried no mail, and the owner's routine starts from notes and tasks.
+
+- **The look reads mail itself.** A scheduled look (07:00, 18:00 and Check now; not an event wake and not the evening reflection) carries one paragraph, `lookMailReview` in [wake.ts](../apps/backend/src/pi/brain/wake.ts), while the Mail and Calendar sources are both on: use `mail_search` to find confirmations of dated commitments in the next few days (travel, stays, tickets, appointments, deliveries and the like; one may have arrived weeks ago), compare them with the calendar in one step, and tell Dan once about a confirmed commitment the calendar does not show, naming it and its date with the mail as evidence, unless an earlier message already did. At 07:00 the finding goes into the morning check-in.
+- **No mail sample.** The only cheap read, the Mail source, lists unread primary mail of the last two days by sender and subject. A confirmation that matters tomorrow usually arrived days or weeks ago and has been read, so a bounded sample of recent mail would miss the case it is for, and a wide one costs a Gmail call per message on every look. PI chooses the `mail_search` query (Gmail operators such as `newer_than:`), so nothing in code lists senders or words.
+- **An event wake leaves a watch.** The event-wake scope gains one sentence: when an event confirms a dated commitment and PI says nothing now, it uses `watch_create` with `nextLook` shortly before the date.
+- **Repeats.** Nothing new stops the same commitment from being raised at the next look. What exists: every wake tells PI to check prior outreach before messaging, the 07:00 check-in is given the recent check-ins for deduplication, and the Chat store refuses only exactly the same text on the same day. A reworded repeat on another day is not refused by code.
+- **A look can be rehearsed.** `rehearsal-cli --look --at <ISO>` runs the brain's own scheduled-look path (`runScheduled`) once, for the 07:00 or 18:00 slot at or before that time, with the same dry rules as an event rehearsal; the look's run row is not written and the 07:00 check-in is reported as a would-be message. Recorded events can be given with `--ids` or `--since` as waiting events; without them the queue is empty.
+- **Not changed.** The first look, the money rule and fuse, the scorer, `OWNER_EVENT_RULES`, quiet hours, the settings contract and the rules on calendar edits. No migration, setting or store.
+
 ### 2026-12-09 · An event wake stays on its events; the periodic review timer is removed
 
 A rehearsed event wake with 4 events made 18 tool calls, read 381,720 input tokens and cost 0.62 DKK to end, correctly, in silence ([#2259](https://github.com/DanAakesen/jarvis/issues/2259)). Most calls were a general sweep unrelated to the events. The cost is rounds times a fixed prefix, so fewer rounds is the lever.
