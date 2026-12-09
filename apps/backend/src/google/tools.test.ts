@@ -323,8 +323,9 @@ describe('repeating a write', () => {
   });
 });
 
+const declared = (name: string) => createGoogleModule(scriptedGoogle().client, { timeZone: 'Europe/Copenhagen', now }).tools.find((tool) => tool.name === name)!.receipt!;
+
 describe('the receipts the Google tools declare', () => {
-  const declared = (name: string) => createGoogleModule(scriptedGoogle().client, { timeZone: 'Europe/Copenhagen', now }).tools.find((tool) => tool.name === name)!.receipt!;
   const meeting = () => event('weekly-sync', 'Planning', '10:00', '11:00', { etag: '"v4"' });
   const mail = (labelIds: string[]): Json => ({
     id: 'mail-1', labelIds,
@@ -341,7 +342,8 @@ describe('the receipts the Google tools declare', () => {
     const dentist = { subject: 'Dentist', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:45:00+01:00' };
     const cases: [string, Json, Parameters<typeof tools>[0], string][] = [
       ['calendar_create_event', dentist, {}, 'I added the event "Dentist" to your calendar.'],
-      ['calendar_update_event', { eventId: 'weekly-sync', title: 'Planning in Room 4B' }, { events: [meeting()] }, 'I updated the event "Planning in Room 4B" on your calendar.'],
+      ['calendar_update_event', { eventId: 'weekly-sync', startDateTime: '2026-11-23T11:00:00+01:00', endDateTime: '2026-11-23T12:00:00+01:00', location: 'Room 4B' },
+        { events: [meeting()] }, 'I changed the event "Planning" on your calendar: time from 23 Nov 10:00–11:00 to 23 Nov 11:00–12:00; place from none to "Room 4B".'],
       ['calendar_delete_event', { eventId: 'weekly-sync' }, { events: [meeting()] }, 'I deleted the event "Planning" from your calendar.'],
       ['mail_archive', { messageId: 'mail-1' }, { events: [mail(['INBOX', 'UNREAD'])] }, 'I archived the email "Quarterly numbers" from Maria Jensen <maria.jensen@example.com>.'],
     ];
@@ -386,7 +388,7 @@ describe('travel calendar buffers', () => {
     const second = event('appointment-b', 'Dentist', '12:00', '13:00', { etag: '"b-v1"', location: 'Clinic B' });
     const { call, calls } = tools({ events: [first, second] });
     const selected = {
-      summary: 'A to B transfer', description: 'PI-selected route from the email confirmation.',
+      summary: 'A to B transfer', description: 'PI-selected route from the email confirmation.', from: 'Office A', to: 'Clinic B',
       startDateTime: '2026-11-23T10:42:00.000Z', endDateTime: '2026-11-23T11:00:00.000Z',
     };
     const fromB = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000811');
@@ -396,7 +398,8 @@ describe('travel calendar buffers', () => {
     const creates = calls.filter(item => item.method === 'POST');
     expect(creates).toHaveLength(1);
     expect(creates[0]?.body).toMatchObject({
-      summary: selected.summary, description: selected.description,
+      summary: selected.summary, description: `From Office A to Clinic B.
+${selected.description}`,
       start: { dateTime: selected.startDateTime }, end: { dateTime: selected.endDateTime },
     });
     expect(calls.find(item => item.method === 'POST')?.sendUpdates).toBe('none');
@@ -435,9 +438,27 @@ describe('travel calendar buffers', () => {
     const stay = { id: 'stay', summary: 'Invented stay', start: { date: '2026-11-23' }, end: { date: '2026-11-25' }, etag: '"stay-v1"' };
     const { call } = tools({ events: [stay] });
     expect(await call('calendar_add_travel_buffer', {
-      toEventId: 'stay', summary: 'Travel to Invented stay (30-minute estimate)',
-      startDateTime: '2026-11-23T13:30:00Z', endDateTime: '2026-11-23T14:00:00Z',
+      toEventId: 'stay', summary: 'Travel to Invented stay (estimate)', from: 'Invented Home Town', to: 'Invented Stay Town',
+      startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z',
     }, null, '00000000-0000-4000-8000-000000000706')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+  });
+
+  it('in a wake writes no block without two known ends, and tells what it changed in a block it patches', async () => {
+    const { call, calls } = tools();
+    const leg = { legKey: 'invented-leg', summary: 'Travel to the invented stay (estimate)', startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' };
+    const wake = '00000000-0000-4000-8000-000000000707';
+    for (const ends of [{}, { from: 'Invented Town' }, { from: 'origin unknown', to: 'Invented Town' }, { from: 'Home', to: 'Invented Town' }]) {
+      expect(await call('calendar_add_travel_buffer', { ...leg, ...ends }, null, wake), JSON.stringify(ends)).toMatchObject({ outcome: 'refused' });
+    }
+    expect(writes(calls)).toEqual([]);
+    const ends = { from: 'Invented Home Town', to: 'Invented Stay Town' };
+    const added = await call('calendar_add_travel_buffer', { ...leg, ...ends }, null, wake);
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), { ...leg, ...ends }, added.result)).toEqual({ kind: 'changed',
+      confirmation: 'I added the travel block "Travel to the invented stay (estimate)" from Invented Home Town to Invented Stay Town to your calendar.' });
+    const later = { ...leg, ...ends, startDateTime: '2026-11-23T11:30:00Z' };
+    const patched = await call('calendar_add_travel_buffer', later, null, wake);
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), later, patched.result)).toEqual({ kind: 'changed',
+      confirmation: 'I changed the travel block "Travel to the invented stay (estimate)" on your calendar: time from 23 Nov 13:00–15:00 to 23 Nov 12:30–15:00.' });
   });
 });
 describe('recurring calendar events', () => {

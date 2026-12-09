@@ -49,6 +49,11 @@ export interface JarvisTool {
   readonly validateInput?: (input: unknown) => boolean;
   /** How a result of this tool becomes a receipt for an autonomous change. Without it the tool never produces an "I did X" claim. */
   readonly receipt?: ToolReceipt;
+  /**
+   * Why a background wake may not make this call with these arguments, or undefined when it may. PI's tool door checks it before the
+   * call runs or is stubbed, so a rehearsal refuses what a real wake would; the tool checks it again itself.
+   */
+  readonly wakeRefusal?: (input: Record<string, unknown>) => string | undefined;
   /** The core dispatcher supplies validated input, the request and a cancellation signal. */
   readonly execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => Promise<unknown>;
 }

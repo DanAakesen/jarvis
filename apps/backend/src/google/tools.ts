@@ -392,6 +392,77 @@ function eventTimes(event: Record<string, unknown>, timeZone: string): { start: 
     ? { start: startDate, end: endDate } : undefined;
 }
 
+/** A calendar entry's time as Dan reads it in a receipt line: `12 Dec 14:00–15:30`, or the days of an all-day entry. */
+function whenText(value: Record<string, unknown>, timeZone: string): string | undefined {
+  const start = object(value.start);
+  const end = object(value.end);
+  const day = (date: Date, zone: string) => new Intl.DateTimeFormat('en-GB', { timeZone: zone, day: 'numeric', month: 'short' }).format(date);
+  const clock = (date: Date) => new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date);
+  if (typeof start?.dateTime === 'string' && typeof end?.dateTime === 'string') {
+    const from = new Date(start.dateTime);
+    const to = new Date(end.dateTime);
+    if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime())) return undefined;
+    return day(from, timeZone) === day(to, timeZone)
+      ? `${day(from, timeZone)} ${clock(from)}–${clock(to)}` : `${day(from, timeZone)} ${clock(from)}–${day(to, timeZone)} ${clock(to)}`;
+  }
+  if (typeof start?.date === 'string' && typeof end?.date === 'string') {
+    const first = new Date(`${start.date}T00:00:00Z`);
+    // Google's all-day end date is exclusive.
+    const last = new Date(new Date(`${end.date}T00:00:00Z`).getTime() - 86_400_000);
+    if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime()) || last < first) return undefined;
+    return last.getTime() === first.getTime() ? `${day(first, 'UTC')} (all day)` : `${day(first, 'UTC')}–${day(last, 'UTC')} (all day)`;
+  }
+  return undefined;
+}
+
+/**
+ * What a calendar write changed, from what to what, for the receipt Dan gets (#2267): one phrase per field the patch sets that
+ * differs from the event as it was read. Without the event as it was (a rehearsal's stand-in result) each phrase says only what it
+ * was set to. Long text such as a description is named, not quoted.
+ */
+function calendarChanges(before: Record<string, unknown> | undefined, patch: Record<string, unknown>, timeZone: string): string[] {
+  const quoted = (value: unknown) => { const name = receiptName(value, 60); return name === undefined ? 'none' : `"${name}"`; };
+  const fromTo = (field: string, was: string, now: string) => before ? `${field} from ${was} to ${now}` : `${field} to ${now}`;
+  const was = before ?? {};
+  const changes: string[] = [];
+  if (patch.summary !== undefined && patch.summary !== was.summary) changes.push(fromTo('title', quoted(was.summary), quoted(patch.summary)));
+  if (patch.start !== undefined && patch.end !== undefined) {
+    const then = whenText(was, timeZone);
+    const now = whenText(patch, timeZone);
+    if (now !== undefined && then !== now) changes.push(fromTo('time', then ?? 'unknown', now));
+  }
+  if (patch.location !== undefined && (patch.location || '') !== (was.location ?? '')) changes.push(fromTo('place', quoted(was.location), quoted(patch.location)));
+  if (patch.description !== undefined && (patch.description || '') !== (was.description ?? '')) changes.push('the description');
+  if (patch.recurrence !== undefined && !isDeepStrictEqual(patch.recurrence, Array.isArray(was.recurrence) ? was.recurrence : [])) changes.push('the repeat schedule');
+  if (patch.attendees !== undefined) changes.push('the guests');
+  return changes;
+}
+
+/** `: time from … to …; place from … to …` for a receipt, or nothing when the result names no change. */
+function changesText(value: unknown): string {
+  const changes = Array.isArray(value) ? value.filter((change): change is string => typeof change === 'string' && change.length > 0) : [];
+  return changes.length ? `: ${changes.slice(0, 5).join('; ')}` : '';
+}
+
+/** A travel block's stated end that names no place, such as "unknown", "?" or a bare "home". */
+const unknownPlace = /\?|\b(?:unknown|ukendt|placeholder|tbd|n\/a)\b|^\s*(?:home|hjem(?:me)?)\s*$/iu;
+
+/**
+ * A background wake writes a travel block only between two known places (#2267): it names both ends, and neither is a stand-in for
+ * an unknown one. Without them it adds no block and tells Dan why. Checked before the tool runs, in a rehearsal too.
+ */
+function travelWakeRefusal(input: Record<string, unknown>): string | undefined {
+  const from = typeof input.from === 'string' ? input.from.trim() : '';
+  const to = typeof input.to === 'string' ? input.to.trim() : '';
+  if (!from || !to) {
+    return 'In a background check a travel block needs from and to: the place or town at each end. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
+  }
+  if (unknownPlace.test(from) || unknownPlace.test(to)) {
+    return 'from and to must name real places, such as Dan’s home town from his records and the destination’s town. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
+  }
+  return undefined;
+}
+
 function sameTravelBody(event: Record<string, unknown>, body: Record<string, unknown>): boolean {
   const sameDateTime = (actualValue: unknown, expectedValue: unknown): boolean => {
     const actual = object(actualValue);
@@ -971,13 +1042,15 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events.',
       inputSchema: {
         type: 'object',
         properties: {
           fromEventId: { type: 'string', minLength: 1, maxLength: 512 },
           toEventId: { type: 'string', minLength: 1, maxLength: 512 },
           legKey: { type: 'string', minLength: 1, maxLength: 256 },
+          from: { type: 'string', minLength: 1, maxLength: 200 },
+          to: { type: 'string', minLength: 1, maxLength: 200 },
           summary: { type: 'string', minLength: 1, maxLength: 200 },
           description: { type: 'string', maxLength: 8000 },
           location: { type: 'string', maxLength: 500 },
@@ -990,9 +1063,17 @@ export function createGoogleModule(
       },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
+      wakeRefusal: travelWakeRefusal,
       receipt: {
         intent: (input) => `add ${about('travel block', input.summary)} to your calendar`,
-        changed: (result, input) => result.status === 'completed' ? `I added ${about('travel block', input.summary)} to your calendar.` : undefined,
+        changed: (result, input) => {
+          if (result.status !== 'completed') return undefined;
+          const changes = changesText(result.changes);
+          if (changes) return `I changed ${about('travel block', input.summary)} on your calendar${changes}.`;
+          const from = receiptName(input.from, 60);
+          const to = receiptName(input.to, 60);
+          return `I added ${about('travel block', input.summary)}${from && to ? ` from ${from} to ${to}` : ''} to your calendar.`;
+        },
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
@@ -1006,6 +1087,13 @@ export function createGoogleModule(
         const toEventId = input?.toEventId === undefined ? undefined : string(input.toEventId, 'toEventId', 1, 512);
         const legKey = input?.legKey === undefined ? undefined : string(input.legKey, 'legKey', 1, 256);
         if (!fromEventId && !toEventId && !legKey) throw new ToolRefusal('Provide a source event ID or stable legKey for repeat-safe writes.');
+        const refusal = isPiWake(request) && input ? travelWakeRefusal(input) : undefined;
+        if (refusal) throw new ToolRefusal(refusal);
+        const from = input?.from === undefined ? undefined : string(input.from, 'from', 1, 200);
+        const to = input?.to === undefined ? undefined : string(input.to, 'to', 1, 200);
+        // The two ends go into the entry, so the calendar shows what the estimate is between.
+        const route = from && to ? `From ${from} to ${to}.` : undefined;
+        const text = route && description ? `${route}\n${description}` : route ?? description;
         const source = await currentDanMessage(request);
         const execute = async (executeSignal: AbortSignal): Promise<Record<string, unknown>> => {
           try {
@@ -1026,7 +1114,7 @@ export function createGoogleModule(
             const id = travelEventId(identity);
             const body: Record<string, unknown> = {
               summary, start: dateTimeBody(start, timeZone), end: dateTimeBody(end, timeZone),
-              ...(description !== undefined ? { description } : {}),
+              ...(text !== undefined ? { description: text } : {}),
               ...(location !== undefined ? { location } : {}),
             };
             let existing = await getCalendarEvent(google, id, executeSignal);
@@ -1065,6 +1153,8 @@ export function createGoogleModule(
             }
 
             const path = `/calendars/primary/events/${id}?sendUpdates=none`;
+            // The block as it was before this write; a failed write below re-reads `existing`.
+            const previous = existing;
             try {
               if (existing) {
                 await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body });
@@ -1082,8 +1172,10 @@ export function createGoogleModule(
             if (!readback || readback.status === 'cancelled' || !sameTravelBody(readback, body)) {
               throw new ToolFailure('The travel block write could not be verified. Read the primary calendar before retrying.', { outcomeUnknown: true });
             }
+            // A block that was already there and is now patched says what changed in it, from what to what.
+            const changes = previous ? calendarChanges(previous, body, timeZone) : [];
             return { status: 'completed', detail: 'The PI-selected travel block was saved and verified.', eventId: id,
-              start: object(body.start)?.dateTime, end: object(body.end)?.dateTime };
+              start: object(body.start)?.dateTime, end: object(body.end)?.dateTime, ...(changes.length ? { changes } : {}) };
           } catch (error) { googleFailure(error, 'travel block'); }
         };
         return pendingActions.executeRequested({
@@ -1206,7 +1298,13 @@ export function createGoogleModule(
       },
       receipt: {
         intent: () => 'change a calendar event',
-        changed: (result) => result.status === 'completed' ? `I updated ${about('event', result.event)} on your calendar.` : undefined,
+        // The result names each change from what to what; without one (a rehearsal's stand-in result) the request says what it set.
+        changed: (result, input) => result.status === 'completed'
+          ? `I changed ${about('event', result.event)} on your calendar${changesText(result.changes ?? calendarChanges(undefined, {
+            summary: input.title, location: input.location, description: input.description, recurrence: input.recurrence,
+            ...(typeof input.startDateTime === 'string' && typeof input.endDateTime === 'string'
+              ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } } : {}),
+          }, timeZone))}.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
@@ -1290,6 +1388,7 @@ export function createGoogleModule(
             description === undefined ? undefined : `description to ${JSON.stringify(description)}`,
             recurrence === undefined ? undefined : `repeat schedule to ${recurrence.length ? recurrence.join(', ') : 'none'}`,
           ].filter((change): change is string => change !== undefined);
+          const changedFields = calendarChanges(event, patch, timeZone);
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
             scope: 'calendar',
@@ -1327,7 +1426,8 @@ export function createGoogleModule(
                     (patch.attendees !== undefined || isDeepStrictEqual(readback.attendees, event.attendees));
                   if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
                 }
-                return { status: 'completed', detail: 'The event was updated in Google Calendar.', event: title ?? event.summary };
+                return { status: 'completed', detail: 'The event was updated in Google Calendar.', event: event.summary ?? title,
+                  ...(changedFields.length ? { changes: changedFields } : {}) };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
           });

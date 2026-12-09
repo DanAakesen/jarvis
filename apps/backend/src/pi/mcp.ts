@@ -631,6 +631,13 @@ export function createPiMcpRoutes(options: {
       // is still a writer (see tool-effects.ts).
       const effect = effectOf(tool, input.arguments);
       const rehearsal = grant.brain?.rehearsal;
+      // What a wake may not do with these arguments is refused here, before the call runs or a rehearsal stubs it.
+      const wakeRefused = grant.brain ? tool.wakeRefusal?.(input.arguments) : undefined;
+      if (wakeRefused) {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note: wakeRefused });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: wakeRefused } }, true);
+      }
       // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
       // devices; message_dan runs its checks and delivers nothing itself.
       if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||
