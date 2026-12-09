@@ -21,7 +21,7 @@ import {
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
 import type { ProactiveStore } from '../../proactive/store.js';
-import { outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
+import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
@@ -207,6 +207,10 @@ export function createBrainTools(options: {
         brain.outreachHeld = outreachRefusalReason(code);
         brain.holdCode = code;
         brain.heldEventIds = concerned;
+        for (const id of concerned) {
+          if (isCorrectableHold(outreachRefusalReason(code))) (brain.heldEvents ??= {})[id] = code;
+          else delete brain.heldEvents?.[id];
+        }
         const seen = (brain.refusalCodes ??= []);
         if (seen.length < 16) seen.push(code);
       };
@@ -234,6 +238,9 @@ export function createBrainTools(options: {
         ? input.evidence
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
+      // A refusal of the named IDs themselves still holds the wake's events among them.
+      concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
       if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
         return refuse('event_repeat', `Use each offered event ID at most once, and at most ${MAX_WAKE_EVENTS} in total. Nothing was sent.`);
       }
@@ -249,7 +256,6 @@ export function createBrainTools(options: {
       // server's own tuple, never one the model wrote; one that fails a guard below is left out rather than refused, as the model
       // did not cite it. A scheduled look takes events along, so there the model still names what its message is about, and an X
       // watch match keeps its own delivery choice, so it is cited only by name.
-      const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       const autoCited: readonly unknown[] = grant.activation?.type !== 'scheduled' && wakeEventIds.size === 1 && eventIds.length === 0
         ? (brain.evidence ?? []).filter(entry => entry.origin === 'event' && entry.xDelivery === undefined) : [];
       const claims = (entry: PiProactiveEvidence, value: unknown) => isRecord(value) && [value.ref, value.identity].some(name =>

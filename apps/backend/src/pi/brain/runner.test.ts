@@ -727,7 +727,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
         run.holdCode = 'no_match';
         return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
       }
-      await t.comms.send({ text: 'Dan, one change needs a look.' }, run, signal());
+      await t.comms.send({ text: 'Dan, one change needs a look.', evidence: run.evidence ?? [] }, run, signal());
       return { text: 'Sent.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
     } });
     const settles = vi.spyOn(t.queue, 'settle');
@@ -800,6 +800,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       run.outreachHeld = 'missing_evidence';
       run.holdCode = 'no_match';
       run.heldEventIds = [ids.get('Meeting 121 changed')!];
+      run.heldEvents = { [ids.get('Meeting 121 changed')!]: 'no_match' };
       return { text: 'One sent, one held.', tools: [{ tool: 'message_dan', outcome: 'ok' }, { tool: 'message_dan', outcome: 'refused' }] };
     } });
     const settles = vi.spyOn(t.queue, 'settle');
@@ -809,6 +810,36 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(settled).toEqual(new Map([[ids.get('Meeting 120 changed'), 'background_outreach:sent'], [ids.get('Meeting 122 changed'), 'background_outreach:sent']]));
     const returned = (await t.queue.explain({ limit: 10 })).find(row => row.id === ids.get('Meeting 121 changed'));
     expect(returned).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match' });
+  });
+
+  it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'no_match';
+      return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue({ ...event(141, 'x'), kind: 'watch.matched', detail: { delivery: 'inbox' } });
+    for (let wake = 0; wake < 6; wake += 1) { await t.tick(); t.advance(MIN_WAKE_GAP_MS); }
+    expect(sentToDan(t)).toEqual([]);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['background_outreach:held:missing_evidence:no_match']);
+  });
+
+  it('keeps an event held when its call was refused and a later call in the wake sent about another event', async () => {
+    const ids = new Map<string, string>();
+    const t = setup({ decide: async ({ run }) => {
+      for (const entry of run.evidence ?? []) if (entry.ref) ids.set(entry.label, entry.ref);
+      run.heldEvents = { [ids.get('Meeting 124 changed')!]: 'no_match' };
+      await t.comms.send({ text: 'Dan, meeting 123 moved.', evidence: (run.evidence ?? []).filter(entry => entry.label === 'Meeting 123 changed') }, run, signal());
+      return { text: 'B held, then A sent.', tools: [{ tool: 'message_dan', outcome: 'refused' }, { tool: 'message_dan', outcome: 'ok' }] };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    for (const n of [123, 124]) await t.enqueue(event(n));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome]))).toEqual([[ids.get('Meeting 123 changed'), 'background_outreach:sent']]);
+    expect((await t.queue.explain({ limit: 10 })).find(row => row.id === ids.get('Meeting 124 changed')))
+      .toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match' });
   });
 
   it('settles a returned event as quiet with its hold on record when the next wake sends nothing, without a notice or another wake', async () => {

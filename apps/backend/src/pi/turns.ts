@@ -40,6 +40,8 @@ export interface PiBrainRun {
   holdCode?: OutreachRefusalCode;
   /** The wake's event IDs the latest refused call was about (named, cited by tuple or cited by the server); empty when it named none. */
   heldEventIds?: string[];
+  /** Every wake event a refused call was about, with the code that held it, kept across the wake's calls; a later refusal PI cannot correct drops it. */
+  heldEvents?: Record<string, OutreachRefusalCode>;
   /** Every refusal code of this wake in order, kept for the run log after a retry has cleared the hold. */
   refusalCodes?: OutreachRefusalCode[];
   /**
