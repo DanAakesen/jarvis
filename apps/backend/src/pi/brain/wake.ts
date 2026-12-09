@@ -43,8 +43,14 @@ const morningCheckInInstructions = [
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
 export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and at what this wake already shows (watches, calendar, tasks, priorities, Coming up in mail). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its related records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. The 07:00 and 18:00 looks do the general review. Run independent lookups together in one step. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up. When an event confirms a dated commitment and you say nothing now, use watch_create with nextLook shortly before the date.';
 
-/** Follows the server-built Coming up in mail section in every wake, event or scheduled; the event-wake scope does not limit it. */
-export const mailCalendarCheck = 'In every wake, events or not: compare Coming up in mail with the calendar for those days. A confirmed commitment or stay there that the calendar does not show is always worth telling Dan once, with the mail as evidence (at the 07:00 look, in the check-in). Read its thread with mail_search first, and skip it if Already told covers it.';
+/** Follows the server-built Coming up in mail section when both the mail and the calendar were read: case 1 of the action rule, in detail. */
+export const mailCalendarCheck = 'Compare Coming up in mail with the calendar for those days. For a confirmation there that the calendar shows in no form, read its thread with mail_search and add it as the mail states (place, all-day or timed, the mail in the description), then the travel to and from it with the eventId it returned, under the travel rule. If the mail lacks what a correct entry needs, tell Dan what is missing.';
+
+/**
+ * In every wake, event or scheduled; the event-wake scope does not limit it. The server refuses calendar guests and a same-titled
+ * event at that time, adds a task once per wording, and tells Dan what was added (the action receipts), so PI does not repeat it.
+ */
+export const actionRule = 'Act on what comes in, on real evidence, never twice. Dan must be somewhere at a time the calendar shows in no form: add it with calendar_create_event, no guests, then calendar_add_travel_buffer. Dan must do something no open task covers: vault_task_create. Unsure: change nothing, tell Dan in one line. The server tells Dan what you added.';
 
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
@@ -126,6 +132,7 @@ export function formatWake(input: WakeInput): string {
   }
   if (events.length > 0 && input.activationType !== 'scheduled') lines.push('', eventWakeScope);
   for (const section of input.sections ?? []) lines.push('', section);
+  lines.push('', actionRule);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
   if (input.feedback) {

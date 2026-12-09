@@ -140,6 +140,7 @@ function createEvent(raw: unknown, timeZone: string) {
   const recurrence = input?.recurrence === undefined ? undefined : recurrenceRules(input.recurrence);
   let start: Date | undefined;
   let end: Date | undefined;
+  let window: { start: Date; end: Date };
   let eventStart: Record<string, unknown>;
   let eventEnd: Record<string, unknown>;
   if (allDay) {
@@ -152,10 +153,15 @@ function createEvent(raw: unknown, timeZone: string) {
     if (days > 14) throw new ToolRefusal('The time window can be at most 14 days long.');
     eventStart = { date: input.startDate };
     eventEnd = { date: input.endDate };
+    window = {
+      start: calendarDateBoundary(input.startDate, 'startDate', false, timeZone),
+      end: calendarDateBoundary(input.endDate, 'endDate', false, timeZone),
+    };
   } else {
     start = dateTime(input?.startDateTime, 'startDateTime');
     end = dateTime(input?.endDateTime, 'endDateTime');
     validateWindow(start, end, 14);
+    window = { start, end };
     eventStart = dateTimeBody(start, recurrence ? timeZone : 'UTC');
     eventEnd = dateTimeBody(end, recurrence ? timeZone : 'UTC');
   }
@@ -163,6 +169,7 @@ function createEvent(raw: unknown, timeZone: string) {
   const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
   const description = input?.description === undefined ? undefined : string(input.description, 'description', 0, 8000, true);
   return {
+    subject, window,
     summary: `Create "${subject}" ${allDay ? `as an all-day event from ${input!.startDate} through ${input!.endDate} (exclusive end)` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
     body: {
       summary: subject, start: eventStart, end: eventEnd,
@@ -181,6 +188,17 @@ function recurrenceRules(value: unknown): string[] {
     throw new ToolRefusal('recurrence must contain between 1 and 10 Google Calendar RRULE, RDATE, EXRULE or EXDATE lines.');
   }
   return value;
+}
+
+const wakeGuestRefusal = 'Background calendar changes cannot change guests or send invitations.';
+
+/** A wake adds an event once: an event with the same title already in that time is the one to keep, in any form. */
+async function refuseWakeDuplicate(google: GoogleApiClient, subject: string, window: { start: Date; end: Date }, signal: AbortSignal): Promise<void> {
+  const title = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const payload = await google.request('calendar', calendarViewPath(window.start, window.end, 100), { signal });
+  if (calendarEvents(payload, 100).some((event) => event.status !== 'cancelled' && title(event.summary) === title(subject))) {
+    throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+  }
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
@@ -896,6 +914,8 @@ export function createGoogleModule(
       },
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
+        const wake = isPiWake(request);
+        if (wake && 'attendees' in event.body) throw new ToolRefusal(wakeGuestRefusal);
         const source = await currentDanMessage(request);
         return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -905,12 +925,14 @@ export function createGoogleModule(
           summary: event.summary,
           execute: async (signal) => {
             try {
-              await google.request('calendar', isPiWake(request) ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
+              if (wake) await refuseWakeDuplicate(google, event.subject, event.window, signal);
+              const created = await google.request('calendar', wake ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
                 method: 'POST',
                 signal,
                 body: event.body,
               });
-              return { status: 'completed', detail: 'The event was created in Google Calendar.' };
+              // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
+              return { status: 'completed', detail: 'The event was created in Google Calendar.', ...(typeof created.id === 'string' ? { eventId: created.id } : {}) };
             } catch (error) { googleFailure(error); }
           },
         });
@@ -988,7 +1010,8 @@ export function createGoogleModule(
               const payload = await google.request('calendar', calendarViewPath(start, end, 100, undefined, pageToken), { signal: executeSignal });
               if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an incomplete conflict window.');
               for (const event of calendarEvents(payload, 100)) {
-                if (event.id === id || event.status === 'cancelled' || event.transparency === 'transparent' || declinedByDan(event)) continue;
+                // The leg's own endpoints are not in its way, such as an all-day stay on the day of the journey to it.
+                if (event.id === id || event.id === fromEvent?.id || event.id === toEvent?.id || event.status === 'cancelled' || event.transparency === 'transparent' || declinedByDan(event)) continue;
                 const times = eventTimes(event, timeZone);
                 if (!times || times.start >= end || times.end <= start) continue;
                 conflicts.push({
@@ -1071,6 +1094,7 @@ export function createGoogleModule(
           throw new ToolRefusal('Provide between 2 and 10 calendar events in one request.');
         }
         const events = input.events.map((item) => createEvent(item, timeZone));
+        if (isPiWake(request) && events.some((event) => 'attendees' in event.body)) throw new ToolRefusal(wakeGuestRefusal);
         const keys = events.map((event) => JSON.stringify(event.body));
         if (new Set(keys).size !== keys.length) {
           throw new ToolRefusal('The request contains the same calendar event more than once. Nothing was created.');
@@ -1178,9 +1202,7 @@ export function createGoogleModule(
             description === undefined && recurrence === undefined) {
           throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.');
         }
-        if (isPiWake(request) && attendees !== undefined) {
-          throw new ToolRefusal('Background calendar changes cannot change guests or send invitations.');
-        }
+        if (isPiWake(request) && attendees !== undefined) throw new ToolRefusal(wakeGuestRefusal);
         const patch: Record<string, unknown> = {};
         if (title !== undefined) patch.summary = title;
         if (location !== undefined) patch.location = location;
