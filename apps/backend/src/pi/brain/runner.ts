@@ -114,7 +114,7 @@ export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
   readonly comms: BrainComms;
   readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
@@ -268,11 +268,26 @@ export function createBrain(options: BrainOptions) {
   async function wakeSources(settings: Settings, current: Date, signal: AbortSignal, prepared: Prepared,
     events: readonly QueuedEvent[], recordPriority?: (evidence: PiProactiveEvidence) => void) {
     const same = events.length === prepared.ids.length && events.every(event => prepared.ids.includes(event.id));
+    const told = alreadyTold(current, signal);
     const sections = [...prepared.sections, ...(same ? prepared.related : await relatedContext(events, settings, signal))];
-    if (!options.readWakeSources) return sections;
+    if (!options.readWakeSources) return [...sections, ...await told];
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-    try { return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true }, recordPriority)]; }
-    catch { return [...sections, 'Additional source context unavailable for this turn.']; }
+    try { return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true }, recordPriority), ...await told]; }
+    catch { return [...sections, 'Additional source context unavailable for this turn.', ...await told]; }
+  }
+  /** Every wake: what Dan was told in the last three days, so a finding seen in every wake is said once (#2261). */
+  async function alreadyTold(current: Date, signal: AbortSignal): Promise<string[]> {
+    const read = options.piStore.recentOutreach;
+    if (!read) return [];
+    try {
+      const sent = await bounded(read(options.owner, current, AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs);
+      const rows = sent.filter(({ text }) => !hasCredentialMarker(text)).map(({ at, text }) => ({ at: at.toISOString(), text }));
+      return [rows.length
+        ? `Already told (what PI sent Dan in the last 3 days, newest first, for deduplication only): ${JSON.stringify(rows)}`
+        : 'Already told: nothing was sent to Dan in the last 3 days.'];
+    } catch {
+      return ['Already told is unavailable: what Dan was told in the last 3 days could not be read.'];
+    }
   }
   async function relatedContext(
     events: readonly QueuedEvent[],

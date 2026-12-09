@@ -28,7 +28,9 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, eventWakeScope } from './wake.js';
+import { MAX_WAKE_EVENTS, eventWakeScope, mailCalendarCheck } from './wake.js';
+import { readWakeSources } from './wake-sources.js';
+import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -1630,6 +1632,33 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(look.gateway.wakes[0]!.body).toContain('type=scheduled');
     expect(look.gateway.wakes[0]!.body).toContain('Another clash');
     expect(look.gateway.wakes[0]!.body).not.toContain(eventWakeScope);
+  });
+
+  it('carries Coming up in mail, its comparison and what Dan was already told in an event wake and a scheduled look alike', async () => {
+    const google: GoogleApiClient = {
+      async request(api, path) {
+        if (api === 'calendar') return { items: [] };
+        if (path.startsWith('/users/me/messages?')) return { messages: path.includes('AROUND') ? [] : [{ id: 'm1', threadId: 't1' }] };
+        return {
+          id: 'm1', internalDate: '1795000000000', snippet: 'Invented booking for the next day',
+          payload: { headers: [{ name: 'From', value: 'Invented Travel <trips@example.test>' }, { name: 'Subject', value: 'Booking confirmed' }] },
+        };
+      },
+    };
+    const t = setup({ readWakeSources: (context, record) => readWakeSources([], context, undefined, record, google) });
+    await t.ready;
+    await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'earlier', sessionId: 's', messageId: '1', textHash: 'h', text: 'Invented earlier message' }, t.now(), signal());
+    await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
+    expect((await t.tick()).outcome).toBe('done');
+    t.advance(60 * 60_000);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() }))!, signal());
+    expect(t.gateway.wakes.map(({ body }) => /Activation: type=(\w+)/u.exec(body)?.[1])).toEqual(['event', 'scheduled']);
+    for (const { body } of t.gateway.wakes) {
+      expect(body).toContain('Coming up in mail (source data');
+      expect(body).toContain(mailCalendarCheck);
+      expect(body).toContain('Already told (what PI sent Dan in the last 3 days, newest first, for deduplication only)');
+      expect(body).toContain('Invented earlier message');
+    }
   });
 
   it('settles an expired coarse location without a paid turn or push', async () => {
