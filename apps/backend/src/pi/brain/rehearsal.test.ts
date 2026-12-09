@@ -312,7 +312,7 @@ describe('PI rehearsal', () => {
     const told = await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) });
     expect(told).toMatchObject({ outcome: 'ok' });
     expect(run.rehearsal?.messages.map(({ text }) => text)).toEqual([
-      'The deploy failed.\n\nI made these changes on my own during a background check:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (estimate)" to your calendar.',
+      'The deploy failed.\n\nWhat I changed on my own:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (estimate)" to your calendar.',
     ]);
     expect(run.sent[0]?.actionIds).toEqual(run.actions?.map(({ id }) => id));
   });

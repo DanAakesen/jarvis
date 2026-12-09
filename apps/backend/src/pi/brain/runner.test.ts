@@ -203,6 +203,9 @@ describe('autonomous durable action receipts', () => {
       expect(afterRestart.conversations.addMessageInputs[0]?.text).toContain('I renamed the meeting "Weekly sync".');
       expect(afterRestart.conversations.addMessageInputs[0]?.text).not.toContain('calendar_update_event');
       expect(afterRestart.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made a change');
+      // The push names the change instead of "Open Chat for details."
+      expect(afterRestart.conversations.addMessageInputs[0]?.replyNotification?.evidence)
+        .toMatchObject({ notificationBody: 'I renamed the meeting "Weekly sync".' });
       expect(afterRestart.pushes).toHaveLength(1);
       expect(receipts.pending()).toEqual([]);
       expect(afterRestart.gateway.wakes).toHaveLength(0);
@@ -229,8 +232,9 @@ describe('autonomous durable action receipts', () => {
     await t.ready;
     await t.brain.start();
     expect(sentToDan(t)).toHaveLength(1);
-    expect(sentToDan(t)[0]?.text).toContain('I could not confirm everything');
     expect(sentToDan(t)[0]?.text).toContain('It may have happened, so please check.');
+    // One change is its line alone, so there is no lead sentence around it.
+    expect(sentToDan(t)[0]?.text).toMatch(/^I tried to rename/u);
     expect(sentToDan(t)[0]?.text).not.toContain('I made these changes');
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Check a Jarvis action');
     expect(receipts.pending()).toEqual([]);
@@ -410,6 +414,8 @@ describe('autonomous durable action receipts', () => {
     expect(t.conversations.addMessageInputs[0]?.text).toContain('Added a 20 minute travel buffer.');
     expect(t.conversations.addMessageInputs[0]?.replyNotification).toBeDefined();
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made changes');
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence)
+      .toMatchObject({ notificationBody: 'Updated the 10:00 meeting title. (+1 more)' });
     expect(t.pushes).toHaveLength(1);
   });
 
@@ -424,6 +430,9 @@ describe('autonomous durable action receipts', () => {
     expect(t.conversations.addMessageInputs[0]?.text).not.toContain(secret);
     expect(t.conversations.addMessageInputs[0]?.text).toContain('sensitive details were withheld');
     expect(t.pushes[0]?.text).not.toContain(secret);
+    // Withheld details keep the generic push body.
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence)
+      .toMatchObject({ notificationBody: 'Open Chat for details.' });
   });
 
   it('does not let a run whose delivery fails hold back the runs behind it', async () => {
@@ -1052,7 +1061,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.ready;
     await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
     expect(sentToDan(t).map(message => message.text)).toEqual([
-      'Good morning, Dan.\n\nI made these changes on my own during a background check:\n• I added the event "Invented stay" to your calendar.\n• I added the travel block "Travel to Invented stay" to your calendar.',
+      'Good morning, Dan.\n\nWhat I changed on my own:\n• I added the event "Invented stay" to your calendar.\n• I added the travel block "Travel to Invented stay" to your calendar.',
     ]);
     expect(t.pushes).toHaveLength(1);
     // The lock screen shows the check-in's own words, not what was added.
