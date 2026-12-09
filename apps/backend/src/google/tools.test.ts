@@ -778,3 +778,119 @@ describe('native calendar edits', () => {
     });
   });
 });
+
+describe('several calendars and splitting a series', () => {
+  const config = loadConfig({});
+  const owner = { authorization: 'Bearer test.owner.fixture' };
+  const master = {
+    id: 'lesson', iCalUID: 'lesson@x', etag: '"m1"', summary: 'Lesson', recurrence: ['RRULE:FREQ=WEEKLY;COUNT=6'],
+    start: { dateTime: '2026-11-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' }, end: { dateTime: '2026-11-09T11:00:00+01:00' },
+  };
+  const occurrence = {
+    id: 'lesson_20261123', etag: '"i1"', summary: 'Lesson', recurringEventId: 'lesson', location: 'Room 2',
+    start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T11:00:00+01:00' },
+    originalStartTime: { dateTime: '2026-11-23T10:00:00+01:00' }, extendedProperties: { private: { jarvisNoteId: 'old' } },
+  };
+  const first = {
+    ...occurrence, id: 'lesson_20261109', etag: '"f1"', start: master.start, end: master.end, originalStartTime: master.start,
+  };
+  const deletedLater = { id: 'lesson_20261130', status: 'cancelled', recurringEventId: 'lesson', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' } };
+  let exceptions: Json[] = [deletedLater];
+  const weekly = ['2026-11-09', '2026-11-16', '2026-11-23', '2026-11-30'].map((day) => ({ originalStartTime: { dateTime: `${day}T10:00:00+01:00` } }));
+  const calls: Call[] = [];
+  let calendarList: () => Json = () => ({ items: [] });
+  const client: GoogleApiClient = {
+    async request(_api, path, { method = 'GET', ifMatch, body }) {
+      const [pathname, query = ''] = path.split('?');
+      calls.push({ method, path: pathname!, ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) });
+      if (pathname === '/users/me/calendarList') return calendarList();
+      if (pathname === '/calendars/holidays%23x/events') {
+        return { accessRole: 'reader', items: [{ id: 'h1', summary: 'Holiday', start: { date: '2026-11-24' }, end: { date: '2026-11-25' }, transparency: 'transparent' }] };
+      }
+      if (pathname === '/calendars/primary/events' && method === 'GET' && query.includes('iCalUID')) return { items: exceptions };
+      if (pathname === '/calendars/primary/events' && method === 'GET') return { items: [event('p1', 'Planning', '09:00', '10:00')] };
+      if (pathname === '/calendars/primary/events/lesson/instances') return { items: weekly };
+      if (pathname === '/calendars/primary/events/lesson') return master;
+      if (pathname === '/calendars/primary/events/lesson_20261123') return occurrence;
+      if (pathname === '/calendars/primary/events/lesson_20261109') return first;
+      return { id: 'written' };
+    },
+  };
+  const app = buildApp(config, pino({ level: 'silent' }), {
+    modules: [coreModule, createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now })],
+    auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+  });
+  afterAll(() => app.close());
+  const day = '?from=2026-11-23T00:00:00%2B01:00&to=2026-11-26T00:00:00%2B01:00';
+
+  it('reads only the primary calendar, as before, when no calendar is named', async () => {
+    calls.length = 0;
+    const response = await app.inject({ method: 'GET', url: '/calendar/events' + day, headers: owner });
+    expect(response.json()).toMatchObject({ events: [{ id: 'p1', calendarId: 'primary', readOnly: false }] });
+    expect(calls.map((call) => call.path)).toEqual(['/calendars/primary/events']);
+  });
+
+  it('merges named calendars in time order and marks the read-only ones', async () => {
+    const response = await app.inject({ method: 'GET', url: '/calendar/events' + day + '&q=holi&calendarIds=primary,holidays%23x', headers: owner });
+    expect(response.json()).toMatchObject({ events: [
+      { id: 'p1', calendarId: 'primary', readOnly: false }, { id: 'h1', calendarId: 'holidays#x', readOnly: true, transparency: 'free' },
+    ] });
+    expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=bad/id', headers: owner })).statusCode).toBe(400);
+  });
+
+  it('lists calendars, and says consent is needed instead of failing when Google denies the scope', async () => {
+    calendarList = () => ({ items: [{ id: 'me', summary: 'Me', summaryOverride: 'Mine', backgroundColor: '#112233', accessRole: 'owner', primary: true, selected: true }, { id: 'other', summary: 'Other', accessRole: 'reader' }] });
+    expect((await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner })).json()).toEqual({ status: 'ok', calendars: [
+      { id: 'me', name: 'Mine', colour: '#112233', accessRole: 'owner', primary: true, selected: true },
+      { id: 'other', name: 'Other', accessRole: 'reader', primary: false, selected: false },
+    ] });
+    calendarList = () => { throw new GoogleApiError('forbidden', 403); };
+    const denied = await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner });
+    expect(denied.statusCode).toBe(200);
+    expect(denied.json()).toEqual({ status: 'needs_consent', calendars: [] });
+  });
+
+  it('splits a series at one occurrence: the old one ends before it and a new one carries the rest', async () => {
+    calls.length = 0;
+    const change = {
+      method: 'PATCH' as const, url: '/calendar/events/lesson_20261123', headers: { ...owner, 'if-match': '"i1"' },
+      payload: { subject: 'Lesson', start: '2026-11-23T11:00:00+01:00', end: '2026-11-23T12:00:00+01:00', allDay: false, scope: 'following', reminders: { minutes: [10] }, transparency: 'free', noteId: 'n-1' },
+    };
+    expect((await app.inject({ ...change, headers: { ...owner, 'if-match': '"old"' } })).statusCode).toBe(409);
+    exceptions = [{ ...deletedLater, status: 'confirmed' }];
+    expect((await app.inject(change)).statusCode).toBe(400);
+    exceptions = [deletedLater];
+    calls.length = 0;
+    const response = await app.inject(change);
+    expect(response.statusCode).toBe(200);
+    const [created] = calls.filter((call) => call.method === 'POST');
+    expect(response.json()).toEqual({ id: (created!.body as Json).id });
+    expect(created!.body).toMatchObject({
+      recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE:20261130T090000Z'], location: 'Room 2', transparency: 'transparent',
+      reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 10 }] },
+      extendedProperties: { private: { jarvisNoteId: 'n-1' } }, start: { timeZone: 'Europe/Copenhagen' },
+    });
+    expect(calls.find((call) => call.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/lesson', ifMatch: '"m1"', body: { recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261123T085959Z'] },
+    });
+  });
+  it('replaces a series when its first occurrence is split, and a null note unlinks the copy', async () => {
+    calls.length = 0;
+    const response = await app.inject({
+      method: 'PATCH', url: '/calendar/events/lesson_20261109', headers: { ...owner, 'if-match': '"f1"' },
+      payload: { subject: 'Lesson', start: '2026-11-09T11:00:00+01:00', end: '2026-11-09T12:00:00+01:00', allDay: false, scope: 'following', noteId: null },
+    });
+    expect(response.statusCode).toBe(200);
+    const created = calls.find((call) => call.method === 'POST')!.body as Json;
+    expect(created).toMatchObject({ recurrence: ['RRULE:FREQ=WEEKLY;COUNT=6', 'EXDATE:20261130T090000Z'] });
+    expect(created).not.toHaveProperty('extendedProperties');
+    expect(calls.filter((call) => call.method !== 'GET').map((call) => [call.method, call.path])).toEqual([
+      ['POST', '/calendars/primary/events'], ['DELETE', '/calendars/primary/events/lesson'],
+    ]);
+  });
+
+  it('rejects calendar ids made only of dots', async () => {
+    expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=..', headers: owner })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/calendar/events/lesson?calendarId=..', headers: owner })).statusCode).toBe(400);
+  });
+});

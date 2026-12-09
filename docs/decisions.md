@@ -18,6 +18,15 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · Calendar routes read several calendars; the proactive reader and PI tools stay on primary ([#2291](https://github.com/DanAakesen/jarvis/issues/2291))
+
+The backend gains `GET /calendar/calendars`, optional `calendarIds` and `q` on reading events, optional `calendarId` on every event route, `reminders`, `transparency` and a note link on create and edit, and "this and later" for a repeating event ([contract](ios/integration-contract.md#calendar)).
+
+- **Nothing passed means `primary`.** The installed app, the proactive calendar reader and the PI calendar tools are unchanged; the last two stay on `primary` until a follow-up moves them.
+- **Needs consent is a state, not an error.** A 403 from the calendar list means the stored sign-in predates `calendar.calendarlist.readonly`; the route answers `200 { status: "needs_consent" }` so the app can say so. The owner re-runs `infra/setup-google.ps1` once. The old "calendarList always 403s" comment is gone.
+- **Read-only comes from Google.** An event's `readOnly` is the access role Google reports on its calendar (`reader`, `freeBusyReader`); writes to such calendars are left to Google to refuse. Events do not move between calendars.
+- **Splitting a series** creates the new series first under a fixed id, then closes the old one, so a failed second step is repaired by repeating the call. Series with guests are refused rather than risking invitations. Google stores a deleted occurrence as a cancelled exception event, not a date on the master, so the split reads the series' exceptions with `showDeleted` and carries each later cancelled one as an `EXDATE` on the new series; a later occurrence that was moved or edited makes the split refuse with 400, since it would otherwise lose that change. The new series keeps only the listed fields (colour, visibility and conference data are not carried over).
+
 ### 2026-12-09 · The desktop app takes over the PC bridge
 
 The owner decided that the Windows desktop app (`apps/windows`) is the only Jarvis program on the PC: it takes over everything the `pc-bridge` tray app did, nothing is dropped, and `pc-bridge/` leaves the repository.
