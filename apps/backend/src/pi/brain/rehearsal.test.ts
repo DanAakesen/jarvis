@@ -251,7 +251,7 @@ describe('PI rehearsal', () => {
       from: 'held_notice', pushTitle: 'Please check this yourself', pushBody: expect.any(String),
       chat: 'I could not complete my message to you about this mail item, so please look at it yourself: Inbox new: Invented booking confirmed — Front Desk',
     }]);
-    expect(formatRehearsal(report)).toContain('Only if the message about this event is still held after 4 tries');
+    expect(formatRehearsal(report)).toContain('Only if the message about these events is still held after 4 tries');
     expect(await live.explain({ limit: 10 })).toEqual(before);
     expect(piStore.messages).toHaveLength(0);
   });

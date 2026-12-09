@@ -122,7 +122,7 @@ export function formatWake(input: WakeInput): string {
       const folded = event.collapsedCount ? ` | ${event.collapsedCount} similar event${event.collapsedCount === 1 ? '' : 's'} folded into this one` : '';
       // An event given back because an earlier wake's message about it was held (#2263): say which check held it.
       const hold = returnedHold(event.heldOutreach);
-      const held = hold ? ` | an earlier wake's message about this event was held by ${hold.code ?? hold.reason}: ${hold.label} Correct it and call message_dan again, or record why no message is needed (try ${event.attempts} of ${MAX_EVENT_ATTEMPTS}; then the server tells the owner itself)` : '';
+      const held = hold ? ` | an earlier wake's message about this event was held by ${hold.code ?? hold.reason}: ${hold.label} Correct it and call message_dan again; if on reflection no message is needed, say so in your closing statement and call nothing (try ${event.attempts} of ${MAX_EVENT_ATTEMPTS}; if message_dan is still refused after that, the server tells the owner itself)` : '';
       lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${said}${detail}`);
     }
   }

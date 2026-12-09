@@ -123,6 +123,16 @@ describe('burst collapsing', () => {
     expect(ungrouped.ordered).toHaveLength(12);
   });
 
+  it('neither closes nor folds an event given back with a held message while it waits for its next try', () => {
+    const heldOutreach = 'background_outreach:held:missing_evidence:no_match';
+    const held = scored(9, { receivedAt: minutesBefore(5), heldOutreach });
+    expect(planQueue([held], policy, NOW).closed).toEqual([]);
+    const members = burst(6).map((member, index) => index === 3 ? { ...member, heldOutreach } : member);
+    const plan = planQueue(members, policy, NOW);
+    expect(plan.collapsed.map(({ id }) => id)).not.toContain(members[3]!.id);
+    expect(ids(plan.ordered)).toContain(members[3]!.id);
+  });
+
   it('keeps the summary item below the floor until it has been presented once, and keeps one summary while the burst grows', () => {
     const lead = (attempts: number) => scored(4, {
       receivedAt: minutesBefore(5), collapsedCount: 6, attempts, source: 'todos', kind: 'observation.changed', signals: { group: 'one' },

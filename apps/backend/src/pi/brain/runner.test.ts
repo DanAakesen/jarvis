@@ -763,9 +763,71 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       'I could not complete my message to you about this mail item, so please look at it yourself: Inbox new: Booking confirmed — Front Desk <desk@example.test>',
     ]);
     expect(t.pushes).toHaveLength(1);
+    // The lock screen shows only a generic line; the summary is in Chat.
+    expect(t.conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'Please check this yourself', notificationBody: 'Open Chat for details.',
+    });
     expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:missing_evidence:no_match']);
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
     expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
+  });
+
+  it('sends one notice for a whole batch when the held message named no event, listing three summaries and the rest as a count', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'event_unnamed';
+      return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    for (const n of [131, 132, 133, 134]) await t.enqueue(event(n));
+    for (let wake = 0; wake < 6; wake += 1) {
+      await t.tick();
+      t.advance(MIN_WAKE_GAP_MS);
+    }
+    expect(t.gateway.wakes).toHaveLength(4);
+    const notices = sentToDan(t).map(message => message.text);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatch(/^I could not complete my message to you about 4 items, so please look at them yourself: Meeting 13\d changed; Meeting 13\d changed; Meeting 13\d changed and 1 more$/u);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(Array(4).fill('held_notice_sent:missing_evidence:event_unnamed'));
+  });
+
+  it('gives back only the event the refused call was about, even after an earlier message in the wake was sent', async () => {
+    const ids = new Map<string, string>();
+    const t = setup({ decide: async ({ run }) => {
+      for (const entry of run.evidence ?? []) if (entry.ref) ids.set(entry.label, entry.ref);
+      const about = (summary: string) => (run.evidence ?? []).filter(entry => entry.label === summary);
+      await t.comms.send({ text: 'Dan, meeting 120 moved.', evidence: about('Meeting 120 changed') }, run, signal());
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'no_match';
+      run.heldEventIds = [ids.get('Meeting 121 changed')!];
+      return { text: 'One sent, one held.', tools: [{ tool: 'message_dan', outcome: 'ok' }, { tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    for (const n of [120, 121, 122]) await t.enqueue(event(n));
+    expect((await t.tick()).outcome).toBe('done');
+    const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
+    expect(settled).toEqual(new Map([[ids.get('Meeting 120 changed'), 'background_outreach:sent'], [ids.get('Meeting 122 changed'), 'background_outreach:sent']]));
+    const returned = (await t.queue.explain({ limit: 10 })).find(row => row.id === ids.get('Meeting 121 changed'));
+    expect(returned).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match' });
+  });
+
+  it('settles a returned event as quiet with its hold on record when the next wake sends nothing, without a notice or another wake', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      if (t.gateway.wakes.length > 1) return { text: 'On reflection this needs no message.' };
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'no_match';
+      return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue(event(112));
+    for (let wake = 0; wake < 4; wake += 1) {
+      await t.tick();
+      t.advance(MIN_WAKE_GAP_MS);
+    }
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['quiet_after_hold:missing_evidence:no_match']);
+    expect(sentToDan(t)).toEqual([]);
+    expect(t.pushes).toEqual([]);
   });
 
   it('does not hold an outreach when the last message_dan call of the wake succeeded after a refusal', async () => {

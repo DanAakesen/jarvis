@@ -200,9 +200,13 @@ export function createBrainTools(options: {
       // The hold describes the latest call: a retry that succeeds must leave nothing held.
       delete brain.outreachHeld;
       delete brain.holdCode;
+      delete brain.heldEventIds;
+      // The wake's events this call is about, so a hold gives back only those (#2263). Set once the call's evidence is known.
+      let concerned: string[] = [];
       const hold = (code: OutreachRefusalCode) => {
         brain.outreachHeld = outreachRefusalReason(code);
         brain.holdCode = code;
+        brain.heldEventIds = concerned;
         const seen = (brain.refusalCodes ??= []);
         if (seen.length < 16) seen.push(code);
       };
@@ -248,6 +252,11 @@ export function createBrainTools(options: {
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       const autoCited: readonly unknown[] = grant.activation?.type !== 'scheduled' && wakeEventIds.size === 1 && eventIds.length === 0
         ? (brain.evidence ?? []).filter(entry => entry.origin === 'event' && entry.xDelivery === undefined) : [];
+      const claims = (entry: PiProactiveEvidence, value: unknown) => isRecord(value) && [value.ref, value.identity].some(name =>
+        typeof name === 'string' && (name === entry.ref || name === entry.identity || entry.names?.includes(name) === true));
+      concerned = [...new Set([...citedEvents, ...autoCited as PiProactiveEvidence[],
+        ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
+      ].flatMap(entry => entry.ref ?? []))];
       const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
         if (!isRecord(value) ||
             typeof value.source !== 'string' || !sourceIds.includes(value.source as SourceId) ||
@@ -281,15 +290,8 @@ export function createBrainTools(options: {
         const refusal = evidenceRefusal(value);
         if (refusal && autoCited.includes(value)) continue;
         if (refusal) return refuse(...refusal);
-        const tuple = value as PiProactiveEvidence;
-        const entry: PiProactiveEvidence = {
-          source: tuple.source,
-          ref: tuple.ref,
-          identity: tuple.identity,
-          label: tuple.label.trim(),
-          observedAt: tuple.observedAt,
-          verifiedAt: tuple.verifiedAt,
-        };
+        const { source, ref, identity, label, observedAt, verifiedAt } = value as PiProactiveEvidence;
+        const entry: PiProactiveEvidence = { source, ref, identity, label: label.trim(), observedAt, verifiedAt };
         evidence.push(entry);
         if (autoCited.includes(value)) serverCited.add(entry);
       }
@@ -300,12 +302,10 @@ export function createBrainTools(options: {
       const checkedSources = [...new Set([...evidenceSources, ...citedSources])];
       const droppedSources = evidenceSources.filter(source => !citedSources.includes(source));
       const addedSources = citedSources.filter(source => !evidenceSources.includes(source));
-      const sourceNote = evidence.length === 0 || droppedSources.length + addedSources.length === 0 ? {} : {
-        sourcesNote: [
-          addedSources.length ? `Added ${addedSources.join(', ')} to evidenceSources from the cited evidence.` : '',
-          droppedSources.length ? `Left ${droppedSources.join(', ')} out of evidenceSources: nothing cited comes from it.` : '',
-        ].filter(Boolean).join(' '),
-      };
+      const sourceNote = evidence.length === 0 || droppedSources.length + addedSources.length === 0 ? {} : { sourcesNote: [
+        addedSources.length ? `Added ${addedSources.join(', ')} to evidenceSources from the cited evidence.` : '',
+        droppedSources.length ? `Left ${droppedSources.join(', ')} out of evidenceSources: nothing cited comes from it.` : '',
+      ].filter(Boolean).join(' ') };
       const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
         ? input.followUpIds.filter((value): value is string => typeof value === 'string')
         : [];

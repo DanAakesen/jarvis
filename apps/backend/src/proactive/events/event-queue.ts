@@ -35,6 +35,7 @@ const outreachRefusalReasons = {
   secret_marker: 'missing_evidence',
   future_time: 'missing_evidence',
   too_old: 'missing_evidence',
+  // No longer raised (#2263); kept so outcomes stored with it still read back as a known code.
   sources_mismatch: 'missing_evidence',
   no_identity_time: 'missing_evidence',
   no_evidence: 'missing_evidence',
@@ -64,11 +65,7 @@ function knownRefusalCode(reason: OutreachHoldReason, code: string | undefined):
     outreachRefusalReasons[code as OutreachRefusalCode] === reason ? code as OutreachRefusalCode : undefined;
 }
 
-/**
- * Holds PI can correct on its own: its evidence, its message or a failed delivery. A wake that ends with one of these sends its
- * events back for another wake instead of settling them (#2263). The owner's own switches and limits (`source_policy`, `repeat`,
- * `message_limit`) settle as before.
- */
+/** Holds PI can correct (its evidence, its message, a failed delivery) give events back for another wake (#2263); the owner's own switches and limits do not. */
 const correctableHolds: ReadonlySet<OutreachHoldReason> = new Set(['missing_evidence', 'invalid_message', 'delivery_error']);
 export const isCorrectableHold = (reason: OutreachHoldReason): boolean => correctableHolds.has(reason);
 
@@ -82,10 +79,10 @@ export function returnedHold(stored: string | null | undefined): { reason: Outre
   return { reason: held, ...(known ? { code: known } : {}), label: outreachHoldLabels[held] };
 }
 
-/** The outcome of an event whose held message the server told the owner about itself, after PI's tries ran out. */
-export function heldNoticeReceipt(reason: OutreachHoldReason, code?: OutreachRefusalCode): string {
-  const known = knownRefusalCode(reason, code);
-  return `held_notice_sent:${reason}${known ? `:${known}` : ''}`;
+/** How an event that came back held ended, with its hold kept: the server told the owner after the tries, or a later wake sent nothing. */
+export function afterHoldReceipt(ending: 'held_notice_sent' | 'quiet_after_hold', hold: { reason: OutreachHoldReason; code?: OutreachRefusalCode }): string {
+  const known = knownRefusalCode(hold.reason, hold.code);
+  return `${ending}:${hold.reason}${known ? `:${known}` : ''}`;
 }
 
 export interface DigestDecision {
@@ -257,10 +254,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
-  /**
-   * Gives claimed events back to wait until `retryAt`. `held` is the receipt of the wake that held a message about them: it is kept
-   * on the waiting row (its outcome, while unprocessed) so the next wake can say so; without it a kept receipt stays as it is.
-   */
+  /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
   retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(

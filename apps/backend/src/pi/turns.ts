@@ -38,6 +38,8 @@ export interface PiBrainRun {
   /** Why the latest `message_dan` call was refused, as its hold reason and the refusal code; both are cleared when a later call succeeds. */
   outreachHeld?: OutreachHoldReason;
   holdCode?: OutreachRefusalCode;
+  /** The wake's event IDs the latest refused call was about (named, cited by tuple or cited by the server); empty when it named none. */
+  heldEventIds?: string[];
   /** Every refusal code of this wake in order, kept for the run log after a retry has cleared the hold. */
   refusalCodes?: OutreachRefusalCode[];
   /**

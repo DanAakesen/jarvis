@@ -87,7 +87,7 @@ export interface RehearsedEvent {
 }
 
 export interface WouldBeMessage {
-  /** `held_notice`: what the server would tell the owner itself if every try of the held message about an event is held too. */
+  /** `held_notice`: the one message the server would send itself if every try of the held message about the returned events is held too. */
   readonly from: 'message_dan' | 'x_watch' | 'tick' | 'look' | 'held_notice';
   readonly chat: string;
   readonly pushTitle: string | null;
@@ -289,14 +289,13 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const fromWake = (log?.messages ?? []).map((message): WouldBeMessage => ({
     from: message.channel === 'chat' ? 'message_dan' : 'x_watch', chat: message.text, pushTitle: message.pushTitle, pushBody: message.pushBody,
   }));
-  // An event the wake gave back with a held message: the server's own notice it would send once the tries run out. Nothing is sent.
-  const returned = new Set((await memory.explain({ limit: Number.MAX_SAFE_INTEGER }))
-    .filter((row) => woken.has(row.id) && row.processedAt === null && returnedHold(row.outcome)).map(({ id }) => id));
-  const fromHeld = result ? [...returned].flatMap((id) => recordedById.get(original.get(id) ?? id)?.event ?? []).map((event): WouldBeMessage => {
-    const notice = heldEventNotice(event);
-    const alert = proactiveNotificationAlert({ text: notice.text, notificationTitle: notice.notificationTitle ?? null, notificationBody: null });
-    return { from: 'held_notice', chat: notice.text, pushTitle: alert.title, pushBody: alert.body };
-  }) : [];
+  // The events the wake gave back with a held message: the server's one notice it would send once the tries run out. Nothing is sent.
+  const returned = result ? (await memory.explain({ limit: Number.MAX_SAFE_INTEGER }))
+    .filter((row) => woken.has(row.id) && row.processedAt === null && returnedHold(row.outcome))
+    .flatMap(({ id }) => recordedById.get(original.get(id) ?? id)?.event ?? []) : [];
+  const notice = returned.length ? heldEventNotice(returned) : undefined;
+  const alert = notice && proactiveNotificationAlert({ text: notice.text, notificationTitle: notice.notificationTitle ?? null, notificationBody: notice.notificationBody ?? null });
+  const fromHeld: WouldBeMessage[] = notice && alert ? [{ from: 'held_notice', chat: notice.text, pushTitle: alert.title, pushBody: alert.body }] : [];
   return {
     at: options.at, loaded: options.recorded.length,
     processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
@@ -384,7 +383,7 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
   if (report.messages.length === 0) add('Would-be messages: none.');
   for (const [index, message] of report.messages.entries()) {
     add(`Would-be message ${index + 1} (${message.from}):`);
-    if (message.from === 'held_notice') add(`   Only if the message about this event is still held after ${MAX_EVENT_ATTEMPTS} tries; until then the event returns to a later wake.`);
+    if (message.from === 'held_notice') add(`   Only if the message about these events is still held after ${MAX_EVENT_ATTEMPTS} tries; until then they return to a later wake.`);
     add(`   Chat: ${message.chat}`);
     add(message.pushTitle === null && message.pushBody === null
       ? '   Push: none'
