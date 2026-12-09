@@ -1,16 +1,19 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import type { GoogleApiClient } from '../../google/api-client.js';
 import type { InboxIndex } from '../../inbox/item-index.js';
 import type { PiProactiveEvidence } from '../store.js';
 import type { ProactiveSource, SourceContext } from '../../proactive/types.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
+import { readComingUpCalendar, readComingUpMail } from './coming-up.js';
 
 type Vault = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
 /** The wake carries the start of p0.md; PI reads the rest with vault_read when a connection may be there. */
 const P0_PREVIEW_CHARACTERS = 3_000;
 const taskFollowUpGuidance = 'For an owner commitment related to current changes, check Vault Tasks and point to the matching existing task. Do not copy a task commitment into Inbox or create or edit tasks speculatively.';
 
+/** With `google`, every wake also carries the calendar of the next whole days and the mail that mentions them (coming-up.ts). */
 export async function readWakeSources(sources: readonly ProactiveSource[], context: SourceContext, vault?: Vault,
-  recordPriority?: (evidence: PiProactiveEvidence) => void): Promise<string[]> {
+  recordPriority?: (evidence: PiProactiveEvidence) => void, google?: GoogleApiClient): Promise<string[]> {
   if (!context.admittedWake || context.settings.paused) return [];
   const allowed = context.settings.sources;
   const sections = await Promise.all([
@@ -29,7 +32,11 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
           (recordPriority ? '\nPriority evidence for message_dan: ' + JSON.stringify(evidence) : '');
       } catch { return 'Current vault priorities unavailable.'; }
     })(),
-    ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'location', 'notes', 'todos'].includes(s.id)).map(async source => {
+    // The whole-days calendar replaces the calendar sample, and the mail section follows it.
+    google && allowed.calendar ? readComingUpCalendar(google, context.now, context.signal) : '',
+    google && allowed.mail ? readComingUpMail(google, context.now, context.signal) : '',
+    ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'location', 'notes', 'todos'].includes(s.id) &&
+      !(google && s.id === 'calendar')).map(async source => {
       const taskGuidance = source.id === 'todos' ? taskFollowUpGuidance : '';
       try {
         const result = await source.read(context);

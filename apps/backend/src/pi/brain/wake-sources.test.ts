@@ -5,6 +5,9 @@ import { defaultProactiveSettings } from '../../proactive/store.js';
 import { contextOnlyReason } from '../../proactive/events/types.js';
 import { createTodosSource } from '../../proactive/sources/todos.js';
 import type { SourceContext } from '../../proactive/types.js';
+import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
+import { comingUpMailQuery, dateForms } from './coming-up.js';
+import { mailCalendarCheck } from './wake.js';
 
 function context(): SourceContext {
   const settings = defaultProactiveSettings();
@@ -144,5 +147,52 @@ describe('sources on an admitted review', () => {
     const ctx = context();
     for (let i = 0; i < 2; i++) expect((await source.read(ctx)).reason).toBe('rate_limited');
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it('carries the whole-days calendar and the mail that mentions those days, however old, in every wake', async () => {
+    // 09:00Z on 27 November is 10:00 in Copenhagen: the days are 27, 28 and 29 November.
+    expect(dateForms('2026-11-28')).toEqual(expect.arrayContaining([
+      '2026-11-28', '28.11.2026', '28/11/2026', '28.11.26', '28/11', '11/28/2026', '28 november', 'nov 28', '28th november', 'november 28th',
+    ]));
+    expect(comingUpMailQuery('2026-11-28')).toMatch(/^\{"2026-11-28" .*"nov 28th"\} -category:promotions -category:social before:1795820400$/u);
+    const lists: string[] = [];
+    const byDay: Record<string, { id: string; threadId: string }[]> = {
+      '2026-11-27': [{ id: 'm1', threadId: 't1' }, { id: 'm2', threadId: 't2' }],
+      '2026-11-28': [{ id: 'm3', threadId: 't1' }, { id: 'm4', threadId: 't3' }],
+      '2026-11-29': [{ id: 'm5', threadId: 't4' }],
+    };
+    const message = (id: string) => ({
+      id, internalDate: String(Date.UTC(2026, 9, 30)), snippet: id === 'm5' ? 'Your one-time password is 123456' : `Invented stay ${id} &amp; check-in from 15:00`,
+      payload: { headers: [{ name: 'From', value: 'Invented Stays <stays@example.test>' }, { name: 'Subject', value: `Confirmation ${id}` }] },
+    });
+    const google = (failMail = false): GoogleApiClient => ({
+      async request(api, path) {
+        if (api === 'calendar') return { items: [{ id: 'e1', summary: 'Invented dentist', start: { dateTime: '2026-11-29T08:00:00Z' }, end: { dateTime: '2026-11-29T09:00:00Z' } }] };
+        if (failMail) throw new GoogleApiError('forbidden', 403);
+        const url = new URL(path, 'https://gmail.test');
+        if (url.pathname === '/users/me/messages') {
+          const q = url.searchParams.get('q')!;
+          lists.push(q);
+          return { messages: byDay[Object.keys(byDay).find((key) => q.includes(`"${key}"`))!] };
+        }
+        return message(url.pathname.split('/').at(-1)!);
+      },
+    });
+    const ctx = context();
+    const sections = await readWakeSources([], ctx, undefined, undefined, google());
+    expect(lists).toHaveLength(3);
+    expect(sections[0]).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data\): .*Invented dentist/u);
+    const mail = sections[1]!;
+    const rows = JSON.parse(/: (\[.*\])$/mu.exec(mail)![1]!) as { threadId: string; mentions: string; snippet: string; from: string }[];
+    // In turn from each day, one row per thread; the row whose text carries a credential (t4) is left out.
+    expect(rows.map(({ threadId, mentions }) => [threadId, mentions])).toEqual([['t1', '2026-11-27'], ['t2', '2026-11-27'], ['t3', '2026-11-28']]);
+    expect(rows[0]).toMatchObject({ from: 'Invented Stays', snippet: 'Invented stay m1 & check-in from 15:00' });
+    expect(mail.endsWith(mailCalendarCheck)).toBe(true);
+    // A failed search says so; with the mail switch off Gmail is not asked at all.
+    expect((await readWakeSources([], ctx, undefined, undefined, google(true)))[1])
+      .toBe('Coming up in mail is unavailable (not_authorised); this wake cannot compare mail with the calendar.');
+    ctx.settings.sources.mail = false;
+    lists.length = 0;
+    expect((await readWakeSources([], ctx, undefined, undefined, google())).join(' ')).not.toContain('Coming up in mail');
+    expect(lists).toHaveLength(0);
   });
 });

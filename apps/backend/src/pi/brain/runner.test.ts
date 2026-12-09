@@ -28,7 +28,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, eventWakeScope, lookMailReview } from './wake.js';
+import { MAX_WAKE_EVENTS, eventWakeScope } from './wake.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -1624,7 +1624,6 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(t.gateway.wakes[0]!.body).toContain(defaultBrainInstructions);
     expect(t.gateway.wakes[0]!.body).toContain(eventWakeScope);
     expect(eventWakeScope).toContain('use watch_create with nextLook shortly before the date');
-    expect(t.gateway.wakes[0]!.body).not.toContain(lookMailReview);
     const look = setup();
     await look.ready;
     await look.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:2', summary: 'Another clash', occurredAt: look.now() });
@@ -1632,14 +1631,6 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(look.gateway.wakes[0]!.body).toContain('type=scheduled');
     expect(look.gateway.wakes[0]!.body).toContain('Another clash');
     expect(look.gateway.wakes[0]!.body).not.toContain(eventWakeScope);
-    // The look reconciles mail with the calendar, and only while both sources are on.
-    expect(look.gateway.wakes[0]!.body).toContain(lookMailReview);
-    const noMail = setup();
-    await noMail.ready;
-    await noMail.proactive.settings.patch({ sources: { mail: false } });
-    await noMail.brain.runScheduled((await noMail.proactive.runs.claim({ trigger: 'manual', slot: null, now: noMail.now() }))!, signal());
-    expect(noMail.gateway.wakes[0]!.body).toContain('type=scheduled');
-    expect(noMail.gateway.wakes[0]!.body).not.toContain(lookMailReview);
   });
 
   it('settles an expired coarse location without a paid turn or push', async () => {

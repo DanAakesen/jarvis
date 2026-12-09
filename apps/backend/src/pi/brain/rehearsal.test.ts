@@ -22,7 +22,6 @@ import { createBrainComms } from './comms.js';
 import { formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse } from './rehearsal.js';
 import { isLocalRequest } from './rehearsal-server.js';
 import { createBrainTools } from './tools.js';
-import { lookMailReview } from './wake.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 const at = new Date('2026-11-16T10:00:00Z');
@@ -106,7 +105,7 @@ describe('PI rehearsal', () => {
 
     expect(report).toMatchObject({ look: '2026-11-16T07:00', tick: 'done', claimed: 0 });
     expect(report.wake).toMatchObject({ activationType: 'scheduled', activationSource: 'timer' });
-    expect(report.wake?.body).toContain(lookMailReview);
+    expect(report.wake?.body).toContain('Why: a scheduled look or Check now. No new events.');
     // The 07:00 check-in the server would deliver is reported, not delivered.
     expect(report.messages).toEqual([expect.objectContaining({ from: 'look', chat: 'Invented check-in' })]);
     expect(formatRehearsal(report)).toContain('Scheduled look of slot 2026-11-16T07:00');

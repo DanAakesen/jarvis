@@ -2031,7 +2031,7 @@ try {
   }
   // The brain's context readers and scorer, shared by the real brain and the PI rehearsal (#2249), so a rehearsed wake reads what a real one would.
   const brainContext: BrainContextReaders = {
-    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
+    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient),
     takeLiveSourceContext: liveXContext.take,
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),

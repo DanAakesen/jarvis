@@ -918,7 +918,6 @@ export function createBrain(options: BrainOptions) {
         feedback: await feedbackForWake(signal),
         budgetNote,
         morningCheckIn,
-        reviewMail: settings.sources.mail && settings.sources.calendar,
       }),
       authorizeContinuation: authorizeContinuation({
         runId: claim.run.id,

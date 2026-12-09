@@ -41,10 +41,10 @@ const morningCheckInInstructions = [
 ].join(' ');
 
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
-export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and at what this wake already shows (watches, calendar, tasks, priorities). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its related records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. The 07:00 and 18:00 looks do the general review. Run independent lookups together in one step. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up. When an event confirms a dated commitment and you say nothing now, use watch_create with nextLook shortly before the date.';
+export const eventWakeScope = 'This is an event wake: apply the routine above only as far as these events reach. Look at what they name and at what this wake already shows (watches, calendar, tasks, priorities, Coming up in mail). Open another source only to answer a question an event raises, such as the mail thread, calendar entry or task it concerns; connecting an event to its related records is the point. A watch marked [DUE NOW] is outside this scope and gets a full look. The 07:00 and 18:00 looks do the general review. Run independent lookups together in one step. The server records your closing statement; write no pi_note that only repeats it, but keep one for anything a later wake must pick up. When an event confirms a dated commitment and you say nothing now, use watch_create with nextLook shortly before the date.';
 
-/** A scheduled look (07:00, 18:00, Check now) reconciles mail with the calendar: a confirmation may have arrived long before its date, and nothing else looks at it again. */
-export const lookMailReview = 'On this look, also check mail against the calendar: use mail_search to find confirmations of dated commitments in the next few days (travel, stays, tickets, appointments, deliveries and the like; one may have arrived weeks ago) and compare them with the calendar, running these lookups together in one step. Tell Dan once about a confirmed commitment the calendar does not show, naming it and its date with the mail as evidence, unless an earlier message already did.';
+/** Follows the server-built Coming up in mail section in every wake, event or scheduled; the event-wake scope does not limit it. */
+export const mailCalendarCheck = 'In every wake, events or not: compare Coming up in mail with the calendar for those days. A confirmed commitment or stay there that the calendar does not show is always worth one message to Dan, with the mail as evidence. Read its thread with mail_search before saying it, and skip it only if an earlier message already told him.';
 
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
@@ -87,8 +87,6 @@ export interface WakeInput {
   readonly feedback?: PiProactiveMessageFeedback | undefined;
   /** This scheduled 07:00 response is delivered once by the server as the personal morning check-in. */
   readonly morningCheckIn?: boolean | undefined;
-  /** A scheduled look with the mail and calendar sources on: it carries `lookMailReview`. */
-  readonly reviewMail?: boolean | undefined;
 }
 
 /** Supply the current owner procedure before the independently labelled event evidence. */
@@ -127,7 +125,6 @@ export function formatWake(input: WakeInput): string {
     lines.push('', 'Review every change together. Speak, keep a note for later, or record why the change did not warrant outreach. A relevant GitHub or Vault update can be worth a message.');
   }
   if (events.length > 0 && input.activationType !== 'scheduled') lines.push('', eventWakeScope);
-  if (input.activationType === 'scheduled' && input.reviewMail) lines.push('', lookMailReview);
   for (const section of input.sections ?? []) lines.push('', section);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
