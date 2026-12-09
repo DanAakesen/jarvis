@@ -49,7 +49,7 @@ function place(value: unknown) {
   const lines = Array.isArray(raw.formattedAddressLines) ? raw.formattedAddressLines.map(text).filter(Boolean) : [];
   const address = lines.length ? lines.join(', ').slice(0, 650) : undefined;
   const name = text(raw.name) ?? address;
-  return { name, address, latitude, longitude, id: text(raw.id) };
+  return { name, address, latitude, longitude };
 }
 
 function mapsLink(path: string, params: Record<string, string | undefined>) {
@@ -89,7 +89,9 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
     return { status: response.status, body: body as Json };
   }
 
-  async function mint(signal: AbortSignal): Promise<string> {
+  /** Shared by every waiting lookup, so it is bounded only by its own timeout, never by one caller's cancellation. */
+  async function mint(): Promise<string> {
+    const signal = new AbortController().signal;
     const issuedAt = Math.floor(now() / 1000);
     const assertion = await new SignJWT({ scope: 'server_api' })
       .setProtectedHeader({ alg: 'ES256', kid: config.keyId, typ: 'JWT' })
@@ -110,8 +112,17 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
 
   async function accessToken(signal: AbortSignal): Promise<string> {
     if (token && now() < token.expiresAt) return token.value;
-    minting ??= mint(signal).finally(() => { minting = undefined; });
-    return minting;
+    minting ??= mint().finally(() => { minting = undefined; });
+    const shared = minting;
+    if (signal.aborted) throw new ToolFailure('The Apple Maps lookup was cancelled.');
+    // A cancelled caller stops waiting; the exchange carries on for the others.
+    let stop!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      stop = () => reject(new ToolFailure('The Apple Maps lookup was cancelled.'));
+      signal.addEventListener('abort', stop, { once: true });
+    });
+    try { return await Promise.race([shared, cancelled]); }
+    finally { signal.removeEventListener('abort', stop); }
   }
 
   async function get(path: string, params: Record<string, string | undefined>, signal: AbortSignal): Promise<Json | undefined> {
@@ -156,8 +167,8 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
         ...(arrival === undefined ? {} : { leaveBy: utc(arrival - durationSeconds * 1000 - (buffer ?? 0) * 60_000) }),
       };
       const mapsUrl = mapsLink('/directions', {
-        source: from.address ?? at(from) ?? request.origin, 'source-place-id': origin?.id,
-        destination: to.address ?? at(to) ?? request.destination, 'destination-place-id': destination?.id,
+        source: from.address ?? at(from) ?? request.origin,
+        destination: to.address ?? at(to) ?? request.destination,
         mode,
       });
       return { route, mapsUrl };
@@ -168,9 +179,9 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
       const results = Array.isArray(body?.results) ? body.results : [];
       return results.map(place).flatMap((found) => {
         if (!found?.name || found.latitude === undefined || found.longitude === undefined) return [];
-        const { id, latitude, longitude, name, address } = found;
+        const { latitude, longitude, name, address } = found;
         return [{ name, ...(address ? { address } : {}), latitude, longitude,
-          mapsUrl: mapsLink('/place', { 'place-id': id, coordinate: `${latitude},${longitude}`, name }) }];
+          mapsUrl: mapsLink('/place', { coordinate: `${latitude},${longitude}`, name }) }];
       }).slice(0, 3);
     },
   };

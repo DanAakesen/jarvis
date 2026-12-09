@@ -53,6 +53,24 @@ describe('Apple Maps Server API client', () => {
     });
   });
 
+  it('lets one caller stop waiting for the shared token without failing the others', async () => {
+    let issue!: (response: Response) => void;
+    const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith('/v1/token')
+      ? new Promise<Response>((resolve) => { issue = resolve; })
+      : json(200, { results: [{ name: 'Invented Museum', coordinate: { latitude: 55.3, longitude: 12.4 } }] }));
+    const maps = await createAppleMapsServer(config, fetcher);
+    const stopped = new AbortController();
+    const first = maps.search('Invented Museum', stopped.signal);
+    const second = maps.search('Invented Museum', AbortSignal.timeout(1000));
+    await vi.waitFor(() => expect(issue).toBeDefined());
+    stopped.abort();
+    await expect(first).rejects.toThrow('The Apple Maps lookup was cancelled.');
+    issue(json(200, { accessToken: 'access-1', expiresInSeconds: 1800 }));
+    await expect(second).resolves.toEqual([{ name: 'Invented Museum', latitude: 55.3, longitude: 12.4,
+      mapsUrl: 'https://maps.apple.com/place?coordinate=55.3%2C12.4&name=Invented+Museum' }]);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/token'))).toHaveLength(1);
+  });
+
   it('turns the daily limit and a slow answer into a clear failure', async () => {
     const limited = await createAppleMapsServer(config, async () => json(429, { message: 'Too many requests' }));
     await expect(limited.search('Invented Museum', AbortSignal.timeout(1000))).rejects.toThrow(new ToolFailure('Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.'));

@@ -83,7 +83,7 @@ The `apple_maps` tool can answer some lookups on the backend with the Apple Maps
 | `searchOnly` with no `origin` | Server, with the same Voice exception. |
 | Route with no `origin` (current location), `nearby`, `nearest`, `searchOnly` with `origin`, or a `{lookupId, ordinal}` choice | iPhone. With the key and no Apple Maps iPhone connected, refused with the device-only text below. |
 
-**Result object.** This is what PI reads and what the tool-call record stores. Clients never receive it: there is no new SSE event or field, no generated view and no map card. The desktop sees PI's reply text, which carries `mapsUrl` as an ordinary Markdown link, plus the existing `jarvis-activity` events `tool-call-started` and `tool-call-finished` (`toolName: "apple_maps"`, `outcome` `ok`, `refused` or `error`).
+**Result object.** This is what PI receives from `call_tool`, together with `outcome` and the confirmation line below. It is not stored as such: `apple_maps` is a sensitive tool, so a Chat or Voice turn's tool-call record keeps `{redacted: true}` for its arguments and result, and a background wake writes no tool-call record. What stays is PI's reply text in the conversation history, with whatever distance, duration, address and link PI writes there; and when PI writes no reply after a successful lookup, the confirmation line can be saved as the turn's failure message. Clients never receive the object: there is no new SSE event or field, no generated view and no map card. The desktop sees PI's reply text, which carries `mapsUrl` as an ordinary Markdown link, plus the existing `jarvis-activity` events `tool-call-started` and `tool-call-finished` (`toolName: "apple_maps"`, `outcome` `ok`, `refused` or `error`).
 
 | Field | Type | Present | Meaning |
 | --- | --- | --- | --- |
@@ -91,16 +91,16 @@ The `apple_maps` tool can answer some lookups on the backend with the Apple Maps
 | `matches` | integer 0–3 | Always | 1 for a route; 1–3 places; 0 with `reason`. |
 | `reason` | `"no_matches"` | Server, only when `matches` is 0 | Apple returned no route or place. The server path never returns `partial`; `partial` comes only from the iPhone. |
 | `presentation` | string | Always | Server: `Open the route in Apple Maps with mapsUrl.`, `Open the place in Apple Maps with mapsUrl.`, `No route to show.` or `No places to show.` |
-| `mapsUrl` | string, `https://maps.apple.com/...` | Server, when `matches` ≥ 1 | Opens the route or place in Apple Maps: the app on iPhone, the web map in a desktop browser. Route: `/directions?source=…&destination=…&mode=driving` or `walking`, with `source-place-id` and `destination-place-id` when Apple gives them. One place: that place's link. Several places: `/search?query=…`. |
-| `route.from`, `route.to` | `{name: string, address?: string, latitude?: number, longitude?: number}` | Server route | Degrees (WGS 84). `address` is Apple's formatted address lines joined with `, `. Without Apple's origin place, `from.name` is the origin text as sent, with no coordinates. |
+| `mapsUrl` | string, `https://maps.apple.com/...` | Server, when `matches` ≥ 1 | Opens the route or place in Apple Maps: the app on iPhone, the web map in a desktop browser. Route: `/directions?source=…&destination=…&mode=driving` or `walking`; `source` and `destination` are the address Apple returned, else its coordinates, else the text as sent. One place: that place's link. Several places: `/search?query=…`. |
+| `route.from`, `route.to` | `{name: string, address?: string, latitude?: number, longitude?: number}` | Server route | `name` is Apple's place name, else its address. `from.name` (or `to.name`) is the origin (or destination) text as sent only when Apple returns no such place or one with neither name nor address lines. `address` is Apple's formatted address lines joined with `, `. Coordinates are in degrees (WGS 84), present only when Apple gives them. |
 | `route.mode` | `"driving"` or `"walking"` | Server route | Input `mode`; `driving` when absent. |
 | `route.distanceMeters` | integer, metres | Server route | First route Apple returns. |
-| `route.durationSeconds` | integer, seconds | Server route | Includes traffic for the arrival time when `arriveBy` was given; otherwise current conditions. |
+| `route.durationSeconds` | integer, seconds | Server route | Apple's `durationSeconds` for the first route. With `arriveBy`, the request sends it to Apple as `arrivalDate`. |
 | `route.hasTolls` | boolean | Server route, when Apple says | |
 | `route.arriveBy` | ISO 8601 UTC string (`…Z`, whole seconds) | When the input had `arriveBy` | The arrival time sent to Apple. |
 | `route.bufferMinutes` | integer, minutes | When the input had `bufferMinutes` | Echoed. |
 | `route.leaveBy` | ISO 8601 UTC string | When the input had `arriveBy` | `arriveBy − durationSeconds − bufferMinutes`. |
-| `places[]` | `{name: string, address?: string, latitude: number, longitude: number, mapsUrl: string}`, 1–3 items | Server `searchOnly` | Place link: `/place?place-id=…&coordinate=lat,lng&name=…` (`place-id` only when Apple gives one). |
+| `places[]` | `{name: string, address?: string, latitude: number, longitude: number, mapsUrl: string}`, 1–3 items | Server `searchOnly` | Place link: `/place?coordinate=lat,lng&name=…`. |
 
 No route geometry is returned: no polyline, steps or turn instructions, only distance, duration and the two ends. The map itself is the Apple Maps page behind `mapsUrl`.
 
@@ -132,7 +132,7 @@ Place example (invented place):
 }
 ```
 
-**Receipt line.** The confirmation recorded for a server result is `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: <mapsUrl>` (`on foot` for walking; `1 h 5 min` from an hour; metres below 1 km), `Apple Maps found one match.` or `Apple Maps found 3 matches.` with the same link sentence, or `Apple Maps found no matches.`
+**Receipt line.** The confirmation returned with a server result is `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: <mapsUrl>` (`on foot` for walking; `1 h 5 min` from an hour; metres below 1 km), `Apple Maps found one match.` or `Apple Maps found 3 matches.` with the same link sentence, or `Apple Maps found no matches.`
 
 **Refusals** (`outcome: "refused"`, PI can correct the request):
 
@@ -142,11 +142,12 @@ Place example (invented place):
 
 **Failures** (`outcome: "error"`, nothing was looked up):
 
-- `Apple Maps on the server did not answer in time. Try again shortly.` (no answer within 10 seconds, or a network error)
+- `Apple Maps on the server did not answer in time. Try again shortly.` (no answer or body within 10 seconds, or a network error)
 - `Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.` (429)
 - `Apple Maps on the server refused the Jarvis key. The owner must check the Apple Maps key settings.` (token exchange failed)
-- `Apple Maps on the server could not answer. Try again shortly.` (any other status)
-- `The Apple Maps lookup was cancelled.` (the turn was cancelled)
+- `Apple Maps on the server could not answer. Try again shortly.` (any other status, or a 200 whose body is not a JSON object)
+
+**Cancellation.** When the turn is stopped during a lookup, the dispatcher replaces the tool's own text: PI receives `outcome: "error"` with `It was stopped before it finished.`, and clients get `tool-call-finished` with `outcome: "error"`. A stopped lookup does not cancel the shared token exchange that other lookups wait for.
 
 **Limits.** One route per call: no way points and no alternatives. Travel modes: driving and walking (Apple's Server API also has cycling, and transit only for ETAs; the input schema offers neither). At most three places. No result caching: every call asks Apple, and only the access token is kept in memory until a minute before it expires. Apple allows 25,000 calls a day per developer team, shared with MapKit JS; above that Apple answers 429 until the next day. Each HTTP call has a 10-second timeout.
 

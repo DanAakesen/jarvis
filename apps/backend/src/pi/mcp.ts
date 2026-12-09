@@ -95,7 +95,7 @@ const would = (what: string) => () => `would have tried to ${what}`;
 export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, unknown>) => string>> = {
   search_x: searchedFor('X'),
   web_research: searchedFor('the web'),
-  apple_maps: would('show a map on the iPhone'),
+  apple_maps: would('look up Apple Maps on the iPhone or the server'),
   show_in_chat: would('show a block in Chat'),
   health_show: would('show Health data on screen'),
   show_knowledge: would('open the knowledge graph on screen'),
