@@ -108,6 +108,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenPhoneCalendarAccounts` | iPhone: Calendar, read-only events, choosing a calendar, adding an account | `pictures/ScreenPhoneCalendarAccounts.jpg` |  |
 | `ScreenPhoneCalendarEdit` | iPhone: Calendar, create, edit and move | `pictures/ScreenPhoneCalendarEdit.jpg` |  |
 | `ScreenPhoneCalendarMore` | iPhone: Calendar, calendars and the event box | `pictures/ScreenPhoneCalendarMore.jpg` |  |
+| `ScreenPhoneCamera` | iPhone: Camera, taking a picture | `pictures/ScreenPhoneCamera.jpg` | added after the rest; has its own styles and a list of what the shared layer needs |
 | `ScreenPhoneChatExtras` | iPhone: Chat extras | `pictures/ScreenPhoneChatExtras.jpg` |  |
 | `ScreenPhoneChatToVoice` | iPhone: from Chat into voice | `pictures/ScreenPhoneChatToVoice.jpg` |  |
 | `ScreenPhoneFactory` | iPhone: Software Factory | `pictures/ScreenPhoneFactory.jpg` |  |
@@ -120,6 +121,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenPhoneHealthLog` | iPhone: Health, logging a lift, a workout, and syncing | `pictures/ScreenPhoneHealthLog.jpg` |  |
 | `ScreenPhoneHealthTraining` | iPhone: Health, Training | `pictures/ScreenPhoneHealthTraining.jpg` |  |
 | `ScreenPhoneLiveActivities` | iPhone: Live Activities and the Dynamic Island | `pictures/ScreenPhoneLiveActivities.jpg` |  |
+| `ScreenPhoneLiveVideo` | iPhone: Live video in voice | `pictures/ScreenPhoneLiveVideo.jpg` | added after the rest; wins over ScreenVoicePhone and ScreenPhoneChatExtras for video |
 | `ScreenPhoneNoteEmbed` | iPhone: a note, embeds, comments and attachments | `pictures/ScreenPhoneNoteEmbed.jpg` |  |
 | `ScreenPhoneNoteFind` | iPhone: a note, find, properties and the keyboard bar's list | `pictures/ScreenPhoneNoteFind.jpg` |  |
 | `ScreenPhoneNoteInsert` | iPhone: a note, tag, attach and link | `pictures/ScreenPhoneNoteInsert.jpg` |  |
