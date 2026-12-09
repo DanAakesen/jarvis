@@ -23,6 +23,7 @@ import { proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import { clipGraphemes } from '../../core/tool-receipt.js';
 import { shouldRedact } from '../../vault/index.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
@@ -80,14 +81,28 @@ export function heldEventNotice(events: readonly QueuedEvent[]): BrainCommsSend 
 
 const allConfirmed = (actions: readonly ActionReceiptDetails[]) => actions.every(action => action.certainty === 'confirmed');
 
-/** A push shows on a locked screen. Its title and body only say that something happened; the details stay in Chat. */
+/** A push shows on a locked screen. The title only says that something happened; the body names the change unless that is not safe to show. */
 function actionReceiptTitle(actions: readonly ActionReceiptDetails[]): string {
   const many = actions.length > 1;
   return allConfirmed(actions)
     ? many ? 'Jarvis made changes' : 'Jarvis made a change'
     : many ? 'Check Jarvis actions' : 'Check a Jarvis action';
 }
-const actionReceiptPushBody = 'Open Chat for details.';
+const genericReceiptPushBody = 'Open Chat for details.';
+const MAX_PUSH_BODY_CHARACTERS = 100;
+
+/**
+ * The first change, and how many more follow it. Anything to check, or any line with withheld details, keeps the generic body: the
+ * line that asks the owner to check does not survive a cut to push length, and details are shown in Chat only.
+ */
+function actionReceiptPushBody(actions: readonly ActionReceiptDetails[]): string {
+  const [first, ...more] = actions;
+  if (!first || !allConfirmed(actions) || actions.some(action => shouldRedact(action.confirmation))) return genericReceiptPushBody;
+  const named = safeProactiveNotificationBody(first.confirmation);
+  if (!named) return genericReceiptPushBody;
+  const suffix = more.length ? ` (+${more.length} more)` : '';
+  return `${clipGraphemes(named, MAX_PUSH_BODY_CHARACTERS - suffix.length)}${suffix}`;
+}
 
 /** Delivery attempts per receipt group: after the nth failure the group waits this long, and after the last one it is given up. */
 const RECEIPT_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
@@ -498,7 +513,7 @@ export function createBrain(options: BrainOptions) {
     } catch { return undefined; }
   }
   const receiptMessage = (group: ActionReceiptMessage, delivery: ReceiptDelivery): BrainCommsSend => ({
-    text: group.text, notificationTitle: group.title, notificationBody: actionReceiptPushBody,
+    text: group.text, notificationTitle: group.title, notificationBody: actionReceiptPushBody(group.actions),
     actionReceipt: true, actionIds: group.actions.map(action => action.id), delivery,
   });
 

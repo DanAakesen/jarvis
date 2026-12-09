@@ -25,7 +25,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     private let center = UNUserNotificationCenter.current()
     private var approvalsClient: JarvisApprovalsClient?
     private var deviceToken: String?
-
+    /// Set by the root view: whether the Chat screen is the one the owner is looking at.
+    var isChatOpen = false
     private override init() {
         super.init()
     }
@@ -173,9 +174,11 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
             completionHandler([])
             return
         }
-        // A reply push is only for a backgrounded app: in the foreground the chat already shows it live.
+        // A reply to the owner's own message is shown live in Chat. A message Jarvis started (a PI change, a check-in) gets its
+        // banner while the app is open on any other screen, since nothing there shows it.
         if notification.request.content.categoryIdentifier == Self.replyCategoryID {
-            completionHandler([])
+            let startedByJarvis = notification.request.content.userInfo["proactive"] as? Bool == true
+            completionHandler(startedByJarvis && !isChatOpen ? [.banner, .list, .sound] : [])
             return
         }
         completionHandler([.banner, .list, .sound])
