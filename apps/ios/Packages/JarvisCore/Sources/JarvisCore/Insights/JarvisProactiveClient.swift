@@ -108,6 +108,26 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
         self.createdAt = createdAt
     }
 
+    /// A malformed evidence entry is left out, so it does not hide the finding it belongs to.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        fewerLikeThis = try values.decodeIfPresent(Bool.self, forKey: .fewerLikeThis)
+        feedback = try values.decodeIfPresent(String.self, forKey: .feedback)
+        kind = try values.decodeIfPresent(String.self, forKey: .kind) ?? "finding"
+        title = try values.decode(String.self, forKey: .title)
+        body = try values.decode(String.self, forKey: .body)
+        category = try values.decodeIfPresent(JarvisProactiveCategory.self, forKey: .category)
+        urgency = try values.decode(JarvisProactiveUrgency.self, forKey: .urgency)
+        dueAt = try values.decodeIfPresent(String.self, forKey: .dueAt)
+        evidence = try values.decodeIfPresent(JarvisLossyArray<JarvisProactiveEvidence>.self, forKey: .evidence)?.elements ?? []
+        state = try values.decode(JarvisProactiveItemState.self, forKey: .state)
+        snoozedUntil = try values.decodeIfPresent(String.self, forKey: .snoozedUntil)
+        todoAdded = try values.decodeIfPresent(Bool.self, forKey: .todoAdded) ?? false
+        language = try values.decodeIfPresent(String.self, forKey: .language)
+        createdAt = try values.decode(String.self, forKey: .createdAt)
+    }
+
     var isValid: Bool {
         !id.isEmpty && title.count <= 200 && body.count <= 10_000 && evidence.count <= 50
             && (dueAt.map { JarvisInsightsDates.parse($0) != nil } ?? true)
@@ -663,10 +683,7 @@ public final class JarvisProactiveClient: Sendable {
             validator: validator
         ) {
             let envelope: ItemsEnvelope = try self.decode($0)
-            guard envelope.items.count <= 100, envelope.items.allSatisfy(\.isValid) else {
-                throw JarvisInsightsError.invalidResponse
-            }
-            return envelope.items
+            return Self.usable(envelope.items.elements)
         }
     }
 
@@ -677,8 +694,7 @@ public final class JarvisProactiveClient: Sendable {
             validator: validator
         ) {
             let envelope: RunsEnvelope = try self.decode($0)
-            guard envelope.runs.allSatisfy(\.isValid) else { throw JarvisInsightsError.invalidResponse }
-            return envelope.runs
+            return envelope.runs.elements.filter(\.isValid)
         }
     }
 
@@ -695,10 +711,12 @@ public final class JarvisProactiveClient: Sendable {
             ["proactive", "items"],
             query: [URLQueryItem(name: "state", value: state)]
         )
-        guard envelope.items.count <= 100, envelope.items.allSatisfy(\.isValid) else {
-            throw JarvisInsightsError.invalidResponse
-        }
-        return envelope.items
+        return Self.usable(envelope.items.elements)
+    }
+
+    /// One bad finding is left out; the rest of the list is still shown.
+    private static func usable(_ items: [JarvisProactiveItem]) -> [JarvisProactiveItem] {
+        Array(items.filter(\.isValid).prefix(100))
     }
 
     public func runs(limit: Int = 10) async throws -> [JarvisProactiveRun] {
@@ -707,8 +725,7 @@ public final class JarvisProactiveClient: Sendable {
             ["proactive", "runs"],
             query: [URLQueryItem(name: "limit", value: String(limit))]
         )
-        guard envelope.runs.allSatisfy(\.isValid) else { throw JarvisInsightsError.invalidResponse }
-        return envelope.runs
+        return envelope.runs.elements.filter(\.isValid)
     }
 
     /// Starts a manual check. Not idempotent, so it is never retried automatically.
@@ -794,8 +811,8 @@ public final class JarvisProactiveClient: Sendable {
         return item
     }
 
-    private struct ItemsEnvelope: Decodable { let items: [JarvisProactiveItem] }
-    private struct RunsEnvelope: Decodable { let runs: [JarvisProactiveRun] }
+    private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }
+    private struct RunsEnvelope: Decodable { let runs: JarvisLossyArray<JarvisProactiveRun> }
 
     private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
         let response = try await client.performAuthenticatedRequest(

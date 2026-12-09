@@ -207,6 +207,12 @@ struct JarvisProactiveArea: View {
         }
     }
 
+    /// Clears the shown failure first, so the retry visibly reloads instead of leaving the same error on screen.
+    private func retryItems() {
+        itemsFailure = nil
+        reloadToken += 1
+    }
+
     private func loadRuns(_ client: JarvisProactiveClient, force: Bool, onlyIfMissing: Bool = false) async {
         if onlyIfMissing && runsLoaded { return }
         let repository: JarvisRepository<[JarvisProactiveRun]> = await JarvisAppCache.repository(
@@ -271,7 +277,7 @@ struct JarvisProactiveArea: View {
                 HStack {
                     Text(text(.refreshFailedShowingSaved)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "proactive.refresh.retry") {
-                        reloadToken += 1
+                        retryItems()
                     }
                 }
             }
@@ -532,7 +538,7 @@ struct JarvisProactiveArea: View {
             JarvisInsightsStateView(kind: .loading, language: language, identifier: "proactive.items.loading")
         } else if openItems.isEmpty, let itemsFailure {
             JarvisInsightsStateView(kind: .failure(itemsFailure), language: language, identifier: "proactive.items.error") {
-                reloadToken += 1
+                retryItems()
             }
         } else if openItems.isEmpty {
             JarvisInsightsStateView(
@@ -837,6 +843,7 @@ struct JarvisProactiveArea: View {
         JarvisInsightsDisclosure(title: text(.proactiveRecentChecks)) {
             if let runsFailure {
                 JarvisInsightsStateView(kind: .failure(runsFailure), language: language, identifier: "proactive.runs.error") {
+                    runsFailure = nil
                     Task { if let client { await loadRuns(client, force: true) } }
                 }
             }

@@ -589,6 +589,35 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(newerServer.backgroundTurnsPerDay, 12)
     }
 
+    func testProactiveListsDropOneBadElementAndKeepTheRest() async throws {
+        let items = #"""
+        {"items":[
+          {"id":"a1","kind":"finding","title":"Kept","body":"b","category":"suggestion","urgency":"fyi",
+           "evidence":[{"source":"notes","label":"n","observedAt":"2026-11-16T09:00:00.000Z"},{"source":"notes"}],
+           "state":"new","createdAt":"2026-11-16T09:00:00.000Z"},
+          {"id":"a2","title":"Unknown urgency","body":"b","urgency":"later","state":"new","createdAt":"2026-11-16T09:00:00.000Z"},
+          {"id":"a3","title":"Bad date","body":"b","urgency":"normal","state":"new","createdAt":"yesterday"}
+        ]}
+        """#
+        let runs = #"""
+        {"runs":[
+          {"id":"r1","trigger":"manual","slot":null,"status":"done","reason":"background_outreach:sent",
+           "startedAt":"2026-11-16T09:00:00.000Z","finishedAt":null,"findingCount":0},
+          {"id":"r2","trigger":"manual","slot":null,"status":"paused","startedAt":"2026-11-16T09:00:00.000Z","findingCount":0}
+        ]}
+        """#
+        let transport = RecordingTransport([
+            HTTPResponse(statusCode: 200, body: Data(items.utf8)),
+            HTTPResponse(statusCode: 200, body: Data(runs.utf8)),
+        ])
+        let client = JarvisProactiveClient(client: try makeClient(transport: transport))
+        let loadedItems = try await client.items(all: false)
+        XCTAssertEqual(loadedItems.map(\.id), ["a1"])
+        XCTAssertEqual(loadedItems.first?.evidence.count, 1)
+        let loadedRuns = try await client.runs()
+        XCTAssertEqual(loadedRuns.map(\.id), ["r1"])
+    }
+
     func testProactiveOffWritesOnlyTheBrainFlagAndReopensOff() async throws {
         let transport = RecordingTransport([
             brainResponse(enabled: true),
