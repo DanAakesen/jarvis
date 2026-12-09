@@ -15,6 +15,10 @@ export interface CalendarEvent {
   attendeeCount: number;
   /** The series slot of a recurring instance (Google's `originalStartTime`), part of its travel block ids. */
   originalStart?: string;
+  /** Marked free (Google's default for an all-day entry, a stay included). */
+  free?: true;
+  /** Dan's own answer to an invitation he has not accepted: `needsAction` or `tentative` (declined entries are left out). */
+  response?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -60,10 +64,13 @@ function normalizeEvent(value: unknown, includeFree = false): CalendarEvent | un
   const title = typeof event.summary === 'string' ? event.summary : '';
   const location = typeof event.location === 'string' ? event.location : '';
   const original = record(event.originalStartTime);
+  const response = attendees.map(record).find((item) => item?.self === true)?.responseStatus;
   const originalStart = typeof original?.dateTime === 'string' ? original.dateTime : typeof original?.date === 'string' ? original.date : '';
   return {
     ...(typeof event.id === 'string' && event.id ? { id: event.id } : {}),
     ...(originalStart ? { originalStart } : {}),
+    ...(event.transparency === 'transparent' ? { free: true as const } : {}),
+    ...(response === 'needsAction' || response === 'tentative' ? { response } : {}),
     title,
     location,
     startsAt: start.date,

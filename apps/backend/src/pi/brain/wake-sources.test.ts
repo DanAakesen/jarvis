@@ -179,17 +179,21 @@ describe('sources on an admitted review', () => {
         payload: { headers: [{ name: 'From', value: 'Invented Stays <stays@example.test>' }, { name: 'Subject', value: `Confirmation ${id}` }] },
       };
     };
-    const google = (failMail = false): GoogleApiClient => ({
+    const google = (failMail = false, emptyCalendar = false): GoogleApiClient => ({
       async request(api, path) {
         if (api === 'calendar') {
-          // An all-day stay is free by default in Google Calendar; it must still count. It ends after these days, so its leg back
-          // (PI's block, its id derived from the stay) is found by a second read from the end of the days.
-          const legs = travelLegIds('e1');
+          if (emptyCalendar) return { items: [] };
+          // An all-day stay is free by default in Google Calendar; it must still count. It is one instance of a series, and it ends
+          // after these days, so its leg back (PI's block, its id derived from the instance) is found by a second read.
+          const legs = travelLegIds('e1', '2026-11-29');
           if (new URL(path, 'https://calendar.test').searchParams.get('timeMin') === '2026-11-29T23:00:00.000Z') {
             return { items: [{ id: legs.back, summary: 'Travel home (estimate)', start: { dateTime: '2026-12-02T09:00:00Z' }, end: { dateTime: '2026-12-02T11:00:00Z' } }] };
           }
           return { items: [
-            { id: 'e1', summary: 'Invented stay', location: 'Invented Town', transparency: 'transparent', start: { date: '2026-11-29' }, end: { date: '2026-12-02' } },
+            { id: 'e1', summary: 'Invented stay', location: 'Invented Town', transparency: 'transparent', originalStartTime: { date: '2026-11-29' },
+              start: { date: '2026-11-29' }, end: { date: '2026-12-02' } },
+            { id: 'e2', summary: 'Invented invitation', location: 'Invented Town', attendees: [{ self: true, responseStatus: 'needsAction' }, { email: 'host@example.test' }],
+              start: { dateTime: '2026-11-29T16:00:00Z' }, end: { dateTime: '2026-11-29T17:00:00Z' } },
             { id: legs.there, summary: 'Travel to Invented Town (estimate)', start: { dateTime: '2026-11-29T12:00:00Z' }, end: { dateTime: '2026-11-29T14:00:00Z' } },
           ] };
         }
@@ -208,9 +212,10 @@ describe('sources on an admitted review', () => {
     // Per day one phrase search and one proximity search per month name (november, nov), then the short forms to fill.
     expect(lists).toHaveLength(12);
     const [calendar, travel, mail, check] = section!.split('\n');
-    expect(calendar).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data; an eventId is its ref after calendar-event:/u);
+    expect(calendar).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data; travel: PI's legs/u);
     expect(JSON.parse(/: (\[.*\])/u.exec(calendar!)![1]!)).toMatchObject([
-      { ref: 'calendar-event:e1', text: 'Invented stay | Invented Town', travel: 'there and back' }, { travelBlock: true },
+      { ref: 'calendar-event:e1', text: 'Invented stay | Invented Town', free: true, travel: 'there and back' }, { travelBlock: true },
+      { ref: 'calendar-event:e2', response: 'needsAction' },
     ]);
     expect(travel).toBe(calendarTravelCheck);
     const rows = JSON.parse(/: (\[.*\])/u.exec(mail!)![1]!) as { threadId: string; mentions: string; snippet: string; from: string; matchedBy?: string }[];
@@ -221,6 +226,10 @@ describe('sources on an admitted review', () => {
     expect(rows[0]).toMatchObject({ from: 'Invented Stays', snippet: 'Invented stay m1 & check-in from 15:00' });
     expect(mail).toContain('1 matching message could not be read. 1 matching message is left out because it carries a credential marker.');
     expect(check).toBe(mailCalendarCheck);
+
+    // A calendar with no entries still gets the travel check when the mail comparison may add one.
+    expect((await readWakeSources([], ctx, undefined, undefined, google(false, true)))[0]!.split('\n')).toEqual(
+      [expect.stringContaining('no events.'), calendarTravelCheck, expect.stringContaining('Coming up in mail'), mailCalendarCheck]);
 
     // A failed search says so and asks for no comparison; without the calendar the comparison is said to be impossible.
     expect((await readWakeSources([], ctx, undefined, undefined, google(true)))[0])

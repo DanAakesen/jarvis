@@ -88,6 +88,13 @@ function string(value: unknown, name: string, min: number, max: number, allowLin
   return value.trim();
 }
 
+/** An event id as PI may copy it from a wake's calendar row, `calendar-event:<id>` (#2269); the prefix is not part of the id. */
+function eventIdInput(value: unknown, name: string): string {
+  const id = string(value, name, 1, 512).replace(/^calendar-event:/u, '');
+  if (!id) throw new ToolRefusal(`${name} must name an event.`);
+  return id;
+}
+
 const offsetDateTime = /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/u;
 
 function providerPathId(value: unknown, name: string): string {
@@ -686,7 +693,7 @@ export function calendarViewPath(
     maxResults: String(maxResults),
     singleEvents: 'true',
     orderBy: 'startTime',
-    fields: 'items(id,etag,summary,start,end,location,recurringEventId,transparency,status,attendees(responseStatus,self)),nextPageToken',
+    fields: 'items(id,etag,summary,start,end,location,recurringEventId,originalStartTime,transparency,status,attendees(responseStatus,self)),nextPageToken',
   });
   if (searchQuery) params.set('q', searchQuery);
   if (pageToken) params.set('pageToken', pageToken);
@@ -1091,8 +1098,8 @@ export function createGoogleModule(
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
         validateWindow(start, end, 14);
-        const fromEventId = input?.fromEventId === undefined ? undefined : string(input.fromEventId, 'fromEventId', 1, 512);
-        const toEventId = input?.toEventId === undefined ? undefined : string(input.toEventId, 'toEventId', 1, 512);
+        const fromEventId = input?.fromEventId === undefined ? undefined : eventIdInput(input.fromEventId, 'fromEventId');
+        const toEventId = input?.toEventId === undefined ? undefined : eventIdInput(input.toEventId, 'toEventId');
         const legKey = input?.legKey === undefined ? undefined : string(input.legKey, 'legKey', 1, 256);
         if (!fromEventId && !toEventId && !legKey) throw new ToolRefusal('Provide a source event ID or stable legKey for repeat-safe writes.');
         const refusal = isPiWake(request) && input ? travelWakeRefusal(input) : undefined;
@@ -1127,7 +1134,9 @@ export function createGoogleModule(
             };
             let existing = await getCalendarEvent(google, id, executeSignal);
             if (existing?.status === 'cancelled') {
-              return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }] };
+              // Dan deleted this block (#2269): it stays deleted, and the wake leaves it unmentioned.
+              return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }],
+                detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
             }
             const conflicts: Record<string, unknown>[] = [];
             const tokens = new Set<string>();
@@ -1316,7 +1325,7 @@ export function createGoogleModule(
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
-        const eventId = string(input?.eventId, 'eventId', 1, 512);
+        const eventId = eventIdInput(input?.eventId, 'eventId');
         const hasStart = input?.startDateTime !== undefined;
         const hasEnd = input?.endDateTime !== undefined;
         if (hasStart !== hasEnd) {
@@ -1465,7 +1474,7 @@ export function createGoogleModule(
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never moves events on Dan’s Google Calendar. Nothing was moved.');
         const input = object(raw);
-        const eventId = string(input?.eventId, 'eventId', 1, 512);
+        const eventId = eventIdInput(input?.eventId, 'eventId');
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
         validateWindow(start, end, 14);
@@ -1519,7 +1528,7 @@ export function createGoogleModule(
       },
       execute: async (raw, request, signal) => {
         refuseInWake(request, 'A background check never deletes events from Dan’s Google Calendar. Nothing was deleted.');
-        const eventId = string(object(raw)?.eventId, 'eventId', 1, 512);
+        const eventId = eventIdInput(object(raw)?.eventId, 'eventId');
         const scope = object(raw)?.scope;
         if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
         const source = await currentDanMessage(request);
