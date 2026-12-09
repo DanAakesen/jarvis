@@ -3,7 +3,8 @@ import type { FastifyRequest } from 'fastify';
 import { createBrowserAgent, createBrowserAgentModule } from '../../../core/browser-agent.js';
 import type { JarvisTool } from '../../../core/tool-registry.js';
 import type { BackendModule } from '../../../modules.js';
-import { createPcBridgeModule } from '../../../pc-bridge/bridge.js';
+import { DesktopPcChannel } from '../../../core/desktop-pc.js';
+import { createPcModule } from '../../../pc/pc-tools.js';
 import { FrameStore } from '../../../vision/frame-store.js';
 import { createScreenVisionModule, ScreenVisionService } from '../../../vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from '../../../vision/watch.js';
@@ -17,13 +18,13 @@ import {
 } from './pc-stubs.testkit.js';
 
 /**
- * Dan's PC (bridge), the browser agent, camera/screen watches, and the voice relay (which has no tools).
+ * Dan's PC (the desktop app), the browser agent, camera/screen watches, and the voice relay (which has no tools).
  *
- * The PC is a stateful in-process fake that speaks the real bridge protocol over a fake WebSocket (see pc-fake.testkit.ts), so the
- * production connection and every tool run unchanged. Dependency tokens in `context.down` make it fail the way a real PC does:
- *   pc-bridge          the PC is offline (no socket)         pc-bridge-drops    the socket drops mid-command
- *   pc-bridge-failing  it answers its generic "failed" error pc-bridge-garbled  it answers something unreadable
- *   pc-bridge-inconsistent  it answers another tab or action than asked   pc-chrome  the Chrome extension is off in the bridge settings
+ * The PC is a stateful in-process fake that takes the PC host role on the real desktop channel (see pc-fake.testkit.ts), so the
+ * production channel and every tool run unchanged. Dependency tokens in `context.down` make it fail the way a real PC does:
+ *   pc          Jarvis is not open on the PC                 pc-drops    the app disconnects mid-command
+ *   pc-failing  it answers its generic "failed" error        pc-garbled  it answers something unreadable
+ *   pc-inconsistent  it answers another tab or action than asked   pc-chrome  Chrome automation is off in the app's settings
  * Models (Jev's planners, the text and vision deployments) are deterministic fakes (pc-stubs.testkit.ts).
  */
 
@@ -66,8 +67,9 @@ const act = (label: string, extra: Record<string, unknown>, ownerMessage: string
 
 export const pcGroup: GroupFactory = (context) => {
   // The fake answers at once; a generous command timeout keeps a loaded machine from turning a slow tick into a "PC did not answer".
-  const bridge = createPcBridgeModule({ timeoutMs: 10_000, pcActPlanner: createFakePcActPlanner(), pcActVisionModel: fakePcActVisionModel });
-  const pc = new FakePc(bridge.connection);
+  const desktop = new DesktopPcChannel(10_000);
+  const bridge = createPcModule({ desktop, pcActPlanner: createFakePcActPlanner(), pcActVisionModel: fakePcActVisionModel });
+  const pc = new FakePc(desktop);
   pc.attach();
 
   const agent = createBrowserAgent(createFakeBrowserPlanner(), fakeBrowserTextModel);
@@ -91,7 +93,7 @@ export const pcGroup: GroupFactory = (context) => {
 
   return {
     id: 'pc',
-    covers: ['pcBridge', 'browserAgent', 'visionWatch', 'screenVision', 'voiceRelay', 'phoneCall'],
+    covers: ['pc', 'browserAgent', 'visionWatch', 'screenVision', 'voiceRelay', 'phoneCall'],
     modules: [
       around(bridge, onPc),
       around(createBrowserAgentModule(agent), onBrowser),
@@ -188,7 +190,7 @@ export const pcGroup: GroupFactory = (context) => {
       ],
     },
     async close() {
-      await bridge.connection.close();
+      await bridge.pc.close();
       visionWatch.close();
       frames.close();
     },

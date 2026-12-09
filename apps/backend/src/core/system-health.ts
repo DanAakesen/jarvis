@@ -98,7 +98,7 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
       entry.details?.reason === 'embedding_request_failed' ? 'The latest embedding request failed.' :
       entry.details?.deploymentAvailable === false ? 'Required model deployment is unavailable.' :
       entry.details?.catalogue === 'fallback' ? 'Model catalogue is using fallback configuration.' :
-      id === 'pc_bridge' && entry.details?.connected === false ? 'PC bridge is disconnected.' :
+      id === 'pc_bridge' && entry.details?.connected === false ? 'Jarvis is not open on the PC.' :
       id === 'vault_index' && status === 'degraded' ? 'Vault index is stale or embedding coverage is incomplete.' :
       status === 'unknown' ? 'No verified cached check is available.' :
       entry.details?.reason === 'check_failed' ? 'Component check failed.' :

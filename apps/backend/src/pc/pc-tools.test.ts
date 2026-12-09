@@ -1,0 +1,120 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
+import { describe, expect, it, vi } from 'vitest';
+import { DesktopPcChannel, type DesktopPcFrame, type PcCapability } from '../core/desktop-pc.js';
+import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { createPcModule, PcDispatcher, type LegacyPcHost } from './pc-tools.js';
+
+const logger = { info: () => undefined };
+const live = () => new AbortController().signal;
+const mute = { name: 'media', arguments: { action: 'mute' } } as const;
+const openSpotify = { name: 'open_app', arguments: { app: 'Spotify' } } as const;
+
+/** The desktop app on the PC host role: it records the frames it is sent and answers the commands the test tells it to. */
+function desktopApp(capabilities: PcCapability[], timeoutMs?: number) {
+  const channel = new DesktopPcChannel(timeoutMs);
+  const session = randomUUID();
+  const frames: DesktopPcFrame[] = [];
+  const close = channel.connect('owner', session, (frame) => { frames.push(frame); return true; });
+  channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities });
+  const answer = (reply: Record<string, unknown>) => {
+    const sent = frames.findLast((frame) => frame.event === 'pc-command')!.data as { id: string };
+    return channel.receipt('owner', session, sent.id, reply);
+  };
+  return { channel, session, frames, close, answer };
+}
+
+async function rejection(promise: Promise<unknown>): Promise<Error> {
+  try { await promise; } catch (error) { return error as Error; }
+  throw new Error('The command did not fail');
+}
+
+describe('where a PC command goes', () => {
+  it('goes to the desktop app for what it serves, to the older tray app for the rest, and is refused the same way when neither is there', async () => {
+    const app = desktopApp(['media']);
+    const tray: LegacyPcHost = {
+      connected: true, controlPaused: false, registerRoutes: () => undefined, close: async () => undefined,
+      execute: vi.fn(async () => ({ opened: true, app: 'Spotify' })),
+    };
+    const pc = new PcDispatcher({ desktop: app.channel, legacyBridge: () => tray });
+
+    const muted = pc.execute(mute, live(), logger);
+    expect(app.frames.at(-1)).toMatchObject({ event: 'pc-command', data: { command: 'media', arguments: { action: 'mute' } } });
+    app.answer({ type: 'result', result: { controlled: true, action: 'mute' } });
+    expect(await muted).toEqual({ controlled: true, action: 'mute' });
+    expect(tray.execute).not.toHaveBeenCalled();
+
+    expect(await pc.execute(openSpotify, live(), logger)).toEqual({ opened: true, app: 'Spotify' });
+    expect(pc.readStatus()).toMatchObject({ connected: true, host: 'desktop' });
+
+    app.close();
+    const alone = new PcDispatcher({ desktop: app.channel });
+    for (const command of [mute, openSpotify]) {
+      const refused = await rejection(alone.execute(command, live(), logger));
+      expect(refused).toBeInstanceOf(ToolRefusal);
+      expect(refused.message).toBe('Jarvis is not open on the PC.');
+    }
+  });
+
+  it('takes an answer only from the app that was asked, and tells it to stop when time runs out', async () => {
+    const app = desktopApp(['media'], 10);
+    const pc = new PcDispatcher({ desktop: app.channel });
+    const asked = rejection(pc.execute(mute, live(), logger));
+    const sent = app.frames.at(-1)!.data as { id: string };
+    expect(app.channel.receipt('owner', randomUUID(), sent.id, { type: 'result', result: { controlled: true, action: 'mute' } })).toBe(false);
+    const timedOut = await asked;
+    expect(timedOut).toBeInstanceOf(ToolFailure);
+    expect(timedOut.message).toMatch(/may not have happened/u);
+    expect(app.frames.at(-1)).toEqual({ event: 'pc-cancel', data: { id: sent.id } });
+    expect(app.answer({ type: 'result', result: { controlled: true, action: 'mute' } })).toBe(false);
+  });
+
+  it('refuses a control action up front while control is paused in the app', async () => {
+    const app = desktopApp(['media']);
+    app.channel.updateStatus('owner', app.session, { controlPaused: true, wakeWord: false, capabilities: ['media'] });
+    const refused = await rejection(new PcDispatcher({ desktop: app.channel }).execute(mute, live(), logger));
+    expect(refused.message).toMatch(/paused on the PC/u);
+    expect(app.frames.filter((frame) => frame.event === 'pc-command')).toEqual([]);
+  });
+});
+
+describe('the wake word listener in the app', () => {
+  it('is told when a voice session starts and ends, only while it listens', () => {
+    const app = desktopApp(['media']);
+    const voice = (type: 'listening' | 'ended') =>
+      app.channel.observeActivity({ type, source: 'voice', activityId: 'call-1' } as never);
+    voice('listening');
+    voice('ended');
+    expect(app.frames).toEqual([]);
+    app.channel.updateStatus('owner', app.session, { controlPaused: false, wakeWord: true, capabilities: ['media'] });
+    voice('listening');
+    voice('ended');
+    expect(app.frames.map((frame) => frame.data)).toEqual([{ active: false }, { active: true }, { active: false }]);
+  });
+});
+
+describe('codex_prompt', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
+
+  function setup() {
+    const app = desktopApp(['apps', 'windows']);
+    const module = createPcModule({ desktop: app.channel, pcActPlanner: { decide: async () => { throw new Error('unused'); } } as never });
+    return { codex: module.tools.find((tool) => tool.name === 'codex_prompt')!, app };
+  }
+  const commands = (frames: DesktopPcFrame[]) => frames.flatMap((frame) => frame.event === 'pc-command' ? [frame.data.command] : []);
+
+  it('refuses a prompt the PC goal rules refuse before it opens Codex', async () => {
+    const { codex, app } = setup();
+    expect(await rejection(codex.execute({ prompt: 'What are the key goals for 2026?' }, request, live()) as Promise<unknown>)).toBeInstanceOf(ToolRefusal);
+    expect(app.frames).toEqual([]);
+  });
+
+  it('opens Codex first for a prompt that passes', async () => {
+    const { codex, app } = setup();
+    const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
+    await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_app']));
+    app.close();
+    expect(await running).toBeInstanceOf(ToolFailure);
+  });
+});

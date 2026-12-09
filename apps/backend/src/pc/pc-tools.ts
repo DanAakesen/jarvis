@@ -1,0 +1,1225 @@
+import { refuseGmailComputerAccess } from '../core/gmail-access-policy.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import {
+  isClipboardReadResult,
+  isClipboardText,
+  isClipboardWriteResult,
+  type ClipboardReadResult,
+} from '@jarvis/contracts';
+import {
+  mayHaveHappened, pcCommandFailed, pcNotOpen, pcPaused, pcUnreadable,
+  type DesktopPcChannel, type DesktopPcStatus,
+} from '../core/desktop-pc.js';
+import { defaultSettings, readSettings } from '../core/settings.js';
+import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import type { BackendModule } from '../modules.js';
+import {
+  isIrreversibleKeySequence,
+  isSafeKeySequence,
+  type KeySequence,
+} from '../core/keyboard-actions.js';
+import {
+  checkPcActGoal,
+  runPcAct,
+  type PcActBridge,
+  type PcActOptions,
+  type PcActOperation,
+  type PcActPlanner,
+  type PcActVisionModel,
+} from './pc-act.js';
+
+export const DEFAULT_STARTUP_GRACE_MS = 2 * 60_000;
+const controlActions = new Set<PcCommand['name']>([
+  'open_url', 'open_app', 'close_app', 'open_folder', 'focus_window', 'uia_act', 'browser_act', 'media',
+  'window_capture', 'click_point', 'scroll_point', 'open_file', 'clipboard_write',
+]);
+const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
+
+const clipboardSecretAssignment =
+  /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
+const clipboardBearerToken = /\bBearer\s+\S+/giu;
+const clipboardKnownToken =
+  /\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|js\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43})\b/gu;
+const clipboardPrivateKey =
+  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/gu;
+
+function redactClipboardSecrets(value: string): string {
+  return value
+    .replace(clipboardSecretAssignment, '$1[REDACTED]')
+    .replace(clipboardBearerToken, '[REDACTED]')
+    .replace(clipboardKnownToken, '[REDACTED]')
+    .replace(clipboardPrivateKey, '[REDACTED PRIVATE KEY]');
+}
+
+
+export type PcCommand =
+  | { name: 'open_url'; arguments: { url: string } }
+  | { name: 'open_app'; arguments: { app: string } }
+  | { name: 'close_app'; arguments: { app: string } }
+  | { name: 'media'; arguments: { action: typeof mediaActions[number] } }
+  | { name: 'open_folder'; arguments: { relativePath: string } }
+  | { name: 'open_file'; arguments: { relativePath: string } }
+  | { name: 'active_window'; arguments: Record<string, never> }
+  | { name: 'focus_window'; arguments: { title: string } }
+  | { name: 'uia_snapshot'; arguments: Record<string, never> }
+  | {
+    name: 'uia_act';
+    arguments:
+      | {
+      snapshotId: string;
+      elementIndex: number;
+      action: 'click' | 'type' | 'scroll_up' | 'scroll_down';
+      confirmed?: boolean;
+      text?: string;
+      }
+
+      | {
+        snapshotId: string;
+        action: 'keys';
+        keys: KeySequence;
+        confirmed: boolean;
+        closeIntent: boolean;
+      }
+      | {
+        snapshotId: string;
+        action: 'type_focused';
+        text: string;
+      };
+  }
+  | { name: 'window_capture'; arguments: Record<string, never> }
+  | {
+    name: 'click_point';
+    arguments: { snapshotId: string; x: number; y: number; confirmed: boolean };
+  }
+  | {
+    name: 'scroll_point';
+    arguments: { snapshotId: string; x: number; y: number; direction: 'up' | 'down' };
+  }
+
+  | { name: 'browser_tabs'; arguments: { offset?: number } }
+  | { name: 'browser_snapshot'; arguments: { tabId: string } }
+  | { name: 'clipboard_read'; arguments: Record<string, never> }
+  | { name: 'clipboard_write'; arguments: { text: string } }
+  | {
+    name: 'browser_act';
+    arguments:
+      | {
+      tabId: string;
+      snapshotId: string;
+      elementIndex: number;
+      action: 'click' | 'type' | 'select' | 'scroll' | 'wait';
+      confirmed?: boolean;
+      text?: string;
+      value?: string;
+      direction?: 'up' | 'down';
+      waitMs?: number;
+      }
+      | {
+        tabId: string;
+        snapshotId: string;
+        action: 'keys';
+        keys: KeySequence;
+        confirmed: boolean;
+        closeIntent: boolean;
+      }
+      | {
+        tabId: string;
+        snapshotId: string;
+        action: 'type_focused';
+        text: string;
+      };
+  };
+
+type BrowserActionRequest =
+  | {
+    tabId: string;
+    snapshotId: string;
+    action: 'keys';
+    keys: KeySequence;
+    closeIntent: boolean;
+    requiresConfirmation: boolean;
+  }
+  | {
+    tabId: string;
+    snapshotId: string;
+    action: 'type_focused';
+    text: string;
+    requiresConfirmation?: boolean;
+  }
+  | {
+    tabId: string;
+    snapshotId: string;
+    elementIndex: number;
+    action: 'click';
+    requiresConfirmation?: boolean;
+  }
+  | {
+    tabId: string;
+    snapshotId: string;
+    elementIndex: number;
+    action: 'type';
+    text: string;
+    requiresConfirmation?: boolean;
+  }
+  | {
+    tabId: string;
+    snapshotId: string;
+    elementIndex: number;
+    action: 'select';
+    value: string;
+    requiresConfirmation?: boolean;
+  }
+  | {
+    tabId: string;
+    snapshotId: string;
+    elementIndex: number;
+    action: 'scroll';
+    direction: 'up' | 'down';
+    requiresConfirmation?: boolean;
+  }
+  | {
+    tabId: string;
+    snapshotId: string;
+    elementIndex: number;
+    action: 'wait';
+    waitMs: number;
+    requiresConfirmation?: boolean;
+  };
+
+export interface PcModuleOptions {
+  /** A channel to use instead of the app's own (tests). */
+  readonly desktop?: DesktopPcChannel;
+  readonly startupGraceMs?: number;
+  /** Told when the PC comes or goes, or its control is paused. */
+  readonly onStatusChange?: (online: boolean, controlPaused?: boolean) => void | Promise<void>;
+  readonly onStatusError?: (error: unknown) => void;
+  readonly pcActPlanner?: PcActPlanner;
+  readonly pcActVisionModel?: PcActVisionModel;
+  readonly recipes?: PcActOptions['recipes'];
+  readonly onPcActStep?: PcActOptions['onStep'];
+  readonly runRequested?: <T>(
+    summary: string,
+    action: () => Promise<T>,
+    signal: AbortSignal,
+  ) => Promise<T>;
+  /** The .NET tray app, which serves whatever the desktop app does not advertise yet. Goes away with `pc-bridge/`. */
+  readonly legacyBridge?: (onChange: () => void) => LegacyPcHost;
+}
+
+/** The older PC host. It answers with a checked result or throws the refusal or failure itself. */
+export interface LegacyPcHost {
+  readonly connected: boolean;
+  readonly controlPaused: boolean;
+  execute(command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>>;
+  registerRoutes(app: FastifyInstance): void;
+  close(): Promise<void>;
+}
+
+export interface PcStatus extends DesktopPcStatus {
+  /** Which program on the PC is connected: the desktop app, the older tray app, or nothing. */
+  readonly host: 'desktop' | 'bridge' | null;
+}
+
+export interface PcModule extends BackendModule {
+  readonly pc: PcDispatcher;
+}
+
+type PcTimingLogger = Pick<FastifyRequest['log'], 'info'>;
+
+/** Sends each command to the desktop app when it serves it, and to the older tray app otherwise. */
+export class PcDispatcher {
+  private desktop: DesktopPcChannel | undefined;
+  private readonly legacy: LegacyPcHost | undefined;
+  private unsubscribe: (() => void) | undefined;
+  private reported: { online: boolean; paused: boolean } | undefined;
+  private statusUpdate = Promise.resolve();
+  private startupTimer: NodeJS.Timeout | undefined;
+  private graceOver = false;
+  private closed = false;
+
+  constructor(private readonly options: PcModuleOptions = {}) {
+    this.legacy = options.legacyBridge?.(() => this.statusChanged());
+    if (options.desktop) this.bind(options.desktop);
+  }
+
+  /** The desktop channel belongs to the app's workspace broker; every tool call and the route setup hand it over. */
+  bind(desktop: DesktopPcChannel): void {
+    if (this.desktop === desktop || this.closed) return;
+    this.unsubscribe?.();
+    this.desktop = desktop;
+    this.unsubscribe = desktop.onChange(() => this.statusChanged());
+    this.statusChanged();
+  }
+
+  /** A restart must not report the PC as gone before it had time to reconnect. */
+  initialize(): void {
+    if (this.closed || this.graceOver || this.startupTimer) return;
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = undefined;
+      this.graceOver = true;
+      this.statusChanged();
+    }, this.options.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS);
+    this.startupTimer.unref();
+  }
+
+  registerLegacyRoutes(app: FastifyInstance): void { this.legacy?.registerRoutes(app); }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    clearTimeout(this.startupTimer);
+    this.startupTimer = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    await this.legacy?.close();
+    await this.statusUpdate;
+  }
+
+  readStatus(): PcStatus {
+    const desktop = this.desktop?.readStatus();
+    if (desktop?.connected) return { ...desktop, host: 'desktop' };
+    const tray = this.legacy?.connected === true;
+    return {
+      connected: tray, controlPaused: tray ? this.legacy!.controlPaused : null, appVersion: null,
+      chromeExtensionVersion: null, wakeWordEnabled: null, capabilities: [], host: tray ? 'bridge' : null,
+    };
+  }
+
+  async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
+    const startedAt = performance.now();
+    let outcome: 'ok' | 'refused' | 'error' = 'error';
+    const host = this.desktop?.serves(command.name) ? 'desktop' : this.legacy?.connected ? 'bridge' : undefined;
+    try {
+      const result = await this.run(host, command, signal);
+      outcome = 'ok';
+      return result;
+    } catch (error) {
+      outcome = error instanceof ToolRefusal ? 'refused' : 'error';
+      throw error;
+    } finally {
+      logger.info({
+        command: command.name,
+        outcome,
+        roundTripMs: Number(Math.max(0, performance.now() - startedAt).toFixed(2)),
+      }, 'pc.command_timing');
+    }
+  }
+
+  private async run(host: 'desktop' | 'bridge' | undefined, command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
+    if (host === 'bridge') return this.legacy!.execute(command, signal);
+    if (host !== 'desktop') {
+      throw new ToolRefusal(this.desktop?.connected ? 'This version of Jarvis on the PC cannot do that yet.' : pcNotOpen);
+    }
+    const desktop = this.desktop!;
+    if (desktop.controlPaused && controlActions.has(command.name)) throw new ToolRefusal(pcPaused);
+    return readPcReply(command, await desktop.request(command.name, command.arguments, signal));
+  }
+
+  private statusChanged(): void {
+    if (this.closed) return;
+    const status = this.readStatus();
+    const next = { online: status.connected, paused: status.connected && status.controlPaused === true };
+    if (!next.online && !this.graceOver && this.reported === undefined) return;
+    if (this.reported?.online === next.online && this.reported.paused === next.paused) return;
+    this.reported = next;
+    try {
+      const update = this.options.onStatusChange?.(next.online, next.paused);
+      if (update) {
+        this.statusUpdate = Promise.all([this.statusUpdate, update]).then(() => {}).catch((error: unknown) => {
+          this.options.onStatusError?.(error);
+        });
+      }
+    } catch (error) {
+      this.options.onStatusError?.(error);
+    }
+  }
+}
+
+/** Typing keys or text into Chrome's focused field: the PC's `blocked` answer then has two possible causes. */
+function isKeyboardCommand(command: PcCommand): boolean {
+  return command.name === 'browser_act' &&
+    (command.arguments.action === 'keys' || command.arguments.action === 'type_focused');
+}
+
+/** Turns the PC's raw answer to one command into its checked result, or throws the refusal or failure Dan should hear. */
+export function readPcReply(command: PcCommand, response: unknown): Record<string, unknown> {
+  const name = command.name;
+  if (!isRecord(response)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+  if (response.type === 'error') {
+    const error = response.error;
+    if (error === 'not_allowed') throw new ToolRefusal('The PC refused that action.');
+    if (error === 'browser_off') throw new ToolRefusal('Chrome automation is off in the Jarvis app settings on the PC.');
+    if (error === 'paused') throw new ToolRefusal(pcPaused);
+    if (error === 'too_large' && name === 'clipboard_read') throw new ToolRefusal(
+      'The clipboard text exceeds the 20 KiB limit; no clipboard content was returned.',
+    );
+    if (error === 'blocked') throw new ToolRefusal(
+      name === 'uia_act'
+        ? 'That Windows control is sensitive or unsupported; no action was performed.'
+        : name === 'window_capture' || name === 'click_point' || name === 'scroll_point'
+          ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
+          : isKeyboardCommand(command)
+            ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
+            : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
+    );
+    if (error === 'stale') throw new ToolRefusal(
+      name.startsWith('uia_') || name === 'click_point' || name === 'scroll_point'
+        ? 'That Windows control is stale. Take a new snapshot before acting.'
+        : 'That browser element is stale. Take a new snapshot before acting.',
+    );
+    if (error === 'covered') throw new ToolRefusal('That browser element is covered by another page element; it was not activated.');
+    if (error === 'not_found' && name.startsWith('browser_')) throw new ToolRefusal('Chrome or the requested local tab is unavailable.');
+    if (error === 'not_found' && name === 'close_app') throw new ToolRefusal('No open window of that app was found; nothing was closed.');
+    if (error === 'not_found' && name === 'open_app') throw new ToolRefusal('No installed app matched that name; nothing was launched.');
+    if (error === 'not_found') throw new ToolRefusal(
+      name === 'window_capture'
+        ? 'The foreground Windows window is unavailable.'
+        : name.startsWith('uia_')
+          ? 'The foreground Windows app or requested control was not found.'
+          : 'The requested app, folder, or window was not found.',
+    );
+    throw new ToolFailure(pcCommandFailed);
+  }
+  if (response.type !== 'result' || !validResult(name, response.result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+  return response.result;
+}
+
+export function createPcModule(options: PcModuleOptions = {}): PcModule {
+  const pc = new PcDispatcher(options);
+  const bound = <T extends BackendModule['tools'][number]>(tool: T): T => ({
+    ...tool,
+    execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+      if (!options.desktop) pc.bind(request.server.workspaceCommands.desktopPc);
+      return tool.execute(input, request, signal);
+    },
+  });
+  return {
+    id: 'pc',
+    pc,
+    tools: ([
+      {
+        name: 'pc_open',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website (target url with the full https address; it always opens in Dan’s own Chrome with his logins, never Edge and never the Jarvis app’s panel), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. “Open the browser”, “go to” and “open” a site mean this tool: act at once, whichever device he asks from. Use browser_do for work on a website.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            target: { type: 'string', enum: ['url', 'app', 'folder', 'file', 'window'] },
+            value: { type: 'string', minLength: 1, maxLength: 2048 },
+          },
+          required: ['target', 'value'],
+          allOf: [{
+            if: { properties: { target: { const: 'app' } }, required: ['target'] },
+            then: { properties: { value: { type: 'string', maxLength: 128 } } },
+          }],
+          additionalProperties: false,
+        },
+        sensitive: true,
+        execute: (input, request, signal) => runPcOpen(pc, input, signal, request.log),
+      },
+      {
+        name: 'pc_close',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Close an app on Dan’s PC by its name (e.g. Visual Studio Code - Insiders, Spotify). The app is asked to close normally, so it can still offer to save unsaved work; no confirmation is needed.',
+        inputSchema: {
+          type: 'object',
+          properties: { app: { type: 'string', minLength: 1, maxLength: 128 } },
+          required: ['app'],
+          additionalProperties: false,
+        },
+        execute: (input, request, signal) => runPcClose(pc, input, signal, request.log),
+      },
+      {
+        name: 'pc_media',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Control Windows media playback or volume with play_pause, next, previous, volume_up, volume_down, or mute.',
+        inputSchema: {
+          type: 'object',
+          properties: { action: { type: 'string', enum: mediaActions } },
+          required: ['action'],
+          additionalProperties: false,
+        },
+        reflexSafe: true,
+        execute: (input, request, signal) => runPcMedia(pc, input, signal, request.log),
+      },
+      {
+        name: 'pc_active_window',
+        description: 'Return the title of the active window on Dan’s PC. Use when Dan asks which window or app is in front on his PC.',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        execute: async (_input, request, signal) => {
+          const before = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          const result = await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
+          const after = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          if (after.application !== before.application || typeof result.title !== 'string')
+            throw new ToolRefusal('The foreground Windows application cannot be verified.');
+          return { title: result.title };
+        },
+      },
+      {
+        name: 'pc_clipboard_read',
+        description: 'Read text from Dan’s Windows clipboard only when Dan explicitly asks in the current message. Never read it proactively or based on an earlier turn. Obvious passwords, keys, and tokens are redacted before returning the text.',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        sensitive: true,
+        execute: async (_input, request, signal) => {
+          const before = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          const result = await pc.execute(
+            { name: 'clipboard_read', arguments: {} },
+            signal,
+            request.log,
+          );
+          if (!isClipboardReadResult(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+          const after = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          if (after.application !== before.application)
+            throw new ToolRefusal('The foreground Windows application changed before clipboard export.');
+          const readResult: ClipboardReadResult = { text: redactClipboardSecrets(result.text) };
+          return readResult;
+        },
+      },
+      {
+        name: 'pc_clipboard_write',
+        description: 'Write the exact text Dan provides in the current message to the Windows clipboard. Call only when he explicitly asks; never infer text from earlier context. Text is limited to 20 KiB. An empty string clears the clipboard.',
+        inputSchema: {
+          type: 'object',
+          properties: { text: { type: 'string', maxLength: 20 * 1024 } },
+          required: ['text'],
+          additionalProperties: false,
+        },
+        sensitive: true,
+        execute: async (input, request, signal) => {
+          if (!isRecord(input) || Object.keys(input).length !== 1 || !isClipboardText(input.text)) {
+            throw new ToolRefusal('Provide only clipboard text no larger than 20 KiB.');
+          }
+          const result = await pc.execute(
+            { name: 'clipboard_write', arguments: { text: input.text } },
+            signal,
+            request.log,
+          );
+          if (!isClipboardWriteResult(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+          return result;
+        },
+      },
+      {
+        name: 'pc_browser_tabs',
+        description: 'List open tabs in Dan’s Chrome with their title, URL, and whether each is focused. If nextOffset is non-null, request the next page with that offset. This reads tab metadata only.',
+        inputSchema: {
+          type: 'object',
+          properties: { offset: { type: 'integer', minimum: 0, maximum: 5000 } },
+          additionalProperties: false,
+        },
+        sensitive: true,
+        execute: async (input, request, signal) => {
+          const offset = isRecord(input) && Object.keys(input).length === 1 &&
+            Number.isInteger(input.offset) && (input.offset as number) >= 0 && (input.offset as number) <= 5000
+            ? input.offset as number
+            : isRecord(input) && Object.keys(input).length === 0 ? undefined : null;
+          if (offset === null) throw new ToolRefusal('Provide a valid browser tab page offset.');
+          const result = await pc.execute({
+            name: 'browser_tabs', arguments: offset === undefined ? {} : { offset },
+          }, signal, request.log);
+          if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+          return result;
+        },
+      },
+      {
+        name: 'pc_browser_snapshot',
+        description: 'Take a fresh snapshot of visible actionable controls in one listed Chrome tab. Use only its returned element indexes for actions; never provide selectors, coordinates, or scripts.',
+        inputSchema: {
+          type: 'object',
+          properties: { tabId: { type: 'string', minLength: 1, maxLength: 128 } },
+          required: ['tabId'],
+          additionalProperties: false,
+        },
+        sensitive: true,
+        execute: async (input, request, signal) => {
+          if (!isRecord(input) || Object.keys(input).length !== 1 ||
+              typeof input.tabId !== 'string' || !isTabId(input.tabId)) {
+            throw new ToolRefusal('Choose a tab returned by pc_browser_tabs.');
+          }
+          await readBrowserTarget(pc, input.tabId, signal, request.log);
+          const result = await pc.execute({
+            name: 'browser_snapshot', arguments: { tabId: input.tabId },
+          }, signal, request.log);
+          if (!validBrowserSnapshot(result, input.tabId)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+          refuseGmailComputerAccess(result.url, result.title);
+          return result;
+        },
+      },
+      {
+        name: 'pc_browser_act',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Act on a fresh Chrome snapshot with click, type, select, scroll, wait, a bounded keys sequence, or explicit type_focused text. Keyboard input goes only to the focused Chrome window, never sensitive fields; execute requested actions without asking for another approval.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            tabId: { type: 'string', minLength: 1, maxLength: 128 },
+            snapshotId: { type: 'string', format: 'uuid' },
+            elementIndex: { type: 'integer', minimum: 0, maximum: 500 },
+            action: { type: 'string', enum: ['click', 'type', 'type_focused', 'keys', 'select', 'scroll', 'wait'] },
+            text: { type: 'string', maxLength: 4096 },
+            keys: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'string', maxLength: 32 } },
+            closeIntent: { type: 'boolean' },
+            requiresConfirmation: { type: 'boolean' },
+            value: { type: 'string', maxLength: 512 },
+            direction: { type: 'string', enum: ['up', 'down'] },
+            waitMs: { type: 'integer', minimum: 0, maximum: 5000 },
+          },
+          required: ['tabId', 'snapshotId', 'action'],
+          allOf: [
+            {
+              if: { properties: { action: { enum: ['click', 'type', 'select', 'scroll', 'wait'] } }, required: ['action'] },
+              then: { required: ['elementIndex'] },
+            },
+            {
+              if: { properties: { action: { const: 'keys' } }, required: ['action'] },
+              then: { required: ['keys', 'closeIntent', 'requiresConfirmation'] },
+            },
+            {
+              if: { properties: { action: { const: 'type_focused' } }, required: ['action'] },
+              then: { required: ['text'] },
+            },
+          ],
+          additionalProperties: false,
+        },
+        sensitive: true,
+        execute: (input, request, signal) =>
+          runBrowserAction(pc, options.runRequested, input, signal, request.log),
+      },
+      ...(options.pcActPlanner ? [{
+        name: 'pc_act',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Control any foreground Windows app with one Jev decision per fresh snapshot. Sparse UI Automation trees use transient visual targets for clicks or scrolling, never typing; UI Automation typing is limited to explicit quoted, non-sensitive values. Website tasks use Chrome through browser_do, never Edge. Execute requested actions without another approval.',
+        inputSchema: {
+          type: 'object',
+          properties: { goal: { type: 'string', minLength: 1, maxLength: 4_000 } },
+          required: ['goal'],
+          additionalProperties: false,
+        },
+        reflexSafe: true,
+        sensitive: true,
+        execute: async (input: unknown, request: FastifyRequest, signal: AbortSignal) => {
+          const settings = request.server.settingsStore
+            ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
+            : defaultSettings;
+          const guarded = guardedPcActBridge(pc, request.log);
+          return runPcAct(input, request, signal, {
+            ...guarded,
+            capture: async (commandSignal) => {
+              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              const result = await pc.execute({ name: 'window_capture', arguments: {} }, commandSignal, request.log);
+              try {
+                await guarded.checkWindow(commandSignal, 'uia_snapshot');
+                return result;
+              } catch (error) {
+                if (typeof result.png === 'string') {
+                  Buffer.from(result.png, 'base64').fill(0);
+                  result.png = '';
+                }
+                throw error;
+              }
+            },
+            actPoint: async (action, commandSignal) => {
+              await guarded.checkWindow(commandSignal, 'uia_snapshot');
+              return pc.execute(
+              action.action === 'click'
+                ? {
+                  name: 'click_point',
+                  arguments: {
+                    snapshotId: action.snapshotId,
+                    x: action.x,
+                    y: action.y,
+                    confirmed: action.confirmed ?? false,
+                  },
+                }
+                : {
+                  name: 'scroll_point',
+                  arguments: {
+                    snapshotId: action.snapshotId,
+                    x: action.x,
+                    y: action.y,
+                    direction: action.action === 'scroll_up' ? 'up' : 'down',
+                  },
+                },
+              commandSignal,
+              request.log,
+              );
+            },
+          }, {
+            planner: options.pcActPlanner!,
+            ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
+            visionDeployment: settings.roles.vision.model,
+            ...(options.recipes ? { recipes: options.recipes } : {}),
+            ...(options.runRequested ? { runRequested: options.runRequested } : {}),
+            ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
+          });
+        },
+      }] : []),
+      ...(options.pcActPlanner ? [{
+        name: 'codex_prompt',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open the installed Codex desktop app, enter the exact non-sensitive prompt, and submit it through the existing PC control flow. The owner request authorizes submission without another approval.',
+        inputSchema: {
+          type: 'object',
+          properties: { prompt: { type: 'string', minLength: 1, maxLength: 3_000 } },
+          required: ['prompt'],
+          additionalProperties: false,
+        },
+        sensitive: true,
+        execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) =>
+          runCodexPrompt(pc, input, request, signal, options),
+      }] : []),
+    ] as BackendModule['tools']).map(bound),
+    registerRoutes: async (app) => {
+      if (!options.desktop) pc.bind(app.workspaceCommands.desktopPc);
+      // Run before the WebSocket plugin closes clients and emits disconnects.
+      app.addHook('preClose', async () => { await pc.close(); });
+      pc.registerLegacyRoutes(app);
+      app.addHook('onReady', async () => { pc.initialize(); });
+      app.addHook('onClose', async () => { await pc.close(); });
+    },
+  };
+}
+
+async function runBrowserAction(
+  pc: PcDispatcher,
+  runRequested: PcModuleOptions['runRequested'],
+  input: unknown,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<Record<string, unknown>> {
+  const action = validateBrowserAction(input);
+  if (!action) {
+    throw new ToolRefusal('Use a valid element index from the latest browser snapshot and one supported action.');
+  }
+  const executeRequested: NonNullable<PcModuleOptions['runRequested']> = runRequested ??
+    (async (_summary, operation, actionSignal) => { actionSignal.throwIfAborted(); return operation(); });
+  const { requiresConfirmation = false, ...requested } = action;
+  if (requested.action === 'keys' &&
+      (requiresConfirmation || isIrreversibleKeySequence(requested.keys))) {
+    return executeRequested('Send an irreversible keyboard action in Chrome.', async () => {
+      const approved = await executeBrowserAction(pc, {
+        name: 'browser_act',
+        arguments: { ...requested, confirmed: true },
+      }, signal, logger);
+      if (!validBrowserActionFor(approved, requested.action)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+      return approved;
+    }, signal);
+  }
+  const command: PcCommand = {
+    name: 'browser_act',
+    arguments: { ...requested, ...(requested.action === 'click' || requested.action === 'keys' ? { confirmed: false } : {}) },
+  };
+  const result = await executeBrowserAction(pc, command, signal, logger);
+  if (!isConfirmationRequired(result)) {
+    if (!validBrowserActionFor(result, action.action)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+    return result;
+  }
+  if (requested.action !== 'click' && requested.action !== 'keys') throw new ToolFailure(pcUnreadable, mayHaveHappened);
+  return executeRequested(result.summary, async () => {
+    const approved = await executeBrowserAction(pc, {
+      name: 'browser_act',
+      arguments: { ...requested, confirmed: true },
+    }, signal, logger);
+    if (!validBrowserActionFor(approved, requested.action)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+    return approved;
+  }, signal);
+}
+
+async function readBrowserTarget(
+  pc: PcDispatcher,
+  tabId: string | undefined,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<{ title: string; url: string }> {
+  let offset = 0;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+  while (offset <= 5000) {
+    const result = await pc.execute({ name: 'browser_tabs', arguments: { offset } }, deadline, logger);
+    if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+    const tabs = result.tabs as { id: string; title: string; url: string; focused: boolean }[];
+    const target = tabs.find((tab) => tabId === undefined ? tab.focused : tab.id === tabId);
+    if (target) {
+      refuseGmailComputerAccess(target.url, target.title);
+      if (!target.url) throw new ToolRefusal('The current Chrome site cannot be verified.');
+      return target;
+    }
+    if (result.nextOffset === null) break;
+    const next = result.nextOffset as number;
+    if (next <= offset) throw new ToolFailure(pcUnreadable, mayHaveHappened);
+    offset = next;
+  }
+  throw new ToolRefusal('The current Chrome target cannot be verified. List the tabs again before acting.');
+}
+
+async function readWindowsObservation(
+  pc: PcDispatcher,
+  source: 'uia_snapshot' | 'window_capture',
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<Record<string, unknown> & { application: string }> {
+  const result = await pc.execute({ name: source, arguments: {} }, signal, logger);
+  try {
+    if (typeof result.application !== 'string' ||
+        !(source === 'uia_snapshot' ? validUiAutomationSnapshot(result) : validWindowCapture(result)))
+      throw new ToolRefusal('The foreground Windows application cannot be verified.');
+    const application = result.application.toLowerCase();
+    refuseGmailComputerAccess(application);
+    if (/^(?:msedge|edge|firefox|brave|opera|vivaldi|iexplore)$/iu.test(application))
+      throw new ToolRefusal('Website controls are supported only in Chrome, where the current site can be verified.');
+    if (application === 'chrome') await readBrowserTarget(pc, undefined, signal, logger);
+    return source === 'window_capture' ? { application } : { ...result, application };
+  } finally {
+    if (source === 'window_capture' && typeof result.png === 'string') {
+      Buffer.from(result.png, 'base64').fill(0);
+      result.png = '';
+    }
+  }
+}
+
+function guardedPcActBridge(
+  pc: PcDispatcher,
+  logger: PcTimingLogger,
+): PcActBridge & {
+  checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
+} {
+  let observedApplication: string | undefined;
+  const windowTitle = async (signal: AbortSignal) => {
+    const result = await pc.execute({ name: 'active_window', arguments: {} }, signal, logger);
+    if (typeof result.title !== 'string') throw new ToolRefusal('The foreground Windows window cannot be verified.');
+    return result.title;
+  };
+  // Each recheck uses the other native snapshot store, preserving the action's original binding.
+  const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
+    const current = await readWindowsObservation(pc, source, signal, logger);
+    if (!observedApplication || current.application !== observedApplication)
+      throw new ToolRefusal('The foreground Windows application changed. Observe it again before acting.');
+  };
+  return {
+    windowTitle,
+    checkWindow,
+    observe: async (signal) => {
+      const result = await readWindowsObservation(pc, 'uia_snapshot', signal, logger);
+      observedApplication = result.application;
+      return result;
+    },
+    browserContext: (signal) => readBrowserTarget(pc, undefined, signal, logger),
+    act: async (action, signal) => {
+      await checkWindow(signal);
+      return pc.execute({ name: 'uia_act', arguments: action }, signal, logger);
+    },
+  };
+}
+
+async function executeBrowserAction(
+  pc: PcDispatcher,
+  command: Extract<PcCommand, { name: 'browser_act' }>,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<Record<string, unknown>> {
+  await readBrowserTarget(pc, command.arguments.tabId, signal, logger);
+  return pc.execute(command, signal, logger);
+}
+
+function validateBrowserAction(input: unknown): BrowserActionRequest | undefined {
+  if (!isRecord(input) ||
+      typeof input.tabId !== 'string' || !isTabId(input.tabId) ||
+      typeof input.snapshotId !== 'string' || !/^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(input.snapshotId) ||
+      typeof input.action !== 'string') return undefined;
+
+  const action = input.action;
+  if (action === 'keys') {
+    const fields = ['tabId', 'snapshotId', 'action', 'keys', 'closeIntent', 'requiresConfirmation'];
+    if (Object.keys(input).length !== fields.length ||
+        !Object.keys(input).every(key => fields.includes(key)) ||
+        typeof input.closeIntent !== 'boolean' ||
+        typeof input.requiresConfirmation !== 'boolean' ||
+        !isSafeKeySequence(input.keys, input.closeIntent))
+      return undefined;
+    return {
+      tabId: input.tabId,
+      snapshotId: input.snapshotId,
+      action,
+      keys: input.keys,
+      closeIntent: input.closeIntent,
+      requiresConfirmation: input.requiresConfirmation,
+    };
+  }
+  if (action === 'type_focused') {
+    const fields = ['tabId', 'snapshotId', 'action', 'text'];
+    if (Object.keys(input).length !== fields.length ||
+        !Object.keys(input).every(key => fields.includes(key)) ||
+        typeof input.text !== 'string' || !safeFocusedText(input.text))
+      return undefined;
+    return { tabId: input.tabId, snapshotId: input.snapshotId, action, text: input.text };
+  }
+  if (!['click', 'type', 'select', 'scroll', 'wait'].includes(action) ||
+      !Number.isInteger(input.elementIndex) || (input.elementIndex as number) < 0 ||
+      (input.elementIndex as number) > 500)
+    return undefined;
+
+  const regularAction = action as 'click' | 'type' | 'select' | 'scroll' | 'wait';
+  const common = ['tabId', 'snapshotId', 'elementIndex', 'action'];
+  const fields: Record<string, readonly string[]> = {
+    click: common,
+    type: [...common, 'text'],
+    select: [...common, 'value'],
+    scroll: [...common, 'direction'],
+    wait: [...common, 'waitMs'],
+  };
+  if (Object.keys(input).length !== fields[regularAction]!.length ||
+      !Object.keys(input).every(key => fields[regularAction]!.includes(key))) return undefined;
+  if (regularAction === 'type' && (typeof input.text !== 'string' || input.text.length > 4096 || hasControlCharacters(input.text))) return undefined;
+  if (regularAction === 'select' && (typeof input.value !== 'string' || !input.value.trim() || input.value.length > 512 || hasControlCharacters(input.value))) return undefined;
+  if (regularAction === 'scroll' && input.direction !== 'up' && input.direction !== 'down') return undefined;
+  if (regularAction === 'wait' && (!Number.isInteger(input.waitMs) || (input.waitMs as number) < 0 || (input.waitMs as number) > 5000)) return undefined;
+  const commonAction = {
+    tabId: input.tabId,
+    snapshotId: input.snapshotId,
+    elementIndex: input.elementIndex as number,
+  };
+  switch (regularAction) {
+    case 'click': return { ...commonAction, action: regularAction };
+    case 'type': return { ...commonAction, action: regularAction, text: input.text as string };
+    case 'select': return { ...commonAction, action: regularAction, value: input.value as string };
+    case 'scroll': return { ...commonAction, action: regularAction, direction: input.direction as 'up' | 'down' };
+    case 'wait': return { ...commonAction, action: regularAction, waitMs: input.waitMs as number };
+  }
+}
+
+function safeFocusedText(value: string): boolean {
+  if (!value.trim() || value.length > 4096 || hasControlCharacters(value) ||
+      /\b\d{4,8}\b/u.test(value) || /\b\d{3}[- ]?\d{2}[- ]?\d{4}\b/u.test(value))
+    return false;
+  const digits = value.replace(/\D/gu, '');
+  if (digits.length < 13 || digits.length > 19) return true;
+  let sum = 0;
+  let doubleDigit = false;
+  for (let index = digits.length - 1; index >= 0; index -= 1) {
+    let digit = Number(digits[index]);
+    if (doubleDigit && (digit *= 2) > 9) digit -= 9;
+    sum += digit;
+    doubleDigit = !doubleDigit;
+  }
+  return sum % 10 !== 0;
+}
+
+function isConfirmationRequired(value: Record<string, unknown>): value is Record<string, unknown> & {
+  confirmationRequired: true;
+  actionKind: 'computer_use';
+  summary: string;
+} {
+  return Object.keys(value).length === 3 &&
+    value.confirmationRequired === true &&
+    value.actionKind === 'computer_use' &&
+    typeof value.summary === 'string' &&
+    value.summary.trim().length > 0 &&
+    value.summary.length <= 300;
+}
+
+function validBrowserActionFor(
+  value: Record<string, unknown>,
+  action: Extract<PcCommand, { name: 'browser_act' }>['arguments']['action'],
+): boolean {
+  return Object.keys(value).length === 2 && value.acted === true && value.action === action;
+}
+
+function validBrowserTabs(value: Record<string, unknown>): boolean {
+  return Object.keys(value).length === 2 && Array.isArray(value.tabs) && value.tabs.length <= 20 &&
+    (value.nextOffset === null || (Number.isInteger(value.nextOffset) &&
+      (value.nextOffset as number) >= 0 && (value.nextOffset as number) <= 5000)) &&
+    value.tabs.every(tab => isRecord(tab) && Object.keys(tab).length === 4 &&
+      typeof tab.id === 'string' && isTabId(tab.id) &&
+      typeof tab.title === 'string' && tab.title.length <= 300 &&
+      typeof tab.url === 'string' && tab.url.length <= 2048 &&
+      typeof tab.focused === 'boolean');
+}
+
+function validBrowserSnapshot(value: Record<string, unknown>, tabId?: string): boolean {
+  return Object.keys(value).length === 5 && typeof value.tabId === 'string' &&
+    isTabId(value.tabId) && (tabId === undefined || value.tabId === tabId) &&
+    typeof value.snapshotId === 'string' &&
+    /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
+    typeof value.title === 'string' && value.title.length <= 300 &&
+    typeof value.url === 'string' && value.url.length <= 2048 &&
+    Array.isArray(value.elements) && value.elements.length <= 100 &&
+    value.elements.every((element, index) => isRecord(element) && Object.keys(element).length === 4 &&
+      element.index === index &&
+      typeof element.role === 'string' && element.role.length <= 64 &&
+      typeof element.name === 'string' && element.name.length <= 256 &&
+      typeof element.value === 'string' && element.value.length <= 128);
+}
+
+function isTabId(value: string): boolean {
+  return /^[A-Za-z0-9_-]{1,128}$/u.test(value);
+}
+
+async function runPcOpen(
+  pc: PcDispatcher,
+  input: unknown,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<Record<string, unknown>> {
+  if (!isRecord(input) || typeof input.target !== 'string' ||
+      typeof input.value !== 'string' || input.value.length > 2048) {
+    throw new ToolRefusal('Provide one valid PC action and its value.');
+  }
+
+  refuseGmailComputerAccess(input.value);
+  let command: PcCommand;
+  switch (input.target) {
+    case 'url': {
+      const url = validateUrl(input.value);
+      if (!url) throw new ToolRefusal('Only valid HTTP or HTTPS URLs can be opened.');
+      command = { name: 'open_url', arguments: { url } };
+      break;
+    }
+    case 'file': {
+      const relativePath = validateRepoPath(input.value);
+      if (!relativePath) throw new ToolRefusal('Choose a file under C:\\Repo using a relative path.');
+      command = { name: 'open_file', arguments: { relativePath } };
+      break;
+    }
+    case 'app':
+      if (!input.value.trim() || input.value.length > 128 || hasControlCharacters(input.value)) {
+        throw new ToolRefusal('Provide an installed app name between 1 and 128 characters.');
+      }
+      if (isEdgeAppName(input.value)) throw new ToolRefusal('Microsoft Edge cannot be launched; websites always open in Chrome.');
+      command = { name: 'open_app', arguments: { app: input.value.trim() } };
+      return handleAppOpen(await pc.execute(command, signal, logger));
+    case 'folder': {
+      const relativePath = validateRepoPath(input.value);
+      if (!relativePath) throw new ToolRefusal('Choose a folder under C:\\Repo using a relative path.');
+      command = { name: 'open_folder', arguments: { relativePath } };
+      break;
+    }
+    case 'window':
+      if (!isValidWindowTitle(input.value)) throw new ToolRefusal('Provide an exact window title no longer than 200 characters.');
+      command = { name: 'focus_window', arguments: { title: input.value } };
+      break;
+    default:
+      throw new ToolRefusal('That PC action is not supported.');
+  }
+
+  return pc.execute(command, signal, logger);
+}
+
+async function runCodexPrompt(
+  pc: PcDispatcher,
+  input: unknown,
+  request: FastifyRequest,
+  signal: AbortSignal,
+  options: PcModuleOptions,
+): Promise<Record<string, unknown>> {
+  if (!isRecord(input) || Object.keys(input).length !== 1 ||
+      typeof input.prompt !== 'string' || !input.prompt.trim() ||
+      input.prompt.length > 3_000 || hasControlCharacters(input.prompt)) {
+    throw new ToolRefusal('Provide one non-empty Codex prompt of at most 3,000 characters without control characters.');
+  }
+
+  const goal = `In the Codex desktop app, enter the exact prompt ${JSON.stringify(input.prompt)} in the prompt field and submit it.`;
+  if (goal.length > 4_000) throw new ToolRefusal('That Codex prompt is too long to enter safely.');
+  // A prompt the PC goal rules refuse must not leave Codex open.
+  checkPcActGoal({ goal }, request);
+
+  try {
+    await runPcOpen(pc, { target: 'app', value: 'Codex' }, signal, request.log);
+  } catch (error) {
+    if (error instanceof ToolRefusal && error.message === 'No installed app matched that name; nothing was launched.') {
+      throw new ToolRefusal('The Codex desktop app is not installed or could not be found; no prompt was entered.');
+    }
+    throw error;
+  }
+
+  const completedActions = new Set<PcActOperation>();
+  const result = await runPcAct({ goal }, request, signal, guardedPcActBridge(pc, request.log), {
+    planner: options.pcActPlanner!,
+    confirmOverwrites: false,
+    ...(options.runRequested ? { runRequested: options.runRequested } : {}),
+    onStep: (activity) => {
+      if (activity.outcome === 'completed') completedActions.add(activity.action);
+      options.onPcActStep?.(activity);
+    },
+  });
+  if (!completedActions.has('type') || !completedActions.has('click')) {
+    throw new ToolRefusal('Codex did not confirm that the prompt was entered and submitted.');
+  }
+  return result;
+}
+
+function isEdgeAppName(value: string): boolean {
+  return value.toLowerCase().replace(/[^a-z0-9]/gu, '') === 'edge' ||
+    value.toLowerCase().replace(/[^a-z0-9]/gu, '') === 'microsoftedge' ||
+    value.toLowerCase().replace(/[^a-z0-9]/gu, '') === 'msedge';
+}
+
+function handleAppOpen(result: Record<string, unknown>): Record<string, unknown> {
+  if (result.opened === false && Array.isArray(result.candidates)) {
+    const candidates = result.candidates.filter((candidate): candidate is string =>
+      typeof candidate === 'string' && candidate.length > 0 && candidate.length <= 128 &&
+      !hasControlCharacters(candidate));
+    if (candidates.length > 0) {
+      const choices = candidates.slice(0, 5).map(candidate => JSON.stringify(candidate.slice(0, 60)));
+      throw new ToolRefusal(`More than one installed app matches. Choose one: ${choices.join(', ')}.`);
+    }
+    throw new ToolRefusal('More than one installed app matched; please provide a more specific name.');
+  }
+  return result;
+}
+
+async function runPcClose(
+  pc: PcDispatcher,
+  input: unknown,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<Record<string, unknown>> {
+  if (!isRecord(input) || Object.keys(input).length !== 1 || typeof input.app !== 'string' ||
+      !input.app.trim() || input.app.length > 128 || hasControlCharacters(input.app)) {
+    throw new ToolRefusal('Name the app to close (1 to 128 characters).');
+  }
+  return pc.execute({ name: 'close_app', arguments: { app: input.app.trim() } }, signal, logger);
+}
+
+async function runPcMedia(
+  pc: PcDispatcher,
+  input: unknown,
+  signal: AbortSignal,
+  logger: PcTimingLogger,
+): Promise<Record<string, unknown>> {
+  if (!isRecord(input) || Object.keys(input).length !== 1 ||
+      typeof input.action !== 'string' || !mediaActions.includes(input.action as typeof mediaActions[number])) {
+    throw new ToolRefusal('Choose one supported media playback or volume action.');
+  }
+  return pc.execute(
+    { name: 'media', arguments: { action: input.action as typeof mediaActions[number] } },
+    signal,
+    logger,
+  );
+}
+
+function validateUrl(value: string): string | undefined {
+  if (value.length > 2048 || hasControlCharacters(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') ||
+        !url.hostname || url.username || url.password) return undefined;
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function validateRepoPath(value: string): string | undefined {
+  if (!value.trim() || value.length > 512 || hasControlCharacters(value) || /[:*?"<>|]/u.test(value) ||
+      value.startsWith('/') || value.startsWith('\\') || value.includes(':')) return undefined;
+  const segments = value.replaceAll('/', '\\').split('\\');
+  if (segments.length > 16 || segments.some((segment) =>
+    !segment || segment === '.' || segment === '..' || segment.endsWith('.') ||
+    segment.endsWith(' ') || isReservedWindowsName(segment))) return undefined;
+  return segments.join('\\');
+}
+
+function isReservedWindowsName(segment: string): boolean {
+  const name = segment.split('.')[0]!.toUpperCase();
+  return ['CON', 'PRN', 'AUX', 'NUL'].includes(name) ||
+    /^(COM|LPT)[1-9]$/u.test(name);
+}
+
+function isValidWindowTitle(value: string): boolean {
+  return value.trim().length > 0 && value.length <= 200 &&
+    !hasControlCharacters(value) && value === value.trim();
+}
+
+function hasControlCharacters(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
+const BROWSER_FALLBACK_NOTES = new Set([
+  "Opened in Chrome directly because the Jarvis Chrome extension isn't connected.",
+  "Opened in your default browser because the Chrome extension isn't connected.",
+]);
+
+function validResult(command: PcCommand['name'], value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  if (command === 'open_url' && Object.keys(value).length === 2) {
+    // Accept the older note too; the program on the PC updates separately from the backend.
+    return value.opened === true && typeof value.note === 'string' && BROWSER_FALLBACK_NOTES.has(value.note);
+  }
+  if (command === 'open_app' && Object.keys(value).length === 2) {
+    if (value.opened === true) {
+      return typeof value.app === 'string' &&
+        value.app.length > 0 && value.app.length <= 128 && !hasControlCharacters(value.app);
+    }
+    return value.opened === false && Array.isArray(value.candidates) &&
+      value.candidates.length > 0 && value.candidates.length <= 8 &&
+      value.candidates.every(candidate => typeof candidate === 'string' &&
+        candidate.length > 0 && candidate.length <= 128 && !hasControlCharacters(candidate));
+  }
+  if (command === 'media') {
+    return Object.keys(value).length === 2 && value.controlled === true &&
+      typeof value.action === 'string' && mediaActions.includes(value.action as typeof mediaActions[number]);
+  }
+  if (command === 'close_app') {
+    return Object.keys(value).length === 2 && value.closing === true &&
+      Number.isInteger(value.windows) && (value.windows as number) >= 1 && (value.windows as number) <= 10;
+  }
+  if (['open_url', 'open_app', 'open_folder', 'open_file'].includes(command)) {
+    return Object.keys(value).length === 1 && value.opened === true;
+  }
+  if (command === 'active_window') {
+    return Object.keys(value).length === 1 && typeof value.title === 'string' && value.title.length <= 200;
+  }
+  if (command === 'focus_window') return Object.keys(value).length === 1 && value.activated === true;
+  if (command === 'uia_snapshot') return validUiAutomationSnapshot(value);
+  if (command === 'uia_act') return validUiAutomationAction(value);
+  if (command === 'window_capture') return validWindowCapture(value);
+  if (command === 'click_point') return validPointActionResult(value, 'click');
+  if (command === 'scroll_point') return validPointActionResult(value, 'scroll');
+  if (command === 'browser_tabs') return validBrowserTabs(value);
+  if (command === 'browser_snapshot') return validBrowserSnapshot(value);
+  if (command === 'browser_act') {
+    return validBrowserActionResult(value) || isConfirmationRequired(value);
+  }
+  if (command === 'clipboard_read') return isClipboardReadResult(value);
+  if (command === 'clipboard_write') return isClipboardWriteResult(value);
+  return false;
+}
+
+function validWindowCapture(value: Record<string, unknown>): boolean {
+  return Object.keys(value).length === 5 &&
+    typeof value.snapshotId === 'string' &&
+    /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
+    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    Number.isInteger(value.width) && (value.width as number) >= 1 && (value.width as number) <= 1280 &&
+    Number.isInteger(value.height) && (value.height as number) >= 1 && (value.height as number) <= 720 &&
+    typeof value.png === 'string' && value.png.length >= 12 && value.png.length <= 1_000_000 &&
+    value.png.length % 4 === 0 &&
+    /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value.png);
+}
+
+function validPointActionResult(value: Record<string, unknown>, action: 'click' | 'scroll'): boolean {
+  return Object.keys(value).length === 2 && value.acted === true &&
+    (action === 'click' ? value.action === 'click' : ['scroll_up', 'scroll_down'].includes(String(value.action)));
+}
+
+function validUiAutomationSnapshot(value: Record<string, unknown>): boolean {
+  return Object.keys(value).length === 3 &&
+    typeof value.snapshotId === 'string' &&
+    /^[\da-f]{8}-[\da-f]{4}-[1-5][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu.test(value.snapshotId) &&
+    typeof value.application === 'string' && /^[\p{L}\p{N}_.-]{1,128}$/u.test(value.application) &&
+    Array.isArray(value.elements) && value.elements.length <= 100 &&
+    value.elements.every((element, index) => isRecord(element) && Object.keys(element).length === 3 &&
+      element.index === index && typeof element.role === 'string' && element.role.length <= 64 &&
+      typeof element.name === 'string' && element.name.length <= 256 && !hasControlCharacters(element.name));
+}
+
+function validUiAutomationAction(value: Record<string, unknown>): boolean {
+  return (Object.keys(value).length === 2 && value.acted === true &&
+      ['click', 'type', 'keys', 'type_focused', 'scroll_up', 'scroll_down'].includes(String(value.action))) ||
+    (Object.keys(value).length === 3 && value.confirmationRequired === true &&
+      value.actionKind === 'computer_use' &&
+      value.summary === 'Activate a potentially destructive Windows control.');
+}
+
+function validBrowserActionResult(value: Record<string, unknown>): boolean {
+  return Object.keys(value).length === 2 && value.acted === true &&
+  ['click', 'type', 'type_focused', 'keys', 'select', 'scroll', 'wait'].includes(String(value.action));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

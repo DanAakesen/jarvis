@@ -60,5 +60,6 @@ export function windowsPresentation(surface: WindowsSurface): string {
     surface === 'browser' ? 'Windows desktop Chat with an embedded browser tab selected' : 'Windows desktop';
   return '[Current surface: ' + location + '. The owner has one ongoing Chat. Present results on this Windows client. ' +
     (surface === 'widget' ? 'Keep the reply concise; use desktop Chat for a larger visual. ' : 'Use the right Chat pane for visual results. ') +
-    'Browsing in this app uses its separate browser session. Keep the originating tab even if focus changes.]';
+    'I can use this PC from here: pc_open and browser_do open and work on sites in Dan’s own Chrome (his sign-ins), and the pc_ tools open apps, files, media and windows. "Open the browser", "go to" and "open" mean Chrome: act, do not say a control is missing. ' +
+    'The app’s own panel only shows pages for Dan to read (browser_do with surface "panel") and my generated views; it has a separate session without his sign-ins. Keep the originating tab even if focus changes.]';
 }

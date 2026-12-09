@@ -2,7 +2,8 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { coreModule } from '../../../core/index.js';
 import { ToolFailure } from '../../../core/tool-registry.js';
-import { createPcBridgeModule } from '../../../pc-bridge/bridge.js';
+import { DesktopPcChannel } from '../../../core/desktop-pc.js';
+import { createPcModule } from '../../../pc/pc-tools.js';
 import { executeCase, turnKindFor } from '../callable.testkit.js';
 import { buildConformanceWorld } from '../world.testkit.js';
 import type { ToolCase } from '../types.testkit.js';
@@ -45,42 +46,42 @@ const asked = async (name: string, args: Record<string, unknown>, ownerMessage: 
 
 describe('the PC tools fail cleanly when Dan’s PC is not there', () => {
   it('knows every tool of the PC and browser modules', () => {
-    const names = group.modules.filter((module) => module.id === 'pc-bridge' || module.id === 'browser-agent').flatMap((module) => module.tools.map((tool) => tool.name));
+    const names = group.modules.filter((module) => module.id === 'pc' || module.id === 'browser-agent').flatMap((module) => module.tools.map((tool) => tool.name));
     expect(names.sort()).toEqual([...pcTools].sort());
   });
 
-  it.each(pcTools)('%s refuses when the PC is offline', async (name) => {
-    const done = await failing(name, 'pc-bridge');
+  it.each(pcTools)('%s gives the same refusal when Jarvis is not open on the PC', async (name) => {
+    const done = await failing(name, 'pc');
     expect(done.outcome).toBe('refused');
-    expect(done.message).toMatch(/offline/iu);
+    expect(done.message).toMatch(/Jarvis is not open on the PC/u);
   });
 
   it.each(pcTools)('%s fails with a plain message when the PC drops mid-command', async (name) => {
-    const done = await failing(name, 'pc-bridge-drops');
+    const done = await failing(name, 'pc-drops');
     expect(done.outcome).toBe('error');
     expect(done.message).toMatch(/disconnected/iu);
   });
 
   it.each(pcTools)('%s fails with a plain message when the PC answers its generic error', async (name) => {
-    const done = await failing(name, 'pc-bridge-failing');
+    const done = await failing(name, 'pc-failing');
     expect(done.outcome).toBe('error');
     expect(done.message).toMatch(/could not complete/iu);
   });
 
   it.each(pcTools)('%s fails with a plain message when the PC answers something unreadable', async (name) => {
-    const done = await failing(name, 'pc-bridge-garbled');
+    const done = await failing(name, 'pc-garbled');
     expect(done.outcome).toBe('error');
     expect(done.message).toMatch(/could not read/iu);
   });
 
-  // The bridge's reply check accepts these answers; the tool then finds they are not the tab or the action it asked for.
+  // The reply check accepts these answers; the tool then finds they are not the tab or the action it asked for.
   it.each(['pc_browser_snapshot', 'pc_browser_act'])('%s fails with a plain message when Chrome answers another tab or action than asked', async (name) => {
-    const done = await failing(name, 'pc-bridge-inconsistent');
+    const done = await failing(name, 'pc-inconsistent');
     expect(done.outcome).toBe('error');
     expect(done.message).toMatch(/could not read/iu);
   });
 
-  it.each(browserTools)('%s says so when the Chrome extension is off in the bridge settings', async (name) => {
+  it.each(browserTools)('%s says so when the Chrome extension is off in the app settings', async (name) => {
     const done = await failing(name, 'pc-chrome');
     expect(done.outcome).toBe('refused');
     expect(done.message).toMatch(/Chrome/u);
@@ -89,36 +90,37 @@ describe('the PC tools fail cleanly when Dan’s PC is not there', () => {
 
 describe('a PC that stops answering', () => {
   const silentPc = (timeoutMs: number) => {
-    const bridge = createPcBridgeModule({ timeoutMs });
-    const pc = new FakePc(bridge.connection);
+    const desktop = new DesktopPcChannel(timeoutMs);
+    const bridge = createPcModule({ desktop });
+    const pc = new FakePc(desktop);
     pc.mode = 'silent';
     pc.attach();
     return bridge;
   };
   const log = { info: () => {} } as never;
 
-  it('fails the command with a plain message once the bridge stops waiting', async () => {
+  it('fails the command with a plain message once the backend stops waiting', async () => {
     const bridge = silentPc(30);
     const open = bridge.tools.find((tool) => tool.name === 'pc_open')!;
     const request = { log } as unknown as FastifyRequest;
     const failure = await open.execute({ target: 'app', value: 'Spotify' }, request, new AbortController().signal).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ToolFailure);
     expect((failure as ToolFailure).message).toMatch(/did not answer in time/u);
-    await bridge.connection.close();
+    await bridge.pc.close();
   });
 
   // The tab lookup behind pc_browser_snapshot and pc_browser_act runs under its own 15 s deadline, which expires before the command timeout.
   it('reports a command that ran out of its own deadline as the PC not answering, and a caller that left as cancelled', async () => {
     const bridge = silentPc(10_000);
     const command = { name: 'browser_tabs', arguments: {} } as const;
-    const outOfTime = await bridge.connection.execute(command, AbortSignal.timeout(30), log).catch((error: unknown) => error);
+    const outOfTime = await bridge.pc.execute(command, AbortSignal.timeout(30), log).catch((error: unknown) => error);
     expect(outOfTime).toBeInstanceOf(ToolFailure);
     expect((outOfTime as ToolFailure).message).toMatch(/did not answer in time/u);
     const left = new AbortController();
-    const gone = bridge.connection.execute(command, left.signal, log).catch((error: unknown) => error);
+    const gone = bridge.pc.execute(command, left.signal, log).catch((error: unknown) => error);
     left.abort();
     expect(await gone).not.toBeInstanceOf(ToolFailure);
-    await bridge.connection.close();
+    await bridge.pc.close();
   });
 });
 

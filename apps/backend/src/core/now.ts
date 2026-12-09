@@ -348,11 +348,21 @@ export function registerNowRoutes(app: FastifyInstance) {
         response.write(`event: ${event}\ndata: ${JSON.stringify(frame)}\n\n`);
         return true;
       }) : undefined;
-    closeWorkspace = () => { detachBrowser?.(); workspaceConnection.close(); };
+    // The desktop app's main process serves the PC commands on one of its streams, whichever window is open.
+    const detachPc = windows && request.headers['x-jarvis-pc-host'] === '1' ?
+      app.workspaceCommands.desktopPc.connect(principal.objectId, workspaceConnection.sessionId, frame => {
+        if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
+        response.write(`event: ${frame.event}
+data: ${JSON.stringify(frame.data)}
+
+`);
+        return true;
+      }) : undefined;
+    closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready = {
       sessionId: workspaceConnection.sessionId,
-      ...(windows ? {windowsTurnOrigin: true, windowsVoiceTab: !!detachBrowser} : {}),
+      ...(windows ? {windowsTurnOrigin: true, windowsVoiceTab: !!detachBrowser, ...(detachPc ? {pcHost: true} : {})} : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {

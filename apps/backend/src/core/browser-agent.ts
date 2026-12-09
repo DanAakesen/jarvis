@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { windowsTurn } from './windows-origin.js';
+import { pcNotOpen } from './desktop-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -175,6 +177,8 @@ export type BrowserActionInput =
 
 export interface BrowserClauseInput {
   readonly goal: string;
+  /** `panel` runs in the Jarvis app's own browser panel; everything else runs in Dan's Chrome. */
+  readonly surface?: 'chrome' | 'panel';
   readonly tabId?: string;
   readonly url?: string;
   readonly step?: number;
@@ -745,8 +749,14 @@ function validateTabs(value: unknown): value is { tabs: BrowserTab[]; nextOffset
       typeof tab.title === 'string' && typeof tab.url === 'string' && typeof tab.focused === 'boolean');
 }
 
+/**
+ * Set only while a task was sent to the Jarvis app's panel: by `surface: "panel"`, or by a panel tab Dan shared with the turn.
+ * A turn from the desktop app alone does not choose the panel: sites open in Dan's real Chrome, where he is signed in.
+ */
+const panelTask = new AsyncLocalStorage<boolean>();
+
 function browserExecutor(request: FastifyRequest): BrowserExecutor {
-  const origin = windowsTurn.getStore();
+  const origin = panelTask.getStore() ? windowsTurn.getStore() : undefined;
   if (origin) {
     const broker = request.server.workspaceCommands;
     const snapshot = async (tabId: string, signal: AbortSignal) => {
@@ -938,7 +948,7 @@ function sharedTabScore(tab: BrowserTab, input: SharedBrowserTaskInput): number 
   if (titleExact && tabTitle === titleExact) return 10_000;
 
   let host = '';
-  try { host = new URL(tab.url).hostname; } catch { /* Ignore invalid bridge URLs. */ }
+  try { host = new URL(tab.url).hostname; } catch { /* Ignore invalid tab URLs. */ }
   const descriptionText = matchingWords(input.screenDescription);
   const titleWords = matchingWords(title);
   const candidateWords = matchingWords(`${tab.title} ${host}`);
@@ -1301,7 +1311,7 @@ export function createBrowserAgent(
     let tab: BrowserTab | undefined;
     const previousActions: string[] = [];
     const recipe: RunRecipe = { initialized: false, key: undefined, drifted: false };
-    let last = { step: 0, action: 'starting', detail: windowsTurn.getStore() ? 'Connecting to the Jarvis browser tab.' : 'Connecting to Dan’s Chrome.' };
+    let last = { step: 0, action: 'starting', detail: panelTask.getStore() ? 'Connecting to the Jarvis browser tab.' : 'Connecting to Dan’s Chrome.' };
     try {
       if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
       if (!request.server.workspaceCommands) throw new ToolRefusal('The live workspace is unavailable to show browser progress.');
@@ -1385,13 +1395,14 @@ export function createBrowserAgent(
     validateSharedTask(task);
     if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
     const origin = windowsTurn.getStore();
-    if (origin) {
-      const grant = request.sharedScreenContext?.windowsTab;
-      if (!request.requireSharedScreenContext || !grant || !origin.tabId || grant.id !== origin.tabId) {
+    const grant = request.sharedScreenContext?.windowsTab;
+    if (origin && grant) {
+      if (!request.requireSharedScreenContext || !origin.tabId || grant.id !== origin.tabId) {
         throw new ToolRefusal('Share the originating Jarvis browser tab with this turn first.');
       }
       request.announceBrowserProgress?.();
-      return windowsTurn.run({ ...origin, grant: grant.grant }, () => runTask({ goal: task.goal, tabId: grant.id }, request, signal, vision));
+      return windowsTurn.run({ ...origin, grant: grant.grant }, () =>
+        panelTask.run(true, () => runTask({ goal: task.goal, tabId: grant.id }, request, signal, vision)));
     }
     const userTitle = task.tabTitle && userMentionedTabTitle(request, task.tabTitle)
       ? task.tabTitle
@@ -1406,8 +1417,8 @@ export function createBrowserAgent(
     try {
       tab = resolveSharedTab(await browserExecutor(request).listTabs(signal), resolutionInput);
     } catch (error) {
-      if (error instanceof ToolRefusal && error.message === 'The local PC bridge is offline.') {
-        throw new ToolRefusal('Chrome is offline. I can send the steps instead.');
+      if (error instanceof ToolRefusal && error.message === pcNotOpen) {
+        throw new ToolRefusal('Jarvis is not open on the PC, so I cannot reach Chrome. I can send the steps instead.');
       }
       throw error;
     }
@@ -1437,13 +1448,14 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
     tools: [
       {
         name: 'browser_do',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Use Jev for website navigation and bounded tasks in Dan’s Chrome, opening requested URLs in a foreground tab. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and do things on it in Dan’s own Chrome, where he is signed in: “open the browser and go to …”, “search for …”, “click …” all mean this tool, from any device, and I act at once. Give url to open a site in a foreground tab, or continue on the focused tab. Set surface to "panel" only to show Dan a page to read inside the Jarvis app on his PC, never for a site that needs his sign-in. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
         inputSchema: {
           type: 'object',
           properties: {
             goal: { type: 'string', minLength: 1, maxLength: maxGoalLength },
             url: { type: 'string', minLength: 1, maxLength: 2_048 },
             tabId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
+            surface: { type: 'string', enum: ['chrome', 'panel'] },
           },
           required: ['goal'],
           additionalProperties: false,
@@ -1453,8 +1465,13 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         execute: async (input, request, signal) => {
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.url !== undefined && typeof input.url !== 'string') ||
-              (input.tabId !== undefined && typeof input.tabId !== 'string')) {
+              (input.tabId !== undefined && typeof input.tabId !== 'string') ||
+              (input.surface !== undefined && input.surface !== 'chrome' && input.surface !== 'panel')) {
             throw new ToolRefusal('Provide a browser goal and, optionally, one URL or tab.');
+          }
+          const panel = input.surface === 'panel';
+          if (panel && !windowsTurn.getStore()) {
+            throw new ToolRefusal('The Jarvis panel is only available from the Jarvis app on the PC. Leave surface out to use Dan’s Chrome.');
           }
           refuseGmailComputerAccess(input.goal, input.url, input.tabTitle);
           const vision = await visionSettings(request);
@@ -1467,11 +1484,14 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
                 : {}),
             }, request, signal, vision);
           }
-          return agent.runTask({
+          const task = {
             goal: input.goal,
             ...(input.url === undefined ? {} : { url: input.url }),
             ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
-          }, request, signal, vision);
+          };
+          return panel
+            ? panelTask.run(true, () => agent.runTask(task, request, signal, vision))
+            : agent.runTask(task, request, signal, vision);
         },
       },
       {
