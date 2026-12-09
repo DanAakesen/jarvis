@@ -1014,6 +1014,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    */
   async function* respondRound(
     conversationId: string, input: readonly unknown[], signal: AbortSignal, round: number, turn: ResponseTurn | undefined,
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent, { readonly calls: HarnessCall[]; readonly overflow: boolean; readonly usage: PiUsage; readonly phase: StreamPhase; readonly attempt: number }> {
     const grant = turn?.grant;
     const baseline = grant ? toolProgress(grant) : 0;
@@ -1029,6 +1030,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         const result = yield* respondOnce(conversationId, input, signal, phase, attempt);
         return { ...result, phase, attempt };
       } catch (error) {
+        if (sent && phase.requestSent) sent.requestSent = true;
         if (signal.aborted) throw error;
         const terminal = phase.failure === 'foundry_response_failed' && phase.failureFields.event !== 'response.incomplete';
         const code = phase.failureFields.code ?? '';
@@ -1069,6 +1071,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     signal: AbortSignal,
     turn?: ResponseTurn,
     authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+    /** Set when a request of this message reached Foundry and then failed, so the conversation may now hold the message unanswered. */
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent> {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
@@ -1079,7 +1083,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // Delegation also closes the provider response if the consumer stops between chunks.
-      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
+      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn, sent);
       total.inputTokens += usage.inputTokens;
       total.cachedTokens += usage.cachedTokens;
       total.outputTokens += usage.outputTokens;
@@ -1208,8 +1212,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       let firstTextMs: number | null = null;
       let outcome: PiTurnRecord['outcome'] = 'failed';
       let modelStarted = false;
+      const sent = { requestSent: false };
       try {
-        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline)) {
+        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline, undefined, undefined, sent)) {
           if (event.kind === 'delta') { firstTextMs ??= Math.round(performance.now() - started); modelStarted = true; }
           if (event.kind === 'done') usage = event.usage;
         }
@@ -1217,6 +1222,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         await options.store.markWarm(options.owner, contextHash(context), now(), signal);
       } catch (error) {
         outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
+        // A stopped warm-up can stay in the owner's conversation without its reply, right before Dan's next message, where the model
+        // reads it as part of that message. Forget the conversation, so the next turn starts a new one with full context.
+        if ((outcome === 'cancelled' || outcome === 'timeout') && sent.requestSent) {
+          await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
+        }
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
