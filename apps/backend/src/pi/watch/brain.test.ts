@@ -56,7 +56,7 @@ describe('standing watches inside the brain loop', () => {
     await simulate(t, new Date('2026-11-16T09:30:00Z'));
     expect(t.gateway.wakes).toHaveLength(1);
     const body = t.gateway.wakes[0]!.body;
-    expect(body).toContain('Why: a scheduled look or a watch coming due.');
+    expect(body).toContain('Why: a watch came due. No new events.');
     expect(body).not.toContain(eventWakeScope);
     // The ledger has no turn kind for a watch, so a wake that only a watch caused says so in its activation source.
     expect(body).toContain('Activation: type=event source=watch.');

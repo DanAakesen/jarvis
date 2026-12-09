@@ -889,10 +889,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('now', sql.DateTime2, now)
         .input('count', sql.Int, eventCount)
         .input('activationType', sql.VarChar(10), metadata?.activationType ?? 'event')
-        .input('satisfiedSlot', sql.NVarChar(16), metadata?.satisfiedSlot ?? null)
         .query(`INSERT dbo.proactive_event_batches (
-            id, owner_object_id, created_at, event_count, activation_type, satisfied_slot
-          ) VALUES (@id, @owner, @now, @count, @activationType, @satisfiedSlot);`);
+            id, owner_object_id, created_at, event_count, activation_type
+          ) VALUES (@id, @owner, @now, @count, @activationType);`);
     },
 
     // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
@@ -941,7 +940,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('dayStart', sql.DateTime2, sampled.dayStart)
           .input('count', sql.Int, input.eventCount)
           .input('activationType', sql.VarChar(10), input.activationType)
-          .input('satisfiedSlot', sql.NVarChar(16), sampled.satisfiedSlot)
           .input('allowQuiet', sql.Bit, input.allowQuiet)
           .input('quiet', sql.Bit, sampled.quiet)
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
@@ -964,7 +962,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             allowed_turns: number;
             last_at: Date | string | null;
             activation_type: 'event' | 'scheduled' | null;
-            satisfied_slot: string | null;
           }>(`IF @allowedTurns < 1 SET @allowedTurns = @fallbackAllowed;
             IF @allowedTurns > @fallbackAllowed SET @allowedTurns = @fallbackAllowed;
 
@@ -974,8 +971,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             );
             DECLARE @lastAt datetime2(7);
             DECLARE @lastType varchar(10);
-            DECLARE @lastSlot nvarchar(16);
-            SELECT TOP (1) @lastAt = created_at, @lastType = activation_type, @lastSlot = satisfied_slot
+            SELECT TOP (1) @lastAt = created_at, @lastType = activation_type
               FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner
               ORDER BY created_at DESC, id DESC;
@@ -1045,27 +1041,25 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ELSE
             BEGIN
               INSERT dbo.proactive_event_batches (
-                id, owner_object_id, created_at, event_count, activation_type, satisfied_slot,
+                id, owner_object_id, created_at, event_count, activation_type,
                 policy_revision, month_key, reserved_dkk, digest_window
               ) VALUES (
-                @id, @owner, @at, @count, @activationType, @satisfiedSlot,
+                @id, @owner, @at, @count, @activationType,
                 @policyRevision, @monthKey, @worstCase, @digestWindow
               );
               SET @used += 1;
               SET @lastAt = @at;
               SET @lastType = @activationType;
-              SET @lastSlot = @satisfiedSlot;
             END;
 
             SELECT CAST(CASE WHEN @reason IS NULL THEN 1 ELSE 0 END AS bit) AS allowed,
               @reason AS reason, @used AS used, @allowedTurns AS allowed_turns,
-              @lastAt AS last_at, @lastType AS activation_type, @lastSlot AS satisfied_slot;`);
+              @lastAt AS last_at, @lastType AS activation_type;`);
         await transaction.commit();
         const row = recordset[0]!;
         const last = row.last_at ? {
           at: date(row.last_at),
           activationType: row.activation_type!,
-          satisfiedSlot: row.satisfied_slot,
         } : null;
         return {
           allowed: row.allowed,
@@ -1090,8 +1084,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     async lastBatch() {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
-        .query<{ last_at: Date | string; activation_type: 'event' | 'scheduled'; satisfied_slot: string | null }>(
-          `SELECT TOP (1) created_at AS last_at, activation_type, satisfied_slot
+        .query<{ last_at: Date | string; activation_type: 'event' | 'scheduled' }>(
+          `SELECT TOP (1) created_at AS last_at, activation_type
             FROM dbo.proactive_event_batches
             WHERE owner_object_id=@owner
             ORDER BY created_at DESC, id DESC;`);
@@ -1099,7 +1093,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return row ? {
         at: date(row.last_at),
         activationType: row.activation_type,
-        satisfiedSlot: row.satisfied_slot,
       } : null;
     },
 

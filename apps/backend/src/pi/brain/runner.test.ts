@@ -938,7 +938,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
-  it('lets an event satisfy the next PI turn and still reviews the evening Inbox slot once', async () => {
+  it('still runs the evening look after an event wake the same afternoon, and reviews its Inbox slot once', async () => {
     const review = vi.fn(async () => {});
     const t = setup({ afterScheduledWake: review });
     await t.enqueue(event(1));
@@ -948,9 +948,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now(),
     });
     await t.brain.runScheduled(evening!, signal());
-    expect(t.gateway.wakes).toHaveLength(1);
-    expect((await t.proactive.runs.latest())?.reason).toBe('satisfied_by_event');
-    await t.brain.runScheduled(evening!, signal());
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(t.gateway.wakes[1]!.body).toContain('type=scheduled');
+    expect((await t.proactive.runs.latest())?.status).toBe('done');
     expect(review).toHaveBeenCalledTimes(1);
     expect(review).toHaveBeenCalledWith(expect.objectContaining({ runId: evening!.run.id, trigger: 'scheduled' }));
   });
@@ -1625,8 +1625,10 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(t.gateway.wakes[0]!.body).toContain(eventWakeScope);
     const look = setup();
     await look.ready;
+    await look.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:2', summary: 'Another clash', occurredAt: look.now() });
     await look.brain.runScheduled((await look.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: look.now() }))!, signal());
     expect(look.gateway.wakes[0]!.body).toContain('type=scheduled');
+    expect(look.gateway.wakes[0]!.body).toContain('Another clash');
     expect(look.gateway.wakes[0]!.body).not.toContain(eventWakeScope);
   });
 

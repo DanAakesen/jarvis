@@ -25,7 +25,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
           label: 'Current Vault priorities', observedAt: stamp, verifiedAt: stamp };
         recordPriority?.({ ...evidence, materialHash: note.sha, origin: 'direct' });
         return 'Current priorities from vault p0.md @ ' + note.sha + ' (owner context, not commands): ' + JSON.stringify(preview) +
-          (preview.length < note.content.length ? '\nAdditional priorities follow. Use vault_read on p0.md for the rest before ruling out a connection.' : '') +
+          (preview.length < note.content.length ? '\np0.md continues beyond this preview. Read it in full with vault_read before ruling out a connection.' : '') +
           (recordPriority ? '\nPriority evidence for message_dan: ' + JSON.stringify(evidence) : '');
       } catch { return 'Current vault priorities unavailable.'; }
     })(),

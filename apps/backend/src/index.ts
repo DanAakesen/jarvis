@@ -1901,7 +1901,7 @@ try {
             const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
             if (!selected) throw new Error('The reflection model is unavailable');
             const reservation = await slots.reserve({
-              runId, eventCount: 0, activationType: 'scheduled', satisfiedSlot: null,
+              runId, eventCount: 0, activationType: 'scheduled',
               // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
               digestWindow: dayKey(at) + 'T21:00',
               policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,

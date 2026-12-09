@@ -16,7 +16,7 @@ import {
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -33,7 +33,6 @@ import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } 
 import {
   MIN_WAKE_GAP_MS,
   createPiBackgroundSlotService,
-  nextEventSatisfiedSlot,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
 
@@ -725,13 +724,11 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = !digest && !backgroundOnly ? nextEventSatisfiedSlot(current) : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
       eventCount: survivors.length,
       activationType,
-      satisfiedSlot: slotKey,
       allowQuiet: !digestOnly,
       ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(digest ? { digestWindow: digest } : {}),
@@ -768,7 +765,6 @@ export function createBrain(options: BrainOptions) {
       runId,
       activationType,
       activationSource,
-      slotKey,
       evidence: [...activationEvidence(survivors), ...priorityEvidence, ...(extra.evidence ?? [])],
       body: formatWake({
         runId, activationType, activationSource,
@@ -780,7 +776,6 @@ export function createBrain(options: BrainOptions) {
         runId,
         eventCount: survivors.length,
         activationType,
-        satisfiedSlot: slotKey,
         allowQuiet: !digestOnly,
         ...(digest ? { digestWindow: digest } : {}),
       }, settings),
@@ -845,16 +840,6 @@ export function createBrain(options: BrainOptions) {
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
     const slot = await slots.status();
-    if (claim.run.slot && slot.lastAt && slot.lastActivationType === 'event') {
-      const currentSlotAt = localSlotInstant(claim.run.slot);
-      const previousSlotAt = latestSlotAtOrBefore(new Date(currentSlotAt.getTime() - 1)).at;
-      if (slot.lastSatisfiedSlot === claim.run.slot &&
-          Date.parse(slot.lastAt) > previousSlotAt.getTime()) {
-        // The event already used this slot's PI turn. Its independent Inbox review is still due.
-        if (await finishWithoutWake(claim, 'skipped', 'satisfied_by_event')) await reviewInbox(claim, signal);
-        return;
-      }
-    }
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
     const spent = await options.proactive.spend.monthTotal(monthKey(current));
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
@@ -886,7 +871,6 @@ export function createBrain(options: BrainOptions) {
       runId: claim.run.id,
       eventCount: folded.length,
       activationType: 'scheduled',
-      satisfiedSlot: claim.run.slot,
       allowQuiet: claim.run.trigger === 'manual',
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
@@ -939,7 +923,6 @@ export function createBrain(options: BrainOptions) {
         runId: claim.run.id,
         eventCount: folded.length,
         activationType: 'scheduled',
-        satisfiedSlot: claim.run.slot,
         allowQuiet: claim.run.trigger === 'manual',
       }, settings),
     }, signal);

@@ -165,7 +165,6 @@ export interface PriorityQueueStore {
 export interface EventBatchReservation {
   readonly at: Date;
   readonly activationType: 'event' | 'scheduled';
-  readonly satisfiedSlot: string | null;
 }
 
 export interface EventBatchReserveInput {
@@ -175,7 +174,6 @@ export interface EventBatchReserveInput {
     readonly at: Date;
     readonly dayStart: Date;
     readonly quiet: boolean;
-    readonly satisfiedSlot: string | null;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
@@ -240,7 +238,7 @@ export interface EventQueueStore extends PriorityQueueStore {
     batchId: string,
     now: Date,
     eventCount: number,
-    metadata?: { readonly activationType?: 'event' | 'scheduled'; readonly satisfiedSlot?: string | null },
+    metadata?: { readonly activationType?: 'event' | 'scheduled' },
   ): Promise<void>;
   /** Atomically checks the owner allowance and persists the model batch. */
   reserveBatch(input: EventBatchReserveInput): Promise<EventBatchReserveResult>;
@@ -568,7 +566,6 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const reservation = {
         at: new Date(now),
         activationType: metadata?.activationType ?? 'event',
-        satisfiedSlot: metadata?.satisfiedSlot ?? null,
       } as const;
       batches.push(reservation);
       batchIds.set(batchId, reservation);
@@ -578,7 +575,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const existing = batchIds.get(input.batchId);
       const last = batches.at(-1) ?? null;
       const sampled = input.sampleTime();
-      const { at, dayStart, quiet, satisfiedSlot } = sampled;
+      const { at, dayStart, quiet } = sampled;
       const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
       const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
         allowed: false,
@@ -627,7 +624,6 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const reservation = {
         at: new Date(at),
         activationType: input.activationType,
-        satisfiedSlot,
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);

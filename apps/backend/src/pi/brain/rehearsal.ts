@@ -182,7 +182,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const slotStatus = async (): Promise<PiBackgroundSlotStatus> => {
     const status = await options.slotStatus(now());
     return options.freeTurn ? {
-      ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null,
+      ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, nextAllowedAt: null,
       day: status.day && { ...status.day, todayDkk: 0, spent: false },
     } : status;
   };
