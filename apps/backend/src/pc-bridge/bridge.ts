@@ -29,6 +29,7 @@ import {
   type PcActVisionModel,
 } from './pc-act.js';
 import { MAX_WEBSOCKET_PAYLOAD_BYTES } from '../websocket.js';
+import { pcOffline, wakeTimestamp, type WindowsPcCapability, type WindowsPcChannel } from '../core/windows-pc.js';
 
 export { PC_BRIDGE_SUBPROTOCOL } from '../websocket.js';
 
@@ -57,7 +58,6 @@ const controlActions = new Set<PcCommand['name']>([
 // Voice session states that mean Dan is talking to Jarvis; `ended` and `failed` end the session.
 const activeVoiceStates = new Set<JarvisActivityEvent['type']>(['listening', 'thinking', 'speaking', 'reconnecting']);
 const maxTrackedVoiceSessions = 64;
-const wakeWordTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const mediaActions = ['play_pause', 'next', 'previous', 'volume_up', 'volume_down', 'mute'] as const;
 const clipboardSecretAssignment =
   /(\b(?:password|passwd|pwd|token|access[_ -]?token|refresh[_ -]?token|api[_ -]?key|access[_ -]?key|private[_ -]?key|key|secret|client[_ -]?secret|authorization)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/giu;
@@ -253,6 +253,106 @@ export interface PcBridgeModule extends BackendModule {
 
 type PcBridgeTimingLogger = Pick<FastifyRequest['log'], 'info'>;
 
+/** What the PC tools run commands on: the PC bridge, or the Windows app over the `/now/events` channel. */
+interface PcExecutor {
+  execute(command: PcCommand, signal: AbortSignal, logger: PcBridgeTimingLogger): Promise<Record<string, unknown>>;
+}
+
+function isKeyboardCommand(command: PcCommand): boolean {
+  return command.name === 'browser_act' && (command.arguments.action === 'keys' || command.arguments.action === 'type_focused');
+}
+
+/** Maps a PC answer `error` code to the refusal or failure Dan hears. The texts differ only in who is named. */
+function pcAnswerError(error: unknown, command: PcCommand['name'], keyboard: boolean, desktop: boolean): Error {
+  const who = desktop ? 'Jarvis on the PC' : 'The PC bridge';
+  if (error === 'not_allowed') return new ToolRefusal(`${who} refused that action.`);
+  if (error === 'browser_off') return new ToolRefusal(desktop
+    ? 'Chrome browser automation is off in the Jarvis app settings on the PC.'
+    : 'Chrome browser automation is off in the PC bridge settings.');
+  if (error === 'paused') return new ToolRefusal(desktop
+    ? 'Jarvis control is paused in the Jarvis app on the PC. Resume it there to act on the PC.'
+    : 'Jarvis control is paused in the PC bridge. Resume it from the tray menu to act on the PC.');
+  if (error === 'too_large' && command === 'clipboard_read') return new ToolRefusal(
+    'The clipboard text exceeds the 20 KiB limit; no clipboard content was returned.',
+  );
+  if (error === 'blocked') return new ToolRefusal(
+    command === 'uia_act'
+      ? 'That Windows control is sensitive or unsupported; no action was performed.'
+      : command === 'window_capture' || command === 'click_point' || command === 'scroll_point'
+        ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
+        : keyboard
+          ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
+          : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
+  );
+  if (error === 'stale') return new ToolRefusal(
+    command.startsWith('uia_') || command === 'click_point' || command === 'scroll_point'
+      ? 'That Windows control is stale. Take a new snapshot before acting.'
+      : 'That browser element is stale. Take a new snapshot before acting.',
+  );
+  if (error === 'covered') return new ToolRefusal('That browser element is covered by another page element; it was not activated.');
+  if (error === 'not_found' && command.startsWith('browser_')) return new ToolRefusal('Chrome or the requested local tab is unavailable.');
+  if (error === 'not_found' && command === 'close_app') return new ToolRefusal('No open window of that app was found; nothing was closed.');
+  if (error === 'not_found' && command === 'open_app') return new ToolRefusal('No installed app matched that name; nothing was launched.');
+  if (error === 'not_found') return new ToolRefusal(
+    command === 'window_capture'
+      ? 'The foreground Windows window is unavailable.'
+      : command.startsWith('uia_')
+        ? 'The foreground Windows app or requested control was not found.'
+        : 'The requested app, folder, or window was not found.',
+  );
+  return new ToolFailure(desktop ? 'Jarvis on the PC could not complete that command.' : pcCommandFailed);
+}
+
+/** Runs commands on the Windows app. The safety checks live in the tool helpers, so they apply to either transport. */
+class DesktopPcExecutor implements PcExecutor {
+  constructor(private readonly channel: WindowsPcChannel, private readonly owner: string, private readonly session: string) {}
+
+  async execute(command: PcCommand, signal: AbortSignal, logger: PcBridgeTimingLogger): Promise<Record<string, unknown>> {
+    const startedAt = performance.now();
+    let outcome: 'ok' | 'refused' | 'error' = 'error';
+    try {
+      const envelope = JSON.stringify({ command: command.name, arguments: command.arguments });
+      if (Buffer.byteLength(envelope) > MAX_MESSAGE_BYTES) throw new ToolRefusal('The PC command is too large.');
+      const answer = await this.channel.request(this.owner, this.session, command.name, command.arguments, signal);
+      if ('error' in answer) throw pcAnswerError(answer.error, command.name, isKeyboardCommand(command), true);
+      const size = command.name === 'window_capture' ? 0 : Buffer.byteLength(JSON.stringify(answer.result));
+      if (size > MAX_MESSAGE_BYTES || !validResult(command.name, answer.result)) {
+        throw new ToolFailure('Jarvis on the PC answered in a way Jarvis could not read; the action may not have happened.', mayHaveHappened);
+      }
+      outcome = 'ok';
+      return answer.result;
+    } catch (error) {
+      outcome = error instanceof ToolRefusal ? 'refused' : 'error';
+      throw error;
+    } finally {
+      logger.info({
+        command: command.name,
+        transport: 'desktop',
+        outcome,
+        roundTripMs: Number(Math.max(0, performance.now() - startedAt).toFixed(2)),
+      }, 'pc_bridge.command_timing');
+    }
+  }
+}
+
+/**
+ * Picks the transport once per tool call, on the first command, so input validation still runs before the offline refusal and
+ * snapshot ids never cross transports. The Windows app wins when it has declared every capability the tool needs; the PC bridge
+ * is the fallback while it exists.
+ */
+function pcTransport(bridge: PcBridgeConnection, request: FastifyRequest, needs: readonly WindowsPcCapability[]): PcExecutor {
+  let chosen: PcExecutor | undefined;
+  const choose = (): PcExecutor => {
+    const owner = request.server?.ownerObjectId;
+    const channel = request.server?.workspaceCommands?.windowsPc;
+    const session = owner && channel ? channel.find(owner, needs) : undefined;
+    if (owner && channel && session) return new DesktopPcExecutor(channel, owner, session);
+    if (bridge.readStatus().connected) return bridge;
+    throw new ToolRefusal(pcOffline);
+  };
+  return { execute: (command, signal, logger) => (chosen ??= choose()).execute(command, signal, logger) };
+}
+
 export class PcBridgeConnection {
   private socket: WebSocket | undefined;
   private readonly pending = new Map<string, PendingCommand>();
@@ -365,7 +465,7 @@ export class PcBridgeConnection {
   private executeCommand(command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      throw new ToolRefusal('The local PC bridge is offline.');
+      throw new ToolRefusal(pcOffline);
     }
     if (this.controlPaused && controlActions.has(command.name)) {
       throw new ToolRefusal('Jarvis control is paused in the PC bridge. Resume it from the tray menu to act on the PC.');
@@ -380,8 +480,7 @@ export class PcBridgeConnection {
     return new Promise((resolve, reject) => {
       const pending: PendingCommand = {
         command: command.name,
-        keyboard: command.name === 'browser_act' &&
-          (command.arguments.action === 'keys' || command.arguments.action === 'type_focused'),
+        keyboard: isKeyboardCommand(command),
         resolve,
         reject,
         signal,
@@ -429,7 +528,7 @@ export class PcBridgeConnection {
       return;
     }
     if (isRecord(response) && response.type === 'wake_word') {
-      const at = Object.keys(response).length === 2 ? wakeWordTimestamp(response.at) : undefined;
+      const at = Object.keys(response).length === 2 ? wakeTimestamp(response.at) : undefined;
       if (at === undefined) {
         socket.close(1007, 'Invalid bridge event');
         this.detach(socket);
@@ -452,47 +551,7 @@ export class PcBridgeConnection {
       return;
     }
     if (response.type === 'error') {
-      const error = response.error;
-      if (error === 'not_allowed') this.finish(response.id, new ToolRefusal('The PC bridge refused that action.'));
-      else if (error === 'browser_off') this.finish(response.id, new ToolRefusal('Chrome browser automation is off in the PC bridge settings.'));
-      else if (error === 'paused') this.finish(response.id, new ToolRefusal(
-        'Jarvis control is paused in the PC bridge. Resume it from the tray menu to act on the PC.',
-      ));
-      else if (error === 'too_large' && pending.command === 'clipboard_read') this.finish(response.id, new ToolRefusal(
-        'The clipboard text exceeds the 20 KiB limit; no clipboard content was returned.',
-      ));
-      else if (error === 'blocked') this.finish(response.id, new ToolRefusal(
-        pending.command === 'uia_act'
-          ? 'That Windows control is sensitive or unsupported; no action was performed.'
-          : pending.command === 'window_capture' || pending.command === 'click_point' || pending.command === 'scroll_point'
-            ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
-            : pending.keyboard
-              ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
-              : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
-      ));
-      else if (error === 'stale') this.finish(response.id, new ToolRefusal(
-        pending.command.startsWith('uia_') || pending.command === 'click_point' || pending.command === 'scroll_point'
-          ? 'That Windows control is stale. Take a new snapshot before acting.'
-          : 'That browser element is stale. Take a new snapshot before acting.',
-      ));
-      else if (error === 'covered') this.finish(response.id, new ToolRefusal('That browser element is covered by another page element; it was not activated.'));
-      else if (error === 'not_found' && pending.command.startsWith('browser_')) {
-        this.finish(response.id, new ToolRefusal('Chrome or the requested local tab is unavailable.'));
-      }
-      else if (error === 'not_found' && pending.command === 'close_app') {
-        this.finish(response.id, new ToolRefusal('No open window of that app was found; nothing was closed.'));
-      }
-      else if (error === 'not_found' && pending.command === 'open_app') {
-        this.finish(response.id, new ToolRefusal('No installed app matched that name; nothing was launched.'));
-      }
-      else if (error === 'not_found') this.finish(response.id, new ToolRefusal(
-        pending.command === 'window_capture'
-          ? 'The foreground Windows window is unavailable.'
-          : pending.command.startsWith('uia_')
-          ? 'The foreground Windows app or requested control was not found.'
-          : 'The requested app, folder, or window was not found.',
-      ));
-      else this.finish(response.id, new ToolFailure(pcCommandFailed));
+      this.finish(response.id, pcAnswerError(response.error, pending.command, pending.keyboard, false));
       return;
     }
     if (response.type !== 'result' || !validResult(pending.command, response.result)) {
@@ -562,7 +621,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
     tools: [
       {
         name: 'pc_open',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website (target url with the full https address; it always opens in Dan’s Chrome, never Edge), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. Use browser_do for work on a website.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website (target url with the full https address; it always opens in Dan’s real Chrome, never Edge and never the Jarvis panel), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. Use browser_do for work on a website, and for "open the browser and go to <site>" when a follow-up action is expected.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -577,7 +636,8 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           additionalProperties: false,
         },
         sensitive: true,
-        execute: (input, request, signal) => runPcOpen(bridge, input, signal, request.log),
+        execute: (input, request, signal) => runPcOpen(
+          pcTransport(bridge, request, isRecord(input) && input.target === 'url' ? ['chrome'] : ['apps']), input, signal, request.log),
       },
       {
         name: 'pc_close',
@@ -588,7 +648,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           required: ['app'],
           additionalProperties: false,
         },
-        execute: (input, request, signal) => runPcClose(bridge, input, signal, request.log),
+        execute: (input, request, signal) => runPcClose(pcTransport(bridge, request, ['apps']), input, signal, request.log),
       },
       {
         name: 'pc_media',
@@ -600,16 +660,17 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           additionalProperties: false,
         },
         reflexSafe: true,
-        execute: (input, request, signal) => runPcMedia(bridge, input, signal, request.log),
+        execute: (input, request, signal) => runPcMedia(pcTransport(bridge, request, ['media']), input, signal, request.log),
       },
       {
         name: 'pc_active_window',
         description: 'Return the title of the active window on Dan’s PC. Use when Dan asks which window or app is in front on his PC.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         execute: async (_input, request, signal) => {
-          const before = await readWindowsObservation(bridge, 'uia_snapshot', signal, request.log);
-          const result = await bridge.execute({ name: 'active_window', arguments: {} }, signal, request.log);
-          const after = await readWindowsObservation(bridge, 'uia_snapshot', signal, request.log);
+          const pc = pcTransport(bridge, request, ['windows']);
+          const before = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          const result = await pc.execute({ name: 'active_window', arguments: {} }, signal, request.log);
+          const after = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
           if (after.application !== before.application || typeof result.title !== 'string')
             throw new ToolRefusal('The foreground Windows application cannot be verified.');
           return { title: result.title };
@@ -621,14 +682,15 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         sensitive: true,
         execute: async (_input, request, signal) => {
-          const before = await readWindowsObservation(bridge, 'uia_snapshot', signal, request.log);
-          const result = await bridge.execute(
+          const pc = pcTransport(bridge, request, ['windows', 'clipboard']);
+          const before = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
+          const result = await pc.execute(
             { name: 'clipboard_read', arguments: {} },
             signal,
             request.log,
           );
           if (!isClipboardReadResult(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
-          const after = await readWindowsObservation(bridge, 'uia_snapshot', signal, request.log);
+          const after = await readWindowsObservation(pc, 'uia_snapshot', signal, request.log);
           if (after.application !== before.application)
             throw new ToolRefusal('The foreground Windows application changed before clipboard export.');
           const readResult: ClipboardReadResult = { text: redactClipboardSecrets(result.text) };
@@ -649,7 +711,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           if (!isRecord(input) || Object.keys(input).length !== 1 || !isClipboardText(input.text)) {
             throw new ToolRefusal('Provide only clipboard text no larger than 20 KiB.');
           }
-          const result = await bridge.execute(
+          const result = await pcTransport(bridge, request, ['clipboard']).execute(
             { name: 'clipboard_write', arguments: { text: input.text } },
             signal,
             request.log,
@@ -673,7 +735,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
             ? input.offset as number
             : isRecord(input) && Object.keys(input).length === 0 ? undefined : null;
           if (offset === null) throw new ToolRefusal('Provide a valid browser tab page offset.');
-          const result = await bridge.execute({
+          const result = await pcTransport(bridge, request, ['chrome']).execute({
             name: 'browser_tabs', arguments: offset === undefined ? {} : { offset },
           }, signal, request.log);
           if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
@@ -695,8 +757,9 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
               typeof input.tabId !== 'string' || !isTabId(input.tabId)) {
             throw new ToolRefusal('Choose a tab returned by pc_browser_tabs.');
           }
-          await readBrowserTarget(bridge, input.tabId, signal, request.log);
-          const result = await bridge.execute({
+          const pc = pcTransport(bridge, request, ['chrome']);
+          await readBrowserTarget(pc, input.tabId, signal, request.log);
+          const result = await pc.execute({
             name: 'browser_snapshot', arguments: { tabId: input.tabId },
           }, signal, request.log);
           if (!validBrowserSnapshot(result, input.tabId)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
@@ -741,7 +804,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
         },
         sensitive: true,
         execute: (input, request, signal) =>
-          runBrowserAction(bridge, options.runRequested, input, signal, request.log),
+          runBrowserAction(pcTransport(bridge, request, ['chrome']), options.runRequested, input, signal, request.log),
       },
       ...(options.pcActPlanner ? [{
         name: 'pc_act',
@@ -758,12 +821,13 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           const settings = request.server.settingsStore
             ? await readSettings(request.server.settingsStore, await request.server.modelCatalogue.read())
             : defaultSettings;
-          const guarded = guardedPcActBridge(bridge, request.log);
+          const pc = pcTransport(bridge, request, ['windows', 'apps', 'chrome']);
+          const guarded = guardedPcActBridge(pc, request.log);
           return runPcAct(input, request, signal, {
             ...guarded,
             capture: async (commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
-              const result = await bridge.execute({ name: 'window_capture', arguments: {} }, commandSignal, request.log);
+              const result = await pc.execute({ name: 'window_capture', arguments: {} }, commandSignal, request.log);
               try {
                 await guarded.checkWindow(commandSignal, 'uia_snapshot');
                 return result;
@@ -777,8 +841,8 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
             },
             actPoint: async (action, commandSignal) => {
               await guarded.checkWindow(commandSignal, 'uia_snapshot');
-              return bridge.execute(
-              action.action === 'click'
+              return pc.execute(
+                action.action === 'click'
                 ? {
                   name: 'click_point',
                   arguments: {
@@ -822,7 +886,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
         },
         sensitive: true,
         execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) =>
-          runCodexPrompt(bridge, input, request, signal, options),
+          runCodexPrompt(pcTransport(bridge, request, ['windows', 'apps', 'chrome']), input, request, signal, options),
       }] : []),
     ],
     registerRoutes: async (app) => {
@@ -855,7 +919,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
 }
 
 async function runBrowserAction(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   runRequested: PcBridgeModuleOptions['runRequested'],
   input: unknown,
   signal: AbortSignal,
@@ -900,7 +964,7 @@ async function runBrowserAction(
 }
 
 async function readBrowserTarget(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   tabId: string | undefined,
   signal: AbortSignal,
   logger: PcBridgeTimingLogger,
@@ -926,7 +990,7 @@ async function readBrowserTarget(
 }
 
 async function readWindowsObservation(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   source: 'uia_snapshot' | 'window_capture',
   signal: AbortSignal,
   logger: PcBridgeTimingLogger,
@@ -951,7 +1015,7 @@ async function readWindowsObservation(
 }
 
 function guardedPcActBridge(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   logger: PcBridgeTimingLogger,
 ): PcActBridge & {
   checkWindow: (signal: AbortSignal, source?: 'uia_snapshot' | 'window_capture') => Promise<void>;
@@ -985,7 +1049,7 @@ function guardedPcActBridge(
 }
 
 async function executeBrowserAction(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   command: Extract<PcCommand, { name: 'browser_act' }>,
   signal: AbortSignal,
   logger: PcBridgeTimingLogger,
@@ -1128,7 +1192,7 @@ function isTabId(value: string): boolean {
 }
 
 async function runPcOpen(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   input: unknown,
   signal: AbortSignal,
   logger: PcBridgeTimingLogger,
@@ -1178,7 +1242,7 @@ async function runPcOpen(
 }
 
 async function runCodexPrompt(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   input: unknown,
   request: FastifyRequest,
   signal: AbortSignal,
@@ -1241,7 +1305,7 @@ function handleAppOpen(result: Record<string, unknown>): Record<string, unknown>
 }
 
 async function runPcClose(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   input: unknown,
   signal: AbortSignal,
   logger: PcBridgeTimingLogger,
@@ -1254,7 +1318,7 @@ async function runPcClose(
 }
 
 async function runPcMedia(
-  bridge: PcBridgeConnection,
+  bridge: PcExecutor,
   input: unknown,
   signal: AbortSignal,
   logger: PcBridgeTimingLogger,
@@ -1400,12 +1464,6 @@ function validUiAutomationAction(value: Record<string, unknown>): boolean {
 function validBrowserActionResult(value: Record<string, unknown>): boolean {
   return Object.keys(value).length === 2 && value.acted === true &&
   ['click', 'type', 'type_focused', 'keys', 'select', 'scroll', 'wait'].includes(String(value.action));
-}
-
-function wakeWordTimestamp(value: unknown): string | undefined {
-  if (typeof value !== 'string' || !wakeWordTimestampPattern.test(value)) return undefined;
-  const time = Date.parse(value);
-  return Number.isFinite(time) && new Date(time).toISOString() === value ? value : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

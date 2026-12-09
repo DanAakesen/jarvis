@@ -18,6 +18,16 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · PC tools go to the Windows app when it declares them; Chrome is the default for websites
+
+[#2279](https://github.com/DanAakesen/jarvis/issues/2279): the owner decided `pc-bridge/` leaves the repo and the Windows app does everything it does. This change is the backend side and the [contract](windows-pc-contract.md); the app side and the removal ([#2280](https://github.com/DanAakesen/jarvis/issues/2280)) follow.
+
+- **Switch.** The app lists what it serves in the `x-jarvis-windows-capabilities` header of `/now/events` (`apps`, `media`, `clipboard`, `windows`, `chrome`, `wake`). A tool uses the app when it is connected and declared every capability the tool needs (a turn's originating app only), otherwise the bridge as before. Nothing is declared today, so nothing changes until the app ships.
+- **One offline text.** With neither connected every PC tool says "Jarvis is not open on the PC (the desktop app is not connected and the PC bridge is offline)." The second half goes with the bridge in #2280.
+- **Safety unchanged.** The backend still validates every call (Gmail, Edge, URLs, `C:\Repo` paths, keys, typed text, confirmations) on both paths, and the contract lists what the app must also refuse. A paused app refuses control actions and never falls back to the bridge.
+- **Chrome or panel.** `browser_do` gets `where`: `chrome` (default, Dan's real Chrome through the extension) or `panel` (the app's own browser, for a generated view or a page to read). The instructions and tool descriptions say so, which fixes "open the browser and go to google" answered with "I don't have a control for the app's browser" in desktop Chat. `agents/pi/instructions.md` changed outside the KEEP THIS BLOCK text; Foundry owns the live text, so the owner must apply it there.
+- **Wake.** The app reports a wake with `POST /now/windows/wake`; the backend publishes the existing `voice-wake` event. The app pauses its listener from the `jarvis-activity` events it already gets.
+
 ### 2026-12-09 · Routes and place searches work without the iPhone, from Apple Maps on the server
 
 [#2277](https://github.com/DanAakesen/jarvis/issues/2277): with no iPhone open, `apple_maps` refused every lookup, so a Windows request for a drive between two named places added nothing, and wakes could only estimate travel. The owner chose one service for iPhone and desktop, Apple Maps preferred, nothing paid.

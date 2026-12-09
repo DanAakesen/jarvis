@@ -1,4 +1,5 @@
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserRequest } from './windows-browser.js';
+import { WindowsPcChannel, registerWindowsPcRoutes } from './windows-pc.js';
 import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
@@ -182,6 +183,7 @@ export class WorkspaceCommandBroker {
   private readonly locationReplies = new Map<string, (receipt: CurrentLocationReceipt) => void>();
   private snapshotClock = 0;
   readonly windowsBrowser = new WindowsBrowserChannel();
+  readonly windowsPc = new WindowsPcChannel();
 
   requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal) {
     const connection = this.originatingConnection(origin);
@@ -596,6 +598,7 @@ import {registerMapHandoff} from "./map-handoff.js";
 export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
   registerMapHandoff(app);
   registerWindowsBrowserReceipt(app);
+  registerWindowsPcRoutes(app);
   app.post<{ Body: WorkspaceSnapshot & { sessionId: string } }>('/now/workspace/state', {
     schema: {
       body: {

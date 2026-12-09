@@ -20,6 +20,7 @@ Index of the documentation folders. The source of truth for which files matter a
 | [runbook.md](runbook.md) | Production operations: deploy, rollback, incident steps. |
 | [features.md](features.md) | Feature catalogue built into the backend image. Editing it, even in a docs-only change, triggers backend CI and Deploy. |
 | [tool-conformance.md](tool-conformance.md) | Generated catalogue of every Jarvis tool and its first-search result. Regenerate it, never hand-edit. |
+| [windows-pc-contract.md](windows-pc-contract.md) | What the Windows app must implement so the backend can serve the PC tools through it: frames, receipts, limits, refusals, confirmation, wake and build order. |
 | [github-app-manifest.json](github-app-manifest.json) | The GitHub App manifest read by the webhook code and tests. |
 
 ## Folders

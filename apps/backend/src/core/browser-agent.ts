@@ -1,4 +1,5 @@
 import { windowsTurn } from './windows-origin.js';
+import { pcOffline } from './windows-pc.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -179,6 +180,8 @@ export interface BrowserClauseInput {
   readonly url?: string;
   readonly step?: number;
   readonly previousActions?: readonly string[];
+  /** `chrome` (default) is Dan’s real Chrome; `panel` is the Jarvis panel in the Windows app and needs a Windows turn. */
+  readonly where?: 'chrome' | 'panel';
 }
 
 export interface SharedBrowserTaskInput {
@@ -745,8 +748,9 @@ function validateTabs(value: unknown): value is { tabs: BrowserTab[]; nextOffset
       typeof tab.title === 'string' && typeof tab.url === 'string' && typeof tab.focused === 'boolean');
 }
 
-function browserExecutor(request: FastifyRequest): BrowserExecutor {
-  const origin = windowsTurn.getStore();
+function browserExecutor(request: FastifyRequest, where: 'chrome' | 'panel' = 'chrome'): BrowserExecutor {
+  const origin = where === 'panel' ? windowsTurn.getStore() : undefined;
+  if (where === 'panel' && !origin) throw new ToolRefusal('The Jarvis panel is only available from the Windows app.');
   if (origin) {
     const broker = request.server.workspaceCommands;
     const snapshot = async (tabId: string, signal: AbortSignal) => {
@@ -1103,7 +1107,7 @@ export function createBrowserAgent(
     refuseGmailComputerAccess(input.goal, input.url);
     if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
     if (!request.server.workspaceCommands) throw new ToolRefusal('The live workspace is unavailable to show browser progress.');
-    const executor = browserExecutor(request);
+    const executor = browserExecutor(request, input.where);
     const tab = runtime?.tab ?? await chooseTab(executor, input, signal);
     refuseGmailComputerAccess(tab.url, tab.title);
     const step = runtime?.step ?? input.step ?? 1;
@@ -1301,16 +1305,16 @@ export function createBrowserAgent(
     let tab: BrowserTab | undefined;
     const previousActions: string[] = [];
     const recipe: RunRecipe = { initialized: false, key: undefined, drifted: false };
-    let last = { step: 0, action: 'starting', detail: windowsTurn.getStore() ? 'Connecting to the Jarvis browser tab.' : 'Connecting to Dan’s Chrome.' };
+    let last = { step: 0, action: 'starting', detail: input.where === 'panel' ? 'Connecting to the Jarvis browser tab.' : 'Connecting to Dan’s Chrome.' };
     try {
       if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
       if (!request.server.workspaceCommands) throw new ToolRefusal('The live workspace is unavailable to show browser progress.');
       for (let step = 1; step <= stepLimit; step += 1) {
         if (deadline.aborted) throw deadline.reason;
-        if (!tab) tab = await chooseTab(browserExecutor(request), input, deadline);
+        if (!tab) tab = await chooseTab(browserExecutor(request, input.where), input, deadline);
         await publishProgress(request, viewId, { step, action: 'observe', detail: 'Reading the current page.' }, deadline, created);
         const result = await runClause(
-          { goal: input.goal, tabId: tab.id, step, previousActions },
+          { goal: input.goal, tabId: tab.id, step, previousActions, ...(input.where ? { where: input.where } : {}) },
           request,
           deadline,
           vision,
@@ -1391,7 +1395,7 @@ export function createBrowserAgent(
         throw new ToolRefusal('Share the originating Jarvis browser tab with this turn first.');
       }
       request.announceBrowserProgress?.();
-      return windowsTurn.run({ ...origin, grant: grant.grant }, () => runTask({ goal: task.goal, tabId: grant.id }, request, signal, vision));
+      return windowsTurn.run({ ...origin, grant: grant.grant }, () => runTask({ goal: task.goal, tabId: grant.id, where: 'panel' }, request, signal, vision));
     }
     const userTitle = task.tabTitle && userMentionedTabTitle(request, task.tabTitle)
       ? task.tabTitle
@@ -1406,7 +1410,7 @@ export function createBrowserAgent(
     try {
       tab = resolveSharedTab(await browserExecutor(request).listTabs(signal), resolutionInput);
     } catch (error) {
-      if (error instanceof ToolRefusal && error.message === 'The local PC bridge is offline.') {
+      if (error instanceof ToolRefusal && error.message === pcOffline) {
         throw new ToolRefusal('Chrome is offline. I can send the steps instead.');
       }
       throw error;
@@ -1437,13 +1441,14 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
     tools: [
       {
         name: 'browser_do',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Use Jev for website navigation and bounded tasks in Dan’s Chrome, opening requested URLs in a foreground tab. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Use Jev for website navigation and bounded tasks, opening requested URLs in a foreground tab. Default where=chrome acts in Dan’s real Chrome: use it for "open the browser", "go to <site>" and "do this on <site>". Use where=panel only to show a generated view or a page Dan wants read in the Jarvis panel of the Windows app. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
         inputSchema: {
           type: 'object',
           properties: {
             goal: { type: 'string', minLength: 1, maxLength: maxGoalLength },
             url: { type: 'string', minLength: 1, maxLength: 2_048 },
             tabId: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' },
+            where: { type: 'string', enum: ['chrome', 'panel'] },
           },
           required: ['goal'],
           additionalProperties: false,
@@ -1453,8 +1458,9 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         execute: async (input, request, signal) => {
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.url !== undefined && typeof input.url !== 'string') ||
-              (input.tabId !== undefined && typeof input.tabId !== 'string')) {
-            throw new ToolRefusal('Provide a browser goal and, optionally, one URL or tab.');
+              (input.tabId !== undefined && typeof input.tabId !== 'string') ||
+              (input.where !== undefined && input.where !== 'chrome' && input.where !== 'panel')) {
+            throw new ToolRefusal('Provide a browser goal and, optionally, one URL, tab, or where (chrome or panel).');
           }
           refuseGmailComputerAccess(input.goal, input.url, input.tabTitle);
           const vision = await visionSettings(request);
@@ -1471,6 +1477,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             goal: input.goal,
             ...(input.url === undefined ? {} : { url: input.url }),
             ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
+            ...(input.where === undefined ? {} : { where: input.where }),
           }, request, signal, vision);
         },
       },

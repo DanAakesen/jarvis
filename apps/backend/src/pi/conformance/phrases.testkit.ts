@@ -202,6 +202,8 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'pc', en: 'click the search button in chrome', da: 'klik på knappen i chrome', tools: ['pc_browser_act'] },
   { intent: 'pc', en: 'open dmi.dk', da: 'åbn dmi.dk', tools: ['pc_open'] },
   { intent: 'pc', en: 'go to dmi.dk and check the forecast', da: 'gå til dmi.dk og tjek vejrudsigten', tools: ['browser_do'] },
+  { intent: 'pc', en: 'open the browser and go to google', da: 'åbn browseren og gå til google', tools: ['browser_do', 'pc_open'] },
+  { intent: 'pc', en: 'go to google and search for cheap flights to Rome', da: 'gå til google og søg efter billige flybilletter til Rom', tools: ['browser_do'] },
   { intent: 'pc', en: 'click the button on the page I am sharing', da: 'klik på knappen på siden jeg deler', tools: ['browser_do_shared'] },
   { intent: 'vision', en: 'tell me when someone is at the door', da: 'beskriv hvad du ser hele tiden', tools: ['watch_for'] },
   { intent: 'vision', en: 'stop looking through the camera', da: 'du kan stoppe med at kigge', tools: ['stop_watching_for'] },

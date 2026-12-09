@@ -1,4 +1,5 @@
 import { isWindowsClientId } from './windows-origin.js';
+import { parseWindowsPcCapabilities, windowsCapabilitiesHeader } from './windows-pc.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -348,7 +349,15 @@ export function registerNowRoutes(app: FastifyInstance) {
         response.write(`event: ${event}\ndata: ${JSON.stringify(frame)}\n\n`);
         return true;
       }) : undefined;
-    closeWorkspace = () => { detachBrowser?.(); workspaceConnection.close(); };
+    // An app that does not declare capabilities serves no PC command; the PC bridge keeps serving them.
+    const pcCapabilities = windows ? parseWindowsPcCapabilities(request.headers[windowsCapabilitiesHeader]) : [];
+    const detachPc = pcCapabilities.length ?
+      app.workspaceCommands.windowsPc.connect(principal.objectId, workspaceConnection.sessionId, windowsClientId as string, pcCapabilities, frame => {
+        if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
+        response.write(`event: ${'cancel' in frame ? 'windows-pc-cancel' : 'windows-pc'}\ndata: ${JSON.stringify(frame)}\n\n`);
+        return true;
+      }) : undefined;
+    closeWorkspace = () => { detachBrowser?.(); detachPc?.(); workspaceConnection.close(); };
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready = {
       sessionId: workspaceConnection.sessionId,

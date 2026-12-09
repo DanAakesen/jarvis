@@ -25,6 +25,7 @@ These files describe the project **as it is now**, not its history (Git and `doc
 | `docs/reference/logs.md` | Diagnostic sources, safe fields, access and coverage limits. |
 | `docs/features.md` | The feature catalogue built into the backend image. Editing it, even in a docs-only change, triggers backend CI and Deploy. |
 | `docs/tool-conformance.md` | Generated catalogue of every Jarvis tool and its first-search result. Regenerate it, never hand-edit. |
+| `docs/windows-pc-contract.md` | The contract the Windows app implements to serve the PC tools (`pc_*`, `browser_do`, `codex_prompt`) and report the wake word: command frames, receipts, limits, refusals, confirmation and build order. The code in `apps/backend/src/core/windows-pc.ts` and `apps/backend/src/pc-bridge/` wins over it. |
 
 ## Other documents
 

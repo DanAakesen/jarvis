@@ -1,7 +1,8 @@
 import type { FastifyRequest } from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createBrowserAgent, createJevBrowserPlanner, type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel } from './browser-agent.js';
 import { ToolRefusal } from './tool-registry.js';
+import { windowsTurn } from './windows-origin.js';
 
 const live = () => new AbortController().signal;
 const snapshot = { tabId: 'tab_1', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f', title: 'Wikipedia', url: 'https://en.wikipedia.org/', elements: [] } as BrowserSnapshot;
@@ -55,5 +56,43 @@ describe('a browser task that cannot start says why and what to do', () => {
     expect(error.message).toBe(
       'Chrome has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
     );
+  });
+});
+
+describe('Chrome or the Jarvis panel from the Windows app', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const idle: BrowserJevPlanner = { decide: async () => null };
+  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => false };
+  const origin = { clientId: '99999999-2222-4333-8444-555555555555', ownerId: owner, surface: 'desktop' as const };
+  const input = { goal: 'Search for cats', url: 'https://www.google.com/' };
+
+  function setup() {
+    const pcOpen = vi.fn(async () => ({ opened: true, note: 'Opened in Chrome directly because the Jarvis Chrome extension isn\'t connected.' }));
+    const requestWindowsBrowser = vi.fn(async () => { throw new ToolRefusal('stop'); });
+    const request = {
+      log: { info: () => undefined }, agentPrincipal: null, principal: { objectId: owner },
+      server: { ownerObjectId: owner, workspaceCommands: { requestWindowsBrowser }, jarvisTools: { get: () => ({ execute: pcOpen }) } },
+    } as unknown as FastifyRequest;
+    return { pcOpen, requestWindowsBrowser, run: (where?: 'chrome' | 'panel') =>
+      windowsTurn.run(origin, () => createBrowserAgent(idle, text).runTask({ ...input, ...(where ? { where } : {}) }, request, live())) };
+  }
+
+  it('opens a site in the real Chrome by default, never in the panel', async () => {
+    const { pcOpen, requestWindowsBrowser, run } = setup();
+    await refusal(run());
+    expect(pcOpen).toHaveBeenCalledOnce();
+    expect(requestWindowsBrowser).not.toHaveBeenCalled();
+  });
+
+  it('uses the panel only when asked, and only from the Windows app', async () => {
+    const { pcOpen, requestWindowsBrowser, run } = setup();
+    await refusal(run('panel'));
+    expect(requestWindowsBrowser).toHaveBeenCalledOnce();
+    expect(pcOpen).not.toHaveBeenCalled();
+
+    const request = { log: { info: () => undefined }, agentPrincipal: null, principal: { objectId: owner },
+      server: { ownerObjectId: owner, workspaceCommands: {} } } as unknown as FastifyRequest;
+    const error = await refusal(createBrowserAgent(idle, text).runTask({ ...input, where: 'panel' }, request, live()));
+    expect(error.message).toMatch(/only available from the Windows app/u);
   });
 });
