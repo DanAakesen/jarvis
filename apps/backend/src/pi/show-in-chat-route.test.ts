@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
+import { bindWindowsTurn, releaseWindowsTurn } from '../core/windows-origin.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
@@ -241,6 +242,39 @@ describe('Apple Maps through the shared PI door', () => {
     const here = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office' } });
     expect(here).toMatchObject({ outcome: 'refused', result: { refused: deviceOnlyRefusal } });
     expect(server.search).not.toHaveBeenCalled();
+  });
+
+  it('keeps the iPhone and its map card for a Chat turn without a Windows origin; a Windows turn uses the server', async () => {
+    const server = { route: vi.fn<AppleMapsServer['route']>().mockResolvedValue({ route, mapsUrl }), search: vi.fn<AppleMapsServer['search']>() };
+    const { app, registry, tool } = setup('chat', server);
+    const owner = config.auth.ownerObjectId;
+    const commands: Json[] = [];
+    const post = (url: string, payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
+    });
+    const phone = app.workspaceCommands.connect(owner, (event, data) => {
+      if (!isNowSseEvent({ event, data }) || event !== 'workspace-command') return true;
+      commands.push(data.command);
+      queueMicrotask(() => { void post('/now/workspace/commands/' + data.command.commandId + '/ack', { sessionId: phone.sessionId, applied: true, mapReceipt: { matches: 1 } }); });
+      return true;
+    });
+    await post('/now/workspace/state', { sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } });
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
+    const lookup = { query: 'Invented Office', origin: 'Invented Hotel' };
+
+    const fromPhone = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
+    expect(fromPhone).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 1, cardDisplay: 'attached' } });
+    expect(commands[0]).toMatchObject({ ...lookup, operation: 'apple-maps', target: 'phone' });
+    expect(app.chatBlocks.take('7')).toMatchObject([{ type: 'view', data: { view: { renderer: 'map' } } }]);
+    expect(server.route).not.toHaveBeenCalled();
+
+    bindWindowsTurn('42', { clientId: '00000000-0000-4000-8000-000000000001', ownerId: owner, surface: 'desktop' });
+    try {
+      const fromWindows = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
+      expect(fromWindows).toMatchObject({ outcome: 'ok', result: { source: 'server', route, mapsUrl } });
+    } finally { releaseWindowsTurn('42'); }
+    expect(commands).toHaveLength(1);
   });
 
   it("keeps today's iPhone-only refusal when no Apple Maps key is configured", async () => {

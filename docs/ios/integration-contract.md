@@ -79,9 +79,11 @@ The `apple_maps` tool can answer some lookups on the backend with the Apple Maps
 
 | Request | Path |
 | --- | --- |
-| Route with `origin` (no `searchOnly`, `nearby` or `nearest`) | Server. In a Voice turn with an Apple Maps iPhone connected, the iPhone, which shows the map and speaks the result. |
-| `searchOnly` with no `origin` | Server, with the same Voice exception. |
+| Route with `origin` (no `searchOnly`, `nearby` or `nearest`), or `searchOnly` with no `origin`, while an Apple Maps iPhone is connected | iPhone, as before, in a Voice turn (map on the phone, spoken result) and in a Chat turn without a Windows origin (the iPhone's map card). Server in a Chat turn with a Windows origin and in a background wake. |
+| The same requests with no Apple Maps iPhone connected | Server, in every turn kind. |
 | Route with no `origin` (current location), `nearby`, `nearest`, `searchOnly` with `origin`, or a `{lookupId, ordinal}` choice | iPhone. With the key and no Apple Maps iPhone connected, refused with the device-only text below. |
+
+Known limit: a Chat turn carries no client marker; only the Windows app sends a `windowsOrigin`. So a Chat turn from another client (the web client, or a Windows turn sent without an origin) while the iPhone app is connected also takes the iPhone path. The exact fix needs an iPhone app change: the iPhone sends its workspace `sessionId` (or a client marker) with its Chat turn, the backend keeps it per message as it does `windowsOrigin`, and the iPhone path is kept only when that same connected iPhone sent the turn.
 
 **Result object.** This is what PI receives from `call_tool`, together with `outcome` and the confirmation line below. It is not stored as such: `apple_maps` is a sensitive tool, so a Chat or Voice turn's tool-call record keeps `{redacted: true}` for its arguments and result, and a background wake writes no tool-call record. What stays is PI's reply text in the conversation history, with whatever distance, duration, address and link PI writes there; and when PI writes no reply after a successful lookup, the confirmation line can be saved as the turn's failure message. Clients never receive the object: there is no new SSE event or field, no generated view and no map card. The desktop sees PI's reply text, which carries `mapsUrl` as an ordinary Markdown link, plus the existing `jarvis-activity` events `tool-call-started` and `tool-call-finished` (`toolName: "apple_maps"`, `outcome` `ok`, `refused` or `error`).
 

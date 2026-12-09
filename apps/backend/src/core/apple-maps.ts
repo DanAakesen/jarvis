@@ -6,6 +6,7 @@ import type { FastifyRequest } from 'fastify';
 import { finalizeChatBlock, VoiceWindowArchiveFailure } from './chat-blocks.js';
 import { appleMapsMatchSummary } from './tool-calls.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { windowsTurn } from './windows-origin.js';
 import type { AppleMapsReceipt } from './workspace-commands.js';
 
 interface MapPresentation {
@@ -88,8 +89,11 @@ export const appleMapsTool: JarvisTool = {
     const owner = request.server.ownerObjectId;
     if (request.server.appleMapsServer && 'query' in input) {
       const iphone = request.server.workspaceCommands.hasAppleMapsPhone(owner);
-      // A Voice turn keeps the iPhone, which shows the map and speaks the result; Chat and background wakes use the server.
-      if (!needsIphone(input) && !(voice && iphone)) return serverLookup(input, request, signal);
+      // With an Apple Maps iPhone connected, Voice keeps it (map on the phone, spoken result), and so does a Chat turn without a
+      // Windows origin, so the iPhone's map card stays. Chat turns carry no client marker, so a web Chat turn takes this path too.
+      // Windows turns and background wakes use the server.
+      const keepIphone = iphone && request.jarvisPi !== 'wake' && (voice || windowsTurn.getStore() === undefined);
+      if (!needsIphone(input) && !keepIphone) return serverLookup(input, request, signal);
       if (!iphone) throw new ToolRefusal(deviceOnlyRefusal);
     }
     const { lookupId, ...receipt } = await request.server.workspaceCommands.appleMaps(owner, input, voice, signal);
