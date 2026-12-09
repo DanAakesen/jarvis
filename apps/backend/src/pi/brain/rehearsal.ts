@@ -53,7 +53,7 @@ export interface RehearsalOptions {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs'>;
   /** Read-only: a missing policy is not stored. */
   readonly policies: Pick<PriorityPolicyStore, 'current' | 'at'>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
   /** The production turn count, spacing and recovery figures as of `at` (read-only). */
   readonly slotStatus: (at: Date) => Promise<PiBackgroundSlotStatus>;
   /** How earlier events of each class ended in production (read-only). */

@@ -4,7 +4,7 @@ import type { InboxIndex } from '../../inbox/item-index.js';
 import type { PiProactiveEvidence } from '../store.js';
 import type { ProactiveSource, SourceContext } from '../../proactive/types.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
-import { readComingUpCalendar, readComingUpMail } from './coming-up.js';
+import { readComingUp } from './coming-up.js';
 
 type Vault = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
 /** The wake carries the start of p0.md; PI reads the rest with vault_read when a connection may be there. */
@@ -32,9 +32,10 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
           (recordPriority ? '\nPriority evidence for message_dan: ' + JSON.stringify(evidence) : '');
       } catch { return 'Current vault priorities unavailable.'; }
     })(),
-    // The whole-days calendar replaces the calendar sample, and the mail section follows it.
-    google && allowed.calendar ? readComingUpCalendar(google, context.now, context.signal) : '',
-    google && allowed.mail ? readComingUpMail(google, context.now, context.signal) : '',
+    // The whole-days calendar replaces the calendar sample; the mail section and the comparison follow it.
+    google && (allowed.calendar || allowed.mail)
+      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }).then(parts => parts.join('\n'))
+      : '',
     ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'location', 'notes', 'todos'].includes(s.id) &&
       !(google && s.id === 'calendar')).map(async source => {
       const taskGuidance = source.id === 'todos' ? taskFollowUpGuidance : '';

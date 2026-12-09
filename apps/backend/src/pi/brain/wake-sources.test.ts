@@ -6,7 +6,8 @@ import { contextOnlyReason } from '../../proactive/events/types.js';
 import { createTodosSource } from '../../proactive/sources/todos.js';
 import type { SourceContext } from '../../proactive/types.js';
 import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
-import { comingUpMailQuery, dateForms } from './coming-up.js';
+import { comingUpMailQueries, dateForms, shortDateForms } from './coming-up.js';
+import { copenhagenDateStart } from '../../proactive/time.js';
 import { mailCalendarCheck } from './wake.js';
 
 function context(): SourceContext {
@@ -149,47 +150,73 @@ describe('sources on an admitted review', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it('carries the whole-days calendar and the mail that mentions those days, however old, in every wake', async () => {
+    // Forms with the year or the month's name, a Danish-only month, an English ordinal with "of", and a range by proximity.
+    expect(dateForms('2026-05-10')).toEqual(expect.arrayContaining(['2026-05-10', '10.5.2026', '10.05.26', '5/10/2026', '10 maj', 'may 10', '10th of may']));
+    expect(shortDateForms('2026-05-10')).toEqual(['10.5', '10/5', '10.05', '10/05']);
+    const october = comingUpMailQueries('2026-10-03');
+    expect(october.named.slice(1).map((query) => query.split(' -category')[0])).toEqual(
+      ['3 AROUND 3 oktober', '3 AROUND 3 october', '3 AROUND 3 okt', '3 AROUND 3 oct']);
+    expect(october.named[0]).toMatch(/^\{"2026-10-03" .*"3 oktober" .*"3rd of oct"\} -category:promotions -category:social newer_than:1y before:\d+$/u);
+    expect(october.short).toMatch(/^\{"3\.10" "3\/10" "03\.10" "03\/10"\} /u);
+
     // 09:00Z on 27 November is 10:00 in Copenhagen: the days are 27, 28 and 29 November.
-    expect(dateForms('2026-11-28')).toEqual(expect.arrayContaining([
-      '2026-11-28', '28.11.2026', '28/11/2026', '28.11.26', '28/11', '11/28/2026', '28 november', 'nov 28', '28th november', 'november 28th',
-    ]));
-    expect(comingUpMailQuery('2026-11-28')).toMatch(/^\{"2026-11-28" .*"nov 28th"\} -category:promotions -category:social before:1795820400$/u);
+    const days = ['2026-11-27', '2026-11-28', '2026-11-29'];
     const lists: string[] = [];
-    const byDay: Record<string, { id: string; threadId: string }[]> = {
-      '2026-11-27': [{ id: 'm1', threadId: 't1' }, { id: 'm2', threadId: 't2' }],
-      '2026-11-28': [{ id: 'm3', threadId: 't1' }, { id: 'm4', threadId: 't3' }],
-      '2026-11-29': [{ id: 'm5', threadId: 't4' }],
+    const found: Record<string, { id: string; threadId: string }[]> = {
+      'named 2026-11-27': [{ id: 'm1', threadId: 't1' }, { id: 'm2', threadId: 't2' }],
+      'named 2026-11-28': [{ id: 'm3', threadId: 't1' }],
+      // A range such as "28-30 Nov" is found only by proximity.
+      'near 2026-11-28': [{ id: 'm4', threadId: 't3' }],
+      'named 2026-11-29': [{ id: 'm5', threadId: 't4' }],
+      'short 2026-11-27': [{ id: 'm7', threadId: 't6' }],
+      'short 2026-11-29': [{ id: 'm6', threadId: 't5' }],
     };
-    const message = (id: string) => ({
-      id, internalDate: String(Date.UTC(2026, 9, 30)), snippet: id === 'm5' ? 'Your one-time password is 123456' : `Invented stay ${id} &amp; check-in from 15:00`,
-      payload: { headers: [{ name: 'From', value: 'Invented Stays <stays@example.test>' }, { name: 'Subject', value: `Confirmation ${id}` }] },
-    });
+    const message = (id: string) => {
+      if (id === 'm7') throw new GoogleApiError('not-found', 404);
+      return {
+        id, internalDate: String(Date.UTC(2026, 9, 30)), snippet: id === 'm5' ? 'Your one-time password is 123456' : `Invented stay ${id} &amp; check-in from 15:00`,
+        payload: { headers: [{ name: 'From', value: 'Invented Stays <stays@example.test>' }, { name: 'Subject', value: `Confirmation ${id}` }] },
+      };
+    };
     const google = (failMail = false): GoogleApiClient => ({
       async request(api, path) {
-        if (api === 'calendar') return { items: [{ id: 'e1', summary: 'Invented dentist', start: { dateTime: '2026-11-29T08:00:00Z' }, end: { dateTime: '2026-11-29T09:00:00Z' } }] };
+        if (api === 'calendar') {
+          // An all-day stay is free by default in Google Calendar; it must still count.
+          return { items: [{ id: 'e1', summary: 'Invented stay', transparency: 'transparent', start: { date: '2026-11-29' }, end: { date: '2026-11-30' } }] };
+        }
         if (failMail) throw new GoogleApiError('forbidden', 403);
         const url = new URL(path, 'https://gmail.test');
-        if (url.pathname === '/users/me/messages') {
-          const q = url.searchParams.get('q')!;
-          lists.push(q);
-          return { messages: byDay[Object.keys(byDay).find((key) => q.includes(`"${key}"`))!] };
-        }
-        return message(url.pathname.split('/').at(-1)!);
+        if (url.pathname !== '/users/me/messages') return message(url.pathname.split('/').at(-1)!);
+        const q = url.searchParams.get('q')!;
+        lists.push(q);
+        const key = days.find((day) => q.includes(`before:${Math.floor(copenhagenDateStart(day).getTime() / 1_000)}`))!;
+        const kind = q.includes(' AROUND ') ? 'near' : q.startsWith(`{"${key}"`) ? 'named' : 'short';
+        return { messages: found[`${kind} ${key}`] ?? [] };
       },
     });
     const ctx = context();
-    const sections = await readWakeSources([], ctx, undefined, undefined, google());
-    expect(lists).toHaveLength(3);
-    expect(sections[0]).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data\): .*Invented dentist/u);
-    const mail = sections[1]!;
-    const rows = JSON.parse(/: (\[.*\])$/mu.exec(mail)![1]!) as { threadId: string; mentions: string; snippet: string; from: string }[];
-    // In turn from each day, one row per thread; the row whose text carries a credential (t4) is left out.
-    expect(rows.map(({ threadId, mentions }) => [threadId, mentions])).toEqual([['t1', '2026-11-27'], ['t2', '2026-11-27'], ['t3', '2026-11-28']]);
+    const [section] = await readWakeSources([], ctx, undefined, undefined, google());
+    // Per day one phrase search and one proximity search per month name (november, nov), then the short forms to fill.
+    expect(lists).toHaveLength(12);
+    const [calendar, mail, check] = section!.split('\n');
+    expect(calendar).toMatch(/^Calendar for 2026-11-27, 2026-11-28, 2026-11-29 \(whole days, source data\): .*Invented stay/u);
+    const rows = JSON.parse(/: (\[.*\])/u.exec(mail!)![1]!) as { threadId: string; mentions: string; snippet: string; from: string; matchedBy?: string }[];
+    // In turn from each day, named forms first and the short ones after; one row per thread; t4 carries a credential, t6 was deleted.
+    expect(rows.map(({ threadId, mentions, matchedBy }) => [threadId, mentions, matchedBy ?? 'named'])).toEqual([
+      ['t1', '2026-11-27', 'named'], ['t2', '2026-11-27', 'named'], ['t3', '2026-11-28', 'named'], ['t5', '2026-11-29', 'short numeric date'],
+    ]);
     expect(rows[0]).toMatchObject({ from: 'Invented Stays', snippet: 'Invented stay m1 & check-in from 15:00' });
-    expect(mail.endsWith(mailCalendarCheck)).toBe(true);
-    // A failed search says so; with the mail switch off Gmail is not asked at all.
-    expect((await readWakeSources([], ctx, undefined, undefined, google(true)))[1])
-      .toBe('Coming up in mail is unavailable (not_authorised); this wake cannot compare mail with the calendar.');
+    expect(mail).toContain('1 matching message could not be read. 1 matching message is left out because it carries a credential marker.');
+    expect(check).toBe(mailCalendarCheck);
+
+    // A failed search says so and asks for no comparison; without the calendar the comparison is said to be impossible.
+    expect((await readWakeSources([], ctx, undefined, undefined, google(true)))[0])
+      .toContain('Coming up in mail is unavailable (not_authorised); this wake cannot compare mail with the calendar.');
+    ctx.settings.sources.calendar = false;
+    const noCalendar = (await readWakeSources([], ctx, undefined, undefined, google())).join('\n');
+    expect(noCalendar).toContain('The comparison with the calendar could not be made (the Calendar source is off)');
+    expect(noCalendar).not.toContain(mailCalendarCheck);
+    // With the mail switch off as well, Gmail is not asked at all.
     ctx.settings.sources.mail = false;
     lists.length = 0;
     expect((await readWakeSources([], ctx, undefined, undefined, google())).join(' ')).not.toContain('Coming up in mail');

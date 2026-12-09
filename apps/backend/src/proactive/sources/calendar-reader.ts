@@ -43,9 +43,9 @@ function eventInstant(value: unknown): { date: Date; allDay: boolean } | undefin
   return Number.isFinite(date.getTime()) ? { date, allDay: false } : undefined;
 }
 
-function normalizeEvent(value: unknown): CalendarEvent | undefined {
+function normalizeEvent(value: unknown, includeFree = false): CalendarEvent | undefined {
   const event = record(value);
-  if (!event || event.status === 'cancelled' || event.transparency === 'transparent') return undefined;
+  if (!event || event.status === 'cancelled' || (event.transparency === 'transparent' && !includeFree)) return undefined;
   const attendees = Array.isArray(event.attendees) ? event.attendees : [];
   if (attendees.some((attendee) => {
     const item = record(attendee);
@@ -73,7 +73,11 @@ function normalizeEvent(value: unknown): CalendarEvent | undefined {
 
 export async function readCalendarEvents(
   google: GoogleApiClient,
-  { from, to, signal }: { from: Date; to: Date; signal: AbortSignal },
+  { from, to, signal, includeFree = false }: {
+    from: Date; to: Date; signal: AbortSignal;
+    /** Keep events marked free, such as an all-day stay (Google's default for all-day events). */
+    includeFree?: boolean;
+  },
 ): Promise<CalendarEvent[]> {
   if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to) {
     throw new RangeError('Invalid calendar range');
@@ -89,7 +93,7 @@ export async function readCalendarEvents(
     const items = Array.isArray(payload.items) ? payload.items.slice(0, remaining) : [];
     remaining -= items.length;
     for (const item of items) {
-      const event = normalizeEvent(item);
+      const event = normalizeEvent(item, includeFree);
       if (event && event.startsAt < to && event.endsAt > from) events.push(event);
     }
     pageToken = typeof payload.nextPageToken === 'string' && payload.nextPageToken
