@@ -116,4 +116,5 @@ Apply these requirements when a session is explicitly invoked as Orchestrator, a
 
 - .agents/skills/engineering/SKILL.md (load only when its workflow fits the task)
 - .agents/skills/product-ui/SKILL.md (load only when its workflow fits the task)
+- .agents/skills/jarvis-design/SKILL.md (load before building, changing or reviewing any screen in apps/windows, apps/ios or the Watch targets; it replaces docs/ui/style-guide.md and the look in the product-ui skill where they differ)
 - .agents/skills/orchestrator/SKILL.md (load only when explicitly acting as orchestrator)
