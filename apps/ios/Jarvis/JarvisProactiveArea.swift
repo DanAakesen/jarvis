@@ -841,8 +841,8 @@ struct JarvisProactiveArea: View {
 
     private var runsCard: some View {
         JarvisInsightsDisclosure(title: text(.proactiveRecentChecks)) {
-            if let runsFailure {
-                JarvisInsightsStateView(kind: .failure(runsFailure), language: language, identifier: "proactive.runs.error") {
+            if let failure = runsFailure {
+                JarvisInsightsStateView(kind: .failure(failure), language: language, identifier: "proactive.runs.error") {
                     runsFailure = nil
                     Task { if let client { await loadRuns(client, force: true) } }
                 }
