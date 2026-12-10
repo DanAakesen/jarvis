@@ -1190,3 +1190,17 @@ Live video (`ScreenPhoneLiveVideo`):
 This replaces what `ScreenVoicePhone` says about video ("a window like any other; in view, Close reads Stop camera"): video is a floating preview, not one of the windows. The preview sits in the top right against the rule "nothing to press at the top", on Dan's instruction.
 
 Approved as drawn without a separate answer: the Light button, and that the small preview can be dragged aside when it covers a corner of a window. Other guesses are listed at the end of each card's README.
+
+## Composer lights, ring buttons, live icons and the voice bar in the composer's place (2026-12-10)
+
+Decided by Dan for all platforms (#2343, and the iPhone side of #2335), first built in the Windows app and then written back here. It replaces "Composer light and waiting text shimmer" above for the composer light only; the text shimmer stays.
+
+- **Two lights on the composer's border,** in the theme's accent and second accent. Idle: opposite each other, a 20 s lap, half strength. Focused or typing: the accent on the bottom edge under the caret, the second accent on the top edge above it; longer as typing gets faster, a ripple per key, back to the left on a new line. Working: both lap in 3.6 s, drifting apart and together. Where they overlap, a pale tint of the accent (ink 34 % into the accent, 26 % in light themes), not white. Send: a short burst and ripples.
+- **The trailing button is always a ring with no fill.** Voice and Send wear the accent; Voice keeps the platform's own voice icon with a small idle animation on its bars. Stop is a red ring with an ink square; the red is fixed in every theme.
+- **Reduce Motion:** no travelling lights; the focused composer gets a plain focus-coloured border.
+- **iPhone:** the idle lap runs only on screen and stops under Low Power Mode, like Reduce Motion; typing, working and send feedback stay. Home's composer is the same component as Chat's.
+- **Status icons loop instead of pulsing:** Replying or Speaking a five-bar meter, Thinking a dot with two dots in orbit, Listening rings going out, Connecting an arc that grows and shrinks. The Working wrench stays as it is.
+- **Apple Watch:** the idle and working laps and the ring buttons, with no caret mode.
+- **A minimised voice call replaces the composer** on Home and in Chat (#2335). The bar shows the state, the timer, the caption line, Mute and End; the composer is hidden for the call and comes back when it ends. No typing during a call and no keyboard button on the bar (Dan, 10 Dec). This replaces "a bar above the composer" and "the composer still works while voice is on" in `ScreenPhoneChatExtras`.
+
+Changed in this skill: `Composer` (a working preview of the lights), `bundle.css` (the lights, the ring, the live icons, the voice bar in the composer's place), the composer markup in every card that shows it, the state line of the voice cards, both motion files, and the cards' READMEs. Pictures not redrawn are marked in `index.md`.

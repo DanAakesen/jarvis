@@ -24,7 +24,7 @@ The bottom navigation holds Home, Chat, up to two pinned pages and More (`Jarvis
 
 Around the destinations: the opening screen (`JarvisOpeningView`, startup only), the lock and sign-in gate (`JarvisGateRootView`), search results (`JarvisSearchResults`: recent searches, All, Notes and Tasks filters, matches grouped by kind with the best match lowest, an Ask Jarvis row that opens Chat, and a result opened in place; events, chat and health are not searched yet), approval notifications and the shared task row (`JarvisTaskListRow`, used in Notes).
 
-Generated windows expand full-screen from the transcript and reopen the saved revision. Saved images reopen with a fresh authenticated link. Home and Chat share `JarvisComposerBar`; submitted photos appear immediately and remain retryable after upload failure.
+Generated windows expand full-screen from the transcript and reopen the saved revision. Saved images reopen with a fresh authenticated link. Home and Chat share `JarvisComposerBar`: the border lights (`JarvisComposerLights`, geometry in JarvisCore `ComposerLights`), the ring trailing button (`JarvisComposerTrailingButton`: Voice, Send, Stop) and, during a minimised call, the voice bar in the composer's place. Status in progress uses `JarvisLiveIcon`. Submitted photos appear immediately and remain retryable after upload failure.
 
 ## Apple Watch
 

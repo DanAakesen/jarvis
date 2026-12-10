@@ -99,6 +99,23 @@ p { margin: 0; }
 .jv-status--positive { --c: var(--positive); } .jv-status--caution { --c: var(--caution); } .jv-status--critical { --c: var(--critical); } .jv-status--accent { --c: var(--accent-ink); } .jv-status--idle { color: var(--ink-muted); }
 .jv-status--live .jv-i { animation: jv-pulse calc(1.4s / max(var(--jv-motion), .01)) ease-in-out infinite; }
 @keyframes jv-pulse { 50% { opacity: .35; } }
+/* Live icons (Dan, 10 Dec: "loop rather than pulse"): each status in progress has its own loop instead of one icon fading in and out.
+   Replying or Speaking: a five-bar level meter. Thinking: a dot with two dots in orbit. Listening: rings going out. Connecting: an arc that grows and shrinks.
+   16 by 16, the accent colour. With motion off each rests as a plain icon. The Working wrench is not a live icon and stays as it is. */
+.jv-live { flex: none; width: 16px; height: 16px; color: var(--accent); overflow: visible; }
+.jv-live * { transform-box: view-box; transform-origin: 8px 8px; }
+.jv-live--wave rect { transform-box: fill-box; transform-origin: center; animation: jv-live-bar calc(var(--t) / max(var(--jv-motion), .01)) ease-in-out infinite; animation-delay: var(--dl); }
+@keyframes jv-live-bar { 0%, 100% { transform: scaleY(.38); } 28% { transform: scaleY(1); } 52% { transform: scaleY(.55); } 76% { transform: scaleY(.9); } }
+.jv-live__core { animation: jv-live-core calc(1.6s / max(var(--jv-motion), .01)) ease-in-out infinite; }
+.jv-live__near { animation: jv-live-turn calc(1.6s / max(var(--jv-motion), .01)) cubic-bezier(.6, .1, .4, .9) infinite; }
+.jv-live__far { opacity: .7; animation: jv-live-turn calc(2.6s / max(var(--jv-motion), .01)) linear infinite reverse; }
+@keyframes jv-live-core { 50% { transform: scale(.6); } } @keyframes jv-live-turn { to { transform: rotate(360deg); } }
+.jv-live__ring { fill: none; stroke: currentColor; stroke-width: 1.3; opacity: 0; animation: jv-live-ring calc(1.8s / max(var(--jv-motion), .01)) ease-out infinite; } .jv-live__ring + .jv-live__ring { animation-delay: calc(-.9s / max(var(--jv-motion), .01)); }
+@keyframes jv-live-ring { from { transform: scale(.28); opacity: .95; } to { transform: scale(1); opacity: 0; } }
+.jv-live__track, .jv-live__arc { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; } .jv-live__track { opacity: .22; }
+.jv-live__arc { stroke-dasharray: 22 78; animation: jv-live-turn calc(1.1s / max(var(--jv-motion), .01)) linear infinite, jv-live-arc calc(1.7s / max(var(--jv-motion), .01)) ease-in-out infinite; }
+@keyframes jv-live-arc { 0%, 100% { stroke-dasharray: 8 92; } 50% { stroke-dasharray: 62 38; } }
+@media (prefers-reduced-motion: reduce) { .jv-live * { animation: none !important; opacity: 1; } .jv-live__ring { opacity: .45; } }
 .jv-delta { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; font-weight: 500; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .jv-delta.is-up::before { content: "▲"; font-size: 8px; } .jv-delta.is-down::before { content: "▼"; font-size: 8px; }
 .jv-delta.is-good { color: var(--positive); } .jv-delta.is-bad { color: var(--critical); }
@@ -125,6 +142,8 @@ p { margin: 0; }
 /* Composer */
 .jv-composer { display: flex; align-items: center; gap: var(--space-1); min-height: 44px; padding: 5px 5px 5px var(--space-3); border-radius: var(--jv-r-card); background: var(--surface); border: 1px solid var(--line-strong); }
 .jv-composer:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+/* The compact composer (the desktop widget) keeps the trailing button a ring with no fill, like the floating composer (.jv-dock__go). */
+.jv-composer .jv-icon-btn--primary { width: 28px; height: 28px; border-radius: 50%; background: transparent; color: var(--accent-ink); box-shadow: inset 0 0 0 1.5px var(--accent-ink); } .jv-composer .jv-icon-btn--primary:hover { background: transparent; box-shadow: inset 0 0 0 1.5px var(--accent-ink), 0 0 0 4px var(--accent-soft); }
 .jv-composer input { flex: 1; min-width: 0; height: 32px; border: 0; outline: 0; background: transparent; font-size: 14px; color: var(--ink); } .jv-composer input::placeholder { color: var(--ink-faint); }
 
 /* Rail (desktop), tab bar (iPhone), page header */
@@ -265,10 +284,9 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-tools .jv-i { flex: none; width: 13px; height: 13px; color: var(--ink-faint); } .jv-tools .is-ok .jv-i:last-child { color: var(--positive); } .jv-tools .is-error .jv-i:last-child, .jv-tools .is-refused .jv-i:last-child { color: var(--critical); }
 .jv-toolsum.is-running .jv-toolsum__tool, .jv-tools .is-running .jv-i:first-child { color: var(--accent); transform-origin: 70% 30%; animation: jv-tool-work calc(.9s / max(var(--jv-motion), .01)) ease-in-out infinite; }
 @keyframes jv-tool-work { 0%, 100% { transform: rotate(0); } 25% { transform: rotate(-40deg); } 50% { transform: rotate(0); } 75% { transform: rotate(-40deg); } }
-/* Thinking (Dan: "dont do the spinner on thinking"; "i dont want the orb in the tools and thinking"): three accent dots bouncing in turn beside shimmering status text. */
+/* Thinking (Dan: "dont do the spinner on thinking"; "i dont want the orb in the tools and thinking"): the Thinking live icon (a dot with two dots in orbit) beside shimmering status text.
+   It replaced the three bouncing dots on 10 Dec; see the live icons above. */
 .jv-thinking { display: flex; align-items: center; gap: var(--space-2); height: 26px; font-size: 13px; }
-.jv-thinking__dots { display: flex; align-items: center; gap: 3px; width: 18px; } .jv-thinking__dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent); animation: jv-think calc(1.2s / max(var(--jv-motion), .01)) ease-in-out infinite; } .jv-thinking__dots i:nth-child(2) { animation-delay: .15s; } .jv-thinking__dots i:nth-child(3) { animation-delay: .3s; }
-@keyframes jv-think { 0%, 60%, 100% { opacity: .3; transform: translateY(0) scale(.85); } 30% { opacity: 1; transform: translateY(-3px) scale(1.1); } }
 /* Waiting text: the words of a running tool call, or any text standing in until an update arrives, carry a light in the primary colour that streams through the letters. Text only: no row or background effect. */
 .jv-tools .is-running span, .jv-toolsum.is-running .jv-toolsum__name, .jv-wait { background: linear-gradient(90deg, var(--ink-muted) 34%, var(--accent) 50%, var(--ink-muted) 66%) 0 / 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: jv-shimmer calc(1.8s / max(var(--jv-motion), .01)) linear infinite; }
 @keyframes jv-shimmer { to { background-position: -200% 0; } }
@@ -322,19 +340,60 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 /* Home: the page scrolls behind a floating composer (the dock). */
 .jv-home { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; margin: 0 calc(var(--space-5) * -1) calc(var(--space-4) * -1); padding: 4px var(--space-5) 132px; } .jv-home::-webkit-scrollbar { display: none; }
 .jv-dock { position: absolute !important; left: 50%; bottom: 16px; background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .58) * 100%), transparent); z-index: 5 !important; transform: translateX(-50%); display: flex; flex-direction: column; gap: 2px; width: min(600px, calc(100% - 48px)); padding: 6px; border: 1px solid var(--line-strong); box-shadow: 0 12px 32px -12px #00000073, 0 2px 6px #0000001f; }
-.jv-dock.is-focus { border-color: color-mix(in srgb, var(--accent) 40%, var(--line-strong)); }
-/* Composer light: a small light in the primary colour passes behind the glass. The border catches it where it is nearest, and the top edge answers faintly on the opposite side.
-   Inactive: dim, drifting slowly. Focused: brighter, and it sits under the text caret (script sets --jv-lx). Reply running: it sweeps left to right. */
-@property --jv-lx { syntax: "<percentage>"; inherits: true; initial-value: 50%; }
-.jv-dock { --jv-la: .38; background-image: radial-gradient(260px 64px at var(--jv-lx) 118%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 26%), transparent), transparent 70%); animation: jv-light-drift calc(16s / max(var(--jv-motion), .01)) ease-in-out infinite alternate; }
-.jv-dock.is-focus { --jv-la: 1; animation: none; transition: --jv-lx var(--jv-slow) cubic-bezier(.2, .8, .2, 1); }
-.jv-dock.is-busy { --jv-la: .85; animation: jv-light-sweep calc(2.6s / max(var(--jv-motion), .01)) linear infinite; transition: none; }
-.jv-dock::before { content: ""; position: absolute; z-index: -1; left: calc(var(--jv-lx) - 110px); bottom: -9px; width: 220px; height: 24px; border-radius: 50%; background: var(--accent); opacity: calc(var(--jv-la) * .42); filter: blur(16px); pointer-events: none; }
-.jv-dock::after { content: ""; position: absolute; inset: -1px; padding: 1px; border-radius: inherit; pointer-events: none; background: radial-gradient(210px 60px at var(--jv-lx) 100%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 100%), transparent), transparent 75%), radial-gradient(130px 40px at calc(100% - var(--jv-lx)) 0%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 45%), transparent), transparent 75%); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
-@keyframes jv-light-drift { from { --jv-lx: 14%; } to { --jv-lx: 86%; } } @keyframes jv-light-sweep { from { --jv-lx: -12%; } to { --jv-lx: 112%; } }
+/* The composer's lights (Dan, 10 Dec; #2343): two lights travel along the composer's edge, the theme's accent and its second accent (--accent-2).
+   One line runs around the edge; pathLength is 100, so every place and length is in percent of the edge. 0 is the start of the top straight and the line runs clockwise.
+   Idle: opposite each other, one lap in 20 s, half strength. Focused or typing: the accent sits on the bottom edge under the caret and the second accent on the top edge above it;
+   they get longer as typing gets faster, each key sends a ripple, and a new line takes them back to the left. Working (a reply or a tool runs): both lap in 3.6 s, drifting apart and together;
+   where they overlap one pale tint of the accent covers both (--jv-mix: ink 34% into the accent, 26% in light themes), never the two colours through each other and never white.
+   Send: a short burst on the button and ripples along both edges. The geometry and timing live in code: ComposerLights.swift (iPhone) and composer-lights.mjs (Windows) share one model.
+   The page writes --pa and --pb (where each light is), --la and --lb (how long), --pm, --lm and --om (the overlap) and --o (how bright the layer is). The defaults below are the idle state. */
+.jv-dock { --jv-mix: color-mix(in oklab, var(--ink) 34%, var(--accent)); }
+[data-theme$="-light"] .jv-dock { --jv-mix: color-mix(in oklab, var(--ink) 26%, var(--accent)); }
+.jv-dock__fx { position: absolute; z-index: -1; inset: -1px; border-radius: var(--jv-r-surface); pointer-events: none; }
+.jv-dock__trace { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; opacity: var(--o, .5); }
+.jv-dock__trace rect { x: .75px; y: .75px; width: calc(100% - 1.5px); height: calc(100% - 1.5px); rx: calc(var(--jv-r-surface) - .75px); fill: none; stroke: currentColor; stroke-width: 1.5px; stroke-linecap: round; }
+.jv-dock__trace g rect { --L: calc(var(--len) * var(--k)); stroke-dasharray: var(--L) calc(100 - var(--L)); stroke-dashoffset: calc(var(--L) / 2 - var(--p)); opacity: var(--op); }
+.jv-dock__trace.is-glow { filter: blur(4px); opacity: calc(var(--o, .5) * .55); } .jv-dock__trace.is-glow rect { stroke-width: 5px; }
+[data-theme$="-light"] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .32); }
+.jv-dock__la { color: var(--accent); --p: var(--pa, 70); --len: var(--la, 15); }
+.jv-dock__lb { color: var(--accent-2); --p: var(--pb, 20); --len: var(--lb, 15); }
+.jv-dock__lm { color: var(--jv-mix); --p: var(--pm, 0); opacity: calc(var(--om, 0) * .85); }
+.jv-dock__trace .jv-dock__lm rect { --L: calc(var(--lm, 0) + var(--x)); stroke-linecap: butt; }
+/* Keys send short ripples out along the bottom (accent) and top (second accent) edges; a new line sends two wide ones. */
+.jv-dock__rps { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
+.jv-dock__rp { position: absolute; display: block; width: 30px; height: 1.5px; margin-left: -15px; opacity: 0; }
+.jv-dock__rp.is-b { bottom: 0; background: linear-gradient(90deg, transparent, var(--accent), transparent); }
+.jv-dock__rp.is-t { top: 0; background: linear-gradient(90deg, transparent, var(--accent-2), transparent); }
+.jv-dock__rp.is-wide { width: 64px; margin-left: -32px; }
+/* With motion off (Reduce Motion, or the motion dial at 0) the lights stand still and the focused composer takes the focus colour on its border instead.
+   iPhone: Low Power Mode stops the idle lap the same way; typing, working and send feedback stay. Lights and ripples run only while the composer is on screen. */
+@media (prefers-reduced-motion: reduce) { .jv-dock.is-focus { border-color: var(--focus); } .jv-dock *, .jv-dock *::before, .jv-dock *::after { animation: none !important; transition: none !important; } }
 .jv-dock__row { display: flex; align-items: center; gap: var(--space-1); }
 .jv-dock__row input { flex: 1; min-width: 0; height: 36px; padding: 0 var(--space-1); border: 0; outline: 0; background: transparent; font-size: 15px; color: var(--ink); } .jv-dock__row input::placeholder { color: var(--ink-faint); }
-.jv-dock__go .jv-i-up, .jv-dock.has-text .jv-dock__go .jv-i-wave { display: none; } .jv-dock.has-text .jv-dock__go .jv-i-up { display: inline-block; }
+/* The trailing button (Dan, 10 Dec): always an outlined ring, never filled. Voice (no text) and Send (text) wear the accent ring; Stop (a reply runs and the field is empty)
+   wears the stop red, the one colour that is the same in every theme, with a small square in the ink colour. The three icons share one cell: the old one leaves upward as the new one rises.
+   In code the slot is data-slot="voice|send|stop"; a page without it takes the slot from the composer's classes (has-text, is-busy). */
+.jv-dock .jv-dock__go { --ring: var(--accent-ink); --halo: 0px; --hc: var(--accent-soft); background: transparent; color: var(--accent-ink); transition: color var(--jv-base), transform var(--jv-fast); }
+.jv-dock .jv-dock__go:hover { background: transparent; color: var(--accent-ink); --halo: 4px; }
+.jv-dock .jv-dock__go:active { transform: scale(.94); }
+.jv-dock__go::before, .jv-dock__go::after { content: ""; position: absolute; left: calc(50% - 14px); top: calc(50% - 14px); width: 28px; height: 28px; border-radius: 50%; pointer-events: none; }
+.jv-dock__go::before { box-shadow: inset 0 0 0 1.5px var(--ring), 0 0 0 var(--halo) var(--hc); transition: box-shadow var(--jv-base); }
+.jv-dock__go::after { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0; }
+.jv-dock.is-focus .jv-dock__go { --halo: 3px; }
+.jv-dock__go[data-slot=stop], .jv-dock.is-busy:not(.has-text) .jv-dock__go:not([data-slot]), .jv-dock__go[data-slot=stop]:hover, .jv-dock.is-busy:not(.has-text) .jv-dock__go:not([data-slot]):hover { --ring: var(--critical); --hc: color-mix(in srgb, var(--critical) 16%, transparent); color: var(--ink); --halo: 0px; }
+.jv-dock .jv-dock__go[data-slot=stop]:hover { --halo: 4px; }
+.jv-dock.is-sending .jv-dock__go::after { animation: jv-dock-burst calc(.6s / max(var(--jv-motion), .01)) cubic-bezier(.2, .8, .2, 1) 1; }
+@keyframes jv-dock-burst { from { transform: scale(1); opacity: .9; } to { transform: scale(1.7); opacity: 0; } }
+.jv-dock__ic { position: relative; display: inline-grid; place-items: center; pointer-events: none; }
+.jv-dock__ic > * { grid-area: 1 / 1; opacity: 0; transition: opacity var(--jv-fast), transform var(--jv-base) cubic-bezier(.2, .8, .2, 1); }
+.jv-dock__ic .i-voice { width: 16px; height: 16px; } .jv-dock__ic .i-send { width: 15px; height: 15px; } .jv-dock__ic .i-stop { width: 9px; height: 9px; border-radius: 2px; background: var(--ink); }
+.jv-dock__go[data-slot=voice] .i-voice, .jv-dock:not(.has-text):not(.is-busy) .jv-dock__go:not([data-slot]) .i-voice, .jv-dock__go[data-slot=send] .i-send, .jv-dock.has-text .jv-dock__go:not([data-slot]) .i-send, .jv-dock__go[data-slot=stop] .i-stop, .jv-dock.is-busy:not(.has-text) .jv-dock__go:not([data-slot]) .i-stop { opacity: 1; }
+.jv-dock__go[data-slot=voice] .i-send, .jv-dock:not(.has-text):not(.is-busy) .jv-dock__go:not([data-slot]) .i-send, .jv-dock__go[data-slot=voice] .i-stop, .jv-dock:not(.has-text):not(.is-busy) .jv-dock__go:not([data-slot]) .i-stop, .jv-dock__go[data-slot=send] .i-stop, .jv-dock.has-text .jv-dock__go:not([data-slot]) .i-stop { transform: translateY(10px) scale(.7); }
+.jv-dock__go[data-slot=send] .i-voice, .jv-dock.has-text .jv-dock__go:not([data-slot]) .i-voice, .jv-dock__go[data-slot=stop] .i-voice, .jv-dock.is-busy:not(.has-text) .jv-dock__go:not([data-slot]) .i-voice, .jv-dock__go[data-slot=stop] .i-send, .jv-dock.is-busy:not(.has-text) .jv-dock__go:not([data-slot]) .i-send { transform: translateY(-10px) scale(.7); }
+/* The idle Voice icon is a quiet level meter: each bar breathes at its own slow pace (iPhone: the SF waveform with its bars lit in turn). It rests on Send and Stop. */
+.jv-dock__ic .i-voice rect { transform-box: fill-box; transform-origin: center; animation: jv-dock-bar calc(var(--t) / max(var(--jv-motion), .01)) ease-in-out infinite alternate; animation-delay: var(--dl); }
+.jv-dock__go[data-slot=send] .i-voice rect, .jv-dock.has-text .jv-dock__go:not([data-slot]) .i-voice rect, .jv-dock__go[data-slot=stop] .i-voice rect, .jv-dock.is-busy:not(.has-text) .jv-dock__go:not([data-slot]) .i-voice rect { animation-play-state: paused; }
+@keyframes jv-dock-bar { to { transform: scaleY(var(--m)); } }
 .jv-dock__menu { position: absolute !important; left: 0; bottom: calc(100% + 8px); display: none; min-width: 230px; background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .12) * 100%), transparent); border: 1px solid var(--line-strong); } .jv-dock.is-open .jv-dock__menu { display: block; } .jv-dock.is-open .jv-dock__plus { background: var(--fill-selected); color: var(--ink); } .jv-dock.is-open .jv-dock__plus .jv-i { transform: rotate(45deg); } .jv-dock__plus .jv-i { transition: transform var(--jv-fast); }
 
 /* Switchable panes inside a widget, a group row for tables, and the week columns */
@@ -364,7 +423,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-toolsum { display: flex; align-items: center; gap: 6px; align-self: flex-start; max-width: 100%; height: 26px; margin-left: -6px; padding: 0 6px; border: 0; border-radius: var(--jv-r-control); background: transparent; color: var(--ink-muted); font-size: 12px; font-weight: 500; white-space: nowrap; } .jv-toolsum:hover { background: var(--fill-control); color: var(--ink); } .jv-toolsum__caret { opacity: .6; } .jv-toolsum[aria-expanded="true"] .jv-toolsum__caret { transform: rotate(90deg); }
 .jv-toolsum .jv-i { width: 14px; height: 14px; color: var(--ink-faint); } .jv-toolsum .jv-i.is-ok { color: var(--positive); } .jv-toolsum .jv-faint { font-weight: 400; overflow: hidden; text-overflow: ellipsis; }
 .jv-caret { display: inline-block; width: 7px; height: 15px; margin-left: 3px; vertical-align: -2px; border-radius: 1px; background: var(--accent); animation: jv-pulse calc(1s / max(var(--jv-motion), .01)) steps(2) infinite; }
-.jv-dock__go .jv-i-stop, .jv-dock.is-busy .jv-dock__go .jv-i-wave { display: none; } .jv-dock.is-busy:not(.has-text) .jv-dock__go .jv-i-stop { display: inline-block; }
 .jv-ctx { display: flex; flex-direction: column; flex: none; width: 432px; min-width: 0; border-left: 1px solid var(--line); background: var(--surface-sunken); }
 .jv-ctx__head { flex: none; display: flex; align-items: center; gap: var(--space-1); height: 44px; padding: 0 var(--space-2) 0 var(--space-4); border-bottom: 1px solid var(--line); } .jv-ctx__head .jv-tabs { border-bottom: 0; align-self: flex-end; } .jv-ctx__head .jv-tabs button { height: 43px; }
 .jv-ctx__x { width: 12px !important; height: 12px !important; color: var(--ink-faint); } .jv-ctx__body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-3) var(--space-4); overflow: hidden; }
@@ -375,7 +433,7 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .is-leaving .jv-widgets { opacity: .22; transform: translateY(18px) scale(.985); } .is-leaving .jv-pagehead > * { opacity: .35; }
 .jv-fly { display: none; position: absolute !important; z-index: 4 !important; right: calc(50% - 300px); bottom: 150px; font-size: 14px; line-height: 20px; box-shadow: var(--shadow-card); } .is-leaving .jv-fly { display: block; }
 
-@media (prefers-reduced-motion: reduce) { .jv-thinking__dots i, .jv-toolsum__tool, .jv-tools .jv-i { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .jv-toolsum__tool, .jv-tools .jv-i { animation: none !important; } }
 @media (prefers-reduced-motion: reduce) { .jv-dock { animation: none !important; } .jv-tools .is-running span, .jv-wait { animation: none !important; background: none; color: var(--ink-muted); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001s !important; animation-iteration-count: 1 !important; transition-duration: .001s !important; } }
 
@@ -659,6 +717,24 @@ mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--
 .jv-vmsg.is-caution { background: color-mix(in srgb, var(--caution) 9%, var(--surface-raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--caution) 45%, transparent); } .jv-vmsg.is-caution > .jv-i { color: var(--caution); } .jv-vmsg.is-critical { background: color-mix(in srgb, var(--critical) 9%, var(--surface-raised)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--critical) 45%, transparent); } .jv-vmsg.is-critical > .jv-i { color: var(--critical); }
 [data-s="opening"] .jv-vbtn:not([data-vend]), [data-s="connecting"] .jv-vbtn:not([data-vend]), [data-s="reconnecting"] .jv-vbtn:not([data-vend]), [data-s="error"] .jv-vbtn:not([data-vend]) { opacity: .38; pointer-events: none; }
 [data-s="reconnecting"] .jv-cc, [data-s="error"] .jv-cc { opacity: .45; } [data-s="reconnecting"] .jv-vx__state > i { background: var(--caution); } [data-s="error"] .jv-vx__state > i { background: var(--critical); }
+/* The voice state line loops instead of pulsing (Dan, 10 Dec): the same live icons as .jv-live, drawn here from the one <i> the page writes, at 14 px.
+   Speaking: the level meter. Thinking: a dot with two dots in orbit. Listening: rings going out. Opening, connecting and reconnecting: an arc that grows and shrinks.
+   Acting keeps its dot (the Working wrench is not a live icon); muted and error keep theirs. */
+[data-s="listening"] .jv-vx__state > i, [data-s="speaking"] .jv-vx__state > i, [data-s="thinking"] .jv-vx__state > i, [data-s="opening"] .jv-vx__state > i, [data-s="connecting"] .jv-vx__state > i, [data-s="reconnecting"] .jv-vx__state > i { position: relative; flex: none; width: 14px; height: 14px; border-radius: 0; color: var(--accent); background: none; }
+[data-s="reconnecting"] .jv-vx__state > i { color: var(--caution); }
+[data-s="listening"] .jv-vx__state > i, [data-s="thinking"] .jv-vx__state > i { background: radial-gradient(circle, currentColor 0 1.5px, transparent 1.9px); }
+[data-s="listening"] .jv-vx__state > i::before, [data-s="listening"] .jv-vx__state > i::after { content: ""; position: absolute; inset: 0; border-radius: 50%; box-shadow: inset 0 0 0 1.2px currentColor; opacity: 0; animation: jv-live-ring calc(1.8s / max(var(--jv-motion), .01)) ease-out infinite; }
+[data-s="listening"] .jv-vx__state > i::after { animation-delay: calc(-.9s / max(var(--jv-motion), .01)); }
+[data-s="thinking"] .jv-vx__state > i::before, [data-s="thinking"] .jv-vx__state > i::after { content: ""; position: absolute; left: 50%; border-radius: 50%; background: currentColor; }
+[data-s="thinking"] .jv-vx__state > i::before { top: 0; width: 2.2px; height: 2.2px; margin-left: -1.1px; transform-origin: 1.1px 7px; animation: jv-live-turn calc(1.6s / max(var(--jv-motion), .01)) cubic-bezier(.6, .1, .4, .9) infinite; }
+[data-s="thinking"] .jv-vx__state > i::after { top: 12.3px; width: 1.7px; height: 1.7px; margin-left: -.85px; opacity: .7; transform-origin: .85px -5.3px; animation: jv-live-turn calc(2.6s / max(var(--jv-motion), .01)) linear infinite reverse; }
+[data-s="speaking"] .jv-vx__state > i { background: linear-gradient(currentColor 0 0) .5px 50% / 1.6px 5px no-repeat, linear-gradient(currentColor 0 0) 3.3px 50% / 1.6px 10px no-repeat, linear-gradient(currentColor 0 0) 6.1px 50% / 1.6px 7px no-repeat, linear-gradient(currentColor 0 0) 8.9px 50% / 1.6px 11px no-repeat, linear-gradient(currentColor 0 0) 11.7px 50% / 1.6px 5px no-repeat; animation: jv-vx-meter calc(1.15s / max(var(--jv-motion), .01)) ease-in-out infinite; }
+@keyframes jv-vx-meter { 33% { background-size: 1.6px 10px, 1.6px 5px, 1.6px 12px, 1.6px 6px, 1.6px 9px; } 66% { background-size: 1.6px 7px, 1.6px 12px, 1.6px 5px, 1.6px 10px, 1.6px 11px; } }
+@property --jv-arc { syntax: "<angle>"; inherits: false; initial-value: 80deg; }
+[data-s="opening"] .jv-vx__state > i, [data-s="connecting"] .jv-vx__state > i, [data-s="reconnecting"] .jv-vx__state > i { border-radius: 50%; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, currentColor 22%, transparent); }
+[data-s="opening"] .jv-vx__state > i::before, [data-s="connecting"] .jv-vx__state > i::before, [data-s="reconnecting"] .jv-vx__state > i::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(currentColor var(--jv-arc), transparent 0); -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.6px), #000 calc(100% - 1.5px)); mask: radial-gradient(farthest-side, transparent calc(100% - 1.6px), #000 calc(100% - 1.5px)); animation: jv-live-turn calc(1.1s / max(var(--jv-motion), .01)) linear infinite, jv-vx-arc calc(1.7s / max(var(--jv-motion), .01)) ease-in-out infinite; }
+@keyframes jv-vx-arc { 0%, 100% { --jv-arc: 29deg; } 50% { --jv-arc: 223deg; } }
+@media (prefers-reduced-motion: reduce) { .jv-vx__state > i, .jv-vx__state > i::before, .jv-vx__state > i::after { animation: none !important; } [data-s="listening"] .jv-vx__state > i::before { opacity: .45; } }
 .jv-vx__state .jv-faint { color: var(--ink-faint); } .jv-vsharing { display: inline-flex; align-items: center; gap: 5px; margin-left: 8px; padding-left: 12px; border-left: 1px solid var(--line-strong); color: var(--ink-muted); } .jv-vsharing .jv-i { width: 13px; height: 13px; color: var(--accent); }
 .jv-orbs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; } .jv-orbcard { display: flex; align-items: center; gap: 4px; padding: 6px 18px 6px 6px; border-radius: var(--jv-r-card); background: var(--surface-sunken); box-shadow: inset 0 0 0 1px var(--line); min-width: 0; } .jv-orbcard canvas { flex: none; width: 236px; height: 236px; }
 .jv-orbcard > div { display: flex; flex-direction: column; gap: 6px; min-width: 0; } .jv-orbcard b { font-size: 14px; font-weight: 600; } .jv-orbcard small { font-size: 12px; line-height: 17px; color: var(--ink-muted); } .jv-orbcard em { font-style: normal; font-size: 11.5px; color: var(--ink-faint); }
@@ -1171,8 +1247,10 @@ mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--
 .jv-pq-need__q { padding: 7px 9px; border-radius: 9px; background: var(--surface-sunken); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; line-height: 17px; color: var(--ink); } .jv-pq-need__q em { display: block; font-style: normal; font-size: 11.5px; color: var(--ink-muted); }
 .jv-pq-need__a { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; } .jv-pq-need__a .jv-btn { height: 34px; flex: 1; } .jv-pq-need__a .jv-chip { height: 30px; padding: 0 9px; color: var(--ink); } .jv-pq-need__a .jv-field { flex: 1 1 100%; height: 34px; border-radius: 10px; } .jv-pq-need__a .jv-field .jv-i { width: 16px; height: 16px; }
 .jv-pq-done { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 4px 0 10px; font-size: 12.5px; color: var(--ink-muted); } .jv-pq-done .jv-i { width: 15px; height: 15px; color: var(--positive); } .jv-pq-done span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .jv-pq-done button { height: 30px; padding: 0 8px; border: 0; background: none; color: var(--accent-ink); font-size: 12.5px; font-weight: 600; }
-.jv-pq-vbar { position: absolute; left: 12px; right: 12px; bottom: 118px; z-index: 5; display: flex; align-items: center; gap: 8px; height: 50px; padding: 0 7px 0 8px; border-radius: 16px; background: var(--surface-raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, var(--line-strong)), 0 12px 28px -12px #000000b0; }
+/* The minimised voice call (#2335, Dan 10 Dec) takes the composer's place: the composer is hidden for the call and comes back when it ends. No typing during a call. */
+.jv-pq-vbar { position: absolute; left: 12px; right: 12px; bottom: 60px; z-index: 5; display: flex; align-items: center; gap: 8px; height: 50px; padding: 0 7px 0 8px; border-radius: 16px; background: var(--surface-raised); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, var(--line-strong)), 0 12px 28px -12px #000000b0; }
 .jv-pq-vorb { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 18px; background: var(--accent-soft); color: var(--accent-ink); } .jv-pq-vorb .jv-i { width: 20px; height: 20px; } .jv-pq-vbar > span { flex: 1; min-width: 0; display: flex; flex-direction: column; } .jv-pq-vbar b { display: flex; align-items: center; gap: 6px; font-size: 13.5px; line-height: 18px; font-weight: 600; } .jv-pq-vbar b i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); } .jv-pq-vbar b time { font-weight: 400; font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.jv-pq-vbar b .jv-live { width: 14px; height: 14px; }
 .jv-pq-vbar small { font-size: 11.5px; line-height: 15px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .jv-pq-vbar button { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 36px; height: 36px; padding: 0; border: 0; border-radius: 18px; background: var(--fill-control); box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--ink); font-size: 13px; font-weight: 500; } .jv-pq-vbar button .jv-i { width: 17px; height: 17px; } .jv-pq-vbar button.is-end { padding: 0 12px 0 9px; }
 

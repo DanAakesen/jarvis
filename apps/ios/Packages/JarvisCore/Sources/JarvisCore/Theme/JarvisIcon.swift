@@ -40,6 +40,7 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
     case magnifyingGlass = "magnifyingglass"
     case minus
     case micFill = "mic.fill"
+    case micSlashFill = "mic.slash.fill"
     case number
     case photo
     case photoBadgeExclamationmark = "photo.badge.exclamationmark"
