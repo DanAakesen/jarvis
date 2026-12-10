@@ -67,6 +67,27 @@ jobs:
           # The first launch after an install is slow on these runners: warm it up before any capture.
           run --screenshot-chat-fixture
           sleep 20
+          # --- Filament orb preview (#2288): every state, dark and light, then speaking and the blends on video. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            for state in off idle connecting listening thinking acting speaking reconnecting error; do
+              run --orb-preview --orb-state="$state"
+              sleep 3; shot "orb-$state-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # simctl itself records (not xcrun), with SIGINT restored, and is killed if it does not stop in 20 s.
+          SIMCTL="$(xcrun -f simctl)"
+          for clip in speaking cycle; do
+            if [[ "$clip" == cycle ]]; then run --orb-preview --orb-state=idle --orb-cycle; else run --orb-preview --orb-state=speaking; fi
+            sleep 2
+            perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$SIMCTL" io "$PHONE_ID" recordVideo --codec=h264 --force "$OUT/orb-$clip.mp4" & ORB_REC=$!
+            if [[ "$clip" == cycle ]]; then sleep 28; else sleep 6; fi
+            kill -INT "$ORB_REC" 2>/dev/null
+            for _ in $(seq 20); do kill -0 "$ORB_REC" 2>/dev/null || break; sleep 1; done
+            kill -KILL "$ORB_REC" 2>/dev/null || true
+          done
+          # --- End of the filament orb preview. ---
           # Voice: the three states, each at three instants so signals are seen moving out and back.
           for state in listening thinking speaking; do
             run --screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=$state
