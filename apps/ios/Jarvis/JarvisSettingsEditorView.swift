@@ -20,16 +20,19 @@ private struct JarvisSettingsField: Identifiable {
 }
 
 enum JarvisIconTheme: String, CaseIterable {
-    case orange = "Orange", red = "Red", teal = "Teal", violet = "Violet"
+    case orange = "Orange", red = "Red", teal = "Teal", blue = "Blue"
 
-    var setting: String { rawValue.lowercased() }
+    /// The stored `app-icon` value. Blue replaces violet (owner decision): it keeps the shared contract's `violet`
+    /// id until the contract is renamed, so a stored violet opens as Blue and the backend accepts the choice.
+    var setting: String { self == .blue ? "violet" : rawValue.lowercased() }
     var iconName: String? { self == .orange ? nil : "Orb" + rawValue }
+    /// The design's theme swatch (`project/tokens.json`).
     var primary: String {
         switch self {
         case .orange: "#" + JarvisPalette.defaultPrimaryHex
         case .red: "#FF0000"
         case .teal: "#14CBA5"
-        case .violet: "#AA65F4"
+        case .blue: "#4C8DF6"
         }
     }
 }
@@ -175,7 +178,8 @@ struct JarvisSettingsEditorView: View {
     }
 
     private func preset(_ theme: JarvisIconTheme, key: String, fallback: String) -> String {
-        guard case .array(let presets)? = response?.options["orbPresets"] else { return fallback }
+        // The shared presets still name and colour this entry Violet; the app shows Blue.
+        guard theme != .blue, case .array(let presets)? = response?.options["orbPresets"] else { return fallback }
         return presets.first { $0["id"]?.stringValue == theme.setting }?[key]?.stringValue ?? fallback
     }
 
