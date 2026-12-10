@@ -1,8 +1,9 @@
 import JarvisCore
 import SwiftUI
 
+/// The Lock Screen card of a Factory task: where it is, what it is doing and how long it has run. A task that waits
+/// for an answer says so in words and shows the stage as blocked.
 struct FactoryTaskActivitySurface: View {
-    @Environment(\.jarvisTheme) private var theme
     let factoryTitle: String
     let state: String
     let activity: String?
@@ -12,89 +13,110 @@ struct FactoryTaskActivitySurface: View {
     var phase: String? = nil
     var flowStages: [FactoryFlowStage]? = nil
     var isStale = false
-    var accent = JarvisPalette.shared.primaryColor
 
-    private var isRunning: Bool { phase == nil || phase == "running" }
+    private var isFinished: Bool { phase == "done" || phase == "failed" || phase == "cancelled" }
+    private var isWaiting: Bool { phase == "waiting" }
+    private var stages: [FactoryFlowStage] { flowStages ?? [] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            HStack(spacing: theme.spacing.medium) {
-                JarvisIcon(.chevronLeftForwardslashChevronRight)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .frame(width: 42, height: 42)
-                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: theme.radius.surface / 2))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(factoryTitle)
-                        .font(.headline)
-                    if let taskTitle {
-                        Text(taskTitle)
-                            .font(.body)
-                            .lineLimit(2)
-                    }
-                    Text(state)
-                        .font(.subheadline)
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                    if let activity {
-                        Text(activity)
-                            .font(.caption)
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: theme.spacing.xSmall)
-                if isRunning, let startedAt {
-                    Text(startedAt, style: .timer)
-                        .font(.system(.title3, design: .rounded, weight: .semibold))
-                        .monospacedDigit()
-                        .accessibilityLabel(
-                            JarvisFactoryLocalization.string(.started, language: language)
-                        )
-                }
+        VStack(alignment: .leading, spacing: 9) {
+            topRow
+            Text(taskTitle ?? state)
+                .font(JarvisWidgetType.text(15.5, .semibold))
+                .foregroundStyle(JarvisWidgetTone.ink)
+                .lineLimit(2)
+            if !stages.isEmpty {
+                FactoryActivityRail(stages: stages, height: 5, gap: 3, onIsland: false)
+                if !isWaiting && !isFinished { stageLabels }
             }
+            subLine
             if isStale {
                 Text(JarvisFactoryLocalization.string(.liveActivityLocalOnly, language: language))
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-            }
-            if let flowStages, !flowStages.isEmpty {
-                FactoryActivityProgressRail(stages: flowStages, accent: accent)
-            } else if !isStale && isRunning {
-                    JarvisProgressIndicator()
-                        .progressViewStyle(.linear)
-                        .tint(accent)
-                        .accessibilityLabel(
-                            JarvisFactoryLocalization.string(.activityProgress, language: language)
-                        )
+                    .font(JarvisWidgetType.text(11.5))
+                    .foregroundStyle(JarvisWidgetTone.inkFaint)
             }
         }
-        .padding(theme.spacing.large)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+    }
+
+    private var topRow: some View {
+        HStack(spacing: 7) {
+            JarvisIcon(.chevronLeftForwardslashChevronRight)
+                .font(JarvisWidgetType.text(12, .medium))
+                .accessibilityHidden(true)
+            Text(factoryTitle)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if !isFinished, let startedAt {
+                Text(startedAt, style: .timer)
+                    .monospacedDigit()
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 64, alignment: .trailing)
+                    .accessibilityLabel(JarvisFactoryLocalization.string(.started, language: language))
+            }
+        }
+        .font(JarvisWidgetType.text(12, .medium))
+        .foregroundStyle(JarvisWidgetTone.inkMuted)
+    }
+
+    private var stageLabels: some View {
+        HStack(alignment: .top, spacing: 3) {
+            ForEach(stages) { stage in
+                let current = stage.state == "current"
+                Text(stage.label)
+                    .font(JarvisWidgetType.text(9.5, current ? .semibold : .regular))
+                    .foregroundStyle(current ? JarvisWidgetTone.ink : JarvisWidgetTone.inkFaint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var headline: String {
+        if isWaiting { return JarvisWidgetCopy.needsYou.text(language: language) }
+        return stages.first { $0.state == "current" }?.label ?? state
+    }
+
+    private var subLine: some View {
+        HStack(spacing: 5) {
+            if phase == "done" {
+                JarvisIcon(.checkmark)
+                    .font(JarvisWidgetType.text(12, .semibold))
+                    .foregroundStyle(JarvisWidgetTone.positive)
+                    .accessibilityHidden(true)
+            }
+            Text(isFinished ? state : headline)
+                .font(JarvisWidgetType.text(12.5, .semibold))
+                .foregroundStyle(phase == "failed" ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
+                .lineLimit(1)
+                .layoutPriority(1)
+            if let activity, !activity.isEmpty {
+                Text("\u{00b7} \(activity)")
+                    .font(JarvisWidgetType.text(12.5))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .lineLimit(1)
+            }
+        }
     }
 }
 
-private struct FactoryActivityProgressRail: View {
+/// The stage rail: one capsule per stage. Done stages are a softer accent, the current one the full accent and a
+/// blocked one the critical colour.
+struct FactoryActivityRail: View {
     let stages: [FactoryFlowStage]
-    let accent: Color
+    var height: CGFloat = 5
+    var gap: CGFloat = 3
+    var onIsland = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 3) {
-                ForEach(stages) { stage in
-                    Capsule()
-                        .fill(color(for: stage.state))
-                        .frame(height: 4)
-                }
-            }
-            HStack(alignment: .top, spacing: 3) {
-                ForEach(stages) { stage in
-                    Text(stage.label)
-                        .font(.system(size: 9, weight: stage.state == "current" ? .semibold : .regular))
-                        .foregroundStyle(stage.state == "current" ? accent : .secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+        HStack(spacing: gap) {
+            ForEach(stages) { stage in
+                Capsule()
+                    .fill(color(for: stage.state))
+                    .frame(height: height)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -102,11 +124,72 @@ private struct FactoryActivityProgressRail: View {
     }
 
     private func color(for state: String) -> Color {
+        let accent = onIsland ? JarvisIslandTone.accent : JarvisWidgetTone.accent
+        let critical = onIsland ? JarvisIslandTone.critical : JarvisWidgetTone.critical
         switch state {
-        case "complete": JarvisPalette.shared.secondaryColor.opacity(0.85)
-        case "current": accent
-        case "blocked": JarvisStatusRole.failure.color
-        default: Color.secondary.opacity(0.35)
+        case "complete": return accent.opacity(0.55)
+        case "current": return accent
+        case "blocked": return critical
+        default: return onIsland ? JarvisIslandTone.track : JarvisWidgetTone.fillControl
+        }
+    }
+}
+
+/// What the Dynamic Island shows of a Factory task when it is folded: the symbol on the left, and on the right the
+/// small rail and the time, the words "Needs you", or how the task ended.
+struct FactoryIslandSymbol: View {
+    var phase: String?
+
+    var body: some View {
+        JarvisIcon(.chevronLeftForwardslashChevronRight)
+            .font(JarvisWidgetType.text(13, .semibold))
+            .foregroundStyle(phase == "waiting" ? JarvisIslandTone.accent : JarvisIslandTone.ink)
+    }
+}
+
+struct FactoryIslandTrailing: View {
+    let state: String
+    let phase: String?
+    let startedAt: Date?
+    let stages: [FactoryFlowStage]
+    let language: JarvisAppLanguage
+
+    var body: some View {
+        switch phase {
+        case "waiting":
+            Text(JarvisWidgetCopy.needsYou.text(language: language))
+                .font(JarvisWidgetType.text(12.5, .semibold))
+                .foregroundStyle(JarvisIslandTone.accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        case "done", "failed", "cancelled":
+            HStack(spacing: 4) {
+                Text(state)
+                    .font(JarvisWidgetType.text(12.5, .semibold))
+                    .foregroundStyle(phase == "failed" ? JarvisIslandTone.critical : JarvisIslandTone.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                if phase == "done" {
+                    JarvisIcon(.checkmark)
+                        .font(JarvisWidgetType.text(12, .semibold))
+                        .foregroundStyle(JarvisIslandTone.ink)
+                }
+            }
+        default:
+            VStack(alignment: .trailing, spacing: 3) {
+                if !stages.isEmpty {
+                    FactoryActivityRail(stages: stages, height: 4, gap: 2, onIsland: true)
+                        .frame(width: 44)
+                }
+                if let startedAt {
+                    Text(startedAt, style: .timer)
+                        .font(JarvisWidgetType.text(11, .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(JarvisIslandTone.ink)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 48, alignment: .trailing)
+                }
+            }
         }
     }
 }

@@ -70,11 +70,33 @@ enum JarvisWidgetSamples {
         JarvisHomeWidgetData(generatedAt: now, approvals: 1, running: 2)
     }
 
+    /// A made-up day around `now`: one meeting running, then a few later today and one tomorrow.
+    static var agenda: JarvisAgendaWidgetData {
+        let day = calendar.startOfDay(for: now)
+        func event(_ id: String, _ title: String, from start: Date, minutes: Int, location: String? = nil)
+            -> JarvisAgendaWidgetData.Event
+        {
+            .init(id: id, title: title, start: start, end: start.addingTimeInterval(Double(minutes) * 60), location: location)
+        }
+        func at(_ hour: Int, _ minute: Int = 0) -> Date {
+            calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
+        }
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+        return JarvisAgendaWidgetData(generatedAt: now, events: [
+            event("e1", "Design review", from: now.addingTimeInterval(-15 * 60), minutes: 45, location: "Room 2"),
+            event("e2", "Lunch with the team", from: now.addingTimeInterval(45 * 60), minutes: 60),
+            event("e3", "Planning", from: max(at(15), now.addingTimeInterval(3 * 3_600)), minutes: 30, location: "Online"),
+            event("e4", "Gym", from: max(at(18), now.addingTimeInterval(5 * 3_600)), minutes: 60),
+            event("e5", "Morning sync", from: tomorrow.addingTimeInterval(9 * 3_600), minutes: 30),
+        ])
+    }
+
     static func entry(
         gym: JarvisWidgetViewState<JarvisGymWidgetData>? = nil,
         factory: JarvisWidgetViewState<JarvisFactoryWidgetData>? = nil,
         notes: JarvisWidgetViewState<JarvisNotesWidgetData>? = nil,
         home: JarvisWidgetViewState<JarvisHomeWidgetData>? = nil,
+        agenda: JarvisWidgetViewState<JarvisAgendaWidgetData>? = nil,
         language: JarvisAppLanguage = .en
     ) -> JarvisWidgetEntry {
         var entry = JarvisWidgetEntry(
@@ -84,6 +106,7 @@ enum JarvisWidgetSamples {
             notes: notes ?? .content(Self.notes(language: language), isStale: false),
             home: home ?? .content(Self.home, isStale: false)
         )
+        entry.agenda = agenda ?? .content(Self.agenda, isStale: false)
         // A populated gallery illustration; missing readings in real snapshots stay missing.
         switch entry.gym {
         case .loading: entry.composition = .loading

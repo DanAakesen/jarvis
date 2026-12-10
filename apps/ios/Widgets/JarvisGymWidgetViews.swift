@@ -10,25 +10,24 @@ private func stepsDescription(_ data: JarvisGymWidgetData, language: JarvisAppLa
 private func lifts(_ data: JarvisGymWidgetData) -> String { "\(data.liftsDone)/\(data.liftsTarget)" }
 private func runs(_ data: JarvisGymWidgetData) -> String { "\(data.runsDone)/\(data.runsTarget)" }
 
-/// Steps (small): the chart fills the card.
+/// Steps (small): today's count with the goal, and the week as bars.
 struct JarvisGymStepsWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
-            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .xSmall) {
-                    JarvisIcon(.figureWalk).foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
-                    Text(JarvisWidgetFormat.count(data.stepsToday, language: language))
-                        .font(.title.weight(.bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                    Text(JarvisWidgetFormat.ofGoal(data.stepGoal, language: language))
-                        .font(.caption2)
-                        .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                        .lineLimit(1)
-                }
+        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
+            VStack(alignment: .leading, spacing: 6) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.steps.text(language: language),
+                    trailing: JarvisWidgetFormat.ofGoal(data.stepGoal, language: language)
+                )
+                Text(JarvisWidgetFormat.count(data.stepsToday, language: language))
+                    .font(JarvisWidgetType.text(30, .semibold))
+                    .tracking(-0.6)
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                 JarvisWidgetBarChart(
                     values: data.dailySteps,
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
@@ -36,28 +35,32 @@ struct JarvisGymStepsWidgetView: View {
                     accessibilityText: stepsDescription(data, language: language)
                 )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
 }
 
-/// Workouts (small): the week count sits in the free space, dots and day letters below.
+/// Training (small): the week count, and one dot per day below.
 struct JarvisGymWorkoutsWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
-            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
-                    Text("\(data.workoutsDone)/\(data.workoutsTarget)")
-                        .font(.largeTitle.weight(.bold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                    Label(JarvisWidgetCopy.thisWeek.text(language: language), systemImage: "figure.strengthtraining.traditional")
-                        .font(.caption)
-                        .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                }
+        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
+            VStack(alignment: .leading, spacing: 6) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.workouts.text(language: language),
+                    trailing: JarvisWidgetCopy.thisWeek.text(language: language)
+                )
+                Spacer(minLength: 0)
+                Text("\(data.workoutsDone)/\(data.workoutsTarget)")
+                    .font(JarvisWidgetType.text(30, .semibold))
+                    .tracking(-0.6)
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                 Spacer(minLength: 0)
                 JarvisWidgetWeekDots(
                     trained: data.trainedDays,
@@ -65,157 +68,84 @@ struct JarvisGymWorkoutsWidgetView: View {
                     accessibilityText: "\(JarvisWidgetCopy.workouts.text(language: language)) \(data.workoutsDone)/\(data.workoutsTarget) \(JarvisWidgetCopy.thisWeek.text(language: language))"
                 )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
 }
 
-/// Medium: body trends, seven daily step counts, and rolling workout totals.
+/// Health (medium): weight, body fat and lean mass over 30 days, each with its change and a thin line, and one line of
+/// training and steps below.
 struct JarvisGymMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
-        let activity = entry.rollingActivity
-        let steps = activity?.dailySteps ?? []
-        let today = steps.last ?? nil
-        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
-            Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 4) {
-                if case .content(let data, _) = entry.composition {
-                    metric(.weight, symbol: "scalemass", unit: "kg", color: JarvisPalette.shared.primaryColor, points: data.weight)
-                    metric(.leanMass, symbol: "figure.strengthtraining.traditional", unit: "kg", color: JarvisPalette.shared.secondaryColor, points: data.leanMass)
-                    metric(.bodyFat, symbol: "drop", unit: "%", color: JarvisPalette.shared.primaryColor, points: data.bodyFat)
-                } else {
-                    JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { _, _ in EmptyView() }
+        let language = entry.language
+        JarvisWidgetStateView(state: entry.composition, language: language, emptyCopy: .emptyGym, skeletonRows: 3) { data, stale in
+            VStack(alignment: .leading, spacing: 8) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.healthPeriod.text(language: language),
+                    trailing: JarvisWidgetCopy.healthAt.formatted(
+                        JarvisWidgetPhrase.time(data.generatedAt, language: language), language: language
+                    )
+                )
+                HStack(alignment: .top, spacing: 10) {
+                    tile(.weight, unit: "kg", points: data.weight, lowerIsBetter: true)
+                    tile(.bodyFat, unit: "%", points: data.bodyFat, lowerIsBetter: true)
+                    tile(.leanMass, unit: "kg", points: data.leanMass, lowerIsBetter: false)
                 }
-                GridRow {
-                    JarvisIcon(.figureWalk).font(.caption).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
-                    Text(JarvisTodayLocalization.string(.dailySteps, language: entry.language))
-                        .font(.caption.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
-                        .accessibilityValue(Text(today.map { "Today, \($0.formatted()) steps" } ?? "No reading today"))
-                    GymDailyStepChart(values: steps)
-                    Text(today?.formatted() ?? "—")
-                        .font(.subheadline.bold()).monospacedDigit().foregroundStyle(JarvisPalette.shared.secondaryColor)
-                        .gridColumnAlignment(.trailing)
-                        .accessibilityHidden(true)
+                Spacer(minLength: 0)
+                if let line = JarvisWidgetAgenda.healthLine(entry) {
+                    JarvisWidgetFooter(text: line)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .privacySensitive()
-            Divider()
-            JarvisThemeHStack(spacing: .xSmall) {
-                Text("7d").font(.caption.weight(.semibold))
-                    .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                    .accessibilityLabel("Last seven days")
-                Spacer(minLength: 1)
-                footer("dumbbell", activity?.workouts, activity?.workouts == 1 ? "workout" : "workouts", color: JarvisPalette.shared.secondaryColor)
-                Spacer(minLength: 1)
-                footer("flame.fill", activity?.workoutKcal, "workout kcal", color: JarvisPalette.shared.primaryColor)
-            }
-            .privacySensitive()
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
 
-    private func metric(_ key: JarvisHealthLocalizationKey, symbol: String, unit: String, color: Color,
-                        points: [JarvisWidgetComposition.Point]) -> some View {
+    private func tile(
+        _ key: JarvisHealthLocalizationKey, unit: String, points: [JarvisWidgetComposition.Point], lowerIsBetter: Bool
+    ) -> some View {
         let name = JarvisHealthLocalization.string(key, language: entry.language)
-        let latest = points.last?.value.formatted(.number.precision(.fractionLength(1))) ?? "—"
-        return GridRow {
-            Image(systemName: symbol).font(.caption).foregroundStyle(color).gridColumnAlignment(.center)
-                .accessibilityHidden(true)
-            Text(name).font(.caption.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
-                .accessibilityValue(points.isEmpty ? "No measurements in 30 days" : "\(latest) \(unit)")
-            GymWidgetTrend(points: points, color: color)
-            (Text(latest).fontWeight(.bold) + Text(" " + unit).font(.caption2))
-                .font(.subheadline).monospacedDigit().foregroundStyle(color).fixedSize(horizontal: true, vertical: false)
-                .gridColumnAlignment(.trailing)
-                .accessibilityHidden(true)
+        let latest = points.last?.value
+        let change = points.count > 1 ? (points.last?.value ?? 0) - (points.first?.value ?? 0) : nil
+        let improved = change.map { lowerIsBetter ? $0 < 0 : $0 > 0 }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(name)
+                .font(JarvisWidgetType.text(11))
+                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(latest.map { $0.formatted(.number.precision(.fractionLength(1))) } ?? "\u{2013}")
+                    .font(JarvisWidgetType.text(20, .semibold))
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Text(unit)
+                    .font(JarvisWidgetType.text(11))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+            }
+            Text(change.map { deltaText($0, unit: unit) } ?? " ")
+                .font(JarvisWidgetType.text(11, .medium))
+                .foregroundStyle(improved == true ? JarvisWidgetTone.positive : JarvisWidgetTone.inkMuted)
+                .lineLimit(1)
+            JarvisWidgetSparkline(values: points.map(\.value), color: JarvisWidgetTone.data1)
+                .padding(.top, 3)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(latest.map { "\($0.formatted(.number.precision(.fractionLength(1)))) \(unit)" } ?? "")
     }
 
-    private func footer(_ symbol: String, _ value: Int?, _ label: String, color: Color) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: symbol).accessibilityHidden(true)
-            (Text(value?.formatted() ?? "—").bold() + Text(" " + label))
-        }
-        .foregroundStyle(color).font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// One bar per calendar day. The last slot is today; a missing reading leaves its slot blank.
-private struct GymDailyStepChart: View {
-    let values: [Int?]
-
-    var body: some View {
-        Canvas { context, size in
-            guard !values.isEmpty, size.height > 4 else { return }
-            let peak = CGFloat(max(1, values.compactMap { $0 }.max() ?? 1))
-            let slot = size.width / CGFloat(values.count)
-            let width = min(slot * 0.62, 10)
-            for (index, value) in values.enumerated() {
-                guard let value else { continue }
-                let height = max(1, CGFloat(value) / peak * (size.height - 3))
-                let rect = CGRect(x: (CGFloat(index) + 0.5) * slot - width / 2,
-                                  y: size.height - height - 1, width: width, height: height)
-                let color = JarvisPalette.shared.secondaryColor.opacity(index == values.count - 1 ? 1 : 0.6)
-                context.fill(Path(roundedRect: rect, cornerRadius: min(height / 2, 2)), with: .color(color))
-            }
-        }
-        .accessibilityLabel("Daily steps, last seven days")
-        .accessibilityValue(values.map { $0?.formatted() ?? "No reading" }.joined(separator: ", "))
-    }
-}
-
-private struct GymWidgetTrend: View {
-    let points: [JarvisWidgetComposition.Point]
-    let color: Color
-
-    var body: some View {
-        Canvas { context, size in
-            guard let firstDay = points.first?.day, let lastDay = points.last?.day,
-                  let low = points.map(\.value).min(), let high = points.map(\.value).max(),
-                  size.width > 4, size.height > 6 else { return }
-            // Fit the measured dates to the chart width while keeping the spacing between readings.
-            let daySpan = CGFloat(max(1, lastDay - firstDay))
-            let padding = max((high - low) * 0.15, 0.1)
-            let floor = low - padding
-            let baseline = size.height - 1
-            let coords = points.map { point in
-                CGPoint(x: 2 + (size.width - 4) * CGFloat(point.day - firstDay) / daySpan,
-                        y: baseline - 2 - (size.height - 6) * CGFloat((point.value - floor) / (high + padding - floor)))
-            }
-            guard let first = coords.first, let last = coords.last else { return }
-            var axis = Path()
-            axis.move(to: CGPoint(x: 0, y: baseline))
-            axis.addLine(to: CGPoint(x: size.width, y: baseline))
-            context.stroke(axis, with: .color(.secondary.opacity(0.4)), lineWidth: 0.5)
-
-            var trace = Path()
-            trace.move(to: first)
-            var x = first.x
-            for (a, b) in zip(coords, coords.dropFirst()) where b.x > a.x {
-                trace.addLine(to: b)
-                // Screen-space spacing adds texture between measurements without adding data points.
-                while x <= b.x {
-                    let y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
-                    let top = CGPoint(x: x, y: y)
-                    let foot = CGPoint(x: x, y: baseline)
-                    var stem = Path()
-                    stem.move(to: top)
-                    stem.addLine(to: foot)
-                    context.stroke(stem, with: .linearGradient(
-                        Gradient(colors: [color.opacity(0.96), color.opacity(0.04)]),
-                        startPoint: top, endPoint: foot), lineWidth: 0.7)
-                    x += 2.2
-                }
-            }
-            context.stroke(trace, with: .color(color), style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
-            let dot = Path(ellipseIn: CGRect(x: last.x - 1.8, y: last.y - 1.8, width: 3.6, height: 3.6))
-            context.fill(dot, with: .color(.white))
-            context.stroke(dot, with: .color(color), lineWidth: 0.8)
-        }
-        .accessibilityHidden(true)
+    private func deltaText(_ change: Double, unit: String) -> String {
+        let sign = change < 0 ? "\u{2212}" : "+"
+        let value = abs(change).formatted(.number.precision(.fractionLength(1)))
+        return "\(sign)\(value) \(unit == "%" ? "pt" : unit)"
     }
 }
 
@@ -225,41 +155,41 @@ struct JarvisGymLargeWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .compact) {
-                        JarvisIcon(.figureWalk).foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
-                        Text(JarvisWidgetFormat.count(data.averageSteps, language: language))
-                            .font(.title.weight(.bold))
-                        Text(JarvisWidgetCopy.average.text(language: language))
-                            .font(.caption)
-                            .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                        Spacer()
-                        Text(JarvisWidgetFormat.ofGoal(data.stepGoal, language: language))
-                            .font(.caption)
-                            .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                    }
-                    JarvisWidgetBarChart(
-                        values: data.dailySteps,
-                        labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
-                        target: data.stepGoal,
-                        accessibilityText: stepsDescription(data, language: language)
-                    )
+        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
+            VStack(alignment: .leading, spacing: 10) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.displayNameGym.text(language: language),
+                    trailing: JarvisWidgetFormat.ofGoal(data.stepGoal, language: language)
+                )
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(JarvisWidgetFormat.count(data.averageSteps, language: language))
+                        .font(JarvisWidgetType.text(30, .semibold))
+                        .tracking(-0.6)
+                        .foregroundStyle(JarvisWidgetTone.ink)
+                    Text("\(JarvisWidgetCopy.average.text(language: language)) \(JarvisWidgetCopy.steps.text(language: language).lowercased())")
+                        .font(JarvisWidgetType.text(12))
+                        .foregroundStyle(JarvisWidgetTone.inkMuted)
                 }
-                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    HStack(spacing: 18) {
-                        headline(.lift, lifts(data), JarvisWidgetPalette.lift)
-                        headline(.run, runs(data), JarvisWidgetPalette.run)
-                        Spacer()
-                    }
-                    JarvisWidgetStackedChart(
-                        weeks: data.weeks,
-                        target: data.liftsTarget + data.runsTarget,
-                        accessibilityText: "\(JarvisWidgetCopy.lift.text(language: language)) \(lifts(data)), \(JarvisWidgetCopy.run.text(language: language)) \(runs(data))"
-                    )
+                JarvisWidgetBarChart(
+                    values: data.dailySteps,
+                    labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
+                    target: data.stepGoal,
+                    accessibilityText: stepsDescription(data, language: language)
+                )
+                JarvisWidgetDivider()
+                HStack(spacing: 18) {
+                    headline(.lift, lifts(data), JarvisWidgetPalette.lift)
+                    headline(.run, runs(data), JarvisWidgetPalette.run)
+                    Spacer()
                 }
+                JarvisWidgetStackedChart(
+                    weeks: data.weeks,
+                    target: data.liftsTarget + data.runsTarget,
+                    accessibilityText: "\(JarvisWidgetCopy.lift.text(language: language)) \(lifts(data)), \(JarvisWidgetCopy.run.text(language: language)) \(runs(data))"
+                )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
@@ -267,8 +197,12 @@ struct JarvisGymLargeWidgetView: View {
     private func headline(_ copy: JarvisWidgetCopy, _ value: String, _ color: Color) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
-            Text(copy.text(language: entry.language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
-            Text(value).font(.title2.weight(.bold))
+            Text(copy.text(language: entry.language))
+                .font(JarvisWidgetType.text(12))
+                .foregroundStyle(JarvisWidgetTone.inkMuted)
+            Text(value)
+                .font(JarvisWidgetType.text(17, .semibold))
+                .foregroundStyle(JarvisWidgetTone.ink)
         }
         .accessibilityElement(children: .combine)
     }

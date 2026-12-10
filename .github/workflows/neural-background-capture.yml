@@ -306,6 +306,22 @@ jobs:
           done
           xcrun simctl ui "$PHONE_ID" appearance dark
           # --- End of the camera and live video block. ---
+          # --- iPhone widgets and Live Activities in the new design (#2342): made-up data, dark and light. The
+          # extension's own views are drawn in the app (debug screens); the system tinted and clear renderings and the
+          # Control Centre are not captured. Names start with widgets- and activities-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            for page in 1 2 3 4 5; do
+              run --widgets-preview --widgets-page="$page"
+              sleep 4; shot "widgets-$page-$appearance"
+            done
+            for page in 1 2; do
+              run --activities-preview --activities-page="$page"
+              sleep 4; shot "activities-$page-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the widgets and Live Activities block. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures

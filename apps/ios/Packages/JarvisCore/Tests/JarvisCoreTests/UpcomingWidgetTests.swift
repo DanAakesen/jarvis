@@ -37,4 +37,53 @@ final class UpcomingWidgetTests: XCTestCase {
         XCTAssertNil(data.futureTasks)
         XCTAssertTrue(data.isEmpty)
     }
+
+    func testAgendaKeepsTodayAndTomorrowAndUpNextMovesOnWhenAnEntryEnds() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let formatter = ISO8601DateFormatter()
+        func date(_ value: String) throws -> Date { try XCTUnwrap(formatter.date(from: value)) }
+        func entry(_ id: String, _ start: String, _ end: String, allDay: Bool = false) throws -> JarvisTodayCalendarEntry {
+            JarvisTodayCalendarEntry(id: id, title: id, start: try date(start), end: try date(end), allDay: allDay)
+        }
+        let now = try date("2026-11-29T09:30:00Z")
+        let data = JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: [
+            try entry("later", "2026-11-29T13:00:00Z", "2026-11-29T14:00:00Z"),
+            try entry("running", "2026-11-29T09:00:00Z", "2026-11-29T10:00:00Z"),
+            try entry("done", "2026-11-29T07:00:00Z", "2026-11-29T08:00:00Z"),
+            try entry("holiday", "2026-11-29T00:00:00Z", "2026-11-30T00:00:00Z", allDay: true),
+            try entry("tomorrow", "2026-11-30T10:00:00Z", "2026-11-30T11:00:00Z"),
+            try entry("far", "2026-12-05T10:00:00Z", "2026-12-05T11:00:00Z"),
+        ])
+        XCTAssertEqual(data.events.map(\.id), ["holiday", "done", "running", "later", "tomorrow"])
+        XCTAssertEqual(data.upcoming(at: now).map(\.id), ["running", "later", "tomorrow"])
+        XCTAssertEqual(data.timed(on: now, calendar: calendar).map(\.id), ["done", "running", "later"])
+        XCTAssertEqual(data.allDay(on: now, calendar: calendar).map(\.id), ["holiday"])
+
+        let snapshot = JarvisWidgetSnapshot(agenda: .init(status: .ok, value: data))
+        let plan = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .agenda, now: now, calendar: calendar)
+        let tenOClock = try date("2026-11-29T10:00:00Z")
+        let afterRunning = try XCTUnwrap(plan.entries.first { $0.date == tenOClock })
+        guard case .content(let value, _) = afterRunning.agenda else { return XCTFail("Expected agenda content") }
+        XCTAssertEqual(value.upcoming(at: afterRunning.date).first?.id, "later")
+    }
+
+    func testSnapshotWithoutAgendaStillDecodesAndCountdownReadsInPlainWords() throws {
+        let snapshot = JarvisWidgetSnapshot()
+        let encoder = JSONEncoder()
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(snapshot)) as? [String: Any])
+        object.removeValue(forKey: "agenda")
+        let decoded = try JSONDecoder().decode(JarvisWidgetSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(decoded.agenda.value)
+        XCTAssertEqual(decoded.agenda.status, .loading)
+
+        let now = Date(timeIntervalSince1970: 0)
+        func text(_ seconds: TimeInterval) -> String {
+            JarvisWidgetPhrase.countdown(from: now, to: now.addingTimeInterval(seconds), language: .en)
+        }
+        XCTAssertEqual(text(-60), "Now")
+        XCTAssertEqual(text(25 * 60), "in 25 min")
+        XCTAssertEqual(text(120 * 60), "in 2 h")
+        XCTAssertEqual(text(65 * 60), "in 1 h 5 min")
+    }
 }

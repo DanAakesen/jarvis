@@ -14,6 +14,7 @@ final class JarvisWidgetSnapshotPublisher {
     private var approvalsClient: JarvisApprovalsClient?
     private var healthClient: JarvisHealthClient?
     private var notesClient: JarvisNotesClient?
+    private var calendarSource: JarvisBackendCalendarSource?
     private var generation = UUID()
     private var refreshingGeneration: UUID?
 
@@ -25,6 +26,7 @@ final class JarvisWidgetSnapshotPublisher {
         approvalsClient = nil
         healthClient = nil
         notesClient = nil
+        calendarSource = nil
         JarvisFactoryWidgetActions.handler = nil
         _ = JarvisFactoryWidgetActions.queue?.drain()
         JarvisFactoryWidgetActions.queue = nil
@@ -38,6 +40,7 @@ final class JarvisWidgetSnapshotPublisher {
         approvalsClient = JarvisApprovalsClient(client: client)
         healthClient = JarvisHealthClient(client: client)
         notesClient = JarvisNotesClient(client: client)
+        calendarSource = JarvisBackendCalendarSource(client: client)
         JarvisFactoryWidgetActions.queue = store.map { JarvisFactoryWidgetActionQueue(directory: $0.directory) }
         JarvisFactoryWidgetActions.handler = { [weak self] action, id in
             guard let self else { throw JarvisFactoryWidgetActions.Failure.unavailable }
@@ -68,8 +71,10 @@ final class JarvisWidgetSnapshotPublisher {
         async let gym = loadGym(now: now)
         async let factory = loadFactory(now: now, language: .default)
         async let notes = loadNotes(now: now)
+        async let agenda = loadAgenda(now: now)
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
         apply(await composition, to: &snapshot.composition)
+        apply(await agenda, to: &snapshot.agenda)
         apply(gymResult, to: &snapshot.gym)
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
@@ -178,6 +183,20 @@ final class JarvisWidgetSnapshotPublisher {
             return .success(JarvisWidgetBuilder.factory(
                 now: now, calendar: .current, language: language, tasks: tasks, confirmations: confirmations
             ))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Today's and tomorrow's calendar entries for Up next and the Today widget.
+    private func loadAgenda(now: Date) async -> Result<JarvisAgendaWidgetData, Error> {
+        guard let calendarSource else { return .failure(JarvisTodayDataError.unavailable) }
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: now)
+        let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start.addingTimeInterval(2 * 86_400)
+        do {
+            let entries = try await calendarSource.entries(from: start, to: end)
+            return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries))
         } catch {
             return .failure(error)
         }

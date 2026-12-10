@@ -3,31 +3,20 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
-/// Widgets share the iPhone palette. Factory phases keep their status colours.
+/// Widgets share the design palette. Factory phases keep their status colours.
 enum JarvisWidgetPalette {
-    static var lift: Color { JarvisPalette.shared.primaryColor }
-    static var run: Color { JarvisPalette.shared.secondaryColor }
-    static var secondaryAccent: Color { JarvisPalette.shared.secondaryColor }
-    static let secondaryText = JarvisWidgetSecondaryTextStyle()
+    static var lift: Color { JarvisWidgetTone.data1 }
+    static var run: Color { JarvisWidgetTone.data2 }
+    static var secondaryAccent: Color { JarvisWidgetTone.data2 }
+    static var secondaryText: Color { JarvisWidgetTone.inkMuted }
 
     static func status(_ status: JarvisFactoryWidgetData.Status) -> Color {
-        let role: JarvisStatusRole = switch status {
-        case .running: .running
-        case .awaiting: .attention
-        case .review: .success
-        case .failed: .failure
+        switch status {
+        case .running: JarvisWidgetTone.data2
+        case .awaiting: JarvisWidgetTone.accent
+        case .review: JarvisWidgetTone.inkFaint
+        case .failed: JarvisWidgetTone.critical
         }
-        return role.color
-    }
-}
-
-/// Small supporting labels need stronger contrast on a light widget surface.
-/// Keep the system's existing secondary treatment in dark and accented appearances.
-struct JarvisWidgetSecondaryTextStyle: ShapeStyle {
-    func resolve(in environment: EnvironmentValues) -> AnyShapeStyle {
-        environment.colorScheme == .light && environment.widgetRenderingMode == .fullColor
-            ? AnyShapeStyle(Color(white: 0.33))
-            : AnyShapeStyle(.secondary)
     }
 }
 
@@ -50,11 +39,11 @@ struct JarvisWidgetMessage: View {
     var body: some View {
         JarvisThemeVStack(spacing: .compact) {
             JarvisIcon(systemName: symbol)
-                .font(.title3)
+                .font(JarvisWidgetType.text(18))
                 .foregroundStyle(JarvisWidgetPalette.secondaryText)
                 .accessibilityHidden(true)
             Text(text)
-                .font(.caption)
+                .font(JarvisWidgetType.text(12))
                 .foregroundStyle(JarvisWidgetPalette.secondaryText)
                 .multilineTextAlignment(.center)
         }
@@ -112,7 +101,7 @@ struct JarvisWidgetSkeleton: View {
     private func bar(fraction: Double, height: CGFloat) -> some View {
         GeometryReader { proxy in
             RoundedRectangle(cornerRadius: height / 2)
-                .fill(Color.secondary.opacity(0.22))
+                .fill(JarvisWidgetTone.fillControl)
                 .frame(width: proxy.size.width * fraction)
         }
         .frame(height: height)
@@ -135,7 +124,7 @@ struct JarvisWidgetBarChart: View {
                     JarvisThemeHStack(alignment: .bottom, spacing: .xSmall) {
                         ForEach(values.indices, id: \.self) { index in
                             RoundedRectangle(cornerRadius: 2)
-                                .fill(index == values.count - 1 ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.primaryColor.opacity(0.4))
+                                .fill(index == values.count - 1 ? JarvisWidgetTone.accent : JarvisWidgetTone.accent.opacity(0.4))
                                 .frame(height: max(2, proxy.size.height * Double(values[index]) / ceiling))
                                 .widgetAccentable(index == values.count - 1)
                         }
@@ -204,7 +193,7 @@ private struct JarvisWidgetTargetLine: View {
                 path.move(to: CGPoint(x: 0, y: y))
                 path.addLine(to: CGPoint(x: proxy.size.width, y: y))
             }
-            .stroke(Color.secondary, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            .stroke(JarvisWidgetTone.inkFaint, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
         }
         .allowsHitTesting(false)
     }
@@ -217,9 +206,8 @@ private struct JarvisWidgetLabels: View {
         JarvisThemeHStack(spacing: .xSmall) {
             ForEach(labels.indices, id: \.self) { index in
                 Text(labels[index])
-                    .font(.system(size: 9, weight: index == labels.count - 1 ? .bold : .regular))
-                    .foregroundStyle(index == labels.count - 1
-                        ? AnyShapeStyle(.primary) : AnyShapeStyle(JarvisWidgetPalette.secondaryText))
+                    .font(JarvisWidgetType.text(9.5, index == labels.count - 1 ? .semibold : .regular))
+                    .foregroundStyle(index == labels.count - 1 ? JarvisWidgetTone.ink : JarvisWidgetTone.inkMuted)
                     .frame(maxWidth: .infinity)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -239,11 +227,12 @@ struct JarvisWidgetWeekDots: View {
             JarvisThemeHStack(spacing: .xSmall) {
                 ForEach(trained.indices, id: \.self) { index in
                     Circle()
-                        .fill(trained[index] ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.3))
-                        .frame(width: 10, height: 10)
+                        .fill(trained[index] ? JarvisWidgetTone.data1 : Color.clear)
+                        .overlay { Circle().strokeBorder(trained[index] ? Color.clear : JarvisWidgetTone.lineStrong, lineWidth: 1.5) }
+                        .frame(width: 13, height: 13)
                         .overlay {
                             if index == trained.count - 1 {
-                                Circle().strokeBorder(Color.primary, lineWidth: 1.5).padding(-3)
+                                Circle().strokeBorder(JarvisWidgetTone.ink, lineWidth: 1.5).padding(-3)
                             }
                         }
                         .widgetAccentable(trained[index])
@@ -257,40 +246,6 @@ struct JarvisWidgetWeekDots: View {
     }
 }
 
-/// The single steps ring in the Gym medium widget.
-struct JarvisWidgetStepsRing: View {
-    let steps: Int
-    let goal: Int
-    let language: JarvisAppLanguage
-
-    var body: some View {
-        ZStack {
-            Circle().stroke(Color.secondary.opacity(0.25), lineWidth: 8)
-            Circle()
-                .trim(from: 0, to: goal > 0 ? min(Double(steps) / Double(goal), 1) : 0)
-                .stroke(JarvisPalette.shared.primaryColor, style: StrokeStyle(lineWidth: 8, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .widgetAccentable()
-            VStack(spacing: 0) {
-                Text(JarvisWidgetFormat.count(steps, language: language))
-                    .font(.title3.weight(.bold))
-                    .minimumScaleFactor(0.6)
-                    .lineLimit(1)
-                Text(JarvisWidgetFormat.ofGoal(goal, language: language))
-                    .font(.system(size: 9))
-                    .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-            }
-            .padding(10)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            "\(JarvisWidgetCopy.steps.text(language: language)) \(steps) \(JarvisWidgetFormat.ofGoal(goal, language: language))"
-        )
-    }
-}
-
 extension View {
     func jarvisWidgetStaleAppearance(_ isStale: Bool) -> some View {
         modifier(JarvisWidgetStaleAppearance(isStale: isStale))
@@ -298,6 +253,52 @@ extension View {
 
     /// One shared widget surface: the system background in full colour, removed by Liquid Glass and tinted modes.
     func jarvisWidgetSurface() -> some View {
-        containerBackground(for: .widget) { Color(uiColor: .systemBackground) }
+        containerBackground(for: .widget) { JarvisWidgetTone.raised }
     }
 }
+
+#if DEBUG
+/// Debug builds only: a widget's size, inset and surface drawn inside the app, for the simulator captures that cannot
+/// reach the Home Screen. `family` sets the system's own inset (13 on small, 14 on the others).
+struct JarvisWidgetPreviewCard<Content: View>: View {
+    let family: WidgetFamily
+    @ViewBuilder let content: Content
+
+    private var size: CGSize {
+        switch family {
+        case .systemSmall: CGSize(width: 158, height: 158)
+        case .systemLarge: CGSize(width: 338, height: 354)
+        default: CGSize(width: 338, height: 158)
+        }
+    }
+
+    var body: some View {
+        content
+            .padding(family == .systemSmall ? 13 : 14)
+            .frame(width: size.width, height: size.height)
+            .background(JarvisWidgetTone.raised, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .allowsHitTesting(false)
+    }
+}
+
+/// Debug builds only: a Lock Screen widget on a dark stand-in for the wallpaper.
+struct JarvisLockPreviewCard<Content: View>: View {
+    let family: WidgetFamily
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .foregroundStyle(JarvisIslandTone.ink)
+            .padding(family == .accessoryRectangular ? 10 : 0)
+            .frame(width: family == .accessoryCircular ? 76 : 172, height: family == .accessoryInline ? 22 : 76)
+            .background(
+                JarvisIslandTone.fillControl,
+                in: family == .accessoryCircular
+                    ? AnyShape(Circle())
+                    : AnyShape(RoundedRectangle(cornerRadius: family == .accessoryInline ? 6 : 14, style: .continuous))
+            )
+            .environment(\.widgetFamily, family)
+            .allowsHitTesting(false)
+    }
+}
+#endif

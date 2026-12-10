@@ -222,6 +222,17 @@ public enum JarvisWidgetBuilder {
         JarvisHomeWidgetData(generatedAt: now, approvals: factory.awaiting, running: factory.running)
     }
 
+    /// The calendar entries that touch today or tomorrow, from a list the app already loaded.
+    public static func agenda(now: Date, calendar: Calendar, entries: [JarvisTodayCalendarEntry]) -> JarvisAgendaWidgetData {
+        let start = calendar.startOfDay(for: now)
+        let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start
+        let events = entries
+            .filter { $0.end > start && $0.start < end }
+            .map { JarvisAgendaWidgetData.Event(id: $0.id, title: $0.title, start: $0.start, end: $0.end,
+                                                allDay: $0.allDay ?? false, location: $0.location) }
+        return JarvisAgendaWidgetData(generatedAt: now, events: events)
+    }
+
     private static func parseDate(_ value: String) -> Date? {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

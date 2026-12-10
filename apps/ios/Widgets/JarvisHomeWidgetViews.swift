@@ -2,94 +2,51 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// The Now phrase beside the orb: the approvals needed, runs in progress or "All quiet". Uses the primary accent when Dan is needed.
-private struct JarvisHomeNowPhrase: View {
-    let data: JarvisHomeWidgetData
-    let language: JarvisAppLanguage
-    var font: Font = .headline
-
-    var body: some View {
-        Text(JarvisWidgetPhrase.now(data, language: language))
-            .font(font.weight(.semibold))
-            .foregroundStyle(data.approvals > 0 ? JarvisPalette.shared.primaryColor : Color.primary)
-            .lineLimit(2)
-            .minimumScaleFactor(0.8)
-    }
-}
-
-/// A count tile: bordered, the number accented when it is above zero. Nothing is tappable inside the widget.
-private struct JarvisHomeTile: View {
-    let value: String
-    let title: String
-    var isAccent = false
-
-    var body: some View {
-        VStack(spacing: 1) {
-            Text(value)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(isAccent ? JarvisPalette.shared.primaryColor : Color.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(title)
-                .font(.system(size: 9))
-                .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .jarvisPadding(.vertical, .compact)
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(isAccent ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.35), lineWidth: 1)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// Small: the orb (36 pt) and the Now phrase.
+/// Jarvis (small): the mark, a Talk button and a chat button. The header says when something waits on the user.
 struct JarvisHomeSmallWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.home, language: language, emptyCopy: .allQuiet, skeletonRows: 2) { data, stale in
-            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                JarvisWidgetOrb(size: 36)
-                Spacer(minLength: 0)
-                JarvisHomeNowPhrase(data: data, language: language, font: .title3)
+        VStack(spacing: 0) {
+            JarvisWidgetHeader(
+                title: "Jarvis",
+                trailing: JarvisWidgetAgenda.needsYou(entry),
+                trailingIsAccent: true
+            )
+            Spacer(minLength: 0)
+            JarvisWidgetMark(size: 44)
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                JarvisWidgetOpenButton(topic: .voice) {
+                    JarvisWidgetPill(icon: .micFill, title: JarvisWidgetCopy.talk.text(language: language), isPrimary: true)
+                }
+                JarvisWidgetOpenButton(topic: .chat) {
+                    JarvisWidgetPill(icon: .ellipsisBubble, title: nil)
+                }
+                .accessibilityLabel(JarvisWidgetCopy.chat.text(language: language))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .jarvisWidgetStaleAppearance(stale)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .jarvisWidgetSurface()
     }
 }
 
-/// Medium: the orb (40 pt) and the Now phrase, then three tiles: Approvals, Workouts done of target and Tasks.
+/// Today (medium): the entries still to come on the left, the open tasks on the right.
 struct JarvisHomeMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.home, language: language, emptyCopy: .allQuiet, skeletonRows: 3) { data, stale in
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                HStack(spacing: 10) {
-                    JarvisWidgetOrb(size: 40)
-                    JarvisHomeNowPhrase(data: data, language: language)
-                    Spacer(minLength: 0)
-                }
-                JarvisThemeHStack(spacing: .small) {
-                    JarvisHomeTile(
-                        value: "\(data.approvals)", title: JarvisWidgetCopy.approvals.text(language: language),
-                        isAccent: data.approvals > 0
-                    )
-                    JarvisHomeTile(
-                        value: workouts, title: JarvisWidgetCopy.workouts.text(language: language)
-                    )
-                    JarvisHomeTile(
-                        value: tasks.map(String.init) ?? "–", title: JarvisWidgetCopy.tasks.text(language: language),
-                        isAccent: (tasks ?? 0) > 0
-                    )
+        JarvisWidgetStateView(state: entry.agenda, language: language, emptyCopy: .nothingPlanned, skeletonRows: 3) { data, stale in
+            VStack(alignment: .leading, spacing: 8) {
+                JarvisWidgetHeader(
+                    title: "\(JarvisWidgetCopy.today.text(language: language)) \u{00b7} \(JarvisWidgetAgenda.shortDay(entry.date, language: language))",
+                    trailing: tasksText(language: language)
+                )
+                HStack(alignment: .top, spacing: 14) {
+                    events(data, language: language)
+                    tasks(language: language)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -98,36 +55,77 @@ struct JarvisHomeMediumWidgetView: View {
         .jarvisWidgetSurface()
     }
 
-    /// Workouts done of target, from the Gym data; a dash while that data is missing.
-    private var workouts: String {
-        guard case .content(let gym, _) = entry.gym else { return "–" }
-        return "\(gym.workoutsDone)/\(gym.workoutsTarget)"
+    private func tasksText(language: JarvisAppLanguage) -> String? {
+        let count = JarvisWidgetAgenda.openTasks(entry).count
+        return count > 0 ? JarvisWidgetPhrase.tasksToday(count, language: language) : nil
     }
 
-    private var tasks: Int? {
-        guard case .content(let notes, _) = entry.notes else { return nil }
-        return notes.tasksToday
+    private func events(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {
+        let rows = JarvisWidgetAgenda.visibleEvents(data, at: entry.date, limit: 4)
+        return VStack(alignment: .leading, spacing: 7) {
+            if rows.isEmpty {
+                Text(JarvisWidgetCopy.nothingMoreToday.text(language: language))
+                    .font(JarvisWidgetType.text(12))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+            }
+            ForEach(rows, id: \.id) { event in
+                JarvisWidgetEventRow(
+                    time: JarvisWidgetPhrase.time(event.start, language: language),
+                    title: event.title,
+                    past: event.end <= entry.date
+                )
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func tasks(language: JarvisAppLanguage) -> some View {
+        let open = JarvisWidgetAgenda.openTasks(entry)
+        let rows = Array(open.prefix(3))
+        return VStack(alignment: .leading, spacing: 7) {
+            if rows.isEmpty {
+                Text(JarvisWidgetCopy.emptyTasks.text(language: language))
+                    .font(JarvisWidgetType.text(12))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+            }
+            ForEach(rows, id: \.id) { task in
+                JarvisWidgetTaskRow(
+                    title: task.title,
+                    trailing: JarvisWidgetAgenda.trailing(task, now: entry.date, language: language),
+                    late: JarvisWidgetAgenda.isLate(task, now: entry.date)
+                )
+            }
+            Spacer(minLength: 0)
+            if open.count > rows.count {
+                JarvisWidgetFooter(text: JarvisWidgetCopy.moreCount.formatted(String(open.count - rows.count), language: language))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
-/// Large: the orb (52 pt) and the Now phrase in the header, then up to three rows: the top Software Factory item, the
-/// Gym status and the first task today. A row whose data is missing is left out.
+/// Day (large): the date and what waits on the user, the entries with their length and place, the open tasks and one
+/// line of movement.
 struct JarvisHomeLargeWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.home, language: language, emptyCopy: .allQuiet, skeletonRows: 4) { data, stale in
-            VStack(alignment: .leading, spacing: 14) {
-                JarvisThemeHStack(spacing: .medium) {
-                    JarvisWidgetOrb(size: 52)
-                    JarvisHomeNowPhrase(data: data, language: language, font: .title3)
-                    Spacer(minLength: 0)
-                }
-                if factoryItem != nil || gym != nil || firstTask != nil {
-                    JarvisWidgetOutlinedList {
-                        rows(language: language)
-                    }
+        JarvisWidgetStateView(state: entry.agenda, language: language, emptyCopy: .nothingPlanned, skeletonRows: 4) { data, stale in
+            VStack(alignment: .leading, spacing: 9) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetAgenda.longDay(entry.date, language: language),
+                    trailing: JarvisWidgetAgenda.needsYou(entry),
+                    trailingIsAccent: true
+                )
+                JarvisWidgetDivider()
+                events(data, language: language)
+                JarvisWidgetDivider()
+                tasks(language: language)
+                Spacer(minLength: 0)
+                if let line = JarvisWidgetAgenda.healthLine(entry) {
+                    JarvisWidgetFooter(text: line)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -136,35 +134,40 @@ struct JarvisHomeLargeWidgetView: View {
         .jarvisWidgetSurface()
     }
 
-    private var factoryItem: JarvisFactoryWidgetData.Task? {
-        guard case .content(let factory, _) = entry.factory else { return nil }
-        return factory.tasks.first
-    }
-
-    private var gym: JarvisGymWidgetData? {
-        guard case .content(let gym, _) = entry.gym else { return nil }
-        return gym
-    }
-
-    private var firstTask: JarvisNotesWidgetData.Task? {
-        guard case .content(let notes, _) = entry.notes else { return nil }
-        return notes.tasks.first
-    }
-
-    @ViewBuilder
-    private func rows(language: JarvisAppLanguage) -> some View {
-        if let item = factoryItem {
-            JarvisWidgetListRow(dot: JarvisWidgetPalette.status(item.status), title: item.title, detail: item.detail)
+    private func events(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {
+        let rows = JarvisWidgetAgenda.visibleEvents(data, at: entry.date, limit: 5)
+        return VStack(alignment: .leading, spacing: 8) {
+            if rows.isEmpty {
+                Text(JarvisWidgetCopy.nothingMoreToday.text(language: language))
+                    .font(JarvisWidgetType.text(12))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+            }
+            ForEach(rows, id: \.id) { event in
+                JarvisWidgetEventRow(
+                    time: JarvisWidgetPhrase.time(event.start, language: language),
+                    title: event.title,
+                    detail: JarvisWidgetAgenda.detail(event, language: language),
+                    past: event.end <= entry.date
+                )
+            }
         }
-        if let gym {
-            let status = JarvisWidgetPhrase.gym(gym, language: language)
-            JarvisWidgetListRow(dot: JarvisWidgetPalette.lift, title: status.title, detail: status.detail)
-        }
-        if let task = firstTask {
-            JarvisWidgetListRow(
-                dot: JarvisWidgetPalette.secondaryAccent, title: task.title,
-                detail: JarvisWidgetPhrase.when(task, language: language)
-            )
+    }
+
+    private func tasks(language: JarvisAppLanguage) -> some View {
+        let rows = Array(JarvisWidgetAgenda.openTasks(entry).prefix(4))
+        return VStack(alignment: .leading, spacing: 8) {
+            if rows.isEmpty {
+                Text(JarvisWidgetCopy.emptyTasks.text(language: language))
+                    .font(JarvisWidgetType.text(12))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+            }
+            ForEach(rows, id: \.id) { task in
+                JarvisWidgetTaskRow(
+                    title: task.title,
+                    trailing: JarvisWidgetAgenda.trailing(task, now: entry.date, language: language),
+                    late: JarvisWidgetAgenda.isLate(task, now: entry.date)
+                )
+            }
         }
     }
 }
