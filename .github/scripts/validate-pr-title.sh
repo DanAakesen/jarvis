@@ -7,7 +7,7 @@ fail() {
   message="${message//%/%25}"
   message="${message//$'\r'/%0D}"
   message="${message//$'\n'/%0A}"
-  printf '::error::%s\n' "$message" >&2
+  printf '::warning title=PR title::%s\n' "$message" >&2
   exit 1
 }
 

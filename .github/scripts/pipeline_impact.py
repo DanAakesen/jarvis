@@ -16,14 +16,14 @@ CHECK_ONLY_WORKFLOWS = {
     "backend-ci.yml", "ci.yml", "codeql.yml", "copilot-ready.yml", "copilot-setup-steps.yml",
     "database-ci.yml", "foundry-contract.yml", "jarvis-agent-ci.yml", "plan-status.yml",
     "pr-title.yml", "project-board.yml", "runner-ci.yml", "runner-deploy.yml", "web-ci.yml",
-    "worker-label.yml", "vault-mirror-ci.yml",
+    "vault-mirror-ci.yml",
     "ios-ci.yml", "ios-testflight.yml", "watch-build.yml", "chat-diagnostics.yml", "factory-capacity.yml", "factory-sandboxes.yml", "factory-runtime.yml",
 }
 CHECK_ONLY_SCRIPTS = {
     "native_push_readiness.py", "configure_native_push.py",
     "deploy_plan.py", "deploy_smoke.py", "smoke_reasons.py", "pipeline_impact.py",
     "pipeline_evidence.py", "release_state.py", "project_board.py", "plan_status.py",
-    "worker_label.py", "ci_timing.py", "python-ci.sh", "normalize-pr-title.sh", "validate-pr-title.sh",
+    "ci_timing.py", "python-ci.sh", "normalize-pr-title.sh", "validate-pr-title.sh",
     "chat_failure_diagnostics.py", "inspect_factory_capacity.py", "reuse_factory_image.py", "provision_managed_chat.py", "provision_managed_chat_handoff.sh",
     "provision_pi_agent.py", "pi_smoke_report.py",
     "vault_mirror_probe.py",
