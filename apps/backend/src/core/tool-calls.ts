@@ -169,12 +169,14 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
       return 'Web search is unavailable right now. Nothing was looked up.';
     }
     if (tool === 'browser_do' || tool === 'browser_do_shared') {
-      const browser = (result as { browser?: unknown; acted?: unknown; observed?: unknown } | null)?.browser;
-      const acted = (result as { acted?: unknown } | null)?.acted;
-      const observed = (result as { observed?: unknown } | null)?.observed;
+      const browserResult = result as { status?: unknown; browser?: unknown; acted?: unknown; observed?: unknown } | null;
+      const browser = browserResult?.browser;
       if (browser === 'shared app tab' || browser === 'Jarvis app panel tab' || browser === 'Chrome') {
         const target = browser === 'Chrome' ? 'Chrome' : `the ${browser}`;
-        return acted === false || observed !== undefined
+        if (browserResult?.status === 'not_completed') {
+          return `Not done. Could not complete the browser task in ${target}; nothing was clicked or changed.`;
+        }
+        return browserResult?.acted === false || browserResult?.observed !== undefined
           ? `Observed ${target}; nothing was clicked or changed.`
           : `Completed the browser task in ${target}.`;
       }

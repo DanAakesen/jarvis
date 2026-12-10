@@ -79,7 +79,7 @@ describe('Windows pane operations', () => {
     await expect(browserDo.execute({goal:'Show the article',surface:'panel'},request,new AbortController().signal)).rejects.toThrow(/only available from the Jarvis app/u);
   });
 
-  it('observes a shared app tab in one step only on explicit mode "observe", redacts sensitive fields, and keeps no-mode on the act path', async () => {
+  it('observes a shared app tab in one step only on explicit mode "observe", redacts sensitive controls and credential URL params without false positives, and keeps no-mode on the act path', async () => {
     const tabId = 'web-' + randomUUID();
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const grant = randomUUID();
@@ -94,13 +94,25 @@ describe('Windows pane operations', () => {
       return {
         tabId,
         snapshotId: randomUUID(),
-        title: 'Example Docs',
-        url: 'https://example.org/docs',
+        title: 'Hotpot Tokenization Guide 2026',
+        url: 'https://example.org/docs?q=hotpot&token=secret123&apiKey=k9&sig=abc&page=2#section=top&code=482913&auth_token=xyz',
         elements: empty ? [] : [
-          { index: 0, role: 'heading', name: 'Getting started', value: '' },
-          { index: 1, role: 'textbox', name: 'Password', value: 'hunter2' },
-          { index: 2, role: 'textbox', name: 'One-time verification code', value: '482913' },
-          { index: 3, role: 'textbox', name: '482913', value: '482913' },
+          { index: 0, role: 'heading', name: 'Getting started 482913', value: '' },
+          // True positives: sensitive field names (word/segment boundaries: camelCase, snake_case, kebab-case, spaces)
+          { index: 1, role: 'textbox', name: 'userPassword', value: 'hunter2' },
+          { index: 2, role: 'textbox', name: 'api_token', value: 'tok_live_123' },
+          { index: 3, role: 'textbox', name: 'client-secret', value: 'shh' },
+          { index: 4, role: 'textbox', name: 'One-time verification code', value: '482913' },
+          { index: 5, role: 'textbox', name: 'OTP', value: '482913' },
+          // True positive: code control value redacted; contiguous Luhn card number redacted
+          { index: 6, role: 'textbox', name: 'Login PIN', value: '482913' },
+          { index: 7, role: 'textbox', name: 'Billing note', value: 'Card 4532-0151-1283-0366' },
+          // False positives that MUST be preserved: substring words, non-code numbers, scattered digits
+          { index: 8, role: 'textbox', name: 'Hotpot order', value: '2026' },
+          { index: 9, role: 'textbox', name: 'Footprint', value: '1234' },
+          { index: 10, role: 'textbox', name: 'Secretary', value: '14999' },
+          { index: 11, role: 'textbox', name: 'Tokenization', value: 'Ref 4532 item 0151 batch 1283 lot 0366' },
+          { index: 12, role: 'textbox', name: 'Postal code', value: '2100' },
         ],
       };
     });
@@ -126,7 +138,7 @@ describe('Windows pane operations', () => {
     const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
     const browserDo = tools.find((tool) => tool.name === 'browser_do')!;
 
-    // Explicit observe finishes in 1 inspect call, carries acted:false, redacts sensitive fields, and never calls decide/Chrome.
+    // Explicit observe finishes in 1 inspect call, carries acted:false, redacts sensitive controls & URL params, and never calls decide/Chrome.
     const observed = await windowsTurn.run(origin, () =>
       browserDoShared.execute({ goal: 'Can you see the browser window?', mode: 'observe' }, request, new AbortController().signal));
     expect(observed).toMatchObject({
@@ -136,11 +148,17 @@ describe('Windows pane operations', () => {
       tabId,
       steps: 1,
       observed: {
-        title: 'Example Docs',
-        url: 'https://example.org/docs',
+        title: 'Hotpot Tokenization Guide 2026',
+        url: 'https://example.org/docs?q=hotpot&page=2#section=top',
         elements: [
-          { index: 0, role: 'heading', name: 'Getting started', value: '' },
-          { index: 3, role: 'textbox', name: '[redacted]', value: '[redacted]' },
+          { index: 0, role: 'heading', name: 'Getting started 482913', value: '' },
+          { index: 6, role: 'textbox', name: 'Login PIN', value: '[redacted]' },
+          { index: 7, role: 'textbox', name: 'Billing note', value: 'Card [redacted]' },
+          { index: 8, role: 'textbox', name: 'Hotpot order', value: '2026' },
+          { index: 9, role: 'textbox', name: 'Footprint', value: '1234' },
+          { index: 10, role: 'textbox', name: 'Secretary', value: '14999' },
+          { index: 11, role: 'textbox', name: 'Tokenization', value: 'Ref 4532 item 0151 batch 1283 lot 0366' },
+          { index: 12, role: 'textbox', name: 'Postal code', value: '2100' },
         ],
       },
     });
@@ -174,7 +192,7 @@ describe('Windows pane operations', () => {
       .rejects.toThrow(/only covers the shared Jarvis browser tab/u);
   });
 
-  it('returns the last observation truthfully if an act run on a shared app tab hits the step limit with zero actions', async () => {
+  it('returns not_completed with the last observation if an act run on a shared app tab hits the step limit with zero actions', async () => {
     const tabId = 'web-' + randomUUID();
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const grant = randomUUID();
@@ -184,7 +202,7 @@ describe('Windows pane operations', () => {
           tabId,
           snapshotId: randomUUID(),
           title: 'Status Page',
-          url: 'https://example.org/status',
+          url: 'https://example.org/status?session=secret-sess&view=all',
           elements: [{ index: 0, role: 'heading', name: 'All systems operational', value: '' }],
         };
       }
@@ -210,17 +228,17 @@ describe('Windows pane operations', () => {
       { maxSteps: 2 },
     );
     const noActResult = await windowsTurn.run(origin, () =>
-      noActAgent.runSharedTask({ goal: 'Check the status page', screenDescription: 'The status tab' }, request, new AbortController().signal));
+      noActAgent.runSharedTask({ goal: 'Click submit', screenDescription: 'The status tab' }, request, new AbortController().signal));
     expect(noActResult).toMatchObject({
-      status: 'completed',
+      status: 'not_completed',
       acted: false,
       browser: 'shared app tab',
       tabId,
       steps: 2,
-      observed: { title: 'Status Page', url: 'https://example.org/status' },
+      observed: { title: 'Status Page', url: 'https://example.org/status?view=all' },
     });
-    expect(noActResult.result).toContain('without taking an action');
-    expect(noActResult.result).toContain('Nothing was clicked or changed');
+    expect(noActResult.result).toContain('was NOT performed and could not be completed');
+    expect(noActResult.result).not.toContain('call again with mode "act"');
 
     // When an action WAS taken, hitting the step limit still throws the refusal.
     const actedAgent = createBrowserAgent(

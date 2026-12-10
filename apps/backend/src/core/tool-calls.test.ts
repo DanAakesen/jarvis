@@ -40,6 +40,12 @@ describe('the confirmation of a failed or refused tool call', () => {
       observed: { title: 'Docs', url: 'https://example.org', elements: [] },
     })).toBe('Observed the shared app tab; nothing was clicked or changed.');
     expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'not_completed',
+      acted: false,
+      browser: 'shared app tab',
+      observed: { title: 'Docs', url: 'https://example.org', elements: [] },
+    })).toBe('Not done. Could not complete the browser task in the shared app tab; nothing was clicked or changed.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
       status: 'completed',
       browser: 'shared app tab',
     })).toBe('Completed the browser task in the shared app tab.');
