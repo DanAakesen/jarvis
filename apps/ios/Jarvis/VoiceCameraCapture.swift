@@ -138,6 +138,73 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private(set) var position: AVCaptureDevice.Position = .back
     private(set) var lens: VoiceCameraLens = .wide
 
+    /// Called on the main queue when the system pauses the camera (a call, another app) and when it comes back.
+    var onInterruption: (@Sendable (Bool) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return storedInterruptionHandler }
+        set { lock.lock(); storedInterruptionHandler = newValue; lock.unlock() }
+    }
+    private var storedInterruptionHandler: (@Sendable (Bool) -> Void)?
+    private var interruptionObservers: [any NSObjectProtocol] = []
+
+    private static let maximumZoom: CGFloat = 6
+
+    /// Zoom factor of the active device, 1 being its own field of view.
+    var zoomFactor: CGFloat {
+        (session.inputs.first as? AVCaptureDeviceInput)?.device.videoZoomFactor ?? 1
+    }
+
+    func setZoom(_ factor: CGFloat) {
+        queue.async { [session] in
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+            let upper = min(device.maxAvailableVideoZoomFactor, Self.maximumZoom)
+            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), upper)
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = clamped
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    /// Focuses and meters on a point given in the device's own 0...1 space (see `captureDevicePointConverted`).
+    func focus(atDevicePoint point: CGPoint) {
+        queue.async { [session] in
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.autoExpose) {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .autoExpose
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    private func observeInterruptions() {
+        let center = NotificationCenter.default
+        let report: @Sendable (Bool) -> Void = { [weak self] interrupted in
+            self?.onInterruption?(interrupted)
+        }
+        interruptionObservers = [
+            center.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main
+            ) { _ in report(true) },
+            center.addObserver(
+                forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main
+            ) { _ in report(false) },
+        ]
+    }
+
+    private func stopObservingInterruptions() {
+        interruptionObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        interruptionObservers = []
+    }
+
     static var isAuthorized: Bool {
         AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
@@ -176,6 +243,8 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             }
         }
         try result.get()
+        stopObservingInterruptions()
+        observeInterruptions()
     }
 
     /// Swaps the active camera without restarting the session and remembers the choice.
@@ -215,6 +284,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     }
 
     func stop() {
+        stopObservingInterruptions()
         queue.async { [session, output] in
             output.setSampleBufferDelegate(nil, queue: nil)
             if session.isRunning { session.stopRunning() }

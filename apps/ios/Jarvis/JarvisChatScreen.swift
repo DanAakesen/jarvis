@@ -71,6 +71,7 @@ struct JarvisChatScreen: View {
     @State private var isPreparingCamera = false
     @State private var cameraPreparationID = UUID()
     @State private var photoCaptureID = UUID()
+    @State private var showsCameraScreen = false
     @State private var screenShare = ScreenShareSession()
     private var isScreenSharing: Bool { screenShare.state == .live }
     @State private var screenSharePickerToken = 0
@@ -257,6 +258,9 @@ struct JarvisChatScreen: View {
         .onChange(of: photoSelection) { _, selection in
             guard !selection.isEmpty else { return }
             Task { await importPhotos(selection) }
+        }
+        .fullScreenCover(isPresented: $showsCameraScreen) {
+            JarvisCameraScreen { completeCameraPhoto($0) }
         }
         .sheet(item: $presentedSheet, onDismiss: activitySheetDismissed) { sheet in
             switch sheet {
@@ -1000,48 +1004,15 @@ struct JarvisChatScreen: View {
             return
         }
         if isScreenSharing { stopScreenSharing() }
-        stopCameraAfterPhoto = cameraCapture == nil
-        if cameraCapture != nil {
-            presentedSheet = .camera
-            return
-        }
-        let requestID = UUID()
-        cameraPreparationID = requestID
-        isPreparingCamera = true
-        Task {
-            let capture = await makeCameraCapture()
-            guard cameraPreparationID == requestID else {
-                capture?.stop()
-                return
-            }
-            isPreparingCamera = false
-            guard let capture else { return }
-            cameraCapture = capture
-            presentedSheet = .camera
-        }
+        showsCameraScreen = true
     }
 
     private func toggleVideo() {
         guard !model.fixtureMode else { return }
-        if isVideoEnabled {
-            stopVideo()
-            return
-        }
         if isScreenSharing { stopScreenSharing() }
-        let requestID = UUID()
-        cameraPreparationID = requestID
-        isPreparingCamera = true
-        Task {
-            let capture = await makeCameraCapture()
-            guard cameraPreparationID == requestID else {
-                capture?.stop()
-                return
-            }
-            isPreparingCamera = false
-            guard let capture else { return }
-            cameraCapture = capture
-            isVideoEnabled = true
-        }
+        // Live video lives in Voice now; open it with the camera already on.
+        voiceModel?.startsWithCamera = true
+        onNavigate(.voice)
     }
 
     private func makeCameraCapture() async -> VoiceCameraCapture? {

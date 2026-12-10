@@ -22,7 +22,13 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var isMinimized = false
     private(set) var returnToChatRequested = false
     private(set) var isCameraEnabled = false
-    private(set) var isPhotoSession = false
+    /// True from the tap on "Enable video" until the camera runs or fails; the line already says "Camera on".
+    private(set) var isCameraStarting = false
+    private(set) var cameraUnavailable = false
+    /// The system paused the camera (a call, another app); the preview holds its last frame.
+    private(set) var isCameraInterrupted = false
+    private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    private(set) var isTorchOn = false
     private(set) var cameraPermissionDenied = false
     private(set) var isScreenSharing = false
     private(set) var visualInputUnavailable = false
@@ -40,6 +46,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var isRunningTool = false
     /// Simulator screenshots only: opens the plus sheet on launch.
     private(set) var screenshotOpensPlus = false
+    /// Simulator screenshots only: the live video is shown expanded on launch.
+    private(set) var screenshotVideoExpanded = false
 
     private let screenshotConnectionLost: Bool
     private var audio = VoiceAudioEngine()
@@ -54,6 +62,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
     private let screenShareBridge = VoiceScreenShareBridge()
     @ObservationIgnored private var audioRouteObserver: AnyCancellable?
+    @ObservationIgnored private var cameraBackgroundObserver: AnyCancellable?
+    /// Chat's "Enable video" opens Voice with the camera on: the screen starts it once the session is up.
+    var startsWithCamera = false
     private var captureTask: Task<Void, Never>?
     private var captureReadinessTask: Task<Void, Never>?
     private var screenShareMonitorTask: Task<Void, Never>?
@@ -64,7 +75,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var voiceSessionID: String?
     private var liveStreamTask: Task<Void, Never>?
     private var activeResponseID: String?
-    private var photoForNextTurn: Data?
+    /// The picture taken in the camera screen; it goes to Jarvis with the next question and is shown until then.
+    private(set) var photoForNextTurn: Data?
     private var sessionGeneration = 0
     private var isStarting = false
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
@@ -134,6 +146,26 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 isCaptionsEnabled = false
             }
             screenshotOpensPlus = arguments.contains("--screenshot-voice-plus")
+            if let video = arguments.first(where: { $0.hasPrefix("--screenshot-voice-video=") })?
+                .split(separator: "=").last {
+                switch video {
+                case "small": isCameraEnabled = true
+                case "expanded":
+                    isCameraEnabled = true
+                    screenshotVideoExpanded = true
+                case "paused":
+                    isCameraEnabled = true
+                    isCameraInterrupted = true
+                case "starting": isCameraStarting = true
+                case "refused": cameraPermissionDenied = true
+                case "unavailable": cameraUnavailable = true
+                default: break
+                }
+            }
+            if arguments.contains("--screenshot-voice-photo") {
+                photoForNextTurn = JarvisStandInPicture.jpegData()
+                photoIsReady = true
+            }
 #endif
         }
 #endif
@@ -505,9 +537,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         screenShareBridge.requestStop()
         stopScreenShareMonitoring()
         stopAudio()
+        cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
         isCameraEnabled = false
+        isCameraStarting = false
+        isCameraInterrupted = false
+        isTorchOn = false
+        cameraUnavailable = false
         isScreenSharing = false
         visualInputUnavailable = false
         updateLiveStream()
@@ -558,8 +595,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     func startCamera() async {
-        guard canUseControls, !visualInputUnavailable, !isCameraEnabled else { return }
+        guard canUseControls, !visualInputUnavailable, !isCameraEnabled, !isCameraStarting else { return }
         let generation = sessionGeneration
+        isCameraStarting = true
+        cameraUnavailable = false
+        defer { isCameraStarting = false }
         let cameraAllowed = await VoiceCameraCapture.requestAccess()
         guard sessionGeneration == generation, canUseControls else { return }
         guard cameraAllowed else {
@@ -567,71 +607,88 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             return
         }
         cameraPermissionDenied = false
-        if isPhotoSession {
-            camera?.stop()
-            camera = nil
-            isPhotoSession = false
-        }
         let capture = VoiceCameraCapture()
         do {
             try capture.start()
             camera = capture
+            cameraPosition = capture.position
+            isTorchOn = false
+            isCameraInterrupted = false
+            capture.onInterruption = { [weak self] interrupted in
+                Task { @MainActor in self?.isCameraInterrupted = interrupted }
+            }
             isCameraEnabled = true
+            cameraBackgroundObserver = NotificationCenter.default
+                .publisher(for: UIApplication.didEnterBackgroundNotification)
+                .sink { [weak self] _ in
+                    // The camera never runs behind the lock screen or another app.
+                    Task { @MainActor in
+                        guard let self, self.isCameraEnabled else { return }
+                        await self.stopCamera()
+                    }
+                }
             updateLiveStream()
-            photoIsReady = false
             if let sessionClient { try await sessionClient.setCameraState(on: true) }
         } catch {
             guard sessionGeneration == generation else { return }
             capture.stop()
             camera = nil
             isCameraEnabled = false
-            errorMessage = JarvisVoiceLocalization.string(.cameraUnavailable)
+            cameraUnavailable = true
         }
     }
 
-    /// Camera for a single photo while live video is off. Nothing is streamed and the session is not told that
-    /// video is on; `endPhotoSession` releases the camera again.
-    func beginPhotoSession() async -> Bool {
-        guard canUseControls, !visualInputUnavailable else { return false }
-        if camera != nil { return true }
-        let generation = sessionGeneration
-        let allowed = await VoiceCameraCapture.requestAccess()
-        guard sessionGeneration == generation, canUseControls else { return false }
-        guard allowed else {
-            cameraPermissionDenied = true
-            return false
-        }
+    /// Closes the "cannot use the camera" or "unavailable" message; voice carries on without video.
+    func dismissCameraProblem() {
         cameraPermissionDenied = false
-        let capture = VoiceCameraCapture()
-        do {
-            try capture.start()
-        } catch {
-            capture.stop()
-            errorMessage = JarvisVoiceLocalization.string(.cameraUnavailable)
-            return false
-        }
-        camera = capture
-        isPhotoSession = true
-        return true
+        cameraUnavailable = false
     }
 
-    func endPhotoSession() {
-        guard isPhotoSession else { return }
-        isPhotoSession = false
-        if !isCameraEnabled {
-            camera?.stop()
-            camera = nil
+    func switchCamera() {
+        guard let camera, isCameraEnabled else { return }
+        let target: AVCaptureDevice.Position = camera.position == .back ? .front : .back
+        guard VoiceCameraCapture.hasCamera(position: target) else { return }
+        do {
+            try camera.select(position: target, lens: .wide)
+            cameraPosition = camera.position
+            isTorchOn = false
+        } catch {
+            cameraUnavailable = true
         }
+    }
+
+    /// After the camera screen shared this camera: it may have switched lens or side.
+    func refreshCameraPosition() {
+        guard let camera, camera.position != cameraPosition else { return }
+        cameraPosition = camera.position
+        isTorchOn = false
+    }
+
+    var canSwitchCamera: Bool {
+        guard isCameraEnabled else { return false }
+        // Only a simulator fixture shows video without a capture.
+        guard let camera else { return true }
+        return VoiceCameraCapture.hasCamera(position: camera.position == .back ? .front : .back)
+    }
+
+    var hasTorch: Bool { isCameraEnabled && cameraPosition == .back && (camera?.hasTorch ?? true) }
+
+    func toggleTorch() {
+        guard hasTorch, let camera else { return }
+        isTorchOn.toggle()
+        camera.setTorch(isTorchOn)
     }
 
     func stopCamera() async {
         let generation = sessionGeneration
+        cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
         isCameraEnabled = false
+        isCameraStarting = false
+        isCameraInterrupted = false
+        isTorchOn = false
         updateLiveStream()
-        photoForNextTurn = nil
-        photoIsReady = false
         if let sessionClient {
             do {
                 try await sessionClient.setCameraState(on: false)
@@ -642,13 +699,20 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
 
-    func capturePhotoForNextTurn() {
-        guard let frame = camera?.capturePhoto() else {
+    /// Takes a picture from the camera screen to go with the next question; `JarvisPhotoEncoder` brings it down to the
+    /// size the upload accepts.
+    func attachPhoto(_ jpeg: Data) {
+        guard let frame = JarvisPhotoEncoder.voiceFrame(from: jpeg) else {
             errorMessage = JarvisVoiceLocalization.string(.frameUnavailable)
             return
         }
         photoForNextTurn = frame
         photoIsReady = true
+    }
+
+    func discardPhoto() {
+        photoForNextTurn = nil
+        photoIsReady = false
     }
 
     func setScreenSharing(_ enabled: Bool) async {
@@ -951,6 +1015,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveActivitySessionID = nil
         screenShareBridge.requestStop()
         stopScreenShareMonitoring()
+        cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
         isCameraEnabled = false

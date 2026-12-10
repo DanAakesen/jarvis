@@ -12,6 +12,7 @@ enum VoiceDesign {
     static let stateDot: CGFloat = 6
     static let stateGap: CGFloat = 7
     static let stateFontSize: CGFloat = 12.5
+    static let stateDividerHeight: CGFloat = 12
 
     // Captions
     static let captionsHeight: CGFloat = 132
