@@ -100,6 +100,7 @@ struct JarvisSettingsArea: View {
 
     let client: JarvisSettingsClient?
     var proactiveClient: JarvisProactiveClient?
+    @Binding var initialPage: JarvisSettingsPageID?
     let onSignedOut: () -> Void
 
     @State private var model: JarvisSettingsSaveModel
@@ -115,9 +116,15 @@ struct JarvisSettingsArea: View {
     @State private var loadGeneration = 0
     @State private var debugState: String?
 
-    init(client: JarvisSettingsClient?, proactiveClient: JarvisProactiveClient? = nil, onSignedOut: @escaping () -> Void) {
+    init(
+        client: JarvisSettingsClient?,
+        proactiveClient: JarvisProactiveClient? = nil,
+        initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
+        onSignedOut: @escaping () -> Void
+    ) {
         self.client = client
         self.proactiveClient = proactiveClient
+        self._initialPage = initialPage
         self.onSignedOut = onSignedOut
         _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
     }
@@ -146,10 +153,19 @@ struct JarvisSettingsArea: View {
                 footer: { bottomBar }
             )
             .task {
+                if let target = initialPage {
+                    path = [target]
+                    initialPage = nil
+                }
                 if model.response == nil { await reload() }
                 #if DEBUG
                 applyDebugState()
                 #endif
+            }
+            .onChange(of: initialPage) { _, target in
+                guard let target else { return }
+                path = [target]
+                initialPage = nil
             }
             .onDisappear {
                 model.flush()
