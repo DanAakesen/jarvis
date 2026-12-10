@@ -160,7 +160,8 @@ struct JarvisCalendarWeek: View {
             newEventBlock(column: column)
             editorBox(width: width, column: column)
         }
-        .frame(width: width, height: gridHeight, alignment: .topLeading)
+        .frame(width: width, height: gridHeight + (model.editor == nil ? 0 : JarvisCalendarMetrics.editorRoom),
+               alignment: .topLeading)
     }
 
     private func columnRules(column: CGFloat) -> some View {
@@ -393,18 +394,17 @@ struct JarvisCalendarWeek: View {
 
     // MARK: Editor
 
+    /// The box opens just under the event, in room added below the hours while an editor is open, so its title is
+    /// always inside the scrolled area whatever the hour.
     @ViewBuilder private func editorBox(width: CGFloat, column: CGFloat) -> some View {
         if let session = model.editor {
-            let start = session.occurrence.start
-            let startY = format.clock(start) * hour
+            let startY = format.clock(session.occurrence.start) * hour
             let endY = max(startY + JarvisCalendarMetrics.minimumEventHeight,
                            format.clock(session.occurrence.end) * hour)
-            let above = format.clock(start) >= JarvisCalendarMetrics.editorAboveHour
             let boxWidth = max(1, width - gutter - theme.spacing.small * 2)
             JarvisCalendarEditorBox(session: session, model: model, isShort: true)
                 .frame(width: boxWidth)
-                .frame(width: boxWidth, height: above ? startY : nil, alignment: .bottom)
-                .offset(x: gutter + theme.spacing.small, y: above ? 0 : endY + theme.spacing.xxSmall)
+                .offset(x: gutter + theme.spacing.small, y: endY + theme.spacing.xxSmall)
                 .zIndex(4)
         }
     }

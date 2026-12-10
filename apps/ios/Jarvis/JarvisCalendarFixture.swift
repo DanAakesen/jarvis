@@ -176,7 +176,7 @@ extension JarvisCalendarModel {
             searchText = text
         }
         if arguments.contains("--screenshot-calendar-new") {
-            create(on: selectedDay, minutes: 10 * 60, endMinutes: 11 * 60)
+            await createEditor(on: selectedDay, minutes: 10 * 60, endMinutes: 11 * 60)
         }
         if let id = Self.value("--screenshot-calendar-open=", in: arguments) ?? (
             arguments.contains("--screenshot-calendar-event-editor") ? "fixture-0" : nil
@@ -184,12 +184,12 @@ extension JarvisCalendarModel {
             let match = events.first { $0.id == id } ?? events.first { $0.title == id }
                 ?? events.first { $0.title == "Design review" } ?? events.first
             if let match {
-                open(match)
+                await openEditor(match)
                 if arguments.contains("--screenshot-calendar-series-editor") {
                     for _ in 0..<30 where editor?.phase != .ready {
                         try? await Task.sleep(for: .milliseconds(100))
                     }
-                    editor?.choose(.all)
+                    await editor?.choose(.all)
                 }
             }
         }

@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// A date or time in the editor's rows, drawn as a small field like the design's "Mon 7 Dec" and "13:00". The system
-/// picker lies over it, almost clear, so a tap opens the picker without its large pill showing.
+/// A date or time in the editor's rows, drawn as a small field like the design's "Mon 7 Dec" and "13:00". A tap opens
+/// the system picker in a popover, so nothing of the picker shows behind the chip.
 struct JarvisCalendarDateChip: View {
     let title: String
     let text: String
@@ -12,24 +12,43 @@ struct JarvisCalendarDateChip: View {
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @State private var isOpen = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
-        Text(text)
-            .font(JarvisFont.font(size: 12, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(design.palette.ink)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, JarvisCalendarMetrics.dateChipPadding)
-            .frame(height: JarvisCalendarMetrics.dateChipHeight)
-            .background(design.palette.fillSelected, in: shape)
-            .overlay { picker.mask { shape } }
-            .padding(.vertical, JarvisCalendarMetrics.chipHitInset)
-            .accessibilityElement(children: .contain)
+        Button { isOpen = true } label: {
+            Text(text)
+                .font(JarvisFont.font(size: 12, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(design.palette.ink)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, JarvisCalendarMetrics.dateChipPadding)
+                .frame(height: JarvisCalendarMetrics.dateChipHeight)
+                .background(design.palette.fillSelected, in: shape)
+                .padding(.vertical, JarvisCalendarMetrics.chipHitInset)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(text)
+        .accessibilityIdentifier(identifier)
+        .popover(isPresented: $isOpen) {
+            picker
+                .padding(theme.spacing.small)
+                .presentationCompactAdaptation(.popover)
+        }
     }
 
     @ViewBuilder private var picker: some View {
+        if components == .hourAndMinute {
+            field.datePickerStyle(.wheel)
+        } else {
+            field.datePickerStyle(.graphical)
+        }
+    }
+
+    @ViewBuilder private var field: some View {
         Group {
             if let minimum {
                 DatePicker(title, selection: selection, in: minimum..., displayedComponents: components)
@@ -38,8 +57,5 @@ struct JarvisCalendarDateChip: View {
             }
         }
         .labelsHidden()
-        .scaleEffect(JarvisCalendarMetrics.datePickerCover)
-        .opacity(0.02)
-        .accessibilityIdentifier(identifier)
     }
 }

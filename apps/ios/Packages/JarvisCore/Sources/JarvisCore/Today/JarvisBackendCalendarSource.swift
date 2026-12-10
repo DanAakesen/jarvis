@@ -205,7 +205,7 @@ extension JarvisBackendCalendarSource {
     /// `following` changes "this and later" of a series and returns the new series id.
     @discardableResult
     public func save(id: String, title: String, start: Date, end: Date, allDay: Bool,
-                     calendar: Calendar, version: String?, location: String, description: String,
+                     calendar: Calendar, version: String?, location: String?, description: String?,
                      recurrence: [String]?, calendarId: String? = nil, reminders: JarvisCalendarReminders? = nil,
                      transparency: String? = nil, noteLink: JarvisCalendarNoteLink = .unchanged,
                      following: Bool = false) async throws -> String? {
@@ -213,8 +213,8 @@ extension JarvisBackendCalendarSource {
             let id: String?
             let subject, start, end: String
             let allDay: Bool
-            let location: String
-            let description: String
+            let location: String?
+            let description: String?
             let recurrence: [String]?
             let calendarId: String?
             let reminders: JarvisCalendarReminders?
@@ -236,8 +236,8 @@ extension JarvisBackendCalendarSource {
                 try container.encode(start, forKey: .start)
                 try container.encode(end, forKey: .end)
                 try container.encode(allDay, forKey: .allDay)
-                try container.encode(location, forKey: .location)
-                try container.encode(description, forKey: .description)
+                try container.encodeIfPresent(location, forKey: .location)
+                try container.encodeIfPresent(description, forKey: .description)
                 try container.encodeIfPresent(recurrence, forKey: .recurrence)
                 try container.encodeIfPresent(calendarId, forKey: .calendarId)
                 try container.encodeIfPresent(transparency, forKey: .transparency)
@@ -285,6 +285,20 @@ extension JarvisBackendCalendarSource {
         guard following, response.statusCode == 200 else { return nil }
         struct Created: Decodable { let id: String }
         return (try? JSONDecoder().decode(Created.self, from: response.body))?.id
+    }
+
+    /// Moves one event by days and minutes on the calendar's clock face. The latest copy is read for its ETag and
+    /// only the new times are sent; place, notes, reminders and busy/free stay as the calendar holds them.
+    public func shift(id: String, calendarId: String?, by delta: DateComponents, calendar: Calendar) async throws {
+        let latest = try await event(id: id, calendarId: calendarId)
+        guard let version = latest.etag, !version.isEmpty else { throw JarvisCalendarSourceError.failed }
+        try await save(
+            id: latest.id, title: latest.title,
+            start: JarvisCalendarWallClock.shifted(latest.start, by: delta, calendar: calendar),
+            end: JarvisCalendarWallClock.shifted(latest.end, by: delta, calendar: calendar),
+            allDay: latest.allDay == true, calendar: calendar, version: version, location: nil, description: nil,
+            recurrence: nil, calendarId: latest.calendarId ?? calendarId
+        )
     }
 
     /// Deletes an event, or with `following` this occurrence and every later one.

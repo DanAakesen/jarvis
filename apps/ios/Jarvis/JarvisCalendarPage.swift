@@ -43,6 +43,7 @@ struct JarvisCalendarPage: View {
         }
         .task(id: model.searchText) { await model.runSearch() }
         .task { await keepNowCurrent() }
+        .onDisappear { Task { await model.closeEditor() } }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
         .confirmationDialog(
             "Move a repeating event", isPresented: pendingMoveBinding, titleVisibility: .visible,
@@ -121,6 +122,12 @@ struct JarvisCalendarPage: View {
                     message: "Other calendars need one more permission."
                 )
             }
+            if model.calendarsFailed, model.calendarsLoaded {
+                JarvisStatusBanner(
+                    systemImage: "exclamationmark.circle", title: "Calendars did not load.",
+                    message: "Showing your main calendar.", isBad: true, actionTitle: "Try again"
+                ) { model.retryCalendars() }
+            }
             if !model.failedCalendarIds.isEmpty {
                 let names = model.failedCalendarIds
                     .map { id in model.calendars.first { $0.id == id }?.name ?? "a calendar" }
@@ -132,7 +139,8 @@ struct JarvisCalendarPage: View {
             }
         }
         .padding(.horizontal, theme.spacing.large)
-        .padding(.bottom, model.isStale || model.needsConsent || !model.failedCalendarIds.isEmpty ? theme.spacing.small : 0)
+        .padding(.bottom, model.isStale || model.needsConsent || model.calendarsFailed || !model.failedCalendarIds.isEmpty
+                 ? theme.spacing.small : 0)
     }
 
     @ViewBuilder private var toast: some View {

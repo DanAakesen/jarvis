@@ -80,6 +80,7 @@ enum JarvisCalendarMoveScope { case occurrence, all }
     var pendingMove: JarvisCalendarPendingMove?
     var isCalendarsPresented = false
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var isReplacingEditor = false
     /// DEBUG launch arguments run once, after the first load.
     @ObservationIgnored var launchApplied = false
 
@@ -192,7 +193,10 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         return colourSlot(for: match)
     }
 
-    func discardEditor() { editor = nil }
+    func discardEditor() {
+        editor?.cancelPending()
+        editor = nil
+    }
 
     func isReadOnly(_ entry: JarvisTodayCalendarEntry) -> Bool {
         entry.readOnly == true || info(for: entry)?.isReadOnly == true
@@ -213,6 +217,12 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         calendarsLoaded = true
     }
 
+    func retryCalendars() {
+        Task {
+            await loadCalendars()
+            refresh()
+        }
+    }
     // MARK: Events
 
     @MainActor func load() async {
@@ -303,7 +313,16 @@ enum JarvisCalendarMoveScope { case occurrence, all }
     // MARK: Editing
 
     func open(_ entry: JarvisTodayCalendarEntry) {
-        if isSearching { endSearch() }
+        Task { await openEditor(entry) }
+    }
+
+    func create(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) {
+        Task { await createEditor(on: day, minutes: minutes, endMinutes: endMinutes) }
+    }
+
+    @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry) async {
+        if let current = editor, !current.isNew, current.occurrence.id == entry.id { return }
+        guard await prepareForNewEditor() else { return }
         let day = calendar.startOfDay(for: entry.start)
         let shown: Bool = switch mode {
         case .agenda: true
@@ -314,13 +333,27 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry)
     }
 
-    func create(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) {
-        if isSearching { endSearch() }
+    @MainActor func createEditor(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) async {
+        guard await prepareForNewEditor() else { return }
         let start = format.dateSetting(day: day, minutes: minutes ?? JarvisCalendarMetrics.creationHour * 60)
         var draft = CalendarEventDraft(start: start)
         if let endMinutes { draft.end = format.dateSetting(day: day, minutes: endMinutes) }
         draft.calendarId = newEventCalendar?.id
         editor = makeSession(draft, readOnly: false, entry: nil)
+    }
+
+    /// An open editor is saved before another one replaces it; when it cannot be saved it stays and says why.
+    private func prepareForNewEditor() async -> Bool {
+        guard !isReplacingEditor else { return false }
+        isReplacingEditor = true
+        defer { isReplacingEditor = false }
+        if isSearching { endSearch() }
+        // A new event with nothing typed has nothing to lose.
+        if let current = editor, current.isNew,
+           current.occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            discardEditor()
+        }
+        return await closeEditor()
     }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
@@ -333,21 +366,35 @@ enum JarvisCalendarMoveScope { case occurrence, all }
                 guard let self else { return }
                 self.editor = nil
                 if let undo {
-                    self.show(JarvisCalendarToast(text: "Event deleted", systemImage: "trash", actionTitle: "Undo",
-                                                  action: { Task { await undo() } }))
+                    self.show(JarvisCalendarToast(
+                        text: "Event deleted. Undo brings it back without guests.", systemImage: "trash",
+                        actionTitle: "Undo", action: { [weak self] in
+                            Task {
+                                do {
+                                    try await undo()
+                                    await self?.didChange()
+                                } catch {
+                                    self?.show(JarvisCalendarToast(
+                                        text: "Could not bring the event back.", systemImage: "exclamationmark.circle"))
+                                }
+                            }
+                        }))
                 }
                 await self.didChange()
             }
         )
     }
 
-    func closeEditor() async {
-        guard let session = editor else { return }
+    /// Saves what is pending and closes the editor. False means it stays open because the change could not be saved.
+    @discardableResult
+    func closeEditor() async -> Bool {
+        guard let session = editor else { return true }
         let closes = await session.finish()
         if closes {
-            editor = nil
+            if editor === session { editor = nil }
             await didChange()
         }
+        return closes
     }
 
     // MARK: Move
@@ -363,42 +410,44 @@ enum JarvisCalendarMoveScope { case occurrence, all }
 
     @MainActor func move(_ entry: JarvisTodayCalendarEntry, to start: Date, scope: JarvisCalendarMoveScope) async {
         guard let source else { return }
-        let shift = start.timeIntervalSince(entry.start)
+        let delta = JarvisCalendarWallClock.delta(from: entry.start, to: start, calendar: calendar)
+        let targetId = scope == .all ? (entry.recurringEventId ?? entry.id) : entry.id
         do {
-            let targetId = scope == .all ? (entry.recurringEventId ?? entry.id) : entry.id
-            try await Self.shift(source: source, calendar: calendar, id: targetId, calendarId: entry.calendarId, by: shift)
-            await didChange()
-            show(JarvisCalendarToast(
-                text: "Moved to \(format.time(start))", systemImage: "arrow.uturn.backward", actionTitle: "Undo",
-                action: { [weak self] in
-                    guard let self else { return }
-                    Task {
-                        do {
-                            try await Self.shift(source: source, calendar: self.calendar, id: targetId,
-                                                 calendarId: entry.calendarId, by: -shift)
-                            await self.didChange()
-                        } catch {
-                            self.show(JarvisCalendarToast(text: "Could not undo the move.", systemImage: "exclamationmark.circle"))
-                        }
-                    }
-                }))
+            try await source.shift(id: targetId, calendarId: entry.calendarId, by: delta, calendar: calendar)
         } catch {
-            show(JarvisCalendarToast(text: Self.reason(error, fallback: "Could not move the event."),
-                                     systemImage: "exclamationmark.circle", actionTitle: "Retry",
-                                     action: { [weak self] in Task { await self?.move(entry, to: start, scope: scope) } }))
+            await moveFailed(error, fallback: "Could not move the event.")
+            return
         }
+        await didChange()
+        show(JarvisCalendarToast(
+            text: "Moved to \(format.time(start))", systemImage: "arrow.uturn.backward", actionTitle: "Undo",
+            action: { [weak self] in
+                guard let self else { return }
+                Task {
+                    do {
+                        try await source.shift(id: targetId, calendarId: entry.calendarId,
+                                               by: JarvisCalendarWallClock.negated(delta), calendar: self.calendar)
+                        await self.didChange()
+                    } catch {
+                        await self.moveFailed(error, fallback: "Could not undo the move.")
+                    }
+                }
+            }))
     }
 
-    private static func shift(source: JarvisBackendCalendarSource, calendar: Calendar, id: String,
-                              calendarId: String?, by seconds: TimeInterval) async throws {
-        let latest = try await source.event(id: id, calendarId: calendarId)
-        guard let version = latest.etag, !version.isEmpty else { throw JarvisCalendarSourceError.failed }
-        try await source.save(
-            id: latest.id, title: latest.title, start: latest.start.addingTimeInterval(seconds),
-            end: latest.end.addingTimeInterval(seconds), allDay: latest.allDay == true, calendar: calendar,
-            version: version, location: latest.location ?? "", description: latest.description ?? "",
-            recurrence: nil, calendarId: latest.calendarId ?? calendarId
-        )
+    /// A move is never offered again: if its answer was lost it may already have happened, and sending it twice would
+    /// move the event twice. The page is read again so it shows where the event is now.
+    private func moveFailed(_ error: Error, fallback: String) async {
+        refresh()
+        var text = Self.reason(error, fallback: fallback)
+        switch error {
+        case JarvisCalendarSourceError.refused, JarvisCalendarSourceError.readOnly, JarvisCalendarSourceError.conflict,
+             JarvisCalendarSourceError.notFound:
+            break
+        default:
+            text += " Check where it is now."
+        }
+        show(JarvisCalendarToast(text: text, systemImage: "exclamationmark.circle"))
     }
 
     static func reason(_ error: Error, fallback: String) -> String {

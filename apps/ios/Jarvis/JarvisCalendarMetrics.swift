@@ -18,8 +18,8 @@ enum JarvisCalendarMetrics {
     static let nowDot: CGFloat = 7
     static let handleSize: CGFloat = 9
     static let minimumEventHeight: CGFloat = 14
-    /// A box for an event at or after this hour opens above the event instead of below it.
-    static let editorAboveHour: CGFloat = 14
+    /// Room under the hours for the editor box when it opens for an event late in the day.
+    static let editorRoom: CGFloat = 520
     static let initialHour = 7
     static let snapMinutes = 15
     static let todayWash: Double = 0.05
@@ -60,13 +60,12 @@ enum JarvisCalendarMetrics {
     static let fieldRowHeight: CGFloat = 32
     static let dateChipHeight: CGFloat = 24
     static let dateChipPadding: CGFloat = 8
-    static let datePickerCover: CGFloat = 3
 
     static let agendaDays = 14
     static let monthWeeks = 6
     static let searchDays = 365
     static let searchDaysBefore = 90
-    static let defaultEventMinutes = 60
+    static let defaultEventMinutes = CalendarEventDraft.defaultMinutes
     static let creationHour = 9
 }
 

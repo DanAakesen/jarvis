@@ -167,7 +167,7 @@ struct JarvisCalendarEditorBox: View {
                 items: JarvisCalendarApplyScope.allCases.map {
                     JarvisTabItem(tag: $0, title: $0.title, identifier: "calendar.editor.scope.\($0.rawValue)")
                 },
-                selection: Binding(get: { session.scope }, set: { session.choose($0) })
+                selection: Binding(get: { session.scope }, set: { value in Task { await session.choose(value) } })
             )
         }
     }
@@ -525,6 +525,12 @@ struct JarvisCalendarEditorBox: View {
     // MARK: Notices and footer
 
     @ViewBuilder private var notices: some View {
+        if let invalid = session.invalid {
+            JarvisFailureNotice(title: invalid)
+        }
+        if let scopeNotice = session.scopeNotice {
+            JarvisFailureNotice(title: scopeNotice)
+        }
         if let refusal = session.refusal {
             JarvisFailureNotice(title: "This change was refused", message: refusal)
         }
@@ -552,7 +558,7 @@ struct JarvisCalendarEditorBox: View {
         HStack(spacing: theme.spacing.small) {
             if !session.isNew {
                 JarvisLabelledButton(title: "Delete", systemImage: "trash", identifier: "calendar.editor.delete",
-                                     isBusy: false, isDisabled: session.isSaving || !session.occurrence.hasVersion,
+                                     isBusy: false, isDisabled: !session.canDelete,
                                      isDestructive: true, isCompact: true) {
                     if session.isRepeating { confirmsDelete = true } else { Task { await session.delete() } }
                 }
@@ -561,7 +567,8 @@ struct JarvisCalendarEditorBox: View {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             Spacer()
-            if session.failure != nil || session.refusal != nil {
+            if session.isNew || session.failure != nil || session.refusal != nil || session.invalid != nil
+                || session.scopeNotice != nil {
                 JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
                     model.discardEditor()
                 }
