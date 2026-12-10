@@ -37,7 +37,8 @@ export type VaultPreferenceChange =
 /** Server-only: a folder rename or delete moves or removes many notes at once. It is not part of the client-facing batch. */
 export type FolderPreferenceChange =
   | { readonly op: 'renameNotes'; readonly moves: readonly { readonly from: string; readonly to: string }[] }
-  | { readonly op: 'removeNotes'; readonly paths: readonly string[] };
+  | { readonly op: 'removeNotes'; readonly paths: readonly string[] }
+  | { readonly op: 'removeUnder'; readonly folder: string };
 export interface NotesPreferences {
   pinnedNotePaths: string[];
   pinnedTaskIds: string[];
@@ -104,6 +105,14 @@ export function applyPreferenceOperations(
       case 'removeNotes':
         applyPreferenceOperations(state, op.paths.map(path => ({ op: 'removeNote' as const, path })));
         break;
+      case 'removeUnder': {
+        // A repeated delete finds the folder already gone, so it drops what still points under that folder by prefix.
+        const prefix = `${op.folder}/`;
+        state.pinnedNotePaths = state.pinnedNotePaths.filter(path => !path.startsWith(prefix));
+        state.recentVisits = state.recentVisits.filter(visit => !visit.path.startsWith(prefix));
+        state.pinnedTaskIds = state.pinnedTaskIds.filter(id => !id.startsWith(prefix));
+        break;
+      }
       case 'initialize': {
         for (const path of op.pinnedNotePaths) if (!state.unpinnedNotes.includes(path)) remember(state.pinnedNotePaths, path);
         for (const id of op.pinnedTaskIds) {

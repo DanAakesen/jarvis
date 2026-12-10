@@ -94,7 +94,7 @@ export function createMemoryVault(): MemoryVault {
       ]);
       for (const change of changes) if (change.sha === null) files.delete(change.path);
       for (const change of changes) if (change.sha !== null) files.set(change.path, blobs.get(change.sha)!);
-      return { commit: commit(changes[0]!.path, message), result };
+      return { commit: changes.length === 0 ? 'f'.repeat(40) : commit(changes[0]!.path, message), result };
     },
   };
 }
@@ -174,6 +174,11 @@ export function createVaultIndexFake(): VaultIndexStore & {
     async deleteFiles(paths, signal) {
       signal.throwIfAborted();
       for (const path of paths) notes.delete(path);
+    },
+    async renameLinkTargets(moves, signal) {
+      signal.throwIfAborted();
+      const renamed = new Map(moves.map(({ from, to }) => [from, to]));
+      for (const note of notes.values()) note.links = note.links.map((target) => renamed.get(target) ?? target);
     },
     async graphFiles(signal, paths): Promise<VaultGraphFile[]> {
       signal.throwIfAborted();

@@ -347,7 +347,7 @@ export function createGitHubVaultClient(options: {
     /**
      * Rewrites many files as ONE commit. plan sees the complete tree at the branch head and either throws (nothing is written) or
      * returns the changes; the branch moves only if it is still at that head (fast-forward, never forced), so a change made
-     * meanwhile makes the whole rewrite a conflict instead of a partial one.
+     * meanwhile makes the whole rewrite a conflict instead of a partial one. A plan that returns no changes writes nothing.
      */
     async rewriteTree<T>(
       plan: (entries: readonly VaultTreeEntry[]) => VaultTreeRewrite<T>,
@@ -381,7 +381,8 @@ export function createGitHubVaultClient(options: {
       });
       if (entries.length !== listed.tree.length) throw new Error('The vault Git tree has an unreadable entry');
       const { changes, result } = plan(entries);
-      if (changes.length === 0) throw new Error('A vault rewrite needs at least one change');
+      // A plan with no change found the work already done; the head is the commit that holds it.
+      if (changes.length === 0) return { commit: head, result };
       const tree = await request(`${repository}/trees`, signal, {
         base_tree: baseTree,
         tree: changes.map((change) => ({ path: change.path, mode: '100644', type: 'blob', sha: change.sha })),

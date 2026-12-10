@@ -61,7 +61,7 @@ import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
-import { FolderChangeError, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
+import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
 const skippedFolders = new Set(['.git', '.obsidian', '.github', '.codex', '.vscode']);
@@ -1874,6 +1874,11 @@ export function createVaultModule(options: {
         try { await options.onFolderChange(folder); break; }
         catch { if (attempt === 1) log('vault.write', { outcome: 'error', folder: 'notes-folder-order' }); }
       }
+      try {
+        if (preferences?.op === 'renameNotes' && preferences.moves.length > 0) {
+          await options.indexStore.renameLinkTargets?.(preferences.moves, signal);
+        }
+      } catch { log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 }); }
       try { await options.indexStore.deleteFiles([...notePaths], signal); }
       catch { log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 }); }
     } finally {
@@ -2774,13 +2779,15 @@ export function createVaultModule(options: {
       const folderChangeErrors = { 400: apiError, 403: apiError, 404: apiError, 409: apiError, 422: apiError, 503: apiError };
       const folderPathProperty = { type: 'string', minLength: 1, maxLength: maxPathLength - 9 };
       const noteCountProperty = { type: 'integer', minimum: 0, maximum: maxMarkdownFiles };
+      const fileCountProperty = { type: 'integer', minimum: 1, maximum: 100_000 };
 
-      /** The exact, visible folder path the notes tree shows; the root, a hidden folder and a top-level scope folder are refused. */
+      /** The exact, visible folder path the notes tree shows; the root, a hidden folder, Inbox, PI and a top-level scope folder are refused. */
       function validateChangeableFolder(value: string, isSource: boolean): string {
         const path = validateDirectoryPath(value);
         if (!path || path !== value || path.length > maxPathLength - 9 || !path.split('/').every(visibleDirectorySegment)) {
           throw new ToolRefusal('Use the exact path of a visible folder inside the vault.');
         }
+        if (isReservedFolderPath(path)) throw new ToolRefusal('This folder is managed by Jarvis and cannot be changed here.');
         if (isSource && folderNames.has(path)) throw new ToolRefusal('A top-level scope folder cannot be changed here.');
         return path;
       }
@@ -2793,6 +2800,7 @@ export function createVaultModule(options: {
         message: string,
         after: (result: FolderChangeResult, signal: AbortSignal) => Promise<void>,
         resultPath: string,
+        whenMissing?: (signal: AbortSignal) => Promise<void>,
       ) {
         if (folderChangeActive || pendingVaultDeletions.size > 0) {
           return reply.code(409).send({ error: 'Another change to the vault is in progress. Refresh before retrying.' });
@@ -2806,7 +2814,11 @@ export function createVaultModule(options: {
           return { path: resultPath, commit, noteCount: changed.noteCount, fileCount: changed.fileCount };
         } catch (error) {
           log('vault.write', { outcome: error instanceof FolderChangeError ? 'refused' : 'error', folder });
-          if (error instanceof FolderChangeError) return reply.code(error.status).send({ error: error.message });
+          if (error instanceof FolderChangeError) {
+            // A delete whose answer was lost finds the folder gone on the retry; what still pointed into it is cleaned up now.
+            if (error.status === 404) await whenMissing?.(AbortSignal.timeout(30_000)).catch(() => undefined);
+            return reply.code(error.status).send({ error: error.message });
+          }
           if (error instanceof VaultWriteConflictError) {
             return reply.code(409).send({ error: 'The folder changed while it was being updated. Refresh before retrying.' });
           }
@@ -2855,13 +2867,13 @@ export function createVaultModule(options: {
         );
       });
 
-      app.delete<{ Body: { path: string; noteCount: number } }>('/notes/folders', {
+      app.delete<{ Body: { path: string; noteCount: number; fileCount: number } }>('/notes/folders', {
         bodyLimit: 2048,
         schema: {
           body: {
             type: 'object',
-            properties: { path: folderPathProperty, noteCount: noteCountProperty },
-            required: ['path', 'noteCount'],
+            properties: { path: folderPathProperty, noteCount: noteCountProperty, fileCount: fileCountProperty },
+            required: ['path', 'noteCount', 'fileCount'],
             additionalProperties: false,
           },
           response: { 200: folderChangeResponse, ...folderChangeErrors },
@@ -2877,12 +2889,13 @@ export function createVaultModule(options: {
         }
         return changeFolder(
           reply, path,
-          (entries) => planFolderDelete(entries, path, request.body.noteCount, folderRules),
+          (entries) => planFolderDelete(entries, path, request.body.noteCount, request.body.fileCount, folderRules),
           'jarvis: delete folder\n\nCo-authored-by: Jarvis',
           (result, signal) => followFolderChange(
             result.notePaths, { op: 'removeNotes', paths: result.notePaths }, { op: 'remove', path }, signal,
           ),
           path,
+          (signal) => followFolderChange([], { op: 'removeUnder', folder: path }, { op: 'remove', path }, signal),
         );
       });
 
