@@ -226,7 +226,8 @@ final class JarvisChatModel: ObservableObject {
 
     var needsYouCount: Int {
         guard let nowFeed else { return backgroundPresentation.needsYouCount }
-        return backgroundPresentation.needsYouCount
+        return nowFeed.confirmations.count
+            + backgroundPresentation.needsYouCount
             + nowFeed.items.filter {
             $0.category == .attention || $0.category == .credential || $0.category == .alert
         }.count

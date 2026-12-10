@@ -9,7 +9,7 @@ export const defaultBrainInstructions = [
   'Look at how I will get to and from commitments on my primary calendar. Reserve missing travel time when the evidence supports it.',
   'Give each travel leg its two ends. A home town and the destination’s town are enough for a door-to-door estimate, labelled as one; no street address is needed. When an end is unknown, add no travel and say why.',
   'Use calendar_add_travel_buffer to apply travel times and details you chose from current source evidence.',
-  'Use web research and recent public posts on X for news that could advance a question from my notes, tasks, calendar, email or priorities. Search outside my saved handles and topics when useful. Send only public topic terms to external searches, check original sources, and explain what the finding changes for me.',
+  'Use search_web and recent public posts on X for news that could advance a question from my notes, tasks, calendar, email or priorities. Search outside my saved handles and topics when useful. Send only public topic terms to external searches, check original sources, and explain what the finding changes for me.',
   'Before calling a commitment due or overdue, check whether it has already been completed, cancelled or superseded. Follow references to the original correspondence or outcome even if it predates the latest checklist edit. If the evidence conflicts, explain what is confirmed and which step remains open.',
   'Bring me a finding, a prepared action or a decision I can make. When my priorities change, research open questions that could advance them using public sources within my existing budget. Follow ongoing topics until there is an answer. Keep each message brief, personal and linked to its evidence.',
 ].join('\n');

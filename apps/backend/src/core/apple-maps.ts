@@ -70,7 +70,7 @@ async function serverLookup(input: AppleMapsSearch, request: FastifyRequest, sig
 export const appleMapsTool: JarvisTool = {
   name: 'apple_maps',
   description: [
-    'Find a place, nearby business, route or travel time in Apple Maps.',
+    'Find a place, nearby business, route or travel time in Apple Maps. Use it first for any route, travel time, distance, nearby place or address question, before answering from general knowledge.',
     'For near me or my current location, omit origin. Let the iPhone acquire its location. Only pass origin when the user gives a starting place; never fill it from a last-reported city.',
     'For the nearest named business use nearest=true and the brand alone, including after an empty nearby search. The iPhone ranks MapKit matches by straight-line distance.',
     'For a nearby named shop use nearby=name and the brand alone; for a nearby category use nearby=category and the category. Include the checked radius only when returned.',
