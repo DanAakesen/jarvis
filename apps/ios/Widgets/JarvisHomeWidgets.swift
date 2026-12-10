@@ -2,8 +2,8 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// The Gym, Factory, Notes and Home home screen widgets. No controls, no Live Activity changes; the Notes and Home
-/// widgets have no buttons at all and open the matching page when tapped. Each refreshes on the
+/// The Home Screen and Lock Screen widgets. The Notes, Home and Up next widgets have no buttons of their own beyond
+/// the Home widget's Talk and Chat, and open the matching page when tapped. Each refreshes on the
 /// scheduled timeline from `JarvisHomeWidgetProvider`; nothing animates, so Reduce Motion needs no special case.
 private func homeWidget<Content: View>(
     _ kind: JarvisWidgetKind,
@@ -27,9 +27,56 @@ private struct JarvisWidgetContentInset: ViewModifier {
     let family: WidgetFamily
 
     func body(content: Content) -> some View {
-        let baseline: CGFloat = family == .systemSmall ? 14 : 16
+        let baseline: CGFloat = family == .systemSmall ? 13 : 14
         let density = theme.spacing.large / JarvisSwiftUITheme.baseline.spacing.large
         content.padding(baseline * density)
+    }
+}
+
+/// The Lock Screen widgets draw in the system's own vibrant style, so they take no inset and no theme profile.
+private func lockWidget<Content: View>(
+    _ kind: JarvisWidgetKind,
+    name: JarvisWidgetCopy,
+    families: [WidgetFamily],
+    @ViewBuilder view: @escaping (JarvisWidgetEntry) -> Content
+) -> some WidgetConfiguration {
+    StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
+        view(entry)
+            .widgetURL(JarvisWidgetLink.url(for: kind.topic))
+    }
+    .configurationDisplayName(name.text(language: .default))
+    .supportedFamilies(families)
+}
+
+struct JarvisAgendaSmallWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.agendaSmall, name: .upNext, family: .systemSmall) { JarvisAgendaSmallWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisLockUpNextWidget: Widget {
+    var body: some WidgetConfiguration {
+        lockWidget(.lockUpNext, name: .upNext, families: [.accessoryRectangular, .accessoryInline]) {
+            JarvisLockUpNextWidgetView(entry: $0)
+        }
+    }
+}
+
+struct JarvisLockTasksWidget: Widget {
+    var body: some WidgetConfiguration {
+        lockWidget(.lockTasks, name: .tasks, families: [.accessoryCircular]) { JarvisLockTasksWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisLockFactoryWidget: Widget {
+    var body: some WidgetConfiguration {
+        lockWidget(.lockFactory, name: .factory, families: [.accessoryRectangular]) { JarvisLockFactoryWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisLockTalkWidget: Widget {
+    var body: some WidgetConfiguration {
+        lockWidget(.lockTalk, name: .talk, families: [.accessoryCircular]) { _ in JarvisLockTalkWidgetView() }
     }
 }
 

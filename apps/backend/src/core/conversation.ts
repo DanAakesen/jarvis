@@ -885,6 +885,7 @@ return {
               agentIterator = agent.stream({
                 messageId: turnMessageId,
                 ...(origin ? { windowsSurface: origin.surface } : {}),
+                ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
                 requestId: request.id,
                 agentSessionId,
                 text: turnText,
