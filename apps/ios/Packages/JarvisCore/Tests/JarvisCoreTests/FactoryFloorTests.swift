@@ -35,12 +35,12 @@ final class FactoryFloorTests: XCTestCase {
     }
 
     func testFloorSortsRunningFurthestAlongAndKeepsNeedsYouFirst() throws {
-        let board = try board(
+        let boardWithPR = try board(
             needs: [card(5, task: "50", state: "NeedsAttention", ended: "crashed")],
             progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
             review: [card(3, task: "30", pr: "success")]
         )
-        let rows = FactoryFloor.floorRows(from: board)
+        let rows = FactoryFloor.floorRows(from: boardWithPR)
         XCTAssertEqual(rows.needsYou.map(\.id), [5])
         XCTAssertEqual(rows.running.map(\.id), [3, 2, 1])
         XCTAssertEqual(rows.needsYou[0].note, .sessionCrashed)
@@ -54,7 +54,7 @@ final class FactoryFloorTests: XCTestCase {
         let now = ISO8601DateFormatter().date(from: "2026-03-10T12:00:00Z")!
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "UTC")!
-        let board = try board(
+        let floorBoard = try board(
             needs: [card(5, task: "50", state: "NeedsAttention", pr: "failure"), card(6, task: "60", state: "NeedsAttention")],
             progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
             review: [card(3, task: "30", state: "Paused", pr: "success")],
@@ -64,9 +64,9 @@ final class FactoryFloorTests: XCTestCase {
                 card(9, closedAt: "2026-03-10T09:00:00Z"),
             ]
         )
-        let summary = FactoryFloor.summary(from: board, now: now, calendar: calendar)
+        let summary = FactoryFloor.summary(from: floorBoard, now: now, calendar: calendar)
         XCTAssertEqual(summary, FactoryFloorSummary(running: 3, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
-        XCTAssertEqual(summary.running, FactoryFloor.floorRows(from: board).running.count)
+        XCTAssertEqual(summary.running, FactoryFloor.floorRows(from: floorBoard).running.count)
     }
 
     func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {
