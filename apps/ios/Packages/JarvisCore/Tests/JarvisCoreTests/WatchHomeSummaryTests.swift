@@ -74,9 +74,23 @@ final class WatchHomeSummaryTests: XCTestCase {
         XCTAssertEqual(steps[2].relevanceDuration, 1800)
         XCTAssertTrue(WatchUpNext.steps(nil, now: now).allSatisfy { $0.event == nil })
         XCTAssertEqual(WatchUpNext.steps(nil, now: now).count, 1)
+        let bounded = WatchUpNext.steps(agenda, now: now, dayEnd: now.addingTimeInterval(9500))
+        XCTAssertEqual(bounded.map { $0.date.timeIntervalSince(now) }, [0, 3600, 7200, 8400, 9000])
 
         XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("soon", start: 600, length: 1800)), 0.25, accuracy: 0.0001)
         XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("far", start: 6000, length: 600)), 0.8, accuracy: 0.0001)
         XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("running", start: -60, length: 600)), 0)
+    }
+
+    func testWatchDayFollowsTheSnapshotTimeZone() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let newYork = "America/New_York"
+        let midnight = WatchDay.nextMidnight(after: now, timeZoneID: newYork)
+        XCTAssertGreaterThan(midnight, now)
+        XCTAssertLessThanOrEqual(midnight.timeIntervalSince(now), 90_000)
+        XCTAssertFalse(WatchDay.isSameDay(now, midnight, timeZoneID: newYork))
+        XCTAssertTrue(WatchDay.isSameDay(now, midnight.addingTimeInterval(-1), timeZoneID: newYork))
+        XCTAssertNotEqual(midnight, WatchDay.nextMidnight(after: now, timeZoneID: "Asia/Tokyo"))
+        XCTAssertEqual(WatchDay.nextMidnight(after: now, timeZoneID: "not a zone"), WatchDay.nextMidnight(after: now, timeZoneID: nil))
     }
 }

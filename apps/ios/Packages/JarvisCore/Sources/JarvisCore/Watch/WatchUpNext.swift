@@ -23,12 +23,15 @@ public enum WatchUpNext {
     }
 
     /// An entry now, then one where the card's content or relevance changes: an hour before each event, at its start
-    /// and at its end. Never more than `3 * eventLimit + 1` entries.
-    public static func steps(_ agenda: [JarvisTodayCalendarEntry]?, now: Date) -> [WatchUpNextStep] {
+    /// and at its end, so a finished event is never shown as next. Never more than `3 * eventLimit + 1` entries. With
+    /// `dayEnd` (midnight) nothing is planned from then on: the agenda is that day's, and the caller adds its own
+    /// entry for the new day.
+    public static func steps(_ agenda: [JarvisTodayCalendarEntry]?, now: Date, dayEnd: Date? = nil) -> [WatchUpNextStep] {
         let upcoming = events(agenda, now: now)
         var moments: Set<Date> = [now]
         for event in upcoming {
-            for moment in [event.start.addingTimeInterval(-leadTime), event.start, event.end] where moment > now {
+            for moment in [event.start.addingTimeInterval(-leadTime), event.start, event.end]
+            where moment > now && moment < (dayEnd ?? .distantFuture) {
                 moments.insert(moment)
             }
         }

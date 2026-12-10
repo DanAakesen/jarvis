@@ -28,17 +28,48 @@ enum WatchGlanceType {
 }
 
 extension WatchEntry {
+    /// The dashboard's time zone decides what "today" is; the Watch's own only when no dashboard is held.
+    var timeZoneID: String? { dashboard?.timeZoneID }
+
+    var calendar: Calendar { WatchDay.calendar(timeZoneID: timeZoneID) }
+
     /// Yesterday's numbers are not today's: before the first reading of the day a health value is unavailable.
     var todayHealth: WatchHealthSnapshot? {
-        health.flatMap { Calendar.current.isDate(date, inSameDayAs: $0.dayStart) ? $0 : nil }
+        health.flatMap { WatchDay.isSameDay(date, $0.dayStart, timeZoneID: timeZoneID) ? $0 : nil }
     }
 
     var todayDashboard: WatchDashboardSnapshot? {
-        dashboard.flatMap { Calendar.current.isDate(date, inSameDayAs: $0.dayStart) ? $0 : nil }
+        dashboard.flatMap { WatchDay.isSameDay(date, $0.dayStart, timeZoneID: timeZoneID) ? $0 : nil }
     }
 
     /// Tasks due today or earlier, as the iPhone counted them.
     var tasksToday: Int? { todayHealth?.tasksToday ?? todayDashboard?.todayTasks?.totalCount }
+}
+
+/// What a glance says aloud. Personal values are spoken only when the system shows them: while the Watch is locked or
+/// off the wrist (privacy redaction) the glance says only its name, the same as it shows.
+private struct WatchGlanceAccessibility: ViewModifier {
+    @Environment(\.redactionReasons) private var redactionReasons
+    let name: String
+    /// Nil joins the glance's own text, which is what a group without personal values says.
+    let value: String?
+
+    func body(content: Content) -> some View {
+        if redactionReasons.contains(.privacy) {
+            content.accessibilityElement(children: .ignore).accessibilityLabel(name)
+        } else if let value {
+            content.accessibilityElement(children: .ignore).accessibilityLabel(name).accessibilityValue(value)
+        } else {
+            content.accessibilityElement(children: .combine)
+        }
+    }
+}
+
+private extension View {
+    /// One accessibility element carrying personal values: its name always, its value only unredacted.
+    func watchGlanceAccessibility(_ name: String, value: String? = nil) -> some View {
+        modifier(WatchGlanceAccessibility(name: name, value: value))
+    }
 }
 
 /// The Up next entry: the event to show from `date` on. `event` is nil when nothing is left today.
@@ -170,9 +201,7 @@ struct WatchActiveEnergyGlance: View {
         .minimumScaleFactor(0.6).lineLimit(1)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .privacySensitive()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Active energy")
-        .accessibilityValue(kcal.map { "\($0) kilocalories today" } ?? "Unavailable")
+        .watchGlanceAccessibility("Active energy", value: kcal.map { "\($0) kilocalories today" } ?? "Unavailable")
     }
 }
 
@@ -182,7 +211,7 @@ struct WatchProteinLeftGlance: View {
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        let remaining = entry.dashboard?.nutrition?.proteinRemaining(at: entry.date, calendar: .current)
+        let remaining = entry.dashboard?.nutrition?.proteinRemaining(at: entry.date, calendar: entry.calendar)
         let grams = remaining.map { $0.grams.formatted(.number.precision(.fractionLength(0))) }
         ZStack {
             WatchGlanceRing(fraction: remaining?.fraction)
@@ -197,9 +226,7 @@ struct WatchProteinLeftGlance: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .privacySensitive()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Protein left")
-        .accessibilityValue(Self.spoken(remaining, grams: grams))
+        .watchGlanceAccessibility("Protein left", value: Self.spoken(remaining, grams: grams))
     }
 
     private static func spoken(_ remaining: WatchProteinRemaining?, grams: String?) -> String {
@@ -281,9 +308,7 @@ struct WatchStepsGlance: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .privacySensitive()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Daily steps")
-            .accessibilityValue(accessibilityValue(steps: steps, goal: goal))
+            .watchGlanceAccessibility("Daily steps", value: accessibilityValue(steps: steps, goal: goal))
         }
     }
 
@@ -303,7 +328,7 @@ struct WatchTasksGlance: View {
     }
 
     private var nextEvent: JarvisTodayCalendarEntry? {
-        JarvisTodayAgenda.nextEntry(entry.dashboard?.agenda ?? [], now: entry.date, calendar: .current)
+        JarvisTodayAgenda.nextEntry(entry.todayDashboard?.agenda ?? [], now: entry.date, calendar: entry.calendar)
     }
 
     var body: some View {
@@ -327,7 +352,7 @@ struct WatchTasksGlance: View {
                 .privacySensitive()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
+            .watchGlanceAccessibility("Tasks")
         } else {
             WatchGlanceMessage(title: JarvisWidgetCopy.tasks.text(language: language), message: WatchGlanceCopy.openJarvis)
         }
@@ -357,7 +382,7 @@ struct WatchNutritionGlance: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .privacySensitive()
-            .accessibilityElement(children: .combine)
+            .watchGlanceAccessibility("Nutrition")
         } else {
             WatchGlanceMessage(title: "Nutrition", message: WatchGlanceCopy.openJarvis)
         }
@@ -397,7 +422,7 @@ struct WatchHomeGlance: View {
                     .privacySensitive()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
+            .watchGlanceAccessibility("Home")
         } else {
             WatchGlanceMessage(title: "Home", message: "Open Jarvis on iPhone for your brief")
         }
@@ -436,8 +461,8 @@ struct WatchBodyFatGlance: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .privacySensitive()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Body fat \(WatchDashboardFormatting.percentage(latest.percent)), measured \(latest.date). \(points.count) measurements.")
+            .watchGlanceAccessibility("Body fat",
+                                      value: "\(WatchDashboardFormatting.percentage(latest.percent)), measured \(latest.date). \(points.count) measurements.")
         } else {
             WatchGlanceMessage(title: "Body fat", message: entry.dashboard?.bodyFat == nil ? WatchGlanceCopy.openJarvis : "No measurements")
         }
@@ -486,7 +511,7 @@ struct WatchUpNextGlance: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+        .watchGlanceAccessibility(JarvisWidgetCopy.upNext.text(language: language))
     }
 
     /// The system keeps a relative date current between entries, so the countdown never reads stale.
@@ -503,39 +528,43 @@ struct WatchUpNextGlance: View {
     }
 }
 
-/// The bar under Up next: a dot for now, then the event. While the event runs the bar fills as it goes.
+/// The bar under Up next: a dot for now, then the event. While the event runs the system draws the fill from the
+/// clock, so it keeps moving between timeline entries. Its timing is personal: redacted, only the empty track shows.
 private struct WatchUpNextBar: View {
+    @Environment(\.redactionReasons) private var redactionReasons
     let event: JarvisTodayCalendarEntry
     let now: Date
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        let running = event.start <= now
-        let lead = WatchUpNext.leadFraction(now: now, event: event)
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            ZStack(alignment: .leading) {
+        Group {
+            if redactionReasons.contains(.privacy) {
                 Capsule().fill(palette.lineStrong).frame(height: 4)
-                if running {
-                    Capsule().fill(palette.accent)
-                        .frame(width: max(4, width * CGFloat(elapsed)), height: 4)
-                        .widgetAccentable()
-                } else {
-                    Capsule().fill(palette.accent)
-                        .frame(width: max(4, width * CGFloat(1 - lead)), height: 4)
-                        .offset(x: width * CGFloat(lead))
-                        .widgetAccentable()
-                    Circle().fill(palette.ink).frame(width: 6, height: 6)
-                }
+            } else if event.start <= now, event.end > now {
+                ProgressView(timerInterval: event.start...event.end, countsDown: false) { EmptyView() } currentValueLabel: { EmptyView() }
+                    .tint(palette.accent)
+                    .widgetAccentable()
+            } else {
+                scheduled(palette: palette)
             }
         }
         .frame(height: 6)
+        .privacySensitive()
         .accessibilityHidden(true)
     }
 
-    private var elapsed: Double {
-        let span = event.end.timeIntervalSince(event.start)
-        guard span > 0 else { return 0 }
-        return min(1, max(0, now.timeIntervalSince(event.start) / span))
+    private func scheduled(palette: JarvisDesignPalette) -> some View {
+        let lead = WatchUpNext.leadFraction(now: now, event: event)
+        return GeometryReader { proxy in
+            let width = proxy.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(palette.lineStrong).frame(height: 4)
+                Capsule().fill(palette.accent)
+                    .frame(width: max(4, width * CGFloat(1 - lead)), height: 4)
+                    .offset(x: width * CGFloat(lead))
+                    .widgetAccentable()
+                Circle().fill(palette.ink).frame(width: 6, height: 6)
+            }
+        }
     }
 }

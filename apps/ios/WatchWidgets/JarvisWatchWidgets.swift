@@ -6,7 +6,8 @@ import WidgetKit
 /// calls the network. The app reloads the timelines when it saves a snapshot, signs out or loses the phone; the
 /// timelines below also ask for a reload when a snapshot would expire.
 private enum WatchWidgetStore {
-    static func load() -> (health: WatchHealthSnapshot?, dashboard: WatchDashboardSnapshot?) {
+    typealias Snapshots = (health: WatchHealthSnapshot?, dashboard: WatchDashboardSnapshot?)
+    static func load() -> Snapshots {
         JarvisPalette.shared.reloadFromDefaults()
         let store = WatchSnapshotStore.appGroup()
         let health = store?.load(.health).flatMap { try? JSONDecoder().decode(WatchHealthSnapshot.self, from: $0) }
@@ -22,23 +23,28 @@ struct WatchProvider: TimelineProvider {
         completion(context.isPreview ? placeholder(in: context) : entry())
     }
     func getTimeline(in context: Context, completion: @escaping (Timeline<WatchEntry>) -> Void) {
-        let value = entry()
-        let nutritionMidnight = value.dashboard?.nutrition == nil ? nil : Calendar.current.dateInterval(of: .day, for: value.date)?.end
-        let expiries = [value.health?.expiresAt(), value.health?.stepsExpireAt(), value.dashboard?.expiresAt(), nutritionMidnight,
-                        value.dashboard?.brief?.generatedAt.addingTimeInterval(900)]
-            .compactMap { $0 }.filter { $0 > value.date }.sorted()
-        let entries = [value] + Array(Set(expiries)).sorted().map { entry(at: $0) }
+        let snapshots = WatchWidgetStore.load()
+        let value = entry(at: Date(), snapshots)
+        // Yesterday's numbers, tasks and brief must not show after midnight, and a finished event must not show as the
+        // next one: an entry at each of those moments, never more than a handful.
+        let midnight = WatchDay.nextMidnight(after: value.date, timeZoneID: snapshots.dashboard?.timeZoneID)
+        let eventEnds: [Date] = (snapshots.dashboard?.agenda ?? []).filter { $0.allDay != true }.map(\.end)
+        var moments: [Date?] = [value.health?.expiresAt(), value.health?.stepsExpireAt(), value.dashboard?.expiresAt(), midnight,
+                                value.dashboard?.brief?.generatedAt.addingTimeInterval(900)]
+        moments.append(contentsOf: eventEnds.map { Optional($0) })
+        let expiries = moments.compactMap { $0 }.filter { $0 > value.date && $0 <= midnight }
+        let entries = [value] + Array(Set(expiries)).sorted().map { entry(at: $0, snapshots) }
         completion(Timeline(entries: entries, policy: .after(value.date.addingTimeInterval(900))))
     }
-    private func entry(at date: Date = Date()) -> WatchEntry {
-        let snapshots = WatchWidgetStore.load()
-        return .init(date: date, health: snapshots.health, dashboard: snapshots.dashboard,
-                     dashboardStale: snapshots.dashboard != nil && snapshots.dashboard?.isCurrent(at: date) != true)
+    private func entry(at date: Date = Date(), _ snapshots: WatchWidgetStore.Snapshots = WatchWidgetStore.load()) -> WatchEntry {
+        .init(date: date, health: snapshots.health, dashboard: snapshots.dashboard,
+              dashboardStale: snapshots.dashboard != nil && snapshots.dashboard?.isCurrent(at: date) != true)
     }
 }
 
 /// Up next. One entry now, then one an hour before each event, at its start and at its end, so the Smart Stack can
-/// raise the card by itself. The agenda is the one the Watch app saved; the next reload is in an hour.
+/// raise the card by itself and a finished event never stays; a last one at midnight, when the agenda is no longer
+/// today's. The agenda is the one the Watch app saved; the next reload is in an hour.
 struct WatchUpNextProvider: TimelineProvider {
     func placeholder(in context: Context) -> WatchUpNextEntry { .init(date: Date()) }
     func getSnapshot(in context: Context, completion: @escaping (WatchUpNextEntry) -> Void) {
@@ -50,12 +56,15 @@ struct WatchUpNextProvider: TimelineProvider {
     }
     private func steps(now: Date) -> [WatchUpNextEntry] {
         let dashboard = WatchWidgetStore.load().dashboard
-        let agenda = dashboard.flatMap { Calendar.current.isDate(now, inSameDayAs: $0.dayStart) ? $0.agenda : nil }
-        return WatchUpNext.steps(agenda, now: now).map { step in
+        let timeZoneID = dashboard?.timeZoneID
+        let midnight = WatchDay.nextMidnight(after: now, timeZoneID: timeZoneID)
+        let agenda = dashboard.flatMap { WatchDay.isSameDay(now, $0.dayStart, timeZoneID: timeZoneID) ? $0.agenda : nil }
+        let entries = WatchUpNext.steps(agenda, now: now, dayEnd: midnight).map { step in
             WatchUpNextEntry(
                 date: step.date, event: step.event, agendaKnown: agenda != nil,
                 relevance: step.event == nil ? nil : TimelineEntryRelevance(score: step.relevanceScore, duration: step.relevanceDuration))
         }
+        return entries + [WatchUpNextEntry(date: midnight)]
     }
 }
 

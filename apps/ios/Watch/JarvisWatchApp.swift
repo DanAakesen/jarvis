@@ -128,7 +128,8 @@ struct WatchRoot: View {
         } message: { Text(model.error ?? "") }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "jarvis-watch" else { return }
-            guard let link = WatchAppLink(url: url) else { path = [.menu]; return }
+            // An unknown address opens the Menu, and goes through the same gate as every other link.
+            let link = WatchAppLink(url: url) ?? .menu
             #if DEBUG
             WatchPreview.openedURL(url)
             #endif
@@ -143,7 +144,9 @@ struct WatchRoot: View {
         }
         .onChange(of: linkAccess) { _, access in applyHeld(heldLink.accessChanged(access, now: Date())) }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { applyHeld(heldLink.movedToBackground()) }
+            guard phase == .background else { return }
+            applyHeld(heldLink.movedToBackground())
+            connection.sessionNeedsRecheck()
         }
         .onAppear { openPendingReplyNotification() }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
@@ -194,11 +197,11 @@ struct WatchRoot: View {
             }
         }
     }
-    /// A widget or complication link waits here until the Watch knows whether the iPhone is signed in. Signed out, it is
-    /// dropped: the screen already shows the signed-out state, and nothing starts.
+    /// A widget or complication link waits here until the iPhone has confirmed it is signed in. While that is unknown
+    /// (not yet read, or the read failed) the link is held and dropped after a minute; signed out, it is dropped at
+    /// once. The screen already shows the signed-out state, and nothing starts.
     private var linkAccess: JarvisLinkAccess {
-        WatchLinkGate.access(isSignedOut: model.isSignedOut,
-                             isResolving: (connection.connecting || connection.reachable) && !connection.sessionChecked)
+        WatchLinkGate.access(isSignedOut: model.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
     }
     private func applyHeld(_ outcome: JarvisHeldLinkOutcome<WatchAppLink>) {
         if case .open(let link) = outcome { open(link) }
