@@ -18,7 +18,10 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   `GET` / `POST /health/max-lifts` (with `/health/lifts` aliases for installed
   clients), `GET /health/exercises`, and `POST /health/training/import-gym-notes`
   are owner-only training routes backed solely by SQL (`daily.workout_entries`,
-  `daily.workout_entry_muscle_groups`, `daily.lift_entries`). The backend never
+  `daily.workout_entry_muscle_groups`, `daily.lift_entries`). `GET /health/workouts`
+  accepts `days` of `7`, `14`, `30`, `90`, `182` or `365` (or omitted for all
+  time), `limit` `1..500` (default `50`), and optional `muscleGroup`, returning
+  `{ items, hasMore }` from a single `limit + 1` indexed query. The backend never
   writes Gym log Vault notes; Vault access in the Health module is read-only for
   legacy Gym log visibility and the one-time idempotent importer.
 - Apple Health `daily.health_workouts.workout_type` is normalised on read in

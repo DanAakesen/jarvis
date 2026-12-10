@@ -38,6 +38,15 @@ export const workoutSessionTypes = Object.freeze([
   'other',
 ]);
 
+/** Supported day-window query values and row-limit bounds for GET /health/workouts. */
+export const workoutHistoryDays = Object.freeze([7, 14, 30, 90, 182, 365]);
+const workoutHistoryDaysSet = new Set(workoutHistoryDays);
+export function isWorkoutHistoryDays(value) {
+  return typeof value === 'number' && workoutHistoryDaysSet.has(value);
+}
+export const workoutHistoryDefaultLimit = 50;
+export const workoutHistoryMaxLimit = 500;
+
 const legacyQuerySources = Object.freeze({
   metrics: 'daily.health.metrics',
   sleep: 'daily.health.sleep',
