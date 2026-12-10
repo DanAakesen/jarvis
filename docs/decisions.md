@@ -24,6 +24,9 @@ Add confirmed decisions here, newest first. When an entry is older than 14 days,
 - **Chat** puts the Needs you bell next to the search button in its header, as the card draws it, so Chat has two controls at the top. The **+** popover keeps Attach, Camera, Share screen and Enable video; Test a reply and the capture shortcuts are no longer in it.
 - **Needs you** shows pending approvals with Decline and Approve only. The card's Change, answers and Undo have no backend support and are not drawn.
 - **Search results** use the notes graph search and the vault task search. Events, chat and health have no search route and are named as not searched. Recent searches are stored on the device only. Open in Notes goes to the page, not the item.
+### 2026-12-09 · iPhone Voice is rebuilt on the native orb ([#2309](https://github.com/DanAakesen/jarvis/issues/2309))
+
+The iPhone Voice screen follows `ScreenVoicePhone`, `ScreenVoicePhoneStates` and `ScreenPhoneChatToVoice` and draws `JarvisFilamentOrb`; the old lattice orb is gone from this screen. The Voice state maps to the orb state in `VoiceOrbPresentation` (JarvisCore, tested): connecting, listening, thinking, speaking, reconnecting and failed map to the same-named orb state, a running tool to `acting`, ended or a covered screen to `off`. The microphone level feeds the orb while listening and the playback level while speaking; mute stops the orb following the microphone. The Voice socket sends no tool signal yet, so Acting shows only in fixtures. The orb is 320 pt with captions on, 340 pt with captions off and no window, and 216 pt with captions off behind a window (dimmed and blurred behind a window with captions on). It grows out of the Voice button in Chat and holds still while covered.
 
 ### 2026-12-09 · The iPhone app moves to the approved design
 

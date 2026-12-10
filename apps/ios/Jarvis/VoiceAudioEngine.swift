@@ -25,7 +25,53 @@ final class VoiceAudioEngine: @unchecked Sendable {
         defer { lock.unlock() }
         return playbackLedger.isPlayingSpeech
     }
+
+    /// How loud the microphone and Jarvis's own playback are right now (0 to 1), for the orb. Never audio or text.
+    var captureLevel: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return Double(captureLevelValue)
+    }
+
+    var playbackLevel: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return Double(playbackLevelValue)
+    }
+
+    /// RMS of the first channel, scaled so ordinary speech reaches the middle of the range.
+    private static func level(_ buffer: AVAudioPCMBuffer) -> Float {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        var sum: Float = 0
+        for frame in 0..<Int(buffer.frameLength) { sum += channel[frame] * channel[frame] }
+        return min(1, (sum / Float(buffer.frameLength)).squareRoot() * 5)
+    }
+
+    private func installPlaybackTap() {
+        guard !hasPlaybackTap else { return }
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1_024, format: nil) { [weak self] buffer, _ in
+            let value = Self.level(buffer)
+            self?.lock.lock()
+            self?.playbackLevelValue = value
+            self?.lock.unlock()
+        }
+        hasPlaybackTap = true
+    }
+
+    private func removePlaybackTap() {
+        if hasPlaybackTap {
+            engine.mainMixerNode.removeTap(onBus: 0)
+            hasPlaybackTap = false
+        }
+        lock.lock()
+        captureLevelValue = 0
+        playbackLevelValue = 0
+        lock.unlock()
+    }
     private var hasCaptureTap = false
+    private var hasPlaybackTap = false
+    private var captureLevelValue: Float = 0
+    private var playbackLevelValue: Float = 0
     private var hasPlaybackGraph = false
     private var ownsActiveSession = false
     private let controlLock = NSLock()
@@ -193,12 +239,14 @@ final class VoiceAudioEngine: @unchecked Sendable {
             }
         }
         hasCaptureTap = true
+        installPlaybackTap()
         engine.prepare()
         do {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
             hasCaptureTap = false
+            removePlaybackTap()
             throw error
         }
         #if os(watchOS)
@@ -272,6 +320,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
             engine.inputNode.removeTap(onBus: 0)
             hasCaptureTap = false
         }
+        removePlaybackTap()
         engine.stop()
     }
 
@@ -291,7 +340,9 @@ final class VoiceAudioEngine: @unchecked Sendable {
                 for frame in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channels[channel][frame])) }
             }
         }
+        let level = Self.level(buffer)
         lock.lock()
+        captureLevelValue = level
         stats.buffers += 1
         stats.channels = Int(buffer.format.channelCount)
         stats.sampleRate = buffer.format.sampleRate

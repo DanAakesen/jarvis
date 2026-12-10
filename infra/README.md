@@ -164,9 +164,12 @@ Dockerfile, image, digest, App ID or invalid cap fails the infrastructure job
 before Bicep; the release cannot silently call a partial result successful.
 Leave `JARVIS_VAULT_MIRROR_WRITE_BACK` as `dry-run` for initial runs.
 
-Review the Deploy **Deterministic runtime readiness** job. With the switch on,
-the read-only probe verifies the schedule, digest-pinned image, one fresh
-terminal execution and the runner's bounded outcome summary. It starts no
+Review the Deploy **Deterministic runtime readiness** job. With the switch on
+and a deploy that applied infrastructure (or follows a release that was not
+accepted), the read-only probe verifies the schedule, digest-pinned image, one
+fresh terminal execution and the runner's bounded outcome summary. A
+backend-only deploy after an accepted release skips the probe and records a
+notice, because the mirror image and job did not change. It starts no
 manual execution and changes no resource. An ordinary `needs-attention`
 outcome is printed as a warning; `needs-attention / guard-tripped` fails
 readiness because the planner applied nothing. Missing executions,
