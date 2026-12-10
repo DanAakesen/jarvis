@@ -286,6 +286,26 @@ jobs:
           for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
           kill -KILL "$GRAPH_REC" 2>/dev/null || true
           # --- End of the Notes Graph. ---
+          # --- iPhone camera and live video in the new design (#2309): neutral stand-in picture, dark and light.
+          # Names start with camera-new- and video-new-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            VOICE_FIXTURE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening)
+            for camera in live shot flash denied unavailable starting; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-camera=$camera
+              sleep 4; shot "camera-new-$camera-$appearance"
+            done
+            for video in small expanded paused starting refused unavailable; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-video=$video
+              sleep 4; shot "video-new-$video-$appearance"
+            done
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-video=small --screenshot-voice-plus
+            sleep 4; shot "video-new-plus-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-photo
+            sleep 4; shot "video-new-photo-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the camera and live video block. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures
