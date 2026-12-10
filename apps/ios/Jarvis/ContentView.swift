@@ -46,6 +46,16 @@ struct ContentView: View {
         .default
     }
 
+    /// Launch arguments that switch on fixtures and capture states. Only a Debug simulator build reads them; Release
+    /// and device builds see none, so no argument can fake data, open a screen or skip the lock there.
+    static var launchArguments: [String] {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments
+#else
+        []
+#endif
+    }
+
     /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
     /// settled, so the opening screen can end. It is never called by a timer.
     init(
@@ -59,7 +69,7 @@ struct ContentView: View {
         self.openedNotification = openedNotification
         self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = ContentView.launchArguments
 #if targetEnvironment(simulator)
         let navigationFixtureMode = arguments.contains("--ui-test-navigation")
         let calendarChangeFixture = arguments.contains("--screenshot-calendar-change-fixture")
@@ -250,8 +260,8 @@ struct ContentView: View {
                                 fixtureMode: fixtureMode,
                                 initialActivitySheet: activityScreenshotState != nil
                                     ? .activity
-                                    : (fixtureMode && ProcessInfo.processInfo.arguments.contains("--screenshot-notifications-open")
-                                        || fixtureMode && ProcessInfo.processInfo.arguments.contains("--screenshot-screen=notifications")
+                                    : (fixtureMode && ContentView.launchArguments.contains("--screenshot-notifications-open")
+                                        || fixtureMode && ContentView.launchArguments.contains("--screenshot-screen=notifications")
                                         ? .activity : nil),
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
@@ -289,10 +299,10 @@ struct ContentView: View {
                     }
                     guard !Task.isCancelled else { return }
 #if DEBUG && targetEnvironment(simulator)
-                    if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-panel") {
+                    if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
                     }
-                    if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-search=") }) {
+                    if let argument = ContentView.launchArguments.first(where: { $0.hasPrefix("--screenshot-search=") }) {
                         shell.presentSearch()
                         shell.query = String(argument.dropFirst("--screenshot-search=".count))
                     }
@@ -665,7 +675,7 @@ struct ContentView: View {
         workspaceRuntime.beginVoiceVisuals()
         workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
         workspaceRuntime.presentFixture(viewId: "fixture-html", view: htmlView, artifact: htmlArtifact)
-        if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-chart") {
+        if ContentView.launchArguments.contains("--screenshot-voice-chart") {
             workspaceRuntime.selectVoiceVisual("fixture-chart")
         }
     }
@@ -706,7 +716,7 @@ struct ContentView: View {
         }
     }
 
-    static func initialNavigation(arguments: [String] = ProcessInfo.processInfo.arguments) -> JarvisNavigationState {
+    static func initialNavigation(arguments: [String] = ContentView.launchArguments) -> JarvisNavigationState {
         var state = JarvisNavigationState()
 #if targetEnvironment(simulator)
         let navigationFixture = arguments.contains("--ui-test-navigation")

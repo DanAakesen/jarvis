@@ -1,5 +1,8 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
-import { isWorkoutMuscleGroup, type WorkoutMuscleGroup } from '@jarvis/contracts';
+import {
+  isWorkoutHistoryDays, isWorkoutMuscleGroup, workoutHistoryDefaultLimit, workoutHistoryMaxLimit,
+  type WorkoutMuscleGroup,
+} from '@jarvis/contracts';
 import { AuthenticationDenied } from '../../auth/verify.js';
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
 import { parseWorkoutCreate, parseWorkoutPatch } from '../gym/workouts.js';
@@ -46,13 +49,14 @@ export function workoutRoutes(access: WorkoutEntriesAccess): FastifyPluginAsync 
         return reply.code(400).send({ error: 'Invalid workout request' });
       }
       const days = query.days === undefined ? undefined : integerParameter(query.days);
-      const limit = query.limit === undefined ? 50 : integerParameter(query.limit);
+      const limit = query.limit === undefined ? workoutHistoryDefaultLimit : integerParameter(query.limit);
       let muscleGroup: WorkoutMuscleGroup | undefined;
       if (query.muscleGroup !== undefined) {
         if (!isWorkoutMuscleGroup(query.muscleGroup)) return reply.code(400).send({ error: 'Invalid workout request' });
         muscleGroup = query.muscleGroup;
       }
-      if (days === null || days !== undefined && ![7, 14, 30].includes(days) || limit === null || limit < 1 || limit > 100) {
+      if (days === null || days !== undefined && !isWorkoutHistoryDays(days) ||
+          limit === null || limit < 1 || limit > workoutHistoryMaxLimit) {
         return reply.code(400).send({ error: 'Invalid workout request' });
       }
       return bounded(request, reply, signal => access(request).history({

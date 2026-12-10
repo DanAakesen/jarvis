@@ -18,6 +18,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     private static let approveActionID = "jarvis.approval.approve"
     private static let declineActionID = "jarvis.approval.decline"
     static let requestTimeout: Duration = .seconds(8)
+    /// What the Lock Screen shows for an approval when iPhone hides previews.
+    private static let hiddenPreviewText = "Jarvis needs an answer"
 
     private let center = UNUserNotificationCenter.current()
     private var approvalsClient: JarvisApprovalsClient?
@@ -77,12 +79,14 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
                     ),
                 ],
                 intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewText,
                 options: []
             ),
             UNNotificationCategory(
                 identifier: Self.privateCategoryID,
                 actions: [],
                 intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewText,
                 options: []
             ),
         ])
@@ -140,6 +144,13 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.removeDeliveredNotifications(withIdentifiers: staleIDs)
     }
 
+    /// What iPhone has decided; asks nothing.
+    func notificationAccess() async -> JarvisNotificationAccess {
+        let status = (await center.notificationSettings()).authorizationStatus
+        if status == .notDetermined { return .undecided }
+        return Self.notificationsAllowed(status) ? .allowed : .denied
+    }
+
     func requestAuthorizationIfNeeded() async -> Bool {
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .notDetermined else {
@@ -152,6 +163,13 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         let settings = await center.notificationSettings()
         guard Self.notificationsAllowed(settings.authorizationStatus) else { return }
         UIApplication.shared.registerForRemoteNotifications()
+    }
+
+    /// For when the app becomes active: notifications switched on in iPhone Settings after an earlier refusal have
+    /// no token yet. A registration already made is left alone.
+    func registerForRemoteNotificationsIfTokenMissing() async {
+        guard deviceToken == nil else { return }
+        await registerForRemoteNotificationsIfAuthorized()
     }
 
     func didRegisterForRemoteNotifications(deviceToken data: Data) async {
@@ -180,24 +198,48 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.removePendingNotificationRequests(withIdentifiers: pendingIDs)
     }
 
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.content.categoryIdentifier == Self.categoryID ||
-            notification.request.content.categoryIdentifier == Self.privateCategoryID {
-            completionHandler([])
-            return
+        // UserNotifications calls this off the main thread; the notice centre and chat flag are main-actor state.
+        let content = notification.request.content
+        let category = content.categoryIdentifier
+        let startedByJarvis = content.userInfo["proactive"] as? Bool == true
+        let text = content.body.isEmpty ? content.title : content.body
+        Task { @MainActor in
+            completionHandler(
+                self.foregroundOptions(category: category, startedByJarvis: startedByJarvis, text: text)
+            )
         }
-        // A reply to the owner's own message is shown live in Chat. A message Jarvis started (a PI change, a check-in) gets its
-        // banner while the app is open on any other screen, since nothing there shows it.
-        if notification.request.content.categoryIdentifier == Self.replyCategoryID {
-            let startedByJarvis = notification.request.content.userInfo["proactive"] as? Bool == true
-            completionHandler(startedByJarvis && !isChatOpen ? [.banner, .list, .sound] : [])
-            return
+    }
+
+    private func foregroundOptions(
+        category: String,
+        startedByJarvis: Bool,
+        text: String
+    ) -> UNNotificationPresentationOptions {
+        let presentation = JarvisForegroundNotificationPolicy.presentation(
+            category: category,
+            startedByJarvis: startedByJarvis,
+            chatIsOpen: isChatOpen,
+            toastHostAvailable: JarvisInAppNoticeCenter.shared.isHostAvailable,
+            preferences: JarvisInAppNoticePreferences()
+        )
+        switch presentation {
+        case .none:
+            return []
+        case .system:
+            return [.banner, .list, .sound]
+        case .toast:
+            // The toast stands in for the banner; the list keeps the notification until it is read.
+            guard let kind = JarvisNotificationKind(category: category), !text.isEmpty else {
+                return [.banner, .list, .sound]
+            }
+            JarvisInAppNoticeCenter.shared.post(text: text, kind: kind)
+            return [.list, .sound]
         }
-        completionHandler([.banner, .list, .sound])
     }
 
     nonisolated func userNotificationCenter(

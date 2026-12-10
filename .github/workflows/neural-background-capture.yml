@@ -280,11 +280,13 @@ jobs:
           run --screenshot-chat-fixture --screenshot-chat-state=thinking
           sleep 3; shot chat-thinking-light
           xcrun simctl ui "$PHONE_ID" appearance dark
-          # The gate: Face ID failed, waiting, and sign-in. The background must stay in all of them.
-          for gate in lock-failed lock-waiting sign-in; do
+          # The gate: Face ID failed, waiting, passcode, signed out, and every sign-in state, then the first run.
+          for gate in lock-failed lock-waiting lock-passcode lock-signed-out sign-in sign-in-busy sign-in-failed sign-in-offline sign-in-denied; do
             run --screenshot-gate=$gate
             sleep 3; shot gate-$gate-a; sleep 0.7; shot gate-$gate-b
           done
+          run --screenshot-gate=first-run
+          sleep 3; shot first-run-notifications
           # The opening, held on screen, at three instants.
           run --opening-preview
           sleep 3; shot opening-a; sleep 0.7; shot opening-b; sleep 0.7; shot opening-c

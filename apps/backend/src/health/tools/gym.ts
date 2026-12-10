@@ -200,7 +200,7 @@ function gymTool(kind: Kind, access: GymAccess): JarvisTool {
           limit: input.limit,
           ...(input.muscleGroup ? { muscleGroup: input.muscleGroup } : {}),
         }, signal);
-        return { ...result, limited: result.items.length >= input.limit };
+        return { ...result, limited: result.hasMore };
       }
       const source = await sourceMessage(request, signal);
       if (input.operation === 'create') {

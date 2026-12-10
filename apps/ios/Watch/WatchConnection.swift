@@ -344,6 +344,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         WatchDirectDictation.clear()
         onSignOut?()
         snapshot = nil; dashboard = nil; cachedBrief = nil
+        dashboardError = WatchFailure.signInRequired.message
         for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
         WatchSnapshotStore.appGroup()?.clear()
         JarvisSharedThemeProfile.clear()
