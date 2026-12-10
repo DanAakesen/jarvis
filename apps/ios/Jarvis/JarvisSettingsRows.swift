@@ -415,7 +415,7 @@ struct JarvisSettingsSliderRow: View {
 }
 
 /// A text entry in the style of `JarvisField` that exposes its focus, so a row can save when the field is left.
-struct JarvisSettingsEntry: View {
+struct JarvisSettingsTextEntry: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Binding var text: String
@@ -521,7 +521,7 @@ struct JarvisSettingsTextRow: View {
                     .accessibilityLabel(title)
                     .accessibilityIdentifier(identifier)
             } else {
-                JarvisSettingsEntry(text: binding, placeholder: placeholder, hasError: error != nil,
+                JarvisSettingsTextEntry(text: binding, placeholder: placeholder, hasError: error != nil,
                                     identifier: identifier, focus: $focused)
                     .disabled(isDisabled)
                     .accessibilityLabel(title)
@@ -579,7 +579,7 @@ struct JarvisSettingsNumberRow: View {
     var body: some View {
         JarvisSettingsRow(title: title, note: note, isUnsaved: isUnsaved, error: typingError, trailingFills: false,
                           showsDivider: showsDivider) {
-            JarvisSettingsEntry(text: $text, hasError: typingError != nil, identifier: identifier, focus: $focused)
+            JarvisSettingsTextEntry(text: $text, hasError: typingError != nil, identifier: identifier, focus: $focused)
                 .frame(maxWidth: JarvisSettingsLayout.hexWidth)
                 .keyboardType(isInteger ? .numberPad : .decimalPad)
                 .disabled(isDisabled)
