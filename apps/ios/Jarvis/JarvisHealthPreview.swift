@@ -459,6 +459,9 @@ private actor JarvisHealthPreviewTransport: HTTPTransport {
             return try response(["items": start <= "2026-10-31" && "2026-10-31" <= end ? [meal] : [],
                                  "next": NSNull()])
         }
+        if request.method == .get, request.url.path == "/api/health/workouts" || request.url.path == "/api/health/exercises" {
+            return try response(["items": []])
+        }
         let readKey = [request.url.path, source ?? "", body?["metric"] as? String ?? "",
                        body?["startDate"] as? String ?? "", body?["endDate"] as? String ?? "",
                        body?["lastPerExercise"] as? Bool == true ? "last" : "history"].joined(separator: ":")
@@ -487,7 +490,7 @@ private actor JarvisHealthPreviewTransport: HTTPTransport {
             return try response(["source": source!, "items": items, "status": "available",
                                  "coverage": ["returned": items.count, "hasMore": false, "next": NSNull()]])
         }
-        if request.url.path.hasPrefix("/api/health/lifts/"),
+        if request.url.path.hasPrefix("/api/health/max-lifts/"),
            let index = lifts.firstIndex(where: { $0["id"] as? String == request.url.lastPathComponent }) {
             if request.method == .patch, let body {
                 lifts[index].merge(body) { _, new in new }

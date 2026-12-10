@@ -52,18 +52,30 @@ export function withVoiceTab(origin: WindowsTurnOrigin | undefined, grant: unkno
 }
 export function sharedVoiceTab(origin: WindowsTurnOrigin | undefined) {
   if (!origin?.grant || !origin.tabId || origin.surface !== 'browser') return undefined;
-  return { screenDescription: 'The owner shared the originating Windows browser tab.',
+  return { screenDescription: 'The owner shared the originating internal browser tab.',
     windowsTab: { id: origin.tabId, grant: origin.grant } };
 }
 export function windowsPresentation(surface: WindowsSurface, tabShared = false): string {
   const sharedBrowser = surface === 'browser' && tabShared;
   const location = surface === 'widget' ? 'compact Windows widget' :
-    surface === 'browser' ? 'Windows desktop Chat with an embedded browser tab selected' : 'Windows desktop';
-  const browserGuidance = sharedBrowser
-    ? 'The focused browser tab in the Jarvis app panel is explicitly shared with this turn: "the browser", "the browser window", "this page" and "what I’m looking at" mean that shared app tab, not Dan’s Chrome. Use browser_do_shared for it: for questions that only need to see or read the page ("can you see it", "what is on this page", summarise, read), call with mode "observe"; use mode "act" (the default) only when something must be clicked, typed or changed; do not use pc_browser_tabs or Chrome for that page. ' +
-      'A request to go to another site, or anything needing Dan’s sign-ins, still uses browser_do with surface "chrome" (or pc_open) in Dan’s own Chrome, and pc_ tools handle other PC apps, files, media and windows. Keep the originating tab even if focus changes.'
-    : 'I can use this PC from here: pc_open and browser_do open and work on sites in Dan’s own Chrome (his sign-ins), and the pc_ tools open apps, files, media and windows. "Open the browser", "go to" and "open" mean Chrome: act, do not say a control is missing. ' +
-      'The app’s own panel only shows pages for Dan to read (browser_do with surface "panel") and my generated views; it has a separate session without his sign-ins. Keep the originating tab even if focus changes.';
+    surface === 'browser' ? 'Windows desktop Chat with an internal browser tab selected' : 'Windows desktop';
+  const browserGuidance = surface === 'widget'
+    ? 'In this Windows app there are two browsers: the internal browser (the reading pane in full desktop Chat — not available in the compact widget; separate session without Dan’s sign-ins) and the external browser (Chrome on the PC, with Dan’s sign-ins). ' +
+      'Because this turn is in the compact widget, there is no internal browser pane here: do not call browser_do with surface "panel" or omit surface. ' +
+      'If Dan asks to open or browse a site without naming Chrome, tell him the compact widget has no internal browser and offer to open it in the external browser (Chrome) or in desktop Chat. ' +
+      'Use the external browser (Chrome) (browser_do with surface "chrome" or pc_open) ONLY when Dan explicitly asks for it ("in Chrome", "in my browser", "external"); never switch silently to Chrome. pc_ tools handle other PC apps, files, media and windows.'
+    : sharedBrowser
+      ? 'In this Windows app there are two browsers: the internal browser (the app’s reading pane; separate session without Dan’s sign-ins) and the external browser (Chrome on the PC, with Dan’s sign-ins). ' +
+        'Because this tab is shared, the internal browser can navigate, read, scroll, wait, click links/buttons/checkboxes/radios, type into fields and select options (form controls are listed only on shared tabs; typing sets the value with no Enter key, so a search box is filled but only submitted if the page has a clickable button; password, payment and code fields are never listed). Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere. ' +
+        'The focused internal browser tab is explicitly shared with this turn: "the browser", "the browser window", "this page" and "what I’m looking at" mean that shared internal browser tab. ' +
+        'By default, navigation ("go to", "open", "show me") and supported page tasks stay in this shared internal browser tab via browser_do or browser_do_shared (pass url to navigate this shared tab). ' +
+        'For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed title, URL and elements without making a second browser call; use mode "act" (the default) when navigating, clicking, typing or changing the page. Do not use pc_browser_tabs or Chrome for that page. ' +
+        'For a task the internal browser cannot do (pressing Enter without a clickable button, keyboard shortcuts, focused typing, or anything needing Dan’s sign-ins), tell Dan so and ask whether to use the external browser (Chrome) instead of switching silently. Use the external browser (Chrome) (browser_do with surface "chrome" or pc_open) ONLY when Dan explicitly asks for it ("in Chrome", "in my browser", "external"). pc_ tools handle other PC apps, files, media and windows. Keep the originating tab even if focus changes.'
+      : 'In this Windows app there are two browsers: the internal browser (the app’s reading pane; separate session without Dan’s sign-ins) and the external browser (Chrome on the PC, with Dan’s sign-ins). ' +
+        'On an unshared tab, the internal browser can only navigate, read, click links, scroll and wait (form controls are listed only on shared tabs). On a shared tab it can also click buttons/checkboxes/radios, type and select (value is set with no Enter key, so a search box is filled but only submitted if the page has a clickable button; password, payment and code fields are never listed). Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere. ' +
+        'By default, web navigation ("go to", "open", "show me") and reading tasks use the internal browser via browser_do (omitting surface or using surface "panel"); on an unshared internal browser tab, pass url to navigate it, or ask Dan to share the tab before reading what is already on it. ' +
+        'Do not start a search-and-type, button/form-entry, keyboard-shortcut or signed-in task in an unshared internal browser tab only to fail after navigation: tell Dan what the internal browser cannot do and ask whether to use the external browser (Chrome) (or share the tab for buttons/typing/selecting) instead of switching silently. ' +
+        'Use the external browser (Chrome) (browser_do with surface "chrome" or pc_open) ONLY when Dan explicitly asks for it ("in Chrome", "in my browser", "external"). Act instead of saying a control is missing; pc_ tools handle other PC apps, files, media and windows. Keep the originating tab even if focus changes.';
   return '[Current surface: ' + location + '. The owner has one ongoing Chat. Present results on this Windows client. ' +
     (surface === 'widget' ? 'Keep the reply concise; use desktop Chat for a larger visual. ' : 'Use the right Chat pane for visual results. ') +
     browserGuidance + ']';

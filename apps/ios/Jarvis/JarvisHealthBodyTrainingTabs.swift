@@ -131,22 +131,40 @@ struct JarvisHealthBodyTab: View {
 
 /// The Training tab's choices. The page owns them so they survive a switch of tab.
 struct JarvisHealthTrainingState {
-    enum Filter: String, CaseIterable, Identifiable {
+    enum Filter: Hashable, Identifiable {
         case all, gym, run
-        var id: String { rawValue }
+        case group(JarvisMuscleGroup)
+
+        var id: String {
+            switch self {
+            case .all: "all"
+            case .gym: "gym"
+            case .run: "run"
+            case .group(let group): "group.\(group.rawValue)"
+            }
+        }
+
         var title: String {
             switch self {
             case .all: "All"
             case .gym: "Gym"
             case .run: "Run"
+            case .group(let group): group.title
             }
         }
+
+        static let options: [Filter] = [.all, .gym, .run] + JarvisMuscleGroup.allCases.map(Filter.group)
     }
 
     var filter = Filter.all
     var expanded: String?
     var visibleSessions = 10
     var visibleRecords = 10
+    /// The lift or workout waiting for the person to confirm its deletion.
+    var confirmingLift: JarvisEditableLift?
+    var confirmingWorkout: JarvisEditableWorkout?
+    /// The unsent entry waiting for the person to confirm that it is thrown away.
+    var confirmingPending: JarvisPendingTraining?
 }
 
 struct JarvisHealthTrainingTab: View {
@@ -178,13 +196,99 @@ struct JarvisHealthTrainingTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.large) {
             logButtons
+                .confirmationDialog(
+                    "Discard this entry?", isPresented: Binding(
+                        get: { state.confirmingPending != nil }, set: { if !$0 { state.confirmingPending = nil } }
+                    ), titleVisibility: .visible, presenting: state.confirmingPending
+                ) { entry in
+                    Button("Discard entry", role: .destructive) { actions.discardPending(entry.id) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { entry in
+                    Text("\(pendingTitle(entry)). It was never sent, so it is gone for good.")
+                }
+            pendingPanel
             againstTarget
             trainingTime
             sessionsPanel
+                .confirmationDialog(
+                    "Delete this workout?", isPresented: Binding(
+                        get: { state.confirmingWorkout != nil }, set: { if !$0 { state.confirmingWorkout = nil } }
+                    ), titleVisibility: .visible, presenting: state.confirmingWorkout
+                ) { workout in
+                    Button("Delete workout", role: .destructive) { actions.deleteWorkout(workout.id) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { workout in
+                    Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
+                }
             strength
             recordsPanel
+                .confirmationDialog(
+                    "Delete this lift?", isPresented: Binding(
+                        get: { state.confirmingLift != nil }, set: { if !$0 { state.confirmingLift = nil } }
+                    ), titleVisibility: .visible, presenting: state.confirmingLift
+                ) { lift in
+                    Button("Delete lift", role: .destructive) { actions.deleteLift(lift) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { lift in
+                    Text("\(lift.value.exerciseName), \(format.number(lift.value.weightKg, fraction: 1)) kg × \(lift.value.reps) × \(lift.value.sets). This cannot be undone.")
+                }
         }
         .onChange(of: records.map(\.entry.id)) { _, _ in openSwipe?.wrappedValue = nil }
+        .onChange(of: sessions.map(\.id)) { _, _ in openSwipe?.wrappedValue = nil }
+    }
+
+    /// Entries kept on this iPhone: never counted as saved, sent once with their own key.
+    @ViewBuilder private var pendingPanel: some View {
+        if !snapshot.pending.isEmpty {
+            JarvisPanel(title: "Not sent") {
+                JarvisHealthNote(text: "These entries are kept on this iPhone and are sent once when the connection is back.")
+                VStack(spacing: 0) {
+                    ForEach(snapshot.pending) { entry in
+                        pendingRow(entry)
+                        JarvisDivider()
+                    }
+                }
+            }
+            .accessibilityIdentifier("health.pending")
+        }
+    }
+
+    /// The day on this iPhone's calendar, the same one saved rows use.
+    private func localDay(_ date: Date) -> String {
+        format.day(JarvisHealthPeriod.make(.today, now: date).endDate)
+    }
+
+    private func pendingTitle(_ entry: JarvisPendingTraining) -> String {
+        switch entry.payload {
+        case let .workout(groups, minutes, startedAt):
+            let day = localDay(startedAt)
+            return "Workout · " + groups.map(\.title).joined(separator: ", ") + (minutes.map { " · \($0) min" } ?? "") + " · " + day
+        case let .lift(name, weight, reps, sets, performedAt):
+            let day = localDay(performedAt)
+            return "\(name) · \(format.number(weight, fraction: 1)) kg × \(reps) × \(sets) · \(day)"
+        }
+    }
+
+    private func pendingRow(_ entry: JarvisPendingTraining) -> some View {
+        let palette = design.palette
+        return VStack(alignment: .leading, spacing: theme.spacing.small) {
+            VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                Text(pendingTitle(entry)).jarvisType(.body).foregroundStyle(palette.ink)
+                JarvisNotSentMark(title: entry.isRejected ? "The server did not accept it" : "Not sent")
+            }
+            .accessibilityElement(children: .combine)
+            HStack(spacing: theme.spacing.small) {
+                JarvisLabelledButton(
+                    title: "Send again", identifier: "health.pending.retry." + entry.id.uuidString, isCompact: true,
+                    action: { actions.retryPending(entry.id) }
+                )
+                JarvisLabelledButton(
+                    title: "Discard", identifier: "health.pending.discard." + entry.id.uuidString, isCompact: true,
+                    action: { state.confirmingPending = entry }
+                )
+            }
+        }
+        .padding(.vertical, theme.spacing.small)
     }
 
     private var logButtons: some View {
@@ -292,22 +396,31 @@ struct JarvisHealthTrainingTab: View {
 
     private var filtered: [JarvisHealthSession] {
         switch state.filter {
-        case .all: windowSessions
-        case .gym: windowSessions.filter { $0.kind == .gym }
-        case .run: windowSessions.filter { $0.kind == .run }
+        case .all: return windowSessions
+        case .gym: return windowSessions.filter { $0.kind == .gym }
+        case .run: return windowSessions.filter { $0.kind == .run }
+        case .group(let group):
+            // Older workouts are not all loaded, so a result there would look complete and not be.
+            guard let from = snapshot.savedWorkoutsFrom else { return windowSessions.filter { $0.muscleGroups.contains(group) } }
+            return windowSessions.filter { $0.muscleGroups.contains(group) && $0.day >= from }
         }
     }
 
     private var sessionsPanel: some View {
         let palette = design.palette
         let list = filtered
-        let prDays = Set(records.filter(\.isPersonalRecord).map(\.entry.day))
         return JarvisPanel(title: "Sessions", subtitle: "\(windowSessions.count) in \(weekCount) weeks") {
-            HStack(spacing: theme.spacing.small) {
-                ForEach(Filter.allCases) { option in
-                    JarvisChip(title: option.title, isOn: state.filter == option, isLarge: false, identifier: "health.sessions.\(option.rawValue)") {
-                        state.filter = option
-                        state.visibleSessions = 10
+            if let from = snapshot.savedWorkoutsFrom {
+                JarvisHealthNote(text: "Not all older saved workouts are shown. Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)) only.")
+                    .accessibilityIdentifier("health.sessions.coverage")
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: theme.spacing.small) {
+                    ForEach(Filter.options) { option in
+                        JarvisChip(title: option.title, isOn: state.filter == option, isLarge: false, identifier: "health.sessions.\(option.id)") {
+                            state.filter = option
+                            state.visibleSessions = 10
+                        }
                     }
                 }
             }
@@ -324,7 +437,7 @@ struct JarvisHealthTrainingTab: View {
                     .jarvisType(.caption).foregroundStyle(palette.inkFaint)
                     JarvisDivider()
                     ForEach(list.prefix(state.visibleSessions)) { session in
-                        sessionRow(session, isPersonalRecordDay: session.kind == .gym && prDays.contains(session.day))
+                        sessionRow(session)
                         JarvisDivider()
                     }
                 }
@@ -337,19 +450,20 @@ struct JarvisHealthTrainingTab: View {
         }
     }
 
-    private func sessionRow(_ session: JarvisHealthSession, isPersonalRecordDay: Bool) -> some View {
+    private func sessionRow(_ session: JarvisHealthSession) -> some View {
         let palette = design.palette
         let isOpen = state.expanded == session.id
+        let editable = session.editable
+        let isBusy = editable.map { snapshot.deletingWorkoutID == $0.id } ?? false
         return VStack(alignment: .leading, spacing: theme.spacing.small) {
             JarvisRowButton(identifier: "health.session." + session.id, action: { state.expanded = isOpen ? nil : session.id }) {
                 HStack(spacing: theme.spacing.small) {
                     VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
                         Text(session.name).jarvisType(.body).foregroundStyle(palette.ink)
-                        HStack(spacing: theme.spacing.small) {
-                            Text(format.day(session.day)).jarvisType(.caption).foregroundStyle(palette.inkMuted)
-                            if isPersonalRecordDay {
-                                Text("PR").jarvisType(.micro).foregroundStyle(palette.accentInk)
-                            }
+                        Text(format.day(session.day)).jarvisType(.caption).foregroundStyle(palette.inkMuted)
+                        if !session.muscleGroups.isEmpty {
+                            Text(session.muscleGroups.map(\.title).joined(separator: ", "))
+                                .jarvisType(.caption).foregroundStyle(palette.inkMuted)
                         }
                     }
                     Spacer(minLength: 0)
@@ -362,6 +476,15 @@ struct JarvisHealthTrainingTab: View {
                 }
                 .jarvisType(.numSM).foregroundStyle(palette.ink)
             }
+            .disabled(isBusy)
+            .jarvisSwipeRow(trailing: editable.map { workout in
+                [
+                    JarvisSwipeAction(id: "health.session.\(session.id).edit", title: "Edit", systemImage: "pencil",
+                                      perform: { actions.editWorkout(workout) }),
+                    JarvisSwipeAction(id: "health.session.\(session.id).delete", title: "Delete", systemImage: "trash",
+                                      isDestructive: true, perform: { state.confirmingWorkout = workout }),
+                ]
+            } ?? [], isEnabled: !isBusy)
             .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
             if isOpen { sessionDetail(session) }
         }
@@ -370,7 +493,7 @@ struct JarvisHealthTrainingTab: View {
     private func sessionDetail(_ session: JarvisHealthSession) -> some View {
         let supportsSamples = snapshot.data.capabilities?.availableSources.contains(JarvisHealthSource.heartRate.rawValue) == true
         let language = snapshot.language
-        let prs = records.filter { $0.isPersonalRecord && $0.entry.day == session.day && session.kind == .gym }
+        let editable = session.editable
         return VStack(alignment: .leading, spacing: theme.spacing.small) {
             JarvisTrainingSession(
                 rows: [session.row],
@@ -378,9 +501,19 @@ struct JarvisHealthTrainingTab: View {
                 language: language, client: snapshot.client, supportsSamples: supportsSamples
             )
             .id(session.id)
-            ForEach(prs) { record in
-                Text("PR \(record.entry.exercise) \(format.number(record.entry.weightKg, fraction: 1)) kg × \(record.entry.reps) logged that day")
-                    .jarvisType(.bodySmall).foregroundStyle(design.palette.inkMuted)
+            if let editable {
+                HStack(spacing: theme.spacing.small) {
+                    JarvisLabelledButton(
+                        title: "Edit", systemImage: "pencil", identifier: "health.session.edit." + editable.id,
+                        isBusy: snapshot.deletingWorkoutID == editable.id, isCompact: true,
+                        action: { actions.editWorkout(editable) }
+                    )
+                    JarvisLabelledButton(
+                        title: "Delete", systemImage: "trash", identifier: "health.session.delete." + editable.id,
+                        isBusy: snapshot.deletingWorkoutID == editable.id, isCompact: true, role: .danger,
+                        action: { state.confirmingWorkout = editable }
+                    )
+                }
             }
             JarvisHealthNote(text: "Heart-rate zones and the maximum are not available yet.")
         }
@@ -492,11 +625,8 @@ struct JarvisHealthTrainingTab: View {
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: theme.spacing.xxSmall) {
                 Text("\(format.number(record.estimate, fraction: 1)) kg").jarvisType(.numSM).foregroundStyle(palette.ink)
-                if record.isPersonalRecord {
-                    Text(record.gain.map { "PR " + format.signed($0, fraction: 1) } ?? "PR")
-                        .jarvisType(.caption).foregroundStyle(palette.positive)
-                } else if let gain = record.gain {
-                    Text(format.signed(gain, fraction: 1)).jarvisType(.caption).foregroundStyle(palette.inkMuted)
+                if record.entry.isBest {
+                    Text("Best").jarvisType(.caption).foregroundStyle(palette.positive)
                 }
             }
         }
@@ -508,7 +638,7 @@ struct JarvisHealthTrainingTab: View {
                     editTitle: "Edit", deleteTitle: "Delete",
                     isBusy: snapshot.deletingLiftID == editable.id,
                     onEdit: { actions.editLift(editable) },
-                    onDelete: { actions.deleteLift(editable) }
+                    onDelete: { state.confirmingLift = editable }
                 ) { content }
             } else {
                 content.frame(minHeight: theme.size.touchTarget)

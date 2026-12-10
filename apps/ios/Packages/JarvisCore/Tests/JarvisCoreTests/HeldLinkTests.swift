@@ -37,7 +37,7 @@ final class HeldLinkTests: XCTestCase {
     }
 
     func testHeldLinkIsDroppedWhenTheGateEndsSignedOutOrRefused() {
-        for access in [JarvisLinkAccess.signedOut, .refused] {
+        for access in [JarvisLinkAccess.signedOut, .refused, .passcode] {
             var held = JarvisHeldLink<URL>()
             _ = held.receive(voice, access: .authenticating, now: now)
             XCTAssertEqual(held.accessChanged(access, now: now), .dropped(voice))
@@ -78,5 +78,136 @@ final class HeldLinkTests: XCTestCase {
         _ = held.receive(voice, access: .authenticating, now: now)
         _ = held.receive(health, access: .authenticating, now: now)
         XCTAssertEqual(held.accessChanged(.open, now: now), .open(health))
+    }
+
+    // MARK: Tapped notifications share the slot and the rules of links.
+
+    private let itemID = "9a400b82-bb18-45a6-bb35-e6da757a3d27"
+    private var proactive: JarvisGateItem {
+        .notification(JarvisNotificationTarget(proactiveItemID: itemID)!)
+    }
+    private var reply: JarvisGateItem {
+        .notification(.reply(JarvisReplyNotificationTarget(sessionID: "41", messageID: "42")!))
+    }
+
+    // Under the cover nothing opens; after the unlock it opens exactly once.
+    func testNotificationWaitsUnderTheCoverAndOpensOnceAfterUnlock() {
+        var held = JarvisHeldLink<JarvisGateItem>()
+        XCTAssertEqual(held.receive(proactive, access: .authenticating, now: now), .held)
+        XCTAssertEqual(held.accessChanged(.authenticating, now: now), .nothing)
+        XCTAssertEqual(held.link, proactive)
+        XCTAssertEqual(held.accessChanged(.open, now: now.addingTimeInterval(3)), .open(proactive))
+        XCTAssertEqual(held.accessChanged(.open, now: now.addingTimeInterval(4)), .nothing)
+        XCTAssertNil(held.link)
+    }
+
+    func testUnlockedTapOpensAtOnceAndNeverAgain() {
+        var held = JarvisHeldLink<JarvisGateItem>()
+        XCTAssertEqual(held.receive(reply, access: .open, now: now), .open(reply))
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+        XCTAssertEqual(held.expire(now: now.addingTimeInterval(500)), .nothing)
+    }
+
+    // A newer item of either kind replaces the older one, which must not open later.
+    func testNewerItemReplacesTheHeldOneAcrossKinds() {
+        let link = JarvisGateItem.link(voice)
+        let pairs: [(JarvisGateItem, JarvisGateItem)] = [(proactive, reply), (reply, proactive), (link, proactive), (proactive, link)]
+        for (older, newer) in pairs {
+            var held = JarvisHeldLink<JarvisGateItem>()
+            _ = held.receive(older, access: .authenticating, now: now)
+            _ = held.receive(newer, access: .authenticating, now: now)
+            XCTAssertEqual(held.accessChanged(.open, now: now), .open(newer))
+            XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+        }
+    }
+
+    // An empty or malformed ID is not a notification, so it can never replace a held cold-start link.
+    func testMalformedNotificationIsNotATargetAndLeavesTheHeldLink() {
+        XCTAssertNil(JarvisNotificationTarget(proactiveItemID: ""))
+        XCTAssertNil(JarvisNotificationTarget(proactiveItemID: "not-a-uuid"))
+        var held = JarvisHeldLink<JarvisGateItem>()
+        _ = held.receive(.link(voice), access: .authenticating, now: now)
+        if let target = JarvisNotificationTarget(proactiveItemID: "") {
+            _ = held.receive(.notification(target), access: .authenticating, now: now)
+        }
+        XCTAssertEqual(held.accessChanged(.open, now: now), .open(.link(voice)))
+    }
+
+    // Older builds left tapped targets in UserDefaults; they are removed, never acted on.
+    func testLegacyStoredTargetsAreDiscarded() throws {
+        let suiteName = "HeldLinkTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("", forKey: JarvisNotificationTarget.legacyProactiveDefaultsKey)
+        JarvisReplyNotificationTarget(sessionID: "41", messageID: "42")?.store(in: defaults)
+        JarvisNotificationTarget.discardLegacyStoredTargets(in: defaults)
+        XCTAssertNil(defaults.object(forKey: JarvisNotificationTarget.legacyProactiveDefaultsKey))
+        XCTAssertNil(JarvisReplyNotificationTarget.pending(in: defaults))
+    }
+
+    func testNotificationIsDroppedBySignOutRefusalBackgroundAndExpiry() {
+        for access in [JarvisLinkAccess.signedOut, .refused] {
+            var held = JarvisHeldLink<JarvisGateItem>()
+            _ = held.receive(proactive, access: .authenticating, now: now)
+            XCTAssertEqual(held.accessChanged(access, now: now), .dropped(proactive))
+            XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+        }
+        var held = JarvisHeldLink<JarvisGateItem>()
+        _ = held.receive(reply, access: .authenticating, now: now)
+        XCTAssertEqual(held.movedToBackground(), .dropped(reply))
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+
+        _ = held.receive(reply, access: .authenticating, now: now)
+        XCTAssertEqual(
+            held.accessChanged(.open, now: now.addingTimeInterval(JarvisHeldLink<JarvisGateItem>.lifetime + 1)),
+            .dropped(reply)
+        )
+    }
+
+    // Face ID unavailable or set aside: the passcode of the same attempt still opens the notification.
+    func testPasscodeOfTheSameAttemptOpensTheNotification() {
+        var held = JarvisHeldLink<JarvisGateItem>()
+        _ = held.receive(proactive, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(held.accessChanged(.passcode, now: now), .nothing)
+        XCTAssertEqual(held.accessChanged(.passcode, now: now.addingTimeInterval(8)), .nothing)
+        XCTAssertEqual(held.accessChanged(.open, now: now.addingTimeInterval(9)), .open(proactive))
+    }
+
+    func testFallbackItemIsDroppedByAFailedPasscodeLeavingOrTimeOut() {
+        var held = JarvisHeldLink<JarvisGateItem>()
+        _ = held.receive(proactive, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(held.authenticationFailed(), .dropped(proactive))
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+
+        _ = held.receive(proactive, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(held.movedToBackground(), .dropped(proactive))
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+
+        _ = held.receive(proactive, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(held.accessChanged(.refused, now: now), .dropped(proactive))
+
+        _ = held.receive(proactive, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(
+            held.accessChanged(.open, now: now.addingTimeInterval(JarvisHeldLink<JarvisGateItem>.lifetime + 1)),
+            .dropped(proactive)
+        )
+    }
+
+    // A tap that arrives while the passcode button is already showing belongs to no attempt, and takes a held one with it.
+    func testTapAtThePasscodeScreenIsDropped() {
+        var held = JarvisHeldLink<JarvisGateItem>()
+        XCTAssertEqual(held.receive(proactive, access: .passcode, now: now), .dropped(proactive))
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+
+        _ = held.receive(reply, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(held.receive(proactive, access: .passcode, now: now), .dropped(proactive))
+        XCTAssertNil(held.link)
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
     }
 }

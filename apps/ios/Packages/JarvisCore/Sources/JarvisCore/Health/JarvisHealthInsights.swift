@@ -205,8 +205,10 @@ public struct JarvisLiftEntry: Equatable, Identifiable, Sendable {
     public let weightKg: Double
     public let reps: Int
     public let sets: Int
+    /// Whether the server counts this as the exercise's best lift.
+    public let isBest: Bool
 
-    public init(id: String, exercise: String, day: String, performedAt: Date? = nil, weightKg: Double, reps: Int, sets: Int) {
+    public init(id: String, exercise: String, day: String, performedAt: Date? = nil, weightKg: Double, reps: Int, sets: Int, isBest: Bool = false) {
         self.id = id
         self.exercise = exercise
         self.day = day
@@ -214,6 +216,7 @@ public struct JarvisLiftEntry: Equatable, Identifiable, Sendable {
         self.weightKg = weightKg
         self.reps = reps
         self.sets = sets
+        self.isBest = isBest
     }
 }
 

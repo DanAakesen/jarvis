@@ -10,6 +10,7 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
     case arrowUpCircleFill = "arrow.up.circle.fill"
     case arrowTriangle2Circlepath = "arrow.triangle.2.circlepath"
     case arrowUpRight = "arrow.up.right"
+    case bell
     case calendar
     case checklist
     case checkmark

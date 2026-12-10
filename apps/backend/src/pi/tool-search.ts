@@ -148,7 +148,6 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: [], phrases: ['tidy up', 'ryd op', 'arrange windows', 'close all windows', 'side by side', 'minimise', 'minimize', 'luk alle vinduer', 'ordne vinduer'], terms: ['workspace', 'command'] },
   { stems: [], phrases: ['research going', 'how is the research', 'går det med research', 'research job', 'status of the research'], terms: ['jobs', 'job'] },
   { stems: [], phrases: ['stop research', 'cancel research', 'stop den research', 'afbryd research', 'stop the research'], terms: ['cancel', 'job'] },
-  { stems: ['*rutine*', 'routine*', 'recipe*'], terms: ['routines'] },
   { stems: [], phrases: ['what can you do', 'what can you', 'hvad kan du', 'what are you able', 'your capabilities', 'dine funktioner', 'hvilke værktøjer', 'which tools'], terms: ['capabilities'] },
   { stems: ['sprog', 'language'], phrases: ['the voice', 'stemmen', 'turn off voice', 'end voice'], terms: ['workspace', 'command'] },
   { stems: ['job*', 'baggrund*', 'background'], terms: ['jobs'] },

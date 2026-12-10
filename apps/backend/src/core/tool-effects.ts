@@ -91,8 +91,6 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   start_issue: action,
   steer_task: action,
   stop_watching_for: action,
-  task_recipes: operations('action', { list: 'read', delete: 'action', rename: 'action', update: 'action' }),
-  task_routines: operations('action', { list: 'read', delete: 'action', rename: 'action', update: 'action' }),
   update_html_view: action,
   update_project: action,
   update_settings: action,

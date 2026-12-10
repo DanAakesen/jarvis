@@ -251,15 +251,15 @@ struct JarvisHealthArea: View {
     @State private var newLiftPresented = false
     @State private var newWorkoutPresented = false
     @State private var lifts: [[String: JSONValue]] = []
-    @State private var vaultLifts: [[String: JSONValue]] = []
-    @State private var vaultLiftsLoading = false
-    @State private var vaultLoadID: UUID?
-    @State private var vaultLiftsLoaded = false
-    @State private var vaultNextOffset: Int?
-    @State private var vaultLiftsPartial = false
-    @State private var vaultLiftsFailed = false
+    @State private var pendingTraining: [JarvisPendingTraining] = []
+    @State private var editedWorkout: JarvisEditableWorkout?
+    @State private var deletingWorkoutID: String?
+    @State private var workoutWriteFailed = false
     @State private var deviceWorkouts: [JarvisGymLogEntry]?
     @State private var deviceWorkoutsFailed = false
+    /// Saved workouts over Health's whole training window, which is longer than Home's 30 days.
+    @State private var savedWorkouts: JarvisSavedWorkouts?
+    @State private var workoutLoadID: UUID?
     @Environment(\.scenePhase) private var scenePhase
     @State private var deviceActivity: JarvisDailyActivitySnapshot?
     @State private var deviceActivityFailed = false
@@ -324,7 +324,7 @@ struct JarvisHealthArea: View {
         .task(id: "\(dashboard?.capabilities != nil || dashboard?.failure != nil)-\(liftsAvailable)-\(refreshVersion)") {
             await loadLifts()
         }
-        .task(id: refreshVersion) { await loadVaultLifts() }
+        .task(id: refreshVersion) { await loadPendingTraining(flush: true) }
         .task(id: refreshVersion) { await loadDeviceWorkouts() }
         .task(id: refreshVersion) { await loadDeviceSteps() }
         .task(id: refreshVersion) {
@@ -371,6 +371,11 @@ struct JarvisHealthArea: View {
         .sheet(item: $editedLift, onDismiss: { refreshVersion += 1 }) { lift in
             JarvisLiftEditorSheet(lift: lift, language: language) { edit in
                 try await saveLift(lift, edit: edit)
+            }
+        }
+        .sheet(item: $editedWorkout, onDismiss: { refreshVersion += 1 }) { workout in
+            JarvisWorkoutEditorSheet(workout: workout) { edit in
+                try await saveWorkout(workout, edit: edit)
             }
         }
         .sheet(isPresented: $newLiftPresented, onDismiss: { refreshVersion += 1 }) {
@@ -422,13 +427,13 @@ struct JarvisHealthArea: View {
         guard !Task.isCancelled else { return }
         // Read all affected sources after the upload, not just the previously cached dashboard.
         async let dashboard: Void = loadDashboard(force: true)
+        async let pending: Void = loadPendingTraining(flush: true)
         async let lifts: Void = loadLifts()
-        async let vault: Void = loadVaultLifts()
         async let workouts: Void = loadDeviceWorkouts()
         async let steps: Void = loadDeviceSteps()
         async let activity: Void = loadDeviceActivity()
         async let meals: Void = loadTodayMeals()
-        _ = await (dashboard, lifts, vault, workouts, steps, activity, meals)
+        _ = await (dashboard, pending, lifts, workouts, steps, activity, meals)
     }
 
     private var page: some View {
@@ -444,13 +449,16 @@ struct JarvisHealthArea: View {
             night: sleepTimeline,
             language: language
         )
-        value.lifts = combinedLiftRows
-        value.liftsLoading = (liftsLoading && !liftsLoaded) || (vaultLiftsLoading && !vaultLiftsLoaded)
-        value.liftsFailed = (liftFailure != nil && liftFailure != .unavailable) || vaultLiftsFailed
-        value.liftsPartial = vaultLiftsPartial
-        value.liftsHasMore = liftCursor != nil || vaultNextOffset != nil
-        value.liftsPaging = liftsLoading || vaultLiftsLoading
+        value.lifts = lifts
+        value.liftsLoading = liftsLoading && !liftsLoaded
+        value.liftsFailed = liftFailure != nil && liftFailure != .unavailable
+        value.liftsHasMore = liftCursor != nil
+        value.liftsPaging = liftsLoading
         value.liftsFailedOlderPage = liftFailedMore && liftFailure != nil && liftFailure != .unavailable
+        value.pending = pendingTraining
+        value.savedWorkoutsFrom = savedWorkoutsFrom
+        value.deletingWorkoutID = deletingWorkoutID
+        value.workoutWriteFailed = workoutWriteFailed
         value.meals = todayMeals
         value.mealsLoading = mealsLoading
         value.mealsFailed = mealsFailed
@@ -481,16 +489,17 @@ struct JarvisHealthArea: View {
         value.logWorkout = { if gymModel != nil { newWorkoutPresented = true } }
         value.editLift = { editedLift = $0 }
         value.deleteLift = { lift in Task { await deleteLift(lift) } }
+        value.editWorkout = { editedWorkout = $0 }
+        value.deleteWorkout = { id in Task { await deleteWorkout(id) } }
+        value.retryPending = { id in Task { await retryPending(id) } }
+        value.discardPending = { id in Task { await discardPending(id) } }
         value.loadMoreLifts = {
-            guard !liftsLoading, !vaultLiftsLoading else { return }
-            Task {
-                if let offset = vaultNextOffset { await loadVaultLifts(offset: offset) }
-                if liftCursor != nil { await loadLifts(more: true) }
-            }
+            guard !liftsLoading, liftCursor != nil else { return }
+            Task { await loadLifts(more: true) }
         }
         value.retryLifts = {
+            guard !liftsLoading else { return }
             Task {
-                if vaultLiftsFailed { await loadVaultLifts(offset: vaultNextOffset ?? 0) }
                 if liftFailure != nil, liftFailure != .unavailable { await loadLifts(more: liftFailedMore) }
             }
         }
@@ -537,18 +546,10 @@ struct JarvisHealthArea: View {
     @MainActor
     private func saveLift(_ lift: JarvisEditableLift, edit: JarvisLiftEdit) async throws {
         do {
-            switch lift.source {
-            case .health(let id):
-                guard let client else { throw JarvisClientError.invalidRequest }
-                try await client.updateLift(id: id, edit: edit)
-            case .vault(let path, let sha, _):
-                guard let notes = gymModel?.notesClient else { throw JarvisClientError.invalidRequest }
-                _ = try await notes.saveNote(path: path, content: lift.replacingLift(with: edit), sha: sha)
-            }
+            guard let client else { throw JarvisClientError.invalidRequest }
+            try await client.updateLift(id: lift.id, edit: edit)
             liftWriteFailed = false
-            await JarvisAppCache.invalidateAll(.notes)
             await JarvisAppCache.invalidateAll(.health)
-            await gymModel?.refreshWorkouts()
             refreshVersion += 1
         } catch {
             liftWriteFailed = true
@@ -562,31 +563,110 @@ struct JarvisHealthArea: View {
         deletingLiftID = lift.id
         defer { deletingLiftID = nil }
         do {
-            switch lift.source {
-            case .health(let id):
-                guard let client else { throw JarvisClientError.invalidRequest }
-                try await client.deleteLift(id: id)
-            case .vault(let path, let sha, _):
-                guard let notes = gymModel?.notesClient else { throw JarvisClientError.invalidRequest }
-                try await notes.deleteGymLift(path: path, sha: sha)
-            }
-            lifts.removeAll { JarvisEditableLift(row: $0)?.id == lift.id }
-            vaultLifts.removeAll { JarvisEditableLift(row: $0)?.id == lift.id }
+            guard let client else { throw JarvisClientError.invalidRequest }
+            try await client.deleteLift(id: lift.id)
+            lifts.removeAll { $0["id"]?.stringValue == lift.id }
             liftWriteFailed = false
-            await JarvisAppCache.invalidateAll(.notes)
             await JarvisAppCache.invalidateAll(.health)
-            await gymModel?.refreshWorkouts()
         } catch { liftWriteFailed = true }
         refreshVersion += 1
     }
 
     @MainActor
+    private func saveWorkout(_ workout: JarvisEditableWorkout, edit: JarvisWorkoutEdit) async throws {
+        do {
+            guard let client else { throw JarvisClientError.invalidRequest }
+            try await client.updateWorkout(id: workout.id, edit: edit)
+            workoutWriteFailed = false
+            await JarvisAppCache.invalidateAll(.health)
+            refreshVersion += 1
+        } catch {
+            workoutWriteFailed = true
+            throw error
+        }
+    }
+
+    @MainActor
+    private func deleteWorkout(_ id: String) async {
+        guard deletingWorkoutID == nil else { return }
+        deletingWorkoutID = id
+        defer { deletingWorkoutID = nil }
+        do {
+            guard let client else { throw JarvisClientError.invalidRequest }
+            try await client.deleteWorkout(id: id)
+            workoutWriteFailed = false
+            await JarvisAppCache.invalidateAll(.health)
+        } catch { workoutWriteFailed = true }
+        refreshVersion += 1
+    }
+
+    /// Entries saved on this iPhone that the server has not accepted yet. A flush sends them once, with their own keys.
+    @MainActor
+    private func loadPendingTraining(flush: Bool) async {
+        guard let gymModel else { return }
+        if flush, await gymModel.flushTrainingOutbox() > 0 {
+            await JarvisAppCache.invalidateAll(.health)
+            // This runs beside the session load, which may have read before the send finished.
+            async let sessions: Void = loadDeviceWorkouts()
+            await loadLifts()
+            await sessions
+        }
+        guard !Task.isCancelled else { return }
+        pendingTraining = await gymModel.pendingTraining()
+    }
+
+    @MainActor
+    private func retryPending(_ id: UUID) async {
+        guard let gymModel else { return }
+        await gymModel.retryPendingTraining(id)
+        await JarvisAppCache.invalidateAll(.health)
+        pendingTraining = await gymModel.pendingTraining()
+        refreshVersion += 1
+    }
+
+    @MainActor
+    private func discardPending(_ id: UUID) async {
+        guard let gymModel else { return }
+        await gymModel.discardPendingTraining(id)
+        pendingTraining = await gymModel.pendingTraining()
+    }
+
+    @MainActor
     private func loadDeviceWorkouts() async {
         guard observeRefreshEvents, let gymModel else { return }
+        let loadID = UUID()
+        workoutLoadID = loadID
+        async let saved = gymModel.savedWorkouts(since: trainingWindowStart)
         await gymModel.refreshWorkouts()
-        guard !Task.isCancelled else { return }
+        let savedRead = await saved
+        // A newer load (after a send, or a pull) owns the result; an older read must not overwrite it.
+        guard !Task.isCancelled, workoutLoadID == loadID else { return }
         deviceWorkouts = gymModel.workouts.value
         deviceWorkoutsFailed = gymModel.workouts.failure != nil
+        // A failed read keeps the last good list, and the coverage note then stays on what that read covered.
+        if let savedRead { savedWorkouts = savedRead }
+    }
+
+    /// The first day any session of Health's 26 calendar weeks can have: 25 weeks before the current one starts, and
+    /// that is at most 181 days back, which one `days=182` read covers.
+    private var trainingWindowStart: Date {
+        let calendar = JarvisHealthSyncWindow.calendar
+        return calendar.date(byAdding: .day, value: -181, to: calendar.startOfDay(for: now)) ?? now
+    }
+
+    /// The first day from which saved workouts (their muscle groups, edit and delete) are all here, or nil when the
+    /// whole window is. A server that cannot return the full window, or has more than one page, cuts it; the read
+    /// that failed or has not come yet counts as Home's 30 days.
+    private var savedWorkoutsFrom: String? {
+        guard gymModel != nil, deviceWorkouts != nil else { return nil }
+        let calendar = JarvisHealthSyncWindow.calendar
+        if let savedWorkouts {
+            guard let oldest = savedWorkouts.completeFrom else { return nil }
+            let next = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: oldest)) ?? oldest
+            return JarvisHealthPeriod.make(.today, now: next).endDate
+        }
+        let start = calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: now)) ?? now
+        return JarvisHealthPeriod.make(.today, now: start).endDate
     }
 
     @MainActor
@@ -646,6 +726,13 @@ struct JarvisHealthArea: View {
             if data.workouts.items.isEmpty { data.workouts.state = .failed }
         }
         guard let deviceWorkouts else { return data }
+        // Home's 30 days come merged with the device's own workouts; older saved ones join them here.
+        let merged = Set(deviceWorkouts.compactMap(\.manualWorkoutID))
+        let older = (savedWorkouts?.entries ?? []).filter { entry in
+            guard let id = entry.manualWorkoutID else { return false }
+            return !merged.contains(id)
+        }
+        let workouts = deviceWorkouts + older
         func instant(_ raw: String?) -> Date? {
             guard let raw else { return nil }
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -658,7 +745,7 @@ struct JarvisHealthArea: View {
             return JarvisHealthWorkoutIdentity(id: row["id"]?.stringValue, start: start,
                 kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue))
         }
-        for entry in deviceWorkouts {
+        for entry in workouts {
             let raw = entry.workoutType
             let identity = JarvisHealthWorkoutIdentity(id: entry.healthKitID ?? entry.manualWorkoutID, start: entry.performedAt,
                 kind: JarvisHealthLogic.workoutKind(raw), source: entry.manualWorkoutID == nil ? .healthKit : .manual)
@@ -674,6 +761,7 @@ struct JarvisHealthArea: View {
                 if entry.session != .other, data.workouts.items[index]["session"] == nil {
                     data.workouts.items[index]["session"] = .string(entry.session.rawValue.capitalized)
                 }
+                Self.attachManualDetails(entry, to: &data.workouts.items[index])
                 continue
             }
             formatter.formatOptions = [.withInternetDateTime]
@@ -688,6 +776,7 @@ struct JarvisHealthArea: View {
                 row["active_energy_unit"] = .string("kcal")
             }
             if entry.durationMinutes > 0 { row["duration_seconds"] = .number(entry.durationMinutes * 60) }
+            Self.attachManualDetails(entry, to: &row)
             data.workouts.items.append(row)
             identities.append(identity)
         }
@@ -696,54 +785,13 @@ struct JarvisHealthArea: View {
         return data
     }
 
-    private var combinedLiftRows: [[String: JSONValue]] {
-        var seen: Set<String> = []
-        return (lifts + vaultLifts).sorted {
-            ($0["performedAt"]?.stringValue ?? "") > ($1["performedAt"]?.stringValue ?? "")
-        }.filter { row in
-            let key = ["performedAt", "exerciseName", "weightKg", "reps", "sets"]
-                .map { String(describing: row[$0]) }.joined(separator: "|")
-            return seen.insert(key).inserted
-        }
-    }
-
-    @MainActor
-    private func loadVaultLifts(offset: Int = 0) async {
-        guard observeRefreshEvents, let notes = gymModel?.notesClient else { return }
-        guard offset == 0 || !vaultLiftsLoading else { return }
-        let loadID = UUID()
-        if offset == 0 { vaultNextOffset = nil }
-        vaultLoadID = loadID
-        vaultLiftsLoading = true
-        defer { if vaultLoadID == loadID { vaultLiftsLoading = false } }
-        do {
-            let history = try await JarvisVaultGymLogStore(client: notes).recentLifts(
-                since: .distantPast, offset: offset
-            )
-            try Task.checkCancellation()
-            guard vaultLoadID == loadID else { return }
-            let formatter = ISO8601DateFormatter()
-            let rows: [[String: JSONValue]] = history.entries.compactMap { entry in
-                guard let lift = entry.lift else { return nil }
-                var row: [String: JSONValue] = ["exerciseName": .string(lift.exercise), "weightKg": .number(lift.weightKg),
-                        "reps": .number(Double(lift.reps)), "sets": .number(Double(lift.sets)),
-                        "performedAt": .string(formatter.string(from: entry.performedAt))]
-                if let note = entry.vaultNote {
-                    row["notePath"] = .string(note.path)
-                    row["noteSha"] = .string(note.sha)
-                    row["noteContent"] = .string(note.content)
-                }
-                return row
-            }
-            vaultLifts = offset == 0 ? rows : vaultLifts + rows
-            vaultNextOffset = history.nextOffset
-            vaultLiftsPartial = (offset != 0 && vaultLiftsPartial) || history.partial
-            vaultLiftsFailed = false
-            vaultLiftsLoaded = true
-        } catch is CancellationError {
-        } catch {
-            if vaultLoadID == loadID { vaultLiftsFailed = true }
-        }
+    /// A saved workout carries its muscle groups and its own id, which edit and delete use instead of any display value.
+    private static func attachManualDetails(_ entry: JarvisGymLogEntry, to row: inout [String: JSONValue]) {
+        guard let manualID = entry.manualWorkoutID else { return }
+        row["manual_workout_id"] = .string(manualID)
+        row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
+        // The row's own saved minutes, which differ from the device's when the two workouts were merged.
+        if let minutes = entry.manualDurationMinutes { row["manual_workout_minutes"] = .number(Double(minutes)) }
     }
 
     @MainActor
