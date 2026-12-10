@@ -175,12 +175,12 @@ struct WatchTasksView: View {
         completing.insert(task.id)
         tickFailures[task.id] = nil
         defer { completing.remove(task.id) }
-        let sent = ticks[task.id] ?? Tick(
-            request: .init(action: .completeWatchTask, itemID: task.id, data: WatchCodec.encode(task), flag: true),
-            version: task.version
-        )
-        ticks[task.id] = sent
         do {
+            let sent = try ticks[task.id] ?? Tick(
+                request: .init(action: .completeWatchTask, itemID: task.id, data: WatchCodec.encode(task), flag: true),
+                version: task.version
+            )
+            ticks[task.id] = sent
             let reply = try await connection.request(sent.request)
             if let detail = reply.taskError { throw detail }
             guard let data = reply.data,
