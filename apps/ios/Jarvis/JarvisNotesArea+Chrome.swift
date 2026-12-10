@@ -177,7 +177,7 @@ struct JarvisFolderScopeSheet: View {
 extension JarvisNotesArea {
     func applyScreenshotState() async {
         let arguments = ProcessInfo.processInfo.arguments
-        if arguments.contains("--screenshot-notes-fixture") {
+        if arguments.contains("--screenshot-notes-fixture"), let client {
             // The pins live in the fixture's preferences; read them once so the list shows them on a cold launch.
             try? await Task.sleep(for: .seconds(1))
             await preferences.refresh(client)
