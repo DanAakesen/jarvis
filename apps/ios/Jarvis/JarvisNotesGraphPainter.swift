@@ -67,7 +67,8 @@ enum JarvisNotesGraphPainter {
             for speck in frame.dust where !frame.hiddenFolders.contains(speck.folder) {
                 let p = projection.projectDust(speck.position)
                 let far = speck.reach > 1 ? max(0, 1 - (speck.reach - 1) / 1.05) : 1
-                let alpha = speck.alpha * far * far * (0.38 + 0.5 * (p.depth / speck.reach + 1) / 2) * away
+                let facing: Double = 0.38 + 0.5 * (p.depth / speck.reach + 1) / 2
+                let alpha: Double = speck.alpha * far * far * facing * away
                 let r = speck.size * dot
                 dust.add(sphere.folders[speck.folder].colorSlot, alpha: alpha) {
                     $0.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
@@ -84,8 +85,11 @@ enum JarvisNotesGraphPainter {
             let selectedLink = frame.selected.map { $0 == link.a || $0 == link.b } ?? false
             let lit = (hits[link.a] && hits[link.b]) || selectedLink
             let half = !lit && (hits[link.a] || hits[link.b])
-            var alpha = (0.05 + 0.05 * (a.depth + b.depth + 2) / 4) * (1 - fade * (half ? 0.92 : 0.6))
-                + (lit ? max(fade, selectedLink ? 1 : 0) * 0.5 : 0)
+            let depthShare: Double = 0.05 + 0.05 * (a.depth + b.depth + 2) / 4
+            let dimming: Double = half ? 0.92 : 0.6
+            let litStrength: Double = selectedLink ? 1 : fade
+            var alpha: Double = depthShare * (1 - fade * dimming)
+            if lit { alpha += litStrength * 0.5 }
             if link.isSimilarity { alpha *= 0.5 }
             guard alpha >= 0.012 else { continue }
             let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
@@ -115,8 +119,8 @@ enum JarvisNotesGraphPainter {
                     $0.addEllipse(in: CGRect(x: p.x - halo, y: p.y - halo, width: halo * 2, height: halo * 2))
                 }
             }
-            let front = 0.35 + 0.65 * (p.depth + 1) / 2
-            let alpha = marked ? 1 : node.brightness * front * (1 - fade * 0.7)
+            let front: Double = 0.35 + 0.65 * (p.depth + 1) / 2
+            let alpha: Double = marked ? 1 : node.brightness * front * (1 - fade * 0.7)
             dots.add(slot * 2 + (marked ? 1 : 0), alpha: alpha * (dark ? 1 : 1.3)) {
                 $0.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
             }

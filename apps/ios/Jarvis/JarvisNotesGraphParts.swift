@@ -118,26 +118,40 @@ struct JarvisNotesGraphChipFlow: Layout {
         return rows
     }
 
+    private func rowWidth(_ row: [(Int, CGSize)]) -> CGFloat {
+        var total: CGFloat = 0
+        for (_, size) in row { total += size.width }
+        return total + spacing * CGFloat(max(0, row.count - 1))
+    }
+
+    private func rowHeight(_ row: [(Int, CGSize)]) -> CGFloat {
+        var tallest: CGFloat = 0
+        for (_, size) in row { tallest = max(tallest, size.height) }
+        return tallest
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
-        let all = rows(subviews, width: width)
-        let height = all.map { $0.map(\.1.height).max() ?? 0 }.reduce(0, +) + rowSpacing * CGFloat(max(0, all.count - 1))
-        let widest = all.map { row in row.map(\.1.width).reduce(0, +) + spacing * CGFloat(max(0, row.count - 1)) }.max() ?? 0
+        let all = rows(subviews, width: proposal.width ?? .infinity)
+        var height: CGFloat = rowSpacing * CGFloat(max(0, all.count - 1))
+        var widest: CGFloat = 0
+        for row in all {
+            height += rowHeight(row)
+            widest = max(widest, rowWidth(row))
+        }
         return CGSize(width: proposal.width ?? widest, height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var y = bounds.minY
         for row in rows(subviews, width: bounds.width) {
-            let rowWidth = row.map(\.1.width).reduce(0, +) + spacing * CGFloat(max(0, row.count - 1))
-            let rowHeight = row.map(\.1.height).max() ?? 0
-            var x = centred ? bounds.minX + (bounds.width - rowWidth) / 2 : bounds.minX
+            let width = rowWidth(row), height = rowHeight(row)
+            var x = centred ? bounds.minX + (bounds.width - width) / 2 : bounds.minX
             for (index, size) in row {
-                subviews[index].place(at: CGPoint(x: x, y: y + (rowHeight - size.height) / 2), anchor: .topLeading,
+                subviews[index].place(at: CGPoint(x: x, y: y + (height - size.height) / 2), anchor: .topLeading,
                                       proposal: ProposedViewSize(size))
                 x += size.width + spacing
             }
-            y += rowHeight + rowSpacing
+            y += height + rowSpacing
         }
     }
 }

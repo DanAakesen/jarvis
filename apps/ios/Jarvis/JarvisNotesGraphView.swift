@@ -115,19 +115,27 @@ struct JarvisNotesGraphView: View {
         let sphere = prepared.sphere
         let matches = matchCounts(sphere)
         let folders = sphere.folders.indices.filter { matches.isEmpty || matches[$0] != nil }
-        return JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: 0) {
-            ForEach(folders, id: \.self) { index in
-                let folder = sphere.folders[index]
-                let isOn = !hiddenKeys.contains(folder.key)
-                JarvisNotesGraphChip(
-                    title: name(of: folder), swatch: swatch(folder.colorSlot), count: matches[index] ?? folder.count,
-                    isOn: isOn, identifier: "notes.graph.folder.\(index)"
-                ) { toggle(folder.key) }
-                .accessibilityValue(isOn ? JarvisNotesGraphStrings.shown : JarvisNotesGraphStrings.hidden)
+        // A vault with many top-level folders keeps every chip reachable: past three rows the chips scroll.
+        return ScrollView {
+            JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: 0) {
+                ForEach(folders, id: \.self) { index in
+                    let folder = sphere.folders[index]
+                    let isOn = !hiddenKeys.contains(folder.key)
+                    JarvisNotesGraphChip(
+                        title: name(of: folder), swatch: swatch(folder.colorSlot), count: matches[index] ?? folder.count,
+                        isOn: isOn, identifier: "notes.graph.folder.\(index)"
+                    ) { toggle(folder.key) }
+                    .accessibilityValue(isOn ? JarvisNotesGraphStrings.shown : JarvisNotesGraphStrings.hidden)
+                }
             }
+            .frame(maxWidth: .infinity)
         }
-        .frame(maxWidth: .infinity)
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .frame(maxHeight: theme.size.touchTarget * Self.chipRowsShown)
     }
+
+    private static let chipRowsShown: CGFloat = 3
 
     private func matchCounts(_ sphere: JarvisGraphSphere) -> [Int: Int] {
         var counts: [Int: Int] = [:]

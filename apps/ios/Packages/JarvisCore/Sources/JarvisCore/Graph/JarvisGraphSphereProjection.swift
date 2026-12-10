@@ -63,9 +63,11 @@ public struct JarvisGraphSphereProjection: Sendable {
 
     /// A point's radius on screen: larger with more links, nearer the front and closer in.
     public func nodeRadius(degree: Int, depth: Double, isHit: Bool) -> Double {
-        let front = 0.35 + 0.65 * (depth + 1) / 2
-        let radius = (1 + min(3.2, Double(degree) * 0.32)) * (0.7 + 0.3 * front) * min(5, zoom).squareRoot()
-            * (bodyRadius / 250 + 0.35)
+        let front: Double = 0.35 + 0.65 * (depth + 1) / 2
+        let links: Double = 1 + min(3.2, Double(degree) * 0.32)
+        let closeness: Double = min(5, zoom).squareRoot()
+        let size: Double = bodyRadius / 250 + 0.35
+        let radius: Double = links * (0.7 + 0.3 * front) * closeness * size
         return isHit ? radius * 1.5 : radius
     }
 
