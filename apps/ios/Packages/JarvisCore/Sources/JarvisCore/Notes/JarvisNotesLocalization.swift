@@ -196,6 +196,7 @@ public enum JarvisNotesLocalizationKey: String, CaseIterable, Sendable {
     case taskCompleteFailed = "notes.taskCompleteFailed"
     case taskDeleted = "notes.taskDeleted"
     case dueRow = "notes.dueRow"
+    case taskCompletedNamed = "notes.taskCompletedNamed"
     case taskDeletedNamed = "notes.taskDeletedNamed"
     case tomorrow = "notes.tomorrow"
     case sortByDate = "notes.sortByDate"

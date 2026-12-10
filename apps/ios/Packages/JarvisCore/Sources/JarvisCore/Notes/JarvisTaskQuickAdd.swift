@@ -2,7 +2,10 @@ import Foundation
 
 /// A new task written in plain words ("Renew insurance fri 9"): the day, time and list are picked out of the text and
 /// the rest is the title. Repeat phrases are left in the title because tasks cannot repeat yet. A word is only taken
-/// when it clearly is a day, a time or a list, so a title like "Look at 3 options" or "Log on" stays as typed.
+/// when it clearly is a day, a time or a list, so a title like "Buy sun cream", "5 may be enough" or "Log on" stays as
+/// typed. The one rule: a weekday or "day month" is a date only with a trigger word directly before it (on, by, due,
+/// next, this, until) or a clock time directly after it, and a time is only "H:MM", "9am"/"9:30pm" or "at 9" as the
+/// last word.
 public struct JarvisTaskQuickAdd: Equatable, Sendable {
     /// What the parser may pick out of the words. A part the owner has set by hand is left out, so its words stay in
     /// the title instead of vanishing.
@@ -35,10 +38,7 @@ public struct JarvisTaskQuickAdd: Equatable, Sendable {
         "fri": 6, "friday": 6, "sat": 7, "saturday": 7,
     ]
 
-    /// "fri" and "sat" are ordinary words in Danish ("tag fri") and English ("sat nav"), so they only count as a day
-    /// after one of these words or before a time.
-    private static let ambiguousWeekdays: Set<String> = ["fri", "sat"]
-    private static let dayConnectors: Set<String> = ["on", "by", "due"]
+    private static let triggers: Set<String> = ["on", "by", "due", "next", "this", "until"]
 
     private static let months: [String: Int] = [
         "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
@@ -46,8 +46,6 @@ public struct JarvisTaskQuickAdd: Equatable, Sendable {
         "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
         "dec": 12, "december": 12,
     ]
-
-    private static let dangling: Set<String> = ["on", "at", "by", "due"]
 
     public static func parse(_ input: String, today: String, extracting parts: Parts = .all) -> JarvisTaskQuickAdd {
         let words = input.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -59,35 +57,32 @@ public struct JarvisTaskQuickAdd: Equatable, Sendable {
         var due: String?
         var time: String?
         var scope: VaultTaskScope?
-        var previousWasDate = false
         var index = 0
         while index < words.count {
-            var consumedDate = false
             if parts.contains(.scope), scope == nil, let found = scopeTag(words[index].lowercased()) {
                 scope = found
             } else if parts.contains(.date), due == nil,
                       let found = day(at: index, words: words, keys: keys, base: base) {
                 due = found.value
-                consumedDate = true
-                dropConnector(&kept)
+                dropConnector(&kept, before: keys, at: index)
                 index += found.count - 1
-            } else if parts.contains(.time), time == nil,
-                      let value = clock(at: index, words: words, keys: keys, afterDate: previousWasDate) {
+            } else if parts.contains(.time), time == nil, let value = clock(at: index, words: words, keys: keys) {
                 time = value
-                dropConnector(&kept)
+                dropConnector(&kept, before: keys, at: index)
             } else {
                 kept.append(words[index])
             }
-            previousWasDate = consumedDate
             index += 1
         }
         if time != nil, due == nil { due = today }
         return JarvisTaskQuickAdd(title: kept.joined(separator: " "), due: due, time: time, scope: scope)
     }
 
-    /// "on", "at", "by" and "due" are cut only when a day or time follows them.
-    private static func dropConnector(_ kept: inout [String]) {
-        while let last = kept.last, dangling.contains(last.lowercased()) { kept.removeLast() }
+    /// The trigger word directly before a day or time goes with it; it is cut only when one was taken.
+    private static func dropConnector(_ kept: inout [String], before keys: [String], at index: Int) {
+        guard index > 0, triggers.contains(keys[index - 1]) || keys[index - 1] == "at",
+              kept.last?.lowercased().trimmingCharacters(in: .punctuationCharacters) == keys[index - 1] else { return }
+        kept.removeLast()
     }
 
     private static func scopeTag(_ word: String) -> VaultTaskScope? {
@@ -112,22 +107,32 @@ public struct JarvisTaskQuickAdd: Equatable, Sendable {
     /// The day written at `index` and how many words it takes.
     private static func day(at index: Int, words: [String], keys: [String], base: Date) -> (value: String, count: Int)? {
         let key = keys[index]
+        let found: (value: String, count: Int)
         if let value = relativeDay(key, base: base) {
-            if ambiguousWeekdays.contains(key) {
-                let previous = index > 0 ? keys[index - 1] : ""
-                guard dayConnectors.contains(previous) || isTimeAhead(index + 1, words: words, keys: keys) else { return nil }
+            // "today" and "tomorrow" are clear on their own; a weekday word needs a trigger or a time.
+            found = (value, 1)
+            if weekdays[key] != nil, !isDated(index, count: 1, keys: keys) { return nil }
+        } else {
+            guard let dayNumber = Int(key), (1...31).contains(dayNumber), index + 1 < keys.count,
+                  let month = months[keys[index + 1]] else { return nil }
+            // A year after the month belongs to the date.
+            if index + 2 < keys.count, keys[index + 2].count == 4, let year = Int(keys[index + 2]), (2000...2100).contains(year) {
+                guard let value = explicit(day: dayNumber, month: month, year: year) else { return nil }
+                found = (value, 3)
+            } else {
+                guard let value = resolve(day: dayNumber, month: month, base: base) else { return nil }
+                found = (value, 2)
             }
-            return (value, 1)
+            if !isDated(index, count: found.count, keys: keys) { return nil }
         }
-        guard let dayNumber = Int(key), (1...31).contains(dayNumber), index + 1 < keys.count,
-              let month = months[keys[index + 1]] else { return nil }
-        // A year after the month belongs to the date.
-        if index + 2 < keys.count, keys[index + 2].count == 4, let year = Int(keys[index + 2]), (2000...2100).contains(year) {
-            return explicit(day: dayNumber, month: month, year: year).map { ($0, 3) }
-        }
-        return resolve(day: dayNumber, month: month, base: base).map { ($0, 2) }
+        return found
     }
 
+    /// A trigger word directly before the date, or a clock time directly after it.
+    private static func isDated(_ index: Int, count: Int, keys: [String]) -> Bool {
+        if index > 0, triggers.contains(keys[index - 1]) { return true }
+        return isTimeAhead(index + count, keys: keys)
+    }
     private static func relativeDay(_ key: String, base: Date) -> String? {
         switch key {
         case "today": return string(base)
@@ -158,25 +163,20 @@ public struct JarvisTaskQuickAdd: Equatable, Sendable {
         return nil
     }
 
-    /// The time written at `index`. "9:30", "09:00", "9am" and "9:30pm" are times anywhere; a bare number is one only
-    /// after "at" or a day and only as the last words before the list tags, so "Look at 3 options" stays a title.
-    private static func clock(at index: Int, words: [String], keys: [String], afterDate: Bool) -> String? {
+    /// The time written at `index`: "9:30", "09:00", "9am" or "9:30pm" anywhere, or a bare hour right after "at" as the
+    /// last word ("Call at 9"). "Look at 3 options" and "Look at 3 #work" stay titles.
+    private static func clock(at index: Int, words: [String], keys: [String]) -> String? {
         if let value = clock(keys[index], allowsBare: false) { return value }
-        guard afterDate || (index > 0 && keys[index - 1] == "at"), isTrailing(index, words: words) else { return nil }
+        guard index > 0, keys[index - 1] == "at", index == words.count - 1 else { return nil }
         return clock(keys[index], allowsBare: true)
     }
 
-    private static func isTimeAhead(_ index: Int, words: [String], keys: [String]) -> Bool {
+    /// A clock time at `index`, or "at 9" as the last words.
+    private static func isTimeAhead(_ index: Int, keys: [String]) -> Bool {
         guard index < keys.count else { return false }
         if clock(keys[index], allowsBare: false) != nil { return true }
-        return clock(keys[index], allowsBare: true) != nil && isTrailing(index, words: words)
+        return keys[index] == "at" && index + 2 == keys.count && clock(keys[index + 1], allowsBare: true) != nil
     }
-
-    /// Nothing but list tags comes after the word.
-    private static func isTrailing(_ index: Int, words: [String]) -> Bool {
-        words[(index + 1)...].allSatisfy { scopeTag($0.lowercased()) != nil }
-    }
-
     /// "9:30", "09:00", "9am" and "9:30pm"; a bare "9" only when `allowsBare`.
     private static func clock(_ key: String, allowsBare: Bool) -> String? {
         var body = key

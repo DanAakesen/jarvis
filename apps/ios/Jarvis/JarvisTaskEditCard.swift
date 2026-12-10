@@ -246,7 +246,6 @@ struct JarvisTaskInlineEditor: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(isLocked)
             .accessibilityLabel(copy.complete)
             TextField(copy.titleField, text: $title)
                 .font(JarvisFont.font(size: 15, weight: .semibold))
@@ -257,6 +256,8 @@ struct JarvisTaskInlineEditor: View {
                 .onSubmit { titleFocused = false }
                 .accessibilityIdentifier("notes.task.edit.title")
         }
+        // A title typed while a write is in flight would be lost, so the whole row waits for the write.
+        .disabled(isLocked)
     }
 
     @ViewBuilder
@@ -547,6 +548,7 @@ struct JarvisTaskNewCard: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isSaving)
                 .accessibilityLabel(copy.cancel)
                 .accessibilityIdentifier("notes.task.new.cancel")
             }

@@ -107,10 +107,10 @@ struct JarvisTasksPage: View {
         }
         .onChange(of: list?.items.map(\.id) ?? []) { _, ids in controller.prune(keeping: Set(ids)) }
         .onChange(of: scenePhase) { _, phase in
-            // A delete that is still waiting for its Undo is sent before the app can be closed.
-            if phase == .background { controller.flushDeletesForBackground() }
+            // A complete or delete that is still waiting for its Undo is sent before the app can be closed.
+            if phase == .background { controller.flushPendingForBackground() }
         }
-        .onDisappear { controller.flushDeletes() }
+        .onDisappear { controller.flushPending() }
         .accessibilityIdentifier("notes.tasks.list")
         #if DEBUG && targetEnvironment(simulator)
         .task(id: list?.items.isEmpty == false) { await applyFixture() }
@@ -262,7 +262,7 @@ struct JarvisTasksPage: View {
                 },
                 onComplete: {
                     close()
-                    Task { await controller.complete(task, context) }
+                    controller.requestComplete(task, title: JarvisTaskTitle.plain(task.text), context)
                 },
                 onDelete: {
                     close()
@@ -280,7 +280,7 @@ struct JarvisTasksPage: View {
                 meta: JarvisTaskMeta.text(for: task, today: today, language: copy.language),
                 isLate: isLate, isLocked: locked, completeLabel: copy.complete,
                 identifier: "notes.task.row.\(task.id)",
-                onToggle: { Task { await controller.complete(task, context) } },
+                onToggle: { controller.requestComplete(task, title: JarvisTaskTitle.plain(task.text), context) },
                 onOpen: { open(task) }
             )
             .jarvisTaskSwipe(leading: leadingActions(task), trailing: trailingActions(task), isEnabled: !locked)
@@ -299,7 +299,7 @@ struct JarvisTasksPage: View {
         [JarvisTaskSwipeAction(
             id: "notes.task.\(task.id).done", title: copy.done, systemImage: JarvisTaskMetrics.check, tone: .positive
         ) {
-            Task { await controller.complete(task, context) }
+            controller.requestComplete(task, title: JarvisTaskTitle.plain(task.text), context)
         }]
     }
 
@@ -369,7 +369,7 @@ struct JarvisTasksPage: View {
     private func submit() {
         guard let value = draft else { return }
         // Return on an empty or too short title leaves the card and its keyboard bar as they are.
-        guard value.isValid(today: today), !controller.createUnconfirmed else { return }
+        guard !isCreating, value.isValid(today: today), !controller.createUnconfirmed else { return }
         let result = value.resolved(today: today)
         isCreating = true
         Task {
@@ -415,8 +415,8 @@ struct JarvisTasksPage: View {
 
     private func toastView(_ toast: JarvisTasksController.Toast) -> some View {
         let actionTitle: String? = toast.canUndo ? copy.undo : nil
-        let action: (() -> Void)? = toast.canUndo ? { controller.undoDelete() } : nil
-        return JarvisToast(text: toast.text, systemImage: JarvisTaskMetrics.trash, actionTitle: actionTitle, action: action)
+        let action: (() -> Void)? = toast.canUndo ? { controller.undo() } : nil
+        return JarvisToast(text: toast.text, systemImage: toast.systemImage, actionTitle: actionTitle, action: action)
             .transition(.opacity)
     }
 

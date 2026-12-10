@@ -70,6 +70,7 @@ enum JarvisTaskMetrics {
 
 extension JarvisNotesCopy {
     func taskDeleted(named title: String) -> String { String(format: text(.taskDeletedNamed), title) }
+    func taskCompleted(named title: String) -> String { String(format: text(.taskCompletedNamed), title) }
     func asOf(_ time: String) -> String { String(format: text(.asOf), time) }
     func titleTooLong() -> String { String(format: text(.titleTooLong), JarvisTaskMetrics.titleLimit) }
 }
