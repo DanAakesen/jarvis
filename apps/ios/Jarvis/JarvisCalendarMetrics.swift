@@ -41,7 +41,7 @@ enum JarvisCalendarMetrics {
     /// Month.
     static let monthCellHeight: CGFloat = 66
     static let monthDayCircle: CGFloat = 22
-    static let monthPillHeight: CGFloat = 12
+    static let monthPillHeight: CGFloat = 11
     static let monthPillRadius: CGFloat = 3
     static let monthPillMix: Double = 0.32
     static let monthCellRadius: CGFloat = 8
@@ -55,7 +55,10 @@ enum JarvisCalendarMetrics {
     static let weekdayCircle: CGFloat = 30
     static let fieldLabelWidth: CGFloat = 52
     static let editorNotesMinHeight: CGFloat = 56
-    static let dateChipHeight: CGFloat = 22
+    static let chipHeight: CGFloat = 24
+    static let chipHitInset: CGFloat = 4
+    static let fieldRowHeight: CGFloat = 32
+    static let dateChipHeight: CGFloat = 24
     static let dateChipPadding: CGFloat = 8
     static let datePickerCover: CGFloat = 3
 

@@ -54,6 +54,7 @@ struct JarvisCalendarWeek: View {
                 }
             }
         }
+        .padding(.trailing, theme.spacing.small)
         .accessibilityIdentifier("calendar.week")
     }
 

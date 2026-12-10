@@ -114,8 +114,7 @@ struct JarvisCalendarEditorBox: View {
             JarvisDivider()
             if session.isInstance { applyTo }
             whenRows
-            if session.showsRepeat { repeatRows }
-            reminderRow
+            if session.showsRepeat { repeatRows } else { reminderRow }
             calendarRow
             if !isShort || showsMore {
                 placeField
@@ -142,15 +141,15 @@ struct JarvisCalendarEditorBox: View {
                 .tint(palette.accent)
                 .accessibilityIdentifier("calendar.editor.title")
         }
-        .frame(minHeight: theme.size.touchTarget)
+        .frame(minHeight: JarvisCalendarMetrics.fieldRowHeight + JarvisCalendarMetrics.chipHitInset)
     }
 
     private func fieldRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .center, spacing: theme.spacing.small) {
+        HStack(alignment: .top, spacing: theme.spacing.small) {
             Text(label)
                 .font(JarvisFont.font(size: 12))
                 .foregroundStyle(palette.inkMuted)
-                .frame(width: JarvisCalendarMetrics.fieldLabelWidth, alignment: .leading)
+                .frame(width: JarvisCalendarMetrics.fieldLabelWidth, height: JarvisCalendarMetrics.fieldRowHeight, alignment: .leading)
             content()
             Spacer(minLength: 0)
         }
@@ -175,6 +174,13 @@ struct JarvisCalendarEditorBox: View {
 
     // MARK: When
 
+    private var toLabel: some View {
+        Text("to")
+            .font(JarvisFont.font(size: 12))
+            .foregroundStyle(palette.inkFaint)
+            .frame(height: JarvisCalendarMetrics.fieldRowHeight)
+    }
+
     private var whenRows: some View {
         let draft = session.active
         let dateChip = JarvisCalendarDateChip(
@@ -182,7 +188,7 @@ struct JarvisCalendarEditorBox: View {
             selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
             components: .date, identifier: "calendar.editor.date"
         )
-        let allDayChip = JarvisChip(title: "All day", isOn: draft.allDay, isLarge: false, identifier: "calendar.editor.allDay") {
+        let allDayChip = JarvisCalendarChip(title: "All day", isOn: draft.allDay, identifier: "calendar.editor.allDay") {
             session.setAllDay(!draft.allDay)
         }
         let sameDay = format.isSameDay(draft.start, draft.end)
@@ -192,7 +198,7 @@ struct JarvisCalendarEditorBox: View {
                 selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
                 components: .hourAndMinute, identifier: "calendar.editor.start"
             )
-            Text("to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+            toLabel
             JarvisCalendarDateChip(
                 title: "End", text: sameDay ? format.time(draft.end) : format.dayMonthYear(draft.end) + " " + format.time(draft.end),
                 selection: Binding(get: { draft.end }, set: { session.setEnd($0) }), minimum: draft.start,
@@ -203,7 +209,7 @@ struct JarvisCalendarEditorBox: View {
             if draft.allDay {
                 fieldRow("When") {
                     dateChip
-                    Text("to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+                    toLabel
                     JarvisCalendarDateChip(
                         title: "Last day", text: format.dayMonthYear(format.addDays(-1, to: draft.end)),
                         selection: Binding(
@@ -237,31 +243,49 @@ struct JarvisCalendarEditorBox: View {
     private var repeatRows: some View {
         let rule = session.repeatRule
         let custom = isCustomRepeat
+        let summary: String = switch (rule.choice, custom) {
+        case (.never, _): "Does not repeat"
+        case (.other, _): "Repeats"
+        case (_, true): "Custom"
+        case (.daily, _): "Daily"
+        case (.weekly, _): "Weekly"
+        case (.monthly, _): "Monthly"
+        default: "Yearly"
+        }
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             fieldRow("Repeat") {
-                JarvisCalendarFlow(spacing: theme.spacing.xSmall) {
-                    repeatChip("Never", .never, on: rule.choice == .never)
-                    repeatChip("Daily", .daily, on: rule.choice == .daily && !custom)
-                    repeatChip("Weekly", .weekly, on: rule.choice == .weekly && !custom)
-                    repeatChip("Monthly", .monthly, on: rule.choice == .monthly && !custom)
-                    repeatChip("Yearly", .yearly, on: rule.choice == .yearly && !custom)
-                    JarvisChip(title: "Custom", isOn: custom, isLarge: false, identifier: "calendar.editor.repeat.custom") {
+                Menu {
+                    repeatOption("Never", .never)
+                    repeatOption("Daily", .daily)
+                    repeatOption("Weekly", .weekly)
+                    repeatOption("Monthly", .monthly)
+                    repeatOption("Yearly", .yearly)
+                    Button("Custom") {
                         if rule.choice == .never {
                             session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
                         }
                         session.customRepeatOpen = true
                     }
+                    .accessibilityIdentifier("calendar.editor.repeat.custom")
+                } label: {
+                    JarvisCalendarChipLabel(title: summary, systemImage: "repeat", trailingImage: "chevron.down",
+                                            isOn: rule.choice != .never)
                 }
+                .menuIndicator(.hidden)
+                .accessibilityIdentifier("calendar.editor.repeat.menu")
+                Spacer(minLength: 0)
+                reminderMenu
             }
             if custom { repeatBox }
         }
     }
 
-    private func repeatChip(_ title: String, _ choice: JarvisCalendarRecurrenceDraft.Choice, on: Bool) -> some View {
-        JarvisChip(title: title, isOn: on, isLarge: false, identifier: "calendar.editor.repeat.\(choice.rawValue)") {
+    private func repeatOption(_ title: String, _ choice: JarvisCalendarRecurrenceDraft.Choice) -> some View {
+        Button(title) {
             session.customRepeatOpen = false
             session.updateRepeat { rule, start, calendar in rule.choose(choice, anchor: start, calendar: calendar) }
         }
+        .accessibilityIdentifier("calendar.editor.repeat.\(choice.rawValue)")
     }
 
     @ViewBuilder private var repeatBox: some View {
@@ -313,7 +337,7 @@ struct JarvisCalendarEditorBox: View {
     }
 
     private func endChip(_ title: String, _ end: JarvisCalendarRecurrenceDraft.End, _ rule: JarvisCalendarRecurrenceDraft) -> some View {
-        JarvisChip(title: title, isOn: rule.end == end, isLarge: false, identifier: "calendar.editor.ends.\(end.rawValue)") {
+        JarvisCalendarChip(title: title, isOn: rule.end == end, identifier: "calendar.editor.ends.\(end.rawValue)") {
             session.updateRepeat { rule, start, calendar in rule.setEnd(end, anchor: start, calendar: calendar) }
         }
     }
@@ -370,44 +394,53 @@ struct JarvisCalendarEditorBox: View {
     }
 
     private var reminderRow: some View {
-        let reminders = session.active.reminders
-        return fieldRow("Remind") {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: theme.spacing.xSmall) {
-                    if reminders.useDefault {
-                        JarvisChip(title: "Calendar default", isOn: true, isLarge: false, identifier: "calendar.editor.remind.default") {
-                            session.update { $0.reminders = JarvisCalendarReminders(useDefault: false, minutes: []) }
-                        }
-                    } else if reminders.minutes.isEmpty {
-                        JarvisChip(title: "No reminder", isOn: false, isLarge: false, identifier: "calendar.editor.remind.none") {
-                            session.update { $0.reminders = JarvisCalendarReminders() }
-                        }
-                    }
-                    ForEach(reminders.minutes.sorted(), id: \.self) { minutes in
-                        JarvisChip(title: reminderTitle(minutes), systemImage: JarvisIconName.xmark.rawValue, isOn: true,
-                                   isLarge: false, identifier: "calendar.editor.remind.\(minutes)") {
-                            session.update { draft in
-                                draft.reminders = JarvisCalendarReminders(
-                                    useDefault: false, minutes: draft.reminders.minutes.filter { $0 != minutes })
-                            }
-                        }
-                    }
-                    if reminders.minutes.count < JarvisCalendarReminders.maximumCount {
-                        JarvisMenuButton(title: "Add a reminder", systemImage: "plus",
-                                         identifier: "calendar.editor.remind.add", showsBackground: false) {
-                            ForEach(Self.reminderPresets.filter { !reminders.minutes.contains($0) }, id: \.self) { minutes in
-                                Button(reminderTitle(minutes)) {
-                                    session.update { draft in
-                                        draft.reminders = JarvisCalendarReminders(
-                                            useDefault: false, minutes: draft.reminders.minutes + [minutes])
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        fieldRow("Remind") { reminderMenu }
+    }
+
+    private func reminderSummary(_ reminders: JarvisCalendarReminders) -> String {
+        if reminders.useDefault { return "Default" }
+        let sorted = reminders.minutes.sorted()
+        switch sorted.count {
+        case 0: return "No reminder"
+        case 1: return reminderTitle(sorted[0]).replacingOccurrences(of: " before", with: "")
+        default: return "\(sorted.count) reminders"
         }
+    }
+
+    private var reminderMenu: some View {
+        let reminders = session.active.reminders
+        let options = Array(Set(Self.reminderPresets + reminders.minutes)).sorted()
+        return Menu {
+            Toggle("Calendar default", isOn: Binding(
+                get: { reminders.useDefault },
+                set: { on in session.update { $0.reminders = JarvisCalendarReminders(useDefault: on, minutes: []) } }
+            ))
+            .accessibilityIdentifier("calendar.editor.remind.default")
+            Toggle("No reminder", isOn: Binding(
+                get: { !reminders.useDefault && reminders.minutes.isEmpty },
+                set: { _ in session.update { $0.reminders = JarvisCalendarReminders(useDefault: false, minutes: []) } }
+            ))
+            .accessibilityIdentifier("calendar.editor.remind.none")
+            ForEach(options, id: \.self) { minutes in
+                let on = reminders.minutes.contains(minutes)
+                Toggle(reminderTitle(minutes), isOn: Binding(
+                    get: { on },
+                    set: { value in
+                        session.update { draft in
+                            let rest = draft.reminders.minutes.filter { $0 != minutes }
+                            draft.reminders = JarvisCalendarReminders(useDefault: false, minutes: value ? rest + [minutes] : rest)
+                        }
+                    }
+                ))
+                .disabled(!on && reminders.minutes.count >= JarvisCalendarReminders.maximumCount)
+                .accessibilityIdentifier("calendar.editor.remind.\(minutes)")
+            }
+        } label: {
+            JarvisCalendarChipLabel(title: reminderSummary(reminders), systemImage: "bell", trailingImage: "chevron.down",
+                                    isOn: !reminders.useDefault && !reminders.minutes.isEmpty)
+        }
+        .menuIndicator(.hidden)
+        .accessibilityIdentifier("calendar.editor.remind.menu")
     }
 
     @ViewBuilder private var calendarRow: some View {
@@ -416,16 +449,16 @@ struct JarvisCalendarEditorBox: View {
             fieldRow("Calendar") {
                 if writable.count <= 3 {
                     ForEach(writable) { info in
-                        JarvisChip(title: info.name, isOn: session.active.calendarId == info.id, isLarge: false,
-                                   identifier: "calendar.editor.calendar.\(info.id)") {
+                        JarvisCalendarChip(title: info.name, isOn: session.active.calendarId == info.id,
+                                           identifier: "calendar.editor.calendar.\(info.id)") {
                             session.update { $0.calendarId = info.id }
                             model.setNewEventCalendar(info)
                         }
                     }
                 } else {
-                    JarvisChip(title: writable.first { $0.id == session.active.calendarId }?.name ?? "Choose",
-                               systemImage: "chevron.up.chevron.down", isOn: true, isLarge: false,
-                               identifier: "calendar.editor.calendar.pick") { showsCalendarPicker = true }
+                    JarvisCalendarChip(title: writable.first { $0.id == session.active.calendarId }?.name ?? "Choose",
+                                       systemImage: "chevron.up.chevron.down", isOn: true,
+                                       identifier: "calendar.editor.calendar.pick") { showsCalendarPicker = true }
                 }
             }
         } else if let name = session.calendarName {
@@ -436,16 +469,17 @@ struct JarvisCalendarEditorBox: View {
                         .frame(width: JarvisCalendarMetrics.calendarDot, height: JarvisCalendarMetrics.calendarDot)
                     Text(name).font(JarvisFont.font(size: 13)).foregroundStyle(palette.ink)
                 }
+                .frame(height: JarvisCalendarMetrics.fieldRowHeight)
             }
         }
     }
 
     private var busyRow: some View {
         fieldRow("Show as") {
-            JarvisChip(title: "Busy", isOn: session.active.busy, isLarge: false, identifier: "calendar.editor.busy") {
+            JarvisCalendarChip(title: "Busy", isOn: session.active.busy, identifier: "calendar.editor.busy") {
                 session.update { $0.busy = true }
             }
-            JarvisChip(title: "Free", isOn: !session.active.busy, isLarge: false, identifier: "calendar.editor.free") {
+            JarvisCalendarChip(title: "Free", isOn: !session.active.busy, identifier: "calendar.editor.free") {
                 session.update { $0.busy = false }
             }
         }
@@ -458,8 +492,8 @@ struct JarvisCalendarEditorBox: View {
                 .foregroundStyle(palette.ink)
                 .tint(palette.accent)
                 .accessibilityIdentifier("calendar.editor.location")
+                .frame(height: JarvisCalendarMetrics.fieldRowHeight)
         }
-        .frame(minHeight: theme.size.touchTarget)
     }
 
     private var notesField: some View {
@@ -471,8 +505,8 @@ struct JarvisCalendarEditorBox: View {
                 .tint(palette.accent)
                 .lineLimit(1...8)
                 .accessibilityIdentifier("calendar.editor.description")
+                .frame(minHeight: JarvisCalendarMetrics.fieldRowHeight, alignment: .top)
         }
-        .frame(minHeight: theme.size.touchTarget)
     }
 
     @ViewBuilder private var noteLink: some View {

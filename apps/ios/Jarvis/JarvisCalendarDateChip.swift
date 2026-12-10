@@ -24,8 +24,8 @@ struct JarvisCalendarDateChip: View {
             .padding(.horizontal, JarvisCalendarMetrics.dateChipPadding)
             .frame(height: JarvisCalendarMetrics.dateChipHeight)
             .background(design.palette.fillSelected, in: shape)
-            .overlay { picker.clipShape(shape) }
-            .frame(minHeight: theme.size.touchTarget)
+            .overlay { picker.mask { shape } }
+            .padding(.vertical, JarvisCalendarMetrics.chipHitInset)
             .accessibilityElement(children: .contain)
     }
 

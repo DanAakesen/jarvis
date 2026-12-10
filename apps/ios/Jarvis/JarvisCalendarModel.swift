@@ -304,6 +304,13 @@ enum JarvisCalendarMoveScope { case occurrence, all }
 
     func open(_ entry: JarvisTodayCalendarEntry) {
         if isSearching { endSearch() }
+        let day = calendar.startOfDay(for: entry.start)
+        let shown: Bool = switch mode {
+        case .agenda: true
+        case .week: format.weekDays(of: selectedDay).contains(day)
+        case .month: format.monthGrid(of: selectedDay).contains(day)
+        }
+        if shown { selectedDay = day }
         editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry)
     }
 
