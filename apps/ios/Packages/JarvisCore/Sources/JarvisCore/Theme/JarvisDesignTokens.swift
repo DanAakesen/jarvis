@@ -89,6 +89,34 @@ public struct JarvisRGBA: Hashable, Sendable {
     public func opacity(_ alpha: Double) -> JarvisRGBA {
         JarvisRGBA(red: red, green: green, blue: blue, alpha: alpha)
     }
+
+    /// CSS `color-mix(in oklab, other amount, self)`: `amount` (0 to 1) of `other` mixed into this colour.
+    public func mixed(with other: JarvisRGBA, amount: Double) -> JarvisRGBA {
+        let a = oklab, b = other.oklab, t = min(1, max(0, amount))
+        return JarvisRGBA(oklab: (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t),
+                          alpha: alpha + (other.alpha - alpha) * t)
+    }
+
+    private var oklab: (Double, Double, Double) {
+        func linear(_ c: Double) -> Double { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+        let r = linear(red), g = linear(green), b = linear(blue)
+        let l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+        let m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+        let s = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+        return (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+                1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+                0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+    }
+
+    private init(oklab: (Double, Double, Double), alpha: Double) {
+        let l = pow(oklab.0 + 0.3963377774 * oklab.1 + 0.2158037573 * oklab.2, 3)
+        let m = pow(oklab.0 - 0.1055613458 * oklab.1 - 0.0638541728 * oklab.2, 3)
+        let s = pow(oklab.0 - 0.0894841775 * oklab.1 - 1.2914855480 * oklab.2, 3)
+        func gamma(_ c: Double) -> Double { c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1 / 2.4) - 0.055 }
+        self.init(red: gamma(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+                  green: gamma(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+                  blue: gamma(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), alpha: alpha)
+    }
 }
 
 /// Every colour role of the design for one theme in one mode. Names follow `tokens.json`.

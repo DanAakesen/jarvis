@@ -20,6 +20,9 @@ struct JarvisComposerTextInput: UIViewRepresentable {
     let isDisabled: Bool
     let isCompact: Bool
     let onSubmit: () -> Void
+    /// The caret's horizontal place in window points, its line (counting wrapped lines) and whether a key just
+    /// changed the text: the composer's lights follow it.
+    var onCaret: ((CGFloat, Int, Bool) -> Void)?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -138,6 +141,21 @@ struct JarvisComposerTextInput: UIViewRepresentable {
             composerSignposter.emitEvent("Native draft edit")
             parent.draft.edit(view.text, revision: editorRevision)
             view.refreshPlaceholderAndSize()
+            reportCaret(in: view, typed: true)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard !isDetached, !isUpdatingView, !isReconcilingText else { return }
+            reportCaret(in: textView, typed: false)
+        }
+
+        private func reportCaret(in view: UITextView, typed: Bool) {
+            guard let onCaret = parent.onCaret, view.window != nil else { return }
+            let rect = view.caretRect(for: view.selectedTextRange?.end ?? view.endOfDocument)
+            guard rect.minX.isFinite, rect.minY.isFinite else { return }
+            let lineHeight = max(1, view.font?.lineHeight ?? 20)
+            let line = max(0, Int(((rect.minY - view.textContainerInset.top) / lineHeight).rounded()))
+            onCaret(view.convert(rect, to: nil).midX, line, typed && !view.text.isEmpty)
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {

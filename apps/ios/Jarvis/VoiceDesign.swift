@@ -10,6 +10,7 @@ enum VoiceDesign {
     // State line
     static let stateHeight: CGFloat = 20
     static let stateDot: CGFloat = 6
+    static let stateLiveIcon: CGFloat = 14
     static let stateGap: CGFloat = 7
     static let stateFontSize: CGFloat = 12.5
     static let stateDividerHeight: CGFloat = 12
@@ -55,6 +56,28 @@ enum VoiceDesign {
     static let endPaddingTrailing: CGFloat = 18
     static let endFontSize: CGFloat = 14
     static let endGap: CGFloat = 7
+
+    // Minimised call bar (`.jv-pq-vbar`): it takes the composer's place on Home and Chat
+    static let miniHeight: CGFloat = 50
+    static let miniRadius: CGFloat = 16
+    static let miniPaddingLeading: CGFloat = 8
+    static let miniPaddingTrailing: CGFloat = 7
+    static let miniGap: CGFloat = 8
+    static let miniButton: CGFloat = 36
+    static let miniMarkIcon: CGFloat = 20
+    static let miniButtonIcon: CGFloat = 17
+    static let miniStateSize: CGFloat = 13.5
+    static let miniStateGap: CGFloat = 6
+    static let miniLiveIcon: CGFloat = 12
+    static let miniTimeSize: CGFloat = 12
+    static let miniCaptionSize: CGFloat = 11.5
+    static let miniEndLeading: CGFloat = 9
+    static let miniEndTrailing: CGFloat = 12
+    static let miniEndGap: CGFloat = 5
+    static let miniEndFontSize: CGFloat = 13
+    static let miniRing = 0.45
+    static let miniShadowRadius: CGFloat = 14
+    static let miniShadowY: CGFloat = 12
 
     // Plus sheet
     static let sheetSideInset: CGFloat = 8

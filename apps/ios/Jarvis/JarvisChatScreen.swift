@@ -600,6 +600,8 @@ struct JarvisChatScreen: View {
     private var turnStatus: some View {
         JarvisRowButton(identifier: "chat.turn.status", action: { liveToolsExpanded.toggle() }) {
             JarvisThemeHStack(spacing: .compact) {
+                JarvisLiveIcon(kind: model.isReconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
+                               size: JarvisChatThreadMetrics.metaSize + 2, isAnimated: !model.fixtureMode)
                 Text(model.isReconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
@@ -660,11 +662,6 @@ struct JarvisChatScreen: View {
                 .jarvisPadding(.horizontal, .large)
                 .accessibilityElement(children: .contain)
             }
-            if let voiceModel {
-                VoiceMiniBar(model: voiceModel, announcesStatus: presentedSheet == nil && !navigation.isSidebarOpen) {
-                    onNavigate(.voice)
-                }
-            }
             if model.shouldShowNowBar {
                 nowBar
             }
@@ -680,6 +677,9 @@ struct JarvisChatScreen: View {
                     rimState: rimState,
                     isRimAnimated: !model.fixtureMode,
                     waveformLevels: dictation.isListening ? dictation.levels : nil,
+                    voice: voiceModel,
+                    announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
+                    onRestoreVoice: { onNavigate(.voice) },
                     onSubmit: sendMessage,
                     header: { composerAttachments },
                     leading: { plusMenu },
@@ -767,42 +767,28 @@ struct JarvisChatScreen: View {
         }
     }
 
-    /// One slot, one size: Voice while the field is empty, Send once there is text, Stop while Jarvis answers.
+    /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers.
     @ViewBuilder
     private var trailingButton: some View {
         if model.isSending && !model.canSend {
-            JarvisComposerIconButton(
+            JarvisComposerTrailingButton(
+                slot: .stop,
                 title: model.isCancelling ? "Cancelling turn" : "Stop response",
-                systemImage: "stop.fill",
                 identifier: "chat.stop",
                 hint: model.fixtureMode ? "Cancellation is disabled with fixture data." : "",
                 isDisabled: model.fixtureMode || model.isCancelling || !model.canCancel,
                 isBusy: model.isCancelling,
-                iconSize: JarvisSwiftUITheme.baseline.size.icon - 4,
-                isPrimary: true,
                 action: { Task { await model.cancel() } }
             )
-        } else if model.canSend {
-            JarvisComposerIconButton(
-                title: copy(.sendMessage),
-                systemImage: "paperplane.fill",
-                identifier: "chat.send",
-                hint: sendHint,
-                isPrimary: true,
-                action: {
-                    dictation.stop()
-                    sendMessage()
-                }
-            )
         } else {
-            JarvisComposerIconButton(
-                title: copy(.voiceMode),
-                systemImage: "waveform",
-                identifier: "chat.mode",
-                isPrimary: true,
+            JarvisComposerTrailingButton(
+                slot: model.canSend ? .send : .voice,
+                title: copy(model.canSend ? .sendMessage : .voiceMode),
+                identifier: model.canSend ? "chat.send" : "chat.mode",
+                hint: model.canSend ? sendHint : "",
                 action: {
                     dictation.stop()
-                    onNavigate(.voice)
+                    if model.canSend { sendMessage() } else { onNavigate(.voice) }
                 }
             )
         }

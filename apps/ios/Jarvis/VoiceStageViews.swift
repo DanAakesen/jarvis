@@ -44,6 +44,9 @@ struct VoiceStateLine: View {
     var cameraNote: String?
     let tone: VoiceTone
     var isWaiting = false
+    /// The looping icon for the state (listening, thinking, speaking, connecting); nil keeps the plain dot.
+    var live: JarvisLiveIcon.Kind?
+    var isAnimated = true
 
     @Environment(\.jarvisDesign) private var design
 
@@ -58,11 +61,15 @@ struct VoiceStateLine: View {
 
     var body: some View {
         HStack(spacing: VoiceDesign.stateGap) {
-            Circle()
-                .fill(dot)
-                .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
-                .jarvisMotion(.base, value: tone)
-                .accessibilityHidden(true)
+            if let live {
+                JarvisLiveIcon(kind: live, size: VoiceDesign.stateLiveIcon, isAnimated: isAnimated)
+            } else {
+                Circle()
+                    .fill(dot)
+                    .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
+                    .jarvisMotion(.base, value: tone)
+                    .accessibilityHidden(true)
+            }
             Text(text)
                 .jarvisShimmer(isActive: isWaiting)
                 .foregroundStyle(design.palette.inkMuted)

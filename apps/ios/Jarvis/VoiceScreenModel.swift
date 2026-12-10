@@ -20,6 +20,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var isOnSpeaker = false
     private(set) var isCaptionsEnabled = false
     private(set) var isMinimized = false
+    /// When the current call began: the minimised bar shows its time.
+    private(set) var sessionStartedAt: Date?
     private(set) var returnToChatRequested = false
     private(set) var isCameraEnabled = false
     /// True from the tap on "Enable video" until the camera runs or fails; the line already says "Camera on".
@@ -120,6 +122,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             }
             screenshotState = voiceState
             isAudioReady = !opensMicrophone
+            sessionStartedAt = Date().addingTimeInterval(-134)
+            // The call minimised: its bar stands in the composer's place on Home and Chat.
+            isMinimized = arguments.contains("--screenshot-voice-minimized")
             errorMessage = voiceState == .failed
                 ? JarvisVoiceLocalization.string(.microphoneUnavailable)
                 : nil
@@ -289,6 +294,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
         liveActivitySessionID = UUID()
         VoiceLiveActivityActions.session = self
+        sessionStartedAt = Date()
         errorMessage = nil
         visualInputUnavailable = false
         microphoneDenied = false
@@ -534,6 +540,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
+        sessionStartedAt = nil
         screenShareBridge.requestStop()
         stopScreenShareMonitoring()
         stopAudio()
