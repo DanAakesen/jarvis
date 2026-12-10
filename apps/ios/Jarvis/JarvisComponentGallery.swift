@@ -563,6 +563,11 @@ struct JarvisDesignGallery: View {
             JarvisFloatingBar(isHug: true) {
                 JarvisFloatingBarTabs(title: "Range", items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
                                       selection: $segment, isHug: true)
+                JarvisFloatingBarSeparator()
+                JarvisFloatingBarMenu(title: "Filter", systemImage: "line.3.horizontal.decrease") {
+                    Button("All") {}
+                    Button("Open") {}
+                }
             }
             JarvisSearchBar(text: $search, focusesOnAppear: false, onClose: {})
         }
@@ -608,6 +613,46 @@ struct JarvisDesignGallery: View {
         JarvisPanel(title: "Sleep by hour") {
             JarvisHeatmap(rows: Self.sleepGrid, rowLabels: ["Mon", "Tue", "Wed", "Thu"],
                           columnLabels: ["22", "", "", "01", "", "", "04", "", "", "07", "", ""])
+        }
+        JarvisPanel(title: "Stacked spend") {
+            JarvisStackedBarChart(buckets: stackedSample, topAxisLabel: "24")
+            JarvisShareBarRow(title: "Chat", note: "42%", value: "12.4 DKK", share: 0.42, tint: design.palette.data1)
+            JarvisOpsTable(
+                leadingHeader: "Model",
+                columnHeaders: ["In", "Out", "DKK"],
+                rows: [JarvisOpsTableRow(id: "m1", leading: "gpt-5.4", columns: ["120k", "14k", "8.4"])],
+                isLeadingMono: true
+            )
+        }
+        JarvisPanel(title: "Operational") {
+            JarvisStatusStrip(segments: [.ok, .ok, .warn, .bad, .off])
+            JarvisKeyValueRow(label: "Last check", value: "09:42", isMono: true, tone: .ok)
+            JarvisOpsRow(title: "Service row", note: "Healthy", trailing: "09:42", dot: .ok, showsChevron: true) {}
+            HStack(spacing: 8) {
+                JarvisStatusDot(tone: .ok)
+                JarvisInlineTag(title: "Notes")
+                JarvisInlineTag(title: "In Tasks", isAccent: true)
+                JarvisFeedbackPair(selection: .useful, onUseful: {}, onWrong: {})
+            }
+            JarvisOpsOpenCard(title: "Expanded detail", subtitle: "Updated 09:42", leadingDot: .warn, onClose: {}) {
+                Text("Supporting detail inside an in-place open card.")
+                    .font(JarvisFont.font(size: 13))
+                    .foregroundStyle(design.palette.inkMuted)
+            }
+        }
+    }
+
+    private var stackedSample: [JarvisStackedBarBucket] {
+        let palette = design.palette
+        return (1...7).map { day in
+            JarvisStackedBarBucket(
+                id: "d\(day)",
+                label: "D\(day)",
+                segments: [
+                    JarvisStackedBarSegment(id: "a", value: Double(day * 2), color: palette.data1),
+                    JarvisStackedBarSegment(id: "b", value: Double(day), color: palette.data2),
+                ]
+            )
         }
     }
 

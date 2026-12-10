@@ -145,4 +145,38 @@ final class JarvisStatusEvidenceTests: XCTestCase {
         XCTAssertEqual(mirror.changedOnObsidian, 11)
         XCTAssertEqual(mirror.deferredOnGitHub, 1)
     }
+
+    func testStatusFactsRevisionAndSmokeToServiceMapping() {
+        let vaultEntry = JarvisStatusEntry(
+            id: "vault_index",
+            status: .ok,
+            checkedAt: "2026-11-19T01:55:00Z",
+            details: [
+                "notes": .number(120),
+                "chunks": .number(480),
+                "embeddedChunks": .number(480),
+                "embeddingCoveragePercent": .number(100),
+            ]
+        )
+        let facts = JarvisStatusLogic.facts(for: vaultEntry)
+        XCTAssertEqual(facts.map(\.id), ["notes", "chunks", "embeddedChunks", "embeddingCoveragePercent"])
+        XCTAssertEqual(facts.last?.value, "100%")
+
+        let commitEntry = JarvisStatusEntry(
+            id: "deployed_commit",
+            status: .ok,
+            checkedAt: "2026-11-19T01:55:00Z",
+            details: ["commit": .string("0123456789abcdef")]
+        )
+        let snapshot = JarvisStatusSnapshot(
+            checkedAt: "2026-11-19T01:55:00Z",
+            entries: [vaultEntry, commitEntry]
+        )
+        XCTAssertEqual(JarvisStatusLogic.deployedRevision(in: snapshot)?.commit, "0123456789abcdef")
+        XCTAssertEqual(JarvisStatusLogic.healthyCount(snapshot.entries, now: now), 2)
+        XCTAssertEqual(JarvisStatusLogic.serviceID(forSmokeID: "chat_canary"), "foundry.chat")
+        XCTAssertEqual(JarvisStatusLogic.serviceID(forSmokeID: "vault_search"), "vault_index")
+        XCTAssertEqual(JarvisStatusLogic.serviceID(forSmokeID: "github_auth"), "github_app")
+        XCTAssertNil(JarvisStatusLogic.serviceID(forSmokeID: "unknown_probe"))
+    }
 }
