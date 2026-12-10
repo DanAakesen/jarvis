@@ -102,7 +102,7 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             let leading = block.prefix.prefix(while: { $0.isWhitespace }).utf16.count
             let marker = range.location + leading
             // An empty box has no glyph in some fonts, so the first look-alike the font cascade can draw is used.
-            let candidates: [UInt16] = block.isChecklist ? (block.isChecked ? [0x2611] : [0x2610, 0x25A2, 0x25A1, 0x25FB]) : [0x2022]
+            let candidates: [UInt16] = block.isChecklist ? (block.isChecked ? [0x2611] : [0x2610, 0x25A2, 0x25A1, 0x25FB, 0x25CB]) : [0x2022]
             let markerRange = NSRange(location: marker, length: 1)
             let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
             var chosen: (symbol: UInt16, font: CTFont) = (candidates[0], font as CTFont)
