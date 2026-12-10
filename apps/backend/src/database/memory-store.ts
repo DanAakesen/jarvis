@@ -168,6 +168,8 @@ export interface VaultIndexStore {
   ): Promise<void>;
   backfillFileTitle(path: string, blobSha: string, title: string, signal: AbortSignal): Promise<void>;
   deleteFiles(paths: readonly string[], signal: AbortSignal): Promise<void>;
+  /** Points the stored link targets of other notes at the moved notes' new paths, so links keep resolving after a folder rename. */
+  renameLinkTargets?(moves: readonly { readonly from: string; readonly to: string }[], signal: AbortSignal): Promise<void>;
   graphFiles(signal: AbortSignal, paths?: readonly string[]): Promise<VaultGraphFile[]>;
   /** Bounded metadata-only inventory for generated navigation context. */
   mapFiles?(limit: number, signal: AbortSignal): Promise<VaultGraphFile[]>;
@@ -1069,6 +1071,21 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
       } finally {
         if (!committed) await transaction.rollback();
       }
+    },
+
+    async renameLinkTargets(moves, signal) {
+      ensureInitialized();
+      if (moves.length === 0) return;
+      const request = pool.request().input('moves', sql.NVarChar(sql.MAX), JSON.stringify(moves));
+      // A row whose source already links the new path keeps its old target rather than breaking the primary key.
+      await execute(request, signal, () => request.query(`UPDATE link SET target_path = move.to_path
+        FROM dbo.vault_links AS link
+        INNER JOIN OPENJSON(@moves) WITH (from_path nvarchar(180) '$.from', to_path nvarchar(180) '$.to') AS move
+          ON link.target_path = move.from_path COLLATE Latin1_General_100_BIN2
+        WHERE NOT EXISTS (
+          SELECT 1 FROM dbo.vault_links AS existing
+          WHERE existing.source_path_hash = link.source_path_hash AND existing.target_path = move.to_path
+        );`));
     },
 
     async graphFiles(signal, paths) {
