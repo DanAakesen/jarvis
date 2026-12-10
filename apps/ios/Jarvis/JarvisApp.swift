@@ -22,6 +22,10 @@ struct JarvisApp: App {
                 JarvisWidgetsPreviewScreen()
             } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
                 JarvisActivitiesPreviewScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
+                JarvisHealthCardPreviewScreen()
+                    .jarvisDesignRoot()
+                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
             } else {
                 #if targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
