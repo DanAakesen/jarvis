@@ -41,7 +41,7 @@ struct JarvisCalendarMonth: View {
     private var weekdayRow: some View {
         HStack(spacing: 0) {
             ForEach(format.weekDays(of: model.selectedDay), id: \.self) { day in
-                Text(format.weekdayLetter(day))
+                Text(format.weekdayShort(day))
                     .font(JarvisFont.font(size: 10.5))
                     .foregroundStyle(palette.inkMuted)
                     .frame(maxWidth: .infinity)
@@ -142,10 +142,17 @@ struct JarvisCalendarMonth: View {
                     .frame(width: JarvisCalendarMetrics.timeColumn, alignment: .leading)
                 Capsule().fill(colour)
                     .frame(width: JarvisCalendarMetrics.colourBar, height: JarvisCalendarMetrics.rowBarHeight)
-                Text(entry.title)
-                    .font(JarvisFont.font(size: 13, weight: .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(entry.title)
+                        .font(JarvisFont.font(size: 13, weight: .medium))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                    Text([format.duration(entry), model.name(of: entry), entry.location]
+                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkFaint)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
                 if model.isReadOnly(entry) {
                     JarvisIcon(systemName: "lock").foregroundStyle(palette.inkFaint)

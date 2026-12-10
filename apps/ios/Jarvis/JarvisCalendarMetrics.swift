@@ -104,7 +104,15 @@ struct JarvisCalendarFormat {
     func weekdayAndDay(_ date: Date) -> String { text(date, .dateTime.weekday(.wide).day()) }
     func dayMonthYear(_ date: Date) -> String { text(date, .dateTime.weekday(.abbreviated).day().month(.abbreviated)) }
 
-    func weekNumber(_ date: Date) -> Int { calendar.component(.weekOfYear, from: date) }
+    /// Weeks run Monday to Sunday and are numbered the ISO way, as the design draws them.
+    private var weekCalendar: Calendar {
+        var weeks = calendar
+        weeks.firstWeekday = 2
+        weeks.minimumDaysInFirstWeek = 4
+        return weeks
+    }
+
+    func weekNumber(_ date: Date) -> Int { weekCalendar.component(.weekOfYear, from: date) }
 
     func startOfDay(_ date: Date) -> Date { calendar.startOfDay(for: date) }
 
@@ -115,7 +123,7 @@ struct JarvisCalendarFormat {
     func isSameDay(_ first: Date, _ second: Date) -> Bool { calendar.isDate(first, inSameDayAs: second) }
 
     func weekStart(_ date: Date) -> Date {
-        calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? startOfDay(date)
+        weekCalendar.dateInterval(of: .weekOfYear, for: date)?.start ?? startOfDay(date)
     }
 
     func weekDays(of date: Date) -> [Date] {

@@ -87,6 +87,7 @@ struct JarvisCalendarWeek: View {
                 .accessibilityIdentifier("calendar.week.day.\(format.dayNumber(day))")
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, theme.spacing.xSmall)
         .gesture(
             DragGesture(minimumDistance: theme.spacing.xLarge).onEnded { value in
