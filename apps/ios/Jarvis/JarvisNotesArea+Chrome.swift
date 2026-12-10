@@ -17,71 +17,25 @@ private enum JarvisNotesChromeLayout {
 extension JarvisNotesArea {
     // MARK: Header
 
-    private var folderName: String {
-        selectedFolder.split(separator: "/").last.map(String.init) ?? ""
-    }
-
     private var scopeLabel: String {
         selectedFolder.isEmpty ? copy[.allFolders] : selectedFolder.replacingOccurrences(of: "/", with: " / ")
     }
 
-    var headerTitle: String {
-        selectedTab == .notes && !selectedFolder.isEmpty ? folderName : copy.title(for: selectedTab)
-    }
-
+    /// The page header is only the title (ScreenPhoneNotes). Folders are the chips on the list, and everything that can
+    /// be pressed floats in the bar at the bottom.
     var header: some View {
-        JarvisPageHeader(title: headerTitle, language: language, leading: backButton) {
-            headerMenu
-        }
-    }
-
-    private var parentFolder: String { JarvisNotesPresentation.parentFolder(of: selectedFolder) ?? "" }
-
-    /// The back button and the edge swipe both lead one folder up; neither exists at the vault root.
-    var canNavigateUp: Bool { selectedTab == .notes && !selectedFolder.isEmpty }
-
-    func navigateUp() { navigateToFolder(parentFolder) }
-
-    private var backButton: AnyView? {
-        guard canNavigateUp else { return nil }
-        let parent = parentFolder
-        let parentName = parent.isEmpty ? copy.vaultRoot : (parent.split(separator: "/").last.map(String.init) ?? parent)
-        return AnyView(
-            JarvisIconButton(
-                title: "\(copy.back): \(parentName)", systemImage: "chevron.left", identifier: "notes.folder.back"
-            ) { navigateToFolder(parent) }
-        )
+        JarvisPageHeader(title: copy.title(for: selectedTab), language: language)
     }
 
     @ViewBuilder
-    private var headerMenu: some View {
+    var headerMenu: some View {
         switch selectedTab {
         case .notes:
-            JarvisMenuButton(
-                title: copy[.more], systemImage: "ellipsis", identifier: "notes.more", isDisabled: client == nil
-            ) {
-                Button { sheet = .folderScope } label: {
-                    Label("\(copy[.folderScope]): \(scopeLabel)", systemImage: "folder")
-                }
-                Picker(copy[.sortBy], selection: Binding(get: { noteSort }, set: { mode in
-                    Task { await preferences.change(.init(.noteSort, value: mode.rawValue), client: client) }
-                })) {
-                    Text(copy[.sortUpdated]).tag(JarvisNoteSort.updated)
-                    Text(copy[.sortTitle]).tag(JarvisNoteSort.title)
-                    Text(copy[.sortManual]).tag(JarvisNoteSort.manual)
-                }
-                Button { sheet = .reorderFolders } label: {
-                    Label(copy[.reorderFolders], systemImage: "folder")
-                }
-                .disabled(folderItems.count < 2)
-                Button { sheet = .reorderPins } label: {
-                    Label(copy[.reorderPins], systemImage: "arrow.up.arrow.down")
-                }
-                .disabled(pinnedItems.count < 2)
-            }
+            EmptyView()
         case .tasks:
             JarvisMenuButton(
-                title: copy[.more], systemImage: "ellipsis", identifier: "notes.more", isDisabled: client == nil
+                title: copy[.more], systemImage: "ellipsis", identifier: "notes.more", isDisabled: client == nil,
+                showsBackground: false
             ) {
                 Picker(copy[.sortBy], selection: Binding(get: { taskSort }, set: { mode in
                     Task { await preferences.change(.init(.taskSort, value: mode.rawValue), client: client) }
@@ -99,7 +53,8 @@ extension JarvisNotesArea {
             }
         case .graph:
             JarvisMenuButton(
-                title: copy[.more], systemImage: "ellipsis", identifier: "notes.more", isDisabled: client == nil
+                title: copy[.more], systemImage: "ellipsis", identifier: "notes.more", isDisabled: client == nil,
+                showsBackground: false
             ) {
                 Button { sheet = .folderScope } label: {
                     Label("\(copy[.folderScope]): \(scopeLabel)", systemImage: "folder")
@@ -113,65 +68,38 @@ extension JarvisNotesArea {
         }
     }
 
-    // MARK: Dock
+    // MARK: Floating bar
 
-    private var searchPlaceholderName: String {
-        switch searchScope {
-        case .all: copy.search
-        case .notes: copy[.searchNotes]
-        case .tasks: copy[.searchTasks]
-        }
-    }
-
+    /// One floating bar above the navigation: Notes, Tasks and Graph, then Search. Search turns the bar into the field.
+    /// The bar goes while the keyboard is up. Tasks and Graph keep their menus inside it.
+    @ViewBuilder
     var dock: some View {
-        JarvisThemeVStack(spacing: .medium) {
-            if isSearching {
-                JarvisSegmentedBar(
-                    title: copy.search,
-                    identifierPrefix: "notes.scope",
-                    items: JarvisNotesSearchScope.allCases.map {
-                        JarvisTabItem(tag: $0, title: scopeTitle($0), identifier: "notes.scope.\($0.rawValue)")
-                    },
-                    selection: $searchScope
-                )
-            } else {
-                JarvisSegmentedBar(
+        if isSearchOpen {
+            JarvisSearchBar(text: $searchText, placeholder: copy.search) {
+                searchText = ""
+                isSearchOpen = false
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, theme.spacing.small)
+        } else if !keyboard.isVisible {
+            JarvisFloatingBar(isHug: true, showsSearch: false) {
+                JarvisFloatingBarTabs(
                     title: copy.title,
-                    identifierPrefix: "notes.tab",
                     items: JarvisNotesTab.allCases.map {
                         JarvisTabItem(tag: $0, title: copy.title(for: $0), identifier: "notes.tab.\($0.rawValue)")
                     },
-                    selection: $selectedTab
+                    selection: $selectedTab, isHug: true
                 )
+                JarvisFloatingBarSeparator()
+                JarvisFloatingBarButton(title: copy.search, systemImage: "magnifyingglass", identifier: "notes.search") {
+                    isSearchOpen = true
+                }
+                if selectedTab != .notes {
+                    headerMenu
+                    plusMenu
+                }
             }
-            JarvisThemeHStack(spacing: .medium) {
-                JarvisSearchField(
-                    placeholder: copy.search, text: $searchText, identifier: "notes.search",
-                    clearTitle: copy.clearSearch, accessibilityTitle: searchPlaceholderName
-                )
-                plusMenu
-            }
-        }
-        .jarvisPadding(.horizontal, .large)
-        .jarvisPadding(.vertical, .medium)
-        // Rows scroll under the dock; a fading backdrop keeps their text from colliding with the controls.
-        .background(alignment: .bottom) {
-            LinearGradient(
-                stops: [.init(color: .clear, location: 0), .init(color: JarvisNotesChromeLayout.pageBackground(theme: theme, colorScheme: colorScheme).opacity(0.96), location: 0.3)],
-                startPoint: .top, endPoint: .bottom
-            )
-            .padding(.top, JarvisNotesChromeLayout.dockFadeTopExtension(theme))
-            .ignoresSafeArea(edges: .bottom)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private func scopeTitle(_ scope: JarvisNotesSearchScope) -> String {
-        switch scope {
-        case .all: copy.all
-        case .notes: copy.notes
-        case .tasks: copy.tasks
+            .padding(.bottom, theme.spacing.small)
         }
     }
 
@@ -181,7 +109,7 @@ extension JarvisNotesArea {
         JarvisMenuButton(
             title: copy.create, systemImage: "plus", identifier: "notes.plus",
             isDisabled: client == nil || signInUnavailable,
-            hint: client == nil ? copy.unavailable : copy.createHint
+            hint: client == nil ? copy.unavailable : copy.createHint, showsBackground: false
         ) {
             if selectedTab == .tasks {
                 taskButton
@@ -196,7 +124,7 @@ extension JarvisNotesArea {
     }
 
     private var noteButton: some View {
-        Button { sheet = .newNote(folder: selectedFolder, staged: []) } label: {
+        Button { startNewNote() } label: {
             Label(copy.newNote, systemImage: "note.text")
         }
         .accessibilityIdentifier("notes.newNote")
@@ -281,7 +209,12 @@ extension JarvisNotesArea {
             selectedTab = .tasks
             try? await Task.sleep(for: .seconds(1.5))
             if let task = taskList?.items.first { sheet = .task(task) }
-        default: break
+        case "open": await openNote(path: "Work/Planning agenda.md")
+        case "empty": selectedFolder = "Archive"
+        case "offline": loadError = copy.offline
+        case "failed": loadError = copy.unavailable
+        default:
+            if state.hasPrefix("note-") { await openNote(path: "Work/Planning agenda.md") }
         }
     }
 }

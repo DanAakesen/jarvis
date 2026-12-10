@@ -7,6 +7,46 @@ final class JarvisNotesRedesignTests: XCTestCase {
         return try JSONDecoder().decode(VaultNote.self, from: Data(json.utf8))
     }
 
+    func testListGroupsPinnedFirstThenByChangeAndFiltersByFolder() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(JarvisNotesGrouping.date("2026-03-11T12:00:00Z"))
+        func summary(_ path: String, _ stamp: String) -> VaultNoteSummary {
+            let directory = path.split(separator: "/").dropLast().joined(separator: "/")
+            return VaultNoteSummary(path: path, title: path, folder: directory.split(separator: "/").first.map(String.init) ?? "",
+                                    directory: directory, updatedAt: stamp)
+        }
+        let notes = [
+            summary("Work/a.md", "2026-03-11T09:12:00Z"), summary("Work/b.md", "2026-03-09T09:00:00Z"),
+            summary("Home/c.md", "2026-02-01T09:00:00Z"), summary("Work/d.md", "2026-03-10T18:40:00Z"),
+        ]
+        let all = JarvisNotesGrouping.groups(notes: notes, pinned: ["Home/c.md", "Gone.md"], folder: "", now: now, calendar: calendar)
+        XCTAssertEqual(all.map(\.kind), [.pinned, .today, .week])
+        XCTAssertEqual(all[2].notes.map(\.path), ["Work/d.md", "Work/b.md"])
+        let work = JarvisNotesGrouping.groups(notes: notes, pinned: ["Home/c.md"], folder: "Work", now: now, calendar: calendar)
+        XCTAssertEqual(work.map(\.kind), [.today, .week])
+        XCTAssertEqual(JarvisNotesGrouping.stamp("2026-03-11T09:12:00Z", now: now, calendar: calendar), "Today 09:12")
+        XCTAssertEqual(JarvisNotesGrouping.stamp("2026-03-10T18:40:00Z", now: now, calendar: calendar), "Yesterday 18:40")
+        XCTAssertEqual(JarvisNotesGrouping.stamp("2026-02-01T09:00:00Z", now: now, calendar: calendar), "1 Feb")
+        XCTAssertEqual(JarvisNotesGrouping.folderCounts(notes).map(\.name), ["Work", "Home"])
+    }
+
+    func testKeyboardToolLayoutMovesRemovesRestoresAndIgnoresUnknownStoredNames() {
+        var layout = JarvisNoteToolLayout()
+        XCTAssertEqual(layout.bar.count, 18)
+        XCTAssertEqual(layout.notInBar, [.indent, .outdent, .table])
+        layout.move(from: IndexSet(integer: 0), to: 3)
+        XCTAssertEqual(Array(layout.bar.prefix(3)), [.redo, .linkNote, .undo])
+        layout.remove(.undo)
+        layout.add(.table)
+        XCTAssertEqual(layout.bar.last, .table)
+        XCTAssertFalse(layout.bar.contains(.undo))
+        let restored = JarvisNoteToolLayout(stored: layout.stored + ["gone", "table"])
+        XCTAssertEqual(restored, layout)
+        layout.reset()
+        XCTAssertTrue(layout.isDefault)
+    }
+
     func testEditorPartsRoundTripKeepsPropertiesAndLineEndings() {
         let source = "---\ntags: [a]\n---\r\n# Moving plan\r\nKeep decisions.\r\n- [ ] Check the deed\r\n"
         let parts = JarvisNoteParts(source)

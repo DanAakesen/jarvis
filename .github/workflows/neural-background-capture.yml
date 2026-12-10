@@ -26,6 +26,8 @@ on:
       - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterial*.swift'
       - 'apps/ios/Jarvis/JarvisGateRootView.swift'
       - 'apps/ios/Jarvis/JarvisOpeningView.swift'
+      - 'apps/ios/Jarvis/JarvisNote*.swift'
+      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Notes/**'
       - '.github/workflows/neural-background-capture.yml'
 permissions:
   contents: read
@@ -210,6 +212,20 @@ jobs:
           for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
           pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null; kill -KILL "$RECORDING" 2>/dev/null || true
           wait "$RECORDING" 2>/dev/null || true
+          # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
+          NOTES=(--ui-test-navigation --screenshot-screen=notes --screenshot-notes-fixture)
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run "${NOTES[@]}" --screenshot-notes-pinned; sleep 12; shot "notes-list-$appearance"
+            for state in open empty offline failed; do
+              run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 12; shot "notes-$state-$appearance"
+            done
+            for state in note-open note-find note-insert note-attach note-link note-embed note-move note-properties note-tools; do
+              run "${NOTES[@]}" --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of Notes on iPhone. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures

@@ -56,8 +56,10 @@ enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
 /// State lives here; the page views, header and dock are in the `JarvisNotesArea+…` extensions.
 struct JarvisNotesArea: View {
     @Environment(\.jarvisTheme) var theme
+    @Environment(\.jarvisDesign) var design
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
+    @StateObject var keyboard = JarvisKeyboardObserver()
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -100,6 +102,10 @@ struct JarvisNotesArea: View {
     @State var sheet: JarvisNotesSheet?
     @State var reader: VaultNote?
     @State var readerPresented = false
+    @State var isSearchOpen = false
+    @State var toast: JarvisNotesToast?
+    @State var newNotePresented = false
+    @State var newNoteFolder = ""
     @State var openingNotePaths = Set<String>()
     @State var pendingTaskIDs = Set<String>()
     @State var pendingDeletion: JarvisNotesPendingDeletion?
@@ -133,10 +139,11 @@ struct JarvisNotesArea: View {
                             .background { JarvisScreenBackground() }
                     }
                 }
+                .overlay(alignment: .bottom) { toastOverlay }
+                .animation(.easeOut(duration: 0.2), value: toast?.id)
             },
             decorate: { page in
                 page
-                    .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
                     .jarvisSuccessFeedback($successConfirmation)
                     .environment(\.locale, language.locale)
             },
@@ -167,12 +174,13 @@ struct JarvisNotesArea: View {
         }
         .navigationDestination(isPresented: $readerPresented) {
             if let current = reader, let client {
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(current), graph: graph) { refreshed in
-                    applyReadTitle(refreshed)
-                    reader = refreshed
-                    refreshVersion += 1
-                }
-                .id(current.path)
+                notePage(client: client, initial: current, startFolder: nil)
+                    .id(current.path)
+            }
+        }
+        .navigationDestination(isPresented: $newNotePresented) {
+            if let client {
+                notePage(client: client, initial: nil, startFolder: newNoteFolder)
             }
         }
         .confirmationDialog(

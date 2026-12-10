@@ -8,7 +8,7 @@ enum JarvisNotesMetrics {
     static let rowMinimumHeight: CGFloat = 52
     static let iconSize: CGFloat = 18
     static let searchDebounceMilliseconds: Int64 = 250
-    static let highlight = Color(uiColor: .systemYellow).opacity(0.32)
+    static var highlight: Color { JarvisDesignPalette.current.caution.opacity(0.32) }
 }
 
 private enum JarvisNotesPageLayout {
@@ -35,7 +35,7 @@ extension JarvisNotesArea {
     @ViewBuilder
     var selectedContent: some View {
         switch selectedTab {
-        case .notes: notesPage
+        case .notes: notesListPage
         case .tasks: tasksPage
         case .graph: graphPage
         }

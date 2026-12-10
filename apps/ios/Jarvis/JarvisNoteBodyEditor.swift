@@ -2,6 +2,12 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+/// Matches of Find in note inside one text block: all of them are marked, the current one is filled.
+struct JarvisNoteFindMarks: Equatable {
+    var ranges: [NSRange] = []
+    var current: NSRange?
+}
+
 /// Handles Return at the keyboard boundary to leave pasted Markdown and toolbar edits intact.
 final class JarvisNoteTextView: UITextView {
     private var pasting = false
@@ -9,6 +15,8 @@ final class JarvisNoteTextView: UITextView {
     var lastSelectedLines: NSRange?
     var lastSizeCategory: UIContentSizeCategory?
     var isFormatting = false
+    var findMarks = JarvisNoteFindMarks()
+    var lastFindMarks = JarvisNoteFindMarks()
 
     override func paste(_ sender: Any?) {
         pasting = true
@@ -36,6 +44,7 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
     @Binding var selection: NSRange?
     @Binding var focused: Bool
     let label: String
+    var findMarks = JarvisNoteFindMarks()
     @Environment(\.isEnabled) private var isEnabled
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -59,7 +68,8 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
         defer { coordinator.updating = false }
         view.accessibilityLabel = label
         view.isEditable = isEnabled
-        view.tintColor = UIColor(JarvisPalette.shared.primaryColor)
+        view.tintColor = UIColor(JarvisDesignPalette.current.accent)
+        view.findMarks = findMarks
         if view.markedTextRange == nil {
             if view.text != text { view.text = text }
             if let selection, view.selectedRange != selection, Range(selection, in: text) != nil {
