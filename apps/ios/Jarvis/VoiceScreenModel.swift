@@ -35,6 +35,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var photoIsReady = false
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
+    /// True while Jarvis runs a tool for the current turn, so the orb can act. The voice socket reports no tool
+    /// events yet, so only the simulator fixture sets it.
+    private(set) var isRunningTool = false
+    /// Simulator screenshots only: opens the plus sheet on launch.
+    private(set) var screenshotOpensPlus = false
 
     private let screenshotConnectionLost: Bool
     private var audio = VoiceAudioEngine()
@@ -79,18 +84,37 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         if arguments.contains("--screenshot-voice-fixture"),
            let state = arguments.first(where: { $0.hasPrefix("--screenshot-voice-state=") })?
             .split(separator: "=").last {
+            var opensMicrophone = false
             switch state {
             case "listening": voiceState = .listening
             case "thinking": voiceState = .thinking
             case "speaking": voiceState = .speaking
+            case "acting":
+                voiceState = .thinking
+                isRunningTool = true
+            case "muted":
+                voiceState = .listening
+                isMuted = true
+            case "connecting":
+                voiceState = .connecting
+            case "opening":
+                voiceState = .listening
+                opensMicrophone = true
+            case "reconnecting":
+                voiceState = .reconnecting(attempt: 2)
+                connectionPresentationState = connectionPresentationMachine.apply(.connectionDropped)
+            case "error": voiceState = .failed
             default: break
             }
             screenshotState = voiceState
-            isAudioReady = true
-            errorMessage = JarvisVoiceLocalization.string(.preview)
+            isAudioReady = !opensMicrophone
+            errorMessage = voiceState == .failed
+                ? JarvisVoiceLocalization.string(.microphoneUnavailable)
+                : nil
 #if DEBUG
-            if arguments.contains("--screenshot-voice-panel") {
-                isCaptionsEnabled = true
+            let showsPanel = arguments.contains("--screenshot-voice-panel")
+            if showsPanel || arguments.contains("--screenshot-voice-captions") {
+                isCaptionsEnabled = !arguments.contains("--screenshot-voice-captions-off")
                 captions.receive(.transcriptionCompleted(
                     transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
                     itemID: "fixture"
@@ -104,9 +128,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     responseID: responseID,
                     eventID: nil
                 ))
-                errorMessage = nil
+                errorMessage = voiceState == .failed ? errorMessage : nil
                 visualInputUnavailable = false
+            } else if arguments.contains("--screenshot-voice-captions-off") {
+                isCaptionsEnabled = false
             }
+            screenshotOpensPlus = arguments.contains("--screenshot-voice-plus")
 #endif
         }
 #endif
@@ -411,6 +438,33 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     func toggleCaptions() {
         isCaptionsEnabled.toggle()
     }
+
+    /// What the orb should follow this frame. Fixtures return nil so they keep the orb's own gentle voice.
+    func orbAudioLevel() -> Double? {
+        guard screenshotState == nil else { return nil }
+        return VoiceOrbPresentation.audioLevel(
+            for: voiceState, isMuted: isMuted, playback: audio.playbackLevel, capture: audio.captureLevel
+        )
+    }
+
+    var orbState: JarvisFilamentOrbState {
+        // Until the microphone is open the orb is still connecting.
+        let shown: VoiceSessionState = voiceState == .listening && !isAudioReady ? .connecting : voiceState
+        return VoiceOrbPresentation.orbState(
+            for: shown, isRunningTool: isRunningTool, isBlocked: microphoneDenied, isHidden: isMinimized
+        )
+    }
+
+    /// The controls under the captions look and act live only once the session listens, thinks or speaks.
+    var controlsLookLive: Bool {
+        guard !microphoneDenied, !signInRequired, !isEnding, isAudioReady else { return false }
+        switch voiceState {
+        case .listening, .thinking, .speaking: return true
+        case .idle, .connecting, .reconnecting, .failed, .ended: return false
+        }
+    }
+
+    var canEnd: Bool { !isEnding }
 
     func minimize() {
         guard isSessionActive else { return }

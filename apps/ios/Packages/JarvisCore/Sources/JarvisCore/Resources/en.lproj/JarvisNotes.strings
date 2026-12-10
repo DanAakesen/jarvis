@@ -172,6 +172,15 @@
 "voice.sentPhoto" = "Photo sent";
 "voice.sentVideo" = "Video sent";
 "voice.sentScreen" = "Screen sharing sent";
+"voice.openingMicrophone" = "Opening microphone…";
+"voice.connectingJarvis" = "Connecting to Jarvis…";
+"voice.reconnectingTry" = "try %1$d of %2$d";
+"voice.microphoneMuted" = "Microphone muted";
+"voice.connectionDropped" = "The connection dropped. Jarvis is trying again.";
+"voice.voiceStopped" = "Voice stopped";
+"voice.startVoiceAgain" = "Start voice again";
+"voice.disableVideo" = "Disable video";
+"voice.acting" = "Acting";
 "notes.priority" = "Priority";
 "notes.folderName" = "Folder name";
 "notes.newFolderHere" = "New folder here";
