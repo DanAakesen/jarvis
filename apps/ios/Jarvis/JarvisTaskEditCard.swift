@@ -51,6 +51,8 @@ private struct JarvisTaskEditChip: View {
     var isOn = false
     var isAvailable = true
     var identifier = ""
+    /// What VoiceOver says when the chip has no words.
+    var label = ""
     let action: () -> Void
 
     @Environment(\.jarvisDesign) private var design
@@ -82,6 +84,7 @@ private struct JarvisTaskEditChip: View {
         .disabled(!isAvailable)
         .opacity(isAvailable ? 1 : 0.45)
         .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityLabel(title.isEmpty ? label : title)
         .accessibilityIdentifier(identifier)
     }
 }
@@ -111,6 +114,16 @@ private struct JarvisTaskEditRow<Content: View>: View {
     }
 }
 enum JarvisTaskDates {
+    /// "27 Oct", or "27 Oct 2027" in another year: short enough to keep the date and time chips on one line.
+    static func shortDay(_ day: String, today: String, language: JarvisAppLanguage) -> String {
+        guard let date = JarvisTaskFormat.date(day) else { return day }
+        let sameYear = day.prefix(4) == today.prefix(4)
+        let formatter = DateFormatter()
+        formatter.locale = language.locale
+        formatter.setLocalizedDateFormatFromTemplate(sameYear ? "d MMM" : "d MMM yyyy")
+        return formatter.string(from: date)
+    }
+
     static func tomorrow(of today: String) -> String {
         let base = JarvisTaskFormat.date(today.isEmpty ? nil : today) ?? Date()
         return JarvisTaskFormat.dateString(Calendar.current.date(byAdding: .day, value: 1, to: base) ?? base)
@@ -263,18 +276,19 @@ struct JarvisTaskInlineEditor: View {
     }
 
     private var dueRow: some View {
-        JarvisTaskEditRow(label: copy.dueDate) {
+        JarvisTaskEditRow(label: copy[.dueRow]) {
             JarvisTaskWrap(spacing: 4) {
                 JarvisTaskEditChip(title: copy.today, isOn: due == today) { setDue(due == today ? nil : today) }
                 JarvisTaskEditChip(title: copy[.tomorrow], isOn: due == tomorrow) { setDue(due == tomorrow ? nil : tomorrow) }
                 JarvisTaskEditChip(
                     title: otherDayTitle ?? "", systemImage: JarvisTaskMetrics.calendar, isOn: otherDayTitle != nil,
-                    identifier: "notes.task.edit.date"
+                    identifier: "notes.task.edit.date", label: copy.dueDate
                 ) { dateOpen = true }
                     .popover(isPresented: $dateOpen) { datePicker }
                 JarvisTaskEditChip(
-                    title: time.map { JarvisNotesLocalization.formattedDueTime($0, language: copy.language) } ?? copy[.time],
-                    systemImage: JarvisTaskMetrics.clock, isOn: time != nil, identifier: "notes.task.edit.time"
+                    title: time.map { JarvisNotesLocalization.formattedDueTime($0, language: copy.language) } ?? "",
+                    systemImage: JarvisTaskMetrics.clock, isOn: time != nil, identifier: "notes.task.edit.time",
+                    label: copy.dueTime
                 ) {
                     timeDraft = JarvisTaskFormat.time(time) ?? JarvisTaskFormat.time("09:00") ?? Date()
                     timeOpen = true
@@ -287,7 +301,7 @@ struct JarvisTaskInlineEditor: View {
     /// The day when it is neither today nor tomorrow, so the calendar chip says which day is set.
     private var otherDayTitle: String? {
         guard let due, due != today, due != tomorrow else { return nil }
-        return JarvisTaskFormat.due(date: due, time: nil, today: today, language: copy.language) ?? due
+        return JarvisTaskDates.shortDay(due, today: today, language: copy.language)
     }
 
     private var repeatRow: some View {

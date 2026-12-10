@@ -83,28 +83,26 @@ struct JarvisTasksPage: View {
 
     var body: some View {
         let sections = self.sections
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
-                filterRow
-                notices
-                if draft != nil { newTaskGroup }
-                content(sections)
-            }
-            .padding(.horizontal, JarvisTaskMetrics.pageGutter)
-            .environment(\.jarvisOpenSwipeRow, $openSwipe)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .refreshable { await onRefresh() }
-        // The plus and the toast sit in the page's bottom inset, so the list ends above them and never runs under.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                if showsFloating { floating }
-                if draft != nil, composing {
-                    JarvisTaskKeyboardBar(
-                        draft: draftBinding, today: today, copy: copy, isSaving: isCreating,
-                        isUnconfirmed: controller.createUnconfirmed, onAdd: submit
-                    )
+        // The plus and the toast have their own row under the list, so no row text ever runs beneath them.
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
+                    filterRow
+                    notices
+                    if draft != nil { newTaskGroup }
+                    content(sections)
                 }
+                .padding(.horizontal, JarvisTaskMetrics.pageGutter)
+                .environment(\.jarvisOpenSwipeRow, $openSwipe)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable { await onRefresh() }
+            if showsFloating { floating }
+            if draft != nil, composing {
+                JarvisTaskKeyboardBar(
+                    draft: draftBinding, today: today, copy: copy, isSaving: isCreating,
+                    isUnconfirmed: controller.createUnconfirmed, onAdd: submit
+                )
             }
         }
         .onChange(of: list?.items.map(\.id) ?? []) { _, ids in controller.prune(keeping: Set(ids)) }

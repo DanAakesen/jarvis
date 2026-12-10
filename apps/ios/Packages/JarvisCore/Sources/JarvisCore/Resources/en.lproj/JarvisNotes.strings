@@ -284,6 +284,7 @@
 "notes.reopen" = "Reopen";
 "notes.taskCompleteFailed" = "Could not complete this task.";
 "notes.taskDeleted" = "Task deleted";
+"notes.dueRow" = "Due";
 "notes.taskDeletedNamed" = "“%@” deleted";
 "notes.tomorrow" = "Tomorrow";
 "notes.sortByDate" = "By date";
