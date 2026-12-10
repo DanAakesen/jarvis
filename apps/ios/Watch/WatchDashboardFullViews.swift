@@ -117,6 +117,7 @@ struct WatchEventDetailView: View {
         }
         .background(WatchColor.ground)
         .navigationTitle("Event")
+        .watchDismissOnSignOut()
         .navigationBarTitleDisplayMode(.inline)
     }
 }

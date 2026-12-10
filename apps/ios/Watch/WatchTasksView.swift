@@ -20,11 +20,13 @@ struct WatchPersonalTaskEditor: View {
     @State private var customDue = false
     @State private var includeTime = true
     @State private var remindAtDue = false
-    @State private var store: WatchTaskDraftStore?
+    @State private var storage: WatchTaskDraftStore?
     @State private var storagePrepared = false
     @State private var storageAvailable = false
     @State private var storageFailure: String?
     @State private var savedResult: VaultTask?
+    /// The draft file is never written while signed out: a save that fails because of sign-out resumes after the drafts were removed.
+    private var store: WatchTaskDraftStore? { connection.isSignedOut ? nil : storage }
     private var locked: Bool {
         busy || !storageAvailable || submissions.request != nil || update != nil
     }
@@ -79,7 +81,7 @@ struct WatchPersonalTaskEditor: View {
         .interactiveDismissDisabled(busy)
         .watchDismissOnSignOut()
         .onChange(of: connection.signOutGeneration) { _, _ in
-            store = nil; draft = WatchTaskDraft(); failure = nil; refreshedSource = nil
+            storage = nil; draft = WatchTaskDraft(); failure = nil; refreshedSource = nil
         }
         .task {
             prepareStorage()
@@ -150,6 +152,7 @@ struct WatchPersonalTaskEditor: View {
         .background(WatchColor.ground)
         .navigationTitle("Current saved task")
         .navigationBarTitleDisplayMode(.inline)
+        .watchDismissOnSignOut()
     }
 
     @ViewBuilder private var manualFields: some View {
@@ -296,7 +299,7 @@ struct WatchPersonalTaskEditor: View {
                     createSelectedDue: selectedDue
                 )
             }
-            store = value
+            storage = value
             storageAvailable = true
             apply(value.record)
         } catch {
@@ -373,7 +376,7 @@ struct WatchPersonalTaskEditor: View {
         }
     }
     private func save() async {
-        guard !busy, storageAvailable, !requiresRefresh,
+        guard !busy, storageAvailable, !requiresRefresh, !connection.isSignedOut,
               connection.reachable, validationMessage == nil else { return }
         busy = true; failure = nil; defer { busy = false }
         var requestDispatched = false
@@ -397,7 +400,10 @@ struct WatchPersonalTaskEditor: View {
                        return
                    }
                 }
-                request = .init(action: .updateWatchTask, itemID: task.id, data: try WatchCodec.encode(value))
+                let body = try WatchCodec.encode(value)
+                // Same edit, same request id: a retry is recognised by the iPhone bridge.
+                request = .init(action: .updateWatchTask, itemID: task.id, data: body,
+                                id: WatchRequestID.stable(for: body))
             } else {
                 let value: WatchTaskCreateRequest
                 if isFixture {
@@ -439,6 +445,8 @@ struct WatchPersonalTaskEditor: View {
             }
             saved(result); dismiss()
         } catch {
+            // A failure caused by signing out is not a draft state: nothing is written and the screen is going away.
+            if connection.isSignedOut || (error as? WatchFailure) == .signInRequired { return }
             let detail = error as? WatchTaskMutationFailure
             let definitelyRejected = !requestDispatched || detail?.outcomeUnknown == false
             if isFixture {

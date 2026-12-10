@@ -1,3 +1,4 @@
+import CryptoKit
 import JarvisCore
 import SwiftUI
 
@@ -71,15 +72,12 @@ final class WatchPagedLoader<Item: Identifiable>: ObservableObject {
     @Published private(set) var failure: String?
     @Published private(set) var readAt: Date?
     private var token = UUID()
-    /// What Retry repeats: the first page after a failed first page, the next page after a failed next page.
-    private(set) var retryResets = true
 
     func load(reset: Bool, fetch: (Int) async throws -> WatchPagedResult<Item>) async {
         let mine = UUID()
         token = mine
         isLoading = true
         failure = nil
-        retryResets = reset
         do {
             let offset = reset ? 0 : nextOffset ?? 0
             let page = try await fetch(offset)
@@ -112,7 +110,16 @@ final class WatchPagedLoader<Item: Identifiable>: ObservableObject {
         failure = nil
         readAt = nil
         isLoading = false
-        retryResets = true
+    }
+}
+
+/// A request id that is the same every time the same payload is sent, so a retry after a lost reply carries the id of
+/// the first attempt and the iPhone bridge can recognise it.
+enum WatchRequestID {
+    static func stable(for payload: Data) -> UUID {
+        let digest = Array(SHA256.hash(data: payload).prefix(16))
+        return UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+                           digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
     }
 }
 
@@ -166,19 +173,28 @@ struct WatchPage<Content: View>: View {
         }
         .background(WatchColor.ground)
         .task(id: Trigger(reachable: connection.reachable, signedOut: connection.isSignedOut)) {
-            if connection.reachable { await reload() }
+            if connection.reachable && !connection.isSignedOut { await reload() }
         }
-        .refreshable { await reload() }
+        .refreshable {
+            if !connection.isSignedOut { await reload() }
+        }
         .onChange(of: connection.signOutGeneration) { _, _ in clear() }
         .onChange(of: connection.isSignedOut) { _, signedOut in if signedOut { clear() } }
+        .onChange(of: failure) { _, failure in
+            if failure == WatchFailure.signInRequired.message { clear() }
+        }
     }
 
     private var isSignedOut: Bool {
         connection.isSignedOut || failure == WatchFailure.signInRequired.message
     }
 
+    /// Signed out, Retry asks the iPhone whether it is signed in again; the page then reloads on its own.
     private func retry() {
-        Task { await reload() }
+        Task {
+            if connection.isSignedOut { await connection.recheckSession() }
+            if !connection.isSignedOut { await reload() }
+        }
     }
 
     /// Signed out beats offline, offline beats failed, failed beats loading, and each beats the content.

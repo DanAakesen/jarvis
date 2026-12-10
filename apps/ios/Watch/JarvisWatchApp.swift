@@ -111,6 +111,8 @@ struct WatchRoot: View {
                 }
             }
         }
+        // A new identity on sign-out tears down every pushed view and sheet, so no screen can keep the last account's data.
+        .id(connection.signOutGeneration)
         .environment(\.jarvisThemeProfile, connection.themeProfile)
         .alert("Jarvis", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
@@ -140,6 +142,8 @@ struct WatchRoot: View {
         }
         .onAppear { openPendingReplyNotification() }
         .onChange(of: connection.signOutGeneration) { _, _ in
+            path = []
+            pendingDictation = false
             WatchLiftCaptureModel.shared.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in

@@ -10,6 +10,10 @@ struct WatchHealthList: View {
     @State private var showAdd = false
 
     private var rows: [[String: JSONValue]] { loader.value ?? [] }
+    /// A row keeps its place by the id the iPhone gave it, so a reload that reorders the list cannot hand an open editor another lift.
+    private var keyedRows: [(key: String, row: [String: JSONValue])] {
+        rows.enumerated().map { index, row in (row["id"]?.stringValue ?? "row-\(index)", row) }
+    }
 
     var body: some View {
         WatchPage(
@@ -20,7 +24,8 @@ struct WatchHealthList: View {
             reload: { await load() },
             clear: { loader.clear(); showAdd = false }
         ) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+            ForEach(keyedRows, id: \.key) { keyed in
+                let row = keyed.row
                 if lifts {
                     NavigationLink {
                         WatchLiftEditor(row: row) { Task { await load() } }
@@ -149,7 +154,6 @@ struct WatchWorkoutDetail: View {
 }
 
 struct WatchLiftEditor: View {
-    var row: [String: JSONValue] = [:]
     var saved: () -> Void
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.dismiss) private var dismiss
@@ -162,9 +166,17 @@ struct WatchLiftEditor: View {
     @State private var failure: String?
     @State private var initialized = false
     @State private var unsupportedRecord = false
+    @State private var deleteID = UUID()
+    /// The lift this editor opened with. It never follows the list underneath it.
+    @State private var row: [String: JSONValue]
     private var id: String? { row["id"]?.stringValue }
     private var value: WatchLiftInput { .init(submissionID: submissionID, exercise: exercise, kilograms: kilograms, reps: reps, sets: sets) }
     private var locked: Bool { busy || unsupportedRecord }
+
+    init(row: [String: JSONValue] = [:], saved: @escaping () -> Void) {
+        _row = State(initialValue: row)
+        self.saved = saved
+    }
 
     var body: some View {
         ScrollView {
@@ -241,7 +253,7 @@ struct WatchLiftEditor: View {
     private func remove() async {
         guard !busy, let id else { return }
         busy = true; defer { busy = false }
-        do { _ = try await connection.request(.init(action: .deleteLift, itemID: id)); saved(); dismiss() }
+        do { _ = try await connection.request(.init(action: .deleteLift, itemID: id, id: deleteID)); saved(); dismiss() }
         catch { failure = (error as? WatchFailure)?.message ?? "Delete failed" }
     }
 }

@@ -10,6 +10,9 @@ final class WatchLiftCaptureModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var storageAvailable = true
     private var store: WatchLiftCaptureStore?
+    /// Every write below is refused while signed out: a request that failed because of the sign-out resumes after the
+    /// drafts were deleted, and must not write the file back.
+    private var signedOut: Bool { WatchConnection.shared.isSignedOut }
 
     init() {
         do {
@@ -28,7 +31,7 @@ final class WatchLiftCaptureModel: ObservableObject {
     }
 
     func updateText(_ text: String) {
-        guard storageAvailable else { return }
+        guard storageAvailable, !signedOut else { return }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
             draft.updateText(text)
@@ -42,7 +45,7 @@ final class WatchLiftCaptureModel: ObservableObject {
     }
 
     func save(connection: WatchConnection) async {
-        guard storageAvailable, connection.reachable else { return }
+        guard storageAvailable, connection.reachable, !connection.isSignedOut else { return }
         let submission: JarvisLiftCaptureRequest
         do {
             #if DEBUG
@@ -67,6 +70,7 @@ final class WatchLiftCaptureModel: ObservableObject {
             let reply = try await connection.request(.init(action: .captureLift, data: WatchCodec.encode(submission)))
             guard let data = reply.data else { throw WatchFailure.failed }
             let result = try JSONDecoder().decode(JarvisLiftCaptureResult.self, from: data)
+            guard !signedOut else { return }
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
                 draft.receive(result)
@@ -75,6 +79,7 @@ final class WatchLiftCaptureModel: ObservableObject {
             #endif
             do { try store?.receive(result); sync() } catch { storageFailure() }
         } catch {
+            if signedOut || (error as? WatchFailure) == .signInRequired { return }
             self.error = (error as? WatchFailure)?.message ?? "Could not confirm the save. Retry the same lift when connected."
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
@@ -103,7 +108,7 @@ final class WatchLiftCaptureModel: ObservableObject {
     }
 
     func startAnother() {
-        guard storageAvailable else { return }
+        guard storageAvailable, !signedOut else { return }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
             draft.startAnother()
@@ -132,7 +137,7 @@ struct WatchLiftCaptureView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
                 if connection.isSignedOut {
-                    WatchStateView.signedOut(retry: { Task { await connection.refresh() } })
+                    WatchStateView.signedOut(retry: { Task { await connection.recheckSession() } })
                 } else if case .saved(let entry, _) = capture.draft.result, capture.draft.phase == .saved {
                     WatchStateView(icon: .checkmarkCircleFill, title: "Saved", message: nil)
                     WatchFactRow(label: entry.exerciseName,
@@ -148,7 +153,7 @@ struct WatchLiftCaptureView: View {
                 } else {
                     entry
                 }
-                if let error = capture.error { WatchNote(text: error, kind: .critical) }
+                if let error = capture.error, !connection.isSignedOut { WatchNote(text: error, kind: .critical) }
                 if !connection.reachable && !connection.isSignedOut {
                     WatchNote(text: "Open Jarvis on your iPhone to connect. Nothing is sent offline.", kind: .caution)
                 }

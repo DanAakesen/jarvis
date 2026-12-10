@@ -64,6 +64,7 @@ struct WatchTextEditor: View {
         }
         .background(WatchColor.ground)
         .navigationTitle(title)
+        .watchDismissOnSignOut()
         .task { await Task.yield(); focused = true }
     }
 }

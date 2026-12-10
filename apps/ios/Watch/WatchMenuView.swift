@@ -73,7 +73,7 @@ struct WatchHealthPage: View {
     var body: some View {
         WatchPage(
             hasLoaded: connection.snapshot != nil || attempted, isEmpty: connection.snapshot == nil,
-            isLoading: loading, failure: nil,
+            isLoading: loading, failure: connection.healthError,
             empty: .empty("No health data yet", message: "Open Jarvis on your iPhone to send today's numbers.",
                           icon: .heart),
             reload: { await load() },

@@ -250,6 +250,7 @@ struct WatchTaskDetailView: View {
     @State private var busy = false
     @State private var failure: String?
     @State private var needsRefresh = false
+    @State private var completion: (version: String, id: UUID)?
 
     var body: some View {
         ScrollView {
@@ -334,6 +335,7 @@ struct WatchTaskDetailView: View {
         .background(WatchColor.ground)
         .navigationTitle("Vault source")
         .navigationBarTitleDisplayMode(.inline)
+        .watchDismissOnSignOut()
     }
 
     private func refreshTask() async {
@@ -351,9 +353,12 @@ struct WatchTaskDetailView: View {
     private func complete() async {
         guard !busy, !needsRefresh, !task.done, connection.reachable else { return }
         busy = true; failure = nil; defer { busy = false }
+        // A retry of the same version carries the first attempt's request id.
+        let attempt = completion?.version == task.version ? completion!.id : UUID()
+        completion = (task.version, attempt)
         do {
             let reply = try await connection.request(.init(action: .completeWatchTask,
-                itemID: task.id, data: WatchCodec.encode(task), flag: true))
+                itemID: task.id, data: WatchCodec.encode(task), flag: true, id: attempt))
             if let detail = reply.taskError { throw detail }
             guard let data = reply.data,
                   let write = try? JSONDecoder().decode(VaultTaskWrite.self, from: data),
