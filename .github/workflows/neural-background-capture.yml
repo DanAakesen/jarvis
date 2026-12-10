@@ -272,6 +272,29 @@ jobs:
           for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
           kill -KILL "$GRAPH_REC" 2>/dev/null || true
           # --- End of the Notes Graph. ---
+          # --- iPhone Health in the new design (#2331): the six tabs and their states with made-up data, dark and
+          # light. Names start with health-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for tab in overview training steps sleep nutrition body; do
+              run --health-preview --health-tab=$tab
+              sleep 4; shot "health-$tab-$appearance"
+            done
+            run --health-preview --health-tab=body --health-span=week
+            sleep 4; shot "health-body-week-$appearance"
+            run --health-preview --health-tab=overview --health-state=sync
+            sleep 4; shot "health-sync-$appearance"
+            for state in loading offline stale; do
+              run --health-preview --health-tab=overview --health-state=$state
+              sleep 4; shot "health-overview-$state-$appearance"
+            done
+            for tab in training nutrition body; do
+              run --health-preview --health-tab=$tab --health-state=empty
+              sleep 4; shot "health-$tab-empty-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # --- End of iPhone Health. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures
