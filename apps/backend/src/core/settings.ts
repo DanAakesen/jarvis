@@ -5,7 +5,6 @@ import { defaultAwayModeState, presenceModes } from './away-mode.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
-import { builtInModeInstructions } from './presence-instructions.js';
 import {
   appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
   appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
@@ -135,7 +134,7 @@ export const defaultSettings: Settings = {
   jarvis: { model: defaultRoleModels.chat, reasoning: 'none' },
   personality: {
     responseStyle: 'concise',
-    modeInstructions: { ...builtInModeInstructions },
+    modeInstructions: { present: '', away: '', on_the_move: '' },
   },
   voice: {
     minimizeWindowsOnVoiceStart: false,
@@ -269,7 +268,8 @@ const settingKeys = {
 export const appearanceStoreKeys = Object.freeze(Object.values(settingKeys.appearance));
 export const settingsStoreKeys = Object.freeze(
   Object.values(settingKeys).flatMap((area) =>
-    Object.values(area).flatMap((key) => typeof key === 'string' ? [key] : Object.values(key))),
+    Object.values(area).flatMap((key) => typeof key === 'string' ? [key] : Object.values(key) as string[]))
+    .filter((key) => !key.startsWith('personality.modeInstructions.')),
 );
 
 function isOption(value: unknown, options: readonly string[]): value is string {
@@ -600,6 +600,7 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
   const visit = (properties: Record<string, FieldSchema>, prefix = '') => {
     for (const [key, schema] of Object.entries(properties)) {
       const path = prefix ? `${prefix}.${key}` : key;
+      if (path === 'personality.modeInstructions') continue;
       if (schema.properties) {
         visit(schema.properties, path);
         continue;
@@ -764,15 +765,10 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
     const values = stored[area];
     if (!values || typeof values !== 'object') continue;
     for (const key of Object.keys(settingKeys[area]) as (keyof Settings[typeof area])[]) {
+      if (area === 'personality' && key === 'modeInstructions') continue;
       const value = (values as Record<string, unknown>)[key];
       if (validSetting(area, key, value, catalogue)) {
-        if (area === 'personality' && key === 'modeInstructions') {
-          for (const [mode, instruction] of Object.entries(value as Settings['personality']['modeInstructions'])) {
-            if (instruction.trim()) merged.personality.modeInstructions[mode as keyof typeof builtInModeInstructions] = instruction;
-          }
-        } else {
-          (merged[area] as Record<string, unknown>)[key] = value;
-        }
+        (merged[area] as Record<string, unknown>)[key] = value;
       }
     }
   }
@@ -827,18 +823,6 @@ function parseStoredValues(
         const assignedModel = (area === 'jarvis' || area === 'codex' || area === 'copilot') && key === 'model' &&
           typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value);
         if (assignedModel || validSetting(area, key, value, catalogue)) (stored[area] ??= {})[key] = value;
-      } else {
-        const instructions: Record<string, string> = {};
-        for (const [mode, nestedStoreKey] of Object.entries(storeKey as Record<string, string>)) {
-          const persisted = values[nestedStoreKey];
-          if (persisted === undefined) continue;
-          let value: unknown;
-          try { value = JSON.parse(String(persisted)); } catch { continue; }
-          if (validInstruction(value)) instructions[mode] = value;
-        }
-        if (Object.keys(instructions).length > 0) {
-          (stored[area] ??= {})[key] = instructions;
-        }
       }
     }
   }
@@ -889,9 +873,8 @@ function flattenSettings(settings: SettingsPatch): { key: string; value: string 
       const value = values[key];
       if (value === undefined) continue;
       if (area === 'personality' && key === 'modeInstructions') {
-        for (const [mode, instruction] of Object.entries(value)) {
-          entries.push({ key: flattenedKey(area, key, mode), value: JSON.stringify(instruction) });
-        }
+        // Presence modes are retired: accept modeInstructions patches as a harmless no-op without writing SQL.
+        continue;
       } else if (area === 'roles') {
         for (const [roleField, roleValue] of Object.entries(value)) {
           entries.push({ key: flattenedKey(area, key as string, roleField), value: JSON.stringify(roleValue) });
@@ -993,7 +976,7 @@ export async function buildAgentSettingsPayload(
     identity: settings.identity,
     aboutMe: settings.aboutMe,
     identityContractVersion: identityContract.version,
-    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality, presence),
+    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality),
     memory: settings.memory,
     research: { timeoutSeconds: settings.research.timeoutSeconds },
     capabilityInstructions: capabilityInstructions(

@@ -155,7 +155,6 @@ import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createWatches } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
-import { defaultAwayModeState } from './core/away-mode.js';
 import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
@@ -365,13 +364,7 @@ try {
     const event = workerEvent(taskEvent, new Date());
     if (event) enqueueProactiveEvent(event);
   });
-  const awayModeStore = database
-    ? createAwayModeStore(database.pool, (state) => nowEventHub.publish({
-      type: 'mode_changed',
-      mode: state.mode,
-      away: state.mode !== 'present',
-    }))
-    : undefined;
+  const awayModeStore = database ? createAwayModeStore(database.pool) : undefined;
   const alertNotifier = createAlertNotifier(telemetry);
   const credentialStatusStore = database ? createCredentialStatusStore(database.pool, {
     alertNotifier,
@@ -678,7 +671,6 @@ try {
       },
       context: async () => buildPiContext(
         await readSettings(settingsStore, await modelCatalogue.read()),
-        await awayModeStore?.read() ?? defaultAwayModeState,
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
@@ -2059,7 +2051,7 @@ try {
       return result.count ? [result.context] : [];
     } } : {}),
     readOwnerContext: async () => settingsStore
-      ? buildPiOwnerContext(await readSettings(settingsStore), await awayModeStore?.read() ?? defaultAwayModeState)
+      ? buildPiOwnerContext(await readSettings(settingsStore))
       : '',
   };
   const priorityScorer = createFoundryPriorityScorer({

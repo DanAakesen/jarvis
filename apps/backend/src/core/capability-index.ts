@@ -49,9 +49,9 @@ const categories: readonly Category[] = [
     examples: ['watch_for', 'stop_watching_for'] },
   { label: 'Settings and system',
     matches: exact('get_settings', 'update_settings', 'get_status_summary', 'get_system_health', 'get_usage',
-      'set_presence_mode', 'set_away_mode', 'set_jarvis_model', 'manage_model_deployment', 'manage_foundry_agent', 'renew_credential',
+      'set_jarvis_model', 'manage_model_deployment', 'manage_foundry_agent', 'renew_credential',
       'read_backend_logs'),
-    examples: ['get_settings', 'set_presence_mode', 'get_system_health', 'get_usage'] },
+    examples: ['get_settings', 'get_system_health', 'get_usage'] },
   { label: 'Proactive findings and X', matches: prefix('proactive_'),
     examples: ['proactive_recent_items', 'proactive_x_watch', 'proactive_item_feedback'] },
 ];

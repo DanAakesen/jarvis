@@ -3,15 +3,10 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import {
   isNowSseEvent,
-  presenceStateSchema,
-  presenceUpdateSchema,
   type NowSseEvent,
-  type PresenceUpdate,
 } from '@jarvis/contracts';
 import type { EventHub } from './event-hub.js';
 import type { JarvisActivityHub } from './activity.js';
-import { defaultAwayModeState } from './away-mode.js';
-import { type PresenceMode } from './away-mode.js';
 import type { BrowserConfirmation } from './owner-interactions.js';
 import { postApprovalReply, type ApprovalOutcome } from './approval-reply.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
@@ -63,7 +58,6 @@ export type NowFeedStatusKind = 'pull_request_ready' | 'deployment_failed' | 'ap
 
 export type NowFeedUpdate =
   | { type: 'refresh' }
-  | { type: 'mode_changed'; mode: PresenceMode; away: boolean }
   | { type: 'settings_changed' }
   | { type: 'status'; kind: NowFeedStatusKind }
   | { type: 'food_estimate_result'; sessionId: string; sourceMessageId: string; summary: string }
@@ -101,51 +95,18 @@ export function sseHeaders(reply: FastifyReply): Record<string, string> {
 export function registerNowRoutes(app: FastifyInstance) {
   const isOwner = (request: FastifyRequest) =>
     request.principal?.objectId.toLowerCase() === app.ownerObjectId.toLowerCase();
-  app.get('/presence', async (request, reply) => {
-    if (!request.principal || request.principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
-      return reply.code(403).send({ error: 'Forbidden' });
-    }
-    if (!app.awayModeStore) return reply.code(503).send({ error: 'Presence mode unavailable' });
-    reply.header('Cache-Control', 'no-store');
-    return app.awayModeStore.read();
-  });
-
-  app.put<{ Body: PresenceUpdate }>('/presence', {
-    schema: {
-      body: presenceUpdateSchema,
-      response: { 200: presenceStateSchema },
-    },
-  }, async (request, reply) => {
-    if (!request.principal || request.principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
-      return reply.code(403).send({ error: 'Forbidden' });
-    }
-    if (!app.awayModeStore) return reply.code(503).send({ error: 'Presence mode unavailable' });
-    return app.awayModeStore.set(request.body.mode, request.body.source ?? 'manual');
-  });
-
-  app.post('/now/present', async (request, reply) => {
-    if (!request.principal || request.principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
-      return reply.code(403).send({ error: 'Forbidden' });
-    }
-    if (!app.awayModeStore) return reply.code(503).send({ error: 'Away mode unavailable' });
-    const state = await app.awayModeStore.markPresent();
-    return { away: state.mode !== 'present' };
-  });
 
   app.get('/now', async (_request, reply) => {
     if (!app.nowFeedStore) return reply.code(503).send({ error: 'Now feed unavailable' });
     reply.header('Cache-Control', 'no-store');
-    const [feed, awayMode] = await Promise.all([
-      app.nowFeedStore.read(),
-      app.awayModeStore?.read() ?? Promise.resolve(defaultAwayModeState),
-    ]);
+    const feed = await app.nowFeedStore.read();
     const confirmations = [
       ...app.ownerInteractions?.pendingBrowserConfirmations() ?? [],
       ...app.pendingGoogleActions?.pendingBrowserConfirmations() ?? [],
     ];
     return sendBounded(reply, {
       ...feed,
-      awayMode: awayMode.mode !== 'present',
+      awayMode: false,
       confirmations,
     });
   });
@@ -288,11 +249,9 @@ export function registerNowRoutes(app: FastifyInstance) {
     unsubscribe = app.nowEventHub.subscribe((event) => {
       if (closed) return;
       if (event.type === 'settings_changed') return;
-      const frame: NowSseEvent = event.type === 'mode_changed'
-        ? { event: 'mode', data: {} }
-        : event.type === 'board'
-          ? { event: 'board', data: { projectId: event.projectId, version: event.version } }
-          : { event: 'now', data: {} };
+      const frame: NowSseEvent = event.type === 'board'
+        ? { event: 'board', data: { projectId: event.projectId, version: event.version } }
+        : { event: 'now', data: {} };
       if (!writeSseEvent(response, frame)) end();
     });
     unsubscribeActivity = app.jarvisActivityHub.subscribe((event) => {

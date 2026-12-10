@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { readSettings, validateSettingsPatch } from './settings.js';
+import { defaultSettings, flattenSettings, readSettings, settingsFieldsForCatalogue, settingsStoreKeys, validateSettingsPatch } from './settings.js';
+import { fallbackModelCatalogue } from './model-catalog.js';
 import { applySettingsPatch, updateProfileTool } from './settings-tools.js';
 import type { FastifyRequest } from 'fastify';
 import { isWakeTool } from './tool-registry.js';
@@ -38,22 +39,32 @@ describe('shared profile settings', () => {
     expect(isWakeTool('vault_write')).toBe(false);
   });
 
-  it('keeps response length and mode instructions but rejects retired tone and Style fields', async () => {
+  it('keeps response length and treats retired modeInstructions as an empty compatibility no-op while rejecting tone and Style', async () => {
     expect(validateSettingsPatch({ personality: { responseStyle: 'balanced' } })).toEqual({
       personality: { responseStyle: 'balanced' },
     });
+    expect(validateSettingsPatch({ personality: { modeInstructions: { away: 'Keep brief' } } })).toEqual({
+      personality: { modeInstructions: { away: 'Keep brief' } },
+    });
+    expect(flattenSettings({ personality: { modeInstructions: { present: 'Hi', away: 'Keep brief', on_the_move: 'Drive' } } })).toEqual([]);
+    expect(settingsStoreKeys.some((key) => key.startsWith('personality.modeInstructions.'))).toBe(false);
+    expect(settingsFieldsForCatalogue(fallbackModelCatalogue(), defaultSettings)
+      .some((field) => field.path.startsWith('personality.modeInstructions'))).toBe(false);
     expect(validateSettingsPatch({ personality: { tone: 'warm' } })).toBeNull();
     expect(validateSettingsPatch({ personality: { customInstructions: 'Old Style notes' } })).toBeNull();
     const settings = await readSettings({
       read: async () => ({
         'personality.tone': JSON.stringify('playful'),
         'personality.custom_instructions': JSON.stringify('Old Style notes'),
+        'personality.modeInstructions.present': JSON.stringify('Stored present text'),
+        'personality.modeInstructions.away': JSON.stringify('Stored away text'),
+        'personality.modeInstructions.on_the_move': JSON.stringify('Stored driving text'),
       }),
       write: async () => {},
     });
     expect(settings.personality).toEqual({
       responseStyle: 'concise',
-      modeInstructions: expect.any(Object),
+      modeInstructions: { present: '', away: '', on_the_move: '' },
     });
   });
 });

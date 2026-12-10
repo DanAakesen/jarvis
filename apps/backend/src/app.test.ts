@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type BuildAppOptions } from './app.js';
 import { loadConfig } from './config.js';
 import type { ConversationStore } from './core/conversation-store.js';
+import { coreModule } from './core/index.js';
 import { createRecipeModule } from './core/recipe-management.js';
+import { flattenSettings } from './core/settings.js';
+import { createAwayModeStore } from './database/away-mode-store.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
 import { createSystemStatusReader } from './system-status.js';
@@ -419,5 +422,68 @@ describe('Fastify backend', () => {
 
     expect((await app.inject({ method: 'DELETE', url: '/recipes/not-a-valid-id', headers })).statusCode).toBe(400);
     expect((await app.inject({ method: 'GET', url: '/routines' })).statusCode).toBe(401);
+  });
+  it('retires presence tools and routes while keeping fixed-present reads, awayMode false, and no-op modeInstructions', async () => {
+    const toolNames = coreModule.tools.map((tool) => tool.name);
+    expect(toolNames).not.toContain('set_presence_mode');
+    expect(toolNames).not.toContain('set_away_mode');
+
+    // Unconnected pool proves read() never queries, deletes, or rewrites dbo.settings.
+    const pool = new sql.ConnectionPool({ server: 'fixture.invalid', database: 'fixture' });
+    const awayModeStore = createAwayModeStore(pool);
+    expect(await awayModeStore.read()).toEqual({ mode: 'present', source: 'manual', changedAt: null });
+
+    const writtenEntries: { key: string; value: string }[] = [];
+    const stored: Record<string, string> = {
+      'personality.modeInstructions.away': JSON.stringify('Existing stored away instruction'),
+    };
+    const { app } = fixture({
+      modules: [coreModule],
+      awayModeStore,
+      nowFeedStore: {
+        read: async () => ({ running: [], items: [], updatedAt: '2026-10-15T12:00:00.000Z' }),
+        dismiss: async () => false,
+      },
+      settingsStore: {
+        read: async () => stored,
+        write: async (patch) => {
+          writtenEntries.push(...flattenSettings(patch));
+        },
+      },
+    });
+    const headers = { authorization: 'Bearer a.b.c' };
+
+    for (const request of [
+      { method: 'GET' as const, url: '/presence' },
+      { method: 'PUT' as const, url: '/presence', payload: { mode: 'away' } },
+      { method: 'POST' as const, url: '/now/present' },
+    ]) {
+      const authed = await app.inject({ ...request, headers });
+      expect(authed.statusCode).toBe(404);
+      expect(authed.json()).toEqual({ error: 'Not found' });
+      expect((await app.inject(request)).statusCode).toBe(401);
+    }
+
+    const nowResponse = await app.inject({ method: 'GET', url: '/now', headers });
+    expect(nowResponse.statusCode).toBe(200);
+    expect(nowResponse.json().awayMode).toBe(false);
+
+    const settingsGet = await app.inject({ method: 'GET', url: '/settings', headers });
+    expect(settingsGet.statusCode).toBe(200);
+    expect(settingsGet.json().settings.personality.modeInstructions).toEqual({
+      present: '', away: '', on_the_move: '',
+    });
+
+    const settingsPatch = await app.inject({
+      method: 'PATCH',
+      url: '/settings',
+      headers,
+      payload: { settings: { personality: { modeInstructions: { away: 'Be extra brief' } } } },
+    });
+    expect(settingsPatch.statusCode).toBe(200);
+    expect(writtenEntries).toEqual([]);
+    expect(settingsPatch.json().settings.personality.modeInstructions).toEqual({
+      present: '', away: '', on_the_move: '',
+    });
   });
 });
