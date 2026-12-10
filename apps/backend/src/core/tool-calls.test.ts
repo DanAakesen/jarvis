@@ -32,6 +32,22 @@ describe('the confirmation of a failed or refused tool call', () => {
       .toBe('Apple Maps found no matches within 10 km.');
   });
 
+  it('names which browser was used in plain words for browser_do and browser_do_shared', () => {
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'completed',
+      browser: 'shared app tab',
+      observed: { title: 'Docs', url: 'https://example.org', elements: [] },
+    })).toBe('Observed the shared app tab.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'completed',
+      browser: 'shared app tab',
+    })).toBe('Completed the browser task in the shared app tab.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'completed',
+      browser: 'Chrome',
+    })).toBe('Completed the browser task in Chrome.');
+  });
+
   it('is unchanged for a successful call', () => {
     expect(confirmToolCall('weather', 'ok', {})).toBe('Done: weather succeeded.');
   });

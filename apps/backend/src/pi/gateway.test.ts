@@ -505,6 +505,25 @@ describe('PI gateway', () => {
         .toEqual([['voice', true, false], ['chat', false, false]]);
       expect(JSON.stringify(turnLogs)).not.toContain(description);
     });
+
+    it('adds a shared-tab hint on typed Windows browser turns and omits it when no tab is shared', async () => {
+      const { gateway, calls } = setup([reply, reply]);
+      const signal = new AbortController().signal;
+      for await (const chunk of gateway.stream({
+        messageId: '61', sessionId: '7', text: 'Can you see the browser window?', windowsSurface: 'browser', windowsTabShared: true,
+      }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({
+        messageId: '62', sessionId: '7', text: 'Open the browser', windowsSurface: 'browser',
+      }, '', signal)) void chunk;
+
+      const texts = turnTexts(calls);
+      expect(texts).toHaveLength(2);
+      expect(texts[0]).toContain('The owner shared the originating Windows browser tab for this turn.');
+      expect(texts[0]).toContain('browser_do_shared');
+      expect(texts[0]).not.toContain('only shows pages for Dan to read');
+      expect(texts[1]).not.toContain('The owner shared the originating Windows browser tab for this turn.');
+      expect(texts[1]).toContain('only shows pages for Dan to read');
+    });
   });
 
   it('reports honest errors for a missing agent, rate limiting and a broken stream, with no fallback', async () => {

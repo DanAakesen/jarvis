@@ -168,6 +168,16 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
     if (tool === 'search_web' && (result as { status?: unknown } | null)?.status === 'unavailable') {
       return 'Web search is unavailable right now. Nothing was looked up.';
     }
+    if (tool === 'browser_do' || tool === 'browser_do_shared') {
+      const browser = (result as { browser?: unknown; observed?: unknown } | null)?.browser;
+      const observed = (result as { observed?: unknown } | null)?.observed;
+      if (browser === 'shared app tab' || browser === 'Jarvis app panel tab' || browser === 'Chrome') {
+        const target = browser === 'Chrome' ? 'Chrome' : `the ${browser}`;
+        return observed !== undefined
+          ? `Observed ${target}.`
+          : `Completed the browser task in ${target}.`;
+      }
+    }
     return `Done: ${tool} succeeded.`;
   }
   if (outcome === 'refused') {

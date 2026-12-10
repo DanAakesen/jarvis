@@ -55,11 +55,16 @@ export function sharedVoiceTab(origin: WindowsTurnOrigin | undefined) {
   return { screenDescription: 'The owner shared the originating Windows browser tab.',
     windowsTab: { id: origin.tabId, grant: origin.grant } };
 }
-export function windowsPresentation(surface: WindowsSurface): string {
+export function windowsPresentation(surface: WindowsSurface, tabShared = false): string {
+  const sharedBrowser = surface === 'browser' && tabShared;
   const location = surface === 'widget' ? 'compact Windows widget' :
     surface === 'browser' ? 'Windows desktop Chat with an embedded browser tab selected' : 'Windows desktop';
+  const browserGuidance = sharedBrowser
+    ? 'The focused browser tab in the Jarvis app panel is explicitly shared with this turn: "the browser", "the browser window", "this page" and "what I’m looking at" mean that shared app tab, not Dan’s Chrome. Use browser_do_shared for it (set mode to "observe" for look-only questions like seeing, reading or summarising the page, or leave mode as "act" to interact with it); do not use pc_browser_tabs or Chrome for that page. ' +
+      'Use Dan’s own Chrome (pc_open or browser_do with surface "chrome") only when Dan specifically asks for Chrome or a site needing his sign-ins, and pc_ tools for other PC apps, files, media and windows. Keep the originating tab even if focus changes.'
+    : 'I can use this PC from here: pc_open and browser_do open and work on sites in Dan’s own Chrome (his sign-ins), and the pc_ tools open apps, files, media and windows. "Open the browser", "go to" and "open" mean Chrome: act, do not say a control is missing. ' +
+      'The app’s own panel only shows pages for Dan to read (browser_do with surface "panel") and my generated views; it has a separate session without his sign-ins. Keep the originating tab even if focus changes.';
   return '[Current surface: ' + location + '. The owner has one ongoing Chat. Present results on this Windows client. ' +
     (surface === 'widget' ? 'Keep the reply concise; use desktop Chat for a larger visual. ' : 'Use the right Chat pane for visual results. ') +
-    'I can use this PC from here: pc_open and browser_do open and work on sites in Dan’s own Chrome (his sign-ins), and the pc_ tools open apps, files, media and windows. "Open the browser", "go to" and "open" mean Chrome: act, do not say a control is missing. ' +
-    'The app’s own panel only shows pages for Dan to read (browser_do with surface "panel") and my generated views; it has a separate session without his sign-ins. Keep the originating tab even if focus changes.]';
+    browserGuidance + ']';
 }

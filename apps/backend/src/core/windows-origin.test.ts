@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsOriginForMessage, windowsPresentation, windowsTurn } from './windows-origin.js';
 
 function setup() {
   const broker = new WorkspaceCommandBroker();
@@ -79,5 +79,19 @@ describe('Windows turn routing', () => {
       expect(windowsOriginForMessage('other', id)).toBeUndefined();
     } finally { releaseWindowsTurn(id); }
     expect(windowsOriginForMessage('owner', id)).toBeUndefined();
+  });
+
+  it('steers a shared browser tab to browser_do_shared and preserves Chrome defaults without a share', () => {
+    const shared = windowsPresentation('browser', true);
+    expect(shared).toContain('explicitly shared with this turn');
+    expect(shared).toContain('browser_do_shared');
+    expect(shared).toContain('mode to "observe"');
+    expect(shared).toContain('do not use pc_browser_tabs or Chrome for that page');
+    expect(shared).not.toContain('only shows pages for Dan to read');
+
+    const unshared = windowsPresentation('browser', false);
+    expect(unshared).toContain('Dan’s own Chrome');
+    expect(unshared).toContain('only shows pages for Dan to read');
+    expect(windowsPresentation('desktop', true)).toContain('only shows pages for Dan to read');
   });
 });
