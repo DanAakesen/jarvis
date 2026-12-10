@@ -75,9 +75,7 @@ import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
-import { createJevRecipePlanner } from './core/task-recipes.js';
 import { createRecipeModule } from './core/recipe-management.js';
-import { createRecipeStore } from './database/recipe-store.js';
 import { SandboxHeartbeat } from './factory/heartbeat.js';
 import { TaskDispatcher } from './factory/dispatcher.js';
 import { runCodexRenewalOnce, startHealthCodexRenewalJob } from './credentials/codex-renewal.js';
@@ -535,10 +533,6 @@ try {
   const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
   const decisionsAvailable = Boolean(jevSecretClient || (credential && decisionHosts.length > 0));
   const pcActPlanner = decisionsAvailable ? createJevPcActPlanner(decisions.resolve, decisions.fetch) : undefined;
-  const recipeStore = database ? createRecipeStore(database.pool) : undefined;
-  const recipes = recipeStore && decisionsAvailable
-    ? { store: recipeStore, planner: createJevRecipePlanner(decisions.resolve, decisions.fetch) }
-    : undefined;
   const browserAgent = decisionsAvailable && config.foundryProjectEndpoint && credential
     ? createBrowserAgent(
       createJevBrowserPlanner(decisions.resolve, decisions.fetch),
@@ -547,7 +541,6 @@ try {
         if (!token) throw new Error('Foundry browser identity unavailable');
         return token.token;
       }),
-      { ...(recipes ? { recipes } : {}) },
     )
     : undefined;
   let webhookSecret: string | undefined;
@@ -1140,7 +1133,6 @@ try {
     ...(screenVisionModel ? { pcActVisionModel: screenVisionModel } : {}),
     ...(pcActPlanner ? {
       pcActPlanner,
-      ...(recipes ? { recipes } : {}),
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
     } : {}),
     ...(pcStatusStore ? {
@@ -1390,7 +1382,7 @@ try {
     conversation: createConversationModule(frameStore),
     factory: factoryModule,
     sleep: createSleepModule(containerAppScaler),
-    recipes: createRecipeModule(recipeStore),
+    recipes: createRecipeModule(),
     vault: vaultModule,
     inbox: inboxModule,
     pi: piModule,

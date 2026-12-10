@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 177 |
-| Visible to chat and voice | 160 |
+| Registered tools | 175 |
+| Visible to chat and voice | 158 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
-| Static contract ok | 177 |
-| Discoverable, top 3 | 168 |
+| Static contract ok | 175 |
+| Discoverable, top 3 | 166 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 166 |
+| Callable: ok | 164 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -78,8 +78,8 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `azure_storage_queue_receive` | pi | chat and voice | action | ok | "receive messages from the Jarvis storage queue" (en, #1) | ok | 73 |  |
 | `azure_storage_queue_send` | pi | chat and voice | action | ok | "send a message to the Jarvis storage queue" (en, #1) | ok | 60 |  |
 | `backend_sleep` | core | chat and voice | unclassified | ok | "put the Jarvis backend to sleep" (en, #1) | ok (2 calls) | 37 |  |
-| `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #2) | ok (3 calls) | 90 |  |
-| `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 62 |  |
+| `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #1) | ok (3 calls) | 90 |  |
+| `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 76 |  |
 | `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 239 |  |
 | `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
 | `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 304 |  |
@@ -168,7 +168,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
 | `pc_active_window` | pc | chat and voice | unclassified | ok | "what is the active window on my pc" (en, #1) | ok | 16 |  |
 | `pc_browser_act` | pc | chat and voice | action | ok | "click the search button in chrome" (en, #1) | ok (8 calls) | 281 |  |
-| `pc_browser_snapshot` | pc | chat and voice | unclassified | ok | "Take a fresh snapshot of visible actionable controls in one listed Ch…" (derived, #1) | ok (2 calls) | 35 |  |
+| `pc_browser_snapshot` | pc | chat and voice | unclassified | ok | "Take a fresh snapshot of visible actionable controls in one listed ex…" (derived, #1) | ok (2 calls) | 35 |  |
 | `pc_browser_tabs` | pc | chat and voice | unclassified | ok | "which tabs do I have open in chrome" (en, #1) | ok (2 calls) | 29 |  |
 | `pc_clipboard_read` | pc | chat and voice | unclassified | ok | "read what is on my clipboard" (en, #1) | ok | 16 |  |
 | `pc_clipboard_write` | pc | chat and voice | action | ok | "Write the exact text Dan provides in the current message to the Windo…" (derived, #1) | ok (2 calls) | 31 |  |
@@ -217,8 +217,6 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
-| `task_recipes` | core | chat and voice | unclassified | ok | "Routines contain no entered text" (derived, #2) | ok (3 calls) | 69 |  |
-| `task_routines` | core | chat and voice | unclassified | ok | "delete my routine" (en, #1) | ok (3 calls) | 69 |  |
 | `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
 | `update_profile` | core | chat and voice | action | ok | "Update Jarvis Soul and/or Dan About me during an interactive Dan turn" (derived, #1) | ok (2 calls) | 67 |  |
 | `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 270 |  |

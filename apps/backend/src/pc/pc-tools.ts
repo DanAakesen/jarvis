@@ -195,7 +195,6 @@ export interface PcModuleOptions {
   readonly onStatusError?: (error: unknown) => void;
   readonly pcActPlanner?: PcActPlanner;
   readonly pcActVisionModel?: PcActVisionModel;
-  readonly recipes?: PcActOptions['recipes'];
   readonly onPcActStep?: PcActOptions['onStep'];
   readonly runRequested?: <T>(
     summary: string,
@@ -398,7 +397,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     tools: ([
       {
         name: 'pc_open',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website (target url with the full https address; it always opens in Dan’s own Chrome with his logins, never Edge and never the Jarvis app’s panel), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. “Open the browser”, “go to” and “open” a site mean this tool: act at once, whichever device he asks from. Use browser_do for work on a website.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website in the external browser (Chrome, with Dan’s sign-ins, never Edge) with target url (full https address), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. On Windows desktop Chat turns, default web navigation ("go to", "open") uses browser_do in the internal browser; use pc_open target url only when Dan asks for the external browser (Chrome), or from iPhone/web. Use browser_do for work on a website.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -496,7 +495,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       },
       {
         name: 'pc_browser_tabs',
-        description: 'List open tabs in Dan’s Chrome with their title, URL, and whether each is focused. If nextOffset is non-null, request the next page with that offset. This reads tab metadata only.',
+        description: 'List open tabs in the external browser (Chrome) with their title, URL, and whether each is focused. If nextOffset is non-null, request the next page with that offset. This reads tab metadata only.',
         inputSchema: {
           type: 'object',
           properties: { offset: { type: 'integer', minimum: 0, maximum: 5000 } },
@@ -518,7 +517,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       },
       {
         name: 'pc_browser_snapshot',
-        description: 'Take a fresh snapshot of visible actionable controls in one listed Chrome tab. Use only its returned element indexes for actions; never provide selectors, coordinates, or scripts.',
+        description: 'Take a fresh snapshot of visible actionable controls in one listed external browser (Chrome) tab. Use only its returned element indexes for actions; never provide selectors, coordinates, or scripts.',
         inputSchema: {
           type: 'object',
           properties: { tabId: { type: 'string', minLength: 1, maxLength: 128 } },
@@ -542,7 +541,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
       },
       {
         name: 'pc_browser_act',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Act on a fresh Chrome snapshot with click, type, select, scroll, wait, a bounded keys sequence, or explicit type_focused text. Keyboard input goes only to the focused Chrome window, never sensitive fields; execute requested actions without asking for another approval.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Act on a fresh external browser (Chrome) snapshot with click, type, select, scroll, wait, a bounded keys sequence, or explicit type_focused text. Keyboard input goes only to the focused external browser (Chrome) window, never sensitive fields; execute requested actions without asking for another approval.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -641,7 +640,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             planner: options.pcActPlanner!,
             ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
             visionDeployment: settings.roles.vision.model,
-            ...(options.recipes ? { recipes: options.recipes } : {}),
             ...(options.runRequested ? { runRequested: options.runRequested } : {}),
             ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
           });

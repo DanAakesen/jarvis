@@ -46,7 +46,7 @@ struct JarvisApp: App {
     @ViewBuilder
     private var appRoot: some View {
         let root = Group {
-            #if targetEnvironment(simulator)
+            #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") {
                 VoiceActivityScreenshotView()
             } else {

@@ -39,10 +39,21 @@ struct ContentView: View {
     private let activityScreenshotState: String?
     private let sessionEpoch: Int
     private let openedURL: JarvisOpenedURL?
+    private let openedNotification: JarvisOpenedNotification?
     @State private var appliedSessionEpoch: Int
 
     private var language: JarvisAppLanguage {
         .default
+    }
+
+    /// Launch arguments that switch on fixtures and capture states. Only a Debug simulator build reads them; Release
+    /// and device builds see none, so no argument can fake data, open a screen or skip the lock there.
+    static var launchArguments: [String] {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments
+#else
+        []
+#endif
     }
 
     /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
@@ -50,13 +61,15 @@ struct ContentView: View {
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
         onColdStartData: (@MainActor () -> Void)? = nil,
-        openedURL: JarvisOpenedURL? = nil
+        openedURL: JarvisOpenedURL? = nil,
+        openedNotification: JarvisOpenedNotification? = nil
     ) {
         self.sessionEpoch = sessionEpoch
         self.openedURL = openedURL
+        self.openedNotification = openedNotification
         self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = ContentView.launchArguments
 #if targetEnvironment(simulator)
         let navigationFixtureMode = arguments.contains("--ui-test-navigation")
         let calendarChangeFixture = arguments.contains("--screenshot-calendar-change-fixture")
@@ -205,23 +218,18 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
-        .onAppear {
-            openProactiveNotificationIfNeeded()
-            openReplyNotificationIfNeeded()
-        }
         .task {
             guard let onColdStartData else { return }
             if !fixtureMode { await todayModel.refresh(force: true) }
             await onColdStartData()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
-            openProactiveNotificationIfNeeded()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
-            openReplyNotificationIfNeeded()
-        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
+        }
+        .onChange(of: openedNotification) { _, opened in
+            // The gate passes a tapped notification on only once the app is unlocked, and only once.
+            guard let target = opened?.target else { return }
+            openNotification(target)
         }
         .onChange(of: openedURL) { _, opened in
             // The gate passes a widget, control or activity link on only once the app is unlocked.
@@ -252,8 +260,8 @@ struct ContentView: View {
                                 fixtureMode: fixtureMode,
                                 initialActivitySheet: activityScreenshotState != nil
                                     ? .activity
-                                    : (fixtureMode && ProcessInfo.processInfo.arguments.contains("--screenshot-notifications-open")
-                                        || fixtureMode && ProcessInfo.processInfo.arguments.contains("--screenshot-screen=notifications")
+                                    : (fixtureMode && ContentView.launchArguments.contains("--screenshot-notifications-open")
+                                        || fixtureMode && ContentView.launchArguments.contains("--screenshot-screen=notifications")
                                         ? .activity : nil),
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
@@ -284,8 +292,6 @@ struct ContentView: View {
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
-                        openProactiveNotificationIfNeeded()
-                        openReplyNotificationIfNeeded()
                         if navigation.currentDestination == .voice {
                             workspaceRuntime.beginVoiceVisuals()
                             await voiceModel.start()
@@ -293,10 +299,10 @@ struct ContentView: View {
                     }
                     guard !Task.isCancelled else { return }
 #if DEBUG && targetEnvironment(simulator)
-                    if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-panel") {
+                    if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
                     }
-                    if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-search=") }) {
+                    if let argument = ContentView.launchArguments.first(where: { $0.hasPrefix("--screenshot-search=") }) {
                         shell.presentSearch()
                         shell.query = String(argument.dropFirst("--screenshot-search=".count))
                     }
@@ -609,46 +615,44 @@ struct ContentView: View {
         )
     }
 
-    private func openProactiveNotificationIfNeeded() {
-        guard let id = UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey),
-              UUID(uuidString: id) != nil, openingProactiveItemID == nil else { return }
+    private func openNotification(_ notification: JarvisNotificationTarget) {
+        switch notification {
+        case .proactive(let itemID):
+            openProactiveNotification(itemID: itemID)
+        case .reply(let replyTarget):
+            openingProactiveItemID = nil
+            openingReplyTarget = replyTarget
+            replyOpenRevision += 1
+            navigate(to: .chat)
+        }
+    }
+
+    /// Runs once per released tap. A newer tap that arrives while this one loads supersedes it.
+    private func openProactiveNotification(itemID id: String) {
         openingProactiveItemID = id
         proactiveOpenError = nil
         let epoch = sessionEpoch
         Task { @MainActor in
-            defer {
-                openingProactiveItemID = nil
-                // A different notification may have arrived while this one loaded.
-                if let pending = UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey),
-                   pending != id { openProactiveNotificationIfNeeded() }
-            }
             do {
                 guard let proactiveClient else { throw JarvisInsightsError.invalidRequest }
                 try await proactiveClient.openConversation(id: id)
-                guard !Task.isCancelled, epoch == appliedSessionEpoch else { return }
-                if UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) == id {
-                    UserDefaults.standard.removeObject(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey)
-                }
+                guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
+                openingProactiveItemID = nil
                 proactiveOpenError = nil
                 navigate(to: .chat)
+                // A tapped finding counts as seen once the gate has released it and Chat has its context. A failure
+                // here is silent and never blocks Chat.
+                _ = try? await proactiveClient.apply(.seen, to: id)
             } catch {
-                guard !Task.isCancelled, epoch == appliedSessionEpoch else { return }
+                guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
+                openingProactiveItemID = nil
                 navigate(to: .chat)
                 proactiveOpenError = "Chat is open, but Jarvis has not loaded this notification's context. Open the notification again to retry."
             }
         }
     }
 
-    private func openReplyNotificationIfNeeded() {
-        guard let target = JarvisReplyNotificationTarget.pending() else { return }
-        openingReplyTarget = target
-        replyOpenRevision += 1
-        navigate(to: .chat)
-    }
-
     private func replyTargetOpened() {
-        guard let target = openingReplyTarget else { return }
-        target.clear()
         openingReplyTarget = nil
     }
 
@@ -671,7 +675,7 @@ struct ContentView: View {
         workspaceRuntime.beginVoiceVisuals()
         workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
         workspaceRuntime.presentFixture(viewId: "fixture-html", view: htmlView, artifact: htmlArtifact)
-        if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-chart") {
+        if ContentView.launchArguments.contains("--screenshot-voice-chart") {
             workspaceRuntime.selectVoiceVisual("fixture-chart")
         }
     }
@@ -712,7 +716,7 @@ struct ContentView: View {
         }
     }
 
-    static func initialNavigation(arguments: [String] = ProcessInfo.processInfo.arguments) -> JarvisNavigationState {
+    static func initialNavigation(arguments: [String] = ContentView.launchArguments) -> JarvisNavigationState {
         var state = JarvisNavigationState()
 #if targetEnvironment(simulator)
         let navigationFixture = arguments.contains("--ui-test-navigation")
@@ -817,19 +821,16 @@ struct ContentView: View {
         } else if !fixtureMode {
             dependencies.steps = JarvisHealthKitStepsSource(calendar: JarvisHealthSyncWindow.calendar)
             dependencies.dailyActivity = JarvisHealthKitActivitySource()
-            if let notes {
+            if let health {
                 let local = JarvisCombinedGymLogStore(
-                    primary: JarvisCombinedGymLogStore(
-                        primary: JarvisVaultGymLogStore(client: notes),
-                        others: health.map { [JarvisManualWorkoutSource(client: $0)] } ?? []
-                    ),
+                    primary: JarvisManualWorkoutSource(client: health),
                     others: [JarvisHealthKitWorkoutSource()]
                 )
                 dependencies.gym = JarvisCombinedGymLogStore(
-                    primary: local, others: health.map { [JarvisSyncedWorkoutSource(client: $0)] } ?? []
+                    primary: local, others: [JarvisSyncedWorkoutSource(client: health)]
                 )
-                dependencies.calendar = notes.calendarSource
             }
+            if let notes { dependencies.calendar = notes.calendarSource }
         }
         return dependencies
     }

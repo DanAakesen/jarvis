@@ -1,5 +1,5 @@
 /**
- * One place that decides where "decisions" (reflex classification, browser steps, recipes and PC
+ * One place that decides where "decisions" (reflex classification, browser steps and PC
  * actions) are scored. Jev (Typesafe) and Microsoft-Decision-1 (Foundry) accept the same request
  * (`model`, `state`, typed `questions`) and return `answers`, so a call site only needs a target:
  * an endpoint, the `model` value and a bearer token.

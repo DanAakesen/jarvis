@@ -17,8 +17,8 @@ import {
   attachmentIds, attachmentVisionFake, createAttachmentsFake, createAwayModeFake, createBackgroundJobFake, createCodexRenewalFake,
   createContainerAppScalerFake, createConversationSummaryFake, createCredentialStatusFake, createLogAnalyticsFetch, createModelCatalogueFake,
   createModelDeploymentFake, createNotesFolderOrderFake, createNowFeedFake, createOwnerInteractionsFake, createPhoneSessionFake,
-  createRecipeFake, createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
-  createWorkspaceTabFake, installConversationSearch, routineIds, seededJobIds, startRunningJobs, systemSmokeProbesFake, tabWindows,
+  createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
+  createWorkspaceTabFake, installConversationSearch, seededJobIds, startRunningJobs, systemSmokeProbesFake, tabWindows,
 } from './core-stubs.testkit.js';
 
 const logsAppName = 'ca-jarvis-backend-test';
@@ -42,8 +42,8 @@ const expectList = (result: unknown, key: string) => {
 };
 
 /**
- * Settings, status, jobs, usage, workspace commands, theme, presence, conversation search and attachments, routines and the
- * backend log reader and sleep switch, plus the route-only phone status, GitHub webhook and folder order modules.
+ * Settings, status, jobs, usage, workspace commands, theme, presence, conversation search and attachments, and the
+ * backend log reader and sleep switch, plus the route-only recipes compatibility, phone status, GitHub webhook and folder order modules.
  * Every store is in memory; Dan's browser tab is a fake tab that acknowledges every workspace command.
  */
 export const coreGroup: GroupFactory = (context) => {
@@ -235,16 +235,6 @@ export const coreGroup: GroupFactory = (context) => {
         },
       },
     ],
-    task_routines: [
-      { label: 'list the routines', arguments: { action: 'list' }, check: (result) => expectList(result, 'routines') },
-      { label: 'rename a routine', arguments: { action: 'rename', id: routineIds.pcRename, name: 'Morning mix' }, check: (result) => expectFields(result, { updated: true }) },
-      { label: 'delete a routine', arguments: { action: 'delete', id: routineIds.pcDelete }, check: (result) => expectFields(result, { deleted: true }) },
-    ],
-    task_recipes: [
-      { label: 'list the routines under the legacy name', arguments: { action: 'list' }, check: (result) => expectList(result, 'recipes') },
-      { label: 'rename a routine', arguments: { action: 'update', id: routineIds.legacyRename, name: 'Weather today' }, check: (result) => expectFields(result, { updated: true }) },
-      { label: 'delete a routine', arguments: { action: 'delete', id: routineIds.legacyDelete }, check: (result) => expectFields(result, { deleted: true }) },
-    ],
     read_backend_logs: [
       { label: 'the last 15 minutes', arguments: {}, check: (result) => expectFields(result, { status: 'ok', trust: 'untrusted_evidence' }) },
       { label: 'a window of one hour with a limit', arguments: { start: isoSecondsAgo(2 * 3_600), end: isoSecondsAgo(3_600), limit: 10 }, check: (result) => expectFields(result, { status: 'ok' }) },
@@ -258,7 +248,7 @@ export const coreGroup: GroupFactory = (context) => {
       core,
       conversation,
       createSleepModule(scaler),
-      createRecipeModule(createRecipeFake()),
+      createRecipeModule(),
       createBackendLogsModule({
         config: logsConfig,
         getToken: async () => 'conformance-log-analytics-token',
