@@ -18,6 +18,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · iPhone Voice is rebuilt on the native orb ([#2309](https://github.com/DanAakesen/jarvis/issues/2309))
+
+The iPhone Voice screen follows `ScreenVoicePhone`, `ScreenVoicePhoneStates` and `ScreenPhoneChatToVoice` and draws `JarvisFilamentOrb`; the old lattice orb is gone from this screen. The Voice state maps to the orb state in `VoiceOrbPresentation` (JarvisCore, tested): connecting, listening, thinking, speaking, reconnecting and failed map to the same-named orb state, a running tool to `acting`, ended or a covered screen to `off`. The microphone level feeds the orb while listening and the playback level while speaking; mute stops the orb following the microphone. The Voice socket sends no tool signal yet, so Acting shows only in fixtures. The orb is 320 pt with captions on, 340 pt with captions off and no window, and 216 pt with captions off behind a window (dimmed and blurred behind a window with captions on). It grows out of the Voice button in Chat and holds still while covered.
+
 ### 2026-12-09 · The iPhone app moves to the approved design
 
 The iPhone shared layer follows the `jarvis-design` skill ([#2287](https://github.com/DanAakesen/jarvis/issues/2287), part of [#2286](https://github.com/DanAakesen/jarvis/issues/2286)).
