@@ -506,8 +506,8 @@ describe('PI gateway', () => {
       expect(JSON.stringify(turnLogs)).not.toContain(description);
     });
 
-    it('adds a shared-tab hint on typed Windows browser turns and omits it when no tab is shared', async () => {
-      const { gateway, calls } = setup([reply, reply]);
+    it('adds a shared-tab hint on typed Windows browser turns, omits it when unshared, and leaves Voice unchanged', async () => {
+      const { gateway, calls } = setup([reply, reply, reply]);
       const signal = new AbortController().signal;
       for await (const chunk of gateway.stream({
         messageId: '61', sessionId: '7', text: 'Can you see the browser window?', windowsSurface: 'browser', windowsTabShared: true,
@@ -515,14 +515,20 @@ describe('PI gateway', () => {
       for await (const chunk of gateway.stream({
         messageId: '62', sessionId: '7', text: 'Open the browser', windowsSurface: 'browser',
       }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({
+        messageId: '63', sessionId: '7', text: 'What is on this page?', channel: 'voice', windowsSurface: 'browser', windowsVoiceTabShared: true,
+      }, '', signal)) void chunk;
 
       const texts = turnTexts(calls);
-      expect(texts).toHaveLength(2);
+      expect(texts).toHaveLength(3);
       expect(texts[0]).toContain('The owner shared the originating Windows browser tab for this turn.');
-      expect(texts[0]).toContain('browser_do_shared');
+      expect(texts[0]).toContain('call with mode "observe"');
+      expect(texts[0]).toContain('A request to go to another site, or anything needing Dan’s sign-ins');
       expect(texts[0]).not.toContain('only shows pages for Dan to read');
       expect(texts[1]).not.toContain('The owner shared the originating Windows browser tab for this turn.');
       expect(texts[1]).toContain('only shows pages for Dan to read');
+      expect(texts[2]).toContain('The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared.');
+      expect(texts[2]).toContain('only shows pages for Dan to read');
     });
   });
 

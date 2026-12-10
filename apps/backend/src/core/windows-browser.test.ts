@@ -79,14 +79,15 @@ describe('Windows pane operations', () => {
     await expect(browserDo.execute({goal:'Show the article',surface:'panel'},request,new AbortController().signal)).rejects.toThrow(/only available from the Jarvis app/u);
   });
 
-  it('answers look-only questions on a shared app tab from one fresh observation without acting or consulting Chrome', async () => {
+  it('observes a shared app tab in one step only on explicit mode "observe", redacts sensitive fields, and keeps no-mode on the act path', async () => {
     const tabId = 'web-' + randomUUID();
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const grant = randomUUID();
     const pcTool = vi.fn();
-    const decide = vi.fn();
-    const verify = vi.fn();
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const verify = vi.fn(async () => true);
     const progressCommands: Array<{ view?: { data?: { content?: string } } }> = [];
+    let empty = false;
     const observe = vi.fn(async (_origin: typeof origin & { grant?: string }, op: WindowsBrowserRequest) => {
       expect(op).toEqual({ kind: 'inspect', tabId });
       expect(_origin.grant).toBe(grant);
@@ -95,9 +96,11 @@ describe('Windows pane operations', () => {
         snapshotId: randomUUID(),
         title: 'Example Docs',
         url: 'https://example.org/docs',
-        elements: [
+        elements: empty ? [] : [
           { index: 0, role: 'heading', name: 'Getting started', value: '' },
-          { index: 1, role: 'paragraph', name: 'Read the overview first.', value: '' },
+          { index: 1, role: 'textbox', name: 'Password', value: 'hunter2' },
+          { index: 2, role: 'textbox', name: 'One-time verification code', value: '482913' },
+          { index: 3, role: 'textbox', name: '482913', value: '482913' },
         ],
       };
     });
@@ -123,11 +126,12 @@ describe('Windows pane operations', () => {
     const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
     const browserDo = tools.find((tool) => tool.name === 'browser_do')!;
 
-    // Implicit look-only goal (e.g. "Can you see the browser window?") finishes in 1 inspect call.
-    const implicit = await windowsTurn.run(origin, () =>
-      browserDoShared.execute({ goal: 'Can you see the browser window?' }, request, new AbortController().signal));
-    expect(implicit).toMatchObject({
+    // Explicit observe finishes in 1 inspect call, carries acted:false, redacts sensitive fields, and never calls decide/Chrome.
+    const observed = await windowsTurn.run(origin, () =>
+      browserDoShared.execute({ goal: 'Can you see the browser window?', mode: 'observe' }, request, new AbortController().signal));
+    expect(observed).toMatchObject({
       status: 'completed',
+      acted: false,
       browser: 'shared app tab',
       tabId,
       steps: 1,
@@ -136,26 +140,161 @@ describe('Windows pane operations', () => {
         url: 'https://example.org/docs',
         elements: [
           { index: 0, role: 'heading', name: 'Getting started', value: '' },
-          { index: 1, role: 'paragraph', name: 'Read the overview first.', value: '' },
+          { index: 3, role: 'textbox', name: '[redacted]', value: '[redacted]' },
         ],
       },
     });
-    expect((implicit as { result: string }).result).toContain('shared app tab');
+    expect((observed as { result: string }).result).toContain('Nothing was clicked or changed; to take an action, call again with mode "act".');
     expect(observe).toHaveBeenCalledTimes(1);
     expect(decide).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
     expect(pcTool).not.toHaveBeenCalled();
     expect(progressCommands[0]?.view?.data?.content).toContain('Browser: shared app tab');
 
-    // Explicit observe mode also finishes in 1 inspect call, and another tabId is refused.
+    // Empty snapshot reports empty/loading instead of bare completed.
+    empty = true;
+    const emptyResult = await windowsTurn.run(origin, () =>
+      browserDoShared.execute({ goal: 'What is on this page?', mode: 'observe' }, request, new AbortController().signal));
+    expect(emptyResult).toMatchObject({ status: 'completed', acted: false, steps: 1 });
+    expect((emptyResult as { result: string }).result).toMatch(/empty or was still loading/u);
+
+    // Omitting mode stays on the act path (calls Decision), even for look-like phrasing.
+    empty = false;
     observe.mockClear();
-    const explicit = await windowsTurn.run(origin, () =>
-      browserDoShared.execute({ goal: 'Summarise this page', mode: 'observe' }, request, new AbortController().signal));
-    expect(explicit).toMatchObject({ status: 'completed', browser: 'shared app tab', tabId, steps: 1 });
-    expect(observe).toHaveBeenCalledTimes(1);
+    const actResult = await windowsTurn.run(origin, () =>
+      browserDoShared.execute({ goal: 'Read the terms and accept them' }, request, new AbortController().signal));
+    expect(actResult).toMatchObject({ status: 'completed', browser: 'shared app tab', tabId });
+    expect((actResult as { acted?: boolean }).acted).toBeUndefined();
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(1);
+
+    // Another tabId is refused.
     await expect(windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Can you see it?', tabId: 'web-' + randomUUID() }, request, new AbortController().signal)))
+      browserDo.execute({ goal: 'Can you see it?', mode: 'observe', tabId: 'web-' + randomUUID() }, request, new AbortController().signal)))
       .rejects.toThrow(/only covers the shared Jarvis browser tab/u);
+  });
+
+  it('returns the last observation truthfully if an act run on a shared app tab hits the step limit with zero actions', async () => {
+    const tabId = 'web-' + randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const grant = randomUUID();
+    const observe = vi.fn(async (_origin: typeof origin & { grant?: string }, op: WindowsBrowserRequest) => {
+      if (op.kind === 'inspect') {
+        return {
+          tabId,
+          snapshotId: randomUUID(),
+          title: 'Status Page',
+          url: 'https://example.org/status',
+          elements: [{ index: 0, role: 'heading', name: 'All systems operational', value: '' }],
+        };
+      }
+      return { acted: true, action: op.input.action };
+    });
+    const request = {
+      principal: { objectId: 'owner' },
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: { requestWindowsBrowser: observe, execute: async () => undefined },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'The status tab', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    // Decision always returns done, verify always returns false -> 2 steps with zero actions taken.
+    const noActAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => false },
+      { maxSteps: 2 },
+    );
+    const noActResult = await windowsTurn.run(origin, () =>
+      noActAgent.runSharedTask({ goal: 'Check the status page', screenDescription: 'The status tab' }, request, new AbortController().signal));
+    expect(noActResult).toMatchObject({
+      status: 'completed',
+      acted: false,
+      browser: 'shared app tab',
+      tabId,
+      steps: 2,
+      observed: { title: 'Status Page', url: 'https://example.org/status' },
+    });
+    expect(noActResult.result).toContain('without taking an action');
+    expect(noActResult.result).toContain('Nothing was clicked or changed');
+
+    // When an action WAS taken, hitting the step limit still throws the refusal.
+    const actedAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => false },
+      { maxSteps: 2 },
+    );
+    await expect(windowsTurn.run(origin, () =>
+      actedAgent.runSharedTask({ goal: 'Click the link', screenDescription: 'The status tab' }, request, new AbortController().signal)))
+      .rejects.toThrow(/stopped after 2 steps without verified completion/u);
+  });
+
+  it('refuses url on the shared path, preserves Voice routing, and navigates the originating tab on unshared browser turns', async () => {
+    const tabId = 'web-' + randomUUID();
+    const typedOrigin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const grant = randomUUID();
+    const chrome = vi.fn(async () => { throw Error('chrome'); });
+    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') {
+        expect(op).toEqual({ kind: 'open', tabId, url: 'https://example.org/article', create: false });
+        return { tabId };
+      }
+      if (op.kind === 'inspect') {
+        return { tabId, snapshotId: randomUUID(), title: 'Article', url: 'https://example.org/article', elements: [] };
+      }
+      throw Error('Unexpected op');
+    });
+    const sharedRequest = {
+      principal: { objectId: 'owner' },
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: { requestWindowsBrowser: panel, execute: async () => undefined },
+        jarvisTools: { get: () => ({ execute: chrome }) },
+        settingsStore: undefined,
+      },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'The docs tab', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => true });
+    const tools = createBrowserAgentModule(agent).tools;
+    const browserDo = tools.find((tool) => tool.name === 'browser_do')!;
+    const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
+
+    // Item 6: passing url on the shared path is refused instead of silently dropped.
+    await expect(windowsTurn.run(typedOrigin, () =>
+      browserDo.execute({ goal: 'Go to example', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
+      .rejects.toThrow(/cannot navigate to a new URL/u);
+    await expect(windowsTurn.run(typedOrigin, () =>
+      browserDoShared.execute({ goal: 'Go to example', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
+      .rejects.toThrow(/cannot navigate to a new URL/u);
+    // Explicit surface:"chrome" on a typed shared tab still routes to Chrome.
+    await expect(windowsTurn.run(typedOrigin, () =>
+      browserDo.execute({ goal: 'Go to example', surface: 'chrome', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
+      .rejects.toThrow('chrome');
+    expect(chrome).toHaveBeenCalledTimes(1);
+
+    // Item 5: on a Voice shared-tab turn (origin.grant bound), surface:"chrome" does not bypass the shared path.
+    const voiceOrigin = { ...typedOrigin, grant };
+    chrome.mockClear();
+    await expect(windowsTurn.run(voiceOrigin, () =>
+      browserDo.execute({ goal: 'Go to example', surface: 'chrome', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
+      .rejects.toThrow(/cannot navigate to a new URL/u);
+    expect(chrome).not.toHaveBeenCalled();
+
+    // Item 4: on an unshared Windows browser turn, surface:"panel" with url navigates origin.tabId (create: false).
+    const unsharedRequest = {
+      ...sharedRequest,
+      requireSharedScreenContext: false,
+      sharedScreenContext: undefined,
+    } as unknown as FastifyRequest;
+    const opened = await windowsTurn.run(typedOrigin, () =>
+      browserDo.execute({ goal: 'Show the article', surface: 'panel', url: 'https://example.org/article' }, unsharedRequest, new AbortController().signal));
+    expect(opened).toMatchObject({ status: 'completed', browser: 'Jarvis app panel tab', tabId });
   });
 
   it('refuses reading an unshared panel tab when no share grant is bound to the turn', async () => {

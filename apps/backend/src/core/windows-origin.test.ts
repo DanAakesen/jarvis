@@ -85,7 +85,8 @@ describe('Windows turn routing', () => {
     const shared = windowsPresentation('browser', true);
     expect(shared).toContain('explicitly shared with this turn');
     expect(shared).toContain('browser_do_shared');
-    expect(shared).toContain('mode to "observe"');
+    expect(shared).toContain('call with mode "observe"');
+    expect(shared).toContain('A request to go to another site, or anything needing Dan’s sign-ins, still uses browser_do with surface "chrome"');
     expect(shared).toContain('do not use pc_browser_tabs or Chrome for that page');
     expect(shared).not.toContain('only shows pages for Dan to read');
 
