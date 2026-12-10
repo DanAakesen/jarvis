@@ -18,6 +18,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The native orb is drawn with SwiftUI Canvas
+
+The iPhone's filament orb ([#2288](https://github.com/DanAakesen/jarvis/issues/2288)) is a SwiftUI `Canvas` redrawn by a `TimelineView`, ported line for line from the design system's `orb2.js`, not a Metal view. `orb2.js` is a 2D canvas of round-capped strokes, a radial core light and additive blending, which `GraphicsContext` provides directly (`plusLighter` for `lighter`), and the Watch, which will reuse it, has no Metal. To hold the frame rate, the painter gathers the 3,000 to 5,000 small strokes of a frame into one path per colour, opacity step and width step, so a frame is a few hundred draw calls. Strokes in the same path do not add light where they cross, which `orb2.js` does; simulator captures of all nine states in dark and light showed no visible difference from `orb2.js` side by side. Frame rate on a real iPhone is not measured yet. `motionScale` works as in `bundle.css` and `orb2.js`: a transition's duration is multiplied by it, so the state blend takes `motionScale` times as long, while a loop's period is divided by it, so the ambient motion runs `motionScale` times as fast, never faster than the 1.6 times `orb2.js` allows. Reduce Motion, or `motionScale` 0, shows a still picture of the state.
+
 ### 2026-12-09 · Calendar routes read several calendars; the proactive reader and PI tools stay on primary ([#2291](https://github.com/DanAakesen/jarvis/issues/2291))
 
 The backend gains `GET /calendar/calendars`, optional `calendarIds` and `q` on reading events, optional `calendarId` on every event route, `reminders`, `transparency` and a note link on create and edit, and "this and later" for a repeating event ([contract](ios/integration-contract.md#calendar)).

@@ -10,6 +10,8 @@ struct JarvisApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
                 JarvisComponentGallery()
+            } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
+                JarvisOrbPreviewScreen()
             } else {
                 #if targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
