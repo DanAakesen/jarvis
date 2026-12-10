@@ -477,7 +477,7 @@ struct JarvisProactiveArea: View {
                     title: emptyTitle,
                     message: emptyMessage,
                     actionTitle: filter != .all ? text(.showAll) : (canCheckNow ? text(.proactiveCheckNow) : nil),
-                    action: filter != .all ? { filter = .all } : (canCheckNow ? { Task { await checkNow() } } : nil)
+                    action: emptyAction
                 )
             }
             .accessibilityIdentifier("proactive.empty")
@@ -1201,6 +1201,16 @@ struct JarvisProactiveArea: View {
         if count == 0 { return text(.proactiveNothingToday) }
         if count == 1 { return text(.proactiveFoundOneToday) }
         return formatted(.proactiveFoundManyToday, count)
+    }
+
+    private var emptyAction: (() -> Void)? {
+        if filter != .all {
+            return { filter = .all }
+        }
+        guard canCheckNow else { return nil }
+        return {
+            _ = Task { await checkNow() }
+        }
     }
 
     private var emptyTitle: String {

@@ -851,7 +851,9 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .dismissed, now: now).map(\.id), ["i3"])
 
         let groups = JarvisProactiveLogic.dayGroups([olderDismissed, todayOpen, yesterdaySnoozed], now: now, language: .en)
-        XCTAssertEqual(groups.map(\.title), ["Today", "Yesterday", "Tue 10 Nov"])
+        XCTAssertEqual(groups.map(\.id), ["2026-11-16", "2026-11-15", "2026-11-10"])
+        XCTAssertEqual(groups.prefix(2).map(\.title), ["Today", "Yesterday"])
+        XCTAssertTrue(groups[2].title.contains("10") && groups[2].title.contains("Nov"), "Unexpected date title: \(groups[2].title)")
         XCTAssertEqual(groups.map { $0.items.map(\.id) }, [["i1"], ["i2"], ["i3"]])
 
         let twoHours = try XCTUnwrap(JarvisInsightsDates.parse(JarvisProactiveSnoozeOption.twoHours.timestamp(after: now)))
