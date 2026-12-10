@@ -505,11 +505,13 @@ struct JarvisHealthOverviewTab: View {
         let latestNight = nights.values.max { $0.date < $1.date }
         let budget = snapshot.data.todayBudget?.kcal
         let eaten = budget?.eatenKcal ?? snapshot.meals.compactMap(\.kcal).reduce(0, +)
+        let hasEaten = budget != nil || !snapshot.meals.isEmpty
+        let workoutsKnown = snapshot.data.workouts.state == .available || snapshot.data.workouts.state == .empty
         return VStack(alignment: .leading, spacing: theme.spacing.large) {
             JarvisPanel(title: "Today") {
                 JarvisHealthFacts(facts: [
                     JarvisHealthFact(label: "Steps", value: steps[snapshot.today].map { format.number($0) } ?? "–"),
-                    JarvisHealthFact(label: "Eaten", value: format.number(eaten), unit: "kcal"),
+                    JarvisHealthFact(label: "Eaten", value: hasEaten ? format.number(eaten) : "–", unit: hasEaten ? "kcal" : nil),
                     JarvisHealthFact(label: "Last night", value: (snapshot.night.asleepHours > 0 ? snapshot.night.asleepHours : latestNight?.total).map { format.hours($0) } ?? "–"),
                 ])
                 if snapshot.data.steps.items.isEmpty && snapshot.data.steps.state != .loading {
@@ -517,7 +519,7 @@ struct JarvisHealthOverviewTab: View {
                 }
             }
             JarvisPanel(title: "Training this week") {
-                if let week {
+                if let week, workoutsKnown {
                     JarvisHealthFacts(facts: [
                         JarvisHealthFact(label: "Gym", value: "\(week.gym)"),
                         JarvisHealthFact(label: "Runs", value: "\(week.runs)"),
