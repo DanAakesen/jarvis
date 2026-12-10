@@ -457,7 +457,8 @@ struct JarvisChatScreen: View {
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectHidden()
+                .scrollEdgeEffectHidden(true, for: .bottom)
+                .modifier(JarvisChatFollowLatest(
                 .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
