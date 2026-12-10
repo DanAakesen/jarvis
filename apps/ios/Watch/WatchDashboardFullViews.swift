@@ -61,7 +61,7 @@ struct WatchAgendaView: View {
         let past = entry.end < Date()
         return WatchRow {
             HStack(spacing: WatchDesignMetrics.gap) {
-                Text(entry.allDay ? "All day" : entry.start.formatted(.dateTime.hour().minute()))
+                Text((entry.allDay == true) ? "All day" : entry.start.formatted(.dateTime.hour().minute()))
                     .watchType(.time).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
                     .frame(minWidth: WatchDesignMetrics.timeColumn, alignment: .leading)
                 Capsule().fill(WatchColor.data1)
@@ -72,7 +72,7 @@ struct WatchAgendaView: View {
                         .foregroundStyle(past ? WatchColor.inkMuted : WatchColor.ink).lineLimit(2)
                     let detail = [WatchHomeSummary.durationText(from: entry.start, to: entry.end), entry.location]
                         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                    if !entry.allDay && !detail.isEmpty {
+                    if entry.allDay != true && !detail.isEmpty {
                         Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
                     }
                 }
@@ -102,10 +102,10 @@ struct WatchEventDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
                 Text(entry.title).watchType(.headline).foregroundStyle(WatchColor.ink)
-                WatchFactRow(label: "Starts", value: entry.allDay
+                WatchFactRow(label: "Starts", value: entry.allDay == true
                              ? entry.start.formatted(.dateTime.weekday().month(.abbreviated).day()) + ", all day"
                              : entry.start.formatted(.dateTime.weekday().month(.abbreviated).day().hour().minute()))
-                if !entry.allDay {
+                if entry.allDay != true {
                     WatchFactRow(label: "Ends", value: endText)
                 }
                 if let location = entry.location, !location.isEmpty {
