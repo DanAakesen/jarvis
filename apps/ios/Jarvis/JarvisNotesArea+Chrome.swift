@@ -2,13 +2,24 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-private enum JarvisNotesChromeLayout {
-    static func pageBackground(theme: JarvisSwiftUITheme, colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark ? theme.colors.pageDark : theme.colors.pageLight
-    }
-    /// Lets scrolling note rows pass beneath the dock's fading readability backdrop.
-    static func dockFadeTopExtension(_ theme: JarvisSwiftUITheme) -> CGFloat {
-        -56 * theme.spacing.medium / JarvisSwiftUITheme.baseline.spacing.medium
+/// The Notes page header. The counts are passive text beside the title, drawn only in the top slot so the shared
+/// header's bottom copy (which holds the controls) never repeats them.
+struct JarvisNotesPageHeader: View {
+    let title: String
+    let language: JarvisAppLanguage
+    let countsText: String?
+    @Environment(\.jarvisHeaderSlot) private var slot
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        HStack(spacing: 0) {
+            JarvisPageHeader(title: title, language: language)
+            if slot == .top, let countsText {
+                JarvisFreshness(state: .live, text: countsText)
+                    .padding(.trailing, theme.spacing.large)
+                    .accessibilityIdentifier("notes.graph.counts")
+            }
+        }
     }
 }
 
@@ -21,10 +32,15 @@ extension JarvisNotesArea {
         selectedFolder.isEmpty ? copy[.allFolders] : selectedFolder.replacingOccurrences(of: "/", with: " / ")
     }
 
-    /// The page header is only the title (ScreenPhoneNotes). Folders are the chips on the list, and everything that can
-    /// be pressed floats in the bar at the bottom.
+    /// The page header is the title (ScreenPhoneNotes), and on Graph the passive item and link counts. Folders are the
+    /// chips on the list, and everything that can be pressed floats in the bar at the bottom.
     var header: some View {
-        JarvisPageHeader(title: copy.title(for: selectedTab), language: language)
+        JarvisNotesPageHeader(
+            title: copy.title(for: selectedTab), language: language,
+            countsText: selectedTab == .graph ? graph.map(scopedGraph).map {
+                copy.graphCounts(items: $0.nodes.count, links: $0.edges.count)
+            } : nil
+        )
     }
 
     @ViewBuilder
@@ -78,53 +94,57 @@ extension JarvisNotesArea {
     }
 
     /// One floating bar above the navigation: Notes, Tasks and Graph, then Search. Search turns the bar into the field.
-    /// The bar goes while the keyboard is up. Tasks and Graph keep their menus inside it.
+    /// The bar goes while the keyboard is up. Its surface is solid, so rows scrolling underneath cannot be read through
+    /// it. Tasks keeps its menu in the bar; Graph also has the plus. Notes has the round plus on its list, and Tasks
+    /// leaves the plus to the Tasks page (`showsDockPlus`), so the dock never opens the old task sheet from Tasks.
     @ViewBuilder
     var dock: some View {
-        if isSearchOpen {
-            JarvisSearchBar(text: $searchText, placeholder: copy.search, trailingLabel: searchCountLabel) {
-                searchText = ""
-                isSearchOpen = false
-            }
-            .padding(.horizontal, NoteSpace.s3)
-            .padding(.bottom, theme.spacing.small)
-        } else if !keyboard.isVisible {
-            JarvisFloatingBar(isHug: true, showsSearch: false) {
-                JarvisFloatingBarTabs(
-                    title: copy.title,
-                    items: JarvisNotesTab.allCases.map {
-                        JarvisTabItem(tag: $0, title: copy.title(for: $0), identifier: "notes.tab.\($0.rawValue)")
-                    },
-                    selection: $selectedTab, isHug: true
-                )
-                JarvisFloatingBarSeparator()
-                JarvisFloatingBarButton(title: copy.search, systemImage: "magnifyingglass", identifier: "notes.search") {
-                    isSearchOpen = true
+        Group {
+            if isSearchOpen {
+                JarvisSearchBar(text: $searchText, placeholder: copy.search, trailingLabel: searchCountLabel) {
+                    searchText = ""
+                    isSearchOpen = false
                 }
-                if selectedTab != .notes {
-                    headerMenu
-                    plusMenu
+                .padding(.horizontal, NoteSpace.s3)
+                .padding(.bottom, theme.spacing.small)
+            } else if !keyboard.isVisible {
+                JarvisFloatingBar(isHug: true, showsSearch: false) {
+                    JarvisFloatingBarTabs(
+                        title: copy.title,
+                        items: JarvisNotesTab.allCases.map {
+                            JarvisTabItem(tag: $0, title: copy.title(for: $0), identifier: "notes.tab.\($0.rawValue)")
+                        },
+                        selection: $selectedTab, isHug: true
+                    )
+                    JarvisFloatingBarSeparator()
+                    JarvisFloatingBarButton(title: copy.search, systemImage: "magnifyingglass", identifier: "notes.search") {
+                        isSearchOpen = true
+                    }
+                    if selectedTab != .notes {
+                        headerMenu
+                    }
+                    if showsDockPlus {
+                        plusMenu
+                    }
                 }
+                .padding(.bottom, theme.spacing.small)
             }
-            .padding(.bottom, theme.spacing.small)
         }
+        .environment(\.jarvisFloatingBarOpaque, true)
     }
 
-    /// New note sits nearest the thumb on Notes and Graph; New task does on Tasks. Creating from the graph never
-    /// links the new note to the selected node.
+    /// The Tasks page owns its own round plus and inline quick add, so only the Graph tab keeps a plus in the dock.
+    private var showsDockPlus: Bool { selectedTab == .graph }
+
+    /// New note sits nearest the thumb. Creating from the graph never links the new note to the selected node.
     private var plusMenu: some View {
         JarvisMenuButton(
             title: copy.create, systemImage: "plus", identifier: "notes.plus",
             isDisabled: client == nil || signInUnavailable,
             hint: client == nil ? copy.unavailable : copy.createHint, showsBackground: false
         ) {
-            if selectedTab == .tasks {
-                taskButton
-                noteButton
-            } else {
-                noteButton
-                taskButton
-            }
+            noteButton
+            taskButton
             Button { sheet = .newFolder } label: { Label(copy.newFolderTitle, systemImage: "folder.badge.plus") }
                 .accessibilityIdentifier("notes.newFolder")
         }
@@ -196,8 +216,13 @@ extension JarvisNotesArea {
         case "folder": navigateToFolder("Work")
         case "tasks": selectedTab = .tasks
         case "graph": selectedTab = .graph
-        case "search": searchText = "plan"
-        case "graph-search": selectedTab = .graph; try? await Task.sleep(for: .seconds(1)); searchText = "plan"
+        case "search": isSearchOpen = true; searchText = "plan"
+        case "tasks-search": selectedTab = .tasks; try? await Task.sleep(for: .seconds(1)); isSearchOpen = true
+        case "graph-search":
+            selectedTab = .graph
+            try? await Task.sleep(for: .seconds(1))
+            isSearchOpen = true
+            searchText = "plan"
         case "pinned":
             await setPinned("Work/Projects/release.md", pinned: true)
             await setPinned("Personal/weekend.md", pinned: true)

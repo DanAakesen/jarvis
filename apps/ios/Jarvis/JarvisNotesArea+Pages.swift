@@ -22,6 +22,8 @@ private enum JarvisNotesPageLayout {
     static func searchWindowHeight(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(220, theme) }
     static func pinnedTileHeight(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(85, theme) }
     static func contentBottomInset(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(20, theme) }
+    /// The dock's own inset already keeps the last row above it; this is the round plus that floats above the dock.
+    static func barClearance(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(72, theme) }
     static func rowDividerLeadingInset(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(52, theme) }
 }
 
@@ -128,7 +130,7 @@ extension JarvisNotesArea {
                 }
             }
             .jarvisPadding(.horizontal, .large)
-            .padding(.bottom, JarvisNotesPageLayout.contentBottomInset(theme))
+            .padding(.bottom, JarvisNotesPageLayout.barClearance(theme))
         }
         .refreshable { await loadSelectedTab(force: true) }
         .accessibilityIdentifier("notes.tasks.list")
@@ -199,6 +201,7 @@ extension JarvisNotesArea {
                 )
             } else {
                 JarvisLoadingView(title: copy.loading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }

@@ -322,8 +322,8 @@ jobs:
           for appearance in dark light; do
             xcrun simctl ui "$PHONE_ID" appearance "$appearance"
             run "${NOTES[@]}" --screenshot-notes-pinned; sleep 20; shot "notes-list-$appearance"
-            for state in open empty offline failed; do
-              run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 12; shot "notes-$state-$appearance"
+            for state in open empty offline failed tasks tasks-search graph graph-search search; do
+              run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
             done
             for state in note-open note-find note-insert note-attach note-link note-embed note-move note-properties note-tools; do
               run "${NOTES[@]}" --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"

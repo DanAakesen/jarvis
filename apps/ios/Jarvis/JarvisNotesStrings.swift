@@ -44,5 +44,8 @@ extension JarvisNotesCopy {
     func saveFailed(_ title: String) -> String { "Could not save \u{201C}\(title)\u{201D}. Kept on this phone." }
     func matchCount(_ current: Int, of total: Int) -> String { total == 0 ? "No matches" : "\(current) of \(total)" }
     func graphMatches(_ total: Int) -> String { total == 1 ? "1 match" : "\(total) matches" }
+    func graphCounts(items: Int, links: Int) -> String {
+        "\(items.formatted()) \(items == 1 ? "item" : "items") · \(links.formatted()) \(links == 1 ? "link" : "links")"
+    }
     func toolsInBar(_ count: Int, of total: Int) -> String { "\(count) of \(total) tools in the bar" }
 }
