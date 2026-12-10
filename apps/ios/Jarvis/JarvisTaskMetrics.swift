@@ -19,7 +19,25 @@ enum JarvisTaskMetrics {
     static let markRadius = CGFloat(JarvisDesignTokens.Radius.tiny) / 2
     static let rowHeight: CGFloat = 46
     static let checkboxEdit: CGFloat = 18
-    static let editLabelWidth: CGFloat = 52
+    static let editLabelWidth: CGFloat = 48
+    /// Rows of an open task: label gap 5, inset 10, chips 28 high with 7 of padding (`.jv-pedit__row`).
+    static let editRowGap: CGFloat = 5
+    static let editRowInset: CGFloat = 10
+    static let editRowPadding = CGFloat(JarvisDesignTokens.Space.s1)
+    static let editChipHeight: CGFloat = 28
+    static let editChipPadding: CGFloat = 7
+    static let titleLimit = 400
+    /// Swipe trays (`.jv-pswipe__acts`): 56 wide buttons with a 34 by 20 pill, 8 of padding at the ends, and a swipe
+    /// past this share of the row does the action nearest the edge.
+    static let swipeButtonWidth: CGFloat = 56
+    static let swipeTrayPadding: CGFloat = 8
+    static let swipePillWidth: CGFloat = 34
+    static let swipePillHeight: CGFloat = 20
+    static let swipePillRadius: CGFloat = 10
+    static let swipeCaptionGap: CGFloat = 3
+    static let swipeIcon: CGFloat = 13
+    static let swipeCaption: CGFloat = 10.5
+    static let fullSwipeShare: CGFloat = 0.6
     static let sourceChipWidth: CGFloat = 170
     static let datePopoverWidth: CGFloat = 320
     static let timePopoverWidth: CGFloat = 280
@@ -36,7 +54,22 @@ enum JarvisTaskMetrics {
     static let close = "xmark"
     static let plus = "plus"
     static let trash = "trash"
+    static let calendar = "calendar"
+    static let clock = "clock"
+    static let sourceIcon = "doc.text"
+    static let repeatIcon = "arrow.2.squarepath"
+    static let priorityIcon = "flag"
+    static let noteIcon = "note.text"
     static let offline = "wifi.slash"
     static let problem = "exclamationmark.circle"
-    static let sort = "arrow.up.arrow.down"
+    static let check = "checkmark"
+    static let tomorrowIcon = "sunrise"
+    static let pin = "pin"
+    static let unpin = "pin.slash"
+}
+
+extension JarvisNotesCopy {
+    func taskDeleted(named title: String) -> String { String(format: text(.taskDeletedNamed), title) }
+    func asOf(_ time: String) -> String { String(format: text(.asOf), time) }
+    func titleTooLong() -> String { String(format: text(.titleTooLong), JarvisTaskMetrics.titleLimit) }
 }

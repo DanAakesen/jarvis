@@ -24,6 +24,7 @@ struct JarvisTasksPage: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controller = JarvisTasksController()
     @State private var openID: String?
     @State private var draft: JarvisTaskDraft?
@@ -81,30 +82,39 @@ struct JarvisTasksPage: View {
     // MARK: Body
 
     var body: some View {
+        let sections = self.sections
         ScrollView {
-            VStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
+            LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
                 filterRow
                 notices
                 if draft != nil { newTaskGroup }
-                content
+                content(sections)
             }
             .padding(.horizontal, JarvisTaskMetrics.pageGutter)
-            .padding(.bottom, JarvisTaskMetrics.fabSize + JarvisTaskMetrics.pageGutter)
             .environment(\.jarvisOpenSwipeRow, $openSwipe)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await onRefresh() }
-        .overlay(alignment: .bottomTrailing) { floating }
+        // The plus and the toast sit in the page's bottom inset, so the list ends above them and never runs under.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if draft != nil, composing {
-                JarvisTaskKeyboardBar(draft: draftBinding, today: today, isSaving: isCreating, onAdd: submit)
+            VStack(spacing: 0) {
+                if showsFloating { floating }
+                if draft != nil, composing {
+                    JarvisTaskKeyboardBar(
+                        draft: draftBinding, today: today, copy: copy, isSaving: isCreating,
+                        isUnconfirmed: controller.createUnconfirmed, onAdd: submit
+                    )
+                }
             }
         }
         .onChange(of: list?.items.map(\.id) ?? []) { _, ids in controller.prune(keeping: Set(ids)) }
+        .onChange(of: scenePhase) { _, phase in
+            // A delete that is still waiting for its Undo is sent before the app can be closed.
+            if phase == .background { controller.flushDeletesForBackground() }
+        }
         .onDisappear { controller.flushDeletes() }
         .accessibilityIdentifier("notes.tasks.list")
         #if DEBUG && targetEnvironment(simulator)
-        .task(id: list?.items.isEmpty == false) { await applyFixture()             }
         .task(id: list?.items.isEmpty == false) { await applyFixture() }
         #endif
     }
@@ -122,8 +132,7 @@ struct JarvisTasksPage: View {
             filterChip(copy.personal, .personal)
             Spacer(minLength: JarvisTaskMetrics.gap)
             JarvisChip(
-                title: sort == .due ? copy[.sortDue] : copy[.sortPriority], systemImage: JarvisTaskMetrics.sort,
-                identifier: "notes.tasks.sort"
+                title: sort == .due ? copy[.sortByDate] : copy[.sortByPriority], identifier: "notes.tasks.sort"
             ) { onSort(sort == .due ? .priority : .due) }
         }
     }
@@ -167,26 +176,26 @@ struct JarvisTasksPage: View {
         let formatter = DateFormatter()
         formatter.locale = copy.language.locale
         formatter.setLocalizedDateFormatFromTemplate("HHmm")
-        return "As of \(formatter.string(from: date))"
+        return copy.asOf(formatter.string(from: date))
     }
 
     // MARK: List
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(_ sections: [JarvisTaskSection]) -> some View {
         if shownItems == nil {
             if shownError == nil { loading }
         } else if sections.isEmpty {
             if draft == nil {
                 JarvisPanel(isFlush: true) {
                     JarvisEmptyState(
-                        title: copy.emptyTasks, message: "Add one with the plus button.", actionTitle: copy.newTask,
+                        title: copy.emptyTasks, message: copy[.emptyTasksHint], actionTitle: copy.newTask,
                         actionImage: JarvisTaskMetrics.plus, action: startDraft
                     )
                 }
                 .accessibilityIdentifier("notes.tasks.empty")
             }
         } else {
-            VStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
+            LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
                 ForEach(sections) { section in
                     group(section)
                 }
@@ -264,59 +273,65 @@ struct JarvisTasksPage: View {
                 onOpenSource: { onOpenSource(task) },
                 onClose: close
             )
-            .id("\(task.id)#\(task.version)")
+            .id(task.id)
         } else {
             let isPinned = pinned.contains(task.pinKey)
             JarvisTaskListRow(
                 task: task,
-                detail: "\(JarvisTaskFormat.scope(task.scope, copy: copy)) · \(JarvisTaskFormat.sourceName(task))",
+                detail: JarvisTaskFormat.scope(task.scope, copy: copy),
                 meta: JarvisTaskMeta.text(for: task, today: today, language: copy.language),
                 isLate: isLate, isLocked: locked, completeLabel: copy.complete,
                 identifier: "notes.task.row.\(task.id)",
                 onToggle: { Task { await controller.complete(task, context) } },
                 onOpen: { open(task) }
             )
-            .jarvisSwipeRow(leading: leadingActions(task), trailing: trailingActions(task), isEnabled: !locked)
+            .jarvisTaskSwipe(leading: leadingActions(task), trailing: trailingActions(task), isEnabled: !locked)
             .contextMenu {
-                Button(isPinned ? copy.unpin : copy.pin, systemImage: isPinned ? "pin.slash" : "pin") {
+                Button(isPinned ? copy.unpin : copy.pin, systemImage: isPinned ? JarvisTaskMetrics.unpin : JarvisTaskMetrics.pin) {
                     onPin(task, !isPinned)
                 }
-                Button(copy.openNote, systemImage: "doc.text") { onOpenSource(task) }
+                Button(copy.openNote, systemImage: JarvisTaskMetrics.sourceIcon) { onOpenSource(task) }
             }
         }
     }
 
     // MARK: Swipe actions
 
-    private func trailingActions(_ task: VaultTask) -> [JarvisSwipeAction] {
-        [JarvisSwipeAction(id: "notes.task.\(task.id).done", title: copy.done, systemImage: "checkmark") {
+    private func trailingActions(_ task: VaultTask) -> [JarvisTaskSwipeAction] {
+        [JarvisTaskSwipeAction(
+            id: "notes.task.\(task.id).done", title: copy.done, systemImage: JarvisTaskMetrics.check, tone: .positive
+        ) {
             Task { await controller.complete(task, context) }
         }]
     }
 
-    private func leadingActions(_ task: VaultTask) -> [JarvisSwipeAction] {
+    /// From the edge in: Delete (a full swipe does it), Priority, Tomorrow.
+    private func leadingActions(_ task: VaultTask) -> [JarvisTaskSwipeAction] {
         [
-            JarvisSwipeAction(id: "notes.task.\(task.id).tomorrow", title: "Tomorrow", systemImage: "sunrise") {
-                Task {
-                    await controller.edit(task, text: task.text, due: JarvisTaskDates.tomorrow(of: today), time: task.dueTime,
-                                          priority: task.priority, scope: nil, context)
-                }
+            JarvisTaskSwipeAction(
+                id: "notes.task.\(task.id).delete", title: copy[.delete], systemImage: JarvisTaskMetrics.trash,
+                tone: .critical
+            ) {
+                controller.requestDelete(task, title: JarvisTaskTitle.plain(task.text), context)
             },
-            JarvisSwipeAction(id: "notes.task.\(task.id).priority", title: copy.priority, systemImage: "flag") {
+            JarvisTaskSwipeAction(
+                id: "notes.task.\(task.id).priority", title: copy.priority, systemImage: JarvisTaskMetrics.priorityIcon
+            ) {
                 Task {
                     await controller.edit(task, text: task.text, due: task.dueDate, time: task.dueTime,
                                           priority: Self.next(task.priority), scope: nil, context)
                 }
             },
-            JarvisSwipeAction(
-                id: "notes.task.\(task.id).delete", title: copy[.delete], systemImage: JarvisTaskMetrics.trash,
-                isDestructive: true
+            JarvisTaskSwipeAction(
+                id: "notes.task.\(task.id).tomorrow", title: copy[.tomorrow], systemImage: JarvisTaskMetrics.tomorrowIcon
             ) {
-                controller.requestDelete(task, title: JarvisTaskTitle.plain(task.text), context)
+                Task {
+                    await controller.edit(task, text: task.text, due: JarvisTaskDates.tomorrow(of: today), time: task.dueTime,
+                                          priority: task.priority, scope: nil, context)
+                }
             },
         ]
     }
-
     private static func next(_ priority: VaultTask.Priority) -> VaultTask.Priority {
         switch priority {
         case .normal: .medium
@@ -342,21 +357,21 @@ struct JarvisTasksPage: View {
 
     private func startDraft() {
         close()
+        controller.resetCreate()
         animate { draft = JarvisTaskDraft(scope: scope == .personal ? .personal : .work) }
         Task { @MainActor in composing = true }
     }
 
     private func cancelDraft() {
+        controller.resetCreate()
         composing = false
         animate { draft = nil }
     }
 
     private func submit() {
         guard let value = draft else { return }
-        guard value.isValid(today: today) else {
-            composing = false
-            return
-        }
+        // Return on an empty or too short title leaves the card and its keyboard bar as they are.
+        guard value.isValid(today: today), !controller.createUnconfirmed else { return }
         let result = value.resolved(today: today)
         isCreating = true
         Task {
@@ -382,6 +397,8 @@ struct JarvisTasksPage: View {
     }
 
     // MARK: Floating layer
+
+    private var showsFloating: Bool { controller.toast != nil || (draft == nil && openID == nil) }
 
     @ViewBuilder private var floating: some View {
         HStack(alignment: .bottom, spacing: JarvisTaskMetrics.gap) {
@@ -438,7 +455,7 @@ struct JarvisTasksPage: View {
             composing = true
         case "undo":
             if let task = (sections.dropFirst().first ?? sections.first)?.tasks.first {
-                controller.showFixtureDeleted(id: task.id, title: JarvisTaskTitle.plain(task.text))
+                controller.showFixtureDeleted(id: task.id, title: JarvisTaskTitle.plain(task.text), copy: copy)
             }
         default: break
         }

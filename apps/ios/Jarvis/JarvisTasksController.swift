@@ -1,5 +1,6 @@
 import Foundation
 import JarvisCore
+import UIKit
 
 /// What the Tasks page needs from its owner to write: the connection, the words and a way to reload the list.
 struct JarvisTasksContext {
@@ -26,10 +27,13 @@ final class JarvisTasksController: ObservableObject {
     @Published private(set) var settling: [String: String] = [:]
     @Published private(set) var toast: Toast?
     @Published var errorText: String?
+    /// A create ended without a clear answer: the task may exist, so Add stays off until the owner starts again.
+    @Published private(set) var createUnconfirmed = false
 
     private struct PendingDelete {
         let task: VaultTask
         let context: JarvisTasksContext
+        let toast: Toast
         let timer: Task<Void, Never>
     }
 
@@ -48,10 +52,14 @@ final class JarvisTasksController: ObservableObject {
 
     func dismissError() { errorText = nil }
 
+    /// A new card starts clean; an unclear create is only forgotten once the owner has looked at the reloaded list.
+    func resetCreate() { createUnconfirmed = false }
+
     // MARK: Complete
 
     func complete(_ task: VaultTask, _ context: JarvisTasksContext) async {
-        guard let client = context.client, !isLocked(task) else { return }
+        guard let client = context.client else { errorText = context.copy.signIn; return }
+        guard !isLocked(task) else { return }
         busy.insert(task.id)
         hidden.insert(task.id)
         errorText = nil
@@ -72,17 +80,19 @@ final class JarvisTasksController: ObservableObject {
     // MARK: Delete with Undo
 
     func requestDelete(_ task: VaultTask, title: String, _ context: JarvisTasksContext) {
-        guard context.client != nil, !isLocked(task), pendingDeletes[task.id] == nil else { return }
+        guard context.client != nil else { errorText = context.copy.signIn; return }
+        guard !isLocked(task), pendingDeletes[task.id] == nil else { return }
         flushDeletes()
         hidden.insert(task.id)
         errorText = nil
+        let value = Toast(text: context.copy.taskDeleted(named: title), canUndo: true)
         let timer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.undoSeconds))
             guard !Task.isCancelled else { return }
             await self?.commitDelete(task.id)
         }
-        pendingDeletes[task.id] = PendingDelete(task: task, context: context, timer: timer)
-        show(Toast(text: "“\(title)” deleted", canUndo: true))
+        pendingDeletes[task.id] = PendingDelete(task: task, context: context, toast: value, timer: timer)
+        show(value)
     }
 
     func undoDelete() {
@@ -102,9 +112,23 @@ final class JarvisTasksController: ObservableObject {
         }
     }
 
+    /// The app is leaving the screen: send what is waiting now, with the extra time iOS gives for it.
+    func flushDeletesForBackground() {
+        guard !pendingDeletes.isEmpty else { return }
+        let grant = JarvisBackgroundGrant()
+        grant.begin()
+        let ids = Array(pendingDeletes.keys)
+        for id in ids { pendingDeletes[id]?.timer.cancel() }
+        Task {
+            for id in ids { await commitDelete(id) }
+            grant.end()
+        }
+    }
+
     private func commitDelete(_ id: String) async {
         guard let pending = pendingDeletes.removeValue(forKey: id) else { return }
-        clearToast()
+        // Only this delete's own toast goes; a newer delete may already show its Undo.
+        clearToast(pending.toast)
         guard let client = pending.context.client else { return }
         busy.insert(id)
         defer { busy.remove(id) }
@@ -127,7 +151,8 @@ final class JarvisTasksController: ObservableObject {
         _ task: VaultTask, text: String, due: String?, time: String?, priority: VaultTask.Priority,
         scope: VaultTaskScope?, _ context: JarvisTasksContext
     ) async {
-        guard let client = context.client, !isLocked(task) else { return }
+        guard let client = context.client else { errorText = context.copy.signIn; return }
+        guard !isLocked(task) else { return }
         busy.insert(task.id)
         errorText = nil
         defer { busy.remove(task.id) }
@@ -150,7 +175,8 @@ final class JarvisTasksController: ObservableObject {
         text: String, scope: VaultTaskScope, due: String?, time: String?, priority: VaultTask.Priority?,
         _ context: JarvisTasksContext
     ) async -> Bool {
-        guard let client = context.client else { return false }
+        guard let client = context.client else { errorText = context.copy.signIn; return false }
+        guard !createUnconfirmed else { return false }
         errorText = nil
         do {
             _ = try await client.createTask(text: text, scope: scope, due: due, time: time, priority: priority)
@@ -158,7 +184,15 @@ final class JarvisTasksController: ObservableObject {
             context.onChanged()
             return true
         } catch {
-            errorText = describe(error, fallback: context.copy[.saveFailed], copy: context.copy)
+            if isOutcomeUnknown(error) {
+                // The card says so; the list reloads so the owner can see whether the task landed.
+                createUnconfirmed = true
+                errorText = context.copy.unknownWrite
+                await JarvisAppCache.invalidateAll(.tasks)
+                context.onChanged()
+            } else {
+                errorText = describe(error, fallback: context.copy[.saveFailed], copy: context.copy)
+            }
             return false
         }
     }
@@ -194,11 +228,17 @@ final class JarvisTasksController: ObservableObject {
 
     #if DEBUG && targetEnvironment(simulator)
     /// Screenshot fixture: the Undo toast of a deleted task, held in place instead of timing out.
-    func showFixtureDeleted(id: String, title: String) {
+    func showFixtureDeleted(id: String, title: String, copy: JarvisNotesCopy) {
         hidden.insert(id)
-        toast = Toast(text: "“\(title)” deleted", canUndo: true)
+        toast = Toast(text: copy.taskDeleted(named: title), canUndo: true)
     }
     #endif
+
+    private func isOutcomeUnknown(_ error: Error) -> Bool {
+        guard let issue = error as? JarvisNotesClientError else { return false }
+        if case .writeOutcomeUnknown = issue { return true }
+        return false
+    }
 
     private func describe(_ error: Error, fallback: String, copy: JarvisNotesCopy) -> String {
         if let issue = error as? JarvisNotesClientError {
@@ -209,5 +249,21 @@ final class JarvisTasksController: ObservableObject {
             }
         }
         return JarvisTaskDetailSheet.message(error, copy: copy, fallback: fallback)
+    }
+}
+
+/// Keeps the app running for a short while after it leaves the screen, so a delete that was waiting is still sent.
+@MainActor
+private final class JarvisBackgroundGrant {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    func begin() {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "tasks.delete") { [weak self] in Task { @MainActor in self?.end() } }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
     }
 }

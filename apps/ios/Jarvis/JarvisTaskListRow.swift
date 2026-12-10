@@ -97,8 +97,8 @@ enum JarvisTaskMeta {
         if let date = parse(day), let base = parse(today) {
             let delta = calendar.dateComponents([.day], from: base, to: date).day ?? 0
             switch delta {
-            case -1: label = "Yesterday"
-            case 1: label = "Tomorrow"
+            case -1: label = JarvisNotesLocalization.string(.yesterday, language: language)
+            case 1: label = JarvisNotesLocalization.string(.tomorrow, language: language)
             case 2...6: label = format(date, "EEE", language)
             default:
                 let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: base)

@@ -43,7 +43,8 @@ private struct JarvisTaskWrap: Layout {
     }
 }
 
-/// A chip in an edit card: drawn at the design's size, with the touch target around it.
+/// A chip in an edit card, drawn at the card's size (28 high) with the touch target around it. With no words it is
+/// the icon alone.
 private struct JarvisTaskEditChip: View {
     let title: String
     var systemImage: String?
@@ -52,34 +53,63 @@ private struct JarvisTaskEditChip: View {
     var identifier = ""
     let action: () -> Void
 
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
     var body: some View {
-        JarvisChip(title: title, systemImage: systemImage, isOn: isOn, identifier: identifier, action: action)
-            .frame(height: JarvisTaskMetrics.control)
-            .disabled(!isAvailable)
-            .opacity(isAvailable ? 1 : 0.45)
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage).font(JarvisFont.font(size: 13, weight: .medium))
+                }
+                if !title.isEmpty {
+                    Text(title).font(JarvisFont.font(size: 12, weight: .medium)).lineLimit(1)
+                }
+            }
+            .foregroundStyle(isOn ? palette.ink : palette.inkMuted)
+            .padding(.horizontal, JarvisTaskMetrics.editChipPadding)
+            .frame(height: JarvisTaskMetrics.editChipHeight)
+            .background {
+                shape.fill(isOn ? palette.accentSoft : Color.clear)
+                    .overlay { shape.strokeBorder(isOn ? Color.clear : palette.line, lineWidth: 1) }
+            }
+            .frame(minWidth: JarvisTaskMetrics.control, minHeight: JarvisTaskMetrics.control)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isAvailable)
+        .opacity(isAvailable ? 1 : 0.45)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
     }
 }
 
-/// A labelled row of an edit card (`.jv-pedit__row`).
+/// A labelled row of an edit card (`.jv-pedit__row`), with a hairline above it.
 private struct JarvisTaskEditRow<Content: View>: View {
     let label: String
     @ViewBuilder let content: Content
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(label)
-                .font(JarvisFont.font(size: 12, weight: .medium))
-                .foregroundStyle(design.palette.inkFaint)
-                .frame(width: JarvisTaskMetrics.editLabelWidth, alignment: .leading)
-                .frame(minHeight: JarvisTaskMetrics.control)
-            content
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 0) {
+            JarvisDivider()
+            HStack(alignment: .top, spacing: JarvisTaskMetrics.editRowGap) {
+                Text(label)
+                    .font(JarvisFont.font(size: 12, weight: .medium))
+                    .foregroundStyle(design.palette.inkFaint)
+                    .frame(width: JarvisTaskMetrics.editLabelWidth, alignment: .leading)
+                    .frame(minHeight: JarvisTaskMetrics.control)
+                content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, JarvisTaskMetrics.editRowInset)
+            .padding(.vertical, JarvisTaskMetrics.editRowPadding)
         }
         .accessibilityElement(children: .contain)
     }
 }
-
 enum JarvisTaskDates {
     static func tomorrow(of today: String) -> String {
         let base = JarvisTaskFormat.date(today.isEmpty ? nil : today) ?? Date()
@@ -118,6 +148,8 @@ struct JarvisTaskInlineEditor: View {
     @State private var dateOpen = false
     @State private var timeOpen = false
     @State private var timeDraft = Date()
+    @State private var pendingCommit = false
+    @State private var finished = false
     @FocusState private var titleFocused: Bool
 
     init(
@@ -142,7 +174,8 @@ struct JarvisTaskInlineEditor: View {
     }
 
     private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var validTitle: Bool { (1...400).contains(trimmedTitle.unicodeScalars.count) }
+    private var validTitle: Bool { (1...JarvisTaskMetrics.titleLimit).contains(trimmedTitle.unicodeScalars.count) }
+    private var isTooLong: Bool { trimmedTitle.unicodeScalars.count > JarvisTaskMetrics.titleLimit }
     private var editedText: String { trimmedTitle == JarvisTaskTitle.plain(task.text) ? task.text : trimmedTitle }
     private var tomorrow: String { JarvisTaskDates.tomorrow(of: today) }
     private var isDirty: Bool {
@@ -154,7 +187,8 @@ struct JarvisTaskInlineEditor: View {
         let shape = RoundedRectangle(cornerRadius: JarvisTaskMetrics.cardRadius, style: .continuous)
         VStack(alignment: .leading, spacing: JarvisTaskMetrics.outerInset) {
             titleRow
-            VStack(alignment: .leading, spacing: 2) {
+            titleMessage
+            VStack(alignment: .leading, spacing: 0) {
                 dueRow
                 repeatRow
                 priorityRow
@@ -173,13 +207,27 @@ struct JarvisTaskInlineEditor: View {
         .onChange(of: titleFocused) { _, focused in
             if !focused { commitTitle() }
         }
+        .onChange(of: isLocked) { _, locked in
+            // A title typed while a chip was being saved goes out as soon as the row is free again.
+            if !locked, pendingCommit { commitTitle() }
+        }
+        .onChange(of: task.text) { old, new in
+            if title == JarvisTaskTitle.plain(old) { title = JarvisTaskTitle.plain(new) }
+        }
+        .onChange(of: task.version) {
+            due = task.dueDate
+            time = task.dueTime
+            priority = task.priority
+            scope = task.scope
+        }
+        .onDisappear { commitTitle() }
     }
 
     // MARK: Rows
 
     private var titleRow: some View {
         HStack(spacing: 8) {
-            Button(action: onComplete) {
+            Button(action: finish(onComplete)) {
                 JarvisCheckMark(isChecked: false, size: JarvisTaskMetrics.checkboxEdit)
                     .frame(width: JarvisTaskMetrics.control, height: JarvisTaskMetrics.touch)
                     .contentShape(Rectangle())
@@ -194,24 +242,39 @@ struct JarvisTaskInlineEditor: View {
                 .focused($titleFocused)
                 .submitLabel(.done)
                 .onSubmit { titleFocused = false }
-                .disabled(isLocked)
                 .accessibilityIdentifier("notes.task.edit.title")
         }
+    }
+
+    @ViewBuilder
+    private var titleMessage: some View {
+        if isTooLong {
+            Text(copy.titleTooLong())
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(design.palette.critical)
+                .padding(.leading, JarvisTaskMetrics.newChipsIndent)
+                .accessibilityIdentifier("notes.task.edit.titleTooLong")
+        }
+    }
+
+    /// The task is done or gone: leaving the card must not write the title again.
+    private func finish(_ action: @escaping () -> Void) -> () -> Void {
+        { finished = true; action() }
     }
 
     private var dueRow: some View {
         JarvisTaskEditRow(label: copy.dueDate) {
             JarvisTaskWrap(spacing: 4) {
                 JarvisTaskEditChip(title: copy.today, isOn: due == today) { setDue(due == today ? nil : today) }
-                JarvisTaskEditChip(title: "Tomorrow", isOn: due == tomorrow) { setDue(due == tomorrow ? nil : tomorrow) }
+                JarvisTaskEditChip(title: copy[.tomorrow], isOn: due == tomorrow) { setDue(due == tomorrow ? nil : tomorrow) }
                 JarvisTaskEditChip(
-                    title: otherDayTitle ?? "", systemImage: "calendar", isOn: otherDayTitle != nil,
+                    title: otherDayTitle ?? "", systemImage: JarvisTaskMetrics.calendar, isOn: otherDayTitle != nil,
                     identifier: "notes.task.edit.date"
                 ) { dateOpen = true }
                     .popover(isPresented: $dateOpen) { datePicker }
                 JarvisTaskEditChip(
                     title: time.map { JarvisNotesLocalization.formattedDueTime($0, language: copy.language) } ?? copy[.time],
-                    systemImage: "clock", isOn: time != nil, identifier: "notes.task.edit.time"
+                    systemImage: JarvisTaskMetrics.clock, isOn: time != nil, identifier: "notes.task.edit.time"
                 ) {
                     timeDraft = JarvisTaskFormat.time(time) ?? JarvisTaskFormat.time("09:00") ?? Date()
                     timeOpen = true
@@ -228,15 +291,15 @@ struct JarvisTaskInlineEditor: View {
     }
 
     private var repeatRow: some View {
-        JarvisTaskEditRow(label: "Repeat") {
+        JarvisTaskEditRow(label: copy[.repeatTitle]) {
             VStack(alignment: .leading, spacing: 2) {
                 JarvisTaskWrap(spacing: 4) {
-                    JarvisTaskEditChip(title: "Never", isOn: true) {}
-                    ForEach(["Daily", "Weekly", "Monthly", "Custom"], id: \.self) { name in
-                        JarvisTaskEditChip(title: name, isAvailable: false) {}
+                    JarvisTaskEditChip(title: copy[.repeatNever], isOn: true) {}
+                    ForEach([JarvisNotesLocalizationKey.repeatDaily, .repeatWeekly, .repeatMonthly, .repeatCustom], id: \.rawValue) { key in
+                        JarvisTaskEditChip(title: copy[key], isAvailable: false) {}
                     }
                 }
-                Text("Repeating tasks are not available yet.")
+                Text(copy[.repeatUnavailable])
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(design.palette.inkFaint)
             }
@@ -246,8 +309,8 @@ struct JarvisTaskInlineEditor: View {
     private var priorityRow: some View {
         JarvisTaskEditRow(label: copy.priority) {
             JarvisTaskWrap(spacing: 4) {
-                JarvisTaskEditChip(title: "None", isOn: priority == .normal) { setPriority(.normal) }
-                JarvisTaskEditChip(title: "Low", isAvailable: false) {}
+                JarvisTaskEditChip(title: copy[.priorityNone], isOn: priority == .normal) { setPriority(.normal) }
+                JarvisTaskEditChip(title: copy[.priorityLow], isAvailable: false) {}
                 JarvisTaskEditChip(title: copy.priorityMedium, isOn: priority == .medium) { setPriority(.medium) }
                 JarvisTaskEditChip(title: copy.priorityHigh, isOn: priority == .high) { setPriority(.high) }
             }
@@ -256,12 +319,13 @@ struct JarvisTaskInlineEditor: View {
 
     private var listRow: some View {
         JarvisTaskEditRow(label: copy[.list]) {
-            HStack(spacing: 4) {
-                JarvisTaskEditChip(title: copy.work, isOn: scope == .work) { setScope(.work) }
-                JarvisTaskEditChip(title: copy.personal, isOn: scope == .personal) { setScope(.personal) }
-                Spacer(minLength: 4)
-                JarvisTaskEditChip(title: JarvisTaskFormat.sourceName(task), systemImage: "doc.text", action: onOpenSource)
-                    .frame(maxWidth: JarvisTaskMetrics.sourceChipWidth)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 4) {
+                    JarvisTaskEditChip(title: copy.work, isOn: scope == .work) { setScope(.work) }
+                    JarvisTaskEditChip(title: copy.personal, isOn: scope == .personal) { setScope(.personal) }
+                }
+                JarvisTaskEditChip(title: JarvisTaskFormat.sourceName(task), systemImage: JarvisTaskMetrics.sourceIcon, action: onOpenSource)
+                    .frame(maxWidth: JarvisTaskMetrics.sourceChipWidth, alignment: .leading)
             }
         }
     }
@@ -272,8 +336,8 @@ struct JarvisTaskInlineEditor: View {
     }
 
     private var noteRow: some View {
-        JarvisTaskEditRow(label: "Note") {
-            Text(noteText ?? "No note")
+        JarvisTaskEditRow(label: copy[.noteRow]) {
+            Text(noteText ?? copy[.noNote])
                 .font(JarvisFont.font(size: 13))
                 .foregroundStyle(noteText == nil ? design.palette.inkFaint : design.palette.ink)
                 .frame(maxWidth: .infinity, minHeight: JarvisTaskMetrics.control, alignment: .leading)
@@ -282,8 +346,8 @@ struct JarvisTaskInlineEditor: View {
 
     private var footRow: some View {
         HStack(spacing: 8) {
-            Button(action: onDelete) {
-                Label(copy[.delete], systemImage: "trash")
+            Button(action: finish(onDelete)) {
+                Label(copy[.delete], systemImage: JarvisTaskMetrics.trash)
             }
             .buttonStyle(JarvisDesignButtonStyle(.danger))
             .disabled(isLocked)
@@ -366,9 +430,13 @@ struct JarvisTaskInlineEditor: View {
         save()
     }
 
+    /// Saves a changed title. An empty one goes back to the saved words; one over the limit stays, with the message
+    /// showing why it is not saved. While a write is in flight it waits for the row to be free.
     private func commitTitle() {
-        guard !isLocked else { return }
-        if !validTitle { title = JarvisTaskTitle.plain(task.text); return }
+        guard !finished else { return }
+        if isLocked { pendingCommit = isDirty; return }
+        pendingCommit = false
+        if trimmedTitle.isEmpty { title = JarvisTaskTitle.plain(task.text); return }
         save()
     }
 
@@ -401,7 +469,13 @@ struct JarvisTaskDraft: Equatable {
     var priority = VaultTask.Priority.normal
 
     func resolved(today: String) -> Resolved {
-        let parsed = JarvisTaskQuickAdd.parse(text, today: today)
+        // A day, time or list set by hand leaves the words that said it in the title: the owner's typing is never
+        // dropped behind their back.
+        var parts: JarvisTaskQuickAdd.Parts = .all
+        if dueTouched { parts.remove(.date) }
+        if timeTouched { parts.remove(.time) }
+        if scopeTouched { parts.remove(.scope) }
+        let parsed = JarvisTaskQuickAdd.parse(text, today: today, extracting: parts)
         let time = timeTouched ? self.time : parsed.time
         var due = dueTouched ? self.due : parsed.due
         if time != nil, due == nil { due = today }
@@ -410,7 +484,12 @@ struct JarvisTaskDraft: Equatable {
     }
 
     func isValid(today: String) -> Bool {
-        (2...400).contains(resolved(today: today).title.unicodeScalars.count)
+        (2...JarvisTaskMetrics.titleLimit).contains(resolved(today: today).title.unicodeScalars.count)
+    }
+
+    /// Why Add is off, when it is the title that is wrong.
+    func isTooLong(today: String) -> Bool {
+        resolved(today: today).title.unicodeScalars.count > JarvisTaskMetrics.titleLimit
     }
 }
 
@@ -457,18 +536,25 @@ struct JarvisTaskNewCard: View {
                 .accessibilityLabel(copy.cancel)
                 .accessibilityIdentifier("notes.task.new.cancel")
             }
+            if draft.isTooLong(today: today) {
+                Text(copy.titleTooLong())
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(palette.critical)
+                    .padding(.leading, JarvisTaskMetrics.newChipsIndent)
+                    .accessibilityIdentifier("notes.task.new.titleTooLong")
+            }
             JarvisTaskWrap(spacing: 4) {
                 if let due = resolved.due {
                     JarvisTaskEditChip(
                         title: JarvisTaskFormat.due(date: due, time: nil, today: today, language: copy.language) ?? due,
-                        systemImage: "calendar", isOn: true, identifier: "notes.task.new.date"
+                        systemImage: JarvisTaskMetrics.calendar, isOn: true, identifier: "notes.task.new.date"
                     ) { dateOpen = true }
                         .popover(isPresented: $dateOpen) { datePicker(current: due) }
                 }
                 if let time = resolved.time {
                     JarvisTaskEditChip(
                         title: JarvisNotesLocalization.formattedDueTime(time, language: copy.language),
-                        systemImage: "clock", isOn: true, identifier: "notes.task.new.time"
+                        systemImage: JarvisTaskMetrics.clock, isOn: true, identifier: "notes.task.new.time"
                     ) {
                         timeDraft = JarvisTaskFormat.time(time) ?? Date()
                         timeOpen = true
@@ -551,23 +637,26 @@ struct JarvisTaskNewCard: View {
 struct JarvisTaskKeyboardBar: View {
     @Binding var draft: JarvisTaskDraft
     let today: String
+    let copy: JarvisNotesCopy
     let isSaving: Bool
+    /// An earlier Add ended without a clear answer, so a second one could duplicate the task.
+    let isUnconfirmed: Bool
     let onAdd: () -> Void
 
     var body: some View {
         let isToday = draft.resolved(today: today).due == today
         HStack(spacing: JarvisTaskMetrics.gap) {
             JarvisFloatingBar(isHug: true, showsSearch: false) {
-                JarvisFloatingBarButton(title: "Today", systemImage: "calendar", showsTitle: true, isExpanded: isToday,
+                JarvisFloatingBarButton(title: copy.today, systemImage: JarvisTaskMetrics.calendar, showsTitle: true, isExpanded: isToday,
                                         identifier: "notes.task.new.today") {
                     draft.due = isToday ? nil : today
                     draft.dueTouched = true
                     if isToday { draft.time = nil; draft.timeTouched = true }
                 }
-                JarvisFloatingBarButton(title: "Repeat", systemImage: "arrow.2.squarepath", showsTitle: true) {}
+                JarvisFloatingBarButton(title: copy[.repeatTitle], systemImage: JarvisTaskMetrics.repeatIcon, showsTitle: true) {}
                     .disabled(true)
                     .opacity(0.4)
-                JarvisFloatingBarButton(title: "Priority", systemImage: "flag", isExpanded: draft.priority != .normal,
+                JarvisFloatingBarButton(title: copy.priority, systemImage: JarvisTaskMetrics.priorityIcon, isExpanded: draft.priority != .normal,
                                         identifier: "notes.task.new.priority") {
                     switch draft.priority {
                     case .normal: draft.priority = .medium
@@ -575,14 +664,14 @@ struct JarvisTaskKeyboardBar: View {
                     case .high: draft.priority = .normal
                     }
                 }
-                JarvisFloatingBarButton(title: "Note", systemImage: "note.text") {}
+                JarvisFloatingBarButton(title: copy[.noteRow], systemImage: JarvisTaskMetrics.noteIcon) {}
                     .disabled(true)
                     .opacity(0.4)
             }
             Spacer(minLength: 0)
-            Button("Add", action: onAdd)
+            Button(copy[.addTask], action: onAdd)
                 .buttonStyle(JarvisDesignButtonStyle(.primary))
-                .disabled(isSaving || !draft.isValid(today: today))
+                .disabled(isSaving || isUnconfirmed || !draft.isValid(today: today))
                 .accessibilityIdentifier("notes.task.new.add")
         }
         .padding(.horizontal, JarvisTaskMetrics.cardGutter)
