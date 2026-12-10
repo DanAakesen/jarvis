@@ -27,8 +27,8 @@ export class WindowsBrowserChannel {
   async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
     signal.throwIfAborted();
     const connection = this.connections.get(session);
-    if (connection?.owner !== owner) throw new ToolRefusal('The originating Windows browser is disconnected.');
-    if (this.pending.size >= 16) throw new ToolRefusal('The Windows browser is busy.');
+    if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
+    if (this.pending.size >= 16) throw new ToolRefusal('The internal browser is busy.');
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
     return new Promise((resolve, reject) => {
@@ -43,7 +43,7 @@ export class WindowsBrowserChannel {
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
         if (success) resolve(value);
-        else reject(new ToolFailure('The Windows browser did not confirm the requested operation.'));
+        else reject(new ToolFailure('The internal browser did not confirm the requested operation.'));
       };
       this.pending.set(id, { owner, session, tabId: request.tabId, settle });
       signal.addEventListener('abort', stop, { once: true });

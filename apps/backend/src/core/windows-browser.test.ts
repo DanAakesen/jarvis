@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
+import { confirmToolCall } from './tool-calls.js';
+import { ToolFailure } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
 import { windowsTurn } from './windows-origin.js';
 
@@ -62,24 +64,50 @@ describe('Windows pane operations', () => {
     await expect(windowsTurn.run(origin,()=>agent.runSharedTask(task,request,new AbortController().signal))).rejects.toThrow(/share/i);
   });
 
-  it('sends a site request from the desktop app to Dan’s Chrome, and to the panel only when asked', async () => {
-    const origin = { ownerId:'owner', clientId:randomUUID(), surface:'desktop' as const };
-    const panel = vi.fn(async () => { throw Error('panel'); });
+  it('defaults Windows turns to the internal browser, honours explicit surface "chrome", and keeps non-Windows turns on Chrome', async () => {
+    const desktopOrigin = { ownerId:'owner', clientId:randomUUID(), surface:'desktop' as const };
+    const widgetOrigin = { ownerId:'owner', clientId:randomUUID(), surface:'widget' as const };
+    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') return { tabId: op.tabId };
+      if (op.kind === 'inspect') return { tabId: op.tabId, snapshotId: randomUUID(), title: 'Example', url: 'https://example.org/article', elements: [] };
+      throw Error('Unexpected op');
+    });
     const chrome = vi.fn(async () => { throw Error('chrome'); });
     const request = { principal:{objectId:'owner'}, server:{ownerObjectId:'owner',workspaceCommands:{requestWindowsBrowser:panel,execute:async()=>undefined},
       jarvisTools:{get:()=>({execute:chrome})},settingsStore:undefined}, log:{info:vi.fn(),warn:vi.fn()} } as unknown as FastifyRequest;
     const agent = createBrowserAgent({decide:async()=>({operation:'done',confidence:1})},{generateText:async()=>null,verifyCompletion:async()=>true});
     const browserDo = createBrowserAgentModule(agent).tools.find(tool=>tool.name==='browser_do')!;
-    const ask = (input: Record<string, unknown>) => windowsTurn.run(origin,()=>browserDo.execute(input,request,new AbortController().signal) as Promise<unknown>);
-    await expect(ask({goal:'Go to google',url:'https://www.google.com/'})).rejects.toThrow('chrome');
-    expect(chrome.mock.calls[0]?.[0]).toEqual({target:'url',value:'https://www.google.com/'});
+
+    // Default on desktop and widget turns goes to the internal browser (opens a new pane tab, create: true) without calling Chrome.
+    const fromDesktop = await windowsTurn.run(desktopOrigin, () =>
+      browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal));
+    expect(fromDesktop).toMatchObject({ status: 'completed', browser: 'internal browser' });
+    expect(panel.mock.calls[0]?.[1]).toMatchObject({ kind: 'open', url: 'https://example.org/article', create: true });
+    expect(chrome).not.toHaveBeenCalled();
+
+    panel.mockClear();
+    const fromWidget = await windowsTurn.run(widgetOrigin, () =>
+      browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal));
+    expect(fromWidget).toMatchObject({ status: 'completed', browser: 'internal browser' });
+    expect(panel.mock.calls[0]?.[1]).toMatchObject({ kind: 'open', url: 'https://example.org/article', create: true });
+    expect(chrome).not.toHaveBeenCalled();
+
+    // Explicit surface:"chrome" routes to the external browser (Chrome).
+    panel.mockClear();
+    await expect(windowsTurn.run(desktopOrigin, () =>
+      browserDo.execute({ goal: 'Go to google in Chrome', url: 'https://www.google.com/', surface: 'chrome' }, request, new AbortController().signal)))
+      .rejects.toThrow('chrome');
+    expect(chrome.mock.calls[0]?.[0]).toEqual({ target: 'url', value: 'https://www.google.com/' });
     expect(panel).not.toHaveBeenCalled();
-    await expect(ask({goal:'Show the article',url:'https://example.org/article',surface:'panel'})).rejects.toThrow();
-    expect(panel).toHaveBeenCalledTimes(1);
-    await expect(browserDo.execute({goal:'Show the article',surface:'panel'},request,new AbortController().signal)).rejects.toThrow(/only available from the Jarvis app/u);
+
+    // Outside the Windows app (e.g. iPhone/web), omitted surface still goes to Chrome and surface:"panel" is refused.
+    chrome.mockClear();
+    await expect(browserDo.execute({ goal: 'Go to google', url: 'https://www.google.com/' }, request, new AbortController().signal)).rejects.toThrow('chrome');
+    expect(chrome).toHaveBeenCalledTimes(1);
+    await expect(browserDo.execute({ goal: 'Show the article', surface: 'panel' }, request, new AbortController().signal)).rejects.toThrow(/only available from the Jarvis app/u);
   });
 
-  it('observes a shared app tab in one step only on explicit mode "observe", redacts sensitive controls and credential URL params without false positives, and keeps no-mode on the act path', async () => {
+  it('observes a shared internal browser tab in one call, returns observed on zero-action act, and redacts sensitive fields without false positives', async () => {
     const tabId = 'web-' + randomUUID();
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const grant = randomUUID();
@@ -138,13 +166,13 @@ describe('Windows pane operations', () => {
     const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
     const browserDo = tools.find((tool) => tool.name === 'browser_do')!;
 
-    // Explicit observe finishes in 1 inspect call, carries acted:false, redacts sensitive controls & URL params, and never calls decide/Chrome.
+    // Explicit observe finishes in 1 inspect call, carries acted:false, redacts sensitive controls & URL params, and tells PI not to make a second call.
     const observed = await windowsTurn.run(origin, () =>
       browserDoShared.execute({ goal: 'Can you see the browser window?', mode: 'observe' }, request, new AbortController().signal));
     expect(observed).toMatchObject({
       status: 'completed',
       acted: false,
-      browser: 'shared app tab',
+      browser: 'shared internal browser tab',
       tabId,
       steps: 1,
       observed: {
@@ -162,12 +190,13 @@ describe('Windows pane operations', () => {
         ],
       },
     });
-    expect((observed as { result: string }).result).toContain('Nothing was clicked or changed; to take an action, call again with mode "act".');
+    expect((observed as { result: string }).result).toContain('without making another browser call');
+    expect((observed as { result: string }).result).not.toContain('call again with mode "act"');
     expect(observe).toHaveBeenCalledTimes(1);
     expect(decide).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
     expect(pcTool).not.toHaveBeenCalled();
-    expect(progressCommands[0]?.view?.data?.content).toContain('Browser: shared app tab');
+    expect(progressCommands[0]?.view?.data?.content).toContain('Browser: shared internal browser tab');
 
     // Empty snapshot reports empty/loading instead of bare completed.
     empty = true;
@@ -176,23 +205,28 @@ describe('Windows pane operations', () => {
     expect(emptyResult).toMatchObject({ status: 'completed', acted: false, steps: 1 });
     expect((emptyResult as { result: string }).result).toMatch(/empty or was still loading/u);
 
-    // Omitting mode stays on the act path (calls Decision), even for look-like phrasing.
+    // Even if mode is omitted on a look-only question and Decision returns done with zero actions, the response includes observed so no second call is needed.
     empty = false;
     observe.mockClear();
     const actResult = await windowsTurn.run(origin, () =>
-      browserDoShared.execute({ goal: 'Read the terms and accept them' }, request, new AbortController().signal));
-    expect(actResult).toMatchObject({ status: 'completed', browser: 'shared app tab', tabId });
-    expect((actResult as { acted?: boolean }).acted).toBeUndefined();
+      browserDoShared.execute({ goal: 'Can you see what is on the page?' }, request, new AbortController().signal));
+    expect(actResult).toMatchObject({
+      status: 'completed',
+      acted: false,
+      browser: 'shared internal browser tab',
+      tabId,
+      observed: { title: 'Hotpot Tokenization Guide 2026', url: 'https://example.org/docs?q=hotpot&page=2#section=top' },
+    });
     expect(decide).toHaveBeenCalledTimes(1);
     expect(verify).toHaveBeenCalledTimes(1);
 
     // Another tabId is refused.
     await expect(windowsTurn.run(origin, () =>
       browserDo.execute({ goal: 'Can you see it?', mode: 'observe', tabId: 'web-' + randomUUID() }, request, new AbortController().signal)))
-      .rejects.toThrow(/only covers the shared Jarvis browser tab/u);
+      .rejects.toThrow(/only covers the shared internal browser tab/u);
   });
 
-  it('returns not_completed with the last observation if an act run on a shared app tab hits the step limit with zero actions', async () => {
+  it('returns not_completed with the last observation if an act run on a shared internal browser tab hits the step limit with zero actions', async () => {
     const tabId = 'web-' + randomUUID();
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const grant = randomUUID();
@@ -232,7 +266,7 @@ describe('Windows pane operations', () => {
     expect(noActResult).toMatchObject({
       status: 'not_completed',
       acted: false,
-      browser: 'shared app tab',
+      browser: 'shared internal browser tab',
       tabId,
       steps: 2,
       observed: { title: 'Status Page', url: 'https://example.org/status?view=all' },
@@ -251,18 +285,19 @@ describe('Windows pane operations', () => {
       .rejects.toThrow(/stopped after 2 steps without verified completion/u);
   });
 
-  it('refuses url on the shared path, preserves Voice routing, and navigates the originating tab on unshared browser turns', async () => {
+  it('navigates a shared internal browser tab under the same validated grant, honours explicit Chrome on Chat and Windows Voice, and refuses ungranted navigation', async () => {
     const tabId = 'web-' + randomUUID();
     const typedOrigin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const grant = randomUUID();
     const chrome = vi.fn(async () => { throw Error('chrome'); });
-    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+    const panel = vi.fn(async (origin: typeof typedOrigin & { grant?: string }, op: WindowsBrowserRequest) => {
       if (op.kind === 'open') {
-        expect(op).toEqual({ kind: 'open', tabId, url: 'https://example.org/article', create: false });
+        expect(op.create).toBe(false);
+        expect(op.tabId).toBe(tabId);
         return { tabId };
       }
       if (op.kind === 'inspect') {
-        return { tabId, snapshotId: randomUUID(), title: 'Article', url: 'https://example.org/article', elements: [] };
+        return { tabId, snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [] };
       }
       throw Error('Unexpected op');
     });
@@ -283,39 +318,147 @@ describe('Windows pane operations', () => {
     const browserDo = tools.find((tool) => tool.name === 'browser_do')!;
     const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
 
-    // Item 6: passing url on the shared path is refused instead of silently dropped.
+    // Default browser_do with url on a shared internal browser tab navigates that granted tab (create: false, grant attached).
+    const navigatedViaDo = await windowsTurn.run(typedOrigin, () =>
+      browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, sharedRequest, new AbortController().signal));
+    expect(navigatedViaDo).toMatchObject({ status: 'completed', browser: 'shared internal browser tab', tabId });
+    expect(panel.mock.calls[0]?.[0]).toMatchObject({ tabId, grant });
+    expect(panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+    expect(chrome).not.toHaveBeenCalled();
+
+    // browser_do_shared with url on a shared internal browser tab also navigates the granted tab.
+    panel.mockClear();
+    const navigatedViaShared = await windowsTurn.run(typedOrigin, () =>
+      browserDoShared.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, sharedRequest, new AbortController().signal));
+    expect(navigatedViaShared).toMatchObject({ status: 'completed', browser: 'shared internal browser tab', tabId });
+    expect(panel.mock.calls[0]?.[0]).toMatchObject({ tabId, grant });
+    expect(panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId, url: 'https://www.youtube.com/', create: false });
+
+    // Refuses a mismatched tab grant on shared navigation.
+    const wrongGrantRequest = {
+      ...sharedRequest,
+      sharedScreenContext: { screenDescription: 'The docs tab', windowsTab: { id: 'web-' + randomUUID(), grant } },
+    } as unknown as FastifyRequest;
     await expect(windowsTurn.run(typedOrigin, () =>
-      browserDo.execute({ goal: 'Go to example', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
+      browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, wrongGrantRequest, new AbortController().signal)))
+      .rejects.toThrow(/Share the originating internal browser tab/u);
+
+    // Refuses url on a shared Chrome screen (no windowsTab grant).
+    const sharedChromeRequest = {
+      ...sharedRequest,
+      sharedScreenContext: { screenDescription: 'A Chrome window' },
+    } as unknown as FastifyRequest;
+    await expect(browserDoShared.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, sharedChromeRequest, new AbortController().signal))
       .rejects.toThrow(/cannot navigate to a new URL/u);
+
+    // Explicit surface:"chrome" routes to Chrome on both typed Chat and Windows Voice shared-tab turns.
     await expect(windowsTurn.run(typedOrigin, () =>
-      browserDoShared.execute({ goal: 'Go to example', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
-      .rejects.toThrow(/cannot navigate to a new URL/u);
-    // Explicit surface:"chrome" on a typed shared tab still routes to Chrome.
-    await expect(windowsTurn.run(typedOrigin, () =>
-      browserDo.execute({ goal: 'Go to example', surface: 'chrome', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
+      browserDo.execute({ goal: 'Go to YouTube in Chrome', surface: 'chrome', url: 'https://www.youtube.com/' }, sharedRequest, new AbortController().signal)))
       .rejects.toThrow('chrome');
     expect(chrome).toHaveBeenCalledTimes(1);
 
-    // Item 5: on a Voice shared-tab turn (origin.grant bound), surface:"chrome" does not bypass the shared path.
     const voiceOrigin = { ...typedOrigin, grant };
     chrome.mockClear();
     await expect(windowsTurn.run(voiceOrigin, () =>
-      browserDo.execute({ goal: 'Go to example', surface: 'chrome', url: 'https://example.org/' }, sharedRequest, new AbortController().signal)))
-      .rejects.toThrow(/cannot navigate to a new URL/u);
-    expect(chrome).not.toHaveBeenCalled();
+      browserDo.execute({ goal: 'Go to YouTube in Chrome', surface: 'chrome', url: 'https://www.youtube.com/' }, sharedRequest, new AbortController().signal)))
+      .rejects.toThrow('chrome');
+    expect(chrome).toHaveBeenCalledTimes(1);
 
-    // Item 4: on an unshared Windows browser turn, surface:"panel" with url navigates origin.tabId (create: false).
+    // On an unshared Windows browser turn, omitted surface with url navigates origin.tabId (create: false).
+    panel.mockClear();
     const unsharedRequest = {
       ...sharedRequest,
       requireSharedScreenContext: false,
       sharedScreenContext: undefined,
     } as unknown as FastifyRequest;
     const opened = await windowsTurn.run(typedOrigin, () =>
-      browserDo.execute({ goal: 'Show the article', surface: 'panel', url: 'https://example.org/article' }, unsharedRequest, new AbortController().signal));
-    expect(opened).toMatchObject({ status: 'completed', browser: 'Jarvis app panel tab', tabId });
+      browserDo.execute({ goal: 'Show the article', url: 'https://example.org/article' }, unsharedRequest, new AbortController().signal));
+    expect(opened).toMatchObject({ status: 'completed', browser: 'internal browser', tabId });
+    expect(panel.mock.calls[0]?.[0]).not.toHaveProperty('grant');
+    expect(panel.mock.calls[0]?.[1]).toEqual({ kind: 'open', tabId, url: 'https://example.org/article', create: false });
   });
 
-  it('refuses reading an unshared panel tab when no share grant is bound to the turn', async () => {
+  it('reports truthfully when navigation succeeded in Chrome or the internal browser and only a later step failed', async () => {
+    const toolsMap = new Map<string, { execute: ReturnType<typeof vi.fn> }>([
+      ['pc_open', { execute: vi.fn(async () => ({ opened: true })) }],
+      ['pc_browser_tabs', { execute: vi.fn(async () => ({ tabs: [{ id: 'tab-1', title: 'YouTube', url: 'https://www.youtube.com/', focused: true }], nextOffset: null })) }],
+      ['pc_browser_snapshot', { execute: vi.fn(async () => { throw new ToolFailure('The PC could not complete that command.'); }) }],
+    ]);
+    const request = {
+      principal: { objectId: 'owner' },
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: { execute: async () => undefined },
+        jarvisTools: { get: (name: string) => toolsMap.get(name) },
+        settingsStore: undefined,
+      },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const agent = createBrowserAgent({ decide: vi.fn() }, { generateText: async () => null, verifyCompletion: vi.fn() });
+    const browserDo = createBrowserAgentModule(agent).tools.find((tool) => tool.name === 'browser_do')!;
+
+    // Chrome opened YouTube, then snapshot failed (e.g. window closed mid-task) -> truthful outcomeUnknown failure, never "Not done."
+    let caught: unknown;
+    try {
+      await browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/', surface: 'chrome' }, request, new AbortController().signal);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ToolFailure);
+    expect((caught as ToolFailure).outcomeUnknown).toBe(true);
+    expect((caught as ToolFailure).message).toBe(
+      'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
+    );
+    expect(confirmToolCall('browser_do', 'error', {
+      error: (caught as ToolFailure).message,
+      outcomeUnknown: (caught as ToolFailure).outcomeUnknown,
+    })).toBe((caught as ToolFailure).message);
+
+    // Chrome opened YouTube, then listing tabs failed (extension / window closed) -> truthful listing failure.
+    toolsMap.set('pc_browser_tabs', { execute: vi.fn(async () => { throw new ToolFailure('The PC could not complete that command.'); }) });
+    let listCaught: unknown;
+    try {
+      await browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/', surface: 'chrome' }, request, new AbortController().signal);
+    } catch (error) {
+      listCaught = error;
+    }
+    expect(listCaught).toBeInstanceOf(ToolFailure);
+    expect((listCaught as ToolFailure).outcomeUnknown).toBe(true);
+    expect((listCaught as ToolFailure).message).toBe(
+      'Opened https://www.youtube.com/ in the external browser (Chrome), but finding the opened tab failed: The PC could not complete that command.',
+    );
+
+    // Internal browser opened the page, then inspect failed -> truthful post-navigation failure.
+    const tabId = 'web-' + randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const panelRequest = {
+      ...request,
+      server: {
+        ...request.server,
+        workspaceCommands: {
+          execute: async () => undefined,
+          requestWindowsBrowser: vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+            if (op.kind === 'open') return { tabId };
+            throw new ToolFailure('The internal browser did not confirm the requested operation.');
+          }),
+        },
+      },
+    } as unknown as FastifyRequest;
+    let panelCaught: unknown;
+    try {
+      await windowsTurn.run(origin, () =>
+        browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, panelRequest, new AbortController().signal));
+    } catch (error) {
+      panelCaught = error;
+    }
+    expect(panelCaught).toBeInstanceOf(ToolFailure);
+    expect((panelCaught as ToolFailure).outcomeUnknown).toBe(true);
+    expect((panelCaught as ToolFailure).message).toBe(
+      'Opened https://www.youtube.com/ in the internal browser, but reading the page failed: The internal browser did not confirm the requested operation.',
+    );
+  });
+
+  it('refuses reading an unshared internal browser tab when no share grant is bound to the turn', async () => {
     const tabId = 'web-' + randomUUID();
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     const observe = vi.fn();
@@ -335,14 +478,14 @@ describe('Windows pane operations', () => {
     const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
 
     await expect(windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'What is on this page?', surface: 'panel', mode: 'observe' }, request, new AbortController().signal)))
+      browserDo.execute({ goal: 'What is on this page?', mode: 'observe' }, request, new AbortController().signal)))
       .rejects.toThrow(/not shared with this turn/u);
     await expect(windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Click the link', surface: 'panel' }, request, new AbortController().signal)))
+      browserDo.execute({ goal: 'Click the link' }, request, new AbortController().signal)))
       .rejects.toThrow(/not shared with this turn/u);
     await expect(windowsTurn.run(origin, () =>
       browserDoShared.execute({ goal: 'Can you see it?' }, request, new AbortController().signal)))
-      .rejects.toThrow(/share a Chrome tab or Jarvis browser tab/u);
+      .rejects.toThrow(/share an external browser \(Chrome\) tab or an internal browser tab/u);
     expect(observe).not.toHaveBeenCalled();
   });
 });
