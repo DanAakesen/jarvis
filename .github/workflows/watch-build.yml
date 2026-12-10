@@ -205,41 +205,6 @@ jobs:
           launch com.danaakesen.jarvis --component-gallery --gallery-appearance=dark
           sleep 3; shot orb-gallery-dark
 
-      - name: Capture composer states
-        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
-        # The composer's lights, ring button and live icons, and the voice bar in the composer's place (#2343, #2335).
-        # Stills only: the lights move, so these show where they are, not how they travel. Synthetic fixture data only.
-        continue-on-error: true
-        timeout-minutes: 8
-        run: |
-          set -uo pipefail
-          source "$RUNNER_TEMP/sim-helpers.sh"
-          SIM_ID="$(phone_id)"
-          if [[ -z "$SIM_ID" ]]; then
-            echo "::warning::No iPhone Pro simulator; skipping composer captures."
-            exit 0
-          fi
-          sim_gate "$SIM_ID" "the composer captures" || exit 0
-          OUT="$RUNNER_TEMP/iphone-screenshots"
-          mkdir -p "$OUT"
-          APP=com.danaakesen.jarvis
-          MINI=(--screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-minimized)
-          for mode in dark light; do
-            bounded xcrun simctl ui "$SIM_ID" appearance "$mode" || true
-            launch "$APP" --component-gallery --gallery-page=composer "--gallery-appearance=$mode"
-            sleep 4; shot "composer-gallery-$mode"
-            launch "$APP" --ui-test-navigation --ui-test-today
-            sleep 7; shot "composer-home-$mode"
-            launch "$APP" --screenshot-chat-fixture --screenshot-chat-keyboard
-            sleep 7; shot "composer-chat-typing-$mode"
-            launch "$APP" --ui-test-navigation --ui-test-today "${MINI[@]}"
-            sleep 7; shot "composer-home-voice-bar-$mode"
-            launch "$APP" --screenshot-chat-fixture "${MINI[@]}"
-            sleep 7; shot "composer-chat-voice-bar-$mode"
-          done
-          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
-          bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
-
       - name: Capture Home widget layouts
         if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
