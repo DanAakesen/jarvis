@@ -25,11 +25,12 @@ import {
   type TaskEventArchive,
 } from './task-event-archive.js';
 
-interface TaskRow extends Omit<TaskRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'nextAttemptAt'> {
+interface TaskRow extends Omit<TaskRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'nextAttemptAt' | 'latestSessionEndedAt'> {
   createdAt: Date | string;
   startedAt: Date | string | null;
   finishedAt: Date | string | null;
   nextAttemptAt: Date | string | null;
+  latestSessionEndedAt?: Date | string | null;
 }
 
 interface ProactiveTaskRow extends Omit<ProactiveTaskStatus, 'createdAt' | 'startedAt' | 'pullRequestOpenedAt'> {
@@ -97,7 +98,9 @@ const taskColumns = `CAST(id AS varchar(19)) AS id, CAST(project_id AS varchar(1
   priority, attempt_count AS attemptCount, next_attempt_at AS nextAttemptAt, branch,
   created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt,
   (SELECT TOP (1) session.end_reason FROM dbo.sandbox_sessions AS session
-    WHERE session.task_id = dbo.tasks.id ORDER BY session.started_at DESC, session.id DESC) AS latestSessionEndReason`;
+    WHERE session.task_id = dbo.tasks.id ORDER BY session.started_at DESC, session.id DESC) AS latestSessionEndReason,
+  (SELECT TOP (1) session.ended_at FROM dbo.sandbox_sessions AS session
+    WHERE session.task_id = dbo.tasks.id ORDER BY session.started_at DESC, session.id DESC) AS latestSessionEndedAt`;
 
 const insertedTaskColumns = `CAST(inserted.id AS varchar(19)) AS id,
   CAST(inserted.project_id AS varchar(19)) AS projectId,
@@ -107,6 +110,7 @@ const insertedTaskColumns = `CAST(inserted.id AS varchar(19)) AS id,
   inserted.reasoning_override AS reasoningOverride, inserted.state, inserted.activity,
   inserted.priority, inserted.attempt_count AS attemptCount, inserted.next_attempt_at AS nextAttemptAt,
   inserted.branch, CAST(NULL AS nvarchar(16)) AS latestSessionEndReason,
+  CAST(NULL AS datetime2(7)) AS latestSessionEndedAt,
   inserted.created_at AS createdAt, inserted.started_at AS startedAt,
   inserted.finished_at AS finishedAt`;
 const sleepSwitchLock = 'jarvis.backend-sleep-switch';
@@ -117,12 +121,14 @@ function iso(value: Date | string | null): string | null {
 }
 
 function toTask(row: TaskRow): TaskRecord {
+  const { latestSessionEndedAt, ...rest } = row;
   return {
-    ...row,
+    ...rest,
     createdAt: iso(row.createdAt) as string,
     startedAt: iso(row.startedAt),
     finishedAt: iso(row.finishedAt),
     nextAttemptAt: iso(row.nextAttemptAt),
+    ...(latestSessionEndedAt !== undefined ? { latestSessionEndedAt: iso(latestSessionEndedAt) } : {}),
   };
 }
 
