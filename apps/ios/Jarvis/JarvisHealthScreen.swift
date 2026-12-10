@@ -98,13 +98,13 @@ struct JarvisHealthPage: View {
     // MARK: Tab bar
 
     private var bar: some View {
-        JarvisFloatingBar(isHug: true, showsSearch: false) {
+        JarvisFloatingBar(showsSearch: false) {
             JarvisFloatingBarTabs(
                 title: copy.text(.title),
                 items: JarvisHealthTab.allCases.map {
                     JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
                 },
-                selection: $tab, isHug: true
+                selection: $tab
             )
             JarvisFloatingBarSeparator()
             JarvisMenuButton(
