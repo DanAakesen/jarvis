@@ -541,6 +541,14 @@ class DeployTriggerTests(unittest.TestCase):
         configuration = re.search(r"RELEASE_CONFIGURATION: >-\n(.*?)\n        run:", deploy, re.S).group(1)
         self.assertEqual(used, set(re.findall(r"toJSON\(vars\.([A-Z0-9_]+)\)", configuration)))
 
+    def test_every_path_that_feeds_a_production_part_starts_deploy(self):
+        tracked = subprocess.run(["git", "ls-files"], cwd=ROOT, check=True, capture_output=True,
+                                 text=True).stdout.splitlines()
+        feeds = [path for path in tracked if deploy_parts(path)]
+        self.assertGreater(len(feeds), 100)
+        for path in feeds:
+            self.assertTrue(self.triggers(path), f"{path} feeds {sorted(deploy_parts(path))} but is not in Deploy's paths")
+
 
 class DeployWorkflowTests(unittest.TestCase):
     def test_workflow_keeps_main_only_oidc_and_exact_qualification_before_azure(self):
@@ -567,6 +575,14 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertIn("Wait for the exact PI-configured backend revision", pi_block)
         self.assertIn("needs.pi-agent.outputs.backend-revision", deploy)
         self.assertNotIn("if: ${{ inputs.measure_pi == true }}\n        run: |\n          for _ in $(seq 1 20);", deploy)
+
+    def test_each_plan_output_is_one_expression_of_its_own_step_output(self):
+        deploy = (ROOT / ".github/workflows/deploy.yml").read_text()
+        block = deploy[deploy.index("    outputs:\n      infra:"):deploy.index("    steps:", deploy.index("    outputs:\n      infra:"))]
+        outputs = re.findall(r"^      ([a-z_]+): (.*)$", block, re.M)
+        self.assertIn("superseded", dict(outputs))
+        for name, value in outputs:
+            self.assertRegex(value, rf"^\$\{{\{{ (steps\.plan\.outputs\.{name}|github\.run_attempt) \}}\}}$", name)
 
     def test_enabled_vault_mirror_cannot_silently_fall_back(self):
         script = (ROOT / ".github/scripts/deploy_bicep.sh").read_text()

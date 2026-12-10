@@ -137,7 +137,7 @@ jobs:
       web: ${{ steps.plan.outputs.web }}
       agent: ${{ steps.plan.outputs.agent }}
       pi_agent: ${{ steps.plan.outputs.pi_agent }}
-      superseded: ${{ steps.plan.outputs.superseded }} ${{ steps.plan.outputs.superseded }}
+      superseded: ${{ steps.plan.outputs.superseded }}
       mirror_wait: ${{ steps.plan.outputs.mirror_wait }}
       attempt: ${{ github.run_attempt }}
     steps:

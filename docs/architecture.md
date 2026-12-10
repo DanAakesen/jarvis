@@ -284,7 +284,7 @@ Foreground PI tracks input, cached input and output separately; background reser
 - **P0: same tools in Chat and Voice.** One foreground PI conversation and dispatcher; do not add a second provider or path to mask failure.
 - **Model decides; code proves facts.** No new approval or confirmation gates for PI except delete and the approvals Dan keeps: calendar changes, Windows PC control, Foundry model deployment changes, and saving a nutrition estimate, which stays a proposal until he confirms it ([decisions](decisions.md#2026-12-07--local-development-workers-orchestrator-merge-and-approvals-that-stay)). That product rule does not remove sign-in, owner identity, data provenance or safe delivery checks. An accepted request or APNs send is not proof of the final outcome.
 - **Unknown outcomes stay unknown.** Use actual receipts and require a readback before recommending a retry of a potentially committed action.
-- **Qualify the exact tree.** Merge through a PR with green checks for its current head on current `main`, plus an independent review when the change is sensitive (see the merge gate); the PR author may merge after those checks. See [merge and release](agent-context.md#merge-and-release).
+- **Qualify the exact tree.** Merge through a PR with green checks for its current head on current `main`, plus an independent review when the change is sensitive (production data, sign-in and permissions, infrastructure and deploy, workflows that use secrets, OIDC, permissions or the Runner deploy, large iPhone changes; see the merge gate); the PR author may merge after those checks. See [merge and release](agent-context.md#merge-and-release).
 
 ## Windows app
 
