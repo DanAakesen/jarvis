@@ -81,7 +81,7 @@ describe('Windows turn routing', () => {
     expect(windowsOriginForMessage('owner', id)).toBeUndefined();
   });
 
-  it('names internal browser and external browser (Chrome) consistently, explains widget and reading-pane limits, and defaults desktop Chat to the internal browser', () => {
+  it('names internal browser and external browser (Chrome) consistently, explains widget and internal-browser limits, and defaults desktop Chat to the internal browser', () => {
     const widget = windowsPresentation('widget');
     expect(widget).toContain('no internal browser pane here');
     expect(widget).toContain('do not call browser_do with surface "panel" or omit surface');
@@ -93,10 +93,11 @@ describe('Windows turn routing', () => {
     expect(shared).toContain('external browser (Chrome');
     expect(shared).toContain('explicitly shared with this turn');
     expect(shared).toContain('pass url to navigate this shared tab');
-    expect(shared).toContain('click links/buttons/checkboxes/radios');
-    expect(shared).toContain('no Enter key');
-    expect(shared).toContain('password, payment and code fields are never listed');
-    expect(shared).toContain('Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere');
+    expect(shared).toContain('click any listed control');
+    expect(shared).toContain('replaces the field’s content');
+    expect(shared).toContain('Enter to submit');
+    expect(shared).toContain('Ctrl+A and Ctrl+Enter');
+    expect(shared).toContain('Password, payment-card and one-time/verification code fields and values are never available');
     expect(shared).toContain('make ONE call with mode "observe"');
     expect(shared).toContain('ONLY when Dan explicitly asks for it');
     expect(shared).toContain('ask whether to use the external browser (Chrome) instead of switching silently');
@@ -105,8 +106,8 @@ describe('Windows turn routing', () => {
     expect(unshared).toContain('internal browser');
     expect(unshared).toContain('external browser (Chrome');
     expect(unshared).toContain('only navigate, read, click links, scroll and wait');
-    expect(unshared).toContain('form controls are listed only on shared tabs');
-    expect(unshared).toContain('Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere');
+    expect(unshared).toContain('form controls, typing, selecting, keys and focused typing require a shared tab');
+    expect(unshared).toContain('Password, payment-card and one-time/verification code fields and values are never available');
     expect(unshared).toContain('By default, web navigation');
     expect(unshared).toContain('ONLY when Dan explicitly asks for it');
     expect(windowsPresentation('desktop', true)).toContain('By default, web navigation');

@@ -5,9 +5,21 @@ const namedKeys = new Set([
   'pageup', 'pagedown', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright',
 ]);
 
+const internalBrowserNamedKeys = new Set([
+  'enter', 'tab', 'escape', 'esc', 'space', 'backspace', 'delete', 'home', 'end',
+  'pageup', 'pagedown', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright',
+]);
+
 const commonKeySequences: readonly KeySequence[] = [
   ['Ctrl+P'], ['Ctrl+Shift+P'], ['Ctrl+L'], ['Ctrl+F'], ['Ctrl+S'], ['Ctrl+A'], ['Ctrl+W'],
   ['Ctrl+Enter'], ['Enter'], ['Tab'], ['Escape'], ['Backspace'], ['Delete'],
+];
+
+const internalBrowserCommonKeySequences: readonly KeySequence[] = [
+  ['Enter'], ['Tab'], ['Shift+Tab'], ['Escape'], ['Space'], ['Backspace'], ['Delete'],
+  ['Home'], ['End'], ['PageUp'], ['PageDown'],
+  ['ArrowUp'], ['ArrowDown'], ['ArrowLeft'], ['ArrowRight'],
+  ['Ctrl+A'], ['Ctrl+Enter'],
 ];
 
 const shortcutHints: Record<string, readonly string[]> = {
@@ -56,6 +68,38 @@ export function isSafeKeySequence(value: unknown, closeIntent: boolean): value i
       return false;
     return !(modifiers.includes('Alt') && key.toLowerCase() === 'f4' && !closeIntent);
   });
+}
+
+/** Narrower key allow-list matching the Windows internal browser client (shared tabs only). */
+export function isSafeInternalBrowserKeySequence(value: unknown): value is KeySequence {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 4) return false;
+  return value.every(chord => {
+    if (typeof chord !== 'string' || chord.length > 32) return false;
+    const parsed = parseChord(chord);
+    if (!parsed) return false;
+    const { modifiers, key } = parsed;
+    const lowerKey = key.toLowerCase();
+    if (modifiers.length === 1 && modifiers[0] === 'Ctrl') {
+      return lowerKey === 'a' || lowerKey === 'enter';
+    }
+    if (modifiers.length === 0 || (modifiers.length === 1 && modifiers[0] === 'Shift')) {
+      return (key.length === 1 && key.charCodeAt(0) >= 0x21 && key.charCodeAt(0) <= 0x7e) ||
+        internalBrowserNamedKeys.has(lowerKey);
+    }
+    return false;
+  });
+}
+
+export function internalBrowserKeySequencesFor(goal: string): KeySequence[] {
+  const candidates: KeySequence[] = [...internalBrowserCommonKeySequences];
+  const mentioned = [...goal.matchAll(
+    /\b(?:Ctrl|Shift)\s*\+\s*(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|[A-Za-z0-9])\b|\b(?:Enter|Tab|Escape|Esc|Space|Backspace|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)\b/giu,
+  )].map(match => match[0]!.replace(/\s+/gu, ''));
+  for (const chord of mentioned) candidates.push([chord]);
+  if (/\b(?:then|followed by)\b/iu.test(goal) && mentioned.length >= 2 && mentioned.length <= 4) {
+    candidates.push(mentioned);
+  }
+  return uniqueSequences(candidates.filter(sequence => isSafeInternalBrowserKeySequence(sequence)));
 }
 
 export function isIrreversibleKeySequence(sequence: KeySequence): boolean {

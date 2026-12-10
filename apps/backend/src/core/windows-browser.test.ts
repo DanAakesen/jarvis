@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
+import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
+import { isSafeInternalBrowserKeySequence, isSafeKeySequence } from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
@@ -84,6 +85,9 @@ describe('Windows pane operations', () => {
         { reason: 'action_unavailable', errorClass: ToolRefusal, pattern: /action is not available/u },
         { reason: 'tab_exists', errorClass: ToolRefusal, pattern: /tab already exists/u },
         { reason: 'page_changed', errorClass: ToolFailure, pattern: /page changed/u },
+        { reason: 'confirmation_required', errorClass: ToolRefusal, pattern: /confirmation/u },
+        { reason: 'covered', errorClass: ToolRefusal, pattern: /covered by another element/u },
+        { reason: 'blocked', errorClass: ToolRefusal, pattern: /blocked/u },
       ];
       for (const testCase of notPerformedCases) {
         const openCase = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org', create: false }, signal);
@@ -774,17 +778,29 @@ describe('Windows pane operations', () => {
         && error.outcomeUnknown === true
         && /verifying completion failed: Verifier unavailable\./u.test(error.message));
 
-    // 3. Policy ToolRefusals (unsupported keys, ungranted type) stay ToolRefusal even after navigation and never send act.
+    // 3. Policy ToolRefusals (ungranted keys/type_focused/type/non-link click) stay ToolRefusal even after navigation and never send act.
     panel.mockClear();
     const keysAgent = createBrowserAgent(
-      { decide: async () => ({ operation: 'keys', keys: ['Control+l'], confidence: 1 }) },
+      { decide: async () => ({ operation: 'keys', keys: ['Enter'], confidence: 1 }) },
       { generateText: async () => null, verifyCompletion: async () => true },
     );
     const keysDo = createBrowserAgentModule(keysAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
-      keysDo.execute({ goal: 'Focus address bar', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      keysDo.execute({ goal: 'Press Enter', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
       .rejects.toSatisfy((error: unknown) =>
-        error instanceof ToolRefusal && /Keyboard shortcuts and focused typing are unavailable in the internal browser/u.test(error.message));
+        error instanceof ToolRefusal && /Keyboard shortcuts and focused typing in the internal browser only work in a shared tab/u.test(error.message));
+    expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
+
+    panel.mockClear();
+    const focusedTypeAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'type_focused', text: 'headphones', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const focusedTypeDo = createBrowserAgentModule(focusedTypeAgent).tools.find((t) => t.name === 'browser_do')!;
+    await expect(windowsTurn.run(origin, () =>
+      focusedTypeDo.execute({ goal: 'Type "headphones"', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /Keyboard shortcuts and focused typing in the internal browser only work in a shared tab/u.test(error.message));
     expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
 
     panel.mockClear();
@@ -876,6 +892,212 @@ describe('Windows pane operations', () => {
       browserDoShared.execute({ goal: 'Can you see it?' }, request, new AbortController().signal)))
       .rejects.toThrow(/share an external browser \(Chrome\) tab or an internal browser tab/u);
     expect(observe).not.toHaveBeenCalled();
+  });
+
+  it('allows keys, type_focused and non-link clicks on a shared internal browser tab without ever sending confirmed or leaking the grant', async () => {
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const sentActs: Array<Record<string, unknown>> = [];
+    let step = 0;
+    const panel = vi.fn(async (reqOrigin: typeof origin & { grant?: string }, op: WindowsBrowserRequest) => {
+      expect(reqOrigin.grant).toBe(grant);
+      if (op.kind === 'inspect') {
+        return {
+          tabId,
+          snapshotId: `snap-${step}`,
+          title: 'Form',
+          url: 'https://example.org/form',
+          elements: [
+            { index: 0, role: 'textbox', name: 'Search', value: '' },
+            { index: 1, role: 'checkbox', name: 'Remember', value: '' },
+            { index: 2, role: 'button', name: 'Submit', value: '' },
+          ],
+        };
+      }
+      if (op.kind === 'act') {
+        sentActs.push(op.input as unknown as Record<string, unknown>);
+        step += 1;
+        return { acted: true, action: op.input.action };
+      }
+      throw new Error('Unexpected op');
+    });
+    const sharedRequest = {
+      principal: { objectId: 'owner' },
+      server: { ownerObjectId: 'owner', workspaceCommands: { requestWindowsBrowser: panel, execute: async () => undefined }, jarvisTools: { get: vi.fn() }, settingsStore: undefined },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'Form tab', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    const script = [
+      { operation: 'click' as const, targetIndex: 0, confidence: 1 },
+      { operation: 'type_focused' as const, text: 'nordic', confidence: 1 },
+      { operation: 'click' as const, targetIndex: 1, confidence: 1 },
+      { operation: 'keys' as const, keys: ['Enter'] as const, confidence: 1 },
+      { operation: 'done' as const, confidence: 1 },
+    ];
+    let decisionIndex = 0;
+    const agent = createBrowserAgent(
+      { decide: async () => script[decisionIndex++]! },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const result = await windowsTurn.run(origin, () =>
+      agent.runSharedTask({ goal: 'Search for "nordic" and press Enter', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal));
+    expect(result).toMatchObject({ status: 'completed', tabId });
+    expect(JSON.stringify(result)).not.toContain(grant);
+    expect(sentActs).toHaveLength(4);
+    expect(sentActs[0]).toMatchObject({ action: 'click', elementIndex: 0, snapshotId: 'snap-0' });
+    expect(sentActs[1]).toMatchObject({ action: 'type_focused', text: 'nordic', snapshotId: 'snap-1' });
+    expect(sentActs[2]).toMatchObject({ action: 'click', elementIndex: 1, snapshotId: 'snap-2' });
+    expect(sentActs[3]).toMatchObject({ action: 'keys', keys: ['Enter'], snapshotId: 'snap-3', requiresConfirmation: false });
+    for (const act of sentActs) expect(act).not.toHaveProperty('confirmed');
+    expect(sentActs[1]).not.toHaveProperty('elementIndex');
+    expect(sentActs[3]).not.toHaveProperty('elementIndex');
+
+    // Irreversible click/keys never send confirmed: true; client confirmation_required surfaces cleanly as ToolRefusal.
+    const confirmActs: Array<Record<string, unknown>> = [];
+    const confirmChannel = new WindowsBrowserChannel();
+    const sessionId = randomUUID();
+    const confirmOrigin = { ownerId: 'owner', clientId: sessionId, surface: 'browser' as const, tabId };
+    confirmChannel.connect('owner', sessionId, (frame) => {
+      if (frame.kind === 'inspect') {
+        queueMicrotask(() => confirmChannel.receipt('owner', sessionId, frame.id, tabId, true, {
+          tabId,
+          snapshotId: 'snap-confirm',
+          title: 'Compose',
+          url: 'https://example.org/compose',
+          elements: [{ index: 0, role: 'button', name: 'Send', value: '' }],
+        }));
+      } else if (frame.kind === 'act') {
+        confirmActs.push(frame.input as unknown as Record<string, unknown>);
+        queueMicrotask(() => confirmChannel.receipt('owner', sessionId, frame.id, tabId, false, { reason: 'confirmation_required' }));
+      }
+      return true;
+    });
+    const confirmRequest = {
+      ...sharedRequest,
+      server: {
+        ...sharedRequest.server,
+        workspaceCommands: {
+          execute: async () => undefined,
+          requestWindowsBrowser: (o: { ownerId: string; clientId: string; grant?: string }, op: WindowsBrowserRequest, signal: AbortSignal) =>
+            confirmChannel.request(o.ownerId, o.clientId, op, signal, o.grant),
+        },
+      },
+    } as unknown as FastifyRequest;
+    const sendAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    await expect(windowsTurn.run(confirmOrigin, () =>
+      sendAgent.runSharedTask({ goal: 'Click Send', screenDescription: 'Compose tab' }, confirmRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /confirmation/u.test(error.message));
+    expect(confirmActs).toHaveLength(1);
+    expect(confirmActs[0]).not.toHaveProperty('confirmed');
+  });
+
+  it('enforces the narrower internal-browser key allow-list before sending without loosening Chrome keys', async () => {
+    const allowed = [
+      ['Enter'], ['Shift+Enter'], ['Tab'], ['Shift+Tab'], ['Escape'], ['Esc'], ['Shift+Esc'],
+      ['Space'], ['Shift+Space'], ['Backspace'], ['Delete'], ['Home'], ['End'], ['PageUp'], ['PageDown'],
+      ['ArrowUp'], ['ArrowDown'], ['ArrowLeft'], ['ArrowRight'], ['Shift+ArrowRight'],
+      ['a'], ['Shift+a'], ['5'], ['?'], ['+'], ['Shift++'], ['Ctrl+A'], ['Ctrl+a'], ['Ctrl+Enter'],
+      ['Ctrl+A', 'Backspace', 'a', 'Enter'],
+    ];
+    for (const seq of allowed) expect(isSafeInternalBrowserKeySequence(seq), JSON.stringify(seq)).toBe(true);
+
+    const disallowed = [
+      [], ['a', 'b', 'c', 'd', 'e'], [' '], ['é'], ['Insert'], ['Shift+Insert'],
+      ['F1'], ['F5'], ['F12'], ['Alt+ArrowLeft'], ['Alt+F4'], ['Win+d'],
+      ['Ctrl+L'], ['Ctrl+F'], ['Ctrl+P'], ['Ctrl+S'], ['Ctrl+W'], ['Ctrl+C'], ['Ctrl+V'],
+      ['Ctrl+Shift+A'], ['Ctrl+Shift+Enter'], ['Control+a'],
+    ];
+    for (const seq of disallowed) expect(isSafeInternalBrowserKeySequence(seq), JSON.stringify(seq)).toBe(false);
+
+    // Chrome's allow-list remains unchanged.
+    for (const seq of [['Ctrl+L'], ['Ctrl+F'], ['Ctrl+P'], ['F5'], ['Insert'], ['Alt+ArrowLeft']]) {
+      expect(isSafeKeySequence(seq, false), JSON.stringify(seq)).toBe(true);
+    }
+
+    // Shared internal browser turn refuses disallowed keys before sending any act frame.
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'inspect') {
+        return { tabId, snapshotId: randomUUID(), title: 'Docs', url: 'https://example.org/docs', elements: [] };
+      }
+      throw new Error('act must not be sent for disallowed keys');
+    });
+    const sharedRequest = {
+      principal: { objectId: 'owner' },
+      server: { ownerObjectId: 'owner', workspaceCommands: { requestWindowsBrowser: panel, execute: async () => undefined }, jarvisTools: { get: vi.fn() }, settingsStore: undefined },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'Docs tab', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    for (const badKeys of [['Ctrl+L'], ['F5'], ['Alt+ArrowLeft'], ['Insert']]) {
+      panel.mockClear();
+      const agent = createBrowserAgent(
+        { decide: async () => ({ operation: 'keys', keys: badKeys, confidence: 1 }) },
+        { generateText: async () => null, verifyCompletion: async () => true },
+      );
+      await expect(windowsTurn.run(origin, () =>
+        agent.runSharedTask({ goal: 'Use shortcut', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal)))
+        .rejects.toSatisfy((error: unknown) =>
+          error instanceof ToolRefusal && /not supported in the internal browser/u.test(error.message));
+      expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
+    }
+
+    // Jev planner offers only internal-browser-allowed key sequences on a shared tab, and none on an unshared tab.
+    let sharedBody: Record<string, unknown> | undefined;
+    let unsharedBody: Record<string, unknown> | undefined;
+    const capturePlanner = (store: (body: Record<string, unknown>) => void) => createJevBrowserPlanner(
+      async () => ({ endpoint: 'https://jev.invalid/decide', model: 'jev', token: 'tok' }),
+      (async (_url: unknown, init?: RequestInit) => {
+        store(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify({
+          answers: {
+            operation: { type: 'choice', choice: 'done', confidence: 1 },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    );
+    const sharedPlannerAgent = createBrowserAgent(
+      capturePlanner((b) => { sharedBody = b; }),
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    await windowsTurn.run(origin, () =>
+      sharedPlannerAgent.runSharedTask({ goal: 'Press Ctrl+L then Enter', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal));
+    const sharedKeyCriteria = ((sharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
+    const sharedLabels = Object.entries(sharedKeyCriteria).filter(([k]) => k !== 'none').map(([, v]) => v);
+    expect(sharedLabels).toContain('Enter');
+    expect(sharedLabels).toContain('Ctrl+A');
+    expect(sharedLabels).toContain('Ctrl+Enter');
+    expect(sharedLabels.some((label) => /Ctrl\+L|Ctrl\+F|Ctrl\+P|Alt\+|Insert|F\d/iu.test(label))).toBe(false);
+
+    const unsharedPanel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') return { tabId };
+      return { tabId, snapshotId: randomUUID(), title: 'Docs', url: 'https://example.org/docs', elements: [] };
+    });
+    const unsharedReq = {
+      ...sharedRequest,
+      requireSharedScreenContext: false,
+      sharedScreenContext: undefined,
+      server: { ...sharedRequest.server, workspaceCommands: { requestWindowsBrowser: unsharedPanel, execute: async () => undefined } },
+    } as unknown as FastifyRequest;
+    const unsharedPlannerAgent = createBrowserAgent(
+      capturePlanner((b) => { unsharedBody = b; }),
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const unsharedDo = createBrowserAgentModule(unsharedPlannerAgent).tools.find((t) => t.name === 'browser_do')!;
+    await windowsTurn.run(origin, () =>
+      unsharedDo.execute({ goal: 'Open docs', url: 'https://example.org/docs' }, unsharedReq, new AbortController().signal));
+    const unsharedKeyCriteria = ((unsharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
+    expect(Object.keys(unsharedKeyCriteria)).toEqual(['none']);
   });
 
   it('marks abort or run deadline during the first in-flight open or act as outcomeUnknown instead of ToolRefusal', async () => {

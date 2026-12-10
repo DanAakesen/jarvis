@@ -23,7 +23,9 @@ import type { DecisionTarget, DecisionTargetResolver } from './decision-provider
 import {
   closeIntentFor,
   commonShortcutsFor,
+  internalBrowserKeySequencesFor,
   isIrreversibleKeySequence,
+  isSafeInternalBrowserKeySequence,
   isSafeKeySequence,
   keySequenceChoiceOptions,
   keySequenceFromChoice,
@@ -48,6 +50,8 @@ const maxResponseBytes = 256 * 1024;
 const maxSteps = 20;
 const maxRunMs = 30_000;
 const maxGoalLength = 4_000;
+const internalBrowserUnsupportedKeysMessage =
+  'That keyboard sequence is not supported in the internal browser (supported: Enter, Tab, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, arrow keys, a single printable ASCII character alone or with Shift, Ctrl+A, and Ctrl+Enter). Tell Dan this and ask whether to use the external browser (Chrome).';
 
 export interface BrowserElement {
   readonly index: number;
@@ -547,19 +551,23 @@ function createJevQuestions(
       criteria: {
         click: internalBrowser
           ? internalBrowser.shared
-            ? 'Activate a matching observed link, button, checkbox, or radio.'
+            ? 'Activate a matching observed link, button, checkbox, radio, or textbox (to focus it; use select for a combobox).'
             : 'Follow a matching observed link (unshared internal browser tabs list and click links only; buttons, checkboxes, radios and form controls are unavailable).'
           : 'Activate a matching observed control.',
         type: internalBrowser
           ? internalBrowser.shared
-            ? 'Set non-sensitive text in a matching observed field (sets the value with no Enter key, so a search box is only submitted if the page has a clickable button; password, payment and code fields are never listed).'
+            ? 'Replace the content of a matching observed field with non-sensitive text (empty clears it; password, payment and code fields are never listed).'
             : 'Unavailable in an unshared internal browser tab.'
           : 'Enter non-sensitive text into a matching observed field.',
         type_focused: internalBrowser
-          ? 'Unavailable in the internal browser.'
+          ? internalBrowser.shared
+            ? 'Insert one exact, quoted, non-sensitive value at the currently focused editable field (password, payment and code fields and frames are blocked).'
+            : 'Unavailable in an unshared internal browser tab.'
           : 'Type one exact, quoted, non-sensitive value into the currently focused control.',
         keys: internalBrowser
-          ? 'Unavailable in the internal browser.'
+          ? internalBrowser.shared
+            ? 'Send one listed keyboard sequence (Enter to submit, Tab, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A, Ctrl+Enter) to the shared internal browser tab.'
+            : 'Unavailable in an unshared internal browser tab.'
           : 'Send one listed keyboard sequence to the focused Chrome window.',
         select: internalBrowser && !internalBrowser.shared
           ? 'Unavailable in an unshared internal browser tab.'
@@ -613,8 +621,10 @@ export function createJevBrowserPlanner(
       const internalBrowser = panelTask.getStore()
         ? { shared: Boolean(windowsTurn.getStore()?.grant) }
         : undefined;
-      const keyboardOptions = internalBrowser ? [] : keySequencesFor('chrome', input.goal);
-      const focusedTextValues = internalBrowser
+      const keyboardOptions = internalBrowser
+        ? internalBrowser.shared ? internalBrowserKeySequencesFor(input.goal) : []
+        : keySequencesFor('chrome', input.goal);
+      const focusedTextValues = internalBrowser && !internalBrowser.shared
         ? []
         : quotedSelections(input.goal)
           .filter(value => !secretRequest(value) && !oneTimeCode(value) && !luhnCardNumber(value));
@@ -625,7 +635,11 @@ export function createJevBrowserPlanner(
           step: input.step,
           previousActions: input.previousActions,
           application: internalBrowser ? 'jarvis-internal-browser' : 'chrome',
-          commonShortcuts: internalBrowser ? [] : commonShortcutsFor('chrome'),
+          commonShortcuts: internalBrowser
+            ? internalBrowser.shared
+              ? ['Enter submits the focused form or search box', 'Ctrl+A selects all in the focused field']
+              : []
+            : commonShortcutsFor('chrome'),
           page: {
             title: input.snapshot.title,
             url: input.snapshot.url,
@@ -691,7 +705,10 @@ export function createJevBrowserPlanner(
         const choice = readChoice(answers.key_sequence);
         if (!choice) return { failure: 'invalid_answer' };
         const keys = keySequenceFromChoice(choice.choice, keyboardOptions);
-        if (!keys || !isSafeKeySequence(keys, closeIntentFor(input.goal))) {
+        const safeKeys = internalBrowser
+          ? isSafeInternalBrowserKeySequence(keys)
+          : isSafeKeySequence(keys, closeIntentFor(input.goal));
+        if (!keys || !safeKeys) {
           return choice.choice === 'none'
             ? { operation: selectedOperation, confidence: Math.min(confidence, choice.confidence) }
             : { failure: 'invalid_answer' };
@@ -1022,11 +1039,14 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       listTabs: async () => { throw new ToolRefusal('Share an identified internal browser tab to use this action.'); },
       snapshot,
       async act(input, signal) {
-        if (input.action === 'keys' || input.action === 'type_focused') {
-          throw new ToolRefusal('Keyboard shortcuts and focused typing are unavailable in the internal browser. Tell Dan this and ask whether to use the external browser (Chrome).');
+        if ((input.action === 'keys' || input.action === 'type_focused') && !origin.grant) {
+          throw new ToolRefusal('Keyboard shortcuts and focused typing in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
         }
         if ((input.action === 'type' || input.action === 'select') && !origin.grant) {
           throw new ToolRefusal('Typing and selecting in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
+        }
+        if (input.action === 'keys' && !isSafeInternalBrowserKeySequence(input.keys)) {
+          throw new ToolRefusal(internalBrowserUnsupportedKeysMessage);
         }
         const result = await broker.requestWindowsBrowser(origin, { kind: 'act', tabId: input.tabId, input }, signal);
         if (!isRecord(result) || result.acted !== true || result.action !== input.action) {
@@ -1455,8 +1475,8 @@ export function createBrowserAgent(
         };
       }
       const internalOrigin = panelTask.getStore() ? windowsTurn.getStore() : undefined;
-      if (internalOrigin && (decision.operation === 'keys' || decision.operation === 'type_focused')) {
-        throw new ToolRefusal('Keyboard shortcuts and focused typing are unavailable in the internal browser. Tell Dan this and ask whether to use the external browser (Chrome).');
+      if (internalOrigin && !internalOrigin.grant && (decision.operation === 'keys' || decision.operation === 'type_focused')) {
+        throw new ToolRefusal('Keyboard shortcuts and focused typing in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
       }
       if (internalOrigin && !internalOrigin.grant && (decision.operation === 'type' || decision.operation === 'select')) {
         throw new ToolRefusal('Typing and selecting in the internal browser only work in a shared tab. Ask Dan to share the tab or whether to use the external browser (Chrome).');
@@ -1465,7 +1485,11 @@ export function createBrowserAgent(
       let targetLabel: string | undefined;
       let action: BrowserActionInput;
       if (decision.operation === 'keys') {
-        if (!decision.keys || !isSafeKeySequence(decision.keys, closeIntentFor(input.goal))) {
+        if (internalOrigin) {
+          if (!decision.keys || !isSafeInternalBrowserKeySequence(decision.keys)) {
+            throw new ToolRefusal(internalBrowserUnsupportedKeysMessage);
+          }
+        } else if (!decision.keys || !isSafeKeySequence(decision.keys, closeIntentFor(input.goal))) {
           throw new ToolRefusal('Jev did not choose a safe, listed keyboard sequence.');
         }
         action = {
@@ -1876,7 +1900,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
     tools: [
       {
         name: 'browser_do',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and read or act on it ("open the browser and go to …", "open …", "show me …"). On Windows desktop Chat turns, this defaults to the internal browser — a reading pane with a separate session without Dan’s sign-ins. An unshared tab can only navigate, read, follow links, scroll and wait (form controls are not listed). A shared tab also exposes form controls (submit controls, checkboxes, radios), typing and selecting (typing sets the value with no Enter key, so a search box is filled but only submitted when the page has a submit control; password, payment and code fields are never listed). Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere in the internal browser. It navigates and works in the shared internal browser tab when one is shared, or opens url in the internal browser otherwise. The compact Windows widget has no internal browser pane: tell Dan so and offer Chrome or desktop Chat. Set surface to "chrome" ONLY when Dan explicitly asks for the external browser (Chrome) ("in Chrome", "in my browser", "external"); for a task the internal browser cannot do (form controls or typing/searching on an unshared tab, pressing Enter without a submit control, keyboard shortcuts, focused typing, or anything needing Dan’s sign-ins), tell him so and ask whether to use Chrome instead of starting a task that must fail after navigation or switching silently. From iPhone or web, this uses the external browser (Chrome) on the PC. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Go to a website and read or act on it ("open the browser and go to …", "open …", "show me …"). On Windows desktop Chat turns, this defaults to the internal browser — a pane with a separate session without Dan’s sign-ins. An unshared tab can only navigate, read, follow links, scroll and wait (form controls, typing, selecting, keys and focused typing require a shared tab). A shared tab can activate any listed control (links, submit/action controls, checkboxes, radios, textboxes to focus; use select for native dropdowns), type (replaces the field’s content; empty clears it), select options, type into the focused editable field (type_focused), and send supported keys (Enter to submit, Tab, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A, Ctrl+Enter). Password, payment-card and one-time/verification code fields and values are never available, and irreversible actions are refused without confirmation. It navigates and works in the shared internal browser tab when one is shared, or opens url in the internal browser otherwise. The compact Windows widget has no internal browser pane: tell Dan so and offer Chrome or desktop Chat. Set surface to "chrome" ONLY when Dan explicitly asks for the external browser (Chrome) ("in Chrome", "in my browser", "external"); for anything the internal browser cannot do (form controls/typing/keys on an unshared tab, unsupported shortcuts such as Alt/Win/F1–F12/Insert/other Ctrl chords, or anything needing Dan’s sign-ins), tell him so and ask whether to use Chrome instead of starting a task that must fail after navigation or switching silently. From iPhone or web, this uses the external browser (Chrome) on the PC. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1944,7 +1968,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
       },
       {
         name: 'browser_do_shared',
-        description: 'Read, navigate (on a shared internal browser tab) or act on the page Dan explicitly shared with this turn (a shared internal browser tab or a shared external browser (Chrome) tab), using the shared-screen context already supplied for this turn. On a shared internal browser tab, the reading pane can navigate, read, scroll, wait, follow links, activate form controls (submit controls, checkboxes, radios), type and select (form controls are listed only on shared tabs; typing sets the value with no Enter key, so a search box is filled but only submitted when the page has a submit control; password, payment and code fields are never listed). Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere, and it has a separate session without Dan’s sign-ins. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Pass url on a shared internal browser tab to navigate that shared tab under the same share grant; on a shared external browser (Chrome) tab or other shared screen without a shared internal browser tab, url is refused. For tasks the internal browser cannot do (pressing Enter without a submit control, keyboard shortcuts, focused typing, or anything needing Dan’s sign-ins), tell him so and ask whether to use the external browser (Chrome) instead of switching silently; use browser_do with surface "chrome" ONLY when Dan explicitly asks for Chrome. Provide tabTitle only when Dan explicitly named a shared Chrome tab in this message. The owner request authorizes the operation without another confirmation.',
+        description: 'Read, navigate (on a shared internal browser tab) or act on the page Dan explicitly shared with this turn (a shared internal browser tab or a shared external browser (Chrome) tab), using the shared-screen context already supplied for this turn. On a shared internal browser tab, the pane can navigate, read, scroll, wait, activate any listed control (links, submit/action controls, checkboxes, radios, textboxes to focus; use select for native dropdowns), type (replaces the field’s content; empty clears it), select options, type into the focused editable field (type_focused), and send supported keys (Enter to submit, Tab, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, arrows, single printable ASCII alone or with Shift, Ctrl+A, Ctrl+Enter). Password, payment-card and one-time/verification code fields and values are never available, irreversible actions are refused without confirmation, and the internal browser has a separate session without Dan’s sign-ins. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use default mode "act" when navigating, typing or changing the page. Pass url on a shared internal browser tab to navigate that shared tab under the same share grant; on a shared external browser (Chrome) tab or other shared screen without a shared internal browser tab, url is refused. For anything the internal browser cannot do (unsupported shortcuts such as Alt/Win/F1–F12/Insert/other Ctrl chords, or anything needing Dan’s sign-ins), tell him so and ask whether to use the external browser (Chrome) instead of switching silently; use browser_do with surface "chrome" ONLY when Dan explicitly asks for Chrome. Provide tabTitle only when Dan explicitly named a shared Chrome tab in this message. The owner request authorizes the operation without another confirmation.',
         inputSchema: {
           type: 'object',
           properties: {
