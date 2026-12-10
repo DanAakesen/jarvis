@@ -2,53 +2,56 @@ name: Neural background capture
 # Builds the iPhone app for the simulator and captures the shared design layer: the approved design's shell (bottom
 # navigation, More, the floating bar), the component gallery pages and the empty, offline and failed states in dark
 # and light, then the background and orb in every state they have: voice, chat, a calm screen, the Face ID failure
-# gate and the opening. Only the files that draw these trigger it.
+# gate and the opening. Screenshots are on request: they run for a ready PR that carries the `screenshots` label (on
+# every push while the label is on) and by hand with workflow_dispatch for a PR number or a branch, never for a draft.
 on:
   pull_request:
-    paths:
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/**'
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Orb/**'
-      - 'apps/ios/Jarvis/JarvisDesignSystem.swift'
-      - 'apps/ios/Jarvis/JarvisControls.swift'
-      - 'apps/ios/Jarvis/JarvisDesignComponents.swift'
-      - 'apps/ios/Jarvis/JarvisCharts.swift'
-      - 'apps/ios/Jarvis/JarvisAppShell.swift'
-      - 'apps/ios/Jarvis/JarvisPageHeader.swift'
-      - 'apps/ios/Jarvis/JarvisComponentGallery.swift'
-      - 'apps/ios/Jarvis/ContentView.swift'
-      - 'apps/ios/Jarvis/JarvisApp.swift'
-      - 'apps/ios/Jarvis/JarvisNativeAppearance.swift'
-      - 'apps/ios/Jarvis/Info.plist'
-      - 'apps/ios/Jarvis/Fonts/**'
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/**'
-      - 'apps/ios/Jarvis/VoiceContentPanel.swift'
-      - 'apps/ios/Jarvis/VoiceScreen.swift'
-      - 'apps/ios/Jarvis/VoiceScreenModel.swift'
-      - 'apps/ios/Jarvis/VoiceStageViews.swift'
-      - 'apps/ios/Jarvis/VoiceCaptionsView.swift'
-      - 'apps/ios/Jarvis/VoiceDesign.swift'
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Voice/**'
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterial*.swift'
-      - 'apps/ios/Jarvis/JarvisGateRootView.swift'
-      - 'apps/ios/Jarvis/JarvisOpeningView.swift'
-      - '.github/workflows/neural-background-capture.yml'
-      - 'apps/ios/Jarvis/JarvisToday*.swift'
-      - 'apps/ios/Jarvis/JarvisHome*.swift'
-      - 'apps/ios/Jarvis/JarvisChat*.swift'
-      - 'apps/ios/Jarvis/JarvisComposer*.swift'
-      - 'apps/ios/Jarvis/JarvisActivitySheet.swift'
-      - 'apps/ios/Jarvis/JarvisSearchResults.swift'
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Pull request number or branch to capture
+        required: true
+        type: string
 permissions:
   contents: read
-concurrency:
-  group: neural-capture-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
   capture:
+    # Without the label every other event skips this job, so no Mac runner starts. The concurrency group sits on the
+    # job, not the workflow, because a skipped push must not cancel a capture that is already running.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'screenshots') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'screenshots'))
+    concurrency:
+      group: neural-capture-${{ github.event.pull_request.number || inputs.target }}
+      cancel-in-progress: true
     runs-on: macos-26
     timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Switch to the pull request or branch to capture
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TARGET: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "$TARGET" =~ ^#?([0-9]+)$ ]]; then
+            number="${BASH_REMATCH[1]}"
+            if [[ "$(gh pr view "$number" --json isDraft --jq .isDraft)" == "true" ]]; then
+              echo "::error::PR #$number is a draft; screenshots are not captured for drafts."
+              exit 1
+            fi
+            git fetch --no-tags origin "refs/pull/$number/head"
+          else
+            git fetch --no-tags origin "refs/heads/$TARGET"
+          fi
+          git checkout --detach FETCH_HEAD
       - name: Select Xcode
         run: sudo xcode-select --switch /Applications/Xcode_26.6.app
       - name: Install pinned XcodeGen
@@ -265,6 +268,24 @@ jobs:
           done
           xcrun simctl ui "$PHONE_ID" appearance dark
           # --- End of iPhone Home, Chat, Needs you and Search (#2308). ---
+          # --- Notes Graph, the native sphere (#2318): made-up vault, dark and light, then a short rotation. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for graph in rest search selected zoomed; do
+              run --graph-preview --graph-state="$graph"
+              sleep 6; shot "graph-$graph-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          run --graph-preview --graph-state=rest
+          sleep 3
+          GRAPH_SIMCTL="$(xcrun -f simctl)"
+          perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$GRAPH_SIMCTL" io "$PHONE_ID" recordVideo --codec=h264 --force "$OUT/graph-rotation.mp4" & GRAPH_REC=$!
+          sleep 8
+          kill -INT "$GRAPH_REC" 2>/dev/null || true
+          for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
+          kill -KILL "$GRAPH_REC" 2>/dev/null || true
+          # --- End of the Notes Graph. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures
