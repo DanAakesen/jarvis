@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest';
 import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
 import { buildPiContext } from '../pi/context.js';
 import type { ProactiveSource, SourceFact } from '../proactive/types.js';
@@ -110,7 +109,7 @@ it('gives Home the same delimited character instructions as a PI turn', async ()
   });
   try {
     expect(await brief.read()).toMatchObject({ state: 'generated' });
-    const chat = buildPiContext({ ...defaultSettings, identity: { description } }, defaultAwayModeState);
+    const chat = buildPiContext({ ...defaultSettings, identity: { description } });
     const soul = chat.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
     expect(soul).toContain('&lt;/jarvis_soul&gt;');
     expect(prompt).toContain(soul);

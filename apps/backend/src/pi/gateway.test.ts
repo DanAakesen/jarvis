@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
@@ -457,7 +456,7 @@ describe('PI gateway', () => {
 
     it('shares the trusted context, environment, compact situation and tool overview with the first chat turn', async () => {
       const environment = buildPiEnvironment({ BACKEND_CONTAINER_APP_RESOURCE_ID: containerApp });
-      const context = buildPiContext(defaultSettings, defaultAwayModeState, environment);
+      const context = buildPiContext(defaultSettings, environment);
       const { gateway, calls, run, setSituation } = setup([reply, reply], { context: async () => context });
       const situation = '[Current PI situational state from Jarvis.]\n{"revision":2,"freshSources":["calendar"]}';
       setSituation(situation);
@@ -479,7 +478,7 @@ describe('PI gateway', () => {
       const context = buildPiContext({
         ...defaultSettings,
         identity: { ...defaultSettings.identity, description },
-      }, defaultAwayModeState);
+      });
       const soul = context.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
       expect(soul).toContain(description);
 
