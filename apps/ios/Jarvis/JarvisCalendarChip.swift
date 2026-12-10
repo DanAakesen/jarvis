@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 
 /// The look of a chip in the editor's rows: the shared `JarvisChip` drawing, but with a 32 pt row instead of the 44 pt
