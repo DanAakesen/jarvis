@@ -187,6 +187,7 @@ struct JarvisSettingsArea: View {
             }
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.bottom, .large)
+            Color.clear.frame(height: theme.size.touchTarget * 2)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await reload(force: true) }

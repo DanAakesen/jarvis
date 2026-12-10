@@ -207,7 +207,7 @@ struct JarvisSettingsLimitsPage: View {
 
     var body: some View {
         JarvisSettingsPage(title: JarvisSettingsCopy.limits, model: model) {
-            JarvisSettingsGroupPanel(title: JarvisSettingsCopy.limits) {
+            JarvisSettingsGroupPanel(title: "") {
                 fields.number("Parallel tasks", path: "global.maxParallelTasks", range: 1...100, divider: false)
                 fields.number("Check attempts", path: "global.maxCheckAttempts", range: 0...10)
                 fields.number("Screen share frames a day", path: "global.screenShareDailyFrameCap", range: 1...300)

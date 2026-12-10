@@ -180,7 +180,7 @@ struct JarvisSettingsGroupPanel<Content: View>: View {
 
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-            JarvisGroupHeading(title: title)
+            if !title.isEmpty { JarvisGroupHeading(title: title) }
             if let note {
                 Text(note)
                     .font(JarvisFont.font(size: 12))

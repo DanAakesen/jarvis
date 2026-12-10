@@ -42,7 +42,7 @@ struct JarvisSettingsAccountPage: View {
     var body: some View {
         let palette = design.palette
         JarvisSettingsPage(title: JarvisSettingsCopy.groupAccount, model: nil) {
-            JarvisSettingsGroupPanel(title: JarvisSettingsCopy.groupAccount) {
+            JarvisSettingsGroupPanel(title: "") {
                 JarvisSettingsRow(title: JarvisSettingsCopy.signedInAs, note: ownerName, showsDivider: false) {
                     Button(JarvisSettingsCopy.change) {}
                         .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
@@ -204,7 +204,7 @@ struct JarvisSettingsLocationPage: View {
 
     var body: some View {
         JarvisSettingsPage(title: "Location", model: nil) {
-            JarvisSettingsGroupPanel(title: "Location", note: "Used by Proactive checks. The Location source is a Proactive setting.") {
+            JarvisSettingsGroupPanel(title: "", note: "Used by Proactive checks. The Location source is a Proactive setting.") {
                 if let sourceEnabled {
                     JarvisBackgroundLocationControl(language: language, isLocationSourceEnabled: sourceEnabled)
                         .jarvisPadding(.large)

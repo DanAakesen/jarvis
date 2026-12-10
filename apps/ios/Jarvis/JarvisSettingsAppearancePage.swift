@@ -121,7 +121,7 @@ struct JarvisSettingsAppearancePage: View {
     private var themePanel: some View {
         let current = selection
         let shown: JarvisThemeID = customOpen ? .custom : current.id
-        return JarvisSettingsGroupPanel(title: JarvisSettingsCopy.theme) {
+        return JarvisSettingsGroupPanel(title: "") {
             JarvisSettingsRow(title: JarvisSettingsCopy.theme, isUnsaved: isUnsaved("accent", "accent-secondary", "app-icon"),
                               showsDivider: false) {
                 JarvisThemePicker(
@@ -155,7 +155,7 @@ struct JarvisSettingsAppearancePage: View {
     }
 
     private var modePanel: some View {
-        JarvisSettingsGroupPanel(title: JarvisSettingsCopy.mode) {
+        JarvisSettingsGroupPanel(title: "") {
             JarvisSettingsChoiceRow(
                 title: JarvisSettingsCopy.mode,
                 options: pairs(options("theme", fallback: ["dark", "light", "system"])),

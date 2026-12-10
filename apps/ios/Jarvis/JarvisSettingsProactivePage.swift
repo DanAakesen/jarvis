@@ -114,7 +114,7 @@ struct JarvisSettingsProactivePage: View {
     // MARK: Wake switch and check
 
     @ViewBuilder private var wakePanel: some View {
-        JarvisSettingsGroupPanel(title: JarvisSettingsCopy.proactive, note: statusNote) {
+        JarvisSettingsGroupPanel(title: "", note: statusNote) {
             if let background, background.available {
                 JarvisSettingsSwitchRow(
                     title: "Proactive suggestions", note: "Let Jarvis look at your day and bring up what matters.",
