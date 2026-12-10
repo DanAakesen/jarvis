@@ -143,7 +143,7 @@ struct VoiceVideoTile: View {
             }
             .overlay(alignment: .bottomLeading) {
                 JarvisVideoRoundButton(
-                    title: videoText(.videoStop), systemImage: "video.slash",
+                    title: videoText(.videoStop), systemImage: "xmark",
                     diameter: VoiceVideoMetrics.tileButton, identifier: "voice.video.stop", action: onStop
                 )
                 .padding(touchPadding(diameter: VoiceVideoMetrics.tileButton, inset: VoiceVideoMetrics.tileButtonInset))
