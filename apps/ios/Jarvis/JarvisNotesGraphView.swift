@@ -1,3 +1,4 @@
+import Combine
 import JarvisCore
 import SwiftUI
 
@@ -42,11 +43,9 @@ struct JarvisNotesGraphView: View {
         JarvisGraphSphereMotion(scale: motionEnabled ? theme.motion.scale : 0, reduceMotion: reduceMotion)
     }
 
-    /// The prepared sphere, only while it still belongs to the graph on screen.
-    private var current: Prepared? {
-        guard let prepared, prepared.graph == graph else { return nil }
-        return prepared
-    }
+    /// The sphere on screen. A refreshed vault or a new scope keeps the last one until the new one is ready, so the
+    /// picture never drops back to the loading view.
+    private var current: Prepared? { prepared }
 
     var body: some View {
         Group {
@@ -63,8 +62,10 @@ struct JarvisNotesGraphView: View {
         .onChange(of: recenterToken) { recenter() }
         .onAppear { isOnScreen = true }
         .onDisappear { isOnScreen = false }
-        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+        // The power notification arrives on any thread; state changes only on the main one.
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
             lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            driver.setLowPower(lowPower)
         }
     }
 

@@ -15,16 +15,31 @@ final class JarvisGraphSphereDriver: ObservableObject {
     private(set) var lastFrame: JarvisGraphSphereFrame?
     private var lastDate: Date?
     private var wasAnimating = false
+    private var wasBusy = false
+    private var lowPower = false
 
     func invalidate() { objectWillChange.send() }
 
     func load(_ sphere: JarvisGraphSphere, lowPower: Bool) {
         let continuing = self.sphere.nodes.isEmpty ? nil : state
         self.sphere = sphere
+        self.lowPower = lowPower
         state = JarvisGraphSphereState(sphere: sphere, continuing: continuing)
-        dust = JarvisGraphSphere.dust(count: lowPower ? Self.dustCount / 2 : Self.dustCount, folders: sphere.folders.count)
+        dust = Self.dust(for: sphere, lowPower: lowPower)
         lastFrame = nil
         invalidate()
+    }
+
+    /// Low Power Mode turned on or off while the Graph is open: the dust follows, not only the frame rate.
+    func setLowPower(_ lowPower: Bool) {
+        guard lowPower != self.lowPower else { return }
+        self.lowPower = lowPower
+        dust = Self.dust(for: sphere, lowPower: lowPower)
+        invalidate()
+    }
+
+    private static func dust(for sphere: JarvisGraphSphere, lowPower: Bool) -> [JarvisGraphSphere.Dust] {
+        JarvisGraphSphere.dust(count: lowPower ? dustCount / 2 : dustCount, folders: sphere.folders.count)
     }
 
     /// Advances to `date` (nil for a still picture) and returns what to draw.
@@ -33,12 +48,13 @@ final class JarvisGraphSphereDriver: ObservableObject {
         let delta = date.flatMap { now in lastDate.map { now.timeIntervalSince($0) } } ?? 0
         lastDate = date
         state.advance(by: delta, motion: motion)
-        let animating = state.needsFrames(motion)
-        if wasAnimating && !animating {
-            // A cross-fade has ended: let the view stop its timeline.
+        let animating = state.needsFrames(motion), busy = state.isBusy
+        if (wasAnimating && !animating) || busy != wasBusy {
+            // A cross-fade has ended, or a transition has started or settled: let the view pick its frame rate again.
             Task { @MainActor [weak self] in self?.invalidate() }
         }
         wasAnimating = animating
+        wasBusy = busy
 
         let projection = JarvisGraphSphereProjection(width: Double(size.width), height: Double(size.height), state: state)
         let points = state.positions.map { projection.project($0) }
@@ -63,15 +79,21 @@ final class JarvisGraphSphereDriver: ObservableObject {
     /// The point under a tap, among the points drawn last.
     func hit(at point: CGPoint) -> Int? {
         guard let frame = lastFrame else { return nil }
+        let searching = frame.state.isSearching
         let candidates = frame.points.indices.filter { frame.visible[$0] }.map {
-            JarvisGraphSphereHitTest.Candidate(index: $0, point: frame.points[$0], radius: frame.radii[$0])
+            JarvisGraphSphereHitTest.Candidate(
+                index: $0, point: frame.points[$0], radius: frame.radii[$0],
+                isLit: !searching || frame.state.hits[$0] || $0 == frame.selected
+            )
         }
         return JarvisGraphSphereHitTest.index(atX: Double(point.x), y: Double(point.y), in: candidates)
     }
 }
 
 /// The drawn sphere with its touch layer. Runs a `TimelineView` only while something moves and the page is seen:
-/// never while the app is in the background, the page is covered or off screen, or the picture is still.
+/// never while the app is in the background, a sheet or the page cover lies over it, it is off screen, or the picture
+/// is still. The slow turn alone draws 30 frames a second; a finger, a fling, a search or a focus draws 60. Low Power
+/// Mode: 20 and 30.
 struct JarvisNotesGraphScene: View {
     @ObservedObject var driver: JarvisGraphSphereDriver
     let motion: JarvisGraphSphereMotion
@@ -85,11 +107,18 @@ struct JarvisNotesGraphScene: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @State private var isUnderSheet = false
+
+    private var frameInterval: Double {
+        let busy = driver.state.isBusy
+        if lowPower { return busy ? 1.0 / 30 : 1.0 / 20 }
+        return busy ? 1.0 / 60 : 1.0 / 30
+    }
 
     var body: some View {
-        let paused = !isVisible || scenePhase != .active || !driver.state.needsFrames(motion)
+        let paused = !isVisible || isUnderSheet || scenePhase != .active || !driver.state.needsFrames(motion)
         ZStack {
-            TimelineView(.animation(minimumInterval: lowPower ? 1.0 / 30 : 1.0 / 60, paused: paused)) { timeline in
+            TimelineView(.animation(minimumInterval: frameInterval, paused: paused)) { timeline in
                 canvas(date: paused ? nil : timeline.date)
             }
             JarvisGraphGestureLayer(
@@ -109,7 +138,8 @@ struct JarvisNotesGraphScene: View {
                     driver.state.touchEnded(velocityX: Double(velocity), motion: motion)
                     driver.invalidate()
                 },
-                onTap: { point in onTap(driver.hit(at: point)) }
+                onTap: { point in onTap(driver.hit(at: point)) },
+                onCovered: { covered in isUnderSheet = covered }
             )
             .accessibilityHidden(true)
         }

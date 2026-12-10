@@ -84,29 +84,32 @@ public enum JarvisGraphSphereHitTest {
         public let index: Int
         public let point: JarvisGraphSpherePoint
         public let radius: Double
+        /// Drawn at full strength: a match or the tapped point while searching, every point otherwise.
+        public let isLit: Bool
 
-        public init(index: Int, point: JarvisGraphSpherePoint, radius: Double) {
+        public init(index: Int, point: JarvisGraphSpherePoint, radius: Double, isLit: Bool = true) {
             self.index = index
             self.point = point
             self.radius = radius
+            self.isLit = isLit
         }
     }
 
-    /// A tap on a drawn point picks it, the one nearest the viewer when several overlap; otherwise the nearest point
-    /// within reach; otherwise nothing (a tap on empty space clears the selection).
+    /// Within reach a lit point on the front half wins over a dim or back one. Among equals, a drawn point under the
+    /// finger wins (the one nearest the viewer when several overlap), then the nearest. Nothing within reach: nil (a
+    /// tap on empty space clears the selection).
     public static func index(atX x: Double, y: Double, in candidates: [Candidate]) -> Int? {
-        var onPoint: Candidate?
-        var nearest: (candidate: Candidate, distance: Double)?
+        var best: (candidate: Candidate, rank: (Int, Int, Double))?
         for candidate in candidates {
-            let distance = ((candidate.point.x - x) * (candidate.point.x - x) + (candidate.point.y - y) * (candidate.point.y - y)).squareRoot()
-            if distance <= candidate.radius + slack {
-                if onPoint.map({ candidate.point.depth > $0.point.depth }) ?? true { onPoint = candidate }
-            }
-            if distance <= max(reach, candidate.radius + slack), nearest.map({ distance < $0.distance }) ?? true {
-                nearest = (candidate, distance)
-            }
+            let dx = candidate.point.x - x, dy = candidate.point.y - y
+            let distance = (dx * dx + dy * dy).squareRoot()
+            guard distance <= max(reach, candidate.radius + slack) else { continue }
+            let tier = (candidate.isLit ? 2 : 0) + (candidate.point.depth > 0 ? 1 : 0)
+            let touched = distance <= candidate.radius + slack
+            let rank = (tier, touched ? 1 : 0, touched ? candidate.point.depth : -distance)
+            if best.map({ rank > $0.rank }) ?? true { best = (candidate, rank) }
         }
-        return onPoint?.index ?? nearest?.candidate.index
+        return best?.candidate.index
     }
 }
 

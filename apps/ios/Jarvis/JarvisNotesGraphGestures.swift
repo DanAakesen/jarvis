@@ -15,13 +15,16 @@ struct JarvisGraphGestureLayer: UIViewRepresentable {
     /// Every finger is up; the last horizontal drag velocity in points per second.
     var onEnded: (CGFloat) -> Void
     var onTap: (CGPoint) -> Void
+    /// A sheet or another presented screen now lies over the Graph (true), or has gone (false).
+    var onCovered: (Bool) -> Void
 
     static let leadingEdgeInset: CGFloat = 24
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+        let view = JarvisGraphTouchView()
+        view.onCovered = { [weak coordinator = context.coordinator] covered in coordinator?.parent.onCovered(covered) }
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
         let coordinator = context.coordinator
@@ -128,5 +131,37 @@ struct JarvisGraphGestureLayer: UIViewRepresentable {
             guard gestureRecognizer === pan, let view = gestureRecognizer.view else { return true }
             return touch.location(in: view).x > JarvisGraphGestureLayer.leadingEdgeInset
         }
+    }
+}
+
+/// The touch layer's view. SwiftUI sends no `onDisappear` when a sheet slides over a page, so the view looks twice a
+/// second, while it is in a window, whether a presented screen that does not contain it lies on top.
+/// API: UIViewController.presentedViewController, Timer.
+final class JarvisGraphTouchView: UIView {
+    var onCovered: ((Bool) -> Void)?
+    private var timer: Timer?
+    private var isCovered = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        timer?.invalidate()
+        timer = nil
+        guard window != nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.check() }
+        }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        check()
+    }
+
+    private func check() {
+        var top = window?.rootViewController
+        while let next = top?.presentedViewController, !next.isBeingDismissed { top = next }
+        let covered = top.map { $0 !== window?.rootViewController && !isDescendant(of: $0.view) } ?? false
+        guard covered != isCovered else { return }
+        isCovered = covered
+        onCovered?(covered)
     }
 }

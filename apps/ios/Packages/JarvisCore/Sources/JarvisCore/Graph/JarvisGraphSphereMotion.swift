@@ -62,6 +62,8 @@ public struct JarvisGraphSphereState: Sendable {
     private var crossFadeApplied = true
     /// The matches a cross-fade shows once the old picture has faded out.
     private var pendingHits: [Bool]?
+    /// Some point is still travelling to or from the front.
+    private var isTravelling = false
 
     /// A new state for a sphere. `continuing` keeps the turn, tilt and the owner's zoom of the picture it replaces,
     /// so a refreshed vault does not jump.
@@ -101,6 +103,19 @@ public struct JarvisGraphSphereState: Sendable {
         return !motion.isStill
     }
 
+    /// Whether something is under way that should draw smoothly: a finger is down, a fling coasts, or a search, focus,
+    /// zoom or cross-fade is still on its way. The slow turn alone is not busy, so the view can draw it at a lower rate.
+    public var isBusy: Bool {
+        if isTouching || spin != 0 || crossFade != nil || isTravelling { return true }
+        if let targetYaw {
+            let turn = abs((((targetYaw - yaw).truncatingRemainder(dividingBy: 2 * .pi)) + 3 * .pi)
+                .truncatingRemainder(dividingBy: 2 * .pi) - .pi)
+            if turn > 0.02 { return true }
+        }
+        let still: Double = abs(targetPitch - pitch) + abs(targetSearchZoom - searchZoom) + abs(userZoom - shownZoom)
+        return still > 0.003 || abs((isSearching ? 1 : 0) - fade) > 0.01
+    }
+
     // MARK: Frames
 
     public mutating func advance(by delta: Double, motion: JarvisGraphSphereMotion) {
@@ -135,9 +150,12 @@ public struct JarvisGraphSphereState: Sendable {
         fade += ((isSearching ? 1 : 0) - fade) * ease
 
         let travel = 1 - exp(-2.4 * dt / scale)
+        var moved = false
         for index in positions.indices where positions[index] != targets[index] {
             positions[index] = Self.travel(from: positions[index], to: targets[index], by: travel)
+            moved = true
         }
+        isTravelling = moved
     }
 
     /// One step toward the target along the sphere: the direction and the distance from the centre change together,
@@ -158,6 +176,7 @@ public struct JarvisGraphSphereState: Sendable {
             self.pendingHits = nil
         }
         positions = targets
+        isTravelling = false
         if let targetYaw { yaw = targetYaw }
         pitch = targetPitch
         searchZoom = targetSearchZoom
@@ -246,6 +265,7 @@ public struct JarvisGraphSphereState: Sendable {
         if motion.isStill { pendingHits = wanted } else { hits = wanted }
         hitCount = valid.count
         targets = homes
+        defer { isTravelling = positions != targets }
         guard !valid.isEmpty else {
             searchCamera = nil
             targetYaw = nil
