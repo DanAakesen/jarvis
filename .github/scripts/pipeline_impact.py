@@ -11,23 +11,7 @@ PARTS = ("infra", "backend", "web", "agent")
 CHECKS = ("web", "backend", "vault-mirror", "database", "foundry", "runner", "jarvis-agent",
           "infra", "python", "ios")
 NODE_CHECKS = {"web", "backend", "vault-mirror", "database", "foundry"}
-CHECK_ONLY_WORKFLOWS = {
-    "native-push-readiness.yml",
-    "backend-ci.yml", "ci.yml", "codeql.yml", "copilot-ready.yml", "copilot-setup-steps.yml",
-    "database-ci.yml", "foundry-contract.yml", "jarvis-agent-ci.yml", "plan-status.yml",
-    "pr-title.yml", "project-board.yml", "runner-ci.yml", "runner-deploy.yml", "web-ci.yml",
-    "worker-label.yml", "vault-mirror-ci.yml",
-    "ios-ci.yml", "ios-testflight.yml", "watch-build.yml", "chat-diagnostics.yml", "factory-capacity.yml", "factory-sandboxes.yml", "factory-runtime.yml",
-}
-CHECK_ONLY_SCRIPTS = {
-    "native_push_readiness.py", "configure_native_push.py",
-    "deploy_plan.py", "deploy_smoke.py", "smoke_reasons.py", "pipeline_impact.py",
-    "pipeline_evidence.py", "release_state.py", "project_board.py", "plan_status.py",
-    "worker_label.py", "ci_timing.py", "python-ci.sh", "normalize-pr-title.sh", "validate-pr-title.sh",
-    "chat_failure_diagnostics.py", "inspect_factory_capacity.py", "reuse_factory_image.py", "provision_managed_chat.py", "provision_managed_chat_handoff.sh",
-    "provision_pi_agent.py", "pi_smoke_report.py",
-    "vault_mirror_probe.py",
-}
+PI_AGENT_FILES = {".github/scripts/provision_pi_agent.py"}
 
 
 def git(*args: str) -> str:
@@ -38,15 +22,18 @@ def git(*args: str) -> str:
 
 
 def is_documentation(path: str) -> bool:
-    # Classify the retired root mockup when planning its deletion.
-    return path == "idea.proactive.html" or path.endswith(".md") or path.startswith("docs/")
+    # The retired root mockup and agent skills (.agents) are not production either.
+    return (path == "idea.proactive.html" or path.endswith(".md")
+            or path.startswith(("docs/", ".agents/")))
 
 
 def deploy_parts(path: str) -> set[str]:
-    if path.startswith("apps/ios/"):
+    """Production parts a path feeds. A path this function does not know feeds none."""
+    if path.startswith(("apps/ios/", "apps/windows/")):
         return set()
     # These Markdown/JSON files really enter the backend image.
-    if path in {"docs/features.md", "agents/jarvis/presence-instructions.json"}:
+    if path in {"docs/features.md", "agents/jarvis/presence-instructions.json",
+                "agents/jarvis/identity-contract.json"}:
         return {"backend"} | ({"agent"} if path.startswith("agents/") else set())
     # The backend Dockerfile copies this one PI skill into the image.
     if path == "agents/pi/skills/jarvis-brain/SKILL.md":
@@ -80,21 +67,28 @@ def deploy_parts(path: str) -> set[str]:
     if path.startswith("agents/pi/"):
         return set()
     if path in {".github/scripts/backend_log_preflight.py", ".github/scripts/backend_log_probe_parameters.py",
-                ".github/scripts/backend_log_sources.py"}:
+                ".github/scripts/backend_log_sources.py", ".github/scripts/pi_backend_configuration.py"}:
         return {"infra"}
     if path == ".github/scripts/deploy_bicep.sh":
         return {"infra", "backend"}
-    if (path == ".github/workflows/deploy.yml"
-            or path.removeprefix(".github/workflows/") in CHECK_ONLY_WORKFLOWS
-            or path.removeprefix(".github/scripts/") in CHECK_ONLY_SCRIPTS
-            or path.startswith(".github/scripts/tests/")
-            or path in {".github/dependabot.yml", ".github/copilot-instructions.md"}):
-        return set()
-    if path.startswith(("runner/", "scripts/", "pc-bridge/", "templates/")):
-        return set()
-    if path in {".gitignore", ".gitattributes", ".editorconfig", ".python-version"}:
-        return set()
-    return set(PARTS)
+    # Everything else (the other workflows and scripts, runner, iOS, Windows, tooling files)
+    # is not a production input; Deploy's own trigger list decides when its machinery runs.
+    return set()
+
+
+def pi_agent_inputs_changed(base: str, head: str) -> bool:
+    """True when a file the PI agent job itself reads, or that job's definition, changed."""
+    changed = git("diff", "--name-only", "--no-renames", base, head).splitlines()
+    if any(path.startswith("agents/pi/") or path in PI_AGENT_FILES for path in changed):
+        return True
+    if ".github/workflows/deploy.yml" not in changed:
+        return False
+    try:
+        before = job_sections(git("show", f"{base}:.github/workflows/deploy.yml")).get("pi-agent")
+    except (RuntimeError, ValueError):
+        return True
+    return before is None or before != job_sections(
+        git("show", f"{head}:.github/workflows/deploy.yml")).get("pi-agent")
 
 
 def checks_for(path: str) -> set[str]:
@@ -141,8 +135,7 @@ def require_results(results: dict, selected: dict[str, bool]) -> bool:
     )
 
 
-def workflow_recipe(source: str, part: str) -> str:
-    """Hash shared configuration and this component's job, not smoke/other jobs."""
+def split_workflow(source: str) -> tuple[str, dict[str, str]]:
     prefix, separator, jobs = source.partition("\njobs:\n")
     if not separator:
         raise ValueError("Deployment workflow has no jobs")
@@ -154,9 +147,19 @@ def workflow_recipe(source: str, part: str) -> str:
             sections[current] = []
         if current is not None:
             sections[current].append(line)
+    return prefix, {name: "\n".join(lines) for name, lines in sections.items()}
+
+
+def job_sections(source: str) -> dict[str, str]:
+    return split_workflow(source)[1]
+
+
+def workflow_recipe(source: str, part: str) -> str:
+    """Hash shared configuration and this component's job, not smoke/other jobs."""
+    prefix, sections = split_workflow(source)
     if part not in sections:
         raise ValueError("Deployment workflow is missing a component")
-    return prefix + "\n" + "\n".join(sections[part])
+    return prefix + "\n" + sections[part]
 
 
 def fingerprints(head: str, configuration: str) -> dict[str, str]:
