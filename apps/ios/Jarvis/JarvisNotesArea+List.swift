@@ -178,7 +178,8 @@ extension JarvisNotesArea {
         } else if let loadError {
             JarvisPanel(isFlush: true) {
                 JarvisFailureNotice(
-                    title: copy.refreshFailedTitle, message: loadError + " " + copy.refreshFailedMessage,
+                    title: copy.refreshFailedTitle,
+                    message: (loadError.hasSuffix(".") ? loadError : loadError + ".") + " " + copy.refreshFailedMessage,
                     actionTitle: loadRetryUnavailable ? nil : copy.retry, action: { refreshCurrent() }
                 )
             }

@@ -7,6 +7,7 @@ import UIKit
 /// offsets remain the original Markdown, including while copying, undoing or using the toolbar.
 extension JarvisNoteTextView: NSLayoutManagerDelegate {
     private static let displayedGlyph = NSAttributedString.Key("JarvisNoteDisplayedGlyph")
+    private static let blankLineSize: CGFloat = 8
 
     func formatDocument() {
         guard markedTextRange == nil, !isFormatting else { return }
@@ -36,8 +37,16 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             let prefix = NSRange(location: start, length: block.prefix.utf16.count)
             let body = NSRange(location: NSMaxRange(prefix), length: block.text.utf16.count)
             let line = NSRange(location: start, length: prefix.length + body.length)
-            start = NSMaxRange(line) + block.ending.utf16.count
-            guard line.length > 0 else { continue }
+            let ending = NSRange(location: NSMaxRange(line), length: block.ending.utf16.count)
+            start = NSMaxRange(ending)
+            guard line.length > 0 else {
+                // A blank line is only a short gap between blocks, until the caret is on it.
+                let caretHere = selectedLines.map { NSIntersectionRange($0, ending).length > 0 } ?? false
+                if ending.length > 0, !caretHere {
+                    textStorage.addAttribute(.font, value: UIFont.systemFont(ofSize: Self.blankLineSize), range: ending)
+                }
+                continue
+            }
             let showMarkup = selectedLines.map { NSIntersectionRange($0, line).length > 0 } ?? false
             if block.isCode {
                 applyCode(to: line, font: baseFont)
@@ -92,12 +101,22 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             // Keep indentation and the final space. Use the marker's glyph slot for the visual bullet.
             let leading = block.prefix.prefix(while: { $0.isWhitespace }).utf16.count
             let marker = range.location + leading
-            let symbol: UInt16 = block.isChecklist ? (block.isChecked ? 0x2611 : 0x2610) : 0x2022
+            // An empty box has no glyph in some fonts, so the first look-alike the font cascade can draw is used.
+            let candidates: [UInt16] = block.isChecklist ? (block.isChecked ? [0x2611] : [0x2610, 0x25A2, 0x25A1, 0x25FB]) : [0x2022]
             let markerRange = NSRange(location: marker, length: 1)
-            let character = String(decoding: [symbol], as: UTF16.self)
             let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
-            let symbolFont = CTFontCreateForString(font as CTFont, character as CFString, CFRange(location: 0, length: 1))
-            textStorage.addAttributes([.font: symbolFont as UIFont, Self.displayedGlyph: Int(symbol)], range: markerRange)
+            var chosen: (symbol: UInt16, font: CTFont) = (candidates[0], font as CTFont)
+            for symbol in candidates {
+                let character = String(decoding: [symbol], as: UTF16.self)
+                let candidateFont = CTFontCreateForString(font as CTFont, character as CFString, CFRange(location: 0, length: 1))
+                var unit = UniChar(symbol)
+                var glyph: CGGlyph = 0
+                if CTFontGetGlyphsForCharacters(candidateFont, &unit, &glyph, 1) {
+                    chosen = (symbol, candidateFont)
+                    break
+                }
+            }
+            textStorage.addAttributes([.font: chosen.font as UIFont, Self.displayedGlyph: Int(chosen.symbol)], range: markerRange)
             hide(NSRange(location: marker + 1, length: max(0, NSMaxRange(range) - marker - 2)))
         } else if !block.isBullet {
             hide(range)
