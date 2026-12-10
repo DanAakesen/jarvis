@@ -459,7 +459,6 @@ struct JarvisChatScreen: View {
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectHidden(true, for: .bottom)
                 .modifier(JarvisChatFollowLatest(
-                .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
                         historyRevision: model.latestHistoryRevision,
