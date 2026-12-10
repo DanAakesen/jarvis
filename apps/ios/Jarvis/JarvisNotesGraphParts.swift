@@ -65,6 +65,11 @@ struct JarvisNotesGraphChip: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
+    /// The row spacing that leaves the design's compact gap between the drawn chips; the touch targets overlap.
+    static func rowSpacing(_ theme: JarvisSwiftUITheme) -> CGFloat {
+        theme.spacing.compact - (theme.size.touchTarget - JarvisNotesGraphMetrics.chipHeight)
+    }
+
     var body: some View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
@@ -196,7 +201,8 @@ struct JarvisNotesGraphSelectionCard: View {
                     .foregroundStyle(palette.inkMuted)
                     .fixedSize(horizontal: false, vertical: true)
                 if !shown.isEmpty {
-                    JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: 0, centred: false) {
+                    JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: JarvisNotesGraphChip.rowSpacing(theme),
+                                             centred: false) {
                         ForEach(Array(shown.enumerated()), id: \.element.node.id) { _, link in
                             JarvisNotesGraphChip(title: link.node.title, swatch: link.swatch, isToggle: false,
                                                  identifier: "notes.graph.link.\(link.node.id)") { onSelect(link.node) }

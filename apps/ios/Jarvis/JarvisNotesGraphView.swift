@@ -116,8 +116,10 @@ struct JarvisNotesGraphView: View {
         let matches = matchCounts(sphere)
         let folders = sphere.folders.indices.filter { matches.isEmpty || matches[$0] != nil }
         // A vault with many top-level folders keeps every chip reachable: past three rows the chips scroll.
+        let rowSpacing = JarvisNotesGraphChip.rowSpacing(theme)
+        let shownHeight: CGFloat = theme.size.touchTarget * Self.chipRowsShown + rowSpacing * (Self.chipRowsShown - 1)
         return ScrollView {
-            JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: 0) {
+            JarvisNotesGraphChipFlow(spacing: theme.spacing.compact, rowSpacing: rowSpacing) {
                 ForEach(folders, id: \.self) { index in
                     let folder = sphere.folders[index]
                     let isOn = !hiddenKeys.contains(folder.key)
@@ -132,7 +134,7 @@ struct JarvisNotesGraphView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
-        .frame(maxHeight: theme.size.touchTarget * Self.chipRowsShown)
+        .frame(maxHeight: shownHeight)
     }
 
     private static let chipRowsShown: CGFloat = 3

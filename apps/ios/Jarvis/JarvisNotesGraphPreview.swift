@@ -54,7 +54,8 @@ struct JarvisNotesGraphPreviewScreen: View {
                     JarvisSearchBar(text: .constant(query), placeholder: "Search", focusesOnAppear: false) {}
                         .overlay(alignment: .trailing) {
                             Text(verbatim: "\(matches.count) matches").jarvisType(.caption).foregroundStyle(palette.inkFaint)
-                                .padding(.trailing, theme.spacing.xxxLarge + theme.spacing.large)
+                                // Clear of the bar's clear button and its touch target.
+                                .padding(.trailing, theme.size.touchTarget + theme.spacing.xxxLarge)
                         }
                         .padding(.horizontal, theme.spacing.medium)
                 } else {
