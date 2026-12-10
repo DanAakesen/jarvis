@@ -15,6 +15,25 @@ export interface VaultTreeFile {
   readonly size?: number;
 }
 
+/** One entry of the full Git tree at the branch head: every type and mode, so a rewrite can see symlinks and submodules. */
+export interface VaultTreeEntry {
+  readonly path: string;
+  readonly type: string;
+  readonly mode: string;
+  readonly sha: string;
+}
+
+/** A file a tree rewrite creates (sha) or removes (null). The blob already exists, so no content is read or sent. */
+export interface VaultTreeChange {
+  readonly path: string;
+  readonly sha: string | null;
+}
+
+export interface VaultTreeRewrite<T> {
+  readonly changes: readonly VaultTreeChange[];
+  readonly result: T;
+}
+
 export interface VaultTreeSnapshot {
   readonly treeSha: string;
   readonly files: readonly VaultTreeFile[];
@@ -323,6 +342,61 @@ export function createGitHubVaultClient(options: {
       if (update.response.status === 409 || update.response.status === 422) throw new VaultWriteConflictError();
       if (!update.response.ok) throw new Error('Could not commit the vault move');
       return commitSha;
+    },
+
+    /**
+     * Rewrites many files as ONE commit. plan sees the complete tree at the branch head and either throws (nothing is written) or
+     * returns the changes; the branch moves only if it is still at that head (fast-forward, never forced), so a change made
+     * meanwhile makes the whole rewrite a conflict instead of a partial one.
+     */
+    async rewriteTree<T>(
+      plan: (entries: readonly VaultTreeEntry[]) => VaultTreeRewrite<T>,
+      message: string,
+      signal: AbortSignal,
+    ): Promise<{ readonly commit: string; readonly result: T }> {
+      const repository = `/repos/${VAULT_REPOSITORY}/git`;
+      const sha = (value: unknown): string => {
+        const found = object(value)?.sha;
+        if (typeof found !== 'string' || !/^[\da-f]{40}$/iu.test(found)) throw new Error('GitHub Git data response is invalid');
+        return found.toLowerCase();
+      };
+      const ref = await request(`${repository}/ref/heads/${VAULT_BRANCH}`, signal);
+      if (!ref.response.ok) throw new Error('Could not read the vault branch');
+      const head = sha(object(ref.value)?.object);
+      const parent = await request(`${repository}/commits/${head}`, signal);
+      if (!parent.response.ok) throw new Error('Could not read the vault commit');
+      const baseTree = sha(object(parent.value)?.tree);
+      const listing = await request(`${repository}/trees/${baseTree}?recursive=1`, signal, undefined, maxTreeResponseBytes);
+      if (!listing.response.ok) throw new Error('Could not read the vault Git tree');
+      const listed = object(listing.value);
+      if (listed?.truncated === true || !Array.isArray(listed?.tree) || listed.tree.length > 100_000) {
+        throw new Error('The vault Git tree is incomplete or too large');
+      }
+      const entries = listed.tree.flatMap((entry): VaultTreeEntry[] => {
+        const item = object(entry);
+        return typeof item?.path === 'string' && typeof item.type === 'string' && typeof item.mode === 'string' &&
+          typeof item.sha === 'string' && /^[\da-f]{40}$/iu.test(item.sha)
+          ? [{ path: item.path, type: item.type, mode: item.mode, sha: item.sha.toLowerCase() }]
+          : [];
+      });
+      if (entries.length !== listed.tree.length) throw new Error('The vault Git tree has an unreadable entry');
+      const { changes, result } = plan(entries);
+      if (changes.length === 0) throw new Error('A vault rewrite needs at least one change');
+      const tree = await request(`${repository}/trees`, signal, {
+        base_tree: baseTree,
+        tree: changes.map((change) => ({ path: change.path, mode: '100644', type: 'blob', sha: change.sha })),
+      }, maxTreeResponseBytes, 'POST');
+      if (!tree.response.ok) throw new Error('Could not prepare the vault rewrite');
+      const commit = await request(`${repository}/commits`, signal, {
+        message, tree: sha(tree.value), parents: [head],
+      }, maxContentsResponseBytes, 'POST');
+      if (!commit.response.ok) throw new Error('Could not prepare the vault rewrite');
+      const commitSha = sha(commit.value);
+      const update = await request(`${repository}/refs/heads/${VAULT_BRANCH}`, signal,
+        { sha: commitSha, force: false }, maxContentsResponseBytes, 'PATCH');
+      if (update.response.status === 409 || update.response.status === 422) throw new VaultWriteConflictError();
+      if (!update.response.ok) throw new Error('Could not commit the vault rewrite');
+      return { commit: commitSha, result };
     },
 
     async delete(path: string, sha: string, message: string, signal: AbortSignal): Promise<string> {
