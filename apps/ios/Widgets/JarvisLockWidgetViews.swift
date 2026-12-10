@@ -14,9 +14,12 @@ private enum JarvisLockCopy {
 
 /// Up next, rectangular or as the line above the clock.
 struct JarvisLockUpNextWidgetView: View {
-    @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetFamily) private var environmentFamily
     let entry: JarvisWidgetEntry
+    /// The debug previews draw outside a widget, where the environment has no family.
+    var familyOverride: WidgetFamily?
 
+    private var family: WidgetFamily { familyOverride ?? environmentFamily }
     var body: some View {
         let language = entry.language
         Group {

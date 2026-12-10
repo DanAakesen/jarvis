@@ -84,8 +84,8 @@ struct JarvisWidgetMark: View {
 
     var body: some View {
         Image("JarvisMark")
-            .widgetAccentedRenderingMode(.accentedDesaturated)
             .resizable()
+            .widgetAccentedRenderingMode(.accentedDesaturated)
             .scaledToFit()
             .frame(width: size, height: size)
             .widgetAccentable()

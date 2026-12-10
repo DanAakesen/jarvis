@@ -85,10 +85,14 @@ struct JarvisWidgetsPreviewScreen: View {
     private var pageLock: some View {
         VStack(spacing: 14) {
             HStack(spacing: 12) {
-                JarvisLockPreviewCard(family: .accessoryRectangular) { JarvisLockUpNextWidgetView(entry: entry) }
+                JarvisLockPreviewCard(family: .accessoryRectangular) {
+                    JarvisLockUpNextWidgetView(entry: entry, familyOverride: .accessoryRectangular)
+                }
                 JarvisLockPreviewCard(family: .accessoryRectangular) { JarvisLockFactoryWidgetView(entry: entry) }
             }
-            JarvisLockPreviewCard(family: .accessoryInline) { JarvisLockUpNextWidgetView(entry: entry) }
+            JarvisLockPreviewCard(family: .accessoryInline) {
+                JarvisLockUpNextWidgetView(entry: entry, familyOverride: .accessoryInline)
+            }
             HStack(spacing: 12) {
                 JarvisLockPreviewCard(family: .accessoryCircular) { JarvisLockTasksWidgetView(entry: entry) }
                 JarvisLockPreviewCard(family: .accessoryCircular) { JarvisLockTalkWidgetView() }

@@ -297,7 +297,6 @@ struct JarvisLockPreviewCard<Content: View>: View {
                     ? AnyShape(Circle())
                     : AnyShape(RoundedRectangle(cornerRadius: family == .accessoryInline ? 6 : 14, style: .continuous))
             )
-            .environment(\.widgetFamily, family)
             .allowsHitTesting(false)
     }
 }
