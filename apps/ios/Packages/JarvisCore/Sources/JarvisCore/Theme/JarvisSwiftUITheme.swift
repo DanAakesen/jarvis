@@ -135,10 +135,8 @@ public enum JarvisTextTone {
 public enum JarvisChartStyle {
     public static let areaOpacity = 0.16
 
-    public static var seriesColors: [Color] {
-        let selection = JarvisPalette.shared.selection
-        return [selection.primaryColor, selection.secondaryColor, .green, .pink, .purple]
-    }
+    /// The design's data series (data-1, 2, 3, 5, 4, 6) for the user's theme.
+    public static var seriesColors: [Color] { JarvisDesignPalette.current.series }
 }
 
 /// Native semantic status treatments across Apple surfaces.
@@ -146,14 +144,14 @@ public enum JarvisStatusRole {
     case running, attention, success, failure
     case destructive, overdue, highPriority, disconnected
 
+    /// The design's status tokens: positive, caution and critical (an accent for work that is running).
     public var color: Color {
-        switch self {
-        case .running: .orange
-        case .attention: .yellow
-        case .success: .green
-        case .failure: .red
-        case .destructive, .overdue, .highPriority: .red
-        case .disconnected: .orange
+        let palette = JarvisDesignPalette.current
+        return switch self {
+        case .running: palette.accent
+        case .attention, .disconnected: palette.caution
+        case .success: palette.positive
+        case .failure, .destructive, .overdue, .highPriority: palette.critical
         }
     }
 }

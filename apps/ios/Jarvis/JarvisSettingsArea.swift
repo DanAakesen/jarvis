@@ -22,8 +22,12 @@ extension JarvisSettingsResponse {
     @MainActor
     func applyNativePalette(profileChanged: Bool) {
         guard case .object? = settings["appearance"] else { return }
-        let primary = string(area: "appearance", key: "accent") ?? JarvisPalette.defaultPrimaryHex
-        let secondary = string(area: "appearance", key: "accent-secondary") ?? JarvisPalette.defaultSecondaryHex
+        // A built-in theme keeps the design's canonical pair (the old cyan second accent is dropped); any other
+        // pair is the owner's Custom theme and stays as stored.
+        let theme = JarvisThemeSelection(storedPrimary: string(area: "appearance", key: "accent"),
+                                         storedSecondary: string(area: "appearance", key: "accent-secondary"))
+        let primary = theme.primaryHex
+        let secondary = theme.secondaryHex
         JarvisSurfacePalette.shared.apply(self)
         let material = JarvisMaterialPreferences.shared
         let previousMaterial = material.current

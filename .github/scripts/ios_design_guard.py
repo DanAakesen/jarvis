@@ -37,8 +37,13 @@ RULES = {
     "withAnimationCall": re.compile(r"\bwithAnimation\s*\("),
 }
 CENTRAL_COMPONENTS = {
+    "apps/ios/Jarvis/JarvisAppShell.swift",
+    "apps/ios/Jarvis/JarvisCharts.swift",
     "apps/ios/Jarvis/JarvisControls.swift",
+    "apps/ios/Jarvis/JarvisDesignComponents.swift",
     "apps/ios/Jarvis/JarvisDesignSystem.swift",
+    "apps/ios/Jarvis/JarvisPageHeader.swift",
+    "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisDesignPalette.swift",
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterialSurface.swift",
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisProgressIndicator.swift",
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisSwiftUITheme.swift",

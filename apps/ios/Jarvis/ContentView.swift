@@ -17,6 +17,8 @@ struct ContentView: View {
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
+    @State private var shell = JarvisShellModel()
+    @StateObject private var keyboard = JarvisKeyboardObserver()
     private let chatClient: JarvisClient?
     private let startupError: String?
     private let onColdStartData: (@MainActor () -> Void)?
@@ -226,10 +228,9 @@ struct ContentView: View {
         size: CGSize,
         safeAreaInsets: EdgeInsets
     ) -> some View {
-            let drawerWidth = min(
-                size.width * JarvisSidebarMetrics.sidebarWidthFraction,
-                JarvisSidebarMetrics.sidebarMaximumWidth
-            )
+            // The bottom navigation is hidden during Voice and while the keyboard is up; pages inset by its height.
+            let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
+            let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
@@ -254,14 +255,20 @@ struct ContentView: View {
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id("\(sessionEpoch)-reply-\(replyOpenRevision)")
+                            .environment(\.jarvisSearchPlacement, .header)
                         } else {
                             destinationView(destination)
                                 .id(sessionEpoch)
+                                .environment(\.jarvisSearchPlacement, destination == .today ? .header : .bar)
                         }
                     }
                     .jarvisSwipeBack()
                 }
-                .tint(JarvisPalette.shared.primaryColor)
+                // Every page, the root and each pushed page alike, ends at the top of the navigation, so its own
+                // bottom docks (the Home composer, floating bars, the note reader's Back and More) sit above it as
+                // ScreenPhoneApp and ScreenPhoneNoteOpen draw. A frame padding reaches pushed pages; a safe-area inset
+                // on the stack does not. The shell's background still draws under the navigation.
+                .padding(.bottom, showsNavigation ? JarvisShellMetrics.navHeight + safeAreaInsets.bottom : 0)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -302,12 +309,7 @@ struct ContentView: View {
                 .frame(width: size.width, height: size.height)
                 .background { JarvisScreenBackground() }
                 .accessibilityElement(children: .contain)
-                .accessibilityAction(
-                    named: Text(JarvisNotesLocalization.string(.openSidebar, language: language))
-                ) {
-                    navigation.openSidebar()
-                }
-                .accessibilityHidden(navigation.isSidebarOpen)
+                .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented)
 
                 if navigation.currentDestination != .chat && voiceModel.isMinimized {
                     VoiceMiniBar(model: voiceModel) {
@@ -315,12 +317,57 @@ struct ContentView: View {
                         navigate(to: .voice)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset)
+                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
+                        + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
                     .accessibilityHidden(navigation.isSidebarOpen)
+                }
+
+                if shell.isSearchPresented {
+                    JarvisSearchOverlay(
+                        shell: shell,
+                        bottomInset: keyboard.isVisible ? 0 : safeAreaInsets.bottom + JarvisShellMetrics.navHeight
+                    )
+                    .transition(.opacity)
+                }
+
+                if navigation.isSidebarOpen {
+                    JarvisMoreSheet(
+                        language: language,
+                        navigationTop: navigationTop,
+                        onNavigate: { destination in navigate(to: destination) },
+                        onSettings: { navigate(to: .settings) },
+                        onClose: { navigation.closeSidebar() }
+                    )
+                    .transition(.opacity)
+                }
+
+                if showsNavigation {
+                    JarvisBottomNavigation(
+                        current: navigation.currentDestination,
+                        isMoreOpen: navigation.isSidebarOpen,
+                        language: language,
+                        bottomInset: safeAreaInsets.bottom,
+                        onNavigate: { destination in navigate(to: destination) },
+                        onMore: {
+                            shell.dismissSearch()
+                            if navigation.isSidebarOpen { navigation.closeSidebar() } else { navigation.openSidebar() }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .ignoresSafeArea(.keyboard)
+                }
+
+                if let lifted = shell.lifted {
+                    JarvisLiftedPage(destination: lifted, language: language,
+                                     location: shell.liftLocation, progress: shell.liftProgress)
+                        .frame(width: size.width, height: size.height)
                 }
             }
             .frame(width: size.width, height: size.height)
             .background { JarvisScreenBackground() }
+            .environment(\.jarvisShell, shell)
+            .jarvisMotion(.base, value: navigation.isSidebarOpen)
+            .jarvisMotion(.base, value: shell.isSearchPresented)
             .coordinateSpace(name: "sidebar")
             .clipped()
             .environment(\.locale, language.locale)
@@ -783,10 +830,9 @@ private struct JarvisPlaceholderView: View {
         VStack(spacing: 0) {
             HStack {
                 Text(destination.localizedTitle(language: language))
-                    .font(.title2.weight(.semibold))
+                    .jarvisType(.title)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                JarvisSidebarMenuButton(language: language)
             }
             .padding(.horizontal)
             Spacer(minLength: 0)

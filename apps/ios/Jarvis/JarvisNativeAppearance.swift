@@ -35,10 +35,13 @@ import UIKit
 
     var themeProfile: JarvisThemeProfile {
         let values = state.values(fallback: [:])
-        let motionScale: Double = switch values["motion"]?.stringValue {
-        case "reduced": 0
-        case "calm": 0.6
-        default: 1
+        // The approved design's defaults: Motion 1.1 and Cosy density when the owner has not picked one.
+        let motionScale: Double = switch values["motion"] {
+        case .string("reduced"): 0
+        case .string("calm"): 0.6
+        case .integer(let value): Double(value)
+        case .number(let value): value
+        default: JarvisDesignTokens.Motion.defaultScale
         }
         let radius: Double? = switch values["radius"] {
         case .integer(let value): Double(value)
@@ -46,7 +49,7 @@ import UIKit
         default: nil
         }
         return JarvisThemeProfile(
-            density: values["density"]?.stringValue == "compact" ? .compact : .standard,
+            density: values["density"]?.stringValue.flatMap(JarvisThemeDensity.init(rawValue:)) ?? .cosy,
             radius: radius,
             motionScale: motionScale
         )

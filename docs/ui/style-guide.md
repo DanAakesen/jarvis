@@ -3,6 +3,8 @@
 Read this first when you build a Jarvis surface. The code and [DESIGN.md](../../DESIGN.md) stay authoritative.
 The [UI map](../../ui.md) lists screens in source. The [plan](../../PLAN.md) tracks device acceptance.
 
+**The iPhone app follows the approved design.** For iPhone, read [`.agents/skills/jarvis-design`](../../.agents/skills/jarvis-design/SKILL.md) first; it replaces this guide where they differ. Its tokens are in `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisDesignTokens.swift` (five themes in dark and light, spacing, radius, shadow, sizes, motion) and `JarvisDesignPalette.swift` (the colours as SwiftUI values). The shared iPhone components are in `apps/ios/Jarvis`: `JarvisDesignSystem.swift` (Geist type, motion, page background), `JarvisControls.swift` (buttons, segmented control, chips, check), `JarvisDesignComponents.swift` (panel, KPI, status, field, toggle, slider, tabs, task row, messages, composer, toast, states, theme picker), `JarvisCharts.swift` (sparkline, bars, time series, bullet meter, heatmap), `JarvisAppShell.swift` (bottom navigation, More wheel, floating bar, search bar) and `JarvisPageHeader.swift`. Geist and Geist Mono are bundled under the SIL Open Font License (`apps/ios/Jarvis/Fonts/OFL.txt`). The navy, cyan, glass and neural-network look below no longer applies to the iPhone app; it remains the reference for web and Watch until they move.
+
 Evidence labels: **Token** = a value read from code, with its file. **Decision** = agreed in `DESIGN.md` or
 `docs/decisions.md`, no token.
 
