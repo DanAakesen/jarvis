@@ -5,15 +5,54 @@
 # The concurrency
 # group is shared with Runner deploy: one deploy at a time, queued in order,
 # never cancelled. Azure access uses the bootstrap OIDC identity (main only).
+# A push starts Deploy only when it changes a production input: what the backend,
+# vault-mirror and Jarvis agent images copy, the web app, Bicep, the PI agent
+# definition, and Deploy's own workflow and scripts. Everything else (iOS, Windows,
+# runner, docs, skills, other workflows) does not deploy. test_pipeline.py fails
+# when a folder a production Dockerfile copies is missing from this list.
 name: Deploy
 
 on:
   push:
     branches: [main]
     paths:
-      - '**'
+      - 'apps/backend/**'
+      - 'apps/web/**'
+      - 'apps/vault-mirror/**'
+      - 'packages/contracts/**'
+      - 'db/**'
+      - 'infra/**'
+      - 'agents/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.base.json'
+      - '.dockerignore'
+      - '.nvmrc'
+      - '.python-version'
+      - '.github/workflows/deploy.yml'
+      - '.github/scripts/backend_log_preflight.py'
+      - '.github/scripts/backend_log_probe_parameters.py'
+      - '.github/scripts/backend_log_probe_verdicts.py'
+      - '.github/scripts/backend_log_sources.py'
+      - '.github/scripts/deploy_bicep.sh'
+      - '.github/scripts/deploy_smoke.py'
+      - '.github/scripts/managed_chat_diagnostic_output.py'
+      - '.github/scripts/managed_policy_canary.py'
+      - '.github/scripts/pi_backend_configuration.py'
+      - '.github/scripts/pi_smoke_report.py'
+      - '.github/scripts/pipeline_evidence.py'
+      - '.github/scripts/pipeline_impact.py'
+      - '.github/scripts/probe_pi_wake.py'
+      - '.github/scripts/provision_managed_chat.py'
+      - '.github/scripts/provision_managed_chat_handoff.sh'
+      - '.github/scripts/provision_pi_agent.py'
+      - '.github/scripts/release_state.py'
+      - '.github/scripts/smoke_reasons.py'
+      - '.github/scripts/vault_mirror_probe.py'
+      # Markdown is documentation, except the PI instructions and skills (deployed to
+      # Foundry, and one skill is baked into the backend image) and the feature catalogue.
       - '!**.md'
-      - '!docs/**'
+      - 'agents/pi/**'
       - 'docs/features.md'
   workflow_dispatch:
     inputs:
@@ -75,19 +114,11 @@ concurrency:
   queue: max
 
 env:
-  SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
   RESOURCE_GROUP: rg-jarvis
   INFRA_DEPLOYMENT: jarvis-infra
-  ENTRA_JARVIS_AGENT_OBJECT_ID: ${{ vars.ENTRA_JARVIS_AGENT_OBJECT_ID }}
-  GITHUB_APP_ID: ${{ vars.JARVIS_GITHUB_APP_ID }}
-  JARVIS_PC_BRIDGE_CLIENT_ID: ${{ vars.JARVIS_PC_BRIDGE_CLIENT_ID }}
-  JARVIS_AZURE_MCP_CLIENT_ID: ${{ vars.JARVIS_AZURE_MCP_CLIENT_ID }}
-  JARVIS_GOOGLE_TIME_ZONE: ${{ vars.JARVIS_GOOGLE_TIME_ZONE }}
-  JARVIS_APPLE_MAPS_SERVER_ENABLED: ${{ vars.JARVIS_APPLE_MAPS_SERVER_ENABLED }}
-  JARVIS_VAULT_MIRROR_ENABLED: ${{ vars.JARVIS_VAULT_MIRROR_ENABLED }}
-  JARVIS_VAULT_MIRROR_WRITE_BACK: ${{ vars.JARVIS_VAULT_MIRROR_WRITE_BACK }}
-  JARVIS_VAULT_MIRROR_MAX_CHANGED: ${{ vars.JARVIS_VAULT_MIRROR_MAX_CHANGED }}
-  JARVIS_VAULT_MIRROR_MAX_DELETES: ${{ vars.JARVIS_VAULT_MIRROR_MAX_DELETES }}
+# Repository variables are not masked by Actions: any step that receives one prints
+# it in its log header. Each job and step therefore gets only the ones it uses, and
+# none is set here for every step.
 
 jobs:
   plan:
@@ -105,7 +136,8 @@ jobs:
       backend: ${{ steps.plan.outputs.backend }}
       web: ${{ steps.plan.outputs.web }}
       agent: ${{ steps.plan.outputs.agent }}
-      superseded: ${{ steps.plan.outputs.superseded }}
+      pi_agent: ${{ steps.plan.outputs.pi_agent }}
+      superseded: ${{ steps.plan.outputs.superseded }} ${{ steps.plan.outputs.superseded }}
       mirror_wait: ${{ steps.plan.outputs.mirror_wait }}
       attempt: ${{ github.run_attempt }}
     steps:
@@ -119,7 +151,16 @@ jobs:
         id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_CONFIGURATION: ${{ toJSON(vars) }}
+          # Only the variables Deploy uses decide "configuration changed"; the string is
+          # hashed by release_state.py and never printed.
+          RELEASE_CONFIGURATION: >-
+            ${{ format('{{"AZURE_CLIENT_ID":{0},"AZURE_TENANT_ID":{1},"AZURE_SUBSCRIPTION_ID":{2},"ENTRA_JARVIS_AGENT_OBJECT_ID":{3},"JARVIS_GITHUB_APP_ID":{4},"JARVIS_PC_BRIDGE_CLIENT_ID":{5},"JARVIS_AZURE_MCP_CLIENT_ID":{6},"JARVIS_GOOGLE_TIME_ZONE":{7},"JARVIS_APPLE_MAPS_SERVER_ENABLED":{8},"JARVIS_VAULT_MIRROR_ENABLED":{9},"JARVIS_VAULT_MIRROR_WRITE_BACK":{10},"JARVIS_VAULT_MIRROR_MAX_CHANGED":{11},"JARVIS_VAULT_MIRROR_MAX_DELETES":{12}}}',
+            toJSON(vars.AZURE_CLIENT_ID), toJSON(vars.AZURE_TENANT_ID), toJSON(vars.AZURE_SUBSCRIPTION_ID),
+            toJSON(vars.ENTRA_JARVIS_AGENT_OBJECT_ID), toJSON(vars.JARVIS_GITHUB_APP_ID),
+            toJSON(vars.JARVIS_PC_BRIDGE_CLIENT_ID), toJSON(vars.JARVIS_AZURE_MCP_CLIENT_ID),
+            toJSON(vars.JARVIS_GOOGLE_TIME_ZONE), toJSON(vars.JARVIS_APPLE_MAPS_SERVER_ENABLED),
+            toJSON(vars.JARVIS_VAULT_MIRROR_ENABLED), toJSON(vars.JARVIS_VAULT_MIRROR_WRITE_BACK),
+            toJSON(vars.JARVIS_VAULT_MIRROR_MAX_CHANGED), toJSON(vars.JARVIS_VAULT_MIRROR_MAX_DELETES)) }}
         run: python .github/scripts/release_state.py plan
       - name: Authenticate only after exact qualification for sensitive input readback
         if: steps.inputs.outputs.infra == 'false' && steps.inputs.outputs.superseded != 'true'
@@ -131,6 +172,7 @@ jobs:
       - name: Verify sensitive inputs in memory before reusing infrastructure
         id: plan
         env:
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           JARVIS_BUDGET_CONTACT_EMAILS: ${{ secrets.JARVIS_BUDGET_CONTACT_EMAILS }}
         run: python .github/scripts/release_state.py select
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,6 +191,7 @@ jobs:
     outputs:
       attempt: ${{ github.run_attempt }}
     env:
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       JARVIS_BUDGET_CONTACT_EMAILS: ${{ secrets.JARVIS_BUDGET_CONTACT_EMAILS }}
     permissions:
       contents: read
@@ -163,6 +206,17 @@ jobs:
       - name: Read-only backend log activation preflight
         run: python .github/scripts/backend_log_preflight.py
       - name: Deploy Bicep, keeping the running backend image
+        env:
+          ENTRA_JARVIS_AGENT_OBJECT_ID: ${{ vars.ENTRA_JARVIS_AGENT_OBJECT_ID }}
+          GITHUB_APP_ID: ${{ vars.JARVIS_GITHUB_APP_ID }}
+          JARVIS_PC_BRIDGE_CLIENT_ID: ${{ vars.JARVIS_PC_BRIDGE_CLIENT_ID }}
+          JARVIS_AZURE_MCP_CLIENT_ID: ${{ vars.JARVIS_AZURE_MCP_CLIENT_ID }}
+          JARVIS_GOOGLE_TIME_ZONE: ${{ vars.JARVIS_GOOGLE_TIME_ZONE }}
+          JARVIS_APPLE_MAPS_SERVER_ENABLED: ${{ vars.JARVIS_APPLE_MAPS_SERVER_ENABLED }}
+          JARVIS_VAULT_MIRROR_ENABLED: ${{ vars.JARVIS_VAULT_MIRROR_ENABLED }}
+          JARVIS_VAULT_MIRROR_WRITE_BACK: ${{ vars.JARVIS_VAULT_MIRROR_WRITE_BACK }}
+          JARVIS_VAULT_MIRROR_MAX_CHANGED: ${{ vars.JARVIS_VAULT_MIRROR_MAX_CHANGED }}
+          JARVIS_VAULT_MIRROR_MAX_DELETES: ${{ vars.JARVIS_VAULT_MIRROR_MAX_DELETES }}
         run: bash .github/scripts/deploy_bicep.sh "$RUNNER_TEMP/infra-outputs.json"
 
   backend:
@@ -180,6 +234,7 @@ jobs:
       id-token: write
     env:
       IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       JARVIS_BUDGET_CONTACT_EMAILS: ${{ secrets.JARVIS_BUDGET_CONTACT_EMAILS }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,6 +271,18 @@ jobs:
           echo "IMAGE=$REGISTRY_HOST/jarvis-backend@$digest" >>"$GITHUB_ENV"
       - name: Deploy the image to Container Apps
         id: apply
+        # The variables are only used by the first-deploy path, which runs Bicep.
+        env:
+          ENTRA_JARVIS_AGENT_OBJECT_ID: ${{ vars.ENTRA_JARVIS_AGENT_OBJECT_ID }}
+          GITHUB_APP_ID: ${{ vars.JARVIS_GITHUB_APP_ID }}
+          JARVIS_PC_BRIDGE_CLIENT_ID: ${{ vars.JARVIS_PC_BRIDGE_CLIENT_ID }}
+          JARVIS_AZURE_MCP_CLIENT_ID: ${{ vars.JARVIS_AZURE_MCP_CLIENT_ID }}
+          JARVIS_GOOGLE_TIME_ZONE: ${{ vars.JARVIS_GOOGLE_TIME_ZONE }}
+          JARVIS_APPLE_MAPS_SERVER_ENABLED: ${{ vars.JARVIS_APPLE_MAPS_SERVER_ENABLED }}
+          JARVIS_VAULT_MIRROR_ENABLED: ${{ vars.JARVIS_VAULT_MIRROR_ENABLED }}
+          JARVIS_VAULT_MIRROR_WRITE_BACK: ${{ vars.JARVIS_VAULT_MIRROR_WRITE_BACK }}
+          JARVIS_VAULT_MIRROR_MAX_CHANGED: ${{ vars.JARVIS_VAULT_MIRROR_MAX_CHANGED }}
+          JARVIS_VAULT_MIRROR_MAX_DELETES: ${{ vars.JARVIS_VAULT_MIRROR_MAX_DELETES }}
         run: |
           if [[ -n "$BACKEND_APP" ]]; then
             az containerapp update --name "$BACKEND_APP" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --image "$IMAGE" --output none --only-show-errors
@@ -258,6 +325,7 @@ jobs:
       id-token: write
     env:
       IMAGE_TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -425,6 +493,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -492,12 +562,14 @@ jobs:
   smoke:
     name: Deterministic runtime readiness
     needs: [plan, infra, backend, web, agent, pi-agent]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.superseded != 'true' && (needs.infra.result == 'success' || needs.infra.result == 'skipped') && (needs.backend.result == 'success' || needs.backend.result == 'skipped') && (needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.agent.result == 'success' || needs.agent.result == 'skipped') && needs.pi-agent.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.superseded != 'true' && (needs.infra.result == 'success' || needs.infra.result == 'skipped') && (needs.backend.result == 'success' || needs.backend.result == 'skipped') && (needs.web.result == 'success' || needs.web.result == 'skipped') && (needs.agent.result == 'success' || needs.agent.result == 'skipped') && (needs.pi-agent.result == 'success' || needs.pi-agent.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     permissions:
       contents: read
       id-token: write
+    env:
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -530,7 +602,11 @@ jobs:
         if: needs.plan.outputs.infra == 'true'
         run: python .github/scripts/deploy_smoke.py --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --outputs "$RUNNER_TEMP/infra-outputs.json" --principal "$(jq -er .deploy.servicePrincipalId infra/bootstrap.output.json)"
       - name: Verify the latest scheduled Vault Mirror execution
-        if: env.JARVIS_VAULT_MIRROR_ENABLED == 'true' && needs.plan.outputs.mirror_wait == 'true'
+        if: vars.JARVIS_VAULT_MIRROR_ENABLED == 'true' && needs.plan.outputs.mirror_wait == 'true'
+        env:
+          JARVIS_VAULT_MIRROR_WRITE_BACK: ${{ vars.JARVIS_VAULT_MIRROR_WRITE_BACK }}
+          JARVIS_VAULT_MIRROR_MAX_CHANGED: ${{ vars.JARVIS_VAULT_MIRROR_MAX_CHANGED }}
+          JARVIS_VAULT_MIRROR_MAX_DELETES: ${{ vars.JARVIS_VAULT_MIRROR_MAX_DELETES }}
         run: |
           python .github/scripts/vault_mirror_probe.py \
             --subscription "$SUBSCRIPTION_ID" \
@@ -540,7 +616,7 @@ jobs:
             --max-deletes "${JARVIS_VAULT_MIRROR_MAX_DELETES:-3}" \
             --wait-seconds 1200
       - name: Note the skipped Vault Mirror wait
-        if: env.JARVIS_VAULT_MIRROR_ENABLED == 'true' && needs.plan.outputs.mirror_wait != 'true'
+        if: vars.JARVIS_VAULT_MIRROR_ENABLED == 'true' && needs.plan.outputs.mirror_wait != 'true'
         run: echo "::notice title=Vault Mirror::Skipped. Infrastructure was not applied in this deploy and the previous release was accepted, so the mirror was already verified."
       - name: Check retained or newly applied web readiness
         run: |
@@ -557,6 +633,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -579,8 +657,9 @@ jobs:
     name: PI agent (Copilot harness in Foundry)
     needs: [plan, infra, backend, agent]
     # PI is the normal chat/voice default. This defines the agent, skills and backend settings; a failed PI
-    # handoff blocks readiness because normal chat and voice have no fallback route.
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.superseded != 'true' && (needs.infra.result == 'success' || needs.infra.result == 'skipped') && (needs.backend.result == 'success' || needs.backend.result == 'skipped') && (needs.agent.result == 'success' || needs.agent.result == 'skipped') }}
+    # handoff blocks readiness because normal chat and voice have no fallback route. It is skipped
+    # (and recorded as skipped) when nothing it depends on changed: see pi_agent_needed in release_state.py.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.superseded != 'true' && needs.plan.outputs.pi_agent == 'true' && (needs.infra.result == 'success' || needs.infra.result == 'skipped') && (needs.backend.result == 'success' || needs.backend.result == 'skipped') && (needs.agent.result == 'success' || needs.agent.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -589,6 +668,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -613,6 +694,7 @@ jobs:
       - name: Define PI and GPT-Live, configure the backend, then remove replaced deployments
         id: provision
         env:
+          JARVIS_AZURE_MCP_CLIENT_ID: ${{ vars.JARVIS_AZURE_MCP_CLIENT_ID }}
           # The owner's fine-grained GitHub token, handed to the backend. Absent: GitHub is not attached and the summary says so.
           PI_GITHUB_TOKEN: ${{ secrets.PI_GITHUB_TOKEN }}
           PI_EXPERIMENT: ${{ inputs.pi_experiment || 'none' }}
@@ -692,6 +774,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

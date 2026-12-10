@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -11,9 +12,12 @@ from unittest.mock import patch
 
 from pipeline_evidence import ci_evidence
 from hermetic import setUpModule  # noqa: F401
-from pipeline_impact import CHECKS, PARTS, deploy_parts, require_results, selection, workflow_recipe
+from pipeline_impact import (
+    CHECKS, PARTS, deploy_parts, pi_agent_inputs_changed, require_results, selection, workflow_recipe,
+)
 from release_state import (
-    budget_contacts_match, component_selection, mirror_wait_needed, prepare, qualify, record, select,
+    budget_contacts_match, component_selection, mirror_wait_needed, pi_agent_needed, prepare, qualify,
+    record, select,
 )
 from smoke_reasons import CHECK_IDS, report_ok, safe_report
 
@@ -69,6 +73,16 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(selection([skill])["backend"])
         for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md"):
             self.assertEqual(deploy_parts(other), set())
+
+    def test_paths_outside_production_feed_no_part(self):
+        for path in ("apps/ios/Jarvis/App.swift", "apps/windows/src/main.ts", ".agents/skills/jarvis-design/SKILL.md",
+                     ".agents/skills/jarvis-design/reference.html", ".github/workflows/ios-ci.yml",
+                     ".github/workflows/watch-build.yml", ".github/scripts/ios_design_guard.py",
+                     "runner/src/index.ts", "pc-bridge/x.py", "scripts/anything.sh", "some-new-root-file.txt"):
+            self.assertEqual(deploy_parts(path), set(), path)
+        self.assertTrue(selection([".agents/skills/jarvis-design/SKILL.md"])["python"])
+        self.assertFalse(any(selection([".agents/skills/jarvis-design/SKILL.md"])[c] for c in CHECKS if c != "python"))
+        self.assertEqual(deploy_parts(".github/scripts/pi_backend_configuration.py"), {"infra"})
 
     def test_missing_recipe_fails_closed(self):
         for source in ("nothing", "jobs:\n  smoke:\n    run: true"):
@@ -170,7 +184,7 @@ class SecretHandlingTests(unittest.TestCase):
                 os.chdir(folder)
                 try:
                     plan = {**CONTEXT, "selected": dict.fromkeys(PARTS, False),
-                            "superseded": superseded}
+                            "superseded": superseded, "pi_agent": False}
                     Path("release-plan.json").write_text(json.dumps(plan))
                     output = io.StringIO()
                     with (patch.dict(os.environ, ENV | {"GITHUB_OUTPUT": "output"}),
@@ -183,6 +197,8 @@ class SecretHandlingTests(unittest.TestCase):
                         PARTS, not matches and not superseded,
                     ))
                     self.assertEqual(set(saved), set(plan))
+                    # A re-proved component can overwrite PI configuration, so PI follows it.
+                    self.assertEqual(saved["pi_agent"], not matches and not superseded)
                     self.assertNotIn("example.test", output.getvalue())
                     self.assertEqual(read.call_count, 0 if superseded else 1)
                 finally:
@@ -278,7 +294,7 @@ class ReleaseStateTests(unittest.TestCase):
             finally:
                 os.chdir(previous_cwd)
 
-    def record_fixture(self, selected, results, prior=None, evidence=None):
+    def record_fixture(self, selected, results, prior=None, evidence=None, pi_agent=None):
         with tempfile.TemporaryDirectory() as folder:
             previous_cwd = os.getcwd()
             os.chdir(folder)
@@ -286,6 +302,8 @@ class ReleaseStateTests(unittest.TestCase):
                 plan = {**CONTEXT, "selected": selected, "inputs": INPUTS, "superseded": False,
                         "applied_head": CONTEXT["source"], "previous": prior,
                         "qualification": {"pull_request": 9, "run": 40}}
+                if pi_agent is not None:
+                    plan["pi_agent"] = pi_agent
                 Path("release-plan.json").write_text(json.dumps(plan))
                 if evidence is not None:
                     Path("acceptance-evidence.json").write_text(json.dumps(evidence))
@@ -368,6 +386,56 @@ class ReleaseStateTests(unittest.TestCase):
             finally:
                 os.chdir(previous_cwd)
 
+    def test_skipped_pi_agent_is_recorded_and_accepted_only_when_the_plan_skipped_it(self):
+        selected = {**dict.fromkeys(PARTS, False), "web": True}
+        prior = previous() | {"accepted": True}
+        results = {key: {"result": "skipped"} for key in ("infra", "backend", "agent", "pi-agent", "acceptance")}
+        results |= {key: {"result": "success"} for key in ("plan", "web", "smoke")}
+        code, receipt = self.record_fixture(selected, results, prior, pi_agent=False)
+        self.assertEqual(code, 0)
+        self.assertTrue(receipt["accepted"])
+        self.assertEqual(receipt["checks"]["pi-agent"], "skipped")
+        # A planned PI step that did not run, or a plan without the field, is still a failure.
+        self.assertEqual(self.record_fixture(selected, results, prior, pi_agent=True)[0], 1)
+        self.assertEqual(self.record_fixture(selected, results, prior)[0], 1)
+
+    def test_pi_agent_runs_only_for_its_inputs_or_for_components_that_can_overwrite_it(self):
+        none = dict.fromkeys(PARTS, False)
+        accepted = previous() | {"accepted": True}
+        for selected, prior, compatible, event, changed, expected in (
+            ({**none, "web": True}, accepted, True, "push", False, False),
+            (none, accepted, True, "push", False, False),
+            ({**none, "backend": True}, accepted, True, "push", False, True),
+            ({**none, "agent": True}, accepted, True, "push", False, True),
+            ({**none, "infra": True}, accepted, True, "push", False, True),
+            (none, accepted, True, "workflow_dispatch", False, True),
+            (none, previous(), True, "push", False, True),
+            (none, None, True, "push", False, True),
+            (none, accepted, False, "push", False, True),
+            (none, accepted, True, "push", True, True),
+        ):
+            with patch("release_state.pi_agent_inputs_changed", return_value=changed):
+                self.assertEqual(
+                    pi_agent_needed(selected, prior, compatible, "a" * 40, "b" * 40, event), expected,
+                )
+
+    def test_pi_agent_inputs_are_its_own_files_and_its_job_definition(self):
+        def workflow(pi, other="x"):
+            return f"name: Deploy\njobs:\n  pi-agent:\n    run: {pi}\n  smoke:\n    run: {other}\n"
+        def changed(files, base=workflow("a"), head=workflow("a")):
+            def fake(*args):
+                if args[0] == "diff":
+                    return "\n".join(files)
+                return base if args[1].startswith("base:") else head
+            with patch("pipeline_impact.git", side_effect=fake):
+                return pi_agent_inputs_changed("base", "head")
+        self.assertTrue(changed(["agents/pi/skills/jarvis-watches/SKILL.md"]))
+        self.assertTrue(changed([".github/scripts/provision_pi_agent.py"]))
+        self.assertFalse(changed(["apps/backend/src/index.ts", "apps/web/src/app.tsx"]))
+        deploy = ".github/workflows/deploy.yml"
+        self.assertFalse(changed([deploy], workflow("a", "x"), workflow("a", "y")))
+        self.assertTrue(changed([deploy], workflow("a"), workflow("b")))
+
     def test_known_or_unknown_functional_failure_cannot_become_accepted(self):
         results = {key: {"result": "success"}
                    for key in ("plan", *PARTS, "smoke", "pi-agent", "acceptance")}
@@ -378,6 +446,100 @@ class ReleaseStateTests(unittest.TestCase):
             self.assertFalse(report_ok(report))
             self.assertEqual(self.record_fixture(dict.fromkeys(PARTS, True), results,
                                                  evidence=report)[0], 1)
+
+
+class DeployTriggerTests(unittest.TestCase):
+    """Deploy starts only for production inputs; a forgotten production folder fails here."""
+
+    @staticmethod
+    def trigger_paths():
+        deploy = (ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
+        block = re.search(r"^  push:\n(?:    .*\n)*?    paths:\n((?:      .*\n)+)", deploy, re.M)
+        return [line.strip()[2:].strip().strip("'") for line in block.group(1).splitlines()
+                if line.strip().startswith("- ")]
+
+    @staticmethod
+    def pattern(glob):
+        out = ""
+        index = 0
+        while index < len(glob):
+            if glob.startswith("**", index):
+                out += ".*"
+                index += 2
+            elif glob[index] == "*":
+                out += "[^/]*"
+                index += 1
+            else:
+                out += re.escape(glob[index])
+                index += 1
+        return re.compile(out + r"\Z")
+
+    def triggers(self, path):
+        # GitHub evaluates the list in order: a pattern adds a path, a "!" pattern removes it.
+        matched = False
+        for glob in self.trigger_paths():
+            negated = glob.startswith("!")
+            if self.pattern(glob.lstrip("!")).match(path):
+                matched = not negated
+        return matched
+
+    def copied_sources(self, dockerfile, context):
+        sources = []
+        for line in (ROOT / dockerfile).read_text(encoding="utf-8").splitlines():
+            words = line.split()
+            if not words or words[0] != "COPY" or any(word.startswith("--from=") for word in words):
+                continue
+            sources += [(context + word).replace("*", "x") for word in words[1:-1]]
+        return sources
+
+    def test_every_folder_a_production_image_copies_starts_deploy(self):
+        images = (("apps/backend/Dockerfile", ""), ("apps/vault-mirror/Dockerfile", ""),
+                  ("agents/jarvis/Dockerfile", "agents/jarvis/"))
+        for dockerfile, context in images:
+            sources = self.copied_sources(dockerfile, context)
+            self.assertTrue(sources, dockerfile)
+            for source in sources:
+                path = source.rstrip("/")
+                # A directory source stands for any file a future change adds under it.
+                probe = path + "/new-file.ts" if (ROOT / path).is_dir() else path
+                self.assertTrue(self.triggers(probe),
+                                f"{dockerfile} copies {source}, which is missing from Deploy's paths")
+
+    def test_scripts_deploy_runs_start_deploy(self):
+        scripts = ROOT / ".github/scripts"
+        pending = set(re.findall(r"\.github/scripts/([A-Za-z_]+\.(?:py|sh))",
+                                 (ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8")))
+        seen = set()
+        while pending:
+            name = pending.pop()
+            seen.add(name)
+            text = (scripts / name).read_text(encoding="utf-8")
+            found = set(re.findall(r"\b([a-z_]+\.(?:py|sh))\b", text))
+            found |= {f"{module}.py" for module in re.findall(r"^\s*(?:from|import) ([a-z_]+)", text, re.M)}
+            pending |= {item for item in found if (scripts / item).is_file()} - seen
+        self.assertGreater(len(seen), 10)
+        for name in sorted(seen):
+            self.assertTrue(self.triggers(f".github/scripts/{name}"), f"{name} is not in Deploy's paths")
+
+    def test_non_production_changes_and_documentation_do_not_start_deploy(self):
+        for path in ("apps/ios/Jarvis/App.swift", "apps/windows/src/main.ts", "runner/src/index.ts",
+                     ".agents/skills/jarvis-design/SKILL.md", "docs/architecture.md", "PLAN.md",
+                     "apps/backend/src/README.md", "agents/jarvis/README.md",
+                     ".github/workflows/ios-ci.yml", ".github/workflows/ci.yml",
+                     ".github/scripts/ios_design_guard.py", ".github/scripts/plan_status.py"):
+            self.assertFalse(self.triggers(path), path)
+        for path in ("docs/features.md", "agents/pi/instructions.md", "agents/pi/skills/jarvis-brain/SKILL.md",
+                     "infra/main.bicep", "apps/web/src/main.tsx", ".github/workflows/deploy.yml"):
+            self.assertTrue(self.triggers(path), path)
+
+    def test_only_the_variables_deploy_uses_reach_the_log_or_the_fingerprint(self):
+        deploy = (ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8")
+        self.assertNotIn("toJSON(vars)", deploy)
+        header = deploy[:deploy.index("\njobs:\n")]
+        self.assertNotIn("vars.", header.split("\nenv:\n", 1)[1])
+        used = set(re.findall(r"vars\.([A-Z0-9_]+)", deploy))
+        configuration = re.search(r"RELEASE_CONFIGURATION: >-\n(.*?)\n        run:", deploy, re.S).group(1)
+        self.assertEqual(used, set(re.findall(r"toJSON\(vars\.([A-Z0-9_]+)\)", configuration)))
 
 
 class DeployWorkflowTests(unittest.TestCase):
