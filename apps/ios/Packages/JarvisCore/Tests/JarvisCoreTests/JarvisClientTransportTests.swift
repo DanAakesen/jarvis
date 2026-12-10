@@ -449,11 +449,12 @@ final class JarvisClientTransportTests: XCTestCase {
                 "timeZone": "Europe/Copenhagen",
             ])
         }
-        // 26 March 2027 is winter time; the clocks go forward on Sunday the 28th.
+        // 26 March 2027 is winter time; the clocks go forward on Sunday the 28th. Three days later 12:00 is still
+        // 12:00 (10:00Z) and 150 minutes on is 14:30 local (12:30Z); a fixed number of seconds would give 13:30Z.
         let first = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 26, hour: 12)))
         let last = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 26, hour: 13)))
         let originalStart = "2027-03-26T11:00:00.000Z", originalEnd = "2027-03-26T12:00:00.000Z"
-        let movedStart = "2027-03-29T10:30:00.000Z", movedEnd = "2027-03-29T11:30:00.000Z"
+        let movedStart = "2027-03-29T12:30:00.000Z", movedEnd = "2027-03-29T13:30:00.000Z"
         let transport = FakeHTTPTransport([
             .response(event(originalStart, originalEnd, "\"1\"")), .response(HTTPResponse(statusCode: 204)),
             .response(event(movedStart, movedEnd, "\"2\"")),
@@ -481,8 +482,8 @@ final class JarvisClientTransportTests: XCTestCase {
             try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(request.body)) as? [String: Any])
         }
         let moved = try sent(requests[1])
-        XCTAssertEqual(moved["start"] as? String, "2027-03-29T10:30:00Z")
-        XCTAssertEqual(moved["end"] as? String, "2027-03-29T11:30:00Z")
+        XCTAssertEqual(moved["start"] as? String, "2027-03-29T12:30:00Z")
+        XCTAssertEqual(moved["end"] as? String, "2027-03-29T13:30:00Z")
         XCTAssertNil(moved["location"])
         XCTAssertNil(moved["description"])
         XCTAssertEqual(requests[1].headers["If-Match"], "\"1\"")
