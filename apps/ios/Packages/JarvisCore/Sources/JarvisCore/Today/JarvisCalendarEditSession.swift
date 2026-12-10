@@ -293,14 +293,18 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
 
     // MARK: Editing
 
+    /// A "this and later" save splits the series, and what is typed while it runs has nowhere to go afterwards, so
+    /// the fields wait. Other saves are repeated until nothing is left, so typing stays open for them.
+    public var fieldsLocked: Bool { isSaving && scope == .following }
+
     public func update(_ change: (inout CalendarEventDraft) -> Void) {
-        guard !readOnly else { return }
+        guard !readOnly, !fieldsLocked else { return }
         if scope == .all { change(&series) } else { change(&occurrence) }
         touch()
     }
 
     public func updateRepeat(_ change: (inout JarvisCalendarRecurrenceDraft, Date, Calendar) -> Void) {
-        guard !readOnly else { return }
+        guard !readOnly, !fieldsLocked else { return }
         change(&repeatRule, active.start, repeatCalendar)
         touch()
     }

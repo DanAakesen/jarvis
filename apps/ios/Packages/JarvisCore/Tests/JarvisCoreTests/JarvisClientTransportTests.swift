@@ -399,6 +399,47 @@ final class JarvisClientTransportTests: XCTestCase {
     }
 
     @MainActor
+    func testFieldsWaitWhileAThisAndLaterSaveRuns() async throws {
+        let occurrenceId = "s1_20261214T090000Z"
+        func event(_ id: String, _ etag: String, start: String, recurrence: Any) -> HTTPResponse {
+            var body: [String: Any] = [
+                "id": id, "subject": "Standup", "start": start, "end": start.replacingOccurrences(of: "09", with: "10"),
+                "allDay": false, "etag": etag, "recurrence": recurrence,
+            ]
+            if id != "s1" { body["recurringEventId"] = "s1" }
+            return jsonResponse(status: 200, body: ["event": body, "timeZone": "UTC"])
+        }
+        let transport = FakeHTTPTransport([
+            .response(event(occurrenceId, "\"occ\"", start: "2026-12-14T09:00:00.000Z", recurrence: [])),
+            .response(event("s1", "\"master\"", start: "2026-11-02T09:00:00.000Z", recurrence: ["RRULE:FREQ=WEEKLY"])),
+            .suspend,
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: occurrenceId, title: "Standup", start: start, end: start.addingTimeInterval(3_600),
+                recurringEventId: "s1", etag: "\"stale\""
+            )),
+            source: source, calendar: calendar, readOnly: false, calendarName: nil, onSaved: {}, onDeleted: { _ in }
+        )
+        await session.load()
+        await session.choose(.following)
+        session.update { $0.title = "Daily standup" }
+
+        let saving = Task { await session.save() }
+        while await transport.recordedRequests().count < 3 { await Task.yield() }
+        XCTAssertTrue(session.fieldsLocked)
+        session.update { $0.title = "Lost" }
+        XCTAssertEqual(session.occurrence.title, "Daily standup")
+        saving.cancel()
+        _ = await saving.value
+        XCTAssertFalse(session.fieldsLocked)
+    }
+
+    @MainActor
     func testOnlyWhatTheOwnerChangedIsSent() async throws {
         func event(_ etag: String) -> HTTPResponse {
             jsonResponse(status: 200, body: [

@@ -162,6 +162,7 @@ struct JarvisCalendarEditorBox: View {
             }
             notices
         }
+        .disabled(session.fieldsLocked)
     }
 
     private var titleField: some View {
