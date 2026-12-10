@@ -6,7 +6,7 @@ import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { canMatchXInterest } from './x-watch-interest.js';
 
 const description = 'Use list to read the people and topics Dan follows on X. Use add when he asks to monitor a person or topic. ' +
-  'For a named person without a supplied handle, find and verify their public X profile with web research first. Never guess. ' +
+  'For a named person without a supplied handle, find and verify their public X profile with search_web first. Never guess. ' +
   'Save a specific interest for every entry, never everything from a handle. Use inbox unless Dan asks for a phone notification (push). ' +
   'Report the entry and actual delivery from the result. If it already exists, say so. Research alone does not save an entry.';
 

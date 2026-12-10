@@ -250,6 +250,10 @@ The `apple_maps` tool answers a route between two given places and a named place
 
 Leaving the variable unset or `false` removes the references and keeps Maps iPhone-only, as before. A malformed key stops backend startup with a configuration error that names the setting, not its value. To rotate, write the new key to `apple-maps-private-key` (and `apple-maps-key-id`), then restart the backend revision; revoke the old key in the Apple Developer account afterwards.
 
+## Web search setup
+
+The `web_search` tool looks things up through Tavily. The deploy always adds one Key Vault reference, the secret `tavily-api-key`, to the backend as `TAVILY_API_KEY`; the secret must exist in the vault before the deploy. Store it from a protected file with `az keyvault secret set --vault-name <vault> --name tavily-api-key --file <file> --output none`, then delete the file. Without a working key the backend still starts and `web_search` reports that search is unavailable. Jarvis stops calling Tavily once it has used 800 provider credits in a UTC month (a basic search costs one credit; the free Tavily plan gives 1,000); change the limit with the optional environment variable `JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP`. To rotate, write the new key to `tavily-api-key` and restart the backend revision.
+
 ## Azure access through PI
 
 The Azure MCP app keeps its system-assigned identity and Contributor at the

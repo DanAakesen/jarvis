@@ -165,6 +165,9 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
         })) {
       return confirmation;
     }
+    if (tool === 'search_web' && (result as { status?: unknown } | null)?.status === 'unavailable') {
+      return 'Web search is unavailable right now. Nothing was looked up.';
+    }
     return `Done: ${tool} succeeded.`;
   }
   if (outcome === 'refused') {

@@ -184,6 +184,8 @@ import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
 import { createWebResearchModule } from './core/web-research.js';
+import { createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule } from './core/web-search.js';
+import { createWebSearchStore } from './database/web-search-store.js';
 import { createResearchSmokeProbe, researchSmokeFailureReason } from './core/research-smoke.js';
 import { createHtmlResearchModule } from './core/research.js';
 import { HtmlArtifactStore } from './database/html-artifact-store.js';
@@ -914,6 +916,12 @@ try {
   const webResearchModule = database && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createWebResearchModule(() => clientFor(config.foundryRunnerAgentName!), config.codexToolModel, { onResult: recordRunnerResult })
     : undefined;
+  // Without a key the module still registers: the tool then reports itself unavailable and the backend starts as usual.
+  const webSearchModule = createWebSearchModule({
+    provider: config.webSearch.tavilyApiKey ? createTavilyProvider({ apiKey: config.webSearch.tavilyApiKey }) : undefined,
+    store: database ? createWebSearchStore(database.pool) : createMemoryWebSearchStore(),
+    monthlyCreditCap: config.webSearch.monthlyCreditCap,
+  });
   const htmlResearchModule = htmlArtifactStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createHtmlResearchModule(
       () => clientFor(config.foundryRunnerAgentName!),
@@ -1380,6 +1388,7 @@ try {
     inbox: inboxModule,
     pi: piModule,
     webResearch: webResearchModule,
+    webSearch: webSearchModule,
     htmlResearch: htmlResearchModule,
     google: googleModule,
     githubWebhook: githubWebhookModule,
