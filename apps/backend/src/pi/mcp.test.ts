@@ -812,9 +812,9 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(actionReceipts.discard).toHaveBeenCalledWith(config.auth.ownerObjectId, expect.stringMatching(/^[0-9a-f-]{36}$/iu));
   }, 15_000);
 
-  it('makes no "I did X" claim for a tool that declares no receipt, such as a research or a queue read', async () => {
+  it('makes no "I did X" claim for a tool that declares no receipt, such as an image or a queue read', async () => {
     const actionReceipts = actionReceiptStore();
-    const undeclared = ['research', 'azure_storage_queue_receive'].map(name =>
+    const undeclared = ['image_generation', 'azure_storage_queue_receive'].map(name =>
       counting(name, { defaultEffect: 'action' }, () => ({ status: 'completed', items: [{ title: 'A result' }] })));
     const { registry, tool } = setup([], { tools: undeclared.map(({ tool: probeTool }) => probeTool), actionReceipts });
     const grant = open(registry, { sessionId: '', messageId: '', brain: {

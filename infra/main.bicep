@@ -896,7 +896,13 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
           name: 'pi-github-token'
           value: piAgentConfiguration.githubToken
         }
-      ] : [])
+      ] : [], [
+        {
+          name: 'tavily-api-key'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/tavily-api-key'
+          identity: backendIdentity.id
+        }
+      ])
     }
     template: {
       scale: {
@@ -1127,7 +1133,9 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             { name: 'APPLE_MAPS_TEAM_ID', secretRef: 'apple-maps-team-id' }
             { name: 'APPLE_MAPS_KEY_ID', secretRef: 'apple-maps-key-id' }
             { name: 'APPLE_MAPS_PRIVATE_KEY', secretRef: 'apple-maps-private-key' }
-          ] : [], empty(jarvisAgentObjectId) ? [] : [
+          ] : [], [
+            { name: 'TAVILY_API_KEY', secretRef: 'tavily-api-key' }
+          ], empty(jarvisAgentObjectId) ? [] : [
             {
               name: 'ENTRA_JARVIS_AGENT_OBJECT_ID'
               value: jarvisAgentObjectId
