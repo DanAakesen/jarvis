@@ -45,6 +45,13 @@ describe('the trusted PI owner context', () => {
     expect(context).toContain('</jarvis_soul>');
   });
 
+  it('tells PI to run Maps and web search itself through the tool door, never through a sub-agent', () => {
+    const context = buildPiContext(defaultSettings, defaultAwayModeState);
+    expect(context).toContain('use apple_maps first');
+    expect(context).toContain('find them with find_tools and run them with call_tool yourself');
+    expect(context).toContain('Never hand them to a sub-agent or replace them with harness web tools');
+  });
+
   it('keeps literal profile markers and companion wording inside the trusted Soul block', () => {
     const settings = {
       ...defaultSettings,
