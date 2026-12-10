@@ -1,27 +1,43 @@
 import Foundation
 
+/// The saved training workouts the server returned for a window, and from when that list is known to be complete.
+public struct JarvisSavedWorkouts: Equatable, Sendable {
+    public let entries: [JarvisGymLogEntry]
+    /// nil when the whole window was read. When the server filled its page (the newest 100, with no way to page
+    /// further back), only workouts after this instant are known to be all here.
+    public let completeFrom: Date?
+}
+
 /// Includes workouts saved by Jarvis in Home and Health. This adapter performs no writes.
 public struct JarvisManualWorkoutSource: JarvisGymLogStore {
+    /// What one `GET /health/workouts` page holds at most.
+    static let pageLimit = 100
     private let client: JarvisHealthClient
 
     public init(client: JarvisHealthClient) { self.client = client }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
-        let entries = try await client.recentWorkouts(limit: 100)
-        return try entries.compactMap { entry in
+        try await saved(since: since).entries
+    }
+
+    /// The newest saved workouts on or after `since`. The route has no cursor and its `days` filter stops at 30, so a
+    /// longer window is read without `days` and the result says when the page was full.
+    public func saved(since: Date) async throws -> JarvisSavedWorkouts {
+        try Self.saved(from: try await client.recentWorkouts(limit: Self.pageLimit), since: since)
+    }
+
+    static func saved(from workouts: [JarvisWorkoutEntry], since: Date, limit: Int = pageLimit) throws -> JarvisSavedWorkouts {
+        let all = try workouts.map { entry -> JarvisGymLogEntry in
             guard let date = entry.startedAtDate else { throw JarvisHealthClientError.invalidResponse }
-            guard date >= since else { return nil }
-            let session: JarvisGymSessionType = switch entry.sessionType {
-            case .chestTricepsCore: .chest
-            case .backBicepsCore: .back
-            case .armsShoulders: .arms
-            case .legsCore: .legs
-            case .cardio: .cardio
-            case .other: .other
-            }
-            return JarvisGymLogEntry(performedAt: date, session: session, muscleGroups: entry.muscleGroups,
-                durationMinutes: Double(entry.durationMinutes ?? 0), manualWorkoutID: entry.id)
+            return JarvisGymLogEntry(
+                performedAt: date, session: .derived(muscleGroups: entry.muscleGroups, sessionType: entry.sessionType),
+                muscleGroups: entry.muscleGroups, durationMinutes: Double(entry.durationMinutes ?? 0),
+                manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes
+            )
         }
+        let oldest = all.map(\.performedAt).min()
+        let completeFrom = all.count >= limit ? oldest.flatMap { $0 > since ? $0 : nil } : nil
+        return JarvisSavedWorkouts(entries: all.filter { $0.performedAt >= since }, completeFrom: completeFrom)
     }
 }
 

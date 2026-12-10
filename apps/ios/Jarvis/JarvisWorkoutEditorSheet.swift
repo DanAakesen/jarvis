@@ -19,18 +19,28 @@ struct JarvisWorkoutEditorSheet: View {
         _minutes = State(initialValue: workout.durationMinutes.map(String.init) ?? "")
     }
 
-    /// The minutes field: empty keeps the saved value, anything else must be a whole number the server accepts.
-    private var enteredMinutes: Int? { JarvisNumberInput.integer(minutes) }
+    /// The minutes field: empty clears the saved value, anything else must be a whole number from 1 to 1440.
+    private var minutesResult: Result<Int, JarvisNumberProblem> {
+        JarvisNumberInput.integer(minutes, in: JarvisTrainingLimits.minutes)
+    }
+
+    private var minutesMessage: String? {
+        guard case .failure(let problem) = minutesResult, problem != .empty else { return nil }
+        let range = JarvisTrainingLimits.minutes
+        return "Minutes must be a whole number from \(range.lowerBound) to \(range.upperBound), or empty."
+    }
 
     private var edit: JarvisWorkoutEdit? {
-        let trimmed = minutes.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, enteredMinutes == nil { return nil }
+        guard !groups.isEmpty else { return nil }
+        let change: JarvisWorkoutEdit.Minutes
+        switch minutesResult {
+        case .success(let value): change = value == workout.durationMinutes ? .unchanged : .set(value)
+        case .failure(.empty): change = workout.durationMinutes == nil ? .unchanged : .cleared
+        case .failure: return nil
+        }
         let groupsChanged = Set(groups) != Set(workout.muscleGroups)
-        let minutesChanged = enteredMinutes != nil && enteredMinutes != workout.durationMinutes
-        let value = JarvisWorkoutEdit(
-            muscleGroups: groupsChanged ? groups : nil, durationMinutes: minutesChanged ? enteredMinutes : nil
-        )
-        return value.isValid && !groups.isEmpty ? value : nil
+        let value = JarvisWorkoutEdit(muscleGroups: groupsChanged ? groups : nil, minutes: change)
+        return value.isValid ? value : nil
     }
 
     var body: some View {
@@ -66,6 +76,11 @@ struct JarvisWorkoutEditorSheet: View {
                             .keyboardType(.numberPad)
                             .accessibilityLabel("Minutes")
                             .accessibilityIdentifier("health.workout.edit.minutes")
+                    }
+                    if let minutesMessage {
+                        Text(minutesMessage)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
+                            .accessibilityIdentifier("health.workout.edit.minutesHint")
                     }
                 }
                 if failed {

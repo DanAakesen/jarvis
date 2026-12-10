@@ -42,6 +42,22 @@ public enum JarvisGymSessionType: String, CaseIterable, Identifiable, Sendable {
     public func shortTitle(language: JarvisAppLanguage) -> String {
         JarvisTodayLocalization.string(shortKey, language: language)
     }
+
+    /// The type of a saved workout. The muscle groups decide: any group other than Cardio makes it a gym workout (the
+    /// server's own type is kept when it names one, else it is plain strength), and Cardio alone is cardio. Only a
+    /// legacy workout with no groups falls back on the server's coarse type.
+    public static func derived(muscleGroups: [JarvisMuscleGroup], sessionType: JarvisWorkoutSessionType) -> Self {
+        let specific: Self? = switch sessionType {
+        case .chestTricepsCore: .chest
+        case .backBicepsCore: .back
+        case .armsShoulders: .arms
+        case .legsCore: .legs
+        case .cardio, .other: nil
+        }
+        if muscleGroups.isEmpty { return specific ?? (sessionType == .cardio ? .cardio : .other) }
+        if muscleGroups.allSatisfy({ $0 == .cardio }) { return .cardio }
+        return specific ?? .strength
+    }
 }
 
 /// One workout on Home: a saved training workout, or an Apple Health workout.
@@ -54,6 +70,9 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
     public let durationMinutes: Double
     public let activeKilocalories: Double
     public let manualWorkoutID: String?
+    /// The minutes saved on the training workout itself; nil when it has none or the entry is not a saved workout.
+    /// `durationMinutes` may come from an Apple Health workout merged into it.
+    public let manualDurationMinutes: Int?
     public let healthKitID: String?
     public let healthActivity: String?
 
@@ -72,6 +91,7 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         durationMinutes: Double = 0,
         activeKilocalories: Double = 0,
         manualWorkoutID: String? = nil,
+        manualDurationMinutes: Int? = nil,
         healthKitID: String? = nil,
         healthActivity: String? = nil
     ) {
@@ -81,6 +101,7 @@ public struct JarvisGymLogEntry: Equatable, Sendable {
         self.durationMinutes = durationMinutes
         self.activeKilocalories = activeKilocalories
         self.manualWorkoutID = manualWorkoutID
+        self.manualDurationMinutes = manualDurationMinutes
         self.healthKitID = healthKitID
         self.healthActivity = healthActivity
     }
@@ -165,6 +186,7 @@ public struct JarvisCombinedGymLogStore: JarvisGymLogStore {
                         activeKilocalories: existing.activeKilocalories > 0
                             ? existing.activeKilocalories : candidate.activeKilocalories,
                         manualWorkoutID: existing.manualWorkoutID ?? candidate.manualWorkoutID,
+                        manualDurationMinutes: existing.manualDurationMinutes ?? candidate.manualDurationMinutes,
                         healthKitID: existing.healthKitID ?? candidate.healthKitID,
                         healthActivity: existing.healthActivity ?? candidate.healthActivity
                     )

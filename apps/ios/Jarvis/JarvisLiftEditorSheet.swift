@@ -24,9 +24,8 @@ struct JarvisLiftEditorSheet: View {
     }
 
     private var edit: JarvisLiftEdit? {
-        guard let kg = JarvisNumberInput.decimal(weight),
-              let r = JarvisNumberInput.integer(reps), let s = JarvisNumberInput.integer(sets) else { return nil }
-        let value = JarvisLiftEdit(exerciseName: name, weightKg: kg, reps: r, sets: s)
+        guard case .success(let numbers) = JarvisLiftNumbers.parse(weight: weight, reps: reps, sets: sets) else { return nil }
+        let value = JarvisLiftEdit(exerciseName: name, weightKg: numbers.weightKg, reps: numbers.reps, sets: numbers.sets)
         return value.isValid ? value : nil
     }
 
@@ -38,6 +37,11 @@ struct JarvisLiftEditorSheet: View {
                     field("Weight (kg)", text: $weight, id: "weight", keyboard: .decimalPad)
                     field("Reps", text: $reps, id: "reps", keyboard: .numberPad)
                     field("Sets", text: $sets, id: "sets", keyboard: .numberPad)
+                }
+                if let problem = JarvisLiftNumbers.typedProblem(weight: weight, reps: reps, sets: sets) {
+                    Text(problem.message)
+                        .foregroundStyle(JarvisStatusRole.failure.color)
+                        .accessibilityIdentifier("health.lift.edit.problem")
                 }
                 if failed {
                     Text("The change could not be confirmed. Close and refresh lifts before trying again.")

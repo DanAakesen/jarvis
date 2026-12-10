@@ -60,20 +60,27 @@ public struct JarvisWorkoutDraft: Encodable, Equatable, Sendable {
     }
 }
 
-/// A change to a saved workout. Only the fields that are set are sent.
+/// A change to a saved workout. Only what is set is sent; clearing the minutes sends an explicit null.
 public struct JarvisWorkoutEdit: Encodable, Equatable, Sendable {
-    public let muscleGroups: [JarvisMuscleGroup]?
-    public let durationMinutes: Int?
+    public enum Minutes: Equatable, Sendable {
+        case unchanged
+        case set(Int)
+        case cleared
+    }
 
-    public init(muscleGroups: [JarvisMuscleGroup]? = nil, durationMinutes: Int? = nil) {
+    public let muscleGroups: [JarvisMuscleGroup]?
+    public let minutes: Minutes
+
+    public init(muscleGroups: [JarvisMuscleGroup]? = nil, minutes: Minutes = .unchanged) {
         self.muscleGroups = muscleGroups
-        self.durationMinutes = durationMinutes
+        self.minutes = minutes
     }
 
     public var isValid: Bool {
-        (muscleGroups != nil || durationMinutes != nil) &&
-            (muscleGroups.map { !$0.isEmpty && Set($0).count == $0.count } ?? true) &&
-            (durationMinutes.map { (1...1440).contains($0) } ?? true)
+        guard muscleGroups != nil || minutes != .unchanged else { return false }
+        guard muscleGroups.map({ !$0.isEmpty && Set($0).count == $0.count }) ?? true else { return false }
+        if case .set(let value) = minutes { return JarvisTrainingLimits.minutes.contains(value) }
+        return true
     }
 
     private enum CodingKeys: String, CodingKey { case muscleGroups, durationMinutes }
@@ -81,7 +88,11 @@ public struct JarvisWorkoutEdit: Encodable, Equatable, Sendable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(muscleGroups?.map(\.rawValue), forKey: .muscleGroups)
-        try container.encodeIfPresent(durationMinutes, forKey: .durationMinutes)
+        switch minutes {
+        case .unchanged: break
+        case .set(let value): try container.encode(value, forKey: .durationMinutes)
+        case .cleared: try container.encodeNil(forKey: .durationMinutes)
+        }
     }
 }
 

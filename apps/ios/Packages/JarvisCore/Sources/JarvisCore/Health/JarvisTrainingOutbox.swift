@@ -47,11 +47,24 @@ public protocol JarvisTrainingOutboxStorage: Sendable {
     func save(_ entries: [JarvisPendingTraining])
 }
 
+/// What the training log keeps on this iPhone besides the server's data: the entries not sent yet, and the last
+/// exercise list for offline write-in. Jarvis has one owner, so these belong to the signed-in owner: they survive a
+/// lapsed session and are removed on explicit sign-out, so no later sign-in can send them.
+public enum JarvisTrainingLocalData {
+    static let outboxKey = "jarvis.training.outbox"
+    static let exercisesKey = "jarvis.training.exercises"
+
+    public static func clear(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: outboxKey)
+        defaults.removeObject(forKey: exercisesKey)
+    }
+}
+
 public struct JarvisUserDefaultsTrainingStorage: JarvisTrainingOutboxStorage, @unchecked Sendable {
     private let defaults: UserDefaults
     private let key: String
 
-    public init(defaults: UserDefaults = .standard, key: String = "jarvis.training.outbox") {
+    public init(defaults: UserDefaults = .standard, key: String = JarvisTrainingLocalData.outboxKey) {
         self.defaults = defaults
         self.key = key
     }

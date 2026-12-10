@@ -3,18 +3,41 @@ import XCTest
 
 final class TrainingLogTests: XCTestCase {
     func testNumbersAcceptCommaAndDotAndRefuseGuesses() {
-        XCTAssertEqual(JarvisNumberInput.decimal("82,5"), 82.5)
-        XCTAssertEqual(JarvisNumberInput.decimal(" 82.5 "), 82.5)
-        XCTAssertEqual(JarvisNumberInput.decimal("80"), 80)
-        XCTAssertEqual(JarvisNumberInput.decimal(",5"), 0.5)
-        XCTAssertNil(JarvisNumberInput.decimal("1,000.5"))
-        XCTAssertNil(JarvisNumberInput.decimal("-5"))
-        XCTAssertNil(JarvisNumberInput.decimal("8 2"))
-        XCTAssertNil(JarvisNumberInput.decimal("kg"))
-        XCTAssertNil(JarvisNumberInput.decimal(""))
-        XCTAssertEqual(JarvisNumberInput.integer("5"), 5)
-        XCTAssertNil(JarvisNumberInput.integer("5.5"))
-        XCTAssertNil(JarvisNumberInput.integer("-1"))
+        XCTAssertEqual(JarvisNumberInput.decimal("82,5"), .success(82.5))
+        XCTAssertEqual(JarvisNumberInput.decimal(" 82.5 "), .success(82.5))
+        XCTAssertEqual(JarvisNumberInput.decimal("80"), .success(80))
+        XCTAssertEqual(JarvisNumberInput.decimal(",5"), .success(0.5))
+        XCTAssertEqual(JarvisNumberInput.decimal("-5"), .failure(.notANumber))
+        XCTAssertEqual(JarvisNumberInput.decimal("8 2"), .failure(.notANumber))
+        XCTAssertEqual(JarvisNumberInput.decimal("kg"), .failure(.notANumber))
+        XCTAssertEqual(JarvisNumberInput.decimal(""), .failure(.empty))
+        XCTAssertEqual(JarvisNumberInput.integer("5"), .success(5))
+        XCTAssertEqual(JarvisNumberInput.integer("5.5"), .failure(.notANumber))
+        XCTAssertEqual(JarvisNumberInput.integer("-1"), .failure(.notANumber))
+    }
+
+    func testThousandsLookalikesAreRefusedInsteadOfReadAsOneOrAHundred() {
+        for text in ["1.000", "1,000", "100.000", "1,000.5", "82.555"] {
+            XCTAssertEqual(JarvisNumberInput.decimal(text), .failure(.tooManyDecimals), text)
+            XCTAssertEqual(
+                JarvisLiftNumbers.parse(weight: text, reps: "5", sets: "3"),
+                .failure(.init(field: .weight, reason: .tooManyDecimals)), text
+            )
+        }
+        XCTAssertEqual(JarvisNumberInput.decimal("82.25"), .success(82.25))
+        XCTAssertEqual(JarvisNumberInput.decimal("100.", maxDecimals: 2), .success(100))
+    }
+
+    func testAbsurdLiftValuesAreOutOfRange() {
+        XCTAssertEqual(JarvisLiftNumbers.parse(weight: "1000", reps: "5", sets: "3"), .success(.init(weightKg: 1000, reps: 5, sets: 3)))
+        XCTAssertEqual(JarvisLiftNumbers.parse(weight: "1001", reps: "5", sets: "3"), .failure(.init(field: .weight, reason: .outOfRange)))
+        XCTAssertEqual(JarvisLiftNumbers.parse(weight: "80", reps: "101", sets: "3"), .failure(.init(field: .reps, reason: .outOfRange)))
+        XCTAssertEqual(JarvisLiftNumbers.parse(weight: "80", reps: "0", sets: "3"), .failure(.init(field: .reps, reason: .outOfRange)))
+        XCTAssertEqual(JarvisLiftNumbers.parse(weight: "80", reps: "5", sets: "21"), .failure(.init(field: .sets, reason: .outOfRange)))
+        XCTAssertEqual(JarvisLiftNumbers.parse(weight: "82,5", reps: "5", sets: "3"), .success(.init(weightKg: 82.5, reps: 5, sets: 3)))
+        XCTAssertNil(JarvisLiftNumbers.typedProblem(weight: "", reps: "", sets: ""))
+        XCTAssertEqual(JarvisLiftNumbers.typedProblem(weight: "", reps: "500", sets: "")?.field, .reps)
+        XCTAssertNotNil(JarvisLiftNumbers.typedProblem(weight: "1.000", reps: "", sets: "")?.message)
     }
 
     func testExercisesListMostRecentFirstOnceEachAndPrefill() {
@@ -33,6 +56,64 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(JarvisExerciseList.matching("sq", in: list).map(\.exerciseName), ["Squat"])
         XCTAssertEqual(JarvisExerciseList.matching("s", in: list).map(\.exerciseName), ["Squat", "Bench press"])
         XCTAssertEqual(JarvisExerciseList.matching("", in: list).map(\.exerciseName), ["Row", "Bench press", "Squat"])
+        // The server only trims and lower-cases, so a spelling with an accent is a different exercise there.
+        let accents = JarvisExerciseList.ordered([item("Creme", "2026-03-01T10:00:00Z"), item("Crème", "2026-03-02T10:00:00Z")])
+        XCTAssertEqual(accents.count, 2)
+    }
+
+    func testTrainingLocalDataIsKeptForOfflineAndRemovedOnSignOut() throws {
+        let suite = "jarvis.training.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let entry = JarvisPendingTraining(payload: .workout(muscleGroups: [.core], durationMinutes: nil, startedAt: Date()))
+        JarvisUserDefaultsTrainingStorage(defaults: defaults).save([entry])
+        let item = JarvisExerciseSuggestion(exerciseName: "Row", exerciseKey: "row", weightKg: 60, reps: 8, sets: 3, performedAt: "2026-03-05T10:00:00Z")
+        JarvisExerciseCache(defaults: defaults).save([item])
+        XCTAssertEqual(JarvisUserDefaultsTrainingStorage(defaults: defaults).load().map(\.id), [entry.id])
+        XCTAssertEqual(JarvisExerciseCache(defaults: defaults).load(), [item])
+
+        JarvisTrainingLocalData.clear(defaults: defaults)
+        XCTAssertTrue(JarvisUserDefaultsTrainingStorage(defaults: defaults).load().isEmpty)
+        XCTAssertTrue(JarvisExerciseCache(defaults: defaults).load().isEmpty)
+    }
+
+    func testGymOrCardioComesFromTheMuscleGroups() {
+        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [.core], sessionType: .other), .strength)
+        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [.core, .cardio], sessionType: .other), .strength)
+        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [.cardio], sessionType: .other), .cardio)
+        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [], sessionType: .legsCore), .legsCore)
+        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [], sessionType: .other), .other)
+    }
+
+    func testEmptiedMinutesSendNullAndAnUntouchedFieldSendsNothing() throws {
+        func object(_ edit: JarvisWorkoutEdit) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(edit)) as? [String: Any])
+        }
+        let cleared = try object(JarvisWorkoutEdit(minutes: .cleared))
+        XCTAssertTrue(cleared["durationMinutes"] is NSNull)
+        XCTAssertNil(cleared["muscleGroups"])
+        XCTAssertNil(try object(JarvisWorkoutEdit(muscleGroups: [.back])).index(forKey: "durationMinutes"))
+        XCTAssertEqual(try object(JarvisWorkoutEdit(minutes: .set(30)))["durationMinutes"] as? Int, 30)
+        XCTAssertTrue(JarvisWorkoutEdit(minutes: .cleared).isValid)
+        XCTAssertFalse(JarvisWorkoutEdit().isValid)
+        XCTAssertFalse(JarvisWorkoutEdit(minutes: .set(0)).isValid)
+    }
+
+    func testSavedWorkoutsSayFromWhenTheListIsCompleteWhenThePageIsFull() throws {
+        func workout(_ index: Int, day: Int) throws -> JarvisWorkoutEntry {
+            let json = #"{"id":"w\#(index)","sessionType":"other","muscleGroups":["Core"],"title":null,"startedAt":"2026-03-\#(String(format: "%02d", day))T10:00:00.000Z","durationMinutes":20,"note":null,"vault":"synced"}"#
+            return try JSONDecoder().decode(JarvisWorkoutEntry.self, from: Data(json.utf8))
+        }
+        let since = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-03-01T00:00:00Z"))
+        let two = try [workout(1, day: 5), workout(2, day: 9)]
+        let partial = try JarvisManualWorkoutSource.saved(from: two, since: since, limit: 2)
+        XCTAssertEqual(partial.entries.count, 2)
+        XCTAssertEqual(partial.completeFrom, try XCTUnwrap(two[0].startedAtDate))
+        XCTAssertEqual(partial.entries.first?.session, .strength)
+        XCTAssertEqual(partial.entries.first?.manualDurationMinutes, 20)
+
+        let whole = try JarvisManualWorkoutSource.saved(from: two, since: since, limit: 100)
+        XCTAssertNil(whole.completeFrom)
     }
 
     func testWorkoutDecodesLegacyRowWithoutMuscleGroups() throws {

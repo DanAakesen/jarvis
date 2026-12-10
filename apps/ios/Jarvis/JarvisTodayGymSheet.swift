@@ -33,13 +33,17 @@ struct JarvisTodayGymSheet: View {
     @State private var valuesFromPrefill = false
     @State private var exercises: [JarvisExerciseSuggestion] = []
     @State private var date: Date?
+    @State private var openedAt: Date
     @State private var status: Status = .idle
 
     init(model: JarvisTodayModel, language: JarvisAppLanguage, kind: Kind) {
         self.model = model
         self.language = language
         self.kind = kind
-        _date = State(initialValue: model.now)
+        // The model's clock can be hours old (after midnight, before a refresh); the sheet starts from the real now.
+        let opened = Date()
+        _openedAt = State(initialValue: opened)
+        _date = State(initialValue: opened)
     }
 
     private var prefix: String { kind == .workout ? "today.workout" : "today.lift" }
@@ -54,14 +58,28 @@ struct JarvisTodayGymSheet: View {
     private var parsedMinutes: (isValid: Bool, value: Int?) {
         let text = minutes.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return (true, nil) }
-        guard let value = JarvisNumberInput.integer(text), (1...1440).contains(value) else { return (false, nil) }
+        guard case .success(let value) = JarvisNumberInput.integer(text, in: JarvisTrainingLimits.minutes) else { return (false, nil) }
         return (true, value)
     }
 
+    private var minutesMessage: String? {
+        parsedMinutes.isValid ? nil : "Minutes must be a whole number from 1 to \(JarvisTrainingLimits.minutes.upperBound)."
+    }
+
+    private var liftNumbers: Result<JarvisLiftNumbers, JarvisLiftNumbers.Problem> {
+        JarvisLiftNumbers.parse(weight: weight, reps: reps, sets: sets)
+    }
+
+    /// Shown only for a field that has text, so an empty form does not start with a complaint.
+    private var liftMessage: String? {
+        JarvisLiftNumbers.typedProblem(weight: weight, reps: reps, sets: sets)?.message
+    }
+
     private func liftDraft() -> JarvisLiftDraft? {
-        guard let kilos = JarvisNumberInput.decimal(weight),
-              let repCount = JarvisNumberInput.integer(reps), let setCount = JarvisNumberInput.integer(sets) else { return nil }
-        let draft = JarvisLiftDraft(idempotencyKey: UUID(), exerciseName: trimmedName, weightKg: kilos, reps: repCount, sets: setCount)
+        guard case .success(let numbers) = liftNumbers else { return nil }
+        let draft = JarvisLiftDraft(
+            idempotencyKey: UUID(), exerciseName: trimmedName, weightKg: numbers.weightKg, reps: numbers.reps, sets: numbers.sets
+        )
         return draft.isValid ? draft : nil
     }
 
@@ -78,7 +96,7 @@ struct JarvisTodayGymSheet: View {
     }
 
     private var dateBinding: Binding<Date> {
-        Binding(get: { date ?? model.now }, set: { date = $0 })
+        Binding(get: { date ?? openedAt }, set: { date = $0 })
     }
 
     private func resetStatus() {
@@ -89,7 +107,7 @@ struct JarvisTodayGymSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    DatePicker(copy(.logDate), selection: dateBinding, in: ...model.now, displayedComponents: .date)
+                    DatePicker(copy(.logDate), selection: dateBinding, in: ...openedAt, displayedComponents: .date)
                         .environment(\.locale, language.locale)
                         .accessibilityIdentifier("today.log.date")
                         .padding(.horizontal)
@@ -128,8 +146,12 @@ struct JarvisTodayGymSheet: View {
         .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisThemeSpec.baseline.motion.short), value: status)
         .jarvisHaptics(.success, trigger: status == .saved) { _, saved in saved }
         .task {
-            guard kind == .lift, let client = model.healthClient else { return }
-            exercises = (try? await client.exercises()) ?? []
+            guard kind == .lift else { return }
+            let cache = JarvisExerciseCache()
+            exercises = cache.load()
+            guard let client = model.healthClient, let fresh = try? await client.exercises() else { return }
+            exercises = fresh
+            cache.save(fresh)
         }
     }
 
@@ -157,6 +179,7 @@ struct JarvisTodayGymSheet: View {
             }
             Divider()
             numberField("Minutes (optional)", text: $minutes, keyboard: .numberPad, id: "minutes", prefix: "today.workout")
+            if let minutesMessage { problemText(minutesMessage, id: "today.workout.minutes.problem") }
         }
         .padding()
         .jarvisDashboardSurface()
@@ -196,9 +219,18 @@ struct JarvisTodayGymSheet: View {
                 numberField(copy(.reps), text: $reps, keyboard: .numberPad, id: "reps", prefix: "today.lift")
                 numberField(copy(.sets), text: $sets, keyboard: .numberPad, id: "sets", prefix: "today.lift")
             }
+            if let liftMessage { problemText(liftMessage, id: "today.lift.problem") }
         }
         .padding()
         .jarvisDashboardSurface()
+    }
+
+    private func problemText(_ message: String, id: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(.subheadline)
+            .foregroundStyle(JarvisStatusRole.failure.color)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(id)
     }
 
     private func fill(from suggestion: JarvisExerciseSuggestion) {
@@ -283,11 +315,12 @@ struct JarvisTodayGymSheet: View {
     /// The chosen day at the current time of day.
     private func moment(on day: Date) -> Date {
         let calendar = Calendar.current
-        let time = calendar.dateComponents([.hour, .minute], from: model.now)
+        let now = Date()
+        let time = calendar.dateComponents([.hour, .minute], from: now)
         var parts = calendar.dateComponents([.year, .month, .day], from: day)
         parts.hour = time.hour
         parts.minute = time.minute
-        return min(calendar.date(from: parts) ?? day, model.now)
+        return min(calendar.date(from: parts) ?? day, now)
     }
 
     private func save() async {

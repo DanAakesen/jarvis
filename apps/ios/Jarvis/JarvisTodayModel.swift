@@ -211,6 +211,13 @@ final class JarvisTodayModel: ObservableObject {
         await loadWorkouts()
     }
 
+    /// The saved workouts since `since` for Health's longer window, which Home's 30 days do not cover. nil when
+    /// there is no connection to read them or the read failed.
+    func savedWorkouts(since: Date) async -> JarvisSavedWorkouts? {
+        guard !isFixture, let client = dependencies.healthClient else { return nil }
+        return try? await JarvisManualWorkoutSource(client: client).saved(since: since)
+    }
+
     func refreshTasks() async {
         guard !isFixture else { return }
         await loadTasks(force: false)

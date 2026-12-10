@@ -31,6 +31,8 @@ struct JarvisHealthSnapshot {
     var deletingLiftID: String?
     /// Workouts and lifts saved on this iPhone that the server has not accepted yet.
     var pending: [JarvisPendingTraining] = []
+    /// The first day from which saved workouts are all loaded (muscle groups, edit, filter); nil when the whole window is.
+    var savedWorkoutsFrom: String?
     var deletingWorkoutID: String?
     var workoutWriteFailed = false
     var canLog = true
@@ -68,6 +70,7 @@ struct JarvisHealthActions {
 struct JarvisEditableWorkout: Identifiable, Equatable {
     let id: String
     let muscleGroups: [JarvisMuscleGroup]
+    /// The minutes saved on the workout itself, not the device's duration of a merged workout.
     let durationMinutes: Int?
 }
 
@@ -84,10 +87,12 @@ struct JarvisHealthSession: Identifiable {
     let muscleGroups: [JarvisMuscleGroup]
     /// The id of the saved training workout behind this row, when it has one.
     let manualID: String?
+    /// The minutes saved on the training workout; nil when it has none or the row has no saved workout.
+    let manualMinutes: Int?
 
     var editable: JarvisEditableWorkout? {
         guard let manualID else { return nil }
-        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: minutes.map { Int($0.rounded()) })
+        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: manualMinutes)
     }
 }
 
@@ -165,7 +170,8 @@ enum JarvisHealthSeries {
                 kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue),
                 minutes: row["duration_seconds"]?.numberValue.map { $0 / 60 },
                 averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row),
-                muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue
+                muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue,
+                manualMinutes: row["manual_workout_minutes"]?.numberValue.map { Int($0.rounded()) }
             )
         }
         return list.sorted { ($0.start ?? .distantPast, $0.id) > ($1.start ?? .distantPast, $1.id) }

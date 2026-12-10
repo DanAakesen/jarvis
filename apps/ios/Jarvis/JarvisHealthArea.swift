@@ -257,6 +257,9 @@ struct JarvisHealthArea: View {
     @State private var workoutWriteFailed = false
     @State private var deviceWorkouts: [JarvisGymLogEntry]?
     @State private var deviceWorkoutsFailed = false
+    /// Saved workouts over Health's whole training window, which is longer than Home's 30 days.
+    @State private var savedWorkouts: JarvisSavedWorkouts?
+    @State private var workoutLoadID: UUID?
     @Environment(\.scenePhase) private var scenePhase
     @State private var deviceActivity: JarvisDailyActivitySnapshot?
     @State private var deviceActivityFailed = false
@@ -453,6 +456,7 @@ struct JarvisHealthArea: View {
         value.liftsPaging = liftsLoading
         value.liftsFailedOlderPage = liftFailedMore && liftFailure != nil && liftFailure != .unavailable
         value.pending = pendingTraining
+        value.savedWorkoutsFrom = savedWorkoutsFrom
         value.deletingWorkoutID = deletingWorkoutID
         value.workoutWriteFailed = workoutWriteFailed
         value.meals = todayMeals
@@ -602,7 +606,10 @@ struct JarvisHealthArea: View {
         guard let gymModel else { return }
         if flush, await gymModel.flushTrainingOutbox() > 0 {
             await JarvisAppCache.invalidateAll(.health)
+            // This runs beside the session load, which may have read before the send finished.
+            async let sessions: Void = loadDeviceWorkouts()
             await loadLifts()
+            await sessions
         }
         guard !Task.isCancelled else { return }
         pendingTraining = await gymModel.pendingTraining()
@@ -627,10 +634,38 @@ struct JarvisHealthArea: View {
     @MainActor
     private func loadDeviceWorkouts() async {
         guard observeRefreshEvents, let gymModel else { return }
+        let loadID = UUID()
+        workoutLoadID = loadID
+        async let saved = gymModel.savedWorkouts(since: trainingWindowStart)
         await gymModel.refreshWorkouts()
-        guard !Task.isCancelled else { return }
+        let savedRead = await saved
+        // A newer load (after a send, or a pull) owns the result; an older read must not overwrite it.
+        guard !Task.isCancelled, workoutLoadID == loadID else { return }
         deviceWorkouts = gymModel.workouts.value
         deviceWorkoutsFailed = gymModel.workouts.failure != nil
+        // A failed read keeps the last good list, and the coverage note then stays on what that read covered.
+        if let savedRead { savedWorkouts = savedRead }
+    }
+
+    /// The first day of Health's 26-week training window, with a day to spare.
+    private var trainingWindowStart: Date {
+        let calendar = JarvisHealthSyncWindow.calendar
+        return calendar.date(byAdding: .day, value: -26 * 7, to: calendar.startOfDay(for: now)) ?? now
+    }
+
+    /// The first day from which saved workouts (their muscle groups, edit and delete) are all here, or nil when the
+    /// whole window is. The workouts route returns only the newest 100 and cannot page further back, so a long
+    /// history is cut; the read that failed or has not come yet counts as Home's 30 days.
+    private var savedWorkoutsFrom: String? {
+        guard gymModel != nil, deviceWorkouts != nil else { return nil }
+        let calendar = JarvisHealthSyncWindow.calendar
+        if let savedWorkouts {
+            guard let oldest = savedWorkouts.completeFrom else { return nil }
+            let next = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: oldest)) ?? oldest
+            return JarvisHealthPeriod.make(.today, now: next).endDate
+        }
+        let start = calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: now)) ?? now
+        return JarvisHealthPeriod.make(.today, now: start).endDate
     }
 
     @MainActor
@@ -690,6 +725,13 @@ struct JarvisHealthArea: View {
             if data.workouts.items.isEmpty { data.workouts.state = .failed }
         }
         guard let deviceWorkouts else { return data }
+        // Home's 30 days come merged with the device's own workouts; older saved ones join them here.
+        let merged = Set(deviceWorkouts.compactMap(\.manualWorkoutID))
+        let older = (savedWorkouts?.entries ?? []).filter { entry in
+            guard let id = entry.manualWorkoutID else { return false }
+            return !merged.contains(id)
+        }
+        let workouts = deviceWorkouts + older
         func instant(_ raw: String?) -> Date? {
             guard let raw else { return nil }
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -702,7 +744,7 @@ struct JarvisHealthArea: View {
             return JarvisHealthWorkoutIdentity(id: row["id"]?.stringValue, start: start,
                 kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue))
         }
-        for entry in deviceWorkouts {
+        for entry in workouts {
             let raw = entry.workoutType
             let identity = JarvisHealthWorkoutIdentity(id: entry.healthKitID ?? entry.manualWorkoutID, start: entry.performedAt,
                 kind: JarvisHealthLogic.workoutKind(raw), source: entry.manualWorkoutID == nil ? .healthKit : .manual)
@@ -747,6 +789,8 @@ struct JarvisHealthArea: View {
         guard let manualID = entry.manualWorkoutID else { return }
         row["manual_workout_id"] = .string(manualID)
         row["muscle_groups"] = .array(entry.muscleGroups.map { .string($0.rawValue) })
+        // The row's own saved minutes, which differ from the device's when the two workouts were merged.
+        if let minutes = entry.manualDurationMinutes { row["manual_workout_minutes"] = .number(Double(minutes)) }
     }
 
     @MainActor

@@ -24,27 +24,121 @@ public enum JarvisMuscleGroup: String, CaseIterable, Codable, Identifiable, Send
     }
 }
 
+/// What the phone accepts in the log forms. They are tighter than the server's own limits (weight 0 to 1000 kg,
+/// 1 to 1000 reps, 1 to 100 sets) so a slip such as an extra zero is caught before it is saved.
+public enum JarvisTrainingLimits {
+    public static let weightKg: ClosedRange<Double> = 0...1000
+    public static let reps: ClosedRange<Int> = 1...100
+    public static let sets: ClosedRange<Int> = 1...20
+    public static let minutes: ClosedRange<Int> = 1...1440
+    public static let weightDecimals = 2
+}
+
+/// Why a typed number was refused.
+public enum JarvisNumberProblem: Equatable, Sendable {
+    case empty
+    case notANumber
+    /// More decimals than allowed. "1,000" and "1.000" land here: they are never read as a thousand or as one.
+    case tooManyDecimals
+    case outOfRange
+}
+
 /// Reads the numbers typed into the log forms. A comma and a dot both work as the decimal mark; anything else is
 /// refused instead of guessed.
 public enum JarvisNumberInput {
-    public static func decimal(_ text: String) -> Double? {
+    public static func decimal(_ text: String, in range: ClosedRange<Double> = 0...1_000_000_000,
+                               maxDecimals: Int = JarvisTrainingLimits.weightDecimals) -> Result<Double, JarvisNumberProblem> {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return .failure(.empty) }
         guard value.range(of: #"^(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)$"#, options: .regularExpression) != nil else {
-            return nil
+            return .failure(.notANumber)
         }
-        let number = Double(value.replacingOccurrences(of: ",", with: "."))
-        return number.flatMap { $0.isFinite ? $0 : nil }
+        let parts = value.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "." || $0 == "," })
+        guard (parts.count > 1 ? parts[1].count : 0) <= maxDecimals else { return .failure(.tooManyDecimals) }
+        guard let number = Double(value.replacingOccurrences(of: ",", with: ".")), number.isFinite else {
+            return .failure(.notANumber)
+        }
+        return range.contains(number) ? .success(number) : .failure(.outOfRange)
     }
 
-    public static func integer(_ text: String) -> Int? {
+    public static func integer(_ text: String, in range: ClosedRange<Int> = 0...Int.max) -> Result<Int, JarvisNumberProblem> {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.range(of: #"^[0-9]{1,9}$"#, options: .regularExpression) != nil else { return nil }
-        return Int(value)
+        guard !value.isEmpty else { return .failure(.empty) }
+        guard value.range(of: #"^[0-9]{1,9}$"#, options: .regularExpression) != nil, let number = Int(value) else {
+            return .failure(.notANumber)
+        }
+        return range.contains(number) ? .success(number) : .failure(.outOfRange)
+    }
+}
+
+/// The kg, reps and sets of a max lift as typed. The first field with a problem is reported.
+public struct JarvisLiftNumbers: Equatable, Sendable {
+    public enum Field: Equatable, Sendable { case weight, reps, sets }
+
+    public struct Problem: Error, Equatable, Sendable {
+        public let field: Field
+        public let reason: JarvisNumberProblem
+
+        /// What to tell the person, naming the field and the limit.
+        public var message: String {
+            let name: String
+            let limit: String
+            switch field {
+            case .weight:
+                name = "Weight"
+                limit = "a number from 0 to \(Int(JarvisTrainingLimits.weightKg.upperBound)) kg with at most \(JarvisTrainingLimits.weightDecimals) decimals"
+            case .reps:
+                name = "Reps"
+                limit = "a whole number from \(JarvisTrainingLimits.reps.lowerBound) to \(JarvisTrainingLimits.reps.upperBound)"
+            case .sets:
+                name = "Sets"
+                limit = "a whole number from \(JarvisTrainingLimits.sets.lowerBound) to \(JarvisTrainingLimits.sets.upperBound)"
+            }
+            switch reason {
+            case .empty: return "\(name) is required."
+            case .tooManyDecimals: return "\(name) takes at most \(JarvisTrainingLimits.weightDecimals) decimals, so 1.000 is not read as 1 or as 1000."
+            case .notANumber, .outOfRange: return "\(name) must be \(limit)."
+            }
+        }
+    }
+
+    public let weightKg: Double
+    public let reps: Int
+    public let sets: Int
+
+    /// The first field that has text and cannot be used, so a form can explain a typo without complaining about
+    /// fields that are still empty.
+    public static func typedProblem(weight: String, reps: String, sets: String) -> Problem? {
+        func blank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !blank(weight), case .failure(let reason) = JarvisNumberInput.decimal(weight, in: JarvisTrainingLimits.weightKg) {
+            return Problem(field: .weight, reason: reason)
+        }
+        if !blank(reps), case .failure(let reason) = JarvisNumberInput.integer(reps, in: JarvisTrainingLimits.reps) {
+            return Problem(field: .reps, reason: reason)
+        }
+        if !blank(sets), case .failure(let reason) = JarvisNumberInput.integer(sets, in: JarvisTrainingLimits.sets) {
+            return Problem(field: .sets, reason: reason)
+        }
+        return nil
+    }
+
+    public static func parse(weight: String, reps: String, sets: String) -> Result<JarvisLiftNumbers, Problem> {
+        JarvisNumberInput.decimal(weight, in: JarvisTrainingLimits.weightKg)
+            .mapError { Problem(field: .weight, reason: $0) }
+            .flatMap { kg in
+                JarvisNumberInput.integer(reps, in: JarvisTrainingLimits.reps)
+                    .mapError { Problem(field: .reps, reason: $0) }
+                    .flatMap { repCount in
+                        JarvisNumberInput.integer(sets, in: JarvisTrainingLimits.sets)
+                            .mapError { Problem(field: .sets, reason: $0) }
+                            .map { JarvisLiftNumbers(weightKg: kg, reps: repCount, sets: $0) }
+                    }
+            }
     }
 }
 
 /// An exercise logged before, with the values of its latest max lift.
-public struct JarvisExerciseSuggestion: Decodable, Equatable, Identifiable, Sendable {
+public struct JarvisExerciseSuggestion: Codable, Equatable, Identifiable, Sendable {
     public let exerciseName: String
     public let exerciseKey: String
     public let weightKg: Double
@@ -71,10 +165,32 @@ public struct JarvisExerciseSuggestion: Decodable, Equatable, Identifiable, Send
     }
 }
 
+/// The last exercise list the server returned, kept so the write-in list still works without a connection.
+public struct JarvisExerciseCache: @unchecked Sendable {
+    private let defaults: UserDefaults
+    private let key: String
+
+    public init(defaults: UserDefaults = .standard, key: String = JarvisTrainingLocalData.exercisesKey) {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    public func load() -> [JarvisExerciseSuggestion] {
+        guard let data = defaults.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([JarvisExerciseSuggestion].self, from: data)) ?? []
+    }
+
+    public func save(_ items: [JarvisExerciseSuggestion]) {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        defaults.set(data, forKey: key)
+    }
+}
+
 /// The exercise write-in list: earlier exercises, most recently used first.
 public enum JarvisExerciseList {
+    /// Matches the server's own key (trimmed and lower-cased) so two spellings it keeps apart stay apart here too.
     static func key(_ name: String) -> String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// One row per exercise (the most recent use), newest first. Rows with the same time keep the server's order.
