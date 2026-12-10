@@ -37,7 +37,7 @@
   }, KEYS = ['spin', 'len', 'core', 'order', 'turb', 'alpha', 'spread'];
 
   function mount(cv) {
-    var ctx = cv.getContext('2d'), q = null, W = { listen: 0, think: 0, act: 0, speak: 0, err: 0, conn: 0, recon: 0 }, lvl = 0, t = 0, T = 0, last = 0, col = null, colAt = -9, drawn = 0;
+    var ctx = cv.getContext('2d'), q = null, W = { listen: 0, think: 0, act: 0, speak: 0, err: 0, conn: 0, recon: 0 }, lvl = 0, lp = 0, t = 0, T = 0, last = 0, col = null, colAt = -9, drawn = 0;
     function frame(now) {
       if (!cv.isConnected) return;
       var dt = last ? Math.min(.05, (now - last) / 1000) : .016; last = now;
@@ -53,6 +53,8 @@
       var la = cv.getAttribute('data-level'), target = 0, voiced = st === 'speaking' || st === 'listening';
       if (la === 'auto' || la == null) { var v = Math.sin(t * 4.6) * Math.sin(t * 1.7 + 1) + .3 * Math.sin(t * 8.3) + .25; target = voiced ? Math.max(.04, Math.min(1, v * .9 + .3)) : 0; } else target = parseFloat(la) || 0;
       lvl = ms === 0 ? (voiced ? .62 : 0) : follow(lvl, target, dt, 12, 5); if (cv.getAttribute('data-mic') === 'off' && st === 'listening') lvl = 0;
+      // The listening ripple's phase adds up from the time step, so a changing level changes its speed, never its place.
+      lp = ms === 0 || (snap && !drawn) ? t * (2.2 + lvl * 2.5) : lp + dt * (2.2 + lvl * 2.5);
 
       var dpr = Math.min(2, window.devicePixelRatio || 1), w = cv.clientWidth, h = cv.clientHeight;
       if (!w || !h) { requestAnimationFrame(frame); return; }
@@ -90,7 +92,7 @@
         if (W.speak > .01 && p.band > 0) { var wj = (p.r * 50 | 0) % 3; r *= 1 + W.speak * lvl * (p.band === 3 ? .035 : .11) * Math.sin(a * (5 + wj * 2) + t * (wj % 2 ? 3.1 : -2.6) + wj) * Math.sin(a * 2 + t); }
         if (q.turb > .01) r *= 1 + q.turb * .09 * Math.sin(t * 2.6 * p.b + p.ph * 5);
         al = p.b * q.alpha * aS;
-        if (W.listen > .01 && p.band > 0) { var lw2 = .5 + .5 * Math.sin(p.r * 13 + t * (2.2 + lvl * 2.5)); al *= 1 - W.listen * .55 + W.listen * (.35 + lvl * 1.5) * lw2 * lw2 * lw2; }
+        if (W.listen > .01 && p.band > 0) { var lw2 = .5 + .5 * Math.sin(p.r * 13 + lp); al *= 1 - W.listen * .55 + W.listen * (.35 + lvl * 1.5) * lw2 * lw2 * lw2; }
         if (W.recon > .01) al *= 1 - W.recon * .85 * (Math.sin(t * 5 + p.g * 1.7) > 0 ? 1 : 0);
         if (W.err > .01) al *= 1 - W.err * (p.g % 3 ? .7 : 0) - W.err * (((a % 6.2832) + 6.2832) % 6.2832 < 1.5 ? .9 : 0);
         if (W.conn > .01) { var d = ((a - t * 2.2) % 6.2832 + 6.2832) % 6.2832; al *= 1 - W.conn * .75 * Math.min(1, d / 4.2); }

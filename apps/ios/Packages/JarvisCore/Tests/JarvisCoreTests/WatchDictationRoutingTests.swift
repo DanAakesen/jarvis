@@ -128,6 +128,24 @@ final class WatchDictationRoutingTests: XCTestCase {
         XCTAssertFalse(composer.sending)
     }
 
+    func testRetryResendsTheFailedRequestWhateverTheDraftSays() {
+        let failed = WatchRequest(action: .sendTurn, text: "Call the dentist")
+        let unsent = WatchUnsentTurn(messageID: "m1", request: failed)
+        var composer = WatchComposer()
+        composer.draft = "Something else"
+        XCTAssertTrue(composer.beginResend())
+        XCTAssertFalse(composer.beginResend())
+        composer.finishResend(text: unsent.text, success: true)
+        XCTAssertEqual(composer.draft, "Something else")
+        XCTAssertFalse(composer.sending)
+        // The iPhone only treats a request as a duplicate when id and content match, so the stored request is resent as it is.
+        XCTAssertEqual(unsent.request, failed)
+        composer.draft = " Call the dentist "
+        XCTAssertTrue(composer.beginResend())
+        composer.finishResend(text: unsent.text, success: true)
+        XCTAssertEqual(composer.draft, "")
+    }
+
     func testDirectNoSpeechDoesNotSendTheSameClipToThePhone() async {
         do {
             _ = try await WatchDictationRouting.transcribe(direct: { " \n" }, phone: {

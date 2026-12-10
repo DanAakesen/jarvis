@@ -114,12 +114,7 @@ enum JarvisFont {
     typealias Role = JarvisDesignTokens.TypeRole
 
     static func name(_ weight: JarvisFontWeight, mono: Bool = false) -> String {
-        let family = mono ? "GeistMono" : "Geist"
-        switch weight {
-        case .regular: return family + "-Regular"
-        case .medium: return family + "-Medium"
-        case .semibold: return family + "-SemiBold"
-        }
+        weight.fontFaceName(mono: mono)
     }
 
     static func font(_ role: Role) -> Font {
