@@ -258,7 +258,7 @@ private struct JarvisToggleBody: View {
 
 /// A slider (`.jv-range`): a 4 pt track with the accent filled up to a 14 pt ink thumb with a surface ring.
 /// It only moves for a real horizontal drag, so a touch while scrolling never changes the value. `onEnded` is
-/// called once, with the final value, when such a drag is released (or after a VoiceOver adjustment).
+/// called once, with the final value, when such a drag is released (or after a VoiceOver adjustment). A drag that is\n/// cancelled (the system or a scroll view takes the touch) puts the old value back and calls onCancelled.
 struct JarvisSlider: View {
     let title: String
     @Binding var value: Double
@@ -266,9 +266,12 @@ struct JarvisSlider: View {
     var step: Double?
     var identifier = ""
     var onEnded: ((Double) -> Void)?
+    var onCancelled: (() -> Void)?
     @Environment(\.jarvisDesign) private var design
     @GestureState private var isDragging = false
     @State private var intent = DragIntent.undecided
+    @State private var startValue = 0.0
+    @State private var isSliding = false
 
     private enum DragIntent { case undecided, slide, scroll }
 
@@ -300,16 +303,37 @@ struct JarvisSlider: View {
                             intent = abs(drag.translation.width) > abs(drag.translation.height) ? .slide : .scroll
                         }
                         guard intent == .slide, width > 0 else { return }
-                        set(range.lowerBound + Double(min(1, max(0, drag.location.x / width))) * (range.upperBound - range.lowerBound))
+                        if !isSliding {
+                            isSliding = true
+                            startValue = value
+                        }
+                        set(position(drag.location.x, width))
+                    }
+                    .onEnded { drag in
+                        // The one real release: the only place a drag commits.
+                        guard intent == .slide, width > 0 else {
+                            intent = .undecided
+                            return
+                        }
+                        intent = .undecided
+                        isSliding = false
+                        onEnded?(set(position(drag.location.x, width)))
                     }
             )
         }
         .frame(height: JarvisSwiftUITheme.baseline.size.touchTarget)
-        // The state resets when the touch ends or is taken over by scrolling, so a release always lands here.
+        // The gesture state also resets when the touch is cancelled, and then .onEnded never runs. Wait one turn so a
+        // real release has finished; a drag that is still sliding then was cancelled.
         .onChange(of: isDragging) { _, dragging in
             guard !dragging else { return }
-            if intent == .slide { onEnded?(value) }
-            intent = .undecided
+            Task { @MainActor in
+                if isSliding {
+                    value = startValue
+                    onCancelled?()
+                }
+                isSliding = false
+                intent = .undecided
+            }
         }
         .accessibilityElement()
         .accessibilityLabel(title)
@@ -323,6 +347,10 @@ struct JarvisSlider: View {
             }
         }
         .accessibilityIdentifier(identifier)
+    }
+
+    private func position(_ x: CGFloat, _ width: CGFloat) -> Double {
+        range.lowerBound + Double(min(1, max(0, x / width))) * (range.upperBound - range.lowerBound)
     }
 
     @discardableResult

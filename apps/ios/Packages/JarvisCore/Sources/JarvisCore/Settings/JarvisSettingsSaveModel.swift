@@ -53,6 +53,8 @@ public final class JarvisSettingsSaveModel {
     public private(set) var pending: [String: JarvisSettingsValue] = [:]
     public private(set) var invalid: Set<String> = []
     public private(set) var awaitingEmpty: Set<String> = []
+    /// Emptied texts that were left unsaved when the page or the app was left: the saved text is still there.
+    public private(set) var keptText: Set<String> = []
     public private(set) var status: Status = .idle
     public private(set) var savedAt: Date?
     public private(set) var readOnly = false
@@ -68,7 +70,8 @@ public final class JarvisSettingsSaveModel {
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var debounce: Task<Void, Never>?
     @ObservationIgnored private var undoExpiry: Task<Void, Never>?
-    @ObservationIgnored private var undoInFlight = false
+    /// Undo writes that are waiting to be sent, so only their own save is kept out of the Undo history.
+    @ObservationIgnored private var undoWrites: [String: JarvisSettingsValue] = [:]
 
     public init(client: JarvisSettingsClient?, didSave: (@MainActor @Sendable () async -> Void)? = nil) {
         self.client = client
@@ -163,6 +166,7 @@ public final class JarvisSettingsSaveModel {
     /// `path` is `area.key`, `area.key.field` or `roles.role.field`.
     public func set(_ path: String, _ value: JarvisSettingsValue, timing: Timing = .now) {
         guard canEdit else { return }
+        keptText.remove(path)
         write(path, value, timing: timing)
         if path == "jarvis.model" {
             reconcileReasoning(role: "chat", modelPath: path, reasoningPath: "jarvis.reasoning")
@@ -194,12 +198,20 @@ public final class JarvisSettingsSaveModel {
         kick()
     }
 
-    /// Puts the saved value back for a path that is not in flight (an emptied text the owner kept, or a number
-    /// that stopped being valid).
+    /// Puts the saved value back (an emptied text the owner kept, or a number that stopped being valid). It works
+    /// while a save for the path is in flight: that save still lands, and the newer edit is dropped.
     public func discard(_ path: String) {
-        guard inFlight[path] == nil else { return }
         dropPending(path)
     }
+
+    /// The owner chose to empty a text that was kept when the page was left.
+    public func emptyNow(_ path: String) {
+        guard canEdit, keptText.remove(path) != nil else { return }
+        write(path, .string(""), timing: .now)
+        kick()
+    }
+
+    public func dismissKept(_ path: String) { keptText.remove(path) }
 
     public func retry() {
         guard hasValidPending else { return }
@@ -207,9 +219,13 @@ public final class JarvisSettingsSaveModel {
     }
 
     /// Saves what is waiting now: used when a page is left or the app goes to the background. A text that was
-    /// emptied and not confirmed is put back rather than saved empty.
+    /// emptied and not confirmed is never saved empty and never dropped silently: the saved text stays and the path
+    /// is listed in keptText so the page can say so.
     public func flush() {
-        for path in awaitingEmpty { discard(path) }
+        for path in awaitingEmpty {
+            discard(path)
+            keptText.insert(path)
+        }
         staged.removeAll()
         kick()
     }
@@ -218,13 +234,11 @@ public final class JarvisSettingsSaveModel {
         guard canEdit, let steps = undoSteps else { return }
         undoExpiry?.cancel()
         undoSteps = nil
-        undoInFlight = true
-        for (path, value) in steps { write(path, value, timing: .now) }
-        if hasValidPending {
-            kick()
-        } else if !saving {
-            undoInFlight = false
+        for (path, value) in steps {
+            write(path, value, timing: .now)
+            if pending[path] == value { undoWrites[path] = value }
         }
+        kick()
     }
 
     public func dismissUndo() {
@@ -249,6 +263,7 @@ public final class JarvisSettingsSaveModel {
     }
 
     private func write(_ path: String, _ value: JarvisSettingsValue, timing: Timing) {
+        undoWrites[path] = nil
         // A path that is being saved is compared with that save, not with the older server value.
         if inFlight[path] == nil, Self.same(stored(path), value) {
             dropPending(path)
@@ -276,6 +291,9 @@ public final class JarvisSettingsSaveModel {
         invalid.remove(path)
         staged.remove(path)
         awaitingEmpty.remove(path)
+        undoWrites[path] = nil
+        // Nothing is waiting any more, so nothing is unsaved.
+        if pending.isEmpty, status == .unsaved { status = .idle }
     }
 
     /// Drops every edit the server already shows, except one that is being saved right now.
@@ -317,7 +335,7 @@ public final class JarvisSettingsSaveModel {
     private func kick() {
         debounce?.cancel()
         debounce = nil
-        guard !saving, saver != nil, hasValidPending else { return }
+        guard !saving, !readOnly, saver != nil, hasValidPending else { return }
         saving = true
         saveTask = Task { await drain() }
     }
@@ -327,7 +345,6 @@ public final class JarvisSettingsSaveModel {
             saving = false
             saveTask = nil
             inFlight = [:]
-            undoInFlight = false
         }
         guard let saver else { return }
         while let base = response {
@@ -343,6 +360,7 @@ public final class JarvisSettingsSaveModel {
                 break
             }
             status = .saving
+            let isUndo = snapshot.contains { undoWrites[$0.key] == $0.value }
             inFlight = snapshot
             var previous: [String: JarvisSettingsValue] = [:]
             for key in snapshot.keys {
@@ -355,9 +373,10 @@ public final class JarvisSettingsSaveModel {
                 completedSaves += 1
                 for (key, value) in snapshot where pending[key] == value { dropPending(key) }
                 prune()
+                for (key, value) in snapshot where undoWrites[key] == value { undoWrites[key] = nil }
                 savedAt = Date()
                 status = .saved
-                recordUndo(previous)
+                recordUndo(previous, isUndo: isUndo)
                 await didSave?()
             } catch {
                 inFlight = [:]
@@ -368,10 +387,9 @@ public final class JarvisSettingsSaveModel {
         }
     }
 
-    private func recordUndo(_ previous: [String: JarvisSettingsValue]) {
+    private func recordUndo(_ previous: [String: JarvisSettingsValue], isUndo: Bool) {
         undoExpiry?.cancel()
-        if undoInFlight || previous.isEmpty {
-            undoInFlight = false
+        if isUndo || previous.isEmpty {
             undoSteps = nil
             return
         }
@@ -383,8 +401,10 @@ public final class JarvisSettingsSaveModel {
         }
     }
 
+    /// After a failure every edit that is still waiting is either sent again (Retry) or, when the server turned the
+    /// change down, put back; nothing stays on screen as saved when it is not.
     private func fail(_ error: Error, snapshot: [String: JarvisSettingsValue]) {
-        undoInFlight = false
+        for (key, value) in snapshot where undoWrites[key] == value { undoWrites[key] = nil }
         if error is CancellationError {
             status = .unsaved
             return
@@ -395,8 +415,14 @@ public final class JarvisSettingsSaveModel {
                 status = .unsaved
                 return
             case .notOwner, .signInRequired, .httpStatus(403):
+                // Read-only: nothing more is written, so every edit that was waiting is put back.
                 readOnly = true
-                restore(snapshot)
+                pending = [:]
+                invalid = []
+                staged = []
+                awaitingEmpty = []
+                undoSteps = nil
+                undoWrites = [:]
                 status = .failed(.readOnly)
                 return
             default:
@@ -404,14 +430,14 @@ public final class JarvisSettingsSaveModel {
             }
         }
         restore(snapshot)
-        status = .failed(.restored)
+        // A second edit that arrived during the failed save is still waiting: show it as not saved, with Retry.
+        status = hasValidPending ? .unsaved : .failed(.restored)
     }
 
     private func restore(_ snapshot: [String: JarvisSettingsValue]) {
         for (key, value) in snapshot where pending[key] == value { dropPending(key) }
         prune()
     }
-
     // MARK: Validation
 
     public nonisolated static func patch(_ path: String, _ value: JarvisSettingsValue) -> JarvisSettingsPatch? {

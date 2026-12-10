@@ -13,34 +13,40 @@ public enum JarvisSettingsInput {
         case rejected
     }
 
-    /// Reads a typed number. Both `2.5` and `2,5` are accepted whatever the device locale is; when both kinds of
-    /// separator appear, the last one is the decimal separator and the other one groups thousands.
-    public static func number(from text: String) -> Double? {
-        var digits = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        digits.removeAll { $0 == " " || $0 == "\u{00A0}" || $0 == "\u{202F}" || $0 == "'" }
-        guard !digits.isEmpty, digits.allSatisfy({ "0123456789.,-".contains($0) }) else { return nil }
-        let dots = digits.filter { $0 == "." }.count
-        let commas = digits.filter { $0 == "," }.count
-        switch (dots, commas) {
-        case (0, 0):
+    /// Reads a typed number and never guesses. It accepts an optional minus, digits, and at most one decimal
+    /// separator (a comma or a dot) followed by one or two digits: `2,5`, `2.5`, `0,25`, `-3`. A grouping separator
+    /// or an inner space (`1.000`, `1,000`, `1 000`, `2 5`) is refused, because it could mean two different numbers.
+    /// Leading and trailing spaces are trimmed. An integer field takes digits only.
+    public static func number(from text: String, integer: Bool = false) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = Substring(trimmed)
+        var negative = false
+        if !integer, body.first == "-" {
+            negative = true
+            body = body.dropFirst()
+        }
+        let digit: (Character) -> Bool = { ("0"..."9").contains($0) && $0.isASCII }
+        let parts = body.split(omittingEmptySubsequences: false) { $0 == "." || $0 == "," }
+        guard let whole = parts.first, !whole.isEmpty, whole.allSatisfy(digit) else { return nil }
+        var fraction = Substring("")
+        switch parts.count {
+        case 1:
             break
-        case (1, 0):
-            break
-        case (0, 1):
-            digits = digits.replacingOccurrences(of: ",", with: ".")
-        case (_, _) where dots > 0 && commas > 0:
-            guard let lastDot = digits.lastIndex(of: "."), let lastComma = digits.lastIndex(of: ",") else { return nil }
-            let decimal: Character = lastDot > lastComma ? "." : ","
-            let group: Character = decimal == "." ? "," : "."
-            guard digits.filter({ $0 == decimal }).count == 1 else { return nil }
-            digits.removeAll { $0 == group }
-            digits = digits.replacingOccurrences(of: ",", with: ".")
+        case 2:
+            guard !integer, (1...2).contains(parts[1].count), parts[1].allSatisfy(digit) else { return nil }
+            fraction = parts[1]
         default:
             return nil
         }
-        guard digits.filter({ $0 == "-" }).count <= 1, digits.firstIndex(of: "-").map({ $0 == digits.startIndex }) ?? true,
-              let value = Double(digits), value.isFinite else { return nil }
-        return value
+        guard let value = Double(fraction.isEmpty ? String(whole) : "\(whole).\(fraction)"), value.isFinite else { return nil }
+        return negative ? -value : value
+    }
+
+    /// The value a number field sends: a whole number for an integer field, otherwise a plain number.
+    public static func value(from text: String, integer: Bool) -> JarvisSettingsValue? {
+        guard let number = number(from: text, integer: integer) else { return nil }
+        if integer { return Int(exactly: number).map { .integer($0) } }
+        return .number(number)
     }
 
     /// The number the way the device writes it: no grouping, at most two decimals.

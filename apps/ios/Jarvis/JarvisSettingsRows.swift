@@ -399,7 +399,8 @@ struct JarvisSettingsSliderRow: View {
                     onEnded: { final in
                         live = nil
                         onChange(final)
-                    }
+                    },
+                    onCancelled: { live = nil }
                 )
                 .frame(minWidth: JarvisSettingsLayout.sliderMinimum)
                 .disabled(isDisabled)
@@ -481,6 +482,9 @@ struct JarvisSettingsTextRow: View {
     var onCommit: () -> Void = {}
     var onConfirmEmpty: () -> Void = {}
     var onKeep: () -> Void = {}
+    var isKept = false
+    var onEmptyNow: () -> Void = {}
+    var onDismissKept: () -> Void = {}
     var onFocusChange: (Bool) -> Void = { _ in }
 
     @FocusState private var focused: Bool
@@ -528,6 +532,16 @@ struct JarvisSettingsTextRow: View {
             }
             if let error {
                 Text(error).font(JarvisFont.font(size: 12)).foregroundStyle(palette.critical)
+            }
+            if isKept {
+                JarvisStatusMark(kind: .caution, title: JarvisSettingsCopy.keptNotice(title))
+                    .font(JarvisFont.font(size: 12))
+                HStack(spacing: theme.spacing.small) {
+                    Button(JarvisSettingsCopy.emptyNow, action: onEmptyNow)
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                    Button(JarvisSettingsCopy.dismissNotice, action: onDismissKept)
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                }
             }
         }
         .padding(.horizontal, theme.spacing.large)
@@ -593,13 +607,13 @@ struct JarvisSettingsNumberRow: View {
         }
         .onChange(of: value) { _, new in
             // "2,5" and 2.5 are the same number: only a different number replaces what is typed.
-            guard !focused, JarvisSettingsInput.number(from: text) != new?.numberValue else { return }
+            guard !focused, JarvisSettingsInput.number(from: text, integer: isInteger) != new?.numberValue else { return }
             text = format(new)
         }
         .onChange(of: text) { _, new in
             guard didLoad, focused else { return }
             let trimmed = new.trimmingCharacters(in: .whitespaces)
-            guard let number = JarvisSettingsInput.number(from: trimmed) else {
+            guard let number = JarvisSettingsInput.number(from: trimmed, integer: isInteger) else {
                 typingError = trimmed.isEmpty ? JarvisSettingsCopy.enterNumber : JarvisSettingsCopy.notANumber
                 onInvalid()
                 return
@@ -676,7 +690,6 @@ struct JarvisSettingsHueStrip: View {
 
     @GestureState private var isDragging = false
     @State private var live: Double?
-    @State private var latestHex: String?
     @State private var intent = DragIntent.undecided
 
     private enum DragIntent { case undecided, slide, scroll }
@@ -730,17 +743,28 @@ struct JarvisSettingsHueStrip: View {
                         guard intent == .slide else { return }
                         let fraction = min(1, max(0, (drag.location.x - JarvisSettingsLayout.hueThumb / 2) / width))
                         live = fraction
-                        latestHex = Self.hex(hue: fraction, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6))
+                    }
+                    .onEnded { drag in
+                        // The one real release commits. A cancelled drag never reaches here.
+                        defer {
+                            intent = .undecided
+                            live = nil
+                        }
+                        guard intent == .slide else { return }
+                        let fraction = min(1, max(0, (drag.location.x - JarvisSettingsLayout.hueThumb / 2) / width))
+                        onChange(Self.hex(hue: fraction, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6)))
                     }
             )
         }
         .frame(height: theme.size.touchTarget)
+        // A cancelled drag (the system or a scroll view takes the touch) skips .onEnded: wait one turn so a real
+        // release has finished, then drop the live colour so the old one shows again.
         .onChange(of: isDragging) { _, dragging in
             guard !dragging else { return }
-            if intent == .slide, let latestHex { onChange(latestHex) }
-            intent = .undecided
-            live = nil
-            latestHex = nil
+            Task { @MainActor in
+                intent = .undecided
+                live = nil
+            }
         }
         .disabled(isDisabled)
         .accessibilityElement()

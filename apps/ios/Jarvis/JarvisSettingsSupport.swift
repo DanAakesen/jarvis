@@ -89,6 +89,9 @@ enum JarvisSettingsCopy {
     static let done = "Done"
     static let keepText = "Keep the text"
     static let saveEmpty = "Save empty"
+    static let emptyNow = "Empty it now"
+    static let dismissNotice = "Dismiss"
+    static func keptNotice(_ field: String) -> String { "\(field) was not emptied. The saved text is still there." }
     static let enterNumber = "Enter a number."
     static let notANumber = "Not a number."
 

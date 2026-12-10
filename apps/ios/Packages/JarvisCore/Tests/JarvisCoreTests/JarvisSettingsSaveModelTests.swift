@@ -7,12 +7,16 @@ private actor FakeSettingsServer {
     private var settings: JarvisSettingsValue
     private(set) var patches: [JarvisSettingsPatch] = []
     private var holding = false
+    private var failures: [any Error] = []
     private var gates: [CheckedContinuation<Void, Never>] = []
     private var arrivals: [CheckedContinuation<Void, Never>] = []
 
     init(_ settings: JarvisSettingsValue) { self.settings = settings }
 
     func hold() { holding = true }
+
+    /// The next save that reaches the server fails with this error and changes nothing.
+    func failNext(_ error: any Error) { failures.append(error) }
 
     func release() {
         holding = false
@@ -28,14 +32,6 @@ private actor FakeSettingsServer {
 
     func save(_ patch: JarvisSettingsPatch) async throws -> JarvisSettingsResponse {
         patches.append(patch)
-        guard case .object(var areas) = settings else { throw JarvisSettingsClientError.invalidRequest }
-        for (area, fields) in patch.areas {
-            guard case .object(var current)? = areas[area] else { continue }
-            for (key, value) in fields { current[key] = value }
-            areas[area] = .object(current)
-        }
-        settings = .object(areas)
-        let snapshot = JarvisSettingsResponse(settings: settings, options: .object([:]), credentials: [])
         arrivals.forEach { $0.resume() }
         arrivals = []
         if holding {
@@ -43,7 +39,15 @@ private actor FakeSettingsServer {
             // A real request that is cancelled throws, so a cancelled save must too.
             try Task.checkCancellation()
         }
-        return snapshot
+        if !failures.isEmpty { throw failures.removeFirst() }
+        guard case .object(var areas) = settings else { throw JarvisSettingsClientError.invalidRequest }
+        for (area, fields) in patch.areas {
+            guard case .object(var current)? = areas[area] else { continue }
+            for (key, value) in fields { current[key] = value }
+            areas[area] = .object(current)
+        }
+        settings = .object(areas)
+        return JarvisSettingsResponse(settings: settings, options: .object([:]), credentials: [])
     }
 }
 
@@ -168,13 +172,20 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         XCTAssertEqual(model.string("identity.description"), "")
     }
 
-    func testNumbersAcceptACommaOrADot() {
-        XCTAssertEqual(JarvisSettingsInput.number(from: "2,5"), 2.5)
-        XCTAssertEqual(JarvisSettingsInput.number(from: "2.5"), 2.5)
-        XCTAssertEqual(JarvisSettingsInput.number(from: " 1.234,5 "), 1_234.5)
-        XCTAssertEqual(JarvisSettingsInput.number(from: "1,234.5"), 1_234.5)
-        XCTAssertNil(JarvisSettingsInput.number(from: "2,5,1"))
-        XCTAssertNil(JarvisSettingsInput.number(from: "abc"))
+    func testNumbersNeverGuess() {
+        let accepted: [(String, Double)] = [("2,5", 2.5), ("2.5", 2.5), ("0,25", 0.25), ("-3", -3), (" 7 ", 7), ("10", 10), ("0.5", 0.5)]
+        for (text, expected) in accepted {
+            XCTAssertEqual(JarvisSettingsInput.number(from: text), expected, text)
+        }
+        for text in ["1.000", "1,000", "1 000", "2 5", "1 00", "1.234,5", "1,234.5", "2,", ".5", "2,555", "2,5,1", "--1", "1-", "abc", "", "-"] {
+            XCTAssertNil(JarvisSettingsInput.number(from: text), text)
+        }
+        // An integer field takes digits only, and a decimal field sends a plain number.
+        XCTAssertEqual(JarvisSettingsInput.value(from: "5", integer: true), .integer(5))
+        for text in ["5,0", "2.5", "-1", "1 0"] {
+            XCTAssertNil(JarvisSettingsInput.value(from: text, integer: true), text)
+        }
+        XCTAssertEqual(JarvisSettingsInput.value(from: "2,5", integer: false), .number(2.5))
         XCTAssertEqual(JarvisSettingsInput.display(2.5, locale: Locale(identifier: "da_DK")), "2,5")
     }
 
@@ -189,5 +200,112 @@ final class JarvisSettingsSaveModelTests: XCTestCase {
         XCTAssertEqual(problem("location.city", " Aarhus"), .outerSpaces)
         XCTAssertEqual(problem("identity.description", String(repeating: "a", count: 3_001)), .tooLong(limit: 3_000))
         XCTAssertNil(problem("newProjects.defaultBranch", "main"))
+    }
+
+    func testFailedSaveWithASecondEditLeavesItVisibleWithRetry() async {
+        let server = FakeSettingsServer(response().settings)
+        let model = make(server)
+        await server.hold()
+        model.set("presentation.showWork", .boolean(true))
+        await server.waitForSave(1)
+        model.set("global.maxParallelTasks", .integer(5))
+        await server.failNext(JarvisSettingsClientError.httpStatus(500))
+        await server.release()
+        await model.settle()
+        XCTAssertEqual(model.bool("presentation.showWork"), false)
+        XCTAssertTrue(model.isUnsaved("global.maxParallelTasks"))
+        XCTAssertEqual(model.status, .unsaved)
+        model.retry()
+        await model.settle()
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 2)
+        XCTAssertEqual(model.number("global.maxParallelTasks"), 5)
+        XCTAssertEqual(model.status, .saved)
+    }
+
+    func testReadOnlyWritesNothingMore() async {
+        let server = FakeSettingsServer(response().settings)
+        let model = make(server)
+        await server.hold()
+        model.set("presentation.showWork", .boolean(true))
+        await server.waitForSave(1)
+        model.set("global.maxParallelTasks", .integer(5))
+        await server.failNext(JarvisSettingsClientError.notOwner)
+        await server.release()
+        await model.settle()
+        XCTAssertTrue(model.readOnly)
+        XCTAssertFalse(model.hasPending)
+        XCTAssertEqual(model.status, .failed(.readOnly))
+        model.flush()
+        model.retry()
+        await model.settle()
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+    }
+
+    func testRevertingAnOfflineFailedEditClearsTheUnsavedStatus() async {
+        let server = FakeSettingsServer(response().settings)
+        let model = make(server)
+        await server.failNext(JarvisSettingsClientError.offline)
+        model.set("presentation.showWork", .boolean(true))
+        await model.settle()
+        XCTAssertEqual(model.status, .unsaved)
+        model.set("presentation.showWork", .boolean(false))
+        XCTAssertFalse(model.hasPending)
+        XCTAssertNotEqual(model.status, .unsaved)
+    }
+
+    func testAnEmptiedTextIsKeptNotSavedWhenLeavingAndCanBeEmptiedNow() async {
+        let server = FakeSettingsServer(response().settings)
+        let model = make(server)
+        model.set("identity.description", .string(""), timing: .staged)
+        model.flush()
+        await model.settle()
+        var count = await server.patches.count
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(model.string("identity.description"), "Soul")
+        XCTAssertFalse(model.hasPending)
+        XCTAssertTrue(model.keptText.contains("identity.description"))
+        model.emptyNow("identity.description")
+        await model.settle()
+        count = await server.patches.count
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(model.string("identity.description"), "")
+        XCTAssertTrue(model.keptText.isEmpty)
+    }
+
+    func testKeepTheTextWorksWhileASaveIsInFlight() async {
+        let server = FakeSettingsServer(response().settings)
+        let model = make(server)
+        await server.hold()
+        model.set("identity.description", .string("abc"))
+        await server.waitForSave(1)
+        model.set("identity.description", .string(""), timing: .staged)
+        XCTAssertTrue(model.isAwaitingEmpty("identity.description"))
+        model.discard("identity.description")
+        await server.release()
+        await model.settle()
+        let patches = await server.patches
+        XCTAssertEqual(patches.count, 1)
+        XCTAssertFalse(model.hasPending)
+        XCTAssertEqual(model.string("identity.description"), "abc")
+    }
+
+    func testUndoWhileAnotherSaveIsInFlightShowsNoSecondUndo() async {
+        let server = FakeSettingsServer(response().settings)
+        let model = make(server)
+        model.set("presentation.showWork", .boolean(true))
+        await model.settle()
+        XCTAssertNotNil(model.undoSteps)
+        await server.hold()
+        model.set("global.maxParallelTasks", .integer(5))
+        await server.waitForSave(2)
+        model.undoLast()
+        await server.release()
+        await model.settle()
+        XCTAssertEqual(model.bool("presentation.showWork"), false)
+        XCTAssertEqual(model.number("global.maxParallelTasks"), 5)
+        XCTAssertNil(model.undoSteps)
+        XCTAssertEqual(model.status, .saved)
     }
 }

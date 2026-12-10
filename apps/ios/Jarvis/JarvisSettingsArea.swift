@@ -157,7 +157,7 @@ struct JarvisSettingsArea: View {
                 loading = false
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active { model.flush() }
+                if phase == .background { model.flush() }
             }
             .navigationDestination(for: JarvisSettingsPageID.self) { id in
                 page(id)
@@ -173,6 +173,7 @@ struct JarvisSettingsArea: View {
         ScrollView {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 statusLine
+                saveStatus
                 if isSearching {
                     searchResults
                 } else {
@@ -193,6 +194,18 @@ struct JarvisSettingsArea: View {
         .refreshable { await reload(force: true) }
         .jarvisMotion(.fast, value: openGroup)
         .jarvisMotion(.fast, value: memoryOpen)
+    }
+
+    /// A change made in a row on this list that is not saved shows here with Retry, like on the pages.
+    @ViewBuilder private var saveStatus: some View {
+        switch model.status {
+        case .unsaved:
+            JarvisSettingsStatusLine(model: model)
+        case .failed(let failure) where failure != .readOnly:
+            JarvisSettingsStatusLine(model: model)
+        default:
+            EmptyView()
+        }
     }
 
     @ViewBuilder private var statusLine: some View {

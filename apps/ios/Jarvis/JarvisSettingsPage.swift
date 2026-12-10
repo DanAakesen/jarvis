@@ -77,7 +77,10 @@ struct JarvisSettingsFields {
             onChange: { model.set(path, .string($0), timing: .staged) },
             onCommit: { model.commit(path) },
             onConfirmEmpty: { model.confirmEmpty(path) },
-            onKeep: { model.discard(path) }
+            onKeep: { model.discard(path) },
+            isKept: model.keptText.contains(path),
+            onEmptyNow: { model.emptyNow(path) },
+            onDismissKept: { model.dismissKept(path) }
         )
     }
 
@@ -173,7 +176,8 @@ struct JarvisSettingsPage<Content: View>: View {
             onLeave()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { model?.flush() }
+            // Only the background saves a staged value: a banner or Notification Centre only makes the app inactive.
+            if phase == .background { model?.flush() }
         }
         .jarvisMotion(.base, value: model?.undoSteps != nil)
     }
