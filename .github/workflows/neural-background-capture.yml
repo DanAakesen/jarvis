@@ -26,6 +26,9 @@ on:
       - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterial*.swift'
       - 'apps/ios/Jarvis/JarvisGateRootView.swift'
       - 'apps/ios/Jarvis/JarvisOpeningView.swift'
+      - 'apps/ios/Jarvis/JarvisTask*.swift'
+      - 'apps/ios/Jarvis/JarvisNotesArea+Pages.swift'
+      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Notes/JarvisTaskQuickAdd.swift'
       - '.github/workflows/neural-background-capture.yml'
 permissions:
   contents: read
@@ -101,6 +104,16 @@ jobs:
               run --component-gallery --gallery-page=controls --design-theme="$theme"; sleep 3; shot "theme-$theme-$mode"
             done
           done
+          # --- iPhone Tasks (#2311): the list, the open task, a new task and the states, dark and light. ---
+          for mode in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$mode"
+            run --ui-test-navigation --screenshot-screen=notes --screenshot-notes-state=tasks; sleep 12
+            for state in list open new loading empty offline failed; do
+              ARG=(); if [[ "$state" != list ]]; then ARG=(--screenshot-tasks-state="$state"); fi
+              run --ui-test-navigation --screenshot-screen=notes --screenshot-notes-state=tasks ${ARG[@]+"${ARG[@]}"}; sleep 8; shot "tasks-$state-$mode"
+            done
+          done
+          # --- End of iPhone Tasks. ---
           xcrun simctl ui "$PHONE_ID" appearance dark
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
