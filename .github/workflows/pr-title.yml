@@ -1,6 +1,8 @@
 # Keeps PR titles in the format the merge rules rely on: "<task ID>: <summary>"
 # (a leading "[WIP] " is kept), "fix-main: ...", or "docs: ...". Reads current
 # same-PR/head metadata, suggesting canonical titles without racing title edits.
+# Advisory only: a wrong title shows a warning annotation and the job still
+# succeeds; "CI result" does not depend on this workflow.
 name: PR title
 
 on:
@@ -20,10 +22,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/scripts
-      - name: Validate the current title
+      - name: Check the current title (warns, never fails)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: bash .github/scripts/validate-pr-title.sh
+        run: bash .github/scripts/validate-pr-title.sh || true

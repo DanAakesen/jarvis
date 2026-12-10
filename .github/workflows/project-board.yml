@@ -8,13 +8,15 @@
 # classic token, and the environment keeps it away from workflows on agent PR branches
 # pull_request_target (not pull_request) so PRs with merge conflicts still sync
 # (L38); this workflow never checks out PR code.
+#
+# No pull_request_target trigger: its runs have failed to start (startup_failure, no jobs, no log)
+# since 2 December while this file stayed valid (issue, workflow_run, schedule and manual runs
+# start). PR state reaches the board through the issue events, Plan status runs and the daily run.
 name: Project board
 
 on:
   issues:
     types: [opened, closed, reopened, labeled, unlabeled]
-  pull_request_target:
-    types: [opened, closed, reopened, ready_for_review, converted_to_draft, edited]
   workflow_run:
     # Plan status creates issues and Blocked-by links for new tasks.
     workflows: ["Plan status"]

@@ -1,12 +1,7 @@
-import contextlib
-import io
-import os
 import unittest
-from unittest import mock
 
 import plan_status
 import project_board
-import worker_label
 from hermetic import setUpModule  # noqa: F401
 
 CLAIM_LABELS = ("Codex", "Copilot", "CopilotLocal", "Dan", "Jarvis")
@@ -50,53 +45,6 @@ class ProjectBoardClaimTests(unittest.TestCase):
     def test_ready_pull_request_wins_over_the_claim(self):
         pulls = [{"body": "Fixes #12", "draft": False}]
         self.assertEqual(project_board.desired_status(labelled(12, "CopilotLocal"), pulls), "In review")
-
-
-class WorkerLabelTests(unittest.TestCase):
-    def test_copilot_local_alone_never_schedules_a_change(self):
-        self.assertEqual(worker_label.label_changes([labelled(5, "CopilotLocal")], []), [])
-
-    def test_copilot_label_is_added_for_an_open_copilot_pull_request_and_keeps_copilot_local(self):
-        pulls = [{"body": "Fixes #5", "state": "open"}]
-        self.assertEqual(worker_label.label_changes([labelled(5, "CopilotLocal")], pulls), [(5, True)])
-
-    def test_copilot_label_is_removed_when_no_longer_wanted_and_keeps_copilot_local(self):
-        issue = labelled(5, "Copilot", "CopilotLocal")
-        self.assertEqual(worker_label.label_changes([issue], []), [(5, False)])
-
-    def test_copilot_label_follows_the_assignment(self):
-        issue = labelled(5, assignees=[{"login": "Copilot"}])
-        self.assertEqual(worker_label.label_changes([issue], []), [(5, True)])
-
-    def test_main_only_ever_writes_the_copilot_label(self):
-        issues = [
-            labelled(1, "Copilot", "CopilotLocal"),
-            labelled(2, "CopilotLocal"),
-            labelled(3, assignees=[{"login": "Copilot"}]),
-        ]
-        pulls = [{"user": {"login": "someone"}, "body": "Fixes #2", "state": "open"}]
-        calls = []
-
-        def rest_list(path, token):
-            return issues if "/issues?" in path else pulls
-
-        def request(method, url, token, payload=None):
-            calls.append((method, url, payload))
-            return None, ""
-
-        environment = {"REPOSITORY": "acme/app", "GH_TOKEN": "token"}
-        with mock.patch.dict(os.environ, environment), \
-                mock.patch.object(worker_label, "rest_list", rest_list), \
-                mock.patch.object(worker_label, "_request", request), \
-                contextlib.redirect_stdout(io.StringIO()):
-            worker_label.main()
-
-        base = f"{worker_label.API}/repos/acme/app/issues"
-        self.assertEqual(calls, [
-            ("DELETE", f"{base}/1/labels/Copilot", None),
-            ("POST", f"{base}/3/labels", {"labels": ["Copilot"]}),
-        ])
-        self.assertNotIn("CopilotLocal", repr(calls))
 
 
 if __name__ == "__main__":

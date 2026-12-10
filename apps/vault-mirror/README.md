@@ -29,7 +29,9 @@ an existing application or the Azure job.
 
 When production enables the job, Deploy fails closed if the digest cannot be
 built or the mirror configuration is incomplete. Deterministic readiness then
-runs `.github/scripts/vault_mirror_probe.py`: it verifies the ten-minute
+runs `.github/scripts/vault_mirror_probe.py` when that deploy applied
+infrastructure or the previous release was not accepted (a backend-only deploy
+after an accepted release skips it with a notice): it verifies the ten-minute
 schedule, waits for a fresh terminal execution and prints only the runner's
 fixed-count terminal JSON. An ordinary `needs-attention` is a warning, but
 `guard-tripped` is a readiness failure because the all-or-nothing plan applied
