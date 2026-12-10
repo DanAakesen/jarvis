@@ -25,6 +25,7 @@ struct FactoryTaskActivitySurface: View {
                 .font(JarvisWidgetType.text(15.5, .semibold))
                 .foregroundStyle(JarvisWidgetTone.ink)
                 .lineLimit(2)
+                .privacySensitive()
             if !stages.isEmpty {
                 FactoryActivityRail(stages: stages, height: 5, gap: 3, onIsland: false)
                 if !isWaiting && !isFinished { stageLabels }
@@ -98,6 +99,7 @@ struct FactoryTaskActivitySurface: View {
                     .font(JarvisWidgetType.text(12.5))
                     .foregroundStyle(JarvisWidgetTone.inkMuted)
                     .lineLimit(1)
+                    .privacySensitive()
             }
         }
     }

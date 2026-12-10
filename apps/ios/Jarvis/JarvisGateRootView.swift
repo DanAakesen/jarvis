@@ -21,10 +21,30 @@ private enum JarvisGateRootMetrics {
     static let openingReducedFadeDuration: Double = 0.15
 }
 
-/// A widget or activity link that has passed the gate. Each one is distinct, so the same link twice still opens twice.
-struct JarvisOpenedURL: Equatable {
+/// What the gate holds while the app is locked: a widget or activity link, or "open the notification that was tapped"
+/// (its payload stays in the pending notification storage).
+enum JarvisGatedLink: Equatable, Sendable {
+    case url(URL)
+    case pendingNotification
+}
+
+/// A link that has passed the gate. Each one is distinct, so the same link twice still opens twice.
+struct JarvisOpenedLink: Equatable {
     let id = UUID()
-    let url: URL
+    let link: JarvisGatedLink
+}
+
+/// Notification opens leave their target in storage until the app is unlocked; a dropped open must not stay there.
+enum JarvisPendingNotification {
+    static var exists: Bool {
+        UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) != nil
+            || JarvisReplyNotificationTarget.pending() != nil
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey)
+        JarvisReplyNotificationTarget.pending()?.clear()
+    }
 }
 
 private enum JarvisLockState: Equatable {
@@ -111,15 +131,24 @@ private enum JarvisOpeningState: Equatable {
 @MainActor
 private final class JarvisGateModel: ObservableObject {
     @Published private(set) var presentation: JarvisGatePresentation = .loading {
-        didSet { updateOpening() }
+        didSet {
+            updateOpening()
+            linkAccessMayHaveChanged()
+        }
     }
     @Published private(set) var openingState: JarvisOpeningState
     @Published private(set) var openingProgress: JarvisOpeningProgress = .indeterminate
     @Published private(set) var contentEpoch = 0
     @Published private(set) var signOutGeneration = 0
     @Published private(set) var watchRevocationNotice: String?
-    @Published private var isPrivacyCoverVisible = true
+    @Published private var isPrivacyCoverVisible = true {
+        didSet { linkAccessMayHaveChanged() }
+    }
+    /// The link the gate has let through; ContentView opens it.
+    @Published private(set) var openedLink: JarvisOpenedLink?
 
+    private var heldLink = JarvisHeldLink<JarvisGatedLink>()
+    private var heldLinkExpiry: Task<Void, Never>?
     private let policy = JarvisGatePolicy()
     private let tokenStore: KeychainTokenStore?
     private let provider: MicrosoftAccessTokenProvider?
@@ -160,12 +189,47 @@ private final class JarvisGateModel: ObservableObject {
         presentation != .unlocked || isPrivacyCoverVisible
     }
 
-    /// True once the user has been shown a lock or sign-in outcome that is not "still waiting": a cancelled or failed
-    /// Face ID, a passcode prompt, a signed-out lock or the sign-in screen.
-    var unlockWasRefused: Bool {
+    /// How far a widget, activity or notification link is from opening.
+    var linkAccess: JarvisLinkAccess {
         switch presentation {
-        case .signIn, .lock(.failed), .lock(.passcode), .lock(.signedOut): true
-        case .loading, .lock(.waiting), .unlocked: false
+        case .signIn, .lock(.signedOut): .signedOut
+        case .lock(.failed), .lock(.passcode): .refused
+        case .loading, .lock(.waiting): .authenticating
+        case .unlocked: isPrivacyCoverVisible ? .authenticating : .open
+        }
+    }
+
+    /// A link opens nothing until the gate is open: no screen under the overlay may start work (a Keychain read, the
+    /// microphone, a conversation) before Face ID has passed. The decision itself lives in `JarvisHeldLink`.
+    func receive(_ link: JarvisGatedLink) {
+        apply(heldLink.receive(link, access: linkAccess, now: Date()))
+    }
+
+    private func linkAccessMayHaveChanged() {
+        apply(heldLink.accessChanged(linkAccess, now: Date()))
+    }
+
+    private func authenticationDidNotSucceed() {
+        apply(heldLink.authenticationFailed())
+    }
+
+    private func apply(_ outcome: JarvisHeldLinkOutcome<JarvisGatedLink>) {
+        switch outcome {
+        case .nothing:
+            break
+        case .held:
+            heldLinkExpiry?.cancel()
+            heldLinkExpiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(JarvisHeldLink<JarvisGatedLink>.lifetime + 1))
+                guard !Task.isCancelled, let self else { return }
+                self.apply(self.heldLink.expire(now: Date()))
+            }
+        case .open(let link):
+            heldLinkExpiry?.cancel()
+            openedLink = JarvisOpenedLink(link: link)
+        case .dropped(let link):
+            heldLinkExpiry?.cancel()
+            if link == .pendingNotification { JarvisPendingNotification.clear() }
         }
     }
 
@@ -283,6 +347,7 @@ private final class JarvisGateModel: ObservableObject {
         case .background:
             backgroundedAt = Date()
             isPrivacyCoverVisible = true
+            apply(heldLink.movedToBackground())
             JarvisTaskActivityBackgroundRefresh.shared.schedule()
         case .active:
             if !Self.isNavigationFixture {
@@ -481,6 +546,7 @@ private final class JarvisGateModel: ObservableObject {
             ? .deviceOwnerAuthentication
             : .deviceOwnerAuthenticationWithBiometrics
         guard context.canEvaluatePolicy(biometricPolicy, error: &availabilityError) else {
+            authenticationDidNotSucceed()
             presentation = .lock(usingPasscode ? .failed : .passcode)
             return
         }
@@ -507,8 +573,10 @@ private final class JarvisGateModel: ObservableObject {
             await prepareApprovalNotifications()
             await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
         } catch let error as LAError where error.code == .biometryLockout || error.code == .userFallback {
+            authenticationDidNotSucceed()
             presentation = .lock(.passcode)
         } catch {
+            authenticationDidNotSucceed()
             presentation = .lock(.failed)
         }
     }
@@ -521,10 +589,6 @@ private final class JarvisGateModel: ObservableObject {
 }
 
 struct JarvisGateRootView: View {
-    /// A widget or activity link the gate has let through: held while the app is locked, handed on after unlock.
-    @State private var heldURL: URL?
-    @State private var openedURL: JarvisOpenedURL?
-
     /// Plain opening colour over the first frames; see the overlay in `body`.
     @ViewBuilder
     private var openingColourCover: some View {
@@ -564,7 +628,7 @@ struct JarvisGateRootView: View {
                     ContentView(
                         sessionEpoch: model.contentEpoch,
                         onColdStartData: coldStartCallback,
-                        openedURL: openedURL
+                        openedLink: model.openedLink
                     )
                 }
             }
@@ -584,6 +648,8 @@ struct JarvisGateRootView: View {
         .preferredColorScheme(storedTheme == "light" ? .light : storedTheme == "dark" ? .dark : nil)
         .task {
             model.refreshOverlay()
+            // A notification that launched the app left its target in storage before this view existed.
+            if JarvisPendingNotification.exists { model.receive(.pendingNotification) }
             await model.load()
             model.refreshOverlay()
         }
@@ -593,22 +659,15 @@ struct JarvisGateRootView: View {
         .onChange(of: model.shouldCoverContent) { _, covered in
             if covered { navigation.closeSidebar() }
             model.refreshOverlay()
-            if !covered, let url = heldURL {
-                heldURL = nil
-                openedURL = JarvisOpenedURL(url: url)
-            }
         }
-        .onChange(of: model.unlockWasRefused) { _, refused in
-            if refused { heldURL = nil }
-        }
-        // A widget or activity link opens nothing until the gate is open: no screen under the overlay may start
-        // work (a Keychain read, the microphone) before Face ID has passed. A refused unlock drops the link.
         .onOpenURL { url in
-            if model.shouldCoverContent {
-                heldURL = url
-            } else {
-                openedURL = JarvisOpenedURL(url: url)
-            }
+            model.receive(.url(url))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
+            model.receive(.pendingNotification)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
+            model.receive(.pendingNotification)
         }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)

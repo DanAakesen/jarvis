@@ -104,6 +104,7 @@ private struct JarvisFactoryTaskRow: View {
                     .foregroundStyle(JarvisWidgetTone.inkMuted)
                     .lineLimit(1)
             }
+            .privacySensitive()
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("widget.factory.task.\(task.id)")
             Spacer(minLength: 4)

@@ -69,6 +69,7 @@ struct JarvisUpcomingWidgetView: View {
                 : JarvisWidgetAgenda.trailing(task, now: entry.date, language: language),
             late: !future && JarvisWidgetAgenda.isLate(task, now: entry.date)
         )
+        .privacySensitive()
         .accessibilityIdentifier("widget.tasks.row.\(task.id)")
     }
 }
