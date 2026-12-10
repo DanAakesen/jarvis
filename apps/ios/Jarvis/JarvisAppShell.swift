@@ -648,6 +648,9 @@ struct JarvisSearchBar: View {
     @Binding var text: String
     var placeholder = "Search everything"
     var focusesOnAppear = true
+    /// A short count beside the field ("71 matches"). It sits in the row, left of the clear button, and truncates
+    /// before it can reach it; the field keeps a minimum width.
+    var trailingLabel: String?
     let onClose: () -> Void
     @FocusState private var isFocused: Bool
     @Environment(\.jarvisDesign) private var design
@@ -668,7 +671,16 @@ struct JarvisSearchBar: View {
                     .autocorrectionDisabled()
                     .submitLabel(.search)
                     .focused($isFocused)
+                    .frame(minWidth: trailingLabel == nil ? 0 : 72)
                     .accessibilityIdentifier("search.field")
+                if let trailingLabel, !text.isEmpty {
+                    Text(trailingLabel)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkFaint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityIdentifier("search.count")
+                }
                 if !text.isEmpty {
                     Button { text = "" } label: {
                         Image(systemName: "xmark")

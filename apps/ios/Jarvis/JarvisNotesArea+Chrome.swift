@@ -70,12 +70,19 @@ extension JarvisNotesArea {
 
     // MARK: Floating bar
 
+    /// "N matches" for a finished Graph search; nothing while it loads, fails or belongs to an older query.
+    private var searchCountLabel: String? {
+        guard selectedTab == .graph, isSearching, !searchLoading, searchError == nil,
+              searchContext == currentSearchContext, let hits = graphSearch?.hits else { return nil }
+        return copy.graphMatches(hits.count)
+    }
+
     /// One floating bar above the navigation: Notes, Tasks and Graph, then Search. Search turns the bar into the field.
     /// The bar goes while the keyboard is up. Tasks and Graph keep their menus inside it.
     @ViewBuilder
     var dock: some View {
         if isSearchOpen {
-            JarvisSearchBar(text: $searchText, placeholder: copy.search) {
+            JarvisSearchBar(text: $searchText, placeholder: copy.search, trailingLabel: searchCountLabel) {
                 searchText = ""
                 isSearchOpen = false
             }

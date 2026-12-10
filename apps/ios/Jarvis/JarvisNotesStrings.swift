@@ -43,5 +43,6 @@ extension JarvisNotesCopy {
     func savedAt(_ time: String) -> String { "Saved \(time)" }
     func saveFailed(_ title: String) -> String { "Could not save \u{201C}\(title)\u{201D}. Kept on this phone." }
     func matchCount(_ current: Int, of total: Int) -> String { total == 0 ? "No matches" : "\(current) of \(total)" }
+    func graphMatches(_ total: Int) -> String { total == 1 ? "1 match" : "\(total) matches" }
     func toolsInBar(_ count: Int, of total: Int) -> String { "\(count) of \(total) tools in the bar" }
 }

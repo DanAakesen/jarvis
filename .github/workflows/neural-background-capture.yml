@@ -263,6 +263,11 @@ jobs:
             done
           done
           xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # Large text: the match count must stay clear of the clear button.
+          xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
+          run --graph-preview --graph-state=search
+          sleep 6; shot "graph-search-largetext-dark"
+          xcrun simctl ui "$PHONE_ID" content_size large || true
           run --graph-preview --graph-state=rest
           sleep 3
           GRAPH_SIMCTL="$(xcrun -f simctl)"
