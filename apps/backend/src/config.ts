@@ -1,6 +1,7 @@
 import type { Level } from 'pino';
 import { loadAuthConfig, type AuthConfig } from './auth/config.js';
 import { ConfigurationError } from './configuration-error.js';
+import { defaultWebSearchDailyCreditCap, defaultWebSearchMonthlyCreditCap } from './core/web-search.js';
 import { loadBackendLogsConfig, type BackendLogsConfig } from './operations/backend-logs.js';
 import { loadBackendLogProbeConfig, type BackendLogProbeConfig } from './operations/backend-log-authorization.js';
 import { JARVIS_VOICE_AGENT_NAME, normalizeFoundryProjectEndpoint } from './voice/live-protocol.js';
@@ -32,6 +33,8 @@ export interface BackendConfig {
   githubAppId?: string;
   googleTimeZone?: string;
   xBearerToken?: string;
+  /** Web search: the Tavily key (absent means the tool reports itself unavailable) and the monthly and daily provider credit caps. */
+  webSearch: { tavilyApiKey?: string; monthlyCreditCap: number; dailyCreditCap: number };
   monthlyBudgetResourceId?: string;
   pushEnabled: boolean;
   proactiveEnabled: boolean;
@@ -202,6 +205,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
       ...(piGithubToken ? { githubToken: piGithubToken } : {}),
       ...(piAzureMcpUrl && piAzureMcpClientId ? { azureMcp: { url: piAzureMcpUrl, clientId: piAzureMcpClientId } } : {}),
     } : undefined;
+  const tavilyApiKey = env.TAVILY_API_KEY?.trim() || undefined;
+  const webSearchCap = (name: string, setting: string | undefined, fallback: number): number => {
+    const value = setting === undefined || setting === '' ? fallback : Number(setting);
+    if (!Number.isInteger(value) || value < 1 || value > 1_000_000) throw new ConfigurationError(`${name} must be a whole number from 1 to 1000000`);
+    return value;
+  };
+  const webSearchMonthlyCreditCap = webSearchCap('JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP', env.JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP, defaultWebSearchMonthlyCreditCap);
+  const webSearchDailyCreditCap = webSearchCap('JARVIS_WEB_SEARCH_DAILY_CREDIT_CAP', env.JARVIS_WEB_SEARCH_DAILY_CREDIT_CAP, defaultWebSearchDailyCreditCap);
   const foundryMemoryEmbeddingDeploymentName = env.JARVIS_MEMORY_EMBEDDING_DEPLOYMENT_NAME;
   if (foundryMemoryEmbeddingDeploymentName !== undefined &&
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(foundryMemoryEmbeddingDeploymentName)) {
@@ -322,6 +333,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     codexToolModel,
     ...(githubAppId === undefined ? {} : { githubAppId }),
     ...(env.JARVIS_X_BEARER_TOKEN?.trim() ? { xBearerToken: env.JARVIS_X_BEARER_TOKEN.trim() } : {}),
+    webSearch: { ...(tavilyApiKey ? { tavilyApiKey } : {}), monthlyCreditCap: webSearchMonthlyCreditCap, dailyCreditCap: webSearchDailyCreditCap },
     ...(googleTimeZone === undefined ? {} : { googleTimeZone }),
     ...(monthlyBudgetResourceId === undefined ? {} : { monthlyBudgetResourceId }),
     pushEnabled: env.JARVIS_PUSH_ENABLED === 'true',

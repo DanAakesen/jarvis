@@ -123,12 +123,19 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
       const meteredTools = await databaseReadRequest(pool)
         .input('from', sql.DateTime2, from)
         .input('to', sql.DateTime2, to)
-        .query<{ tool: 'research' | 'web_research' | 'image_generation'; count: string }>(`SELECT tool,
-            CONVERT(varchar(20), COUNT_BIG(*)) AS count
-          FROM dbo.tool_calls
-          WHERE tool IN (N'research', N'web_research', N'image_generation')
-            AND at < @to AND (@from IS NULL OR at >= @from)
-          GROUP BY tool
+        .query<{ tool: 'research' | 'web_research' | 'search_web' | 'image_generation'; count: string }>(`SELECT tool, count FROM (
+            SELECT tool, CONVERT(varchar(20), COUNT_BIG(*)) AS count
+            FROM dbo.tool_calls
+            WHERE tool IN (N'research', N'web_research', N'image_generation')
+              AND at < @to AND (@from IS NULL OR at >= @from)
+            GROUP BY tool
+            UNION ALL
+            -- Every web_search call that reached the provider, from Chat, Voice or a wake; the tool_calls rows are not counted again.
+            SELECT N'search_web', CONVERT(varchar(20), COUNT_BIG(*))
+            FROM dbo.web_search_calls
+            WHERE at < @to AND (@from IS NULL OR at >= @from)
+            HAVING COUNT_BIG(*) > 0
+          ) metered
           ORDER BY tool;`);
       const entries = recordset.map((row) => ({
         taskId: row.taskId,
