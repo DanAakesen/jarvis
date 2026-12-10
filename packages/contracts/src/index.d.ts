@@ -1182,6 +1182,37 @@ export interface FactoryDeliverySummary {
   githubActions?: FactoryGitHubActionKind[];
 }
 
+export interface FactoryCleanupItem {
+  taskId: string;
+  projectId: string;
+  projectName: string;
+  repo: string;
+  title: string;
+  state: string;
+  stoppedReason: string;
+  stoppedAt: string;
+  issueOpen: boolean;
+  pullRequestOpen: boolean;
+  branchExists: boolean;
+  issue: {
+    number: number;
+    url: string;
+  } | null;
+  pullRequest: {
+    number: number;
+    url: string;
+    state: 'open' | 'closed' | 'merged' | null;
+  } | null;
+  branch: string | null;
+  githubActions: FactoryGitHubActionKind[];
+}
+
+export interface FactoryCleanupResponse {
+  fetchedAt: string;
+  stale: boolean;
+  items: FactoryCleanupItem[];
+}
+
 export interface WorkStatus {
   verdict: 'delivered' | 'in_progress' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;

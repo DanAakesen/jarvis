@@ -81,6 +81,7 @@ export interface FactoryBoardPullRequestSource {
   readonly body: string | null;
   readonly url: string;
   readonly draft: boolean;
+  readonly headBranch?: string | null;
 }
 
 export interface FactoryBoardSource {
@@ -95,6 +96,7 @@ export interface FactoryBoardReader {
   readPullRequest?(repository: string, token: string, number: number): Promise<WorkPullRequest>;
   readIssue?(repository: string, token: string, number: number): Promise<WorkIssue>;
   readBranch?(repository: string, token: string, branch: string): Promise<WorkBranch>;
+  listBranches?(repository: string, token: string): Promise<readonly string[]>;
 }
 
 export interface WorkIssue {
@@ -204,11 +206,14 @@ function pullRequestFromGitHub(value: unknown): FactoryBoardPullRequestSource {
       typeof pullRequest.draft !== 'boolean' || typeof pullRequest.html_url !== 'string') {
     throw new FactoryBoardReadError('source', 'invalid_response');
   }
+  const headRef = record(pullRequest.head)?.ref;
+  const headBranch = typeof headRef === 'string' && headRef.length > 0 && headRef.length <= 255 ? headRef : null;
   return {
     number: pullRequest.number as number,
     body: pullRequest.body as string | null,
     url: githubUrl(pullRequest.html_url),
     draft: pullRequest.draft,
+    ...(headBranch ? { headBranch } : {}),
   };
 }
 
@@ -770,6 +775,22 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       const ref = Array.isArray(raw) ? null : record(raw);
       return { name: branch, exists: ref?.ref === `refs/heads/${branch}` };
     },
+    async listBranches(repository, token) {
+      const items = await readPages(
+        createRequestLimiter(fetchImpl, token),
+        `${root(repository)}/branches`,
+        AbortSignal.timeout(25_000),
+      );
+      const names = new Set<string>();
+      for (const value of items) {
+        const item = record(value);
+        if (!item || typeof item.name !== 'string' || item.name.length === 0 || item.name.length > 255) {
+          throw new FactoryBoardReadError('source', 'invalid_response');
+        }
+        names.add(item.name);
+      }
+      return [...names];
+    },
     async read(repository, token, closedSince) {
       if (!repositoryPattern.test(repository) || !token || token.length > 4096 ||
           !Number.isFinite(Date.parse(closedSince))) {
@@ -818,6 +839,33 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
   };
 }
 
+export interface CachedFactoryBoardSourceSummary {
+  readonly openIssueNumbers: ReadonlySet<number>;
+  readonly openPullRequests: readonly FactoryBoardPullRequestSource[];
+}
+
+interface CachedFactoryBoardSourceEntry {
+  expiresAt: number;
+  invalidated: boolean;
+  summary: CachedFactoryBoardSourceSummary;
+}
+
+interface CachedFactoryBranchesEntry {
+  expiresAt: number;
+  invalidated: boolean;
+  branches: ReadonlySet<string>;
+}
+
+interface FactoryBranchesSnapshot {
+  entry: CachedFactoryBranchesEntry;
+  failure?: unknown;
+}
+
+interface PendingFactoryBranches {
+  dirty: boolean;
+  promise: Promise<FactoryBranchesSnapshot>;
+}
+
 interface CachedFactoryBoard {
   expiresAt: number;
   invalidated: boolean;
@@ -837,8 +885,124 @@ interface PendingFactoryBoard {
 export class FactoryBoardCache {
   private readonly entries = new Map<string, CachedFactoryBoard>();
   private readonly pending = new Map<string, PendingFactoryBoard>();
+  private readonly sources = new Map<string, CachedFactoryBoardSourceEntry>();
+  private readonly branches = new Map<string, CachedFactoryBranchesEntry>();
+  private readonly pendingBranches = new Map<string, PendingFactoryBranches>();
 
   constructor(private readonly now: () => number = Date.now, private readonly ttlMs = 60_000) {}
+
+  recordSource(projectId: string, source: FactoryBoardSource): void {
+    const now = this.now();
+    const openIssueNumbers = new Set(
+      source.issues.filter((issue) => issue.state === 'open').map((issue) => issue.number),
+    );
+    const entry: CachedFactoryBoardSourceEntry = {
+      expiresAt: now + this.ttlMs,
+      invalidated: false,
+      summary: { openIssueNumbers, openPullRequests: source.pullRequests },
+    };
+    this.sources.delete(projectId);
+    this.sources.set(projectId, entry);
+    if (this.sources.size > 32) {
+      const [oldest, evicted] = this.sources.entries().next().value!;
+      evicted.invalidated = true;
+      evicted.expiresAt = Math.min(evicted.expiresAt, now);
+      this.sources.delete(oldest);
+    }
+  }
+
+  getCachedSource(
+    projectId: string,
+    options?: { allowStale?: boolean },
+  ): (CachedFactoryBoardSourceSummary & { stale: boolean }) | null {
+    const cached = this.sources.get(projectId);
+    if (!cached) return null;
+    const stale = cached.invalidated || cached.expiresAt <= this.now();
+    if (stale && !options?.allowStale) return null;
+    return { ...cached.summary, stale };
+  }
+
+  async getBranches(
+    projectId: string,
+    load: () => Promise<readonly string[]>,
+  ): Promise<{ branches: ReadonlySet<string>; stale: boolean; failure?: unknown }> {
+    const cached = this.branches.get(projectId);
+    if (cached && !cached.invalidated && cached.expiresAt > this.now()) {
+      this.branches.delete(projectId);
+      this.branches.set(projectId, cached);
+      return { branches: cached.branches, stale: false };
+    }
+    const pending = this.pendingBranches.get(projectId);
+    if (pending) return this.branchResult(await pending.promise);
+
+    let resolve!: (snapshot: FactoryBranchesSnapshot) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<FactoryBranchesSnapshot>((resolveSnapshot, rejectSnapshot) => {
+      resolve = resolveSnapshot;
+      reject = rejectSnapshot;
+    });
+    const owner: PendingFactoryBranches = { dirty: false, promise };
+    this.pendingBranches.set(projectId, owner);
+    void this.loadBranchesOwned(projectId, owner, load, cached).then((snapshot) => {
+      if (this.pendingBranches.get(projectId) === owner) this.pendingBranches.delete(projectId);
+      resolve(snapshot);
+    }, (error: unknown) => {
+      if (this.pendingBranches.get(projectId) === owner) this.pendingBranches.delete(projectId);
+      reject(error);
+    });
+    return this.branchResult(await promise);
+  }
+
+  private branchResult({ entry, ...diagnostic }: FactoryBranchesSnapshot): {
+    branches: ReadonlySet<string>; stale: boolean; failure?: unknown;
+  } {
+    return {
+      branches: entry.branches,
+      stale: entry.invalidated || entry.expiresAt <= this.now(),
+      ...diagnostic,
+    };
+  }
+
+  private rememberBranches(
+    projectId: string,
+    names: readonly string[],
+    invalidated: boolean,
+  ): CachedFactoryBranchesEntry {
+    const now = this.now();
+    const entry: CachedFactoryBranchesEntry = {
+      branches: new Set(names),
+      invalidated,
+      expiresAt: invalidated ? now : now + this.ttlMs,
+    };
+    this.branches.delete(projectId);
+    this.branches.set(projectId, entry);
+    if (this.branches.size > 32) {
+      const [oldest, evicted] = this.branches.entries().next().value!;
+      evicted.invalidated = true;
+      evicted.expiresAt = Math.min(evicted.expiresAt, now);
+      this.branches.delete(oldest);
+    }
+    return entry;
+  }
+
+  private async loadBranchesOwned(
+    projectId: string,
+    owner: PendingFactoryBranches,
+    load: () => Promise<readonly string[]>,
+    fallback?: CachedFactoryBranchesEntry,
+  ): Promise<FactoryBranchesSnapshot> {
+    try {
+      fallback = this.rememberBranches(projectId, await load(), owner.dirty);
+      if (owner.dirty) {
+        owner.dirty = false;
+        fallback = this.rememberBranches(projectId, await load(), owner.dirty);
+      }
+      return { entry: fallback };
+    } catch (error) {
+      if (fallback) return { entry: fallback, failure: error };
+      throw error;
+    }
+  }
 
   async get(
     projectId: string,
@@ -927,18 +1091,37 @@ export class FactoryBoardCache {
   }
 
   invalidate(projectId: string): void {
+    const now = this.now();
     const cached = this.entries.get(projectId);
     if (cached) {
       cached.invalidated = true;
-      cached.expiresAt = Math.min(cached.expiresAt, this.now());
+      cached.expiresAt = Math.min(cached.expiresAt, now);
     }
     const pending = this.pending.get(projectId);
     if (pending) pending.dirty = true;
+    const source = this.sources.get(projectId);
+    if (source) {
+      source.invalidated = true;
+      source.expiresAt = Math.min(source.expiresAt, now);
+    }
+    const branchEntry = this.branches.get(projectId);
+    if (branchEntry) {
+      branchEntry.invalidated = true;
+      branchEntry.expiresAt = Math.min(branchEntry.expiresAt, now);
+    }
+    const pendingBranch = this.pendingBranches.get(projectId);
+    if (pendingBranch) pendingBranch.dirty = true;
   }
 
   invalidateAll(): void {
-    for (const projectId of this.entries.keys()) this.invalidate(projectId);
+    const projectIds = new Set([
+      ...this.entries.keys(),
+      ...this.sources.keys(),
+      ...this.branches.keys(),
+    ]);
+    for (const projectId of projectIds) this.invalidate(projectId);
     for (const pending of this.pending.values()) pending.dirty = true;
+    for (const pending of this.pendingBranches.values()) pending.dirty = true;
   }
 }
 
@@ -1145,6 +1328,7 @@ export function registerFactoryBoardRoute(app: FastifyInstance): void {
               () => logBoardPhase(request, 'release', () =>
                 readBoardStage('release', () => releases.read(project!.id))),
             ] as const);
+            app.factoryBoardCache.recordSource(project.id, source);
             return logBoardPhase(request, 'response', async () => {
               const board = createFactoryBoard(
                 project!.id,

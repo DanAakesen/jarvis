@@ -169,3 +169,26 @@ it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled
   expect(needsDan.find((card) => card.issue.number === 13)?.task?.activity).toBe('Cancelled');
   expect(done.map((card) => card.issue.number)).toEqual([14]);
 });
+
+it('lists repository branches in one paginated read and preserves PR headBranch', async () => {
+  const reader = createGitHubFactoryBoardReader(async (input) => {
+    const url = String(input);
+    if (url.includes('/branches?')) {
+      return response([{ name: 'main' }, { name: 'jarvis/task-25' }]);
+    }
+    if (url.includes('/pulls?state=open')) {
+      return response([{
+        number: 70,
+        body: 'Closes #10',
+        html_url: 'https://github.com/acme/app/pull/70',
+        draft: false,
+        head: { ref: 'jarvis/task-25' },
+      }]);
+    }
+    return response([]);
+  });
+  const branches = await reader.listBranches!('acme/app', 'token');
+  expect(branches).toEqual(['main', 'jarvis/task-25']);
+  const source = await reader.read('acme/app', 'token', '2026-01-01T00:00:00.000Z');
+  expect(source.pullRequests[0]?.headBranch).toBe('jarvis/task-25');
+});

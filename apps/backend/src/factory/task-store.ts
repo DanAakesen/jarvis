@@ -26,6 +26,7 @@ export interface TaskRecord {
   workerFinished?: boolean;
   usageSummary?: { inputTokens: number | null; outputTokens: number | null; costDkk: number | null } | null;
   latestSessionEndReason?: 'done' | 'cancelled' | 'crashed' | 'idle' | 'idle_expired' | null;
+  latestSessionEndedAt?: string | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;

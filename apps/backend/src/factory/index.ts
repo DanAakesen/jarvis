@@ -45,6 +45,7 @@ import {
   validateIssueDraft,
 } from './issues.js';
 import { registerFactoryBoardRoute } from './board.js';
+import { registerFactoryCleanupRoute } from './cleanup.js';
 
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
 const maxResponseBytes = 1024 * 1024;
@@ -129,6 +130,7 @@ export const factoryModule: BackendModule = {
   registerRoutes: async (app) => {
     registerReleaseViewRoutes(app);
     registerFactoryBoardRoute(app);
+    registerFactoryCleanupRoute(app);
     app.get<{ Querystring: { refresh?: boolean } }>('/factory/repositories', {
       schema: {
         querystring: {
@@ -534,6 +536,8 @@ export const factoryModule: BackendModule = {
           );
           if (result.changed) {
             app.publishFactoryBoardChange?.(project.id, 'factory_action', request.id);
+          } else {
+            app.factoryBoardCache.invalidate(project.id);
           }
           return reply.header('Cache-Control', 'no-store').send(result);
         } catch (error) {
