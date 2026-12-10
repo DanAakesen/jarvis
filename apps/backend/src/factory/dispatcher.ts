@@ -426,6 +426,17 @@ export class TaskDispatcher implements TaskController {
     if (task.state === 'Done' || task.state === 'Cancelled') {
       return { kind: 'invalid-transition', reason: `Task is already ${task.state}` };
     }
+    if (command.action === 'start_again') {
+      const stoppedWithoutPr = task.state === 'NeedsAttention' && !task.pullRequest &&
+        (task.workerFinished === true || task.latestSessionEndReason === 'done');
+      if (!stoppedWithoutPr) {
+        return {
+          kind: 'invalid-transition',
+          reason: 'Only tasks that stopped normally without a pull request can be started again',
+        };
+      }
+      return this.recover(task);
+    }
     const continueWithSteering = command.action === 'steer' && task.latestSessionEndReason === 'idle_expired';
     const resumeWithRecovery = command.action === 'resume' && task.state === 'NeedsAttention' &&
       (task.latestSessionEndReason === 'crashed' || task.latestSessionEndReason === 'idle_expired');

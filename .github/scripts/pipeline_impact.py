@@ -103,6 +103,7 @@ def checks_for(path: str) -> set[str]:
     if path.startswith("apps/vault-mirror/"):
         # The backend's folder rename guard keeps a copy of the mirror's path rule and tests it against this folder.
         return {"vault-mirror", "backend"} if path.startswith("apps/vault-mirror/src/engine/") else {"vault-mirror"}
+    if path.startswith(("apps/backend/", "db/")):
         return {"backend", "database", "foundry", "web", "jarvis-agent", "runner", "python"}
     if path.startswith("packages/contracts/") or path in {
         "package.json", "package-lock.json", "tsconfig.base.json", ".nvmrc", ".dockerignore",
@@ -116,6 +117,11 @@ def checks_for(path: str) -> set[str]:
         return {"runner", "python", "backend", "database"}
     if path.startswith("pc-bridge/"):
         return {"backend"}
+    # Folders that no iPhone or Watch target is built from still qualify every other consumer, but not the Mac build.
+    # The app project reads nothing outside apps/ios (checked in project.yml), so only apps/ios, the CI workflow and
+    # its scripts, and paths this function does not know (below) start it.
+    if path.startswith(("infra/", "apps/windows/", "agents/")):
+        return set(CHECKS) - {"ios"}
     # Workflow/planner/shared/unknown changes qualify all consumers. They do
     # not become application build inputs merely by living under .github.
     return set(CHECKS)

@@ -132,6 +132,7 @@ enum JarvisFixtureScenario {
                 {"id": "sample-topic", "handle": null, "interest": "Local rail service closures", "delivery": "inbox", "enabled": false}
               ]},
               "voice": {"minimizeWindowsOnVoiceStart": false},
+              "memory": {"automaticCapture": true, "captureHealthAndFinance": false, "searchTopK": 5, "similarityThreshold": 0.62, "graphTextSimilarityThreshold": 0.55},
               "research": {"depth": "standard", "maxSources": 5},
               "jarvis": {"model": "fixture-model", "reasoning": "medium"},
               "decisions": {"provider": "jev"},
@@ -180,7 +181,11 @@ enum JarvisFixtureScenario {
               "projectPolicies": ["deliver_pr", "complete_without_deployment"]
             },
             "credentials": [
-              {"name": "codex-login", "status": "ok", "expiresAt": null, "lastRenewedAt": null}
+              {"name": "codex-login", "status": "renew_soon", "expiresAt": null, "lastRenewedAt": null},
+              {"name": "copilot", "status": "ok", "expiresAt": null, "lastRenewedAt": null},
+              {"name": "github-app", "status": "ok", "expiresAt": null, "lastRenewedAt": null},
+              {"name": "microsoft", "status": "ok", "expiresAt": null, "lastRenewedAt": null},
+              {"name": "mail", "status": "ok", "expiresAt": null, "lastRenewedAt": null}
             ]
           }
         }

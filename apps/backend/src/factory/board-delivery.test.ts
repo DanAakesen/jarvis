@@ -116,3 +116,95 @@ it('places every worker-claimed issue in In progress, including CopilotLocal, on
   expect(cards.find((card) => card.issue.number === 1)!.issue).toMatchObject({ worker: null, labels: ['CopilotLocal'] });
   expect(cards.find((card) => card.issue.number === 3)!.issue.worker).toBe('Copilot');
 });
+
+it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled tasks in Needs Dan until the GitHub issue closes', () => {
+  const mkIssue = (number: number, state: 'open' | 'closed', labels: string[] = ['Jarvis']) => ({
+    number, url: `https://github.com/acme/app/issues/${number}`, title: `Issue ${number}`,
+    taskCode: null, labels, worker: null, state,
+    updatedAt: '2026-01-01T12:00:00.000Z', closedAt: state === 'closed' ? '2026-01-01T13:00:00.000Z' : null,
+    blockedBy: [],
+  });
+  const mkTask = (overrides: Record<string, unknown>) => ({
+    id: '1', projectId: '1', issueNumber: 1, originMessageId: null, title: 'Task', request: 'Req',
+    source: 'board' as const, agent: 'codex' as const, modelOverride: null, reasoningOverride: null,
+    state: 'NeedsAttention' as const, activity: 'Old activity', priority: 0, attemptCount: 1,
+    nextAttemptAt: null, branch: 'jarvis/task-1', createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: '2026-01-01T00:01:00.000Z', finishedAt: null, latestSessionEndReason: null,
+    pullRequest: null, checks: null, checkConclusion: null,
+    usageSummary: { count: 0, inputTokens: null, outputTokens: null, costDkk: null },
+    ...overrides,
+  });
+
+  const board = createFactoryBoard(
+    '1',
+    'acme/app',
+    {
+      issues: [
+        mkIssue(10, 'open', ['Jarvis']),
+        mkIssue(11, 'open', ['Jarvis']),
+        mkIssue(12, 'open', ['Jarvis']),
+        mkIssue(13, 'open', []),
+        mkIssue(14, 'closed', []),
+        mkIssue(15, 'open', ['Jarvis']),
+      ],
+      pullRequests: [
+        { number: 75, body: 'Closes #15', url: 'https://github.com/acme/app/pull/75', draft: false, headBranch: 'jarvis/task-105' },
+      ],
+    },
+    [
+      mkTask({ id: '100', issueNumber: 10, state: 'NeedsAttention', pullRequest: { number: 70, url: 'https://github.com/acme/app/pull/70', state: 'closed' } }),
+      mkTask({ id: '101', issueNumber: 11, state: 'Running', latestSessionEndReason: 'idle_expired' }),
+      mkTask({ id: '102', issueNumber: 12, state: 'NeedsAttention', workerFinished: true, latestSessionEndReason: 'done' }),
+      mkTask({ id: '103', issueNumber: 13, state: 'Cancelled' }),
+      mkTask({ id: '104', issueNumber: 14, state: 'Cancelled' }),
+      mkTask({
+        id: '105',
+        issueNumber: 15,
+        state: 'Running',
+        activity: 'Waiting for checks',
+        latestSessionEndReason: 'idle_expired',
+        pullRequest: { number: 75, url: 'https://github.com/acme/app/pull/75', state: 'open' },
+      }),
+    ],
+    [
+      { number: 70, checks: 'passed', taskId: '100', state: 'closed' },
+      { number: 75, checks: 'pending', taskId: '105', state: 'open' },
+    ],
+    Date.parse('2026-01-02T00:00:00Z'),
+  );
+
+  expect(isFactoryBoard(board)).toBe(true);
+  const needsDan = board.columns.find((column) => column.id === 'needs_dan')!.cards;
+  const inReview = board.columns.find((column) => column.id === 'in_review')!.cards;
+  const done = board.columns.find((column) => column.id === 'done')!.cards;
+  expect(needsDan.map((card) => card.issue.number).sort((a, b) => a - b)).toEqual([10, 11, 12, 13]);
+  expect(needsDan.find((card) => card.issue.number === 10)?.task?.activity).toBe('Pull request closed without merging');
+  expect(needsDan.find((card) => card.issue.number === 11)?.task?.activity).toBe('Session expired');
+  expect(needsDan.find((card) => card.issue.number === 12)?.task?.activity).toBe('Agent stopped without a pull request');
+  expect(needsDan.find((card) => card.issue.number === 13)?.task?.activity).toBe('Cancelled');
+  expect(inReview.find((card) => card.issue.number === 15)?.task?.activity).toBe('Waiting for checks');
+  expect(done.map((card) => card.issue.number)).toEqual([14]);
+});
+
+it('lists repository branches in one paginated read and preserves PR headBranch', async () => {
+  const reader = createGitHubFactoryBoardReader(async (input) => {
+    const url = String(input);
+    if (url.includes('/branches?')) {
+      return response([{ name: 'main' }, { name: 'jarvis/task-25' }]);
+    }
+    if (url.includes('/pulls?state=open')) {
+      return response([{
+        number: 70,
+        body: 'Closes #10',
+        html_url: 'https://github.com/acme/app/pull/70',
+        draft: false,
+        head: { ref: 'jarvis/task-25' },
+      }]);
+    }
+    return response([]);
+  });
+  const branches = await reader.listBranches!('acme/app', 'token');
+  expect(branches).toEqual(['main', 'jarvis/task-25']);
+  const source = await reader.read('acme/app', 'token', '2026-01-01T00:00:00.000Z');
+  expect(source.pullRequests[0]?.headBranch).toBe('jarvis/task-25');
+});

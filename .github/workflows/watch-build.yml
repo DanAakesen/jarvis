@@ -24,13 +24,13 @@ jobs:
       group: watch-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     runs-on: macos-26
-    # Screenshots run only with the `screenshots` label or by hand (workflow_dispatch). They are skipped on every
-    # other run, so the job is the three native builds only: about 30 minutes, 45 as the limit. A capture run gets
-    # 70: the capture steps have their own limits and stop starting after 50 minutes, so a stuck simulator cannot
-    # hold a Mac runner for the old 80 minutes.
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'screenshots')) && 70 || 45 }}
+    # Screenshots run only when the `screenshots` label is added or by hand (workflow_dispatch), not on later pushes
+    # while the label stays on. Every other run is the three native builds only: about 30 minutes, 45 as the limit. A
+    # capture run gets 70: the capture steps have their own limits and stop starting after 50 minutes, so a stuck
+    # simulator cannot hold a Mac runner for the old 80 minutes.
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'screenshots')) && 70 || 45 }}
     env:
-      CAPTURE: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'screenshots') }}
+      CAPTURE: ${{ github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'screenshots') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare bounded simulator helpers

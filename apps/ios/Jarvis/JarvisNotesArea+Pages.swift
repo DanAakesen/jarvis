@@ -22,8 +22,6 @@ private enum JarvisNotesPageLayout {
     static func searchWindowHeight(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(220, theme) }
     static func pinnedTileHeight(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(85, theme) }
     static func contentBottomInset(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(20, theme) }
-    /// The dock's own inset already keeps the last row above it; this is the round plus that floats above the dock.
-    static func barClearance(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(72, theme) }
     static func rowDividerLeadingInset(_ theme: JarvisSwiftUITheme) -> CGFloat { scaled(52, theme) }
 }
 
@@ -86,83 +84,19 @@ extension JarvisNotesArea {
 
     // MARK: Tasks
 
-    private func title(for kind: JarvisTaskSection.Kind) -> String {
-        switch kind {
-        case .pinned: copy.pinned
-        case .overdue: copy.overdue
-        case .today: copy.today
-        case .upcoming: copy.upcoming
-        case .noDate: copy.noDate
-        case .high: copy.priorityHigh
-        case .medium: copy.priorityMedium
-        case .normal: copy.priorityNormal
-        }
-    }
-
     private var tasksPage: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if let loadError {
-                    stateView(icon: "wifi.exclamationmark", title: loadError, retry: loadRetryUnavailable ? nil : refreshCurrent)
-                        .frame(minHeight: JarvisNotesPageLayout.errorStateHeight(theme))
-                }
-                if let list = taskList {
-                    let sections = JarvisNotesLogic.taskSections(
-                        list.items, today: list.today, sort: taskSort, scope: taskScope, pinned: pinnedTaskIDs
-                    )
-                    if sections.isEmpty {
-                        stateView(icon: "checklist", title: copy.emptyTasks, retry: nil)
-                            .frame(minHeight: JarvisNotesPageLayout.emptyTasksHeight(theme))
-                            .accessibilityIdentifier("notes.tasks.empty")
-                    }
-                    ForEach(sections) { section in
-                        sectionHeader(title(for: section.kind), count: section.tasks.count)
-                            .accessibilityIdentifier("notes.task.group.\(section.kind.rawValue)")
-                        ForEach(section.tasks) { task in
-                            taskRow(
-                                task, today: list.today, isPinned: section.kind == .pinned,
-                                first: task.id == section.tasks.first?.id, last: task.id == section.tasks.last?.id
-                            )
-                        }
-                    }
-                } else if loadError == nil {
-                    JarvisLoadingView(title: copy.loading, size: .inline).jarvisPadding(.top, .xLarge).frame(maxWidth: .infinity)
-                }
-            }
-            .jarvisPadding(.horizontal, .large)
-            .padding(.bottom, JarvisNotesPageLayout.barClearance(theme))
-        }
-        .refreshable { await loadSelectedTab(force: true) }
-        .accessibilityIdentifier("notes.tasks.list")
+        JarvisTasksPage(
+            client: client, copy: copy, list: taskList, loadError: loadError, retryUnavailable: loadRetryUnavailable,
+            scope: $taskScope, sort: taskSort, pinned: pinnedTaskIDs,
+            onSort: { mode in Task { await preferences.change(.init(.taskSort, value: mode.rawValue), client: client) } },
+            onPin: { task, pinned in Task { await setTaskPinned(task.pinKey, pinned: pinned) } },
+            onChanged: { refreshVersion += 1 },
+            onRefresh: { await loadSelectedTab(force: true) },
+            onRetry: refreshCurrent,
+            onOpenSource: { task in Task { await openNote(path: task.path) } }
+        )
     }
 
-    func taskRow(_ task: VaultTask, today: String, isPinned: Bool, first: Bool, last: Bool) -> some View {
-        let isBusy = pendingTaskIDs.contains(task.id)
-        return JarvisNoteActionRow(
-            title: JarvisTaskTitle.plain(task.text),
-            accessibilityValue: [JarvisTaskFormat.sourceName(task), JarvisTaskFormat.priority(task.priority, copy: copy),
-                                 JarvisTaskFormat.due(date: task.dueDate, time: task.dueTime, today: today, language: language) ?? ""]
-                .filter { !$0.isEmpty }.joined(separator: ", "),
-            identifier: "notes.task.row.\(task.id)",
-            pinTitle: pinnedTaskIDs.contains(task.pinKey) ? copy.unpin : copy.pin,
-            pinImage: pinnedTaskIDs.contains(task.pinKey) ? "pin.slash" : "pin",
-            deleteTitle: copy[.deleteTask],
-            isPinned: pinnedTaskIDs.contains(task.pinKey),
-            isDisabled: isBusy,
-            extraActionTitle: task.done ? nil : copy.complete,
-            onExtra: { Task { await completeTask(task) } },
-            onOpen: { sheet = .task(task) },
-            onPin: { Task { await setTaskPinned(task.pinKey, pinned: !pinnedTaskIDs.contains(task.pinKey)) } },
-            onDelete: { pendingDeletion = .task(task) }
-        ) {
-            JarvisTaskRowContent(
-                task: task, copy: copy, today: today, isPinned: isPinned, isBusy: isBusy,
-                onComplete: { Task { await completeTask(task) } }
-            )
-        }
-        .overlay(alignment: .bottom) { JarvisHairline().padding(.leading, JarvisNotesPageLayout.rowDividerLeadingInset(theme)).opacity(last ? 0 : 1) }
-        .jarvisLazyRowSurface(first: first, last: last)
-    }
 
     // MARK: Graph
 
