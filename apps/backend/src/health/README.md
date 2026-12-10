@@ -14,6 +14,16 @@ namespace. `/health/*` and `health_*` are the current route and tool names.
   partial data explicitly. Use `/health/capabilities` for the caller's source
   list; capability versions are separate from the query contract. Version 6
   advertises lifts only to the signed-in owner when the lift reader is composed.
+- `GET` / `POST /health/workouts`, `PATCH` / `DELETE /health/workouts/:id`,
+  `GET` / `POST /health/max-lifts` (with `/health/lifts` aliases for installed
+  clients), `GET /health/exercises`, and `POST /health/training/import-gym-notes`
+  are owner-only training routes backed solely by SQL (`daily.workout_entries`,
+  `daily.workout_entry_muscle_groups`, `daily.lift_entries`). The backend never
+  writes Gym log Vault notes; Vault access in the Health module is read-only for
+  legacy Gym log visibility and the one-time idempotent importer.
+- Apple Health `daily.health_workouts.workout_type` is normalised on read in
+  [`health/workout-type.ts`](health/workout-type.ts) without rewriting stored
+  rows.
 - `GET` and `PATCH /health/training-targets` are Settings routes for the signed-in
   owner. Unset weekly gym/run or daily steps targets stay null. A patch changes
   only the supplied fields; null clears a field. The `daily.health.training-targets`
@@ -30,5 +40,5 @@ Offline checks from the repository root:
 
 ```sh
 npm test --workspace @jarvis/contracts
-npm test --workspace @jarvis/backend -- src/health/routes/settings-targets.test.ts src/health/tools/source-tools.test.ts
+npm test --workspace @jarvis/backend -- src/health/gym/training-log.test.ts src/health/routes/settings-targets.test.ts src/health/tools/gym.test.ts
 ```

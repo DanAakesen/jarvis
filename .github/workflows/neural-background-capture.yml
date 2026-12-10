@@ -100,6 +100,12 @@ jobs:
             run --ui-test-navigation --ui-test-today; sleep 12
             run --ui-test-navigation --ui-test-today; sleep 6; shot "shell-home-$mode"
             run --ui-test-navigation --ui-test-today --screenshot-sidebar-open; sleep 4; shot "shell-more-$mode"
+            # The composer (Composer, ScreenPhoneChatExtras): typing in Chat, and a minimised call whose bar takes the
+            # composer's place on Home and in Chat. Stills: the lights move, so these show where they are, not how.
+            MINI=(--screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-minimized)
+            run --screenshot-chat-fixture --screenshot-chat-keyboard; sleep 6; shot "composer-chat-typing-$mode"
+            run --ui-test-navigation --ui-test-today "${MINI[@]}"; sleep 6; shot "composer-home-voice-bar-$mode"
+            run --screenshot-chat-fixture "${MINI[@]}"; sleep 6; shot "composer-chat-voice-bar-$mode"
             for page in notes health factory status; do
               run --ui-test-navigation --screenshot-screen="$page"; sleep 4; shot "shell-$page-$mode"
             done
@@ -110,7 +116,7 @@ jobs:
             run --ui-test-navigation --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=detail
             sleep 6; shot "shell-factory-detail-$mode"
             # The components and the three states (ScreenPhoneStates), from the debug gallery.
-            for page in controls selection data charts messages states-empty states-offline states-failed; do
+            for page in controls selection data charts messages composer states-empty states-offline states-failed; do
               run --component-gallery --gallery-page="$page"; sleep 3; shot "gallery-$page-$mode"
             done
           done
@@ -383,6 +389,29 @@ jobs:
           done
           xcrun simctl ui "$PHONE_ID" appearance dark || true
           # --- End of the Settings block. ---
+          # --- iPhone Health in the new design (#2331): the six tabs and their states with made-up data, dark and
+          # light. Names start with health-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for tab in overview training steps sleep nutrition body; do
+              run --health-preview --health-tab=$tab
+              sleep 4; shot "health-$tab-$appearance"
+            done
+            run --health-preview --health-tab=body --health-span=week
+            sleep 4; shot "health-body-week-$appearance"
+            run --health-preview --health-tab=overview --health-state=sync
+            sleep 4; shot "health-sync-$appearance"
+            for state in loading offline stale; do
+              run --health-preview --health-tab=overview --health-state=$state
+              sleep 4; shot "health-overview-$state-$appearance"
+            done
+            for tab in training nutrition body; do
+              run --health-preview --health-tab=$tab --health-state=empty
+              sleep 4; shot "health-$tab-empty-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # --- End of iPhone Health. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---

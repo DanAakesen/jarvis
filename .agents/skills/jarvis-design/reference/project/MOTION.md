@@ -23,7 +23,7 @@ Written 2026-12-09 after Dan asked: "this includes animations transistiosn and s
 5. **One default curve:** `cubic-bezier(.2, .8, .2, 1)`, quick out and soft landing. No shake (Dan on the orb: "Error should not move side to side in that shake"). Ordinary interface changes do not bounce (*guess*). One exception that is already built and stays: the Windows widget's fold opens with a spring and a modest overshoot, which Dan asked for (`apps/windows/design/motion.md`).
 6. **Things come from where they were pressed.** A menu rises from its button, an editor opens at the row or event, the orb grows out of the Voice button, Search grows inside the bar. Nothing slides in from an unrelated edge.
 7. **A shared element does not move.** The composer stays exactly where it is between Home and Chat.
-8. **Ambient motion is small and slow** and stops when the window is not visible.
+8. **Ambient motion is small and slow** and stops when the window is not visible. On iPhone, Low Power Mode stops ambient loops as Reduce Motion does (the composer's idle lap); feedback to what you do (typing, working, send) stays.
 
 ## Always running (ambient)
 
@@ -31,9 +31,11 @@ Written 2026-12-09 after Dan asked: "this includes animations transistiosn and s
 |---|---|---|---|
 | Background motion | page, behind the panels | a faint dot grid drifts | 60 s |
 | Card glow | each panel | still; a corner light and a short line on the top edge | none |
-| Composer light | Home and Chat composer | a soft light in the accent colour drifts along the bottom edge; stronger in focus; sweeps while Jarvis works | 16 s idle, 2.6 s busy |
+| Composer lights | Home and Chat composer | two lights on the border, the accent and the second accent: opposite each other at half strength when idle; under and over the caret while typing, longer as typing gets faster, a ripple per key; lapping and drifting apart and together while Jarvis works. Only while the composer is on screen; on iPhone not at all under Low Power Mode when idle. See `Composer` | 20 s lap idle, 3.6 s working |
 | Text shimmer | text that is waiting or running: tool lines, "Starting session", a working task's activity | a band of the accent colour passes through the letters. Text only, never a background (Dan: "the tekst of tool calls or tekst that is in place wait for update") | 1.8 s |
 | Live dot | "live" status, a working task | pulses | 1.4 s |
+| Live icons | Chat and Voice status in progress | loop instead of pulsing: Replying or Speaking a five-bar meter, Thinking a dot with two dots in orbit, Listening rings going out, Connecting an arc that grows and shrinks (the Working wrench is unchanged) | 1.1 to 2.6 s |
+| Voice button | the composer's trailing button while it is Voice | its bars breathe slowly, each at its own pace; rests on Send and Stop | 2 to 3 s |
 | Skeleton | data still loading | a light passes over the placeholder bars | 1.4 s |
 | Caret | every field shown in use | blinks | 1 s |
 | Factory lines | Factory floor | a light runs along the finished part of a line; the stretch after a working token flows; the token pulses | 1 to 2 s |
@@ -58,6 +60,8 @@ Written 2026-12-09 after Dan asked: "this includes animations transistiosn and s
 - **Pin a page to the bar:** press and hold a title. It lifts as a full tile with a border and shadow. As it is dragged toward the bar it shrinks and the title closes up, and at the bar it becomes the icon (Dan: "the more you move towards the button it shrink ... and the dock it turns into the icon").
 - **Remove from the bar:** long-press an icon in the bar; a small minus appears on it.
 - **Floating bar:** tabs, toggles and Search float above the navigation; content scrolls behind (Dan: "make it float so content goes behind").
+- **Composer (Home and Chat, one component):** the lights follow the caret while typing and come to rest there a few seconds after the last key, when the frame loop stops. Reduce Motion: still lights and a plain focus-coloured border on the focused composer.
+- **Voice minimised:** the voice bar takes the composer's place; the composer comes back when the call ends. No typing during a call.
 - **Search from the bar:** the bar itself becomes the field. Tabs fade and slide out to the left, the magnifier moves to the left end, the caret appears, the keyboard rises and the bar rides on top of it. Close reverses it. You stay on the page you were on. 250 ms *guess*.
 
 ## Lists and editing (iPhone)
@@ -75,7 +79,8 @@ Written 2026-12-09 after Dan asked: "this includes animations transistiosn and s
 
 ## Desktop
 
-- **Composer:** the app opens with the composer focused; typing anywhere goes to it. The trailing button is Voice until there is text, then it changes to Send (fast, 120 ms). Content scrolls behind the composer, which is slightly transparent.
+- **Composer:** the app opens with the composer focused; typing anywhere goes to it. The trailing button is Voice until there is text, then it changes to Send: the old icon leaves upward as the new one rises (base, 200 ms). Content scrolls behind the composer, which is slightly transparent.
+- **Send:** the ring gives one burst (scale 1 to 1.7, fading, 600 ms) and five ripples run along each edge into the button (480 ms, staggered 45 ms).
 - **Panel titles:** a small pencil appears on hover; click to rename in place.
 - **Edit layout:** an Edit button puts the page in edit mode, where widgets can be resized, moved, added and removed, then Save. A widget follows the pointer while dragged and the others make room (base).
 - **Voice windows:** when Jarvis shows something, a pane slides in from the right (540 px) and the orb, captions and buttons move left to stay centred. Windows have no frame. Captions off: the orb grows (440 to 540 px).
@@ -122,6 +127,7 @@ Dan's rules: "significant movement when speaking, less when acting, and more cal
 ## Watch, widgets, notifications
 
 - **Watch Home:** scroll with the crown through what matters now; the pages are the last part of the same list. A button at the top starts a chat.
+- **Watch composer and buttons:** the idle and working laps of the composer lights and the ring buttons (Voice, Send, Stop), with no caret mode. Not built yet.
 - **Smart Stack:** Up next rises by itself before an event.
 - **Live Activities:** a running Factory task and a voice session. No travel or driving activities.
 - **Dictate** (widget, Control Centre, Action button): opens a small dialog to write or dictate and send; Jarvis decides whether it is a task, a note or an order.

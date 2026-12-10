@@ -1,9 +1,12 @@
 import JarvisCore
 import SwiftUI
 
-/// Chat folds the editor and controls into one row between edits.
+/// The one composer of Home and Chat: the editor and its controls fold into one row between edits, and two lights
+/// run on its edge (`JarvisComposerLights`). While a voice call is minimised its bar takes the composer's place; the
+/// two are never shown together and there is no typing during a call. The composer comes back when the call ends.
 struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     let placeholder: String
     @Binding var draft: ComposerDraft
     let isFocused: Binding<Bool>
@@ -14,11 +17,17 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
     let rimState: JarvisRimState
     let isRimAnimated: Bool
     let waveformLevels: [Float]?
+    let voice: VoiceScreenModel?
+    let announcesVoiceStatus: Bool
+    let onRestoreVoice: () -> Void
+    /// Counts the screen's real sends; only these give the lights and the ring their send moment.
+    let sends: Int
     let onSubmit: () -> Void
     let header: Header
     let leading: Leading
     let actions: Actions
     let compactAccessory: CompactAccessory
+    @State private var lights = JarvisComposerLightsDriver()
 
     init(
         placeholder: String,
@@ -31,6 +40,10 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         rimState: JarvisRimState,
         isRimAnimated: Bool,
         waveformLevels: [Float]? = nil,
+        voice: VoiceScreenModel? = nil,
+        announcesVoiceStatus: Bool = false,
+        onRestoreVoice: @escaping () -> Void = {},
+        sends: Int = 0,
         onSubmit: @escaping () -> Void,
         @ViewBuilder header: () -> Header,
         @ViewBuilder leading: () -> Leading,
@@ -47,6 +60,10 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         self.rimState = rimState
         self.isRimAnimated = isRimAnimated
         self.waveformLevels = waveformLevels
+        self.voice = voice
+        self.announcesVoiceStatus = announcesVoiceStatus
+        self.onRestoreVoice = onRestoreVoice
+        self.sends = sends
         self.onSubmit = onSubmit
         self.header = header()
         self.leading = leading()
@@ -55,19 +72,40 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
     }
 
     var body: some View {
-        let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
-        HStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-            composer(compact: compact)
-            if compact { compactAccessory }
+        let inCall = voice?.isMinimized == true
+        Group {
+            if let voice, inCall {
+                VoiceMiniBar(model: voice, announcesStatus: announcesVoiceStatus, onRestore: onRestoreVoice)
+                    .transition(.opacity)
+            } else {
+                let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
+                VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+                    if let voice {
+                        VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
+                    }
+                    HStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+                        composer(compact: compact)
+                        if compact { compactAccessory }
+                    }
+                    .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
+                }
+                .transition(.opacity)
+            }
         }
-        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
+        .jarvisMotion(.base, value: inCall)
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.bottom, .medium)
+        .onChange(of: inCall) { _, calling in
+            // No typing during a call: the keyboard goes with the composer.
+            if calling { isFocused.wrappedValue = false }
+        }
     }
 
     private func composer(compact: Bool) -> some View {
         // AnyLayout repositions the same native editor, preserving first responder and selection.
         let layout = compact ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        let focused = isFocused.wrappedValue, driver = lights, focus = isFocused
+        let lightsStill = reduceMotion || !isRimAnimated || theme.motion.scale <= 0
         return VStack(spacing: 0) {
             header
             layout {
@@ -81,7 +119,10 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                         hint: inputHint,
                         isDisabled: isInputDisabled,
                         isCompact: compact,
-                        onSubmit: onSubmit
+                        onSubmit: onSubmit,
+                        onCaret: { x, line, typed in
+                            driver.caret(windowX: x, line: line, typed: typed, isFocused: focus.wrappedValue)
+                        }
                     )
                     .padding(.horizontal, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : JarvisChatScreenMetrics.chatComposerTextInset)
                     .padding(.top, compact ? 0 : JarvisChatScreenMetrics.chatComposerTextInset)
@@ -108,10 +149,19 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         .padding(.bottom, JarvisChatScreenMetrics.chatComposerSpacing / 2)
         .background {
             Color.clear
-                .jarvisComposerGlassSurface()
-                .jarvisRim(state: rimState, isAnimated: isRimAnimated)
+                .jarvisComposerGlassSurface(isFocused: focused && lightsStill)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+        }
+        .overlay {
+            JarvisComposerLights(mode: rimState.lightsMode(isFocused: focused), isAnimated: isRimAnimated, driver: driver)
+        }
+        .environment(\.jarvisComposerFocused, focused)
+        .environment(\.jarvisComposerSends, driver.sends)
+        .environment(\.jarvisComposerAnimated, isRimAnimated)
+        .onChange(of: sends) { old, new in
+            // Only a real send: a hand-off that consumes the draft (Home's plus menu) is not one.
+            if new > old { driver.sent() }
         }
         .jarvisCarryOver(.composer)
     }

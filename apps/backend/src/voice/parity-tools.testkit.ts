@@ -77,7 +77,7 @@ function createFakeGym(): { gym: FakeGym; access: Parameters<typeof gymTools>[0]
       const entry = {
         id: `00000000-0000-4000-8000-${String(lifts.length + 1).padStart(12, '0')}`, exerciseName: value.exerciseName, weightKg: value.weightKg,
         reps: value.reps, sets: value.sets, performedAt: value.performedAt, deletedAt: null, updatedAt: value.performedAt, revision: 1,
-        workoutId: value.workoutId ?? null, vault: 'pending', idempotencyKey: value.idempotencyKey,
+        workoutId: value.workoutId ?? null, vault: 'synced', idempotencyKey: value.idempotencyKey,
       };
       lifts.push(entry);
       return { entry: present(entry), replayed: false };

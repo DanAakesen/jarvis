@@ -57,6 +57,9 @@ struct JarvisTodayScreen: View {
     var dictationClient: JarvisClient? = nil
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
+    /// The voice call: while it is minimised its bar stands in the composer's place.
+    var voiceModel: VoiceScreenModel? = nil
+    var onRestoreVoice: () -> Void = {}
     var onCalendar: () -> Void = {}
     var onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil
 
@@ -72,6 +75,8 @@ struct JarvisTodayScreen: View {
     @State private var dictationFailed = false
     @State private var flyingText: String?
     @State private var flightRisen = false
+    /// Counts sends from Home, for the composer's send moment.
+    @State private var sendCount = 0
     @State private var successConfirmation: JarvisSuccessConfirmation?
     @State private var pendingTaskIDs = Set<String>()
     @State private var taskCompletionFailed = false
@@ -173,6 +178,7 @@ struct JarvisTodayScreen: View {
                 await model.refresh()
             }
         }
+        .jarvisComposerCovered(sheet != nil)
         .sheet(item: $sheet) { presented in
             sheetContent(presented)
         }
@@ -558,6 +564,7 @@ struct JarvisTodayScreen: View {
         guard canSend else { return }
         dictation.stop()
         let text = composerDraft.consume()
+        sendCount += 1
         composerFocused = false
         guard !reduceMotion else {
             onChat(JarvisChatHandoff(text: text))
@@ -621,8 +628,8 @@ struct JarvisTodayScreen: View {
         }
     }
 
-    /// The Chat composer itself (`JarvisComposerBar`): plus on the left, dictation and the primary voice or send
-    /// button on the right. Sending moves to Chat.
+    /// The Chat composer itself (`JarvisComposerBar`), the same component with the same lights: plus on the left,
+    /// dictation and the voice or send ring on the right. Sending moves to Chat. A minimised call takes its place.
     private var composer: some View {
         VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             if dictationFailed {
@@ -642,6 +649,10 @@ struct JarvisTodayScreen: View {
                 rimState: dictation.isListening ? .listening : (canSend ? .typing : .idle),
                 isRimAnimated: !fixtureMode,
                 waveformLevels: dictation.isListening ? dictation.levels : nil,
+                voice: voiceModel,
+                announcesVoiceStatus: sheet == nil,
+                onRestoreVoice: onRestoreVoice,
+                sends: sendCount,
                 onSubmit: sendDraft,
                 header: { EmptyView() },
                 leading: {
@@ -665,29 +676,15 @@ struct JarvisTodayScreen: View {
                         isDisabled: fixtureMode || dictation.isTranscribing,
                         action: toggleDictation
                     )
-                    if canSend {
-                        JarvisComposerIconButton(
-                            title: chatCopy(.sendMessage),
-                            systemImage: "paperplane.fill",
-                            identifier: "today.send",
-                            isPrimary: true,
-                            action: {
-                                dictation.stop()
-                                sendDraft()
-                            }
-                        )
-                    } else {
-                        JarvisComposerIconButton(
-                            title: chatCopy(.voiceMode),
-                            systemImage: "waveform",
-                            identifier: "today.voice",
-                            isPrimary: true,
-                            action: {
-                                dictation.stop()
-                                onVoice()
-                            }
-                        )
-                    }
+                    JarvisComposerTrailingButton(
+                        slot: canSend ? .send : .voice,
+                        title: chatCopy(canSend ? .sendMessage : .voiceMode),
+                        identifier: canSend ? "today.send" : "today.voice",
+                        action: {
+                            dictation.stop()
+                            if canSend { sendDraft() } else { onVoice() }
+                        }
+                    )
                 }
             )
         }
