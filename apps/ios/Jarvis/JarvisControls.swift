@@ -98,8 +98,8 @@ extension View {
     }
 }
 
-/// The dock surface (`.jv-dock`): surface-raised mixed with the page by Glass, line-strong (accent-tinted in focus),
-/// radius card and the float shadow.
+/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass,
+/// line-strong (accent-tinted in focus), radius card and the float shadow.
 struct JarvisDockSurface: ViewModifier {
     var isFocused = false
     @Environment(\.jarvisDesign) private var design
@@ -110,7 +110,8 @@ struct JarvisDockSurface: ViewModifier {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
         content.background {
-            shape.fill(palette.surfaceRaised.opacity(1 - design.glass * 0.58))
+            shape.fill(.ultraThinMaterial)
+                .overlay { shape.fill(palette.surfaceRaised.opacity(1 - design.glass * 0.58)) }
                 .overlay {
                     shape.strokeBorder(isFocused ? palette.accent.opacity(0.4) : palette.lineStrong,
                                        lineWidth: JarvisControlMetrics.hairline)
