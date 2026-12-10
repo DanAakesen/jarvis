@@ -81,7 +81,7 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [.core], sessionType: .other), .strength)
         XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [.core, .cardio], sessionType: .other), .strength)
         XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [.cardio], sessionType: .other), .cardio)
-        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [], sessionType: .legsCore), .legsCore)
+        XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [], sessionType: .legsCore), .legs)
         XCTAssertEqual(JarvisGymSessionType.derived(muscleGroups: [], sessionType: .other), .other)
     }
 
