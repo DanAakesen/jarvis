@@ -198,10 +198,16 @@ final class HeldLinkTests: XCTestCase {
         )
     }
 
-    // A tap that arrives while the passcode button is already showing belongs to no attempt.
+    // A tap that arrives while the passcode button is already showing belongs to no attempt, and takes a held one with it.
     func testTapAtThePasscodeScreenIsDropped() {
         var held = JarvisHeldLink<JarvisGateItem>()
         XCTAssertEqual(held.receive(proactive, access: .passcode, now: now), .dropped(proactive))
+        XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
+
+        _ = held.receive(reply, access: .authenticating, now: now)
+        held.fellBackToPasscode()
+        XCTAssertEqual(held.receive(proactive, access: .passcode, now: now), .dropped(proactive))
+        XCTAssertNil(held.link)
         XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
     }
 }

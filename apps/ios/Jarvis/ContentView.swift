@@ -630,6 +630,9 @@ struct ContentView: View {
                 openingProactiveItemID = nil
                 proactiveOpenError = nil
                 navigate(to: .chat)
+                // A tapped finding counts as seen once the gate has released it and Chat has its context. A failure
+                // here is silent and never blocks Chat.
+                _ = try? await proactiveClient.apply(.seen, to: id)
             } catch {
                 guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
                 openingProactiveItemID = nil

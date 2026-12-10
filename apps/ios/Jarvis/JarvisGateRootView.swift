@@ -180,7 +180,8 @@ private final class JarvisGateModel: ObservableObject {
 
     /// How far a widget, control or activity link is from opening.
     var linkAccess: JarvisLinkAccess {
-        switch presentation {
+        if isSigningOut { return .signedOut }
+        return switch presentation {
         case .signIn, .lock(.signedOut): .signedOut
         case .loading, .lock(.waiting): .authenticating
         case .lock(.passcode): .passcode
@@ -196,16 +197,16 @@ private final class JarvisGateModel: ObservableObject {
         apply(heldLink.receive(.link(url), access: linkAccess, now: Date()))
     }
 
-    func receive(_ target: JarvisNotificationTarget) {
-        apply(heldLink.receive(.notification(target), access: linkAccess, now: Date()))
+    func receive(_ target: JarvisNotificationTarget, at receivedAt: Date = Date()) {
+        apply(heldLink.receive(.notification(target), access: linkAccess, now: receivedAt))
     }
 
     /// Hands taps that arrived before this model existed (a cold start from a notification) to the gate, then every
-    /// later tap. The coordinator keeps nothing once it has passed a tap on.
+    /// later tap. It attaches in `init()`, before any unlock, and the minute a held item may wait counts from the tap.
     private func receiveNotificationTaps() {
         JarvisNotificationTarget.discardLegacyStoredTargets()
-        JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] target in
-            self?.receive(target)
+        JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] target, receivedAt in
+            self?.receive(target, at: receivedAt)
         }
     }
 
@@ -289,10 +290,10 @@ private final class JarvisGateModel: ObservableObject {
             provider = nil
             client = nil
         }
+        receiveNotificationTaps()
     }
 
     func load() async {
-        receiveNotificationTaps()
         guard case .loading = presentation else { return }
 #if targetEnvironment(simulator)
         // Simulator captures only: show a gate state without signing in.
@@ -472,6 +473,8 @@ private final class JarvisGateModel: ObservableObject {
     func signOut() async {
         guard !Self.isNavigationFixture, !isSigningOut else { return }
         isSigningOut = true
+        openedNotification = nil
+        linkAccessMayHaveChanged()
         JarvisComposition.setAccountAccessSuspended(true)
         defer { isSigningOut = false }
         presentation = .loading
