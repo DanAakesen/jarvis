@@ -37,7 +37,7 @@ struct ContentView: View {
     private let healthScreenshotState: String?
     private let activityScreenshotState: String?
     private let sessionEpoch: Int
-    private let openedLink: JarvisOpenedLink?
+    private let openedURL: JarvisOpenedURL?
     @State private var appliedSessionEpoch: Int
 
     private var language: JarvisAppLanguage {
@@ -49,10 +49,10 @@ struct ContentView: View {
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
         onColdStartData: (@MainActor () -> Void)? = nil,
-        openedLink: JarvisOpenedLink? = nil
+        openedURL: JarvisOpenedURL? = nil
     ) {
         self.sessionEpoch = sessionEpoch
-        self.openedLink = openedLink
+        self.openedURL = openedURL
         self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
         let arguments = ProcessInfo.processInfo.arguments
@@ -200,28 +200,30 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
+        .onAppear {
+            openProactiveNotificationIfNeeded()
+            openReplyNotificationIfNeeded()
+        }
         .task {
             guard let onColdStartData else { return }
             if !fixtureMode { await todayModel.refresh(force: true) }
             await onColdStartData()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
+            openProactiveNotificationIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
+            openReplyNotificationIfNeeded()
+        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
-        .onChange(of: openedLink) { _, opened in
-            // The gate passes widget, activity and notification links on only once the app is unlocked.
-            switch opened?.link {
-            case .url(let url):
-                guard let destination = JarvisWidgetLink.destination(for: url) else { return }
-                // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
-                if destination == .notes { notesSelectedTab = .tasks }
-                navigate(to: destination)
-            case .pendingNotification:
-                openProactiveNotificationIfNeeded()
-                openReplyNotificationIfNeeded()
-            case nil:
-                break
-            }
+        .onChange(of: openedURL) { _, opened in
+            // The gate passes a widget, control or activity link on only once the app is unlocked.
+            guard let url = opened?.url, let destination = JarvisWidgetLink.destination(for: url) else { return }
+            // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
+            if destination == .notes { notesSelectedTab = .tasks }
+            navigate(to: destination)
         }
     }
 
@@ -277,6 +279,8 @@ struct ContentView: View {
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
+                        openProactiveNotificationIfNeeded()
+                        openReplyNotificationIfNeeded()
                         if navigation.currentDestination == .voice {
                             workspaceRuntime.beginVoiceVisuals()
                             await voiceModel.start()

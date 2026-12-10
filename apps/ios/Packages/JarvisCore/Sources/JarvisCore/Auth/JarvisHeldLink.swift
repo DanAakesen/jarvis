@@ -21,7 +21,7 @@ public enum JarvisHeldLinkOutcome<Link: Equatable & Sendable>: Equatable, Sendab
     case dropped(Link)
 }
 
-/// Holds at most one widget, activity or notification link while the gate is closed. A held link belongs to the one
+/// Holds at most one widget, control or Live Activity link while the gate is closed. A held link belongs to the one
 /// unlock attempt that is in progress or starts right after the tap. Everything else discards it: a link that arrives
 /// while signed out or after a refused unlock, any failed or cancelled authentication (also a repeat of the same
 /// state), the app going to the background, and a short lifetime as a backstop.

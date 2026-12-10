@@ -21,30 +21,11 @@ private enum JarvisGateRootMetrics {
     static let openingReducedFadeDuration: Double = 0.15
 }
 
-/// What the gate holds while the app is locked: a widget or activity link, or "open the notification that was tapped"
-/// (its payload stays in the pending notification storage).
-enum JarvisGatedLink: Equatable, Sendable {
-    case url(URL)
-    case pendingNotification
-}
-
-/// A link that has passed the gate. Each one is distinct, so the same link twice still opens twice.
-struct JarvisOpenedLink: Equatable {
+/// A widget, control or Live Activity link that has passed the gate. Each one is distinct, so the same link twice
+/// still opens twice.
+struct JarvisOpenedURL: Equatable {
     let id = UUID()
-    let link: JarvisGatedLink
-}
-
-/// Notification opens leave their target in storage until the app is unlocked; a dropped open must not stay there.
-enum JarvisPendingNotification {
-    static var exists: Bool {
-        UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) != nil
-            || JarvisReplyNotificationTarget.pending() != nil
-    }
-
-    static func clear() {
-        UserDefaults.standard.removeObject(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey)
-        JarvisReplyNotificationTarget.pending()?.clear()
-    }
+    let url: URL
 }
 
 private enum JarvisLockState: Equatable {
@@ -145,9 +126,9 @@ private final class JarvisGateModel: ObservableObject {
         didSet { linkAccessMayHaveChanged() }
     }
     /// The link the gate has let through; ContentView opens it.
-    @Published private(set) var openedLink: JarvisOpenedLink?
+    @Published private(set) var openedLink: JarvisOpenedURL?
 
-    private var heldLink = JarvisHeldLink<JarvisGatedLink>()
+    private var heldLink = JarvisHeldLink<URL>()
     private var heldLinkExpiry: Task<Void, Never>?
     private let policy = JarvisGatePolicy()
     private let tokenStore: KeychainTokenStore?
@@ -189,7 +170,7 @@ private final class JarvisGateModel: ObservableObject {
         presentation != .unlocked || isPrivacyCoverVisible
     }
 
-    /// How far a widget, activity or notification link is from opening.
+    /// How far a widget, control or activity link is from opening.
     var linkAccess: JarvisLinkAccess {
         switch presentation {
         case .signIn, .lock(.signedOut): .signedOut
@@ -200,9 +181,9 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     /// A link opens nothing until the gate is open: no screen under the overlay may start work (a Keychain read, the
-    /// microphone, a conversation) before Face ID has passed. The decision itself lives in `JarvisHeldLink`.
-    func receive(_ link: JarvisGatedLink) {
-        apply(heldLink.receive(link, access: linkAccess, now: Date()))
+    /// microphone) before Face ID has passed. The decision itself lives in `JarvisHeldLink`.
+    func receive(_ url: URL) {
+        apply(heldLink.receive(url, access: linkAccess, now: Date()))
     }
 
     private func linkAccessMayHaveChanged() {
@@ -213,23 +194,22 @@ private final class JarvisGateModel: ObservableObject {
         apply(heldLink.authenticationFailed())
     }
 
-    private func apply(_ outcome: JarvisHeldLinkOutcome<JarvisGatedLink>) {
+    private func apply(_ outcome: JarvisHeldLinkOutcome<URL>) {
         switch outcome {
         case .nothing:
             break
         case .held:
             heldLinkExpiry?.cancel()
             heldLinkExpiry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(JarvisHeldLink<JarvisGatedLink>.lifetime + 1))
+                try? await Task.sleep(for: .seconds(JarvisHeldLink<URL>.lifetime + 1))
                 guard !Task.isCancelled, let self else { return }
                 self.apply(self.heldLink.expire(now: Date()))
             }
-        case .open(let link):
+        case .open(let url):
             heldLinkExpiry?.cancel()
-            openedLink = JarvisOpenedLink(link: link)
-        case .dropped(let link):
+            openedLink = JarvisOpenedURL(url: url)
+        case .dropped:
             heldLinkExpiry?.cancel()
-            if link == .pendingNotification { JarvisPendingNotification.clear() }
         }
     }
 
@@ -332,6 +312,7 @@ private final class JarvisGateModel: ObservableObject {
             case .unlocked:
                 if let client { JarvisWidgetSnapshotPublisher.shared.configure(client: client) }
                 presentation = .unlocked
+                isPrivacyCoverVisible = false
                 await prepareApprovalNotifications()
                 await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
             }
@@ -628,7 +609,7 @@ struct JarvisGateRootView: View {
                     ContentView(
                         sessionEpoch: model.contentEpoch,
                         onColdStartData: coldStartCallback,
-                        openedLink: model.openedLink
+                        openedURL: model.openedLink
                     )
                 }
             }
@@ -648,8 +629,6 @@ struct JarvisGateRootView: View {
         .preferredColorScheme(storedTheme == "light" ? .light : storedTheme == "dark" ? .dark : nil)
         .task {
             model.refreshOverlay()
-            // A notification that launched the app left its target in storage before this view existed.
-            if JarvisPendingNotification.exists { model.receive(.pendingNotification) }
             await model.load()
             model.refreshOverlay()
         }
@@ -661,13 +640,7 @@ struct JarvisGateRootView: View {
             model.refreshOverlay()
         }
         .onOpenURL { url in
-            model.receive(.url(url))
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
-            model.receive(.pendingNotification)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
-            model.receive(.pendingNotification)
+            model.receive(url)
         }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)
