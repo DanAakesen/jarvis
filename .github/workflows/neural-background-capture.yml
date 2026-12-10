@@ -217,11 +217,37 @@ jobs:
           for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
           pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null; kill -KILL "$RECORDING" 2>/dev/null || true
           wait "$RECORDING" 2>/dev/null || true
-          # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
+      # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
+      # Its own step: the voice recording above kills simctl by pattern and ends the step before anything after it runs.
+      - name: Capture Notes on iPhone
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/neural"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || echo "::warning::launch $* failed"
+          }
           NOTES=(--ui-test-navigation --screenshot-screen=notes --screenshot-notes-fixture)
           for appearance in dark light; do
             xcrun simctl ui "$PHONE_ID" appearance "$appearance"
-            run "${NOTES[@]}" --screenshot-notes-pinned; sleep 12; shot "notes-list-$appearance"
+            run "${NOTES[@]}" --screenshot-notes-pinned; sleep 20; shot "notes-list-$appearance"
             for state in open empty offline failed; do
               run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 12; shot "notes-$state-$appearance"
             done
@@ -229,10 +255,9 @@ jobs:
               run "${NOTES[@]}" --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
             done
           done
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          # --- End of Notes on iPhone. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
+      # --- End of Notes on iPhone. ---
       - name: Upload captures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
