@@ -60,6 +60,9 @@ struct WatchHomeView: View {
         }
         .task(id: connection.reachable) { await refresh() }
         .task(id: connection.reachable) { await refreshWorkouts() }
+        .onChange(of: connection.dashboardError) { _, error in
+            if error == WatchFailure.signInRequired.message { workoutRows = nil; workoutFailed = false }
+        }
         .refreshable { await refresh() }
     }
 
@@ -273,14 +276,14 @@ struct WatchHomeView: View {
         if let forced = Self.forcedState { return forced }
         #endif
         guard connection.dashboard == nil else { return nil }
+        if let error = connection.dashboardError, error == WatchFailure.signInRequired.message {
+            return WatchStateView.signedOut(retry: retry)
+        }
         if !connection.reachable {
             if connection.connecting { return WatchStateView.loading("Connecting to iPhone") }
             return WatchStateView.offline(retry: retry)
         }
-        if let error = connection.dashboardError {
-            if error == WatchFailure.signInRequired.message { return WatchStateView.signedOut(retry: retry) }
-            return WatchStateView.failed(error, retry: retry)
-        }
+        if let error = connection.dashboardError { return WatchStateView.failed(error, retry: retry) }
         return WatchStateView.loading("Loading today")
     }
 

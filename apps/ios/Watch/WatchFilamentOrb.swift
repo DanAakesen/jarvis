@@ -6,11 +6,14 @@ import SwiftUI
 /// `JarvisOrbActivity(watchVoiceStatus:isMuted:)`. The lattice `WatchOrb` stays for the widgets.
 struct WatchFilamentOrb: View {
     let activity: JarvisOrbActivity
+    /// The microphone is muted. The design does not make that an orb state: the orb keeps its state and stops
+    /// following the voice, which the filament orb does while listening.
+    var isMicMuted = false
     let size: CGFloat
     var isPaused = false
 
     var body: some View {
-        JarvisFilamentOrb(state: Self.state(for: activity), isMicMuted: activity == .muted,
+        JarvisFilamentOrb(state: Self.state(for: activity), isMicMuted: isMicMuted || activity == .muted,
                           colors: WatchColor.orb, isPaused: isPaused,
                           maximumFramesPerSecond: WatchDesignMetrics.orbFramesPerSecond)
             .frame(width: size, height: size)
@@ -18,9 +21,9 @@ struct WatchFilamentOrb: View {
 
     static func state(for activity: JarvisOrbActivity) -> JarvisFilamentOrbState {
         switch activity {
-        case .idle, .calm, .muted: .idle
+        case .idle, .calm: .idle
+        case .muted, .listening: .listening
         case .signingIn: .connecting
-        case .listening: .listening
         case .thinking: .thinking
         case .tool: .acting
         case .speaking: .speaking

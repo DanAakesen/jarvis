@@ -34,7 +34,7 @@ struct WatchChatView: View {
     }
     private var expanded: Bool { !reading || reopened || composerBusy }
     private var composerDisabled: Bool {
-        model.busy || model.startingVoice || model.voiceID != nil || model.dictationState != .idle
+        model.busy || model.startingVoice || model.voiceID != nil || model.dictationState != .idle || model.isSignedOut
     }
     private var hasDraft: Bool { !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var bubbleMaxWidth: CGFloat {
@@ -182,8 +182,8 @@ struct WatchChatView: View {
                     .background(WatchColor.accentSoft, in: bubbleShape)
                     .frame(maxWidth: bubbleMaxWidth, alignment: .trailing)
                     .accessibilityLabel("You: \(message.text)")
-                if message.id == model.unsentMessageID {
-                    WatchNotSentMark { Task { await model.retryUnsent() } }
+                if model.isUnsent(message.id) {
+                    WatchNotSentMark { Task { await model.retryUnsent(message.id) } }
                 }
             } else {
                 Text(message.text)
@@ -221,18 +221,16 @@ struct WatchChatView: View {
 
     @ViewBuilder
     private var liveEmptyState: some View {
-        if !connection.reachable {
+        if model.isSignedOut {
+            WatchStateView.signedOut(retry: { Task { await loadHistory() } })
+        } else if !connection.reachable {
             if connection.connecting {
                 WatchStateView.loading("Connecting to iPhone")
             } else {
                 WatchStateView.offline(retry: { Task { await loadHistory() } }, dictate: dictate)
             }
         } else if let error = model.historyError {
-            if error == WatchFailure.signInRequired.message {
-                WatchStateView.signedOut(retry: { Task { await loadHistory() } })
-            } else {
-                WatchStateView.failed(error, retry: { Task { await loadHistory() } })
-            }
+            WatchStateView.failed(error, retry: { Task { await loadHistory() } })
         } else if loadingHistory {
             WatchStateView.loading("Loading chat")
         } else {

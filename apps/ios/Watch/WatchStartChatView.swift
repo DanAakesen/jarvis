@@ -13,25 +13,10 @@ struct WatchStartChatView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
-                if let last = model.messages.last {
-                    Button(action: write) {
-                        WatchRow {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Last chat").watchType(.label).foregroundStyle(WatchColor.accentInk)
-                                Text(last.text).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(2)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Continue last chat")
-                    .accessibilityIdentifier("watch.startChat.last")
-                }
-                WatchPill(title: "Talk", icon: .waveform, kind: .go, identifier: "watch.startChat.talk", action: talk)
-                WatchPill(title: "Dictate", icon: .micFill, identifier: "watch.startChat.dictate", action: dictate)
-                WatchPill(title: "Write", icon: .pencil, identifier: "watch.startChat.write", action: write)
-                if !connection.reachable {
-                    Text("iPhone not reachable. Talk and Write need a connection.")
-                        .watchType(.small).foregroundStyle(WatchColor.inkMuted)
+                if model.isSignedOut {
+                    WatchStateView.signedOut(retry: { Task { await connection.refresh() } })
+                } else {
+                    options
                 }
             }
             .padding(.horizontal, CGFloat(WatchDesignMetrics.pagePadding))
@@ -40,5 +25,29 @@ struct WatchStartChatView: View {
         .background(WatchColor.ground)
         .navigationTitle("Start a chat")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private var options: some View {
+        if let last = model.messages.last {
+            Button(action: write) {
+                WatchRow {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Last chat").watchType(.label).foregroundStyle(WatchColor.accentInk)
+                        Text(last.text).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Continue last chat")
+            .accessibilityIdentifier("watch.startChat.last")
+        }
+        WatchPill(title: "Talk", icon: .waveform, kind: .go, identifier: "watch.startChat.talk", action: talk)
+        WatchPill(title: "Dictate", icon: .micFill, identifier: "watch.startChat.dictate", action: dictate)
+        WatchPill(title: "Write", icon: .pencil, identifier: "watch.startChat.write", action: write)
+        if !connection.reachable {
+            Text("iPhone not reachable. Talk and Write need a connection.")
+                .watchType(.small).foregroundStyle(WatchColor.inkMuted)
+        }
     }
 }

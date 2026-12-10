@@ -303,14 +303,15 @@ struct WatchNotSentMark: View {
 
     var body: some View {
         HStack(spacing: WatchDesignMetrics.gap) {
-            JarvisIcon(.exclamationmarkTriangleFill).font(WatchFonts.icon(small: true))
+            JarvisIcon(.exclamationmarkTriangleFill).font(WatchFonts.icon(small: true)).accessibilityHidden(true)
             Text("Not sent").watchType(.label)
             if let retry {
                 Button("Retry", action: retry).buttonStyle(.plain).watchType(.label).underline()
             }
         }
         .foregroundStyle(WatchColor.critical)
-        .accessibilityElement(children: .combine)
+        // Contain, not combine: a combined element would hide the Retry button from VoiceOver.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("watch.chat.notSent")
     }
 }

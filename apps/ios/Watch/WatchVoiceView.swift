@@ -10,23 +10,25 @@ struct WatchVoiceView: View {
     private var recovery: String? {
         model.voiceRecoveryStatus ?? (model.voiceState == "Reconnecting" ? "Network connection lost. Reconnecting…" : nil)
     }
+    /// Muting is not an orb state: the orb keeps the state it is in and only stops following the microphone.
     private var activity: JarvisOrbActivity {
-        JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: model.muted)
+        JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: false)
     }
     private var label: String {
         recovery ?? (model.muted ? "Muted" : (model.voiceState.isEmpty ? "Connecting" : model.voiceState))
     }
     private var isSpeaking: Bool { activity == .speaking }
+    /// Only Jarvis's own message: before the first reply arrives the last message is the user's prompt.
     private var reply: String? {
-        guard let text = model.messages.last?.text, !text.isEmpty else { return nil }
-        return text
+        guard let last = model.messages.last, !last.user, !last.text.isEmpty else { return nil }
+        return last.text
     }
     private var muteTitle: String { model.muted ? "Unmute" : "Mute" }
     private var muteIcon: JarvisIconName { model.muted ? .micSlashFill : .micFill }
 
     var body: some View {
         VStack(spacing: WatchDesignMetrics.gap) {
-            WatchFilamentOrb(activity: activity,
+            WatchFilamentOrb(activity: activity, isMicMuted: model.muted,
                              size: isSpeaking ? WatchDesignMetrics.voiceOrbSpeaking : WatchDesignMetrics.voiceOrb)
             Text(label)
                 .watchType(.state)

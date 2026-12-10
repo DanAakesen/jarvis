@@ -28,9 +28,17 @@ final class WatchModel: ObservableObject {
     @Published var error: String?
     @Published private(set) var audioFailure: AudioFailure?
     @Published private(set) var historyError: String?
-    /// The user message the iPhone did not take. It stays in the conversation, marked "Not sent", until the next send
-    /// or a history refresh replaces the conversation.
-    @Published private(set) var unsentMessageID: String?
+    /// The user messages the iPhone did not take. Each stays in the conversation, marked "Not sent", with the request
+    /// that failed so Retry sends that same request. A new message does not remove the mark; a history refresh, which
+    /// replaces the conversation, or signing out does.
+    @Published private(set) var unsentTurns: [WatchUnsentTurn] = []
+    func isUnsent(_ messageID: String) -> Bool { unsentTurns.contains { $0.messageID == messageID } }
+    private var signOutEpoch = UUID()
+    /// The iPhone has no signed-in account. The Watch drops the chat it held and shows the signed-out state on every screen.
+    var isSignedOut: Bool {
+        let message = WatchFailure.signInRequired.message
+        return connection.dashboardError == message || (historyError == message && connection.dashboard == nil)
+    }
     @Published private(set) var replyTargetMessageID: String?
     @Published var voiceID: UUID?
     @Published var voiceState = ""
@@ -108,7 +116,7 @@ final class WatchModel: ObservableObject {
                 case "notsent":
                     let unsent = Message(role: .dan, text: "Remind me to call the dentist.")
                     messages = [.init(role: .jarvis, text: "Hello, how can I help?"), unsent]
-                    unsentMessageID = unsent.id
+                    unsentTurns = [.init(messageID: unsent.id, request: .init(action: .sendTurn, text: unsent.text))]
                 default:
                     break
                 }
@@ -130,11 +138,22 @@ final class WatchModel: ObservableObject {
         connection.onEvent = { [weak self] in self?.receive($0) }
         connection.onSignOut = { [weak self] in
             guard let self else { return }
+            self.signOutEpoch = UUID()
             self.replyRoute.clear()
             self.replyTargetMessageID = nil
             JarvisReplyNotificationTarget.pending()?.clear()
             JarvisReplyNotificationTarget.active()?.clearActive()
             if self.dictationState != .idle { self.failDictation(WatchFailure.signInRequired) }
+            // The conversation belongs to the account that signed out: drop it, the draft and every mark with it.
+            self.historyRequest = UUID()
+            self.messages = []
+            self.composer = WatchComposer()
+            self.unsentTurns = []
+            self.error = nil
+            self.audioFailure = nil
+            self.historyError = WatchFailure.signInRequired.message
+            self.busy = false; self.turn = nil; self.replyID = nil
+            if self.voiceID != nil { Task { await self.endVoice() } }
         }
         connection.onDisconnect = { [weak self] in
             guard let self else { return }
@@ -224,7 +243,7 @@ final class WatchModel: ObservableObject {
             }
             guard replyRoute.isCurrent(target) else { return false }
             messages = decoded.map { Message(id: $0.id, role: $0.role, text: $0.text) }
-            unsentMessageID = nil
+            unsentTurns = []
             guard decoded.contains(where: { $0.id == target.messageID }) else {
                 historyError = "This exact reply is no longer available. Open Jarvis on your iPhone."
                 return false
@@ -245,7 +264,7 @@ final class WatchModel: ObservableObject {
             let history: [WatchHistoryMessage] = try await connection.load(.history)
             guard read == historyRequest, !busy, voiceID == nil else { return false }
             messages = history.map { Message(id: $0.id, role: $0.role, text: $0.text) }
-            unsentMessageID = nil
+            unsentTurns = []
             return true
         } catch {
             guard read == historyRequest, !busy, voiceID == nil else { return false }
@@ -264,39 +283,56 @@ final class WatchModel: ObservableObject {
     }
 
     func send() async {
-        guard !busy, !startingVoice, voiceID == nil, dictationState == .idle, let text = composer.beginSend() else { return }
+        guard canStartTurn, let text = composer.beginSend() else { return }
+        // Sending the same words again is the retry of that message: same request id, same bubble.
+        let earlier = unsentTurns.first { $0.text == text }
+        await deliver(earlier?.request ?? WatchRequest(action: .sendTurn, text: text), text: text,
+                      replacing: earlier?.messageID, fromDraft: true)
+    }
+
+    /// Sends exactly the message marked "Not sent" again, with its original request id, whatever the draft says. The
+    /// bubble moves to the end of the conversation, because it is being sent now.
+    func retryUnsent(_ messageID: String) async {
+        guard canStartTurn, let unsent = unsentTurns.first(where: { $0.messageID == messageID }),
+              composer.beginResend() else { return }
+        await deliver(unsent.request, text: unsent.text, replacing: messageID, fromDraft: false)
+    }
+
+    private var canStartTurn: Bool { !busy && !startingVoice && voiceID == nil && dictationState == .idle }
+
+    private func deliver(_ request: WatchRequest, text: String, replacing earlierID: String?, fromDraft: Bool) async {
         leaveReplyDeepLink()
         historyRequest = UUID(); historyError = nil
-        let request = WatchRequest(action: .sendTurn, text: text)
-        busy = true; error = nil; turn = request.id; unsentMessageID = nil
+        let epoch = signOutEpoch
+        busy = true; error = nil; turn = request.id
+        if let earlierID {
+            messages.removeAll { $0.id == earlierID }
+            unsentTurns.removeAll { $0.messageID == earlierID }
+        }
         let responseID = UUID().uuidString; replyID = responseID
         let sent = Message(role: .dan, text: text)
         messages.append(sent)
         messages.append(.init(id: responseID, role: .jarvis, text: "Working…"))
+        func finish(success: Bool) {
+            if fromDraft { composer.finishSend(success: success) } else { composer.finishResend(text: text, success: success) }
+        }
         do {
             _ = try await connection.request(request)
-            composer.finishSend(success: true)
+            guard epoch == signOutEpoch else { return }
+            finish(success: true)
             audioFailure = nil
         } catch {
-            busy = false; turn = nil; composer.finishSend(success: false)
+            // Signing out already dropped the conversation; a send that fails because of it leaves nothing behind.
+            guard epoch == signOutEpoch else { return }
+            busy = false; turn = nil; finish(success: false)
             messages.removeAll { $0.id == responseID }
-            unsentMessageID = sent.id
+            unsentTurns.append(.init(messageID: sent.id, request: request))
             show(error)
             Task { await routePendingReplyIfPossible() }
         }
     }
-
-    /// Sends the draft again after a failed send, replacing the message marked "Not sent".
-    func retryUnsent() async {
-        guard let id = unsentMessageID, !busy, let index = messages.firstIndex(where: { $0.id == id }) else { return }
-        let text = messages[index].text
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = text }
-        messages.remove(at: index)
-        unsentMessageID = nil
-        await send()
-    }
     func startVoice() async {
-        guard !startingVoice, !endingVoice, !busy, dictationState == .idle else { return }
+        guard !startingVoice, !endingVoice, !busy, dictationState == .idle, !isSignedOut else { return }
         historyRequest = UUID(); historyError = nil
         let token = UUID(); voiceStartToken = token
         startingVoice = true; error = nil; audioFailure = nil
