@@ -68,7 +68,7 @@ jobs:
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
       - name: Capture the design foundation
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: |
           set -uo pipefail
           PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
@@ -120,6 +120,28 @@ jobs:
               run --component-gallery --gallery-page=controls --design-theme="$theme"; sleep 3; shot "theme-$theme-$mode"
             done
           done
+          # --- Calendar (ScreenPhoneCalendar*, DayTimeline, ScreenPhoneStates): made-up fixture calendars, dark and light ---
+          CAL=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-fixture)
+          for mode in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$mode"
+            run "${CAL[@]}"; sleep 10
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda; sleep 6; shot "calendar-agenda-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=week; sleep 6; shot "calendar-week-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=month; sleep 6; shot "calendar-month-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-open="Design review"; sleep 6; shot "calendar-edit-agenda-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=week --screenshot-calendar-open="Design review"; sleep 6; shot "calendar-edit-week-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=month --screenshot-calendar-open="Design review"; sleep 6; shot "calendar-edit-month-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-open="Gym session" --screenshot-calendar-series-editor; sleep 7; shot "calendar-edit-series-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-open="Company update"; sleep 6; shot "calendar-edit-readonly-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-new; sleep 6; shot "calendar-new-$mode"
+            run "${CAL[@]}" --screenshot-calendar-sheet=calendars; sleep 6; shot "calendar-calendars-$mode"
+            run "${CAL[@]}" --screenshot-calendar-sheet=accounts; sleep 6; shot "calendar-accounts-$mode"
+            run "${CAL[@]}" --screenshot-calendar-search=Gym; sleep 6; shot "calendar-search-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-state=offline; sleep 6; shot "calendar-offline-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-state=failed; sleep 6; shot "calendar-failed-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-state=empty; sleep 6; shot "calendar-empty-$mode"
+          done
+          # --- end of the Calendar block ---
           xcrun simctl ui "$PHONE_ID" appearance dark
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
@@ -316,6 +338,11 @@ jobs:
             done
           done
           xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # Large text: the match count must stay clear of the clear button.
+          xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
+          run --graph-preview --graph-state=search
+          sleep 6; shot "graph-search-largetext-dark"
+          xcrun simctl ui "$PHONE_ID" content_size large || true
           run --graph-preview --graph-state=rest
           sleep 3
           GRAPH_SIMCTL="$(xcrun -f simctl)"
@@ -325,7 +352,83 @@ jobs:
           for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
           kill -KILL "$GRAPH_REC" 2>/dev/null || true
           # --- End of the Notes Graph. ---
+          # --- iPhone camera and live video in the new design (#2309): neutral stand-in picture, dark and light.
+          # Names start with camera-new- and video-new-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            VOICE_FIXTURE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening)
+            for camera in live shot flash denied unavailable starting; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-camera=$camera
+              sleep 4; shot "camera-new-$camera-$appearance"
+            done
+            for video in small expanded paused starting refused unavailable; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-video=$video
+              sleep 4; shot "video-new-$video-$appearance"
+            done
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-video=small --screenshot-voice-plus
+            sleep 4; shot "video-new-plus-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-photo
+            sleep 4; shot "video-new-photo-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the camera and live video block. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
+      # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
+      # Its own step: the voice recording above kills simctl by pattern and ends the step before anything after it runs.
+      - name: Capture Notes on iPhone
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/neural"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || echo "::warning::launch $* failed"
+          }
+          NOTES=(--ui-test-navigation --screenshot-screen=notes --screenshot-notes-fixture)
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run "${NOTES[@]}" --screenshot-notes-pinned; sleep 20; shot "notes-list-$appearance"
+            for state in open empty offline failed tasks tasks-search graph graph-search search; do
+              run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+            for state in note-open note-find note-insert note-attach note-link note-embed note-move note-properties note-tools; do
+              run "${NOTES[@]}" --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+          done
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          # A crash report of the app, if any, so a launch that ends on the Home Screen can be explained.
+          for report in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/Jarvis*.ips 2>/dev/null | head -3); do
+            cp "$report" "$OUT/" || true
+            python3 - "$report" <<'PY' || true
+          import json, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          body = json.loads(text.split("\n", 1)[1])
+          print("::group::crash", sys.argv[1])
+          print(json.dumps(body.get("exception")), json.dumps(body.get("termination")), body.get("asi"))
+          threads = body.get("threads", [])
+          index = body.get("faultingThread", 0)
+          images = body.get("usedImages", [])
+          for frame in (threads[index]["frames"][:25] if index < len(threads) else []):
+              image = images[frame["imageIndex"]]["name"] if frame.get("imageIndex", -1) >= 0 else "?"
+              print(image, frame.get("symbol", "?"), frame.get("sourceFile", ""), frame.get("sourceLine", ""))
+          print("::endgroup::")
+          PY
+          done
           ls -l "$OUT"
       - name: Upload captures
         if: always()

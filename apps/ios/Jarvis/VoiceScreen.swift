@@ -8,15 +8,10 @@ enum VoiceScreenMetrics {
     static let voiceVerticalSwipeDistance: CGFloat = 32
     static let voicePanelEdgeInset: CGFloat = 14
     static let panelMotion: Animation = .smooth(duration: 0.55)
-    static let voiceCameraShadowOpacity: CGFloat = 0.18
-    static let voiceCameraShadowRadius: CGFloat = 12
-    static let voiceCameraShadowYOffset: CGFloat = 6
-    /// The camera tile floats above the control row.
-    static let voiceCameraTileControlClearance: CGFloat =
-        VoiceDesign.controlBottom + VoiceDesign.controlSize + VoiceDesign.controlGap
-    static let voiceCameraTileInset: CGFloat = 18
-    static let voiceCameraTileWidth: CGFloat = 122
-    static let voiceCameraTileHeight: CGFloat = 164
+    /// The live video and the photo window grow into the window slot in 420 ms.
+    static let videoMotion: Animation = .smooth(duration: 0.42)
+    static let voiceVideoFrameInset: CGFloat = 12
+    static let voiceVideoEntranceScale: CGFloat = 0.92
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
     static let voiceMinimizeSpringDamping: CGFloat = 0.9
     static let voiceEndActionColor = Color.red
@@ -34,10 +29,8 @@ struct VoiceScreenView: View {
     let onMinimize: () -> Void
     let onEnd: () -> Void
 
-    @State private var cameraOffset: CGSize = .zero
-    @State private var cameraDragOrigin: CGSize = .zero
-    @State private var isDraggingCamera = false
-    @State private var showsCameraViewfinder = false
+    @State private var showsCameraScreen = false
+    @State private var videoExpanded = false
     @State private var screenSharePickerToken = 0
     @State private var screenShareProblem: String?
     @State private var expandedWindow = false
@@ -53,23 +46,43 @@ struct VoiceScreenView: View {
             ZStack(alignment: .top) {
                 column(layout: layout, size: size)
                 windowLayer(layout: layout, size: size, insets: insets)
+                videoWindowLayer(layout: layout)
                 controlsLayer(insets: insets)
                 if showsPlus {
                     plusLayer
                         .transition(plusTransition)
                 }
-                if !model.showsConnectionRecovery, let camera = model.camera, model.isCameraEnabled {
-                    cameraTile(camera, in: size)
+                if videoMode == .small {
+                    VoiceVideoTile(
+                        session: model.camera?.session,
+                        isPaused: model.isCameraInterrupted,
+                        canSwitch: model.canSwitchCamera,
+                        area: size,
+                        bottomClearance: controlsTopClearance(insets: insets),
+                        onExpand: { videoExpanded = true },
+                        onStop: { Task { await model.stopCamera() } },
+                        onSwitch: { model.switchCamera() }
+                    )
+                    .transition(videoTransition)
                 }
             }
             .frame(width: size.width, height: size.height)
             .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.photoIsReady)
         }
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
             showsPlus = model.screenshotOpensPlus
+            videoExpanded = model.screenshotVideoExpanded
+#if targetEnvironment(simulator) && DEBUG
+            if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--screenshot-camera=") }) {
+                showsCameraScreen = true
+            }
+#endif
             enter()
         }
+        .onDisappear { model.startsWithCamera = false }
         .task {
             if !fixtureMode, model.voiceState.canStartSession, !model.skipsAutomaticStart {
                 #if targetEnvironment(simulator)
@@ -78,6 +91,10 @@ struct VoiceScreenView: View {
                 // The panel shows what Jarvis presents during this session, never what was open before it.
                 await startVoice()
             }
+            if !fixtureMode, model.startsWithCamera {
+                model.startsWithCamera = false
+                await model.startCamera()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if !fixtureMode, phase == .active {
@@ -85,13 +102,15 @@ struct VoiceScreenView: View {
                 Task { await model.retryIfNeeded() }
             }
         }
-        .sheet(isPresented: $showsCameraViewfinder, onDismiss: { model.endPhotoSession() }) {
-            if let camera = model.camera {
-                VoicePhotoViewfinder(camera: camera) {
-                    model.capturePhotoForNextTurn()
-                    showsCameraViewfinder = false
-                }
-                .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+        .onChange(of: model.isCameraEnabled) { _, enabled in
+            if !enabled { videoExpanded = false }
+        }
+        .fullScreenCover(isPresented: $showsCameraScreen, onDismiss: { model.refreshCameraPosition() }) {
+            JarvisCameraScreen(
+                sharedCapture: model.isCameraEnabled ? model.camera : nil,
+                sharedInterrupted: model.isCameraInterrupted
+            ) { photo in
+                model.attachPhoto(photo)
             }
         }
         .background {
@@ -133,13 +152,83 @@ struct VoiceScreenView: View {
     }
 
     private var stageLayout: VoiceStageLayout {
-        .make(hasWindow: windowPresent, captionsVisible: model.isCaptionsEnabled)
+        .make(hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
+              captionsVisible: model.isCaptionsEnabled)
     }
 
-    /// The orb holds still while something covers it: an expanded window or the camera sheet. A window that
+    // MARK: Video
+
+    private var videoMode: VoiceVideoMode {
+        if model.showsConnectionRecovery { return .none }
+        if model.isCameraStarting { return .starting }
+        if model.cameraPermissionDenied { return .refused }
+        if model.cameraUnavailable { return .unavailable }
+        if model.isCameraEnabled { return videoExpanded ? .expanded : .small }
+        return .none
+    }
+
+    /// The expanded video and the starting, refused and unavailable messages stand in the window slot.
+    private var showsVideoWindow: Bool {
+        switch videoMode {
+        case .expanded, .starting, .refused, .unavailable: true
+        case .none, .small: false
+        }
+    }
+
+    /// A picture taken in the camera screen takes the window slot while nothing else needs it.
+    private var photoWindowData: Data? {
+        showsVideoWindow ? nil : model.photoForNextTurn
+    }
+
+    private var videoTransition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: VoiceScreenMetrics.voiceVideoEntranceScale).combined(with: .opacity)
+    }
+
+    @ViewBuilder
+    private func videoWindowLayer(layout: VoiceStageLayout) -> some View {
+        if showsVideoWindow || photoWindowData != nil {
+            Group {
+                switch videoMode {
+                case .expanded:
+                    VoiceVideoFrame(
+                        session: model.camera?.session,
+                        isPaused: model.isCameraInterrupted,
+                        canSwitch: model.canSwitchCamera,
+                        hasTorch: model.hasTorch,
+                        isTorchOn: model.isTorchOn,
+                        onSwitch: { model.switchCamera() },
+                        onTorch: { model.toggleTorch() },
+                        onSmaller: { videoExpanded = false },
+                        onStop: { Task { await model.stopCamera() } }
+                    )
+                case .starting, .refused, .unavailable:
+                    VoiceVideoMessageFrame(
+                        mode: videoMode,
+                        onOpenSettings: { model.openSettings() },
+                        onClose: { model.dismissCameraProblem() },
+                        onTryAgain: {
+                            model.dismissCameraProblem()
+                            Task { await model.startCamera() }
+                        }
+                    )
+                case .none, .small:
+                    if let photo = photoWindowData {
+                        VoicePhotoWindow(photo: photo, onRemove: { model.discardPhoto() })
+                    }
+                }
+            }
+            .frame(height: CGFloat(layout.windowHeight))
+            .padding(.horizontal, VoiceScreenMetrics.voiceVideoFrameInset)
+            .padding(.top, CGFloat(layout.windowTop))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .transition(videoTransition)
+        }
+    }
+
+    /// The orb holds still while something covers it: an expanded window or the camera screen. A window that
     /// dims it leaves it moving.
     private var orbIsPaused: Bool {
-        isCovered || expandedWindow || showsCameraViewfinder
+        isCovered || expandedWindow || showsCameraScreen
     }
 
     private func voice(_ key: JarvisVoiceLocalizationKey) -> String {
@@ -232,6 +321,8 @@ struct VoiceScreenView: View {
                 text: stateText,
                 detail: stateDetail,
                 sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
+                cameraNote: model.isCameraEnabled || model.isCameraStarting
+                    ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
                 tone: stateTone,
                 isWaiting: !fixtureMode && model.voiceState == .thinking
             )
@@ -398,17 +489,10 @@ struct VoiceScreenView: View {
 
     private var plusRows: [VoicePlusRow] {
         var rows: [VoicePlusRow] = []
-        if model.cameraPermissionDenied {
-            rows.append(VoicePlusRow(id: "cameraSettings", title: voice(.cameraSettings), systemImage: "gearshape") {
-                model.openSettings()
-            })
-        }
         rows.append(VoicePlusRow(
             id: "photo", title: voice(.camera), systemImage: "camera", isDisabled: model.visualInputUnavailable
         ) {
-            Task {
-                if await model.beginPhotoSession() { showsCameraViewfinder = true }
-            }
+            showsCameraScreen = true
         })
         if model.isScreenSharing {
             rows.append(VoicePlusRow(id: "share", title: voice(.stopSharing), systemImage: "stop.circle") {
@@ -436,6 +520,11 @@ struct VoiceScreenView: View {
                 if model.isCameraEnabled { await model.stopCamera() } else { await model.startCamera() }
             }
         })
+        if model.isCameraEnabled, model.canSwitchCamera {
+            rows.append(VoicePlusRow(id: "switchCamera", title: voice(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera") {
+                model.switchCamera()
+            })
+        }
         rows.append(VoicePlusRow(
             id: "speaker", title: voice(.speaker),
             systemImage: model.isOnSpeaker ? "speaker.wave.3.fill" : "speaker.wave.1",
@@ -444,71 +533,6 @@ struct VoiceScreenView: View {
             model.toggleSpeaker()
         })
         return rows
-    }
-
-    private func cameraTile(_ camera: VoiceCameraCapture, in size: CGSize) -> some View {
-        let width = VoiceScreenMetrics.voiceCameraTileWidth
-        let height = VoiceScreenMetrics.voiceCameraTileHeight
-        let origin = CGPoint(
-            x: size.width - width / 2 - VoiceScreenMetrics.voiceCameraTileInset,
-            y: size.height - VoiceScreenMetrics.voiceCameraTileControlClearance - height / 2
-        )
-        return VoiceCameraPreview(session: camera.session)
-            .frame(width: width, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface))
-            .overlay(alignment: .topTrailing) {
-                JarvisIconButton(
-                    title: JarvisVoiceLocalization.string(.stopCamera),
-                    systemImage: "xmark",
-                    identifier: "voice.camera.stop"
-                ) { Task { await model.stopCamera() } }
-                .jarvisPadding(.compact)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if model.photoIsReady {
-                    JarvisIcon(.checkmarkCircleFill)
-                        .font(.title3)
-                        .foregroundStyle(.white)
-                        .jarvisPadding(.compact)
-                        .accessibilityLabel(JarvisVoiceLocalization.string(.photoReady))
-                }
-            }
-            .shadow(
-                color: .black.opacity(VoiceScreenMetrics.voiceCameraShadowOpacity),
-                radius: VoiceScreenMetrics.voiceCameraShadowRadius,
-                y: VoiceScreenMetrics.voiceCameraShadowYOffset
-            )
-            .position(
-                x: min(max(origin.x + cameraOffset.width, width / 2), size.width - width / 2),
-                y: min(max(origin.y + cameraOffset.height, height / 2), size.height - height / 2)
-            )
-            .onTapGesture { showsCameraViewfinder = true }
-            .gesture(
-                DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance)
-                    .onChanged { value in
-                        if !isDraggingCamera {
-                            isDraggingCamera = true
-                            cameraDragOrigin = cameraOffset
-                        }
-                        let proposed = CGSize(
-                            width: cameraDragOrigin.width + value.translation.width,
-                            height: cameraDragOrigin.height + value.translation.height
-                        )
-                        cameraOffset = clampedCameraOffset(proposed, origin: origin, size: size)
-                    }
-                    .onEnded { _ in isDraggingCamera = false }
-            )
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(JarvisVoiceLocalization.string(.viewfinder))
-            .accessibilityAddTraits(.isButton)
-    }
-
-    private func clampedCameraOffset(_ offset: CGSize, origin: CGPoint, size: CGSize) -> CGSize {
-        let halfWidth = VoiceScreenMetrics.voiceCameraTileWidth / 2
-        let halfHeight = VoiceScreenMetrics.voiceCameraTileHeight / 2
-        let x = min(max(origin.x + offset.width, halfWidth), size.width - halfWidth)
-        let y = min(max(origin.y + offset.height, halfHeight), size.height - halfHeight)
-        return CGSize(width: x - origin.x, height: y - origin.y)
     }
 
     private var minimizeGesture: some Gesture {
@@ -552,39 +576,6 @@ private struct VoiceMinimizeAction: ViewModifier {
     }
 }
 
-private struct VoicePhotoViewfinder: View {
-    @Environment(\.dismiss) private var dismiss
-    let camera: VoiceCameraCapture
-    let onCapture: () -> Void
-
-    var body: some View {
-        ZStack {
-            JarvisScreenBackground()
-            VoiceCameraPreview(session: camera.session)
-                .ignoresSafeArea()
-            VStack {
-                HStack {
-                    JarvisIconButton(
-                        title: JarvisVoiceLocalization.string(.close),
-                        systemImage: "xmark",
-                        identifier: "voice.camera.close",
-                        action: { dismiss() }
-                    )
-                    Spacer()
-                }
-                Spacer()
-                JarvisShutterButton(
-                    title: JarvisVoiceLocalization.string(.takePhoto),
-                    identifier: "voice.camera.shutter",
-                    action: onCapture
-                )
-                .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
-            }
-            .jarvisPadding(.medium)
-        }
-    }
-}
-
 struct VoiceMiniBar: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.scenePhase) private var scenePhase
@@ -607,6 +598,8 @@ struct VoiceMiniBar: View {
         JarvisThemeHStack(spacing: .medium) {
             JarvisLabelledButton(
                 title: model.statusText,
+                subtitle: model.isCameraEnabled
+                    ? JarvisVoiceLocalization.string(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
                 systemImage: "waveform",
                 identifier: "voice.mini.restore",
                 isFullWidth: true,

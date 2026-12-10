@@ -71,6 +71,8 @@ struct JarvisTasksPage: View {
         }
     }
 
+    private static let newTaskAnchor = "new-task"
+
     private var today: String { list?.today ?? JarvisTaskFormat.dateString(Date()) }
 
     private var sections: [JarvisTaskSection] {
@@ -85,18 +87,27 @@ struct JarvisTasksPage: View {
         let sections = self.sections
         // The plus and the toast have their own row under the list, so no row text ever runs beneath them.
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
-                    filterRow
-                    notices
-                    if draft != nil { newTaskGroup }
-                    content(sections)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
+                        filterRow
+                        notices
+                        if draft != nil { newTaskGroup.id(Self.newTaskAnchor) }
+                        content(sections)
+                    }
+                    .padding(.horizontal, JarvisTaskMetrics.pageGutter)
+                    .environment(\.jarvisOpenSwipeRow, $openSwipe)
                 }
-                .padding(.horizontal, JarvisTaskMetrics.pageGutter)
-                .environment(\.jarvisOpenSwipeRow, $openSwipe)
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable { await onRefresh() }
+                // The keyboard takes room from the list, so the new card is brought to the top of what is left.
+                .onChange(of: composing) { _, isComposing in
+                    if isComposing, draft != nil { proxy.scrollTo(Self.newTaskAnchor, anchor: .top) }
+                }
+                .onChange(of: draft != nil) { _, hasDraft in
+                    if hasDraft { proxy.scrollTo(Self.newTaskAnchor, anchor: .top) }
+                }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .refreshable { await onRefresh() }
             if showsFloating { floating }
             if draft != nil, composing {
                 JarvisTaskKeyboardBar(

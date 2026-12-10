@@ -40,6 +40,8 @@ struct VoiceStateLine: View {
     let text: String
     var detail: String?
     var sharing: String?
+    /// "Camera on" (or "Camera paused") after a thin divider while the live video runs.
+    var cameraNote: String?
     let tone: VoiceTone
     var isWaiting = false
 
@@ -74,6 +76,17 @@ struct VoiceStateLine: View {
                 }
                 .foregroundStyle(design.palette.inkMuted)
                 .jarvisPadding(.leading, .small)
+            }
+            if let cameraNote {
+                Rectangle()
+                    .fill(design.palette.lineStrong)
+                    .frame(width: VoiceDesign.controlRingWidth, height: VoiceDesign.stateDividerHeight)
+                    .accessibilityHidden(true)
+                HStack(spacing: VoiceDesign.pagerGap) {
+                    JarvisIcon(.videoFill).foregroundStyle(design.palette.accent)
+                    Text(cameraNote)
+                }
+                .foregroundStyle(design.palette.inkMuted)
             }
         }
         .font(JarvisFont.font(size: VoiceDesign.stateFontSize))
