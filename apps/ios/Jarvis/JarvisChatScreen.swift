@@ -277,7 +277,7 @@ struct JarvisChatScreen: View {
                 leadIsTitle: false, isExpanded: true, toggleWindow: { expandedChatBlock = nil }
             ) { EmptyView() }
         }
-        .jarvisAmbientBackground(transparentNavigationBar: true, stage: JarvisNeuralStage(activity: orbActivity))
+        .jarvisAmbientBackground(transparentNavigationBar: true)
         .onAppear {
             model.warmPiIfNeeded()
         }
@@ -322,27 +322,6 @@ struct JarvisChatScreen: View {
             reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
             value: model.messages.count
         )
-    }
-
-    /// What the chat's living orb shows: Jarvis working, using a tool or writing; the microphone only while dictating.
-    private var orbActivity: JarvisOrbActivity {
-#if targetEnvironment(simulator)
-        // Simulator captures only: `--screenshot-chat-state=listening|thinking|tool|speaking` shows a state without a turn.
-        if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-chat-state=") }) {
-            switch String(argument.dropFirst("--screenshot-chat-state=".count)) {
-            case "listening": return .listening
-            case "thinking": return .thinking
-            case "tool": return .tool
-            case "speaking": return .speaking
-            default: break
-            }
-        }
-#endif
-        if dictation.isListening { return .listening }
-        if model.isReconnecting { return .reconnecting }
-        guard model.isSending else { return .calm }
-        if model.liveTools.contains(where: { $0.outcome == nil }) { return .tool }
-        return model.streamingText.isEmpty ? .thinking : .speaking
     }
 
     private func activitySheetDismissed() {
@@ -1167,8 +1146,9 @@ struct JarvisChatScreen: View {
             Task { await model.refreshActivity() }
         }
         .background {
-            RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.card, style: .continuous)
+            RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.control, style: .continuous)
                 .fill(design.palette.surface)
+                .frame(height: JarvisControlMetrics.controlHeight)
         }
         .jarvisPadding(.horizontal, .large)
     }

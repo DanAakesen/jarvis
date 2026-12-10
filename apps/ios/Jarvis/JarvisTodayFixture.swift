@@ -89,7 +89,7 @@ struct JarvisTodayFixture {
         """
         let notes = (try? JSONDecoder().decode([VaultNoteSummary].self, from: Data(noteJSON.utf8))) ?? []
         var hourly = [Int](repeating: 0, count: 24)
-        for hour in 6...14 { hourly[hour] = 500 + hour * 20 }
+        for (hour, steps) in zip(6...14, [420, 880, 1_240, 650, 310, 980, 760, 540, 520]) { hourly[hour] = steps }
         var daily: [Date: Int] = [:]
         let today = calendar.startOfDay(for: now)
         for offset in 1..<30 {

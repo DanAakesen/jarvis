@@ -40,8 +40,10 @@ enum JarvisHomeMetrics {
     static let sparkTrainingHeight: CGFloat = 14
     static let sparkWidth: CGFloat = 132
     static let sparkHours = 24
-    static let sparkGap: CGFloat = 1
-    static let sparkBaseline: CGFloat = 1
+    static let sparkGap: CGFloat = 1.5
+    static let sparkBaseline: CGFloat = 2
+    static let sparkMissing: CGFloat = 1
+    static let sparkCorner: CGFloat = 1
     static let sparkMutedOpacity = 0.7
     static let dayLabelSize: CGFloat = 11
     static let dayLabelSafety: CGFloat = 1.06
@@ -64,7 +66,8 @@ enum JarvisHomeMetrics {
     static let flightRise: CGFloat = -240
 }
 
-/// A row of small bars (`.jv-spark`): one bar per slot, the latest at full strength. A missing slot is a flat dash.
+/// A row of small bars (`.jv-spark`, bar kind): one bar per slot from zero, a 2 pt stub where the value is zero, the
+/// latest at full strength. A missing slot is a 1 pt dash.
 struct JarvisHomeSparkBars: View {
     let values: [Double?]
     var height: CGFloat = JarvisHomeMetrics.sparkHeight
@@ -77,18 +80,20 @@ struct JarvisHomeSparkBars: View {
         let top = max(values.compactMap { $0 }.max() ?? 0, 0.0001)
         let lastIndex = values.lastIndex { $0 != nil && ($0 ?? 0) > 0 }
         let slotCount = CGFloat(max(values.count, 1))
-        let barWidth = max(JarvisHomeMetrics.sparkBaseline,
+        let barWidth = max(JarvisHomeMetrics.sparkMissing,
                            (JarvisHomeMetrics.sparkWidth - JarvisHomeMetrics.sparkGap * (slotCount - 1)) / slotCount)
+        let travel = max(height - 2 * JarvisHomeMetrics.sparkBaseline, 0)
         HStack(alignment: .bottom, spacing: JarvisHomeMetrics.sparkGap) {
             ForEach(Array(values.enumerated()), id: \.offset) { index, value in
-                if let value, value > 0 {
-                    let barHeight = max(JarvisHomeMetrics.sparkBaseline, height * CGFloat(value / top))
+                if let value {
+                    let barHeight = JarvisHomeMetrics.sparkBaseline + travel * CGFloat(max(value, 0) / top)
                     Rectangle()
                         .fill(palette.data1.opacity(!highlightsLast || index == lastIndex ? 1 : JarvisHomeMetrics.sparkMutedOpacity))
                         .frame(width: barWidth, height: barHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: JarvisHomeMetrics.sparkCorner))
                 } else {
                     Rectangle().fill(palette.inkFaint)
-                        .frame(width: barWidth, height: JarvisHomeMetrics.sparkBaseline)
+                        .frame(width: barWidth, height: JarvisHomeMetrics.sparkMissing)
                 }
             }
         }
