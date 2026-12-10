@@ -7,12 +7,16 @@ struct JarvisCalendarEditorBox: View {
     let session: JarvisCalendarEditSession
     let model: JarvisCalendarModel
     var isShort = false
+    /// The tallest the box may be. The fields scroll inside it and the footer stays in view.
+    var maxHeight: CGFloat?
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var showsMore = false
     @State private var showsCalendarPicker = false
     @State private var confirmsDelete = false
+    @State private var fieldsHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
 
     private static let reminderPresets = [0, 5, 10, 30, 60, 1_440, 10_080]
     private static let weekdays: [(number: Int, letter: String, name: String)] = [
@@ -110,6 +114,38 @@ struct JarvisCalendarEditorBox: View {
 
     private var editBody: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            fieldsArea
+            JarvisDivider()
+            footer
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+        }
+    }
+
+    /// The fields. With a `maxHeight` (the Week box) they scroll inside the box when they do not fit, and the
+    /// footer stays below them.
+    @ViewBuilder private var fieldsArea: some View {
+        if let limit = fieldsLimit {
+            ScrollView {
+                fields
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fieldsHeight = $0 }
+            }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: fieldsHeight > 0 ? min(fieldsHeight, limit) : nil)
+        } else {
+            fields
+        }
+    }
+
+    private var fieldsLimit: CGFloat? {
+        maxHeight.map { cap in
+            let chrome = theme.spacing.medium * 2 + theme.spacing.xSmall * 2 + JarvisCalendarMetrics.eventRing + footerHeight
+            return max(JarvisCalendarMetrics.editorMinimumFields, cap - chrome)
+        }
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             titleField
             JarvisDivider()
             if session.isInstance { applyTo }
@@ -125,8 +161,6 @@ struct JarvisCalendarEditorBox: View {
                 JarvisTextButton(title: "Place, notes and more", identifier: "calendar.editor.more") { showsMore = true }
             }
             notices
-            JarvisDivider()
-            footer
         }
     }
 
@@ -567,15 +601,15 @@ struct JarvisCalendarEditorBox: View {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             Spacer()
-            if session.isNew || session.failure != nil || session.refusal != nil || session.invalid != nil
-                || session.scopeNotice != nil {
+            if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
+                || session.invalid != nil || session.scopeNotice != nil {
                 JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
                     model.discardEditor()
                 }
             }
             JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isBusy: session.isSaving,
                                  isCompact: true, role: .primary) {
-                Task { await model.closeEditor() }
+                Task { await model.closeEditor(confirmed: true) }
             }
         }
     }

@@ -23,10 +23,6 @@ public enum JarvisCalendarWallClock {
         calendar.dateComponents([.day, .minute], from: first, to: second)
     }
 
-    public static func negated(_ delta: DateComponents) -> DateComponents {
-        DateComponents(day: -(delta.day ?? 0), minute: -(delta.minute ?? 0))
-    }
-
     public static func shifted(_ date: Date, by delta: DateComponents, calendar: Calendar) -> Date {
         calendar.date(byAdding: delta, to: date) ?? date
     }
@@ -123,9 +119,10 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
     }
 }
 
-/// One open event. Changes to an existing event are saved a moment after they are made. A new event is created
-/// only when the owner presses Done, and "this and later" is sent only on Done. Nothing is dropped when a save
-/// fails: the draft stays and the notice offers Retry.
+/// One open event. Changes to an existing single event are saved a moment after they are made, and a pending one is
+/// flushed when the editor closes. A new event and a "this and later" change are never sent without the owner's Done:
+/// closing any other way leaves them unsent, and the model asks Save, Discard or Keep editing before it replaces
+/// them. Nothing is dropped when a save fails: the draft stays and the notice offers Retry.
 @MainActor @Observable public final class JarvisCalendarEditSession {
     public enum Phase: Sendable { case loading, ready, failed }
 
@@ -197,6 +194,13 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
 
     /// Something typed or chosen has not been sent yet.
     public var hasUnsavedChanges: Bool { !readOnly && hasChanges }
+
+    /// The draft is sent only when the owner presses Done: a new event with a title, and a "this and later" change.
+    public var needsDone: Bool {
+        guard !readOnly, !isDeleted, !isSplit, hasChanges else { return false }
+        if scope == .following { return true }
+        return isNew && !occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var draftProblem: String? {
         active.problem(calendar: repeatCalendar, repeatRule: showsRepeat ? repeatRule : nil)
@@ -355,15 +359,24 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
     // MARK: Saving
 
     /// Flushes what is pending. False means the editor should stay open: the change could not be saved, and the
-    /// notice says why.
-    public func finish() async -> Bool {
+    /// notice says why. A new event and a "this and later" change are never sent from here unless `confirmed`, which
+    /// only the owner's Done sets. Edits typed while a save was running are saved again before the editor closes.
+    public func finish(confirmed: Bool = false) async -> Bool {
         cancelPending()
         while isSaving, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(40)) }
         if isDeleted || isSplit || readOnly { return true }
         if !hasChanges { return true }
+        if needsDone, !confirmed { return false }
         if conflict != nil || phase != .ready { return false }
-        return await save()
+        for _ in 0..<Self.finishRounds {
+            guard await save() else { return false }
+            cancelPending()
+            if isSplit || !hasChanges { return true }
+        }
+        return false
     }
+
+    private static let finishRounds = 5
 
     @discardableResult
     public func save() async -> Bool { await save(announcing: true) }
@@ -395,11 +408,14 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
         let originalReminders = base?.reminders ?? JarvisCalendarReminders()
         let reminders = draft.reminders != originalReminders ? draft.reminders : nil
         let transparency = draft.busy != (base?.busy ?? true) ? (draft.busy ? "busy" : "free") : nil
+        // Place and notes follow the same rule: the calendar keeps its own copy unless the owner changed it.
+        let location = draft.location != (base?.location ?? "") ? draft.location : nil
+        let notes = draft.description != (base?.description ?? "") ? draft.description : nil
         do {
             try await source.save(
                 id: draft.id, title: draft.title, start: draft.start, end: draft.end, allDay: draft.allDay,
-                calendar: calendar, version: draft.isNew ? nil : draft.version, location: draft.location,
-                description: draft.description, recurrence: recurrence, calendarId: draft.calendarId,
+                calendar: calendar, version: draft.isNew ? nil : draft.version, location: location,
+                description: notes, recurrence: recurrence, calendarId: draft.calendarId,
                 reminders: reminders, transparency: transparency, noteLink: link,
                 following: savedScope == .following
             )

@@ -374,6 +374,10 @@ final class JarvisClientTransportTests: XCTestCase {
 
         let saving = await openSession()
         saving.update { $0.title = "Daily standup" }
+        let closedWithoutDone = await saving.finish()
+        XCTAssertFalse(closedWithoutDone)
+        let sentBeforeDone = await transport.recordedRequests().count
+        XCTAssertEqual(sentBeforeDone, 2)
         await saving.save()
         let deleting = await openSession()
         await deleting.delete()
@@ -386,23 +390,106 @@ final class JarvisClientTransportTests: XCTestCase {
         let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(patch.body)) as? [String: Any])
         XCTAssertEqual(body["scope"] as? String, "following")
         XCTAssertEqual(body["subject"] as? String, "Daily standup")
+        XCTAssertNil(body["location"])
+        XCTAssertNil(body["description"])
         let delete = requests[5]
         XCTAssertEqual(delete.url.path, "/api/calendar/events/\(occurrenceId)")
         XCTAssertEqual(delete.headers["If-Match"], "\"occ\"")
         XCTAssertEqual(delete.url.query, "scope=following")
     }
 
-    func testMovingByDaysKeepsTheClockTimeAcrossAClockChange() throws {
+    @MainActor
+    func testOnlyWhatTheOwnerChangedIsSent() async throws {
+        func event(_ etag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: [
+                "event": [
+                    "id": "e1", "subject": "Planning", "start": "2026-12-14T09:00:00.000Z",
+                    "end": "2026-12-14T10:00:00.000Z", "allDay": false, "etag": etag, "description": "Agenda",
+                ],
+                "timeZone": "UTC",
+            ])
+        }
+        let transport = FakeHTTPTransport([
+            .response(event("\"1\"")), .response(HTTPResponse(statusCode: 204)), .response(event("\"2\"")),
+            .response(HTTPResponse(statusCode: 204)), .response(event("\"3\"")),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: "e1", title: "Planning", start: start, end: start.addingTimeInterval(3_600), etag: "\"stale\""
+            )),
+            source: source, calendar: calendar, readOnly: false, calendarName: nil, onSaved: {}, onDeleted: { _ in }
+        )
+        await session.load()
+        session.update { $0.title = "Planning 2" }
+        await session.save()
+        session.update { $0.location = "Room 4" }
+        await session.save()
+
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get, .patch, .get, .patch, .get])
+        let titleOnly = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[1].body)) as? [String: Any])
+        XCTAssertEqual(titleOnly["subject"] as? String, "Planning 2")
+        XCTAssertNil(titleOnly["location"])
+        XCTAssertNil(titleOnly["description"])
+        let place = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(requests[3].body)) as? [String: Any])
+        XCTAssertEqual(place["location"] as? String, "Room 4")
+        XCTAssertNil(place["description"])
+    }
+
+    func testAMoveFromAStalePlaceIsRefusedAndUndoRestoresTheExactTimes() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
-        let first = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 10, day: 24, hour: 12)))
-        let second = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 10, day: 26, hour: 12)))
-        let delta = JarvisCalendarWallClock.delta(from: first, to: second, calendar: calendar)
-        XCTAssertEqual(delta.day, 2)
-        XCTAssertEqual(delta.minute, 0)
-        let back = JarvisCalendarWallClock.shifted(second, by: JarvisCalendarWallClock.negated(delta), calendar: calendar)
-        XCTAssertEqual(back, first)
-        XCTAssertEqual(second.timeIntervalSince(first), 2 * 86_400 + 3_600)
+        func event(_ start: String, _ end: String, _ etag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: [
+                "event": ["id": "e1", "subject": "Review", "start": start, "end": end, "allDay": false, "etag": etag],
+                "timeZone": "Europe/Copenhagen",
+            ])
+        }
+        // 26 March 2027 is winter time; the clocks go forward on Sunday the 28th.
+        let first = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 26, hour: 12)))
+        let last = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 3, day: 26, hour: 13)))
+        let originalStart = "2027-03-26T11:00:00.000Z", originalEnd = "2027-03-26T12:00:00.000Z"
+        let movedStart = "2027-03-29T10:30:00.000Z", movedEnd = "2027-03-29T11:30:00.000Z"
+        let transport = FakeHTTPTransport([
+            .response(event(originalStart, originalEnd, "\"1\"")), .response(HTTPResponse(statusCode: 204)),
+            .response(event(movedStart, movedEnd, "\"2\"")),
+            .response(event(movedStart, movedEnd, "\"2\"")), .response(HTTPResponse(statusCode: 204)),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        let delta = DateComponents(day: 3, minute: 150)
+
+        let record = try await source.move(
+            id: "e1", calendarId: nil, expectedStart: first, expectedEnd: last, by: delta, calendar: calendar
+        )
+        do {
+            _ = try await source.move(
+                id: "e1", calendarId: nil, expectedStart: first, expectedEnd: last, by: delta, calendar: calendar
+            )
+            XCTFail("A second move from the old place must be refused")
+        } catch {
+            XCTAssertEqual(error as? JarvisCalendarSourceError, .changed)
+        }
+        try await source.undo(record, calendar: calendar)
+
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get, .patch, .get, .get, .patch])
+        func sent(_ request: HTTPRequest) throws -> [String: Any] {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(request.body)) as? [String: Any])
+        }
+        let moved = try sent(requests[1])
+        XCTAssertEqual(moved["start"] as? String, "2027-03-29T10:30:00Z")
+        XCTAssertEqual(moved["end"] as? String, "2027-03-29T11:30:00Z")
+        XCTAssertNil(moved["location"])
+        XCTAssertNil(moved["description"])
+        XCTAssertEqual(requests[1].headers["If-Match"], "\"1\"")
+        let undone = try sent(requests[4])
+        XCTAssertEqual(undone["start"] as? String, "2027-03-26T11:00:00Z")
+        XCTAssertEqual(undone["end"] as? String, "2027-03-26T12:00:00Z")
+        XCTAssertEqual(requests[4].headers["If-Match"], "\"2\"")
     }
 
     func testNoteDeletionUsesExactVersionAndDoesNotRetryUnknownOutcome() async throws {

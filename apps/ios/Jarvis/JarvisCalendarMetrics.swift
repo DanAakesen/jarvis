@@ -18,8 +18,11 @@ enum JarvisCalendarMetrics {
     static let nowDot: CGFloat = 7
     static let handleSize: CGFloat = 9
     static let minimumEventHeight: CGFloat = 14
-    /// Room under the hours for the editor box when it opens for an event late in the day.
-    static let editorRoom: CGFloat = 520
+    /// The editor box is scrolled to start at least this share of the visible height below the top, so a long event
+    /// above it never leaves the box too little room.
+    static let editorLeadShare: CGFloat = 0.3
+    /// The least height the box's fields keep when the visible area is very small.
+    static let editorMinimumFields: CGFloat = 96
     static let initialHour = 7
     static let snapMinutes = 15
     static let todayWash: Double = 0.05

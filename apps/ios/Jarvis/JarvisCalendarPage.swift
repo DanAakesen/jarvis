@@ -46,6 +46,17 @@ struct JarvisCalendarPage: View {
         .onDisappear { Task { await model.closeEditor() } }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
         .confirmationDialog(
+            unsavedTitle, isPresented: unsavedBinding, titleVisibility: .visible, presenting: model.unsavedPrompt
+        ) { _ in
+            Button("Save") { model.answerUnsaved(.save) }
+            Button("Discard", role: .destructive) { model.answerUnsaved(.discard) }
+            Button("Keep editing", role: .cancel) { model.answerUnsaved(.keepEditing) }
+        } message: { prompt in
+            Text(prompt.isNew
+                 ? "This event has not been created yet."
+                 : "This change to this and later events has not been applied yet.")
+        }
+        .confirmationDialog(
             "Move a repeating event", isPresented: pendingMoveBinding, titleVisibility: .visible,
             presenting: model.pendingMove
         ) { pending in
@@ -60,6 +71,18 @@ struct JarvisCalendarPage: View {
 
     private var pendingMoveBinding: Binding<Bool> {
         Binding(get: { model.pendingMove != nil }, set: { if !$0 { model.pendingMove = nil } })
+    }
+
+    private var unsavedTitle: String {
+        model.unsavedPrompt.map { $0.isNew ? "Save this new event?" : "Apply this change?" } ?? "Unsaved changes"
+    }
+
+    /// Dismissing without a choice keeps editing; the hop lets a tapped button answer first.
+    private var unsavedBinding: Binding<Bool> {
+        Binding(
+            get: { model.unsavedPrompt != nil },
+            set: { if !$0 { Task { @MainActor in model.answerUnsaved(.keepEditing) } } }
+        )
     }
 
     private func keepNowCurrent() async {

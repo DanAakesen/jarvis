@@ -9,6 +9,20 @@ public enum JarvisCalendarSourceError: Error, Equatable, Sendable {
     case notFound
     /// The backend refused the change and said why (a series with guests, or a later moved occurrence).
     case refused(String)
+    /// The event is not where the owner saw it, so a move that was worked out from that place is not sent.
+    case changed
+}
+
+/// What a move changed, so it can be undone to the exact times it started from.
+public struct JarvisCalendarMoveRecord: Equatable, Sendable {
+    public let id: String
+    public let calendarId: String?
+    public let title: String
+    public let allDay: Bool
+    public let originalStart: Date
+    public let originalEnd: Date
+    public let movedStart: Date
+    public let movedEnd: Date
 }
 
 /// How a save treats the event's link to a Jarvis note.
@@ -287,18 +301,50 @@ extension JarvisBackendCalendarSource {
         return (try? JSONDecoder().decode(Created.self, from: response.body))?.id
     }
 
-    /// Moves one event by days and minutes on the calendar's clock face. The latest copy is read for its ETag and
-    /// only the new times are sent; place, notes, reminders and busy/free stay as the calendar holds them.
-    public func shift(id: String, calendarId: String?, by delta: DateComponents, calendar: Calendar) async throws {
-        let latest = try await event(id: id, calendarId: calendarId)
+    /// Moves one event by days and minutes on the calendar's clock face. The move is relative, so it first reads the
+    /// occurrence the owner saw and refuses (`changed`) unless it still starts and ends where they saw it: a move
+    /// whose answer was lost, or one made elsewhere, is never applied twice. With `seriesId` the series' own times are
+    /// shifted. Only the new times are sent; place, notes, reminders and busy/free stay as the calendar holds them.
+    public func move(id: String, seriesId: String? = nil, calendarId: String?, expectedStart: Date,
+                     expectedEnd: Date, by delta: DateComponents, calendar: Calendar) async throws
+        -> JarvisCalendarMoveRecord {
+        let seen = try await event(id: id, calendarId: calendarId)
+        guard Self.same(seen.start, expectedStart), Self.same(seen.end, expectedEnd) else {
+            throw JarvisCalendarSourceError.changed
+        }
+        var target = seen
+        if let seriesId { target = try await event(id: seriesId, calendarId: calendarId) }
+        guard let version = target.etag, !version.isEmpty else { throw JarvisCalendarSourceError.failed }
+        let movedStart = JarvisCalendarWallClock.shifted(target.start, by: delta, calendar: calendar)
+        let movedEnd = JarvisCalendarWallClock.shifted(target.end, by: delta, calendar: calendar)
+        try await save(
+            id: target.id, title: target.title, start: movedStart, end: movedEnd, allDay: target.allDay == true,
+            calendar: calendar, version: version, location: nil, description: nil, recurrence: nil,
+            calendarId: target.calendarId ?? calendarId
+        )
+        return JarvisCalendarMoveRecord(
+            id: target.id, calendarId: target.calendarId ?? calendarId, title: target.title,
+            allDay: target.allDay == true, originalStart: target.start, originalEnd: target.end,
+            movedStart: movedStart, movedEnd: movedEnd
+        )
+    }
+
+    /// Puts a moved event back to the exact times it had, as long as it still sits where the move left it.
+    public func undo(_ record: JarvisCalendarMoveRecord, calendar: Calendar) async throws {
+        let latest = try await event(id: record.id, calendarId: record.calendarId)
+        guard Self.same(latest.start, record.movedStart), Self.same(latest.end, record.movedEnd) else {
+            throw JarvisCalendarSourceError.changed
+        }
         guard let version = latest.etag, !version.isEmpty else { throw JarvisCalendarSourceError.failed }
         try await save(
-            id: latest.id, title: latest.title,
-            start: JarvisCalendarWallClock.shifted(latest.start, by: delta, calendar: calendar),
-            end: JarvisCalendarWallClock.shifted(latest.end, by: delta, calendar: calendar),
-            allDay: latest.allDay == true, calendar: calendar, version: version, location: nil, description: nil,
-            recurrence: nil, calendarId: latest.calendarId ?? calendarId
+            id: latest.id, title: latest.title, start: record.originalStart, end: record.originalEnd,
+            allDay: record.allDay, calendar: calendar, version: version, location: nil, description: nil,
+            recurrence: nil, calendarId: latest.calendarId ?? record.calendarId
         )
+    }
+
+    private static func same(_ first: Date, _ second: Date) -> Bool {
+        abs(first.timeIntervalSince(second)) < 1
     }
 
     /// Deletes an event, or with `following` this occurrence and every later one.

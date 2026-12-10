@@ -39,6 +39,15 @@ struct JarvisCalendarPendingMove: Identifiable {
 
 enum JarvisCalendarMoveScope { case occurrence, all }
 
+/// Asked when a new event or a "this and later" change is still unsent and another editor is about to replace it.
+struct JarvisCalendarUnsavedPrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    let isNew: Bool
+}
+
+enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
+
 /// The Calendar page's state: the window being shown, the calendars and which of them are on, the editor that is
 /// open, search and the short messages. Reads and writes go through `JarvisBackendCalendarSource`.
 @MainActor @Observable final class JarvisCalendarModel {
@@ -78,7 +87,11 @@ enum JarvisCalendarMoveScope { case occurrence, all }
     var editor: JarvisCalendarEditSession?
     var toast: JarvisCalendarToast?
     var pendingMove: JarvisCalendarPendingMove?
+    /// A new event or a "this and later" change is waiting for the owner to choose before another editor opens.
+    var unsavedPrompt: JarvisCalendarUnsavedPrompt?
     var isCalendarsPresented = false
+    @ObservationIgnored private var movingIds: Set<String> = []
+    @ObservationIgnored private var unsavedAnswer: CheckedContinuation<JarvisCalendarUnsavedChoice, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var isReplacingEditor = false
     /// DEBUG launch arguments run once, after the first load.
@@ -342,7 +355,8 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         editor = makeSession(draft, readOnly: false, entry: nil)
     }
 
-    /// An open editor is saved before another one replaces it; when it cannot be saved it stays and says why.
+    /// An open editor is saved before another one replaces it; when it cannot be saved it stays and says why. A new
+    /// event or a "this and later" change is not sent on its own: the owner chooses Save, Discard or Keep editing.
     private func prepareForNewEditor() async -> Bool {
         guard !isReplacingEditor else { return false }
         isReplacingEditor = true
@@ -353,7 +367,34 @@ enum JarvisCalendarMoveScope { case occurrence, all }
            current.occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             discardEditor()
         }
+        if let current = editor, current.needsDone {
+            current.cancelPending()
+            switch await askAboutUnsaved(current) {
+            case .keepEditing:
+                return false
+            case .discard:
+                discardEditor()
+            case .save:
+                guard await current.save() else { return false }
+            }
+        }
         return await closeEditor()
+    }
+
+    private func askAboutUnsaved(_ session: JarvisCalendarEditSession) async -> JarvisCalendarUnsavedChoice {
+        await withCheckedContinuation { continuation in
+            unsavedAnswer = continuation
+            unsavedPrompt = JarvisCalendarUnsavedPrompt(
+                title: session.occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines), isNew: session.isNew
+            )
+        }
+    }
+
+    func answerUnsaved(_ choice: JarvisCalendarUnsavedChoice) {
+        unsavedPrompt = nil
+        let waiting = unsavedAnswer
+        unsavedAnswer = nil
+        waiting?.resume(returning: choice)
     }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
@@ -385,11 +426,12 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         )
     }
 
-    /// Saves what is pending and closes the editor. False means it stays open because the change could not be saved.
+    /// Saves what is pending and closes the editor. False means it stays open: the change could not be saved, or it is
+    /// a new event or a "this and later" change that waits for the owner's Done (`confirmed`).
     @discardableResult
-    func closeEditor() async -> Bool {
+    func closeEditor(confirmed: Bool = false) async -> Bool {
         guard let session = editor else { return true }
-        let closes = await session.finish()
+        let closes = await session.finish(confirmed: confirmed)
         if closes {
             if editor === session { editor = nil }
             await didChange()
@@ -410,10 +452,16 @@ enum JarvisCalendarMoveScope { case occurrence, all }
 
     @MainActor func move(_ entry: JarvisTodayCalendarEntry, to start: Date, scope: JarvisCalendarMoveScope) async {
         guard let source else { return }
+        let key = entry.recurringEventId ?? entry.id
+        guard movingIds.insert(key).inserted else { return }
+        defer { movingIds.remove(key) }
         let delta = JarvisCalendarWallClock.delta(from: entry.start, to: start, calendar: calendar)
-        let targetId = scope == .all ? (entry.recurringEventId ?? entry.id) : entry.id
+        let record: JarvisCalendarMoveRecord
         do {
-            try await source.shift(id: targetId, calendarId: entry.calendarId, by: delta, calendar: calendar)
+            record = try await source.move(
+                id: entry.id, seriesId: scope == .all ? entry.recurringEventId : nil, calendarId: entry.calendarId,
+                expectedStart: entry.start, expectedEnd: entry.end, by: delta, calendar: calendar
+            )
         } catch {
             await moveFailed(error, fallback: "Could not move the event.")
             return
@@ -423,16 +471,20 @@ enum JarvisCalendarMoveScope { case occurrence, all }
             text: "Moved to \(format.time(start))", systemImage: "arrow.uturn.backward", actionTitle: "Undo",
             action: { [weak self] in
                 guard let self else { return }
-                Task {
-                    do {
-                        try await source.shift(id: targetId, calendarId: entry.calendarId,
-                                               by: JarvisCalendarWallClock.negated(delta), calendar: self.calendar)
-                        await self.didChange()
-                    } catch {
-                        await self.moveFailed(error, fallback: "Could not undo the move.")
-                    }
-                }
+                Task { await self.undoMove(record, key: key) }
             }))
+    }
+
+    /// Undo puts the event back to the exact times it had, not to a shift by the opposite amount.
+    @MainActor private func undoMove(_ record: JarvisCalendarMoveRecord, key: String) async {
+        guard let source, movingIds.insert(key).inserted else { return }
+        defer { movingIds.remove(key) }
+        do {
+            try await source.undo(record, calendar: calendar)
+            await didChange()
+        } catch {
+            await moveFailed(error, fallback: "Could not undo the move.")
+        }
     }
 
     /// A move is never offered again: if its answer was lost it may already have happened, and sending it twice would
@@ -442,7 +494,7 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         var text = Self.reason(error, fallback: fallback)
         switch error {
         case JarvisCalendarSourceError.refused, JarvisCalendarSourceError.readOnly, JarvisCalendarSourceError.conflict,
-             JarvisCalendarSourceError.notFound:
+             JarvisCalendarSourceError.notFound, JarvisCalendarSourceError.changed:
             break
         default:
             text += " Check where it is now."
@@ -455,6 +507,7 @@ enum JarvisCalendarMoveScope { case occurrence, all }
         case JarvisCalendarSourceError.refused(let reason): return reason
         case JarvisCalendarSourceError.readOnly: return "This calendar is read only."
         case JarvisCalendarSourceError.conflict: return "The event changed in the calendar. Open it again."
+        case JarvisCalendarSourceError.changed: return "The event is not where it was. Nothing was moved."
         case JarvisCalendarSourceError.notFound: return "The event is gone from the calendar."
         case JarvisTodayDataError.offline: return fallback + " You are offline."
         default: return fallback
