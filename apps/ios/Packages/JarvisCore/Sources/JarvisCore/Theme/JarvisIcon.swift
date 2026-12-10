@@ -66,7 +66,6 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
     case xmarkCircleFill = "xmark.circle.fill"
     case pauseFill = "pause.fill"
     case playFill = "play.fill"
-    case micSlashFill = "mic.slash.fill"
 
     /// Use when an API explicitly requires an `Image` value instead of a view builder.
     public var image: Image { Image(systemName: rawValue) }
