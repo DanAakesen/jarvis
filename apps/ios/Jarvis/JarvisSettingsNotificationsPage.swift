@@ -44,7 +44,7 @@ struct JarvisSettingsNotificationsPage: View {
             JarvisSettingsGroupPanel(title: JarvisNotificationsCopy.phoneHeading, note: JarvisNotificationsCopy.phoneNote) {
                 JarvisSettingsNavRow(
                     title: JarvisNotificationsCopy.phoneRow, note: accessNote, value: accessValue,
-                    isDisabled: access == nil, showsChevron: access != .allowed, showsDivider: false,
+                    isDisabled: access == nil, showsDivider: false,
                     identifier: "settings.notifications.access", action: accessAction
                 )
             }

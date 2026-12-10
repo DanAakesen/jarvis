@@ -62,6 +62,7 @@ private enum JarvisGateCopy {
     static let useAnotherAccount = "Use another account"
     static let failedMessage = "Jarvis could not sign you in."
     static let offlineMessage = "Connect to the internet, then try again."
+    static let loading = "Loading"
     static let locked = "Jarvis is locked"
     static let lockedBody = "Look at your iPhone to open it."
     static let passcodeBody = "Use your passcode to open it."
@@ -144,7 +145,9 @@ private final class JarvisGateModel: ObservableObject {
     @Published private(set) var contentEpoch = 0
     @Published private(set) var signOutGeneration = 0
     @Published private(set) var watchRevocationNotice: String?
-    @Published private(set) var firstRunStep: JarvisFirstRunStep?
+    @Published private(set) var firstRunStep: JarvisFirstRunStep? {
+        didSet { linkAccessMayHaveChanged() }
+    }
     @Published private(set) var isAskingForNotifications = false
     @Published private var isPrivacyCoverVisible = true {
         didSet { linkAccessMayHaveChanged() }
@@ -194,19 +197,20 @@ private final class JarvisGateModel: ObservableObject {
         presentation != .unlocked || isPrivacyCoverVisible || isFirstRunVisible
     }
 
-    /// The first run's step is on screen: after unlock only, over a Home that is not yet usable. It changes nothing
-    /// about the gate itself (`linkAccess` and the lock logic read the presentation, not this).
+    /// The first run's step is on screen: after unlock only, over a Home that is not usable. Whether it is due is
+    /// decided before the gate uncovers Home (`decideFirstRun`), so Home is never visible first.
     var isFirstRunVisible: Bool {
         presentation == .unlocked && firstRunStep != nil
     }
 
-    /// How far a widget, control or activity link is from opening.
+    /// How far a widget, control or activity link is from opening. It stays held while the first run is on screen
+    /// and is released when it ends, under the same expiry and background rules.
     var linkAccess: JarvisLinkAccess {
         switch presentation {
         case .signIn, .lock(.signedOut): .signedOut
         case .lock(.failed), .lock(.passcode): .refused
         case .loading, .lock(.waiting): .authenticating
-        case .unlocked: isPrivacyCoverVisible ? .authenticating : .open
+        case .unlocked: isPrivacyCoverVisible || firstRunStep != nil ? .authenticating : .open
         }
     }
 
@@ -292,8 +296,8 @@ private final class JarvisGateModel: ObservableObject {
 
     func load() async {
         guard case .loading = presentation else { return }
-#if targetEnvironment(simulator)
-        // Simulator captures only: show a gate state without signing in.
+#if DEBUG && targetEnvironment(simulator)
+        // Debug simulator captures only: show a gate state without signing in.
         if let state = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-gate=") }) {
             switch state.dropFirst("--screenshot-gate=".count) {
             case "lock-failed": presentation = .lock(.failed)
@@ -351,9 +355,10 @@ private final class JarvisGateModel: ObservableObject {
                 presentation = .signIn(.idle)
             case .unlocked:
                 if let client { JarvisWidgetSnapshotPublisher.shared.configure(client: client) }
+                await decideFirstRun()
                 presentation = .unlocked
                 isPrivacyCoverVisible = false
-                await prepareApprovalNotifications()
+                await registerForNotificationsUnlessFirstRun()
                 await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
             }
         } catch {
@@ -384,6 +389,9 @@ private final class JarvisGateModel: ObservableObject {
                 isPrivacyCoverVisible = false
                 if presentation == .unlocked, !Self.isNavigationFixture {
                     Task {
+                        if firstRunStep == nil {
+                            await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfTokenMissing()
+                        }
                         await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                     }
                     Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
@@ -587,13 +595,14 @@ private final class JarvisGateModel: ObservableObject {
                     }
                 }
             }
+            await decideFirstRun()
             presentation = .unlocked
             isPrivacyCoverVisible = false
             if let client {
                 JarvisWidgetSnapshotPublisher.shared.configure(client: client)
                 JarvisWatchBridge.shared.configure(client: client)
             }
-            await prepareApprovalNotifications()
+            await registerForNotificationsUnlessFirstRun()
             await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
         } catch let error as LAError where error.code == .biometryLockout || error.code == .userFallback {
             authenticationDidNotSucceed()
@@ -604,15 +613,18 @@ private final class JarvisGateModel: ObservableObject {
         }
     }
 
-    /// After unlock: shows the first run's step if iPhone has not decided about notifications yet, otherwise
-    /// registers for remote notifications when they are allowed. The system question is never asked here; it follows
-    /// the owner's tap on Continue.
-    private func prepareApprovalNotifications() async {
-        let coordinator = JarvisApprovalNotificationCoordinator.shared
-        let access = await coordinator.notificationAccess()
+    /// Decides whether the first run is due, before Home is uncovered: the gate is still locked or loading while the
+    /// answer is read, so nothing under the cover is ever visible or usable first. The system question is never
+    /// asked here; it follows the owner's tap on Continue.
+    private func decideFirstRun() async {
+        let access = await JarvisApprovalNotificationCoordinator.shared.notificationAccess()
         firstRunStep = JarvisFirstRunProgress().nextStep(notifications: access)
+    }
+
+    /// After unlock, with no first-run step due: registers for remote notifications when they are allowed.
+    private func registerForNotificationsUnlessFirstRun() async {
         guard firstRunStep == nil else { return }
-        await coordinator.registerForRemoteNotificationsIfAuthorized()
+        await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfAuthorized()
     }
 
     func continueFirstRun() async {
@@ -849,8 +861,10 @@ private struct JarvisGateSurface: View {
         JarvisGatePage {
             if isSignIn {
                 signInContent
-            } else {
+            } else if isLock {
                 lockContent
+            } else {
+                loadingContent
             }
         } actions: {
             actions
@@ -863,6 +877,15 @@ private struct JarvisGateSurface: View {
             JarvisBrandMark(isSmall: true)
             JarvisGateText("Jarvis", .title)
             JarvisGateText(JarvisGateCopy.tagline, .body)
+        }
+    }
+
+    /// The calm moment while the account is being resolved or signed out: the logo and a quiet indicator, no lock.
+    private var loadingContent: some View {
+        JarvisThemeVStack(spacing: .small) {
+            JarvisBrandMark(isSmall: true)
+            JarvisGateText("Jarvis", .title)
+            JarvisProgressIndicator(title: Text(JarvisGateCopy.loading), controlSize: .small)
         }
     }
 

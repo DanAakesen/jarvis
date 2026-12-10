@@ -148,6 +148,13 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         UIApplication.shared.registerForRemoteNotifications()
     }
 
+    /// For when the app becomes active: notifications switched on in iPhone Settings after an earlier refusal have
+    /// no token yet. A registration already made is left alone.
+    func registerForRemoteNotificationsIfTokenMissing() async {
+        guard deviceToken == nil else { return }
+        await registerForRemoteNotificationsIfAuthorized()
+    }
+
     func didRegisterForRemoteNotifications(deviceToken data: Data) async {
         deviceToken = data.map { String(format: "%02x", $0) }.joined()
         await refresh(language: Self.currentLanguage)
@@ -175,33 +182,47 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.removePendingNotificationRequests(withIdentifiers: pendingIDs)
     }
 
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        // UserNotifications calls this off the main thread; the notice centre and chat flag are main-actor state.
         let content = notification.request.content
+        let category = content.categoryIdentifier
+        let startedByJarvis = content.userInfo["proactive"] as? Bool == true
+        let text = content.body.isEmpty ? content.title : content.body
+        Task { @MainActor in
+            completionHandler(
+                self.foregroundOptions(category: category, startedByJarvis: startedByJarvis, text: text)
+            )
+        }
+    }
+
+    private func foregroundOptions(
+        category: String,
+        startedByJarvis: Bool,
+        text: String
+    ) -> UNNotificationPresentationOptions {
         let presentation = JarvisForegroundNotificationPolicy.presentation(
-            category: content.categoryIdentifier,
-            startedByJarvis: content.userInfo["proactive"] as? Bool == true,
+            category: category,
+            startedByJarvis: startedByJarvis,
             chatIsOpen: isChatOpen,
             toastHostAvailable: JarvisInAppNoticeCenter.shared.isHostAvailable,
             preferences: JarvisInAppNoticePreferences()
         )
         switch presentation {
         case .none:
-            completionHandler([])
+            return []
         case .system:
-            completionHandler([.banner, .list, .sound])
+            return [.banner, .list, .sound]
         case .toast:
             // The toast stands in for the banner; the list keeps the notification until it is read.
-            let text = content.body.isEmpty ? content.title : content.body
-            if let kind = JarvisNotificationKind(category: content.categoryIdentifier), !text.isEmpty {
-                JarvisInAppNoticeCenter.shared.post(text: text, kind: kind)
-                completionHandler([.list, .sound])
-            } else {
-                completionHandler([.banner, .list, .sound])
+            guard let kind = JarvisNotificationKind(category: category), !text.isEmpty else {
+                return [.banner, .list, .sound]
             }
+            JarvisInAppNoticeCenter.shared.post(text: text, kind: kind)
+            return [.list, .sound]
         }
     }
 
