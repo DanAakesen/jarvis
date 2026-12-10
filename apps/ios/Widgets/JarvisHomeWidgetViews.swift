@@ -39,7 +39,7 @@ struct JarvisHomeMediumWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.agenda, language: language, emptyCopy: .nothingPlanned, skeletonRows: 3) { data, stale in
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
                 JarvisWidgetHeader(
                     title: "\(JarvisWidgetCopy.today.text(language: language)) \u{00b7} \(JarvisWidgetAgenda.shortDay(entry.date, language: language))",
                     trailing: tasksText(language: language)
@@ -48,6 +48,7 @@ struct JarvisHomeMediumWidgetView: View {
                     events(data, language: language)
                     tasks(language: language)
                 }
+                .frame(maxHeight: .infinity, alignment: .top)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -62,7 +63,7 @@ struct JarvisHomeMediumWidgetView: View {
 
     private func events(_ data: JarvisAgendaWidgetData, language: JarvisAppLanguage) -> some View {
         let rows = JarvisWidgetAgenda.visibleEvents(data, at: entry.date, limit: 4)
-        return VStack(alignment: .leading, spacing: 7) {
+        return VStack(alignment: .leading, spacing: 5) {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.nothingMoreToday.text(language: language))
                     .font(JarvisWidgetType.text(12))
@@ -72,7 +73,8 @@ struct JarvisHomeMediumWidgetView: View {
                 JarvisWidgetEventRow(
                     time: JarvisWidgetPhrase.time(event.start, language: language),
                     title: event.title,
-                    past: event.end <= entry.date
+                    past: event.end <= entry.date,
+                    slot: event.colourSlot
                 )
             }
             Spacer(minLength: 0)
@@ -83,7 +85,8 @@ struct JarvisHomeMediumWidgetView: View {
     private func tasks(language: JarvisAppLanguage) -> some View {
         let open = JarvisWidgetAgenda.openTasks(entry)
         let rows = Array(open.prefix(3))
-        return VStack(alignment: .leading, spacing: 7) {
+        let more = JarvisWidgetAgenda.moreThisWeek(entry, shown: rows.count)
+        return VStack(alignment: .leading, spacing: 5) {
             if rows.isEmpty {
                 Text(JarvisWidgetCopy.emptyTasks.text(language: language))
                     .font(JarvisWidgetType.text(12))
@@ -97,8 +100,8 @@ struct JarvisHomeMediumWidgetView: View {
                 )
             }
             Spacer(minLength: 0)
-            if open.count > rows.count {
-                JarvisWidgetFooter(text: JarvisWidgetCopy.moreCount.formatted(String(open.count - rows.count), language: language))
+            if more > 0 {
+                JarvisWidgetFooter(text: JarvisWidgetCopy.moreThisWeek.formatted(String(more), language: language))
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -147,7 +150,8 @@ struct JarvisHomeLargeWidgetView: View {
                     time: JarvisWidgetPhrase.time(event.start, language: language),
                     title: event.title,
                     detail: JarvisWidgetAgenda.detail(event, language: language),
-                    past: event.end <= entry.date
+                    past: event.end <= entry.date,
+                    slot: event.colourSlot
                 )
             }
         }

@@ -217,19 +217,28 @@ public enum JarvisWidgetBuilder {
         )
     }
 
-    /// What needs Dan (approvals) and what is running, taken from the Factory numbers so both always agree.
+    /// What needs the user (approvals) and what is running, taken from the Factory numbers so both always agree.
     public static func home(now: Date, factory: JarvisFactoryWidgetData) -> JarvisHomeWidgetData {
         JarvisHomeWidgetData(generatedAt: now, approvals: factory.awaiting, running: factory.running)
     }
 
-    /// The calendar entries that touch today or tomorrow, from a list the app already loaded.
-    public static func agenda(now: Date, calendar: Calendar, entries: [JarvisTodayCalendarEntry]) -> JarvisAgendaWidgetData {
+    /// The calendar entries that touch today or tomorrow, from a list the app already loaded. With the calendars the
+    /// entries carry the colour slot of their calendar; without them the entries stay uncoloured.
+    public static func agenda(
+        now: Date, calendar: Calendar, entries: [JarvisTodayCalendarEntry], calendars: [JarvisCalendarInfo] = []
+    ) -> JarvisAgendaWidgetData {
         let start = calendar.startOfDay(for: now)
         let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start
+        func slot(_ entry: JarvisTodayCalendarEntry) -> Int? {
+            let info = calendars.first { $0.id == entry.calendarId } ?? calendars.first(where: \.primary)
+            guard let info else { return nil }
+            return JarvisCalendarColour.slot(forHex: info.colour, fallbackIndex: calendars.firstIndex { $0.id == info.id } ?? 0)
+        }
         let events = entries
             .filter { $0.end > start && $0.start < end }
             .map { JarvisAgendaWidgetData.Event(id: $0.id, title: $0.title, start: $0.start, end: $0.end,
-                                                allDay: $0.allDay ?? false, location: $0.location) }
+                                                allDay: $0.allDay ?? false, location: $0.location,
+                                                colourSlot: slot($0)) }
         return JarvisAgendaWidgetData(generatedAt: now, events: events)
     }
 

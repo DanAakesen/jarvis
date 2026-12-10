@@ -31,6 +31,7 @@ struct JarvisVoiceActivity: Widget {
                 VoiceActivityWave(
                     levels: context.state.waveform,
                     color: VoiceActivityTone(context.state.appearance, island: true).accent,
+                    muted: context.state.isMuted,
                     count: 6,
                     height: 14,
                     language: context.attributes.appLanguage

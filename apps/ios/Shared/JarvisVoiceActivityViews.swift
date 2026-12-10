@@ -31,9 +31,11 @@ func voiceActivityTitle(_ phase: VoiceLiveActivityPhase, language: JarvisAppLang
 }
 
 /// Thin accent bars for the level of the voice. With no `count` it fills the width it is given.
+/// A muted microphone has no level to show, so `muted` draws every bar flat whatever the levels say.
 struct VoiceActivityWave: View {
     let levels: [Double]
     let color: Color
+    var muted = false
     var count: Int?
     var height: CGFloat = 28
     let language: JarvisAppLanguage
@@ -56,7 +58,7 @@ struct VoiceActivityWave: View {
     }
 
     private func barHeight(_ index: Int, of bars: Int) -> CGFloat {
-        guard !levels.isEmpty else { return 3 }
+        guard !muted, !levels.isEmpty else { return 3 }
         let sample = levels[min(index * levels.count / bars, levels.count - 1)]
         return max(3, height * CGFloat(min(1, max(0, sample))))
     }
@@ -127,7 +129,7 @@ struct VoiceActivityCard: View {
             }
             .font(JarvisWidgetType.text(12, .medium))
             .foregroundStyle(tone.inkMuted)
-            VoiceActivityWave(levels: state.waveform, color: tone.accent, language: attributes.appLanguage)
+            VoiceActivityWave(levels: state.waveform, color: tone.accent, muted: state.isMuted, language: attributes.appLanguage)
             VoiceActivityControls(attributes: attributes, state: state)
         }
         .padding(.horizontal, 14)
@@ -167,7 +169,8 @@ struct VoiceActivityIslandOpen: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 VoiceActivityWave(
-                    levels: state.waveform, color: tone.accent, count: 6, height: 16, language: attributes.appLanguage
+                    levels: state.waveform, color: tone.accent, muted: state.isMuted, count: 6, height: 16,
+                    language: attributes.appLanguage
                 )
                 .frame(width: 26)
                 Text(voiceActivityTitle(state.phase, language: attributes.appLanguage))

@@ -9,7 +9,7 @@ struct JarvisUpcomingWidgetView: View {
 
     private var rowLimit: Int {
         switch family {
-        case .systemSmall: 2
+        case .systemSmall: 3
         case .systemLarge: 7
         default: 3
         }
@@ -32,7 +32,7 @@ struct JarvisUpcomingWidgetView: View {
     private func layout(_ data: JarvisNotesWidgetData?) -> some View {
         let language = entry.language
         let count = data?.tasksToday ?? 0
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 8) {
             JarvisWidgetHeader(
                 title: JarvisWidgetCopy.upcoming.text(language: language),
                 trailing: count > 0 ? String(count) : nil
@@ -50,6 +50,12 @@ struct JarvisUpcomingWidgetView: View {
                 row(next, future: true)
             }
             Spacer(minLength: 0)
+            if family == .systemSmall, let data {
+                let more = data.moreThisWeek(shown: min(data.tasks.count, rowLimit), at: entry.date, calendar: .current)
+                if more > 0 {
+                    JarvisWidgetFooter(text: JarvisWidgetCopy.moreThisWeek.formatted(String(more), language: language))
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }

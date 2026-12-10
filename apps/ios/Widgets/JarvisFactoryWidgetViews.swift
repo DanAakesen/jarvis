@@ -83,6 +83,13 @@ private struct JarvisFactoryTaskRow: View {
     let task: JarvisFactoryWidgetData.Task
     let language: JarvisAppLanguage
 
+    /// "Needs you · Expires at 17:47": a task that waits on the user says so before its own line.
+    private var stateLine: String {
+        let label = JarvisWidgetCopy.awaiting.text(language: language)
+        guard task.status == .awaiting, task.detail != label else { return task.detail }
+        return "\(label) \u{00b7} \(task.detail)"
+    }
+
     var body: some View {
         HStack(spacing: 9) {
             Circle().fill(JarvisWidgetPalette.status(task.status)).frame(width: 7, height: 7)
@@ -92,7 +99,7 @@ private struct JarvisFactoryTaskRow: View {
                     .font(JarvisWidgetType.text(12.5, .semibold))
                     .foregroundStyle(JarvisWidgetTone.ink)
                     .lineLimit(1)
-                Text(task.detail)
+                Text(stateLine)
                     .font(JarvisWidgetType.text(11))
                     .foregroundStyle(JarvisWidgetTone.inkMuted)
                     .lineLimit(1)

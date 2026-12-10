@@ -196,7 +196,9 @@ final class JarvisWidgetSnapshotPublisher {
         let end = calendar.date(byAdding: .day, value: 2, to: start) ?? start.addingTimeInterval(2 * 86_400)
         do {
             let entries = try await calendarSource.entries(from: start, to: end)
-            return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries))
+            // The calendars only give the entries their colour; a failure leaves them uncoloured.
+            let calendars = (try? await calendarSource.calendars())?.calendars ?? []
+            return .success(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries, calendars: calendars))
         } catch {
             return .failure(error)
         }

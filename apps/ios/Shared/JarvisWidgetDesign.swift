@@ -42,6 +42,17 @@ enum JarvisWidgetTone {
     static var critical: Color { palette.critical }
     static var data1: Color { palette.data1 }
     static var data2: Color { palette.data2 }
+
+    /// The colour of a calendar's slot, as the Calendar page draws it. Without a slot every entry takes the one blue.
+    static func calendar(slot: Int?) -> Color {
+        switch slot {
+        case 0: palette.data1
+        case 2: palette.data3
+        case 3: palette.data5
+        case 4: palette.inkFaint
+        default: palette.data2
+        }
+    }
     static var track: Color { palette.track }
 }
 
@@ -100,18 +111,22 @@ struct JarvisWidgetHeader: View {
     var trailingIsAccent = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 0) {
             JarvisWidgetMark(size: 15)
             Text(title)
                 .font(JarvisWidgetType.text(11.5, .semibold))
                 .foregroundStyle(JarvisWidgetTone.inkMuted)
                 .lineLimit(1)
-            Spacer(minLength: 4)
+                .padding(.leading, 5)
+            Spacer(minLength: 6)
             if let trailing {
+                // The line on the right is the news; it always shows in full and the title gives way.
                 Text(trailing)
                     .font(JarvisWidgetType.text(11.5))
                     .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.inkFaint)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .widgetAccentable(trailingIsAccent)
             }
         }
@@ -144,6 +159,7 @@ struct JarvisWidgetEventRow: View {
     let title: String
     var detail: String?
     var past = false
+    var slot: Int?
 
     var body: some View {
         HStack(spacing: 7) {
@@ -152,7 +168,7 @@ struct JarvisWidgetEventRow: View {
                 .monospacedDigit()
                 .foregroundStyle(JarvisWidgetTone.inkMuted)
                 .frame(width: 36, alignment: .leading)
-            Capsule().fill(JarvisWidgetTone.data2).frame(width: 3, height: 14)
+            Capsule().fill(JarvisWidgetTone.calendar(slot: slot)).frame(width: 3, height: 14)
                 .accessibilityHidden(true)
             Text(detail.map { "\(title) \u{00b7} \($0)" } ?? title)
                 .font(JarvisWidgetType.text(12))

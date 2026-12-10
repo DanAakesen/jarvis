@@ -341,9 +341,16 @@ public struct JarvisNotesWidgetData: Codable, Equatable, Sendable {
     }
 
     public var isEmpty: Bool { tasksToday == 0 && notes.isEmpty && (futureTasks ?? []).isEmpty }
+
+    /// Tasks still to come this week beyond the `shown` rows: the rest of today's, then those due in the next seven days.
+    public func moreThisWeek(shown: Int, at date: Date, calendar: Calendar) -> Int {
+        let end = calendar.date(byAdding: .day, value: 7, to: calendar.startOfDay(for: date)) ?? date
+        let later = (futureTasks ?? []).filter { $0.dueDate.map { $0 < end } == true }.count
+        return max(tasksToday - shown, 0) + later
+    }
 }
 
-/// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs Dan, and what is running.
+/// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs the user, and what is running.
 public struct JarvisHomeWidgetData: Codable, Equatable, Sendable {
     public var generatedAt: Date
     public var approvals: Int
@@ -365,14 +372,18 @@ public struct JarvisAgendaWidgetData: Codable, Equatable, Sendable {
         public var end: Date
         public var allDay: Bool
         public var location: String?
+        /// The calendar's design colour slot (`JarvisCalendarColour`). Nil when the calendars were not available.
+        public var colourSlot: Int?
 
-        public init(id: String, title: String, start: Date, end: Date, allDay: Bool = false, location: String? = nil) {
+        public init(id: String, title: String, start: Date, end: Date, allDay: Bool = false, location: String? = nil,
+                    colourSlot: Int? = nil) {
             self.id = id
             self.title = title
             self.start = start
             self.end = end
             self.allDay = allDay
             self.location = location
+            self.colourSlot = colourSlot
         }
     }
 

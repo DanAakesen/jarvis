@@ -61,8 +61,10 @@ enum JarvisWidgetSamples {
                 .init(id: "n2", title: "Meeting notes", editedAt: now.addingTimeInterval(-90_000)),
                 .init(id: "n3", title: "Shopping", editedAt: now.addingTimeInterval(-200_000)),
             ],
-            futureTasks: [.init(id: "k4", title: "Pick up parcel", time: "10:00",
-                                dueDate: calendar.date(byAdding: .day, value: 2, to: today))]
+            futureTasks: [
+                .init(id: "k4", title: "Pick up parcel", time: "10:00", dueDate: calendar.date(byAdding: .day, value: 2, to: today)),
+                .init(id: "k5", title: "Book the car service", dueDate: calendar.date(byAdding: .day, value: 4, to: today)),
+            ]
         )
     }
 
@@ -73,21 +75,22 @@ enum JarvisWidgetSamples {
     /// A made-up day around `now`: one meeting running, then a few later today and one tomorrow.
     static var agenda: JarvisAgendaWidgetData {
         let day = calendar.startOfDay(for: now)
-        func event(_ id: String, _ title: String, from start: Date, minutes: Int, location: String? = nil)
+        func event(_ id: String, _ title: String, from start: Date, minutes: Int, location: String? = nil, slot: Int)
             -> JarvisAgendaWidgetData.Event
         {
-            .init(id: id, title: title, start: start, end: start.addingTimeInterval(Double(minutes) * 60), location: location)
+            .init(id: id, title: title, start: start, end: start.addingTimeInterval(Double(minutes) * 60), location: location,
+                  colourSlot: slot)
         }
         func at(_ hour: Int, _ minute: Int = 0) -> Date {
             calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
         }
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: day) ?? day
         return JarvisAgendaWidgetData(generatedAt: now, events: [
-            event("e1", "Design review", from: now.addingTimeInterval(-15 * 60), minutes: 45, location: "Room 2"),
-            event("e2", "Lunch with the team", from: now.addingTimeInterval(45 * 60), minutes: 60),
-            event("e3", "Planning", from: max(at(15), now.addingTimeInterval(3 * 3_600)), minutes: 30, location: "Online"),
-            event("e4", "Gym", from: max(at(18), now.addingTimeInterval(5 * 3_600)), minutes: 60),
-            event("e5", "Morning sync", from: tomorrow.addingTimeInterval(9 * 3_600), minutes: 30),
+            event("e1", "Design review", from: now.addingTimeInterval(-15 * 60), minutes: 45, location: "Room 2", slot: 1),
+            event("e2", "Lunch with the team", from: now.addingTimeInterval(45 * 60), minutes: 60, slot: 3),
+            event("e3", "Planning", from: max(at(15), now.addingTimeInterval(3 * 3_600)), minutes: 30, location: "Online", slot: 0),
+            event("e4", "Gym", from: max(at(18), now.addingTimeInterval(5 * 3_600)), minutes: 60, slot: 2),
+            event("e5", "Morning sync", from: tomorrow.addingTimeInterval(9 * 3_600), minutes: 30, slot: 1),
         ])
     }
 

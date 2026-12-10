@@ -15,7 +15,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case approvalOne, approvalMany, runOne, runMany, allQuiet
     case workoutsOfTarget, goalReached, toGo
     case upNext, today, nothingPlanned, nothingMoreToday, now, talk, chat
-    case inMinutes, inHoursMinutes, inHours, tomorrow, moreCount, needsYou, openApp
+    case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
     case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
@@ -34,7 +34,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .factory: "Factory",
         .softwareFactory: "Software Factory",
         .running: "Running",
-        .awaiting: "Awaiting Dan",
+        .awaiting: "Needs you",
         .review: "In review",
         .failed: "Failed",
         .done: "done",
@@ -93,7 +93,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .inHoursMinutes: "in %@ h %@ min",
         .inHours: "in %@ h",
         .tomorrow: "Tomorrow",
-        .moreCount: "+%@ more",
+        .moreThisWeek: "%@ more this week",
         .needsYou: "Needs you",
         .openApp: "Open Jarvis",
         .minutesShort: "%@ min",

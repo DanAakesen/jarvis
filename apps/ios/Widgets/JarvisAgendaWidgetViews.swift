@@ -26,6 +26,12 @@ enum JarvisWidgetAgenda {
         return notes.tasks
     }
 
+    /// Tasks still to come this week beyond the `shown` rows, for the "2 more this week" line.
+    static func moreThisWeek(_ entry: JarvisWidgetEntry, shown: Int) -> Int {
+        guard case .content(let notes, _) = entry.notes else { return 0 }
+        return notes.moreThisWeek(shown: shown, at: entry.date, calendar: .current)
+    }
+
     /// "Mon 7".
     static func shortDay(_ date: Date, language: JarvisAppLanguage) -> String {
         date.formatted(Date.FormatStyle().weekday(.abbreviated).day().locale(language.locale))

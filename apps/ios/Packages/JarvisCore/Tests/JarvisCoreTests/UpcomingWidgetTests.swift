@@ -68,6 +68,35 @@ final class UpcomingWidgetTests: XCTestCase {
         XCTAssertEqual(value.upcoming(at: afterRunning.date).first?.id, "later")
     }
 
+    func testAgendaEventsCarryTheirCalendarColourAndNotesCountTheWeek() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let formatter = ISO8601DateFormatter()
+        let now = try XCTUnwrap(formatter.date(from: "2026-11-29T09:30:00Z"))
+        func entry(_ id: String, calendarId: String?) throws -> JarvisTodayCalendarEntry {
+            JarvisTodayCalendarEntry(
+                id: id, title: id, start: try XCTUnwrap(formatter.date(from: "2026-11-29T13:00:00Z")),
+                end: try XCTUnwrap(formatter.date(from: "2026-11-29T14:00:00Z")), calendarId: calendarId)
+        }
+        let calendars = [JarvisCalendarInfo(id: "main", name: "Main", colour: "#34C759", primary: true),
+                         JarvisCalendarInfo(id: "work", name: "Work", colour: "#AF52DE")]
+        let data = JarvisWidgetBuilder.agenda(
+            now: now, calendar: calendar,
+            entries: [try entry("a", calendarId: "work"), try entry("b", calendarId: nil)], calendars: calendars)
+        XCTAssertEqual(data.events.map(\.colourSlot), [1, 3])
+        XCTAssertNil(JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: [try entry("a", calendarId: nil)])
+            .events.first?.colourSlot)
+
+        let day = calendar.startOfDay(for: now)
+        func task(_ id: String, _ days: Int) -> JarvisNotesWidgetData.Task {
+            .init(id: id, title: id, dueDate: calendar.date(byAdding: .day, value: days, to: day))
+        }
+        let notes = JarvisNotesWidgetData(
+            generatedAt: now, tasksToday: 4, tasks: [task("t1", 0), task("t2", 0)], notes: [],
+            futureTasks: [task("soon", 3), task("far", 12)])
+        XCTAssertEqual(notes.moreThisWeek(shown: 2, at: now, calendar: calendar), 3)
+    }
+
     func testSnapshotWithoutAgendaStillDecodesAndCountdownReadsInPlainWords() throws {
         let snapshot = JarvisWidgetSnapshot()
         let encoder = JSONEncoder()
