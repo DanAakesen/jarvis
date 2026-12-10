@@ -594,7 +594,7 @@ public enum JarvisProactiveLogic {
             && status.budget.state != .exhausted && status.lastRun?.status != .running
     }
 
-    /// Tomorrow 07:00 Danish time, the only snooze the page offers.
+    /// Tomorrow 07:00 Danish time.
     public static func tomorrowAtSeven(after now: Date) -> Date {
         let calendar = JarvisInsightsDates.calendar
         let today = calendar.startOfDay(for: now)
@@ -642,20 +642,62 @@ public enum JarvisProactiveLogic {
         return (title, day, time)
     }
 
+    /// Mirrors the backend's open query: new, seen, or a snoozed item whose reminder time has passed.
+    public static func isEffectivelyOpen(_ item: JarvisProactiveItem, now: Date) -> Bool {
+        switch item.state {
+        case .new, .seen:
+            return true
+        case .snoozed:
+            guard let until = item.snoozedUntil.flatMap(JarvisInsightsDates.parse) else { return false }
+            return until <= now
+        case .dismissed:
+            return false
+        }
+    }
+
+    /// True while a snoozed item's reminder time is still in the future (or unknown).
+    public static func isActiveSnooze(_ item: JarvisProactiveItem, now: Date) -> Bool {
+        item.state == .snoozed && !isEffectivelyOpen(item, now: now)
+    }
+
+    /// Merges the dedicated open-items fetch with the all-items fetch so older open findings never vanish
+    /// when more than the default page limit (50) of newer items exist.
+    public static func merge(
+        open: [JarvisProactiveItem],
+        all: [JarvisProactiveItem]
+    ) -> [JarvisProactiveItem] {
+        var byID: [String: JarvisProactiveItem] = [:]
+        for item in all {
+            byID[item.id] = item
+        }
+        for item in open {
+            byID[item.id] = item
+        }
+        return byID.values.sorted { left, right in
+            let lDate = JarvisInsightsDates.parse(left.createdAt) ?? .distantPast
+            let rDate = JarvisInsightsDates.parse(right.createdAt) ?? .distantPast
+            return lDate != rDate ? lDate > rDate : left.id > right.id
+        }
+    }
+
     /// Items that are no longer open: everything returned for "all" that the open list does not contain.
     public static func earlier(all: [JarvisProactiveItem], open: [JarvisProactiveItem]) -> [JarvisProactiveItem] {
         let openIDs = Set(open.map(\.id))
         return all.filter { !openIDs.contains($0.id) }
     }
 
-    public static func filter(_ items: [JarvisProactiveItem], by filter: JarvisProactiveFilter) -> [JarvisProactiveItem] {
+    public static func filter(
+        _ items: [JarvisProactiveItem],
+        by filter: JarvisProactiveFilter,
+        now: Date = Date()
+    ) -> [JarvisProactiveItem] {
         switch filter {
         case .all:
             return items
         case .open:
-            return items.filter { $0.state == .new || $0.state == .seen }
+            return items.filter { isEffectivelyOpen($0, now: now) }
         case .snoozed:
-            return items.filter { $0.state == .snoozed }
+            return items.filter { isActiveSnooze($0, now: now) }
         case .dismissed:
             return items.filter { $0.state == .dismissed }
         }
@@ -699,9 +741,9 @@ public enum JarvisProactiveLogic {
         return grouped.map { entry in
             let title: String
             if entry.key == todayKey {
-                title = "Today"
+                title = JarvisInsightsLocalization.string(.today, language: language)
             } else if entry.key == yesterdayKey {
-                title = "Yesterday"
+                title = JarvisInsightsLocalization.string(.yesterday, language: language)
             } else if let date = entry.date {
                 title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
             } else {
@@ -717,13 +759,21 @@ public enum JarvisProactiveFilter: String, CaseIterable, Identifiable, Sendable 
 
     public var id: String { rawValue }
 
-    public var title: String {
+    public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
-        case .all: "All"
-        case .open: "Open"
-        case .snoozed: "Snoozed"
-        case .dismissed: "Dismissed"
+        case .all: .proactiveFilterAll
+        case .open: .proactiveFilterOpen
+        case .snoozed: .proactiveFilterSnoozed
+        case .dismissed: .proactiveFilterDismissed
         }
+    }
+
+    public func title(language: JarvisAppLanguage) -> String {
+        JarvisInsightsLocalization.string(localizationKey, language: language)
+    }
+
+    public var title: String {
+        title(language: .en)
     }
 }
 
@@ -732,14 +782,25 @@ public enum JarvisProactiveSnoozeOption: String, CaseIterable, Identifiable, Sen
     case tomorrowMorning
     case nextWeek
 
+    /// Backend rejects snooze targets more than 7 days ahead; keep a 60s margin for clock skew.
+    public static let maxSnoozeInterval: TimeInterval = 7 * 86_400 - 60
+
     public var id: String { rawValue }
 
-    public var title: String {
+    public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
-        case .twoHours: "In 2 hours"
-        case .tomorrowMorning: "Tomorrow 07:00"
-        case .nextWeek: "Next week"
+        case .twoHours: .proactiveSnoozeTwoHours
+        case .tomorrowMorning: .proactiveSnoozeTomorrow
+        case .nextWeek: .proactiveSnoozeNextWeek
         }
+    }
+
+    public func title(language: JarvisAppLanguage) -> String {
+        JarvisInsightsLocalization.string(localizationKey, language: language)
+    }
+
+    public var title: String {
+        title(language: .en)
     }
 
     public func timestamp(after now: Date) -> String {
@@ -753,9 +814,17 @@ public enum JarvisProactiveSnoozeOption: String, CaseIterable, Identifiable, Sen
         case .tomorrowMorning:
             target = JarvisProactiveLogic.tomorrowAtSeven(after: now)
         case .nextWeek:
+            let maxAllowed = now.addingTimeInterval(Self.maxSnoozeInterval)
             let today = calendar.startOfDay(for: now)
-            let next = calendar.date(byAdding: .day, value: 7, to: today) ?? today.addingTimeInterval(7 * 86_400)
-            target = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: next) ?? next
+            let sevenDays = calendar.date(byAdding: .day, value: 7, to: today) ?? today.addingTimeInterval(7 * 86_400)
+            let candidate = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: sevenDays) ?? sevenDays
+            if candidate <= maxAllowed {
+                target = candidate
+            } else {
+                let sixDays = calendar.date(byAdding: .day, value: 6, to: today) ?? today.addingTimeInterval(6 * 86_400)
+                let fallback = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: sixDays) ?? sixDays
+                target = min(fallback, maxAllowed)
+            }
         }
         return formatter.string(from: target)
     }

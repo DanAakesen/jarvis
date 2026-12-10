@@ -259,6 +259,21 @@ extension JarvisPageChromeScaffold where Footer == EmptyView, Decorated == Jarvi
     }
 }
 
+extension JarvisPageChromeScaffold where Decorated == JarvisPageHeaderContent<Header, Content> {
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.init(
+            activity: activity, hidesNavigationBar: hidesNavigationBar,
+            header: header, content: content, decorate: { $0 }, footer: footer
+        )
+    }
+}
+
 /// The page's one headline, written from real data. Key words are orange. Loading and error states pass no
 /// phrase, so only the title shows.
 struct JarvisPageHeadline: View {

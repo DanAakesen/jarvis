@@ -43,8 +43,10 @@ struct JarvisProactiveArea: View {
     @State private var filter: JarvisProactiveFilter = .all
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var statusRefreshFailure: JarvisInsightsFailure?
+    @State private var openItems: [JarvisProactiveItem] = []
+    @State private var openItemsLoaded = false
     @State private var allItems: [JarvisProactiveItem] = []
-    @State private var itemsLoaded = false
+    @State private var allItemsLoaded = false
     @State private var itemsFailure: JarvisInsightsFailure?
     @State private var runs: [JarvisProactiveRun] = []
     @State private var runsLoaded = false
@@ -69,6 +71,10 @@ struct JarvisProactiveArea: View {
 
     private var now: Date { fixedNow ?? Date() }
 
+    private var itemsLoaded: Bool {
+        openItemsLoaded || allItemsLoaded
+    }
+
     private var loadedStatus: JarvisProactiveStatus? {
         if case .loaded(let value) = status { return value }
         return nil
@@ -89,14 +95,15 @@ struct JarvisProactiveArea: View {
     }
 
     private var mergedItems: [JarvisProactiveItem] {
-        guard let notificationItem, !allItems.contains(where: { $0.id == notificationItem.id }) else {
-            return allItems
+        let base = JarvisProactiveLogic.merge(open: openItems, all: allItems)
+        guard let notificationItem, !base.contains(where: { $0.id == notificationItem.id }) else {
+            return base
         }
-        return [notificationItem] + allItems
+        return [notificationItem] + base
     }
 
     private var filteredItems: [JarvisProactiveItem] {
-        JarvisProactiveLogic.filter(mergedItems, by: filter)
+        JarvisProactiveLogic.filter(mergedItems, by: filter, now: now)
     }
 
     private var dayGroups: [JarvisProactiveDayGroup] {
@@ -120,7 +127,7 @@ struct JarvisProactiveArea: View {
                             JarvisPanel {
                                 JarvisFailureNotice(
                                     title: text(.notConfigured),
-                                    message: "Sign in and connect Jarvis to load Proactive.",
+                                    message: text(.proactiveSignInConnect),
                                     actionTitle: text(.retry),
                                     action: onRetryConfiguration
                                 )
@@ -194,23 +201,28 @@ struct JarvisProactiveArea: View {
         } else if let failure = statusRefreshFailure ?? statusFailureOnly {
             JarvisFreshness(
                 state: failure == .offline || failure == .timedOut ? .stale : .failed,
-                text: failure == .offline || failure == .timedOut ? "Offline" : "Error"
+                text: failure == .offline || failure == .timedOut
+                    ? text(.statusOfflineShort)
+                    : text(.statusErrorShort)
             )
         } else if let loadedStatus {
             switch JarvisProactiveLogic.statusLine(loadedStatus) {
             case .checking:
                 JarvisFreshness(state: .partial, text: text(.proactiveChecking))
             case .off:
-                JarvisFreshness(state: .stale, text: loadedStatus.paused ? "Paused" : "Off")
+                JarvisFreshness(
+                    state: .stale,
+                    text: loadedStatus.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff)
+                )
             case .unavailable:
-                JarvisFreshness(state: .stale, text: "Off")
+                JarvisFreshness(state: .stale, text: text(.proactiveStateOff))
             case .quietHours(let next):
-                let detail = next.map { "Quiet until \(shortTime($0))" } ?? "Quiet hours"
+                let detail = next.map { formatted(.proactiveQuietUntil, shortTime($0)) } ?? text(.proactiveQuietHours)
                 JarvisFreshness(state: .stale, text: detail)
             case .nextCheck(let next):
-                JarvisFreshness(state: .live, text: "Next check \(shortTime(next))")
+                JarvisFreshness(state: .live, text: formatted(.proactiveNextCheckShort, shortTime(next)))
             case .none:
-                JarvisFreshness(state: .live, text: "Active")
+                JarvisFreshness(state: .live, text: text(.proactiveStateActive))
             }
         }
     }
@@ -225,8 +237,8 @@ struct JarvisProactiveArea: View {
             JarvisFloatingBarTabs(
                 title: JarvisDestination.proactive.localizedTitle(language: language),
                 items: [
-                    JarvisTabItem(tag: Tab.log, title: "Log"),
-                    JarvisTabItem(tag: Tab.checks, title: "Checks"),
+                    JarvisTabItem(tag: Tab.log, title: text(.proactiveTabLog)),
+                    JarvisTabItem(tag: Tab.checks, title: text(.proactiveTabChecks)),
                 ],
                 selection: $tab,
                 isHug: true
@@ -234,15 +246,15 @@ struct JarvisProactiveArea: View {
             JarvisFloatingBarSeparator()
             if tab == .log {
                 JarvisFloatingBarMenu(
-                    title: filter.title,
+                    title: filter.title(language: language),
                     systemImage: "line.3.horizontal.decrease",
                     showsTitle: filter != .all,
                     isActive: filter != .all,
                     identifier: "proactive.filter"
                 ) {
-                    Picker("Filter", selection: $filter) {
+                    Picker(text(.statusFilterLabel), selection: $filter) {
                         ForEach(JarvisProactiveFilter.allCases) { option in
-                            Text(option.title).tag(option)
+                            Text(option.title(language: language)).tag(option)
                         }
                     }
                 }
@@ -277,7 +289,7 @@ struct JarvisProactiveArea: View {
         if let notificationFailure {
             JarvisStatusBanner(
                 systemImage: "bell.slash",
-                title: "Could not open that finding",
+                title: text(.proactiveNotificationFailed),
                 message: failureMessage(notificationFailure),
                 isBad: true,
                 actionTitle: notificationRetryID.isEmpty ? nil : text(.retry),
@@ -386,7 +398,7 @@ struct JarvisProactiveArea: View {
                         if status.background?.available == true {
                             let isActive = status.background?.allowsProactiveWakes == true
                             JarvisLabelledButton(
-                                title: isActive ? "Pause" : "Resume",
+                                title: isActive ? text(.proactivePause) : text(.proactiveResume),
                                 systemImage: isActive ? "pause" : "play",
                                 identifier: "proactive.pauseResume",
                                 isBusy: togglingPause,
@@ -398,15 +410,25 @@ struct JarvisProactiveArea: View {
                     }
 
                     HStack(spacing: theme.spacing.large) {
+                        let budgetValue = limit > 0
+                            ? formatted(
+                                .proactiveBudgetSpend,
+                                formatNumber(spent),
+                                "\(formatNumber(limit)) \(text(.currencyUnit))"
+                            )
+                            : "\(formatNumber(spent)) \(text(.currencyUnit))"
                         metricPair(
-                            label: "This month",
-                            value: "\(formatNumber(spent)) of \(formatNumber(limit)) DKK",
+                            label: text(.usagePeriodThisMonth),
+                            value: budgetValue,
                             isWarn: status.budget.state != .ok
                         )
                         if let turns {
+                            let turnsValue = turns.allowedTurns > 0
+                                ? formatted(.usageProactiveTurnsCount, turns.usedTurns, turns.allowedTurns)
+                                : "\(turns.usedTurns)"
                             metricPair(
-                                label: "Turns today",
-                                value: "\(turns.usedTurns) of \(turns.allowedTurns)",
+                                label: text(.proactiveTurnsToday),
+                                value: turnsValue,
                                 isWarn: turns.allowedTurns > 0 && turns.usedTurns >= turns.allowedTurns
                             )
                         }
@@ -416,8 +438,8 @@ struct JarvisProactiveArea: View {
                 .jarvisPadding(.large)
 
                 JarvisOpsRow(
-                    title: "Settings",
-                    note: "Budget, turns, sources, topics, feeds",
+                    title: text(.proactiveSettings),
+                    note: text(.proactiveConfigureNote),
                     showsChevron: true,
                     showsTopDivider: true,
                     identifier: "proactive.settings",
@@ -454,7 +476,7 @@ struct JarvisProactiveArea: View {
                 JarvisEmptyState(
                     title: emptyTitle,
                     message: emptyMessage,
-                    actionTitle: filter != .all ? "Show all" : (canCheckNow ? text(.proactiveCheckNow) : nil),
+                    actionTitle: filter != .all ? text(.showAll) : (canCheckNow ? text(.proactiveCheckNow) : nil),
                     action: filter != .all ? { filter = .all } : (canCheckNow ? { Task { await checkNow() } } : nil)
                 )
             }
@@ -526,7 +548,7 @@ struct JarvisProactiveArea: View {
                                 JarvisInlineTag(title: tag)
                             }
                             if added {
-                                JarvisInlineTag(title: "In Tasks", isAccent: true)
+                                JarvisInlineTag(title: text(.proactiveInTasks), isAccent: true)
                             }
                             if let stateTag = stateTagText(item) {
                                 JarvisInlineTag(title: stateTag)
@@ -537,6 +559,8 @@ struct JarvisProactiveArea: View {
                     JarvisFeedbackPair(
                         selection: feedbackSelection(for: item),
                         isDisabled: busy,
+                        usefulLabel: text(.proactiveUsefulShort),
+                        wrongLabel: text(.proactiveNotUsefulShort),
                         identifierPrefix: "proactive.feedback.\(item.id)",
                         onUseful: { Task { await sendFeedback(.useful, on: item) } },
                         onWrong: { Task { await sendFeedback(.wrong, on: item) } }
@@ -545,7 +569,7 @@ struct JarvisProactiveArea: View {
 
                 if item.feedback == "wrong" || item.fewerLikeThis == true {
                     HStack(spacing: theme.spacing.small) {
-                        Text(item.fewerLikeThis == true ? "Fewer like this noted." : "Noted as a miss.")
+                        Text(item.fewerLikeThis == true ? text(.proactiveFewerNoted) : text(.proactiveMissNoted))
                             .jarvisType(.caption)
                             .foregroundStyle(palette.inkMuted)
                         Spacer(minLength: 0)
@@ -553,7 +577,7 @@ struct JarvisProactiveArea: View {
                             let next = !(item.fewerLikeThis == true)
                             Task { await perform(.fewer(next), on: item) }
                         } label: {
-                            Text(item.fewerLikeThis == true ? "Undo" : "Fewer like this")
+                            Text(item.fewerLikeThis == true ? text(.undo) : text(.proactiveFewerShort))
                                 .jarvisType(.caption)
                                 .foregroundStyle(palette.accentInk)
                         }
@@ -570,13 +594,14 @@ struct JarvisProactiveArea: View {
         let palette = design.palette
         let added = item.todoAdded || addedTaskIDs.contains(item.id)
         let busy = busyIDs.contains(item.id)
-        let actionable = item.state == .new || item.state == .seen
+        let actionable = JarvisProactiveLogic.isEffectivelyOpen(item, now: now)
         let selection = feedbackSelection(for: item)
 
         return JarvisOpsOpenCard(
             title: item.title,
             subtitle: openSubtitle(item),
             leadingDot: itemDot(item),
+            closeTitle: text(.closeSheet),
             closeIdentifier: "proactive.item.\(item.id).close",
             onClose: { expandedID = nil }
         ) {
@@ -591,7 +616,7 @@ struct JarvisProactiveArea: View {
 
                 if !item.evidence.isEmpty {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                        Text("Why")
+                        Text(text(.proactiveWhy))
                             .jarvisType(.caption)
                             .foregroundStyle(palette.inkMuted)
                         ForEach(Array(item.evidence.prefix(5).enumerated()), id: \.offset) { _, evidence in
@@ -614,18 +639,18 @@ struct JarvisProactiveArea: View {
 
                 if added || stateTagText(item) != nil {
                     HStack(spacing: theme.spacing.xSmall) {
-                        if added { JarvisInlineTag(title: "In Tasks", isAccent: true) }
+                        if added { JarvisInlineTag(title: text(.proactiveInTasks), isAccent: true) }
                         if let stateTag = stateTagText(item) { JarvisInlineTag(title: stateTag) }
                     }
                 }
 
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    Text("Was this right?")
+                    Text(text(.proactiveWasThisRight))
                         .jarvisType(.caption)
                         .foregroundStyle(palette.inkMuted)
                     HStack(spacing: theme.spacing.small) {
                         JarvisChip(
-                            title: "Useful",
+                            title: text(.proactiveUsefulShort),
                             systemImage: selection == .useful ? "hand.thumbsup.fill" : "hand.thumbsup",
                             isOn: selection == .useful,
                             isLarge: false,
@@ -634,7 +659,7 @@ struct JarvisProactiveArea: View {
                             Task { await sendFeedback(.useful, on: item) }
                         }
                         JarvisChip(
-                            title: "Not useful",
+                            title: text(.proactiveNotUsefulShort),
                             systemImage: selection == .wrong ? "hand.thumbsdown.fill" : "hand.thumbsdown",
                             isOn: selection == .wrong,
                             isLarge: false,
@@ -644,7 +669,9 @@ struct JarvisProactiveArea: View {
                         }
                         if selection == .wrong || item.fewerLikeThis == true {
                             JarvisChip(
-                                title: item.fewerLikeThis == true ? "Fewer noted" : "Fewer like this",
+                                title: item.fewerLikeThis == true
+                                    ? text(.proactiveFewerChipNoted)
+                                    : text(.proactiveFewerShort),
                                 isOn: item.fewerLikeThis == true,
                                 isLarge: false,
                                 identifier: "proactive.open.fewer.\(item.id)"
@@ -660,7 +687,7 @@ struct JarvisProactiveArea: View {
                 if actionable {
                     HStack(spacing: theme.spacing.small) {
                         JarvisLabelledButton(
-                            title: added ? "In Tasks" : "Add to Tasks",
+                            title: added ? text(.proactiveInTasks) : text(.proactiveAddToTasks),
                             systemImage: added ? "checkmark" : "checklist",
                             identifier: "proactive.addTask.\(item.id)",
                             isDisabled: added || busy
@@ -668,18 +695,18 @@ struct JarvisProactiveArea: View {
                             Task { await addToTasks(item) }
                         }
                         JarvisLabelledMenu(
-                            title: "Snooze",
+                            title: text(.proactiveSnoozeMenu),
                             identifier: "proactive.snooze.\(item.id)",
                             isDisabled: busy
                         ) {
                             ForEach(JarvisProactiveSnoozeOption.allCases) { option in
-                                Button(option.title) {
+                                Button(option.title(language: language)) {
                                     Task { await perform(.snooze(until: option.timestamp(after: now)), on: item) }
                                 }
                             }
                         }
                         JarvisLabelledButton(
-                            title: "Dismiss",
+                            title: text(.proactiveDismiss),
                             systemImage: "xmark",
                             identifier: "proactive.dismiss.\(item.id)",
                             isDisabled: busy
@@ -690,7 +717,7 @@ struct JarvisProactiveArea: View {
                 }
 
                 JarvisLabelledButton(
-                    title: "Talk about it in Chat",
+                    title: text(.proactiveTalkInChat),
                     systemImage: "bubble.left",
                     identifier: "proactive.chat.\(item.id)",
                     isBusy: openingChatID == item.id,
@@ -723,29 +750,29 @@ struct JarvisProactiveArea: View {
 
     private func latestPanel(_ status: JarvisProactiveStatus) -> some View {
         let brain = status.background
-        return JarvisPanel(title: "Latest") {
+        return JarvisPanel(title: text(.proactiveLatest)) {
             VStack(alignment: .leading, spacing: 0) {
                 JarvisKeyValueRow(
-                    label: "Last wake",
+                    label: text(.proactiveLastWake),
                     value: lastWakeValue(status),
                     isMono: true
                 )
                 JarvisKeyValueRow(
-                    label: "It ended with",
+                    label: text(.proactiveLastOutcome),
                     value: lastOutcomeValue(status),
                     tone: lastOutcomeTone(status),
                     showsTopDivider: true
                 )
                 if let digest = brain?.lastDigest {
                     JarvisKeyValueRow(
-                        label: "Morning digest",
+                        label: text(.proactiveMorningDigest),
                         value: digestSummary(digest),
                         showsTopDivider: true
                     )
                 }
                 if let reflection = brain?.lastReflection {
                     JarvisKeyValueRow(
-                        label: "About me",
+                        label: text(.proactiveLastReflectionLabel),
                         value: reflectionSummary(reflection),
                         showsTopDivider: true
                     )
@@ -753,8 +780,8 @@ struct JarvisProactiveArea: View {
                 if let queue = brain?.slots.queue {
                     let queued = queue.pending + queue.retrying
                     JarvisKeyValueRow(
-                        label: "In the queue",
-                        value: queued == 0 ? "Empty" : "\(queued) waiting",
+                        label: text(.proactiveInTheQueue),
+                        value: queued == 0 ? text(.empty) : formatted(.proactiveWaitingCount, queued),
                         isMono: queued > 0,
                         showsTopDivider: true
                     )
@@ -765,7 +792,7 @@ struct JarvisProactiveArea: View {
 
     private var checksSection: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisGroupHeading(title: "Checks", count: runsLoaded ? runs.count : nil)
+            JarvisGroupHeading(title: text(.proactiveTabChecks), count: runsLoaded ? runs.count : nil)
             if let runsFailure, runs.isEmpty {
                 JarvisPanel {
                     JarvisFailureNotice(
@@ -790,7 +817,7 @@ struct JarvisProactiveArea: View {
                 JarvisPanel {
                     JarvisEmptyState(
                         title: text(.proactiveNoRuns),
-                        message: "Checks appear here once Proactive runs."
+                        message: text(.proactiveNoChecksDetail)
                     )
                 }
                 .accessibilityIdentifier("proactive.runs.empty")
@@ -810,7 +837,7 @@ struct JarvisProactiveArea: View {
                         }
                         if !showAllRuns, runs.count > 5 {
                             JarvisOpsRow(
-                                title: "\(runs.count - 5) more checks",
+                                title: formatted(.proactiveMoreChecks, runs.count - 5),
                                 showsChevron: true,
                                 showsTopDivider: true,
                                 identifier: "proactive.runs.more"
@@ -827,7 +854,7 @@ struct JarvisProactiveArea: View {
 
     private func sourcesSection(_ sources: [JarvisProactiveSourceStatus]) -> some View {
         JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisGroupHeading(title: "Sources", count: sources.count)
+            JarvisGroupHeading(title: text(.proactiveSources), count: sources.count)
             JarvisPanel(isFlush: true) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
@@ -871,13 +898,17 @@ struct JarvisProactiveArea: View {
         let statusRepository: JarvisRepository<JarvisProactiveStatus> = await JarvisAppCache.repository(
             .proactive, scope: "status"
         ) { try await client.fetchStatus(validator: $0) }
-        let itemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
+        let openItemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
+            .proactive, scope: "items"
+        ) { try await client.fetchItems(validator: $0) }
+        let allItemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
             .proactive, scope: "all-items"
         ) { try await client.fetchAllItems(validator: $0) }
 
         async let statusDone: Void = consumeStatus(statusRepository, client: client, force: force)
-        async let itemsDone: Void = consumeItems(itemsRepository, force: force)
-        _ = await (statusDone, itemsDone)
+        async let openDone: Void = consumeOpenItems(openItemsRepository, force: force)
+        async let allDone: Void = consumeAllItems(allItemsRepository, force: force)
+        _ = await (statusDone, openDone, allDone)
     }
 
     private func consumeStatus(
@@ -916,25 +947,50 @@ struct JarvisProactiveArea: View {
         }
     }
 
-    private func consumeItems(
+    private func consumeOpenItems(
         _ repository: JarvisRepository<[JarvisProactiveItem]>,
         force: Bool
     ) async {
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
-            case .cached where itemsLoaded:
+            case .cached where openItemsLoaded:
+                continue
+            case .cached(let value, _), .fresh(let value):
+                openItems = value
+                openItemsLoaded = true
+                itemsFailure = nil
+            case .refreshing:
+                break
+            case .failed(let error, let cached):
+                if let cached {
+                    openItems = cached
+                    openItemsLoaded = true
+                }
+                itemsFailure = JarvisInsightsFailure(error)
+            }
+        }
+    }
+
+    private func consumeAllItems(
+        _ repository: JarvisRepository<[JarvisProactiveItem]>,
+        force: Bool
+    ) async {
+        for await update in repository.updates(force: force) {
+            if Task.isCancelled { return }
+            switch update {
+            case .cached where allItemsLoaded:
                 continue
             case .cached(let value, _), .fresh(let value):
                 allItems = value
-                itemsLoaded = true
+                allItemsLoaded = true
                 itemsFailure = nil
             case .refreshing:
                 break
             case .failed(let error, let cached):
                 if let cached {
                     allItems = cached
-                    itemsLoaded = true
+                    allItemsLoaded = true
                 }
                 itemsFailure = JarvisInsightsFailure(error)
             }
@@ -1003,7 +1059,7 @@ struct JarvisProactiveArea: View {
             await JarvisAppCache.invalidate(.proactive, scope: "status")
             await loadAll(client, force: true)
         } catch {
-            actionFailure = currentlyActive ? "Could not pause Proactive." : "Could not resume Proactive."
+            actionFailure = currentlyActive ? text(.proactivePauseFailed) : text(.proactiveResumeFailed)
         }
     }
 
@@ -1033,6 +1089,15 @@ struct JarvisProactiveArea: View {
             await JarvisAppCache.invalidate(.proactive, scope: "items")
             if let index = allItems.firstIndex(where: { $0.id == item.id }) {
                 allItems[index] = updated
+            } else {
+                allItems.insert(updated, at: 0)
+            }
+            if JarvisProactiveLogic.isEffectivelyOpen(updated, now: now) {
+                if let index = openItems.firstIndex(where: { $0.id == item.id }) {
+                    openItems[index] = updated
+                }
+            } else {
+                openItems.removeAll { $0.id == item.id }
             }
             if notificationItem?.id == item.id {
                 notificationItem = updated
@@ -1070,7 +1135,7 @@ struct JarvisProactiveArea: View {
             try await client.openConversation(id: item.id)
             onOpenChat()
         } catch {
-            actionFailure = "Could not open this finding in Chat."
+            actionFailure = text(.proactiveChatFailed)
         }
     }
 
@@ -1104,6 +1169,10 @@ struct JarvisProactiveArea: View {
         jarvisInsightsText(key, language)
     }
 
+    private func formatted(_ key: JarvisInsightsLocalizationKey, _ args: CVarArg...) -> String {
+        String(format: text(key), locale: language.locale, arguments: args)
+    }
+
     private func shortTime(_ date: Date) -> String {
         JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
     }
@@ -1114,47 +1183,47 @@ struct JarvisProactiveArea: View {
 
     private func summaryInfo(_ status: JarvisProactiveStatus) -> (label: String, tone: JarvisStatusDot.Tone) {
         switch JarvisProactiveLogic.statusLine(status) {
-        case .checking: ("Checking", .accent)
-        case .off: (status.paused ? "Paused" : "Off", .neutral)
-        case .unavailable: ("Unavailable", .neutral)
-        case .quietHours: ("Quiet hours", .neutral)
-        case .nextCheck, .none: ("Active", .ok)
+        case .checking: (text(.proactiveChecking), .accent)
+        case .off: (status.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff), .neutral)
+        case .unavailable: (text(.unavailable), .neutral)
+        case .quietHours: (text(.proactiveQuietHours), .neutral)
+        case .nextCheck, .none: (text(.proactiveStateActive), .ok)
         }
     }
 
     private func lastCheckText(_ status: JarvisProactiveStatus) -> String? {
         let raw = status.background?.lastWake?.at ?? status.lastRun?.occurredAt
         guard let raw, let date = JarvisInsightsDates.parse(raw) else { return nil }
-        return "last check \(shortTime(date))"
+        return formatted(.proactiveLastCheck, shortTime(date))
     }
 
     private func todaySummaryText(_ count: Int) -> String {
-        if count == 0 { return "Nothing found today" }
-        if count == 1 { return "Found 1 thing today" }
-        return "Found \(count) things today"
+        if count == 0 { return text(.proactiveNothingToday) }
+        if count == 1 { return text(.proactiveFoundOneToday) }
+        return formatted(.proactiveFoundManyToday, count)
     }
 
     private var emptyTitle: String {
         switch filter {
-        case .all: "Nothing here yet"
-        case .open: "No open findings"
-        case .snoozed: "Nothing snoozed"
-        case .dismissed: "Nothing dismissed"
+        case .all: text(.proactiveEmptyAllTitle)
+        case .open: text(.proactiveEmpty)
+        case .snoozed: text(.proactiveEmptySnoozedTitle)
+        case .dismissed: text(.proactiveEmptyDismissedTitle)
         }
     }
 
     private var emptyMessage: String {
         switch filter {
-        case .all: "Findings appear here when Proactive notices something worth flagging."
-        case .open: "You are caught up."
-        case .snoozed: "Snoozed findings appear here until they come back."
-        case .dismissed: "Dismissed findings appear here."
+        case .all: text(.proactiveEmptyAllMessage)
+        case .open: text(.proactiveEmptyOpenMessage)
+        case .snoozed: text(.proactiveEmptySnoozedMessage)
+        case .dismissed: text(.proactiveEmptyDismissedMessage)
         }
     }
 
     private func itemDot(_ item: JarvisProactiveItem) -> JarvisStatusDot.Tone? {
         if item.state == .dismissed { return .neutral }
-        if item.state == .snoozed { return .warn }
+        if JarvisProactiveLogic.isActiveSnooze(item, now: now) { return .warn }
         if item.urgency == .timeCritical { return .accent }
         return item.state == .new ? .accent : nil
     }
@@ -1174,17 +1243,19 @@ struct JarvisProactiveArea: View {
     }
 
     private func stateTagText(_ item: JarvisProactiveItem) -> String? {
-        switch item.state {
-        case .new, .seen:
-            return nil
-        case .dismissed:
-            return "Dismissed"
-        case .snoozed:
-            if let raw = item.snoozedUntil, let date = JarvisInsightsDates.parse(raw) {
-                return "Snoozed to \(JarvisInsightsDates.format(date, language: language, dateStyle: .short, timeStyle: .short))"
-            }
-            return "Snoozed"
+        if item.state == .dismissed {
+            return text(.proactiveDismissedTag)
         }
+        if JarvisProactiveLogic.isActiveSnooze(item, now: now) {
+            if let raw = item.snoozedUntil, let date = JarvisInsightsDates.parse(raw) {
+                return formatted(
+                    .proactiveSnoozedTo,
+                    JarvisInsightsDates.format(date, language: language, dateStyle: .short, timeStyle: .short)
+                )
+            }
+            return text(.proactiveFilterSnoozed)
+        }
+        return nil
     }
 
     private func sourceTags(for item: JarvisProactiveItem) -> [String] {
@@ -1224,7 +1295,7 @@ struct JarvisProactiveArea: View {
         if let run = status.lastRun, let date = JarvisInsightsDates.parse(run.occurredAt) {
             return shortTime(date)
         }
-        return "Never"
+        return text(.never)
     }
 
     private func lastOutcomeValue(_ status: JarvisProactiveStatus) -> String {
@@ -1266,8 +1337,8 @@ struct JarvisProactiveArea: View {
     private func reflectionSummary(_ reflection: PiBrainStatus.ProfileReflection) -> String {
         let when = JarvisInsightsDates.parse(reflection.at).map(shortTime) ?? ""
         let detail = reflection.memoriesSaved > 0
-            ? "\(reflection.memoriesSaved) saved"
-            : (reflection.profileChanged ? "Profile updated" : "No changes")
+            ? formatted(.proactiveMemoriesSaved, reflection.memoriesSaved)
+            : (reflection.profileChanged ? text(.proactiveReflectionUpdated) : text(.proactiveReflectionNoChange))
         return when.isEmpty ? detail : "\(when) · \(detail)"
     }
 
@@ -1282,8 +1353,10 @@ struct JarvisProactiveArea: View {
     private func runNote(_ run: JarvisProactiveRun) -> String {
         switch run.status {
         case .done:
-            if run.findingCount == 0 { return "Nothing new" }
-            return run.findingCount == 1 ? "1 finding" : "\(run.findingCount) findings"
+            if run.findingCount == 0 { return text(.proactiveNoFindings) }
+            return run.findingCount == 1
+                ? text(.proactiveFinding)
+                : formatted(.proactiveFindings, run.findingCount)
         case .running:
             return text(.proactiveRunRunning)
         case .failed:
@@ -1327,7 +1400,7 @@ struct JarvisProactiveArea: View {
         case "unavailable":
             return text(JarvisProactiveLogic.sourceReason(source.reason))
         case "stale":
-            return "Stale"
+            return text(.statusStale)
         case "ok":
             return nil
         default:
@@ -1336,7 +1409,7 @@ struct JarvisProactiveArea: View {
     }
 
     private func sourceTrailing(_ source: JarvisProactiveSourceStatus) -> String {
-        if source.state == "disabled" { return "Off" }
+        if source.state == "disabled" { return text(.proactiveSourceOff) }
         if let raw = source.observedAt, let date = JarvisInsightsDates.parse(raw) {
             return shortTime(date)
         }
@@ -1353,10 +1426,10 @@ struct JarvisProactiveArea: View {
 
     private func failureTitle(_ failure: JarvisInsightsFailure) -> String {
         switch failure {
-        case .offline, .timedOut: "Offline"
+        case .offline, .timedOut: text(.statusOfflineShort)
         case .signInRequired: text(.signInNeeded)
         case .unavailable, .notConfigured: text(.unavailable)
-        default: "Could not load Proactive"
+        default: text(.proactiveLoadFailed)
         }
     }
 

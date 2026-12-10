@@ -109,7 +109,7 @@ final class UsageCostChartTests: XCTestCase {
                 role: "chat", model: "gpt-5.4", at: "2026-11-29T10:01:00Z"
             ),
             JarvisUsageEntry(
-                agent: "jarvis", source: "voice", metric: "voice_turns", quantity: 4,
+                agent: "jarvis", source: "voice", metric: "turns", quantity: 4,
                 costUsd: 0.25, costDkk: 1.75, role: "voice", model: "gpt-realtime-1.5",
                 at: "2026-11-30T09:00:00Z"
             ),
@@ -121,8 +121,8 @@ final class UsageCostChartTests: XCTestCase {
         let report = JarvisUsageReport(
             period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
             entries: entries, totalEntries: "4", healthCostTotals: [
-                .init(period: "2026-11-29", dkk: 1.40, estimatedEntries: 0),
-                .init(period: "2026-11-30", dkk: 1.75, estimatedEntries: 0),
+                .init(period: "2026-11-29", dkk: 1.40, usd: 0.20, estimatedEntries: 0),
+                .init(period: "2026-11-30", dkk: 1.75, usd: 0.25, estimatedEntries: 0),
             ]
         )
         XCTAssertTrue(report.isValid)
@@ -147,6 +147,61 @@ final class UsageCostChartTests: XCTestCase {
         let features = summary.breakdownSlices(tab: .feature, currency: .usd)
         XCTAssertEqual(features.map(\.name), ["Voice", "Chat"])
         XCTAssertEqual(features.first?.value ?? -1, 0.25, accuracy: 0.001)
+    }
+
+    func testUsdUsesBackendTotalsWhenTruncatedAndSuppressesPartialEntrySums() {
+        let truncatedReport = JarvisUsageReport(
+            period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
+            entries: [
+                JarvisUsageEntry(
+                    agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
+                    quantity: 5_000, costUsd: 1.00, costDkk: 7.00, at: "2026-11-30T10:00:00Z"
+                ),
+            ],
+            totalEntries: "1250",
+            truncated: true,
+            healthCostTotals: [
+                .init(period: "2026-11-30", dkk: 14.00, usd: 2.00, estimatedEntries: 0),
+            ]
+        )
+        let truncatedSummary = JarvisUsageSummary(report: truncatedReport, period: .sevenDays)
+        XCTAssertTrue(truncatedSummary.hasUsdCosts)
+        XCTAssertEqual(truncatedSummary.totalCost(in: .usd) ?? -1, 2.00, accuracy: 0.001)
+        let usdSourceLast = truncatedSummary.sourceBuckets(currency: .usd).last
+        XCTAssertEqual(usdSourceLast?.total ?? -1, 2.00, accuracy: 0.001)
+        XCTAssertEqual(usdSourceLast?.bySource["other"] ?? -1, 1.00, accuracy: 0.001)
+
+        let partialEntriesReport = JarvisUsageReport(
+            period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
+            entries: [
+                JarvisUsageEntry(
+                    taskId: "t1", taskTitle: "Task with USD", agent: "jarvis", source: "jarvis_model",
+                    metric: "input_tokens", quantity: 1_000, costUsd: 1.00, costDkk: 7.00, at: "2026-11-30T09:00:00Z"
+                ),
+                JarvisUsageEntry(
+                    taskId: "t2", taskTitle: "Task missing USD", agent: "codex", source: "codex",
+                    metric: "turns", quantity: 2, costUsd: nil, costDkk: 21.00, at: "2026-11-30T10:00:00Z"
+                ),
+            ],
+            totalEntries: "2",
+            healthCostTotals: [
+                .init(period: "2026-11-30", dkk: 28.00, estimatedEntries: 0),
+            ]
+        )
+        let partialSummary = JarvisUsageSummary(report: partialEntriesReport, period: .sevenDays)
+        XCTAssertFalse(partialSummary.hasUsdCosts)
+        XCTAssertNil(partialSummary.totalCost(in: .usd))
+
+        let dkkTasks = partialSummary.topTasks(currency: .dkk, limit: nil)
+        XCTAssertEqual(dkkTasks.map(\.id), ["t2", "t1"])
+        XCTAssertTrue(dkkTasks.allSatisfy(\.hasValue))
+
+        let usdTasks = partialSummary.topTasks(currency: .usd, limit: nil)
+        XCTAssertEqual(usdTasks.map(\.id), ["t1", "t2"])
+        XCTAssertEqual(usdTasks[0].value, 1.00, accuracy: 0.001)
+        XCTAssertTrue(usdTasks[0].hasValue)
+        XCTAssertFalse(usdTasks[1].hasValue)
+        XCTAssertEqual(usdTasks[1].value, 0)
     }
 
     func testUsdReturnsNilWhenReportCarriesNoUsdCosts() {

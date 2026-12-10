@@ -148,21 +148,37 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         }
         let days = calendar.dateComponents([.day], from: start, to: calendar.startOfDay(for: end)).day! + 1
         var entries: [[String: Any]] = []
+        var dailyTotals: [String: (dkk: Double, usd: Double, estimated: Int)] = [:]
+        var monthlyTotals: [String: (dkk: Double, usd: Double, estimated: Int)] = [:]
         if mode != .empty {
             for day in 0..<days {
-                let at = Self.iso(calendar.date(byAdding: .day, value: -day, to: end)!)
+                let dayDate = calendar.date(byAdding: .day, value: -day, to: end)!
+                let at = Self.iso(dayDate)
+                let dayParts = calendar.dateComponents([.year, .month, .day], from: dayDate)
+                let dayKey = String(format: "%04d-%02d-%02d", dayParts.year ?? 0, dayParts.month ?? 0, dayParts.day ?? 0)
+                let monthKey = String(dayKey.prefix(7))
+                func recordCost(dkk: Double, usd: Double, estimated: Bool) {
+                    var d = dailyTotals[dayKey] ?? (0, 0, 0)
+                    d.dkk += dkk; d.usd += usd; if estimated { d.estimated += 1 }
+                    dailyTotals[dayKey] = d
+                    var m = monthlyTotals[monthKey] ?? (0, 0, 0)
+                    m.dkk += dkk; m.usd += usd; if estimated { m.estimated += 1 }
+                    monthlyTotals[monthKey] = m
+                }
                 let project: (String, String) = day % 3 == 0 ? ("p-ios", "Jarvis iOS") : ("p-web", "Jarvis web")
                 let sandboxDkk = 1.5 + Double(day % 4) * 0.5
+                let sandboxUsd = (sandboxDkk / 7.0 * 100).rounded() / 100
                 entries.append([
                     "taskId": "task-\(day % 4)", "taskTitle": "Task \(day % 4 + 1)",
                     "projectId": project.0, "projectName": project.1,
                     "agent": "codex", "source": "sandbox", "metric": "minutes",
                     "quantity": Double(10 + day % 5),
-                    "costUsd": (sandboxDkk / 7.0 * 100).rounded() / 100,
+                    "costUsd": sandboxUsd,
                     "costDkk": sandboxDkk,
                     "role": "chat", "model": "gpt-5-mini",
                     "at": at, "estimated": false,
                 ])
+                recordCost(dkk: sandboxDkk, usd: sandboxUsd, estimated: false)
                 if day % 2 == 0 {
                     entries.append([
                         "taskId": NSNull(), "taskTitle": NSNull(), "projectId": NSNull(), "projectName": NSNull(),
@@ -171,6 +187,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                         "role": "chat", "model": "gpt-5",
                         "at": at, "estimated": true,
                     ])
+                    recordCost(dkk: 0.8, usd: 0.11, estimated: true)
                     entries.append([
                         "taskId": NSNull(), "taskTitle": NSNull(), "projectId": NSNull(), "projectName": NSNull(),
                         "agent": "jarvis", "source": "jarvis_model", "metric": "output_tokens",
@@ -178,6 +195,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                         "role": "chat", "model": "gpt-5",
                         "at": at, "estimated": false,
                     ])
+                    recordCost(dkk: 0.42, usd: 0.06, estimated: false)
                 }
                 if day % 3 == 1 {
                     entries.append([
@@ -187,12 +205,31 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                         "role": "research", "model": "gpt-5-mini",
                         "at": at, "estimated": false,
                     ])
+                    recordCost(dkk: 1.2, usd: 0.17, estimated: false)
                 }
             }
         }
+        let healthCostTotals: [[String: Any]] = dailyTotals.keys.sorted().map { key in
+            let v = dailyTotals[key]!
+            return [
+                "period": key,
+                "dkk": (v.dkk * 100).rounded() / 100,
+                "usd": (v.usd * 100).rounded() / 100,
+                "estimatedEntries": v.estimated,
+            ]
+        }
+        let monthlyCostTotals: [[String: Any]] = monthlyTotals.keys.sorted().map { key in
+            let v = monthlyTotals[key]!
+            return [
+                "period": key,
+                "dkk": (v.dkk * 100).rounded() / 100,
+                "usd": (v.usd * 100).rounded() / 100,
+                "estimatedEntries": v.estimated,
+            ]
+        }
         var from: Any = NSNull()
         if period != "all" { from = Self.iso(start) }
-        return [
+        var payload: [String: Any] = [
             "period": period,
             "from": from,
             "to": Self.iso(end),
@@ -206,6 +243,12 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                 "tools": mode == .empty ? [] : [["tool": "web_search", "count": "5"], ["tool": "calendar", "count": "2"]],
             ],
         ]
+        if period == "all" {
+            payload["monthlyCostTotals"] = monthlyCostTotals
+        } else {
+            payload["healthCostTotals"] = healthCostTotals
+        }
+        return payload
     }
 
     // MARK: Status

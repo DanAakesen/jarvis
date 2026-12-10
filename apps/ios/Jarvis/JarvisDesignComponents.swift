@@ -1465,6 +1465,7 @@ struct JarvisOpsOpenCard<Content: View>: View {
     var subtitle: String?
     var leadingDot: JarvisStatusDot.Tone?
     var trailingMeta: String?
+    var closeTitle = "Close"
     var closeIdentifier = ""
     let onClose: () -> Void
     @ViewBuilder let content: () -> Content
@@ -1500,10 +1501,10 @@ struct JarvisOpsOpenCard<Content: View>: View {
                         .padding(.top, 2)
                 }
                 JarvisIconButton(
-                    title: "Close",
+                    title: closeTitle,
                     systemImage: "xmark",
-                    style: .plain,
                     identifier: closeIdentifier,
+                    showsBackground: false,
                     action: onClose
                 )
             }
@@ -1659,6 +1660,8 @@ struct JarvisFeedbackPair: View {
 
     let selection: Selection
     var isDisabled = false
+    var usefulLabel = "Useful"
+    var wrongLabel = "Not useful"
     var identifierPrefix = "feedback"
     let onUseful: () -> Void
     let onWrong: () -> Void
@@ -1669,7 +1672,7 @@ struct JarvisFeedbackPair: View {
         HStack(spacing: 4) {
             button(
                 systemImage: selection == .useful ? "hand.thumbsup.fill" : "hand.thumbsup",
-                label: "Useful",
+                label: usefulLabel,
                 tint: selection == .useful ? palette.positive : palette.inkFaint,
                 background: selection == .useful ? palette.positive.opacity(0.14) : Color.clear,
                 identifier: "\(identifierPrefix).useful",
@@ -1678,7 +1681,7 @@ struct JarvisFeedbackPair: View {
             )
             button(
                 systemImage: selection == .wrong ? "hand.thumbsdown.fill" : "hand.thumbsdown",
-                label: "Not useful",
+                label: wrongLabel,
                 tint: selection == .wrong ? palette.critical : palette.inkFaint,
                 background: selection == .wrong ? palette.critical.opacity(0.14) : Color.clear,
                 identifier: "\(identifierPrefix).wrong",

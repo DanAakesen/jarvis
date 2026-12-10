@@ -44,6 +44,7 @@ struct JarvisUsageArea: View {
     @State private var requestID = UUID()
 
     @State private var proactiveStatus: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
+    @State private var proactiveRefreshFailure: JarvisInsightsFailure?
     @State private var proactiveReloadToken = 0
 
     private var now: Date { fixedNow ?? Date() }
@@ -90,7 +91,7 @@ struct JarvisUsageArea: View {
                             JarvisPanel {
                                 JarvisFailureNotice(
                                     title: text(.notConfigured),
-                                    message: "Sign in and connect Jarvis to load Usage.",
+                                    message: text(.usageSignIn),
                                     actionTitle: text(.retry),
                                     action: onRetryConfiguration
                                 )
@@ -152,7 +153,7 @@ struct JarvisUsageArea: View {
         }
         .task(id: "\(tab == .limits)-\(proactiveReloadToken)") {
             if tab == .limits {
-                await loadProactiveStatus(force: proactiveReloadToken > 0)
+                await loadProactiveStatus(force: true)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -171,15 +172,19 @@ struct JarvisUsageArea: View {
         } else if let refreshFailure {
             JarvisFreshness(
                 state: refreshFailure == .offline || refreshFailure == .timedOut ? .stale : .failed,
-                text: refreshFailure == .offline || refreshFailure == .timedOut ? "Offline" : "Error"
+                text: refreshFailure == .offline || refreshFailure == .timedOut
+                    ? text(.statusOfflineShort)
+                    : text(.statusErrorShort)
             )
         } else if case .failed(let failure) = load {
             JarvisFreshness(
                 state: failure == .offline || failure == .timedOut ? .stale : .failed,
-                text: failure == .offline || failure == .timedOut ? "Offline" : "Error"
+                text: failure == .offline || failure == .timedOut
+                    ? text(.statusOfflineShort)
+                    : text(.statusErrorShort)
             )
         } else if let asOf = summary?.asOf {
-            JarvisFreshness(state: .live, text: "Updated \(shortTime(asOf))")
+            JarvisFreshness(state: .live, text: formatted(.updatedAt, shortTime(asOf)))
         }
     }
 
@@ -188,9 +193,9 @@ struct JarvisUsageArea: View {
             JarvisFloatingBarTabs(
                 title: JarvisDestination.usage.localizedTitle(language: language),
                 items: [
-                    JarvisTabItem(tag: Tab.overview, title: "Overview"),
-                    JarvisTabItem(tag: Tab.breakdown, title: "Breakdown"),
-                    JarvisTabItem(tag: Tab.limits, title: "Limits"),
+                    JarvisTabItem(tag: Tab.overview, title: text(.overview)),
+                    JarvisTabItem(tag: Tab.breakdown, title: text(.usageBreakdown)),
+                    JarvisTabItem(tag: Tab.limits, title: text(.usageTabLimits)),
                 ],
                 selection: $tab,
                 isHug: true
@@ -203,14 +208,14 @@ struct JarvisUsageArea: View {
                 isActive: period != .default,
                 identifier: "usage.period"
             ) {
-                Picker("Period", selection: $period) {
+                Picker(text(.usageRangeLabel), selection: $period) {
                     ForEach(JarvisUsagePeriod.designSelectablePeriods) { option in
                         Text(periodFullLabel(option)).tag(option)
                     }
                 }
             }
             JarvisFloatingBarButton(
-                title: "Refresh",
+                title: text(.refresh),
                 systemImage: "arrow.clockwise",
                 isDisabled: isRefreshing || client == nil,
                 identifier: "usage.refresh"
@@ -252,7 +257,7 @@ struct JarvisUsageArea: View {
             JarvisPanel {
                 JarvisEmptyState(
                     title: text(.usageNoUsage),
-                    message: "Usage appears here once Jarvis runs models, tools or sandbox tasks in this period."
+                    message: text(.usageNoUsageBody)
                 )
             }
             .accessibilityIdentifier("usage.empty")
@@ -276,7 +281,8 @@ struct JarvisUsageArea: View {
 
     private func spendHeroPanel(_ summary: JarvisUsageSummary) -> some View {
         let palette = design.palette
-        let sourceBuckets = summary.sourceBuckets(currency: currency)
+        let canRenderCurrency = currency == .dkk || summary.hasUsdCosts
+        let sourceBuckets = canRenderCurrency ? summary.sourceBuckets(currency: currency) : []
         let activeSources = orderedSources(in: sourceBuckets)
         let chartBuckets = makeSpendChartBuckets(sourceBuckets, sources: activeSources)
         let maxValue = sourceBuckets.map(\.total).max() ?? 0
@@ -312,7 +318,7 @@ struct JarvisUsageArea: View {
                 }
 
                 if currency == .usd && !summary.hasUsdCosts {
-                    Text("USD totals are only shown when the backend reports USD cost on usage entries.")
+                    Text(text(.usageUsdTotalsUnavailable))
                         .jarvisType(.caption)
                         .foregroundStyle(palette.inkMuted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -322,7 +328,7 @@ struct JarvisUsageArea: View {
                     HStack(spacing: theme.spacing.small) {
                         JarvisInlineTag(title: bucketRangeLabel(selectedBucket), isAccent: true)
                         Spacer(minLength: 0)
-                        Button("Clear") {
+                        Button(text(.clear)) {
                             selectedBucketID = nil
                         }
                         .jarvisType(.caption)
@@ -358,12 +364,12 @@ struct JarvisUsageArea: View {
                 if summary.hasEstimates || summary.truncated {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         if summary.hasEstimates {
-                            Text("Includes estimated model costs.")
+                            Text(text(.usageIncludesEstimatedCosts))
                                 .jarvisType(.caption)
                                 .foregroundStyle(palette.inkFaint)
                         }
                         if summary.truncated {
-                            Text("Showing the latest entries of \(summary.totalEntries) recorded.")
+                            Text(formatted(.usageShowingLatestTruncated, summary.entries.count, summary.totalEntries))
                                 .jarvisType(.caption)
                                 .foregroundStyle(palette.inkFaint)
                         }
@@ -387,14 +393,22 @@ struct JarvisUsageArea: View {
                 ]
             )
         }
+        let averageLabel: String
+        switch summary.period.bucketKind {
+        case .day: averageLabel = formatted(.usageAvgPerDay, formatCompactCount(totals.averagePerBucket))
+        case .week: averageLabel = formatted(.usageAvgPerWeek, formatCompactCount(totals.averagePerBucket))
+        case .month: averageLabel = formatted(.usageAvgPerMonth, formatCompactCount(totals.averagePerBucket))
+        }
 
-        return JarvisPanel(title: "Tokens") {
+        return JarvisPanel(title: text(.usageTokens)) {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 HStack(spacing: theme.spacing.large) {
-                    tokenStat(label: "Input", value: formatCompactCount(totals.inputTokens))
-                    tokenStat(label: "Output", value: formatCompactCount(totals.outputTokens))
-                    tokenStat(label: "Per day", value: formatCompactCount(totals.averagePerBucket))
+                    tokenStat(label: text(.usageInputTokens), value: formatCompactCount(totals.inputTokens))
+                    tokenStat(label: text(.usageOutputTokens), value: formatCompactCount(totals.outputTokens))
                     Spacer(minLength: 0)
+                    Text(averageLabel)
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkMuted)
                 }
 
                 if !chartBuckets.isEmpty && maxTokens > 0 {
@@ -409,8 +423,8 @@ struct JarvisUsageArea: View {
                     .accessibilityIdentifier("usage.tokenChart")
 
                     JarvisLegend(items: [
-                        JarvisLegendItem(id: "input", title: "Input", value: formatCompactCount(totals.inputTokens), color: palette.accent),
-                        JarvisLegendItem(id: "output", title: "Output", value: formatCompactCount(totals.outputTokens), color: palette.positive),
+                        JarvisLegendItem(id: "input", title: text(.usageInputTokens), value: formatCompactCount(totals.inputTokens), color: palette.accent),
+                        JarvisLegendItem(id: "output", title: text(.usageOutputTokens), value: formatCompactCount(totals.outputTokens), color: palette.positive),
                     ])
                 }
             }
@@ -441,10 +455,10 @@ struct JarvisUsageArea: View {
             }
             return JarvisOpsTableRow(id: row.id, leading: row.model, columns: [tokenCell, costCell])
         }
-        return JarvisPanel(title: "By model", isFlush: true) {
+        return JarvisPanel(title: text(.usageByModel), isFlush: true) {
             JarvisOpsTable(
-                leadingHeader: "Model",
-                columnHeaders: ["Tokens", currency.code],
+                leadingHeader: text(.usageColumnModel),
+                columnHeaders: [text(.usageTokens), currency.code],
                 rows: tableRows,
                 isLeadingMono: true
             )
@@ -458,16 +472,16 @@ struct JarvisUsageArea: View {
         let totals = summary.totals(in: selectedBucket)
         var rows: [(String, String)] = []
         if totals.sandboxMinutes > 0 {
-            rows.append(("Sandbox", "\(formatDecimal(totals.sandboxMinutes)) min"))
+            rows.append((text(.usageSandbox), "\(formatDecimal(totals.sandboxMinutes)) \(text(.usageMinutesUnit))"))
         }
         if totals.tokens > 0 {
-            rows.append(("Tokens", formatCompactCount(totals.tokens)))
+            rows.append((text(.usageTokens), formatCompactCount(totals.tokens)))
         }
         if totals.turns > 0 {
-            rows.append(("Turns", formatWhole(totals.turns)))
+            rows.append((text(.usageTurns), formatWhole(totals.turns)))
         }
         if totals.premiumRequests > 0 {
-            rows.append(("Copilot premium requests", formatWhole(totals.premiumRequests)))
+            rows.append((text(.usagePremiumRequestsLabel), formatWhole(totals.premiumRequests)))
         }
         return Group {
             if !rows.isEmpty {
@@ -491,27 +505,27 @@ struct JarvisUsageArea: View {
 
     private func breakdownBody(_ summary: JarvisUsageSummary) -> some View {
         let slices = summary.breakdownSlices(tab: breakdownTab, currency: currency, in: selectedBucket)
-        let tasks = summary.topTasks(in: selectedBucket)
+        let tasks = summary.topTasks(currency: currency, in: selectedBucket, limit: nil)
         let hasNamedTasks = tasks.contains { $0.taskId != nil }
 
         return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            JarvisPanel(title: "Breakdown") {
+            JarvisPanel(title: text(.usageBreakdown)) {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     JarvisSegmentedBar(
-                        title: "Breakdown",
+                        title: text(.usageBreakdown),
                         identifierPrefix: "usage.breakdown",
                         items: JarvisUsageBreakdownTab.allCases.map {
-                            JarvisTabItem(tag: $0, title: $0.title)
+                            JarvisTabItem(tag: $0, title: $0.title(language: language))
                         },
                         selection: $breakdownTab
                     )
 
                     if slices.isEmpty {
                         JarvisEmptyState(
-                            title: "No breakdown data",
+                            title: text(.usageBreakdownEmpty),
                             message: currency == .usd && !summary.hasUsdCosts
-                                ? "Switch to DKK to view breakdown shares for this period."
-                                : "No recorded usage matches this filter."
+                                ? text(.usageBreakdownSwitchDkk)
+                                : text(.usageBreakdownEmptyDetail)
                         )
                     } else {
                         JarvisThemeVStack(alignment: .leading, spacing: .small) {
@@ -543,20 +557,20 @@ struct JarvisUsageArea: View {
 
     private func topTasksPanel(_ tasks: [JarvisUsageTaskRank], summary: JarvisUsageSummary) -> some View {
         let visible = showAllTasks ? tasks : Array(tasks.prefix(JarvisUsageSummary.topTaskLimit))
-        return JarvisPanel(title: "Top tasks", isFlush: true) {
+        return JarvisPanel(title: text(.usageTopTasks), isFlush: true) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(visible.enumerated()), id: \.element.id) { index, task in
                     JarvisOpsRow(
                         title: task.title ?? sourceTitle(task.source),
                         note: sourceTitle(task.source),
-                        trailing: formatAmount(task.value, usesCost: summary.usesCost),
+                        trailing: task.hasValue ? formatAmount(task.value, usesCost: summary.usesCost) : "—",
                         isTrailingMono: true,
                         showsTopDivider: index > 0
                     )
                 }
                 if !showAllTasks && tasks.count > JarvisUsageSummary.topTaskLimit {
                     JarvisOpsRow(
-                        title: "\(tasks.count - JarvisUsageSummary.topTaskLimit) more tasks",
+                        title: formatted(.usageMoreTasks, tasks.count - JarvisUsageSummary.topTaskLimit),
                         showsChevron: true,
                         showsTopDivider: true
                     ) {
@@ -569,16 +583,16 @@ struct JarvisUsageArea: View {
     }
 
     private func toolCallsPanel(_ summary: JarvisUsageSummary) -> some View {
-        JarvisPanel(title: "Tool calls", isFlush: true) {
+        JarvisPanel(title: text(.usageToolCallsTitle), isFlush: true) {
             if summary.toolCalls.isEmpty {
                 JarvisEmptyState(
-                    title: "No tool calls",
-                    message: summary.toolCallsAreDaily ? "No tool calls recorded today." : "No tool calls in this period."
+                    title: text(.usageNoToolCalls),
+                    message: summary.toolCallsAreDaily ? text(.usageNoToolCalls) : text(.usageNoToolCallsPeriod)
                 )
                 .jarvisPadding(.large)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(summary.toolCalls.enumerated()), id: \.element.id) { index, call in
+                    ForEach(Array(summary.toolCalls.enumerated()), id: \.offset) { index, call in
                         JarvisOpsRow(
                             title: JarvisStatusLogic.readable(call.tool),
                             note: toolCallNote(call, isDaily: summary.toolCallsAreDaily),
@@ -589,8 +603,8 @@ struct JarvisUsageArea: View {
                     }
                     if let codexCalls = summary.codexResearchCalls, codexCalls > 0 {
                         JarvisOpsRow(
-                            title: "Codex web research",
-                            note: "Today",
+                            title: text(.usageCodexWebResearch),
+                            note: text(.today),
                             trailing: "\(codexCalls)",
                             isTrailingMono: true,
                             showsTopDivider: true
@@ -611,27 +625,29 @@ struct JarvisUsageArea: View {
                 proactiveLimitsPanel
             }
 
-            JarvisPanel(title: "Counted in \(periodFullLabel(period).lowercased())") {
+            JarvisPanel(title: formatted(.usageCountedIn, periodFullLabel(period).lowercased())) {
                 VStack(alignment: .leading, spacing: 0) {
                     JarvisKeyValueRow(
-                        label: "Copilot premium requests",
+                        label: text(.usagePremiumRequestsLabel),
                         value: totals.premiumRequests > 0 ? formatWhole(totals.premiumRequests) : "0",
                         isMono: true
                     )
                     JarvisKeyValueRow(
-                        label: "Sandbox time",
-                        value: totals.sandboxMinutes > 0 ? "\(formatDecimal(totals.sandboxMinutes)) min" : "0 min",
+                        label: text(.usageSandboxTime),
+                        value: totals.sandboxMinutes > 0
+                            ? "\(formatDecimal(totals.sandboxMinutes)) \(text(.usageMinutesUnit))"
+                            : "0 \(text(.usageMinutesUnit))",
                         isMono: true,
                         showsTopDivider: true
                     )
                     JarvisKeyValueRow(
-                        label: "Model tokens",
+                        label: text(.usageModelTokens),
                         value: totals.tokens > 0 ? formatCompactCount(totals.tokens) : "0",
                         isMono: true,
                         showsTopDivider: true
                     )
                     JarvisKeyValueRow(
-                        label: "Recorded turns",
+                        label: text(.usageRecordedTurns),
                         value: totals.turns > 0 ? formatWhole(totals.turns) : "0",
                         isMono: true,
                         showsTopDivider: true
@@ -646,16 +662,16 @@ struct JarvisUsageArea: View {
     private var proactiveLimitsPanel: some View {
         switch proactiveStatus {
         case .loading:
-            JarvisPanel(title: "Proactive limits") {
+            JarvisPanel(title: text(.usageProactiveLimits)) {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     JarvisSkeletonLine(width: theme.spacing.large * 10)
                     JarvisSkeletonLine()
                 }
             }
         case .failed(let failure):
-            JarvisPanel(title: "Proactive limits") {
+            JarvisPanel(title: text(.usageProactiveLimits)) {
                 JarvisFailureNotice(
-                    title: "Could not load Proactive limits",
+                    title: text(.usageProactiveLoadFailed),
                     message: text(failure.localizationKey),
                     actionTitle: canRetry(failure) ? text(.retry) : nil,
                     action: canRetry(failure) ? { proactiveReloadToken += 1 } : nil
@@ -669,45 +685,80 @@ struct JarvisUsageArea: View {
                 ? design.palette.critical
                 : (status.budget.state == .warn ? design.palette.caution : design.palette.accent)
 
-            JarvisPanel(title: "Proactive limits", isFlush: true) {
-                VStack(alignment: .leading, spacing: 0) {
-                    JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                        JarvisBulletMeter(
-                            name: "Monthly budget",
-                            value: spent,
-                            goal: max(limit, 1),
-                            maximum: max(limit, spent),
-                            valueText: "\(formatDecimal(spent)) DKK",
-                            goalText: "of \(formatDecimal(limit)) DKK",
-                            color: budgetColor
-                        )
-                        if let turns {
-                            let turnColor: Color = turns.allowedTurns > 0 && turns.usedTurns >= turns.allowedTurns
-                                ? design.palette.caution : design.palette.accent
-                            JarvisBulletMeter(
-                                name: "Turns today",
-                                value: Double(turns.usedTurns),
-                                goal: Double(max(turns.allowedTurns, 1)),
-                                maximum: Double(max(turns.allowedTurns, turns.usedTurns)),
-                                valueText: "\(turns.usedTurns)",
-                                goalText: "of \(turns.allowedTurns)",
-                                color: turnColor
-                            )
-                        }
-                    }
-                    .jarvisPadding(.large)
-
-                    JarvisOpsRow(
-                        title: "Proactive settings",
-                        note: "Monthly budget and daily turn limit",
-                        showsChevron: true,
-                        showsTopDivider: true,
-                        identifier: "usage.proactiveSettings",
-                        action: onOpenProactiveSettings
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                if let proactiveRefreshFailure {
+                    JarvisStatusBanner(
+                        systemImage: proactiveRefreshFailure == .offline || proactiveRefreshFailure == .timedOut
+                            ? "wifi.slash" : "exclamationmark.triangle",
+                        title: text(.usageProactiveStatusStale),
+                        message: text(proactiveRefreshFailure.localizationKey),
+                        isBad: proactiveRefreshFailure != .offline && proactiveRefreshFailure != .timedOut,
+                        actionTitle: canRetry(proactiveRefreshFailure) ? text(.retry) : nil,
+                        action: canRetry(proactiveRefreshFailure) ? { proactiveReloadToken += 1 } : nil
                     )
+                    .accessibilityIdentifier("usage.limits.stale")
                 }
+
+                JarvisPanel(title: text(.usageProactiveLimits), isFlush: true) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                            if limit > 0 {
+                                JarvisBulletMeter(
+                                    name: text(.usageProactiveMonthlyBudget),
+                                    value: spent,
+                                    goal: limit,
+                                    maximum: max(limit, spent),
+                                    valueText: "\(formatDecimal(spent)) \(text(.currencyUnit))",
+                                    goalText: formatted(.usageProactiveBudgetOf, formatDecimal(limit)),
+                                    color: budgetColor
+                                )
+                            } else {
+                                JarvisKeyValueRow(
+                                    label: text(.usageProactiveMonthlyBudget),
+                                    value: spent > 0
+                                        ? "\(formatDecimal(spent)) \(text(.currencyUnit)) · \(text(.usageProactiveLimitUnset))"
+                                        : text(.usageProactiveLimitUnset),
+                                    isMono: true
+                                )
+                            }
+                            if let turns {
+                                if turns.allowedTurns > 0 {
+                                    let turnColor: Color = turns.usedTurns >= turns.allowedTurns
+                                        ? design.palette.caution : design.palette.accent
+                                    JarvisBulletMeter(
+                                        name: text(.usageProactiveDailyTurns),
+                                        value: Double(turns.usedTurns),
+                                        goal: Double(turns.allowedTurns),
+                                        maximum: Double(max(turns.allowedTurns, turns.usedTurns)),
+                                        valueText: "\(turns.usedTurns)",
+                                        goalText: formatted(.usageProactiveTurnsOf, turns.allowedTurns),
+                                        color: turnColor
+                                    )
+                                } else {
+                                    JarvisKeyValueRow(
+                                        label: text(.usageProactiveDailyTurns),
+                                        value: "\(turns.usedTurns) · \(text(.usageProactiveLimitUnset))",
+                                        isMono: true,
+                                        showsTopDivider: limit <= 0
+                                    )
+                                }
+                            }
+                        }
+                        .jarvisPadding(.large)
+
+                        JarvisOpsRow(
+                            title: text(.usageProactiveEditLimits),
+                            note: text(.usageProactiveEditLimitsNote),
+                            showsChevron: true,
+                            showsTopDivider: true,
+                            identifier: "usage.proactiveSettings",
+                            action: onOpenProactiveSettings
+                        )
+                    }
+                }
+                .jarvisStale(proactiveRefreshFailure != nil)
+                .accessibilityIdentifier("usage.limits")
             }
-            .accessibilityIdentifier("usage.limits")
         }
     }
 
@@ -772,22 +823,29 @@ struct JarvisUsageArea: View {
 
     private func loadProactiveStatus(force: Bool) async {
         guard let proactiveClient else { return }
-        if case .loaded = proactiveStatus, !force { return }
         let repository: JarvisRepository<JarvisProactiveStatus> = await JarvisAppCache.repository(
             .proactive, scope: "status"
         ) { try await proactiveClient.fetchStatus(validator: $0) }
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
-            case .cached(let value, _), .fresh(let value):
+            case .cached(let value, isStale: true):
                 proactiveStatus = .loaded(value)
+            case .cached(let value, isStale: false), .fresh(let value):
+                proactiveStatus = .loaded(value)
+                proactiveRefreshFailure = nil
             case .refreshing:
                 break
             case .failed(let error, let cached):
+                let failure = JarvisInsightsFailure(error)
                 if let cached {
                     proactiveStatus = .loaded(cached)
+                    proactiveRefreshFailure = failure
+                } else if case .loaded = proactiveStatus {
+                    proactiveRefreshFailure = failure
                 } else {
-                    proactiveStatus = .failed(JarvisInsightsFailure(error))
+                    proactiveStatus = .failed(failure)
+                    proactiveRefreshFailure = nil
                 }
             }
         }
@@ -799,18 +857,22 @@ struct JarvisUsageArea: View {
         jarvisInsightsText(key, language)
     }
 
+    private func formatted(_ key: JarvisInsightsLocalizationKey, _ args: CVarArg...) -> String {
+        String(format: text(key), locale: language.locale, arguments: args)
+    }
+
     private func shortTime(_ date: Date) -> String {
         JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
     }
 
     private func periodShortLabel(_ period: JarvisUsagePeriod) -> String {
         switch period {
-        case .currentMonth: "Month"
-        case .lastMonth: "Last mo."
-        case .sevenDays: "7 d"
-        case .thirtyDays: "30 d"
-        case .ninetyDays: "90 d"
-        case .all: "All"
+        case .currentMonth: text(.usagePeriodShortMonth)
+        case .lastMonth: text(.usagePeriodShortLastMonth)
+        case .sevenDays: text(.usageRange7)
+        case .thirtyDays: text(.usageRange30)
+        case .ninetyDays: text(.usageRange90)
+        case .all: text(.usageRangeAll)
         }
     }
 
@@ -822,14 +884,10 @@ struct JarvisUsageArea: View {
         let rangeCaption = selectedBucket.map(bucketRangeLabel) ?? periodFullLabel(summary.period)
         guard summary.usesCost else {
             let count = summary.value(in: selectedBucket)
-            return ("\(formatWhole(count)) records", "\(rangeCaption) · no cost reported")
+            return ("\(formatWhole(count)) \(text(.usageRecords))", formatted(.usageNoCostReported, rangeCaption))
         }
         if currency == .usd {
-            if let bucket = selectedBucket {
-                let bucketUsd = summary.sourceBuckets(currency: .usd).first { $0.id == bucket.id }?.total ?? 0
-                return (summary.hasUsdCosts ? formatCurrency(bucketUsd, currency: .usd) : "—", rangeCaption)
-            }
-            if let usd = summary.totalUsdCost {
+            if let usd = summary.value(in: selectedBucket, currency: .usd) {
                 return (formatCurrency(usd, currency: .usd), rangeCaption)
             }
             return ("—", rangeCaption)
@@ -880,19 +938,19 @@ struct JarvisUsageArea: View {
 
     private func sourceTitle(_ source: String) -> String {
         switch source {
-        case "jarvis_model": "Jarvis models"
-        case "sandbox": "Factory sandbox"
-        case "copilot": "Copilot"
-        case "codex": "Codex"
-        case "voice": "Voice"
-        case "other": "Other"
+        case "jarvis_model": text(.usageSourceModel)
+        case "sandbox": text(.usageSourceSandbox)
+        case "copilot": text(.usageSourceCopilot)
+        case "codex": text(.usageSourceCodex)
+        case "voice": text(.usageSourceVoice)
+        case "other": text(.usageSourceOther)
         default: JarvisStatusLogic.readable(source)
         }
     }
 
     private func sliceTitle(_ slice: JarvisUsageSlice) -> String {
         if let name = slice.name, !name.isEmpty { return name }
-        if slice.id == "no-project" { return "No project" }
+        if slice.id == "no-project" { return text(.usageNoProject) }
         return sourceTitle(slice.id)
     }
 
@@ -905,7 +963,7 @@ struct JarvisUsageArea: View {
     }
 
     private func toolCallNote(_ call: JarvisUsageToolCount, isDaily: Bool) -> String? {
-        isDaily ? "Today" : nil
+        isDaily ? text(.today) : nil
     }
 
     private func bucketAxisLabel(startKey: String, kind: JarvisUsageBucketKind) -> String {
@@ -941,7 +999,16 @@ struct JarvisUsageArea: View {
     private func formatAxisValue(_ value: Double, usesCost: Bool) -> String {
         guard usesCost else { return formatWhole(value) }
         if currency == .usd {
+            if value > 0 && value < 1 {
+                return String(format: "$%.2f", value)
+            }
+            if value < 10 {
+                return String(format: "$%.1f", value)
+            }
             return String(format: "$%.0f", value)
+        }
+        if value > 0 && value < 1 {
+            return "\(formatDecimal(value)) kr"
         }
         return "\(formatWhole(value)) kr"
     }
@@ -949,7 +1016,7 @@ struct JarvisUsageArea: View {
     private func formatCurrency(_ value: Double, currency: JarvisUsageCurrency) -> String {
         switch currency {
         case .dkk:
-            return "\(formatDecimal(value)) DKK"
+            return "\(formatDecimal(value)) \(text(.currencyUnit))"
         case .usd:
             return "$\(formatDecimal(value))"
         }
@@ -984,10 +1051,10 @@ struct JarvisUsageArea: View {
 
     private func failureTitle(_ failure: JarvisInsightsFailure) -> String {
         switch failure {
-        case .offline, .timedOut: "Offline"
+        case .offline, .timedOut: text(.statusOfflineShort)
         case .signInRequired: text(.signInNeeded)
         case .unavailable, .notConfigured: text(.unavailable)
-        default: "Could not load Usage"
+        default: text(.usageLoadFailed)
         }
     }
 

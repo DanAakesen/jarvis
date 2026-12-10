@@ -81,12 +81,20 @@ public enum JarvisUsageBreakdownTab: String, CaseIterable, Identifiable, Sendabl
 
     public var id: String { rawValue }
 
-    public var title: String {
+    public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
-        case .feature: "Feature"
-        case .project: "Project"
-        case .agent: "Agent"
+        case .feature: .usageBreakdownFeature
+        case .project: .usageGroupProject
+        case .agent: .usageGroupAgent
         }
+    }
+
+    public func title(language: JarvisAppLanguage) -> String {
+        JarvisInsightsLocalization.string(localizationKey, language: language)
+    }
+
+    public var title: String {
+        title(language: .en)
     }
 }
 
@@ -165,7 +173,15 @@ public struct JarvisUsageDailyTools: Codable, Equatable, Sendable {
 public struct JarvisUsageCostTotal: Codable, Equatable, Sendable {
     public let period: String
     public let dkk: Double
+    public let usd: Double?
     public let estimatedEntries: Int
+
+    public init(period: String, dkk: Double, usd: Double? = nil, estimatedEntries: Int) {
+        self.period = period
+        self.dkk = dkk
+        self.usd = usd
+        self.estimatedEntries = estimatedEntries
+    }
 }
 
 public struct JarvisUsageReport: Codable, Equatable, Sendable {
@@ -245,7 +261,8 @@ public struct JarvisUsageReport: Codable, Equatable, Sendable {
     private static func validCost(_ total: JarvisUsageCostTotal, monthly: Bool) -> Bool {
         let day = monthly ? total.period + "-01" : total.period
         guard let date = JarvisInsightsDates.date(fromDayKey: day) else { return false }
-        return total.dkk.isFinite && total.dkk >= 0 && total.estimatedEntries >= 0
+        let usdValid = total.usd.map { $0.isFinite && $0 >= 0 } ?? true
+        return total.dkk.isFinite && total.dkk >= 0 && usdValid && total.estimatedEntries >= 0
             && JarvisInsightsDates.dayKey(date) == day
     }
 
@@ -281,6 +298,23 @@ public struct JarvisUsageTaskRank: Equatable, Identifiable, Sendable {
     public let title: String?
     public let source: String
     public let value: Double
+    public let hasValue: Bool
+
+    public init(
+        id: String,
+        taskId: String?,
+        title: String?,
+        source: String,
+        value: Double,
+        hasValue: Bool = true
+    ) {
+        self.id = id
+        self.taskId = taskId
+        self.title = title
+        self.source = source
+        self.value = value
+        self.hasValue = hasValue
+    }
 }
 
 public struct JarvisUsageTotals: Equatable, Sendable {
@@ -352,7 +386,9 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let usesCost: Bool
     public let hasEstimates: Bool
     public let totalValue: Double
+    public let totalUsdCost: Double?
     public let buckets: [JarvisUsageBucket]
+    public let usdBuckets: [JarvisUsageBucket]
     public let toolCalls: [JarvisUsageToolCount]
     public let codexResearchCalls: Int?
     public let toolCallsAreDaily: Bool
@@ -373,7 +409,25 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         let pricedTotals = usesCost && costTotals?.isEmpty == false ? costTotals : nil
         totalValue = pricedTotals?.reduce(0) { $0 + $1.dkk }
             ?? report.entries.reduce(0) { $0 + Self.measure($1, usesCost: usesCost) }
-        buckets = Self.makeBuckets(report: report, period: period, usesCost: usesCost, costTotals: pricedTotals)
+        buckets = Self.makeBuckets(
+            report: report, period: period, usesCost: usesCost, costTotals: pricedTotals, currency: .dkk
+        )
+        if let pricedTotals, pricedTotals.allSatisfy({ $0.usd != nil }) {
+            totalUsdCost = pricedTotals.reduce(0) { $0 + ($1.usd ?? 0) }
+            usdBuckets = Self.makeBuckets(
+                report: report, period: period, usesCost: true, costTotals: pricedTotals, currency: .usd
+            )
+        } else if !report.truncated,
+                  report.entries.contains(where: { $0.costUsd != nil }),
+                  report.entries.allSatisfy({ $0.costDkk == nil || $0.costUsd != nil }) {
+            totalUsdCost = report.entries.reduce(0) { $0 + ($1.costUsd ?? 0) }
+            usdBuckets = Self.makeBuckets(
+                report: report, period: period, usesCost: true, costTotals: nil, currency: .usd
+            )
+        } else {
+            totalUsdCost = nil
+            usdBuckets = []
+        }
         toolCallsAreDaily = report.toolCalls == nil && report.dailyToolUsage != nil
         toolCallsAvailable = report.toolCalls != nil || report.dailyToolUsage != nil
         toolCalls = (report.toolCalls ?? report.dailyToolUsage?.tools ?? [])
@@ -384,19 +438,26 @@ public struct JarvisUsageSummary: Equatable, Sendable {
 
     public var isEmpty: Bool { entries.isEmpty && totalValue == 0 }
 
-    /// Real USD cost reported on entries. `healthCostTotals` and `monthlyCostTotals` only carry DKK, so USD is
-    /// derived strictly from entry-level `costUsd` and never converted with a synthetic rate.
-    public var hasUsdCosts: Bool { entries.contains { $0.costUsd != nil } }
-
-    public var totalUsdCost: Double? {
-        guard hasUsdCosts else { return nil }
-        return entries.reduce(0) { $0 + ($1.costUsd ?? 0) }
-    }
+    /// True when the report supplies complete USD totals — either from backend `healthCostTotals` /
+    /// `monthlyCostTotals` (`usd` field) or from an untruncated entry list where every priced entry carries `costUsd`.
+    /// Partial USD sums are never presented as a total.
+    public var hasUsdCosts: Bool { totalUsdCost != nil }
 
     public func totalCost(in currency: JarvisUsageCurrency) -> Double? {
         switch currency {
         case .dkk: usesCost ? totalValue : nil
         case .usd: totalUsdCost
+        }
+    }
+
+    public func value(in bucket: JarvisUsageBucket? = nil, currency: JarvisUsageCurrency) -> Double? {
+        switch currency {
+        case .dkk:
+            return value(in: bucket)
+        case .usd:
+            guard hasUsdCosts else { return nil }
+            guard let bucket else { return totalUsdCost }
+            return usdBuckets.first(where: { $0.startKey == bucket.startKey })?.value
         }
     }
 
@@ -427,7 +488,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     }
 
     public func sourceBuckets(currency: JarvisUsageCurrency) -> [JarvisUsageSourceBucket] {
-        buckets.map { bucket in
+        let usdByKey = Dictionary(uniqueKeysWithValues: usdBuckets.map { ($0.startKey, $0.value) })
+        return buckets.map { bucket in
             let list = entries(in: bucket)
             var bySource: [String: Double] = [:]
             for entry in list {
@@ -441,11 +503,15 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 }
             }
             let sum = bySource.values.reduce(0, +)
-            // When DKK healthCostTotals carry daily totals beyond the truncated entry window, keep the bucket total truthful.
-            if currency == .dkk, usesCost, bucket.value > sum + 0.0001 {
-                bySource["other", default: 0] += bucket.value - sum
+            let authoritative: Double?
+            switch currency {
+            case .dkk: authoritative = usesCost ? bucket.value : nil
+            case .usd: authoritative = usdByKey[bucket.startKey]
             }
-            let total = currency == .dkk ? max(bucket.value, sum) : sum
+            if let authoritative, authoritative > sum + 0.0001 {
+                bySource["other", default: 0] += authoritative - sum
+            }
+            let total = authoritative.map { max($0, sum) } ?? sum
             return JarvisUsageSourceBucket(
                 startKey: bucket.startKey, endKey: bucket.endKey, kind: bucket.kind,
                 bySource: bySource, total: total
@@ -639,23 +705,73 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     // MARK: Top tasks
 
     public func topTasks(in bucket: JarvisUsageBucket? = nil) -> [JarvisUsageTaskRank] {
-        var ranks: [String: JarvisUsageTaskRank] = [:]
+        topTasks(currency: .dkk, in: bucket, limit: Self.topTaskLimit)
+    }
+
+    public func topTasks(
+        currency: JarvisUsageCurrency,
+        in bucket: JarvisUsageBucket? = nil,
+        limit: Int? = topTaskLimit
+    ) -> [JarvisUsageTaskRank] {
+        struct Accumulator {
+            var taskId: String?
+            var title: String?
+            var source: String
+            var dkkValue: Double = 0
+            var usdValue: Double = 0
+            var hasUsd = false
+            var missingUsdForPricedEntry = false
+            var hasAnyActivity = false
+        }
+        var accs: [String: Accumulator] = [:]
         for entry in entries(in: bucket) {
             let key = entry.taskId ?? "\(entry.source)-activity"
-            let previous = ranks[key]
-            ranks[key] = JarvisUsageTaskRank(
-                id: key,
-                taskId: entry.taskId,
-                title: previous?.title ?? entry.taskTitle,
-                source: entry.source,
-                value: (previous?.value ?? 0) + Self.measure(entry, usesCost: usesCost)
+            var acc = accs[key] ?? Accumulator(taskId: entry.taskId, title: entry.taskTitle, source: entry.source)
+            if acc.title == nil { acc.title = entry.taskTitle }
+            let dkk = Self.measure(entry, usesCost: usesCost)
+            acc.dkkValue += dkk
+            if let usd = entry.costUsd {
+                acc.usdValue += usd
+                acc.hasUsd = true
+            } else if entry.costDkk != nil {
+                acc.missingUsdForPricedEntry = true
+            }
+            if dkk > 0 || (entry.costUsd ?? 0) > 0 {
+                acc.hasAnyActivity = true
+            }
+            accs[key] = acc
+        }
+        let useUsd = currency == .usd && usesCost
+        let ranked: [JarvisUsageTaskRank] = accs.compactMap { key, acc in
+            guard acc.hasAnyActivity else { return nil }
+            if useUsd {
+                if acc.hasUsd && !acc.missingUsdForPricedEntry {
+                    guard acc.usdValue > 0 else { return nil }
+                    return JarvisUsageTaskRank(
+                        id: key, taskId: acc.taskId, title: acc.title,
+                        source: acc.source, value: acc.usdValue, hasValue: true
+                    )
+                }
+                return JarvisUsageTaskRank(
+                    id: key, taskId: acc.taskId, title: acc.title,
+                    source: acc.source, value: 0, hasValue: false
+                )
+            }
+            guard acc.dkkValue > 0 else { return nil }
+            return JarvisUsageTaskRank(
+                id: key, taskId: acc.taskId, title: acc.title,
+                source: acc.source, value: acc.dkkValue, hasValue: true
             )
         }
-        return ranks.values
-            .filter { $0.value > 0 }
-            .sorted { ($0.value, $1.id) > ($1.value, $0.id) }
-            .prefix(Self.topTaskLimit)
-            .map { $0 }
+        .sorted { left, right in
+            if left.hasValue != right.hasValue { return left.hasValue }
+            if left.value != right.value { return left.value > right.value }
+            return left.id < right.id
+        }
+        if let limit {
+            return Array(ranked.prefix(limit))
+        }
+        return ranked
     }
 
     // MARK: Buckets
@@ -675,7 +791,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         report: JarvisUsageReport,
         period: JarvisUsagePeriod,
         usesCost: Bool,
-        costTotals: [JarvisUsageCostTotal]?
+        costTotals: [JarvisUsageCostTotal]?,
+        currency: JarvisUsageCurrency = .dkk
     ) -> [JarvisUsageBucket] {
         let calendar = utcCalendar
         let end = JarvisInsightsDates.parse(report.to) ?? Date()
@@ -711,14 +828,16 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         var values: [String: Double] = [:]
         if let costTotals {
             for total in costTotals {
-                values[total.period, default: 0] += total.dkk
+                let amount = currency == .usd ? (total.usd ?? 0) : total.dkk
+                values[total.period, default: 0] += amount
             }
         } else {
             for entry in report.entries {
                 guard let date = JarvisInsightsDates.parse(entry.at) else { continue }
                 let day = utcDayKey(date)
                 let key = period == .all ? String(day.prefix(7)) : day
-                values[key, default: 0] += measure(entry, usesCost: usesCost)
+                let amount = currency == .usd ? (entry.costUsd ?? 0) : measure(entry, usesCost: usesCost)
+                values[key, default: 0] += amount
             }
         }
         return ranges.map { start, end in
