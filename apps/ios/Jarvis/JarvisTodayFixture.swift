@@ -102,12 +102,12 @@ struct JarvisTodayFixture {
             JarvisGymLogEntry(
                 performedAt: date(2, 7),
                 session: .chest,
-                lift: JarvisGymLift(exercise: "Bench press", weightKg: 80, reps: 5, sets: 3), durationMinutes: 48
+                muscleGroups: [.chest, .triceps, .core], durationMinutes: 48
             ),
-            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, durationMinutes: 51),
+            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, muscleGroups: [.back, .biceps], durationMinutes: 51),
             JarvisGymLogEntry(
                 performedAt: calendar.date(byAdding: .day, value: -3, to: date(2, 18)) ?? now,
-                session: .legs, durationMinutes: 54
+                session: .legs, muscleGroups: [.quads, .hamstrings, .calves], durationMinutes: 54
             ),
         ]
         return JarvisTodayFixture(
@@ -121,8 +121,7 @@ struct JarvisTodayFixture {
     }
 }
 
-/// Stands in for the vault in the fixture run so the gym sheet can show its saved state.
+/// Stands in for the server in the fixture run.
 struct JarvisFixtureGymLogStore: JarvisGymLogStore {
-    func save(_ entry: JarvisGymLogEntry) async throws {}
     func entries(since: Date) async throws -> [JarvisGymLogEntry] { [] }
 }

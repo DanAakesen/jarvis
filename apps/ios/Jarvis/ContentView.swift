@@ -827,19 +827,16 @@ struct ContentView: View {
         } else if !fixtureMode {
             dependencies.steps = JarvisHealthKitStepsSource(calendar: JarvisHealthSyncWindow.calendar)
             dependencies.dailyActivity = JarvisHealthKitActivitySource()
-            if let notes {
+            if let health {
                 let local = JarvisCombinedGymLogStore(
-                    primary: JarvisCombinedGymLogStore(
-                        primary: JarvisVaultGymLogStore(client: notes),
-                        others: health.map { [JarvisManualWorkoutSource(client: $0)] } ?? []
-                    ),
+                    primary: JarvisManualWorkoutSource(client: health),
                     others: [JarvisHealthKitWorkoutSource()]
                 )
                 dependencies.gym = JarvisCombinedGymLogStore(
-                    primary: local, others: health.map { [JarvisSyncedWorkoutSource(client: $0)] } ?? []
+                    primary: local, others: [JarvisSyncedWorkoutSource(client: health)]
                 )
-                dependencies.calendar = notes.calendarSource
             }
+            if let notes { dependencies.calendar = notes.calendarSource }
         }
         return dependencies
     }
