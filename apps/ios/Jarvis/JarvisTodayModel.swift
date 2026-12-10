@@ -41,6 +41,9 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var dailyActivity = JarvisTodaySection<JarvisDailyActivitySnapshot>()
     @Published private(set) var workouts = JarvisTodaySection<[JarvisGymLogEntry]>()
     @Published private(set) var brief = JarvisTodaySection<JarvisHomeBrief>()
+    @Published private(set) var sleep = JarvisTodaySection<JarvisHomeSleep>()
+    @Published private(set) var energy = JarvisTodaySection<JarvisTodayNutritionBudget>()
+    @Published private(set) var lastLoadedAt: Date?
     private var briefGeneration = 0
     @Published private(set) var now: Date
     @Published var activity = JarvisTodayActivityState(range: .week)
@@ -181,8 +184,13 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedSteps: Void = loadSteps()
         async let loadedWorkouts: Void = loadWorkouts()
         async let loadedActivity: Void = loadActivity()
+        async let loadedSleep: Void = loadSleep()
+        async let loadedEnergy: Void = loadEnergy()
+        async let loadedBrief: Void = refreshBrief(force: false)
         trainingTargets = try? await dependencies.healthClient?.trainingTargets()
-        _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity)
+        _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity, loadedSleep, loadedEnergy,
+                   loadedBrief)
+        lastLoadedAt = dependencies.now()
     }
 
     func refreshWorkouts() async {
@@ -240,23 +248,59 @@ final class JarvisTodayModel: ObservableObject {
     // MARK: Private
 
     private func apply(_ fixture: JarvisTodayFixture) {
-        calendar = JarvisTodaySection(value: JarvisTodayAgenda.upcoming(fixture.entries, now: now), isLoading: false)
+        calendar = JarvisTodaySection(value: fixture.entries.sorted { $0.start < $1.start }, isLoading: false)
         taskData = JarvisTodaySection(value: fixture.tasks, isLoading: false)
         notes = JarvisTodaySection(value: fixture.notes, isLoading: false)
         steps = JarvisTodaySection(value: fixture.steps, isLoading: false)
         workouts = JarvisTodaySection(value: fixture.gymEntries, isLoading: false)
         dailyActivity = JarvisTodaySection(value: fixture.dailyActivity, isLoading: false)
+        sleep = JarvisTodaySection(value: fixture.sleep, isLoading: false)
+        energy = JarvisTodaySection(value: fixture.energy, isLoading: false)
+        brief = JarvisTodaySection(value: fixture.brief(), isLoading: false)
+        lastLoadedAt = now
+    }
+
+    /// Last night and the night before from the health query. No client or no recorded night is "unavailable".
+    private func loadSleep() async {
+        guard let client = dependencies.healthClient else {
+            sleep = Self.merged(sleep, .failure(.unavailable))
+            return
+        }
+        let now = self.now
+        let result: Result<JarvisHomeSleep, JarvisTodayFailure> = await fetch {
+            let period = JarvisHealthPeriod.make(.sevenDays, now: now, timeZone: self.timeCalendar.timeZone)
+            let query = try JarvisHealthQuery(source: .sleep, period: period, limit: 50)
+            let nights = JarvisHealthSleepNight.nights(from: try await client.query(query).items)
+            let recorded = nights.values.filter { $0.total != nil }.sorted { $0.date > $1.date }
+            guard let last = recorded.first else { throw JarvisTodayDataError.unavailable }
+            return JarvisHomeSleep(last: last, previousTotal: recorded.dropFirst().first?.total)
+        }
+        sleep = Self.merged(sleep, result)
+    }
+
+    private func loadEnergy() async {
+        guard let client = dependencies.healthClient else {
+            energy = Self.merged(energy, .failure(.unavailable))
+            return
+        }
+        do {
+            switch try await client.fetchTodayNutritionBudget(validator: nil) {
+            case .modified(let budget, _): energy = Self.merged(energy, .success(budget))
+            case .notModified: break
+            }
+        } catch {
+            energy = Self.merged(energy, .failure(Self.failure(for: error)))
+        }
     }
 
     private func loadCalendar(force: Bool) async {
         let start = timeCalendar.startOfDay(for: now)
         let end = timeCalendar.date(byAdding: .day, value: 30, to: start) ?? start
         let source = dependencies.calendar
-        let currentNow = now
         await load(
             .calendar, scope: "month-" + String(Int(start.timeIntervalSince1970)), force: force, into: \.calendar,
             fetch: { _ in .modified(try await source.entries(from: start, to: end), validator: nil) },
-            map: { JarvisTodayAgenda.upcoming($0, now: currentNow) }
+            map: { $0.sorted { $0.start < $1.start } }
         )
         guard let client = dependencies.notes else { return }
         await load(
