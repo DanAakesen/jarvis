@@ -24,7 +24,14 @@ import { steeringRestartsTask, taskRestartReason } from './work-status.js';
 import { repositoryTools } from './repository-tools.js';
 import { pullRequestTools } from './pull-request-tools.js';
 import { readFactoryDelivery } from './delivery-summary.js';
-import { executeFactoryDeliveryAction, githubAppTools } from './github-app-tools.js';
+import type { FactoryGitHubActionKind } from '@jarvis/contracts';
+import {
+  executeFactoryDeliveryAction,
+  executeFactoryTaskGitHubAction,
+  GitHubPermissionError,
+  githubAppTools,
+  type FactoryTaskGitHubAction,
+} from './github-app-tools.js';
 import { registerReleaseViewRoutes } from './release-view.js';
 import {
   createJarvisIssue,
@@ -459,10 +466,81 @@ export const factoryModule: BackendModule = {
         try {
           await executeFactoryDeliveryAction(app.githubAppTokenIssuer, repository, action, AbortSignal.timeout(15_000));
         } catch (error) {
+          if (error instanceof GitHubPermissionError) return reply.code(403).send({ error: error.message });
           if (error instanceof ToolRefusal) return reply.code(409).send({ error: error.message });
           return reply.code(502).send({ error: 'GitHub could not confirm the action. Refresh before trying again.' });
         }
         return reply.send({ status: kind === 'merge' ? 'merged' : 'rerun_requested' });
+      },
+    );
+
+    app.post<{ Params: { id: string }; Body: { kind: FactoryGitHubActionKind; confirmed: true } }>(
+      '/factory/tasks/:id/github-actions', {
+        schema: {
+          params: { type: 'object', properties: { id: idSchema }, required: ['id'], additionalProperties: false },
+          body: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['kind', 'confirmed'],
+            properties: {
+              kind: {
+                enum: [
+                  'close_issue_done',
+                  'close_issue_not_planned',
+                  'reopen_issue',
+                  'close_pull_request',
+                  'reopen_pull_request',
+                  'delete_branch',
+                ],
+              },
+              confirmed: { const: true },
+            },
+          },
+        },
+      }, async (request, reply) => {
+        if (!isSqlBigInt(request.params.id)) return reply.code(400).send({ error: 'Invalid task ID' });
+        if (!app.taskStore || !app.projectStore || !app.githubAppTokenIssuer) {
+          return reply.code(503).send({ error: 'Factory controls unavailable' });
+        }
+        const task = await app.taskStore.get(request.params.id, 0, 0);
+        if (!task) return reply.code(404).send({ error: 'Task not found' });
+        const project = (await app.projectStore.list()).find((item) => item.id === task.projectId && item.active);
+        if (!project) return reply.code(409).send({ error: 'Task project is inactive or unavailable.' });
+        const { kind } = request.body;
+        let action: FactoryTaskGitHubAction;
+        if (kind === 'close_issue_done' || kind === 'close_issue_not_planned' || kind === 'reopen_issue') {
+          if (typeof task.issueNumber !== 'number') {
+            return reply.code(409).send({ error: 'Task has no linked GitHub issue.' });
+          }
+          action = { kind, issueNumber: task.issueNumber };
+        } else if (kind === 'close_pull_request' || kind === 'reopen_pull_request') {
+          if (!task.pullRequest) {
+            return reply.code(409).send({ error: 'Task has no linked pull request.' });
+          }
+          action = { kind, pullRequestNumber: task.pullRequest.number };
+        } else {
+          if (!task.branch) {
+            return reply.code(409).send({ error: 'Task has no saved branch.' });
+          }
+          action = { kind: 'delete_branch', branch: task.branch };
+        }
+        try {
+          const result = await executeFactoryTaskGitHubAction(
+            app.githubAppTokenIssuer,
+            project.repo,
+            project.default_branch,
+            action,
+            AbortSignal.timeout(15_000),
+          );
+          if (result.changed) {
+            app.publishFactoryBoardChange?.(project.id, 'factory_action', request.id);
+          }
+          return reply.header('Cache-Control', 'no-store').send(result);
+        } catch (error) {
+          if (error instanceof GitHubPermissionError) return reply.code(403).send({ error: error.message });
+          if (error instanceof ToolRefusal) return reply.code(409).send({ error: error.message });
+          return reply.code(502).send({ error: 'GitHub could not confirm the action. Refresh before trying again.' });
+        }
       },
     );
 
@@ -493,7 +571,7 @@ export const factoryModule: BackendModule = {
         body: {
           type: 'object',
           properties: {
-            action: { type: 'string', enum: ['steer', 'pause', 'resume', 'cancel', 'recover'] },
+            action: { type: 'string', enum: ['steer', 'pause', 'resume', 'cancel', 'recover', 'start_again'] },
             message: { type: 'string', minLength: 1, maxLength: 65_536 },
             confirm: { type: 'boolean' },
           },
@@ -513,6 +591,39 @@ export const factoryModule: BackendModule = {
       if (request.body.action === 'steer' && !request.body.message?.trim()) {
         return reply.code(400).send({ error: 'Steering message cannot be empty' });
       }
+      if (request.body.action === 'start_again') {
+        if (!app.taskStore) return reply.code(503).send({ error: 'Task controls are unavailable' });
+        const task = await app.taskStore.get(request.params.id, 0, 0);
+        if (!task) return reply.code(404).send({ error: 'Task not found' });
+        const stoppedWithoutPr = task.state === 'NeedsAttention' && !task.pullRequest &&
+          (task.workerFinished === true || task.latestSessionEndReason === 'done');
+        if (!stoppedWithoutPr) {
+          return reply.code(409).send({
+            error: 'Only tasks that stopped normally without a pull request can be started again',
+          });
+        }
+        if (!task.branch) {
+          return reply.code(409).send({ error: 'This task has no saved branch to start again from' });
+        }
+        const reason = await taskRestartReason(app, request.params.id);
+        if (reason === 'task_not_found') return reply.code(404).send({ error: 'Task not found', reason });
+        if (reason === 'work_status_unverified') {
+          return reply.code(503).send({ error: 'Task restart safety could not be verified', reason });
+        }
+        if (reason === 'issue_closed') {
+          return reply.code(409).send({ error: 'Closed GitHub issues cannot be started again', reason });
+        }
+        if (reason === 'pull_request_merged') {
+          return reply.code(409).send({ error: 'Tasks with a merged pull request cannot be started again', reason });
+        }
+        if (request.body.confirm !== true) {
+          return reply.code(409).send({
+            error: 'Starting this task again starts a paid agent run. Confirm to continue.',
+            reason: 'paid_run_confirmation_required',
+            confirmationRequired: true,
+          });
+        }
+      }
       let steeringRestarts = false;
       if (request.body.action === 'steer') {
         try { steeringRestarts = await steeringRestartsTask(app, request.params.id); }
@@ -529,7 +640,7 @@ export const factoryModule: BackendModule = {
       }
       const command: TaskControlCommand = request.body.action === 'steer'
         ? { action: 'steer', message: request.body.message! }
-        : { action: request.body.action as 'resume' | 'recover' | 'pause' | 'cancel' };
+        : { action: request.body.action as 'resume' | 'recover' | 'pause' | 'cancel' | 'start_again' };
       const result = await controller.control(request.params.id, command);
       if (result.kind === 'not-found') return reply.code(404).send({ error: 'Task not found' });
       if (result.kind === 'invalid-transition') return reply.code(409).send({ error: result.reason ?? 'Task state does not allow this action' });

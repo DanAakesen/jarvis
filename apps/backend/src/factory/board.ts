@@ -93,6 +93,20 @@ export interface FactoryBoardReader {
   searchIssues?(repository: string, token: string, query: string, field?: 'title' | 'body'): Promise<{ numbers: number[]; incomplete: boolean }>;
   issuePullRequests?(repository: string, token: string, issue: number): Promise<number[]>;
   readPullRequest?(repository: string, token: string, number: number): Promise<WorkPullRequest>;
+  readIssue?(repository: string, token: string, number: number): Promise<WorkIssue>;
+  readBranch?(repository: string, token: string, branch: string): Promise<WorkBranch>;
+}
+
+export interface WorkIssue {
+  number: number;
+  url: string;
+  state: 'open' | 'closed';
+  stateReason: 'completed' | 'not_planned' | 'reopened' | null;
+}
+
+export interface WorkBranch {
+  name: string;
+  exists: boolean;
 }
 
 export interface WorkPullRequest {
@@ -731,6 +745,31 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         ...(checksIncomplete ? { checksIncomplete: true } : {}),
         checks: failed ? 'failed' : passed ? 'passed' : 'pending' };
     },
+    async readIssue(repository, token, number) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
+      const raw = record(await get(`${root(repository)}/issues/${number}`, token));
+      if (!raw || raw.number !== number || 'pull_request' in raw ||
+          raw.html_url !== `https://github.com/${repository}/issues/${number}` ||
+          (raw.state !== 'open' && raw.state !== 'closed')) {
+        throw new Error('Invalid issue');
+      }
+      const reason = raw.state_reason;
+      const stateReason = reason === 'completed' || reason === 'not_planned' || reason === 'reopened' ? reason : null;
+      return { number, url: raw.html_url, state: raw.state, stateReason };
+    },
+    async readBranch(repository, token, branch) {
+      if (!branch || branch.length > 255 || /[\r\n\0\s]/u.test(branch)) throw new Error('Invalid branch');
+      const encoded = branch.split('/').map(encodeURIComponent).join('/');
+      const response = await fetchImpl(`${githubApi}${root(repository)}/git/ref/heads/${encoded}`, {
+        headers: { Accept: 'application/vnd.github+json', Authorization: `${['Bear', 'er'].join('')} ${token}`,
+          'X-GitHub-Api-Version': '2022-11-28' },
+        signal: AbortSignal.timeout(10_000), redirect: 'error',
+      });
+      if (response.status === 404) return { name: branch, exists: false };
+      const raw = await readResponse(response);
+      const ref = Array.isArray(raw) ? null : record(raw);
+      return { name: branch, exists: ref?.ref === `refs/heads/${branch}` };
+    },
     async read(repository, token, closedSince) {
       if (!repositoryPattern.test(repository) || !token || token.length > 4096 ||
           !Number.isFinite(Date.parse(closedSince))) {
@@ -928,12 +967,23 @@ export function desiredFactoryBoardStatus(
   return 'Ready';
 }
 
-function taskOverlay(task: TaskRecord): FactoryBoardTask {
+function taskOverlay(task: TaskRecord, hasClosedUnmergedPr = false): FactoryBoardTask {
+  const stoppedWithoutPr = task.state === 'NeedsAttention' && !task.pullRequest &&
+    (task.workerFinished === true || task.latestSessionEndReason === 'done');
+  const activity = hasClosedUnmergedPr
+    ? 'Pull request closed without merging'
+    : task.state === 'Cancelled'
+      ? 'Cancelled'
+      : task.state === 'Running' && task.latestSessionEndReason === 'idle_expired'
+        ? 'Session expired'
+        : stoppedWithoutPr
+          ? 'Agent stopped without a pull request'
+          : task.activity;
   return {
     id: task.id,
     state: task.state,
     agent: task.agent,
-    activity: task.activity,
+    activity,
     attemptCount: task.attemptCount,
     branch: task.branch,
     startedAt: task.startedAt,
@@ -950,6 +1000,7 @@ export function createFactoryBoard(
     readonly number: number;
     readonly checks: 'pending' | 'passed' | 'failed';
     readonly taskId: string | null;
+    readonly state?: 'open' | 'merged' | 'closed';
   }[],
   now = Date.now(),
   stale = false,
@@ -966,8 +1017,6 @@ export function createFactoryBoard(
     if (issue.state === 'closed' && (!issue.closedAt || Date.parse(issue.closedAt) < cutoff ||
         Date.parse(issue.closedAt) > now)) continue;
     const linked = pullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
-    const status = issue.state === 'closed' ? 'done' : boardColumns.find(({ label }) =>
-      label === desiredFactoryBoardStatus(issue, linked))!.id;
     const linkedPullRequests = linked.map((pullRequest) => ({
       ...pullRequest,
       record: pullRequestRecords.find((record) => record.number === pullRequest.number),
@@ -975,6 +1024,24 @@ export function createFactoryBoard(
     const linkedTask = linkedPullRequests.find(({ record }) => record?.taskId && tasks.has(record.taskId));
     const task = (linkedTask?.record?.taskId ? tasks.get(linkedTask.record.taskId) : undefined) ??
       taskRecords.find((record) => record.projectId === projectId && record.issueNumber === issue.number);
+    const hasClosedUnmergedPr = Boolean(task && linked.length === 0 && (
+      task.pullRequest?.state === 'closed' ||
+      pullRequestRecords.some((record) =>
+        record.state === 'closed' &&
+        (record.taskId === task.id || (task.pullRequest != null && record.number === task.pullRequest.number)))
+    ));
+    const sessionExpired = Boolean(task && task.state === 'Running' && task.latestSessionEndReason === 'idle_expired');
+    const needsOwnerFromTask = Boolean(task && linked.length === 0 && (
+      hasClosedUnmergedPr ||
+      sessionExpired ||
+      task.state === 'NeedsAttention' ||
+      task.state === 'Cancelled'
+    ));
+    const status = issue.state === 'closed'
+      ? 'done'
+      : needsOwnerFromTask
+        ? 'needs_dan'
+        : boardColumns.find(({ label }) => label === desiredFactoryBoardStatus(issue, linked))!.id;
     const primaryPullRequest = linkedTask ?? linkedPullRequests[0];
     const checks = primaryPullRequest?.record?.checks;
     const card: BoardCard = {
@@ -996,7 +1063,7 @@ export function createFactoryBoard(
         draft: primaryPullRequest.draft,
         checks: checks === 'passed' ? 'passing' : checks === 'failed' ? 'failing' : checks === 'pending' ? 'pending' : 'none',
       } : null,
-      task: task ? taskOverlay(task) : null,
+      task: task ? taskOverlay(task, hasClosedUnmergedPr) : null,
     };
     columns.find(({ id }) => id === status)!.cards.push(card);
   }

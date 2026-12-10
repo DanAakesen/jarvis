@@ -116,3 +116,56 @@ it('places every worker-claimed issue in In progress, including CopilotLocal, on
   expect(cards.find((card) => card.issue.number === 1)!.issue).toMatchObject({ worker: null, labels: ['CopilotLocal'] });
   expect(cards.find((card) => card.issue.number === 3)!.issue.worker).toBe('Copilot');
 });
+
+it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled tasks in Needs Dan until the GitHub issue closes', () => {
+  const mkIssue = (number: number, state: 'open' | 'closed', labels: string[] = ['Jarvis']) => ({
+    number, url: `https://github.com/acme/app/issues/${number}`, title: `Issue ${number}`,
+    taskCode: null, labels, worker: null, state,
+    updatedAt: '2026-01-01T12:00:00.000Z', closedAt: state === 'closed' ? '2026-01-01T13:00:00.000Z' : null,
+    blockedBy: [],
+  });
+  const mkTask = (overrides: Record<string, unknown>) => ({
+    id: '1', projectId: '1', issueNumber: 1, originMessageId: null, title: 'Task', request: 'Req',
+    source: 'board' as const, agent: 'codex' as const, modelOverride: null, reasoningOverride: null,
+    state: 'NeedsAttention' as const, activity: 'Old activity', priority: 0, attemptCount: 1,
+    nextAttemptAt: null, branch: 'jarvis/task-1', createdAt: '2026-01-01T00:00:00.000Z',
+    startedAt: '2026-01-01T00:01:00.000Z', finishedAt: null, latestSessionEndReason: null,
+    pullRequest: null, checks: null, checkConclusion: null,
+    usageSummary: { count: 0, inputTokens: null, outputTokens: null, costDkk: null },
+    ...overrides,
+  });
+
+  const board = createFactoryBoard(
+    '1',
+    'acme/app',
+    {
+      issues: [
+        mkIssue(10, 'open', ['Jarvis']),
+        mkIssue(11, 'open', ['Jarvis']),
+        mkIssue(12, 'open', ['Jarvis']),
+        mkIssue(13, 'open', []),
+        mkIssue(14, 'closed', []),
+      ],
+      pullRequests: [],
+    },
+    [
+      mkTask({ id: '100', issueNumber: 10, state: 'Done', pullRequest: { number: 70, url: 'https://github.com/acme/app/pull/70', state: 'closed' } }),
+      mkTask({ id: '101', issueNumber: 11, state: 'Running', latestSessionEndReason: 'idle_expired' }),
+      mkTask({ id: '102', issueNumber: 12, state: 'NeedsAttention', workerFinished: true, latestSessionEndReason: 'done' }),
+      mkTask({ id: '103', issueNumber: 13, state: 'Cancelled' }),
+      mkTask({ id: '104', issueNumber: 14, state: 'Cancelled' }),
+    ],
+    [{ number: 70, checks: 'passed', taskId: '100', state: 'closed' }],
+    Date.parse('2026-01-02T00:00:00Z'),
+  );
+
+  expect(isFactoryBoard(board)).toBe(true);
+  const needsDan = board.columns.find((column) => column.id === 'needs_dan')!.cards;
+  const done = board.columns.find((column) => column.id === 'done')!.cards;
+  expect(needsDan.map((card) => card.issue.number).sort((a, b) => a - b)).toEqual([10, 11, 12, 13]);
+  expect(needsDan.find((card) => card.issue.number === 10)?.task?.activity).toBe('Pull request closed without merging');
+  expect(needsDan.find((card) => card.issue.number === 11)?.task?.activity).toBe('Session expired');
+  expect(needsDan.find((card) => card.issue.number === 12)?.task?.activity).toBe('Agent stopped without a pull request');
+  expect(needsDan.find((card) => card.issue.number === 13)?.task?.activity).toBe('Cancelled');
+  expect(done.map((card) => card.issue.number)).toEqual([14]);
+});

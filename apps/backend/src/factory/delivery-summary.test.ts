@@ -176,4 +176,84 @@ describe('Factory delivery status', () => {
       { id: 'merged', label: 'Merged', state: 'pending' },
     ]);
   });
+
+  it('never reports Finished when an agent ended normally without a pull request, and exposes start_again and GitHub actions', async () => {
+    const fixture = app(pull);
+    const taskStore = fixture.taskStore as unknown as { get: ReturnType<typeof vi.fn> };
+    taskStore.get.mockResolvedValue({
+      projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'NeedsAttention',
+      workerFinished: true, latestSessionEndReason: 'done', pullRequest: null,
+      startedAt: '2026-01-01', activity: null,
+    });
+    const projectStore = fixture.projectStore as unknown as { list: () => Promise<unknown[]> };
+    projectStore.list = async () => [{ id: '2', name: 'Jarvis', repo: 'example/jarvis', default_branch: 'main', active: true }];
+    const reader = fixture.factoryBoardReader as unknown as {
+      readIssue: ReturnType<typeof vi.fn>;
+      readBranch: ReturnType<typeof vi.fn>;
+    };
+    reader.readIssue = vi.fn().mockResolvedValue({
+      number: 2168, url: 'https://github.com/example/jarvis/issues/2168', state: 'open', stateReason: null,
+    });
+    reader.readBranch = vi.fn().mockResolvedValue({ name: 'jarvis/task-25', exists: true });
+    const issuer = fixture.githubAppTokenIssuer as unknown as { issueForRepositoryRead: ReturnType<typeof vi.fn> };
+    issuer.issueForRepositoryRead.mockResolvedValue('read-token');
+
+    const status = await readFactoryDelivery(fixture, '25');
+    expect(issuer.issueForRepositoryRead).toHaveBeenCalledOnce();
+    expect(status).toMatchObject({
+      workerState: 'Needs attention',
+      headline: 'Agent stopped without a pull request',
+      canStartAgain: true,
+      issue: { number: 2168, state: 'open', stateReason: null },
+      branch: { name: 'jarvis/task-25', exists: true },
+      githubActions: ['close_issue_done', 'close_issue_not_planned', 'delete_branch'],
+    });
+    expect(status?.headline).not.toBe('Finished');
+    expect(status?.workerState).not.toBe('Finished');
+    expect(status?.flowStages).toEqual([
+      { id: 'queued', label: 'Queued', state: 'complete' },
+      { id: 'working', label: 'Coding', state: 'blocked', detail: 'Agent stopped without a pull request' },
+      { id: 'pull_request', label: 'PR open', state: 'pending' },
+      { id: 'merged', label: 'Merged', state: 'pending' },
+    ]);
+  });
+
+  it('reports a closed-unmerged PR and keeps cancelled tasks reachable with valid cleanup actions', async () => {
+    const closedPull: WorkPullRequest = { ...pull, state: 'closed' };
+    const fixture = app(closedPull);
+    const taskStore = fixture.taskStore as unknown as { get: ReturnType<typeof vi.fn> };
+    taskStore.get.mockResolvedValue({
+      projectId: '2', issueNumber: 2168, branch: 'jarvis/task-25', state: 'Cancelled',
+      workerFinished: true, latestSessionEndReason: 'done',
+      pullRequest: { number: 2173, url: pull.url, state: 'closed' },
+      startedAt: '2026-01-01', activity: null,
+    });
+    const projectStore = fixture.projectStore as unknown as { list: () => Promise<unknown[]> };
+    projectStore.list = async () => [{ id: '2', name: 'Jarvis', repo: 'example/jarvis', default_branch: 'main', active: true }];
+    const reader = fixture.factoryBoardReader as unknown as {
+      readPullRequest: ReturnType<typeof vi.fn>;
+      readIssue: ReturnType<typeof vi.fn>;
+      readBranch: ReturnType<typeof vi.fn>;
+    };
+    reader.readPullRequest = vi.fn().mockResolvedValue(closedPull);
+    reader.readIssue = vi.fn().mockResolvedValue({
+      number: 2168, url: 'https://github.com/example/jarvis/issues/2168', state: 'open', stateReason: null,
+    });
+    reader.readBranch = vi.fn().mockResolvedValue({ name: 'jarvis/task-25', exists: true });
+
+    const status = await readFactoryDelivery(fixture, '25');
+    expect(status).toMatchObject({
+      workerState: 'Cancelled',
+      headline: 'Pull request closed without merging',
+      canMerge: false,
+      canStartAgain: false,
+      githubActions: ['close_issue_done', 'close_issue_not_planned', 'reopen_pull_request', 'delete_branch'],
+    });
+    expect(status?.flowStages).toEqual([
+      { id: 'queued', label: 'Queued', state: 'complete' },
+      { id: 'working', label: 'Coding', state: 'complete' },
+      { id: 'pull_request', label: 'PR closed', state: 'blocked', url: pull.url, detail: 'Closed without merging' },
+      { id: 'merged', label: 'Merged', state: 'pending' },
+    ]);
+  });
 });

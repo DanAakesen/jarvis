@@ -1134,6 +1134,14 @@ export interface FactoryFlowStage {
   url?: string;
 }
 
+export type FactoryGitHubActionKind =
+  | 'close_issue_done'
+  | 'close_issue_not_planned'
+  | 'reopen_issue'
+  | 'close_pull_request'
+  | 'reopen_pull_request'
+  | 'delete_branch';
+
 export interface FactoryDeliverySummary {
   flowStep: FactoryFlowStep;
   flowStages?: FactoryFlowStage[];
@@ -1145,6 +1153,18 @@ export interface FactoryDeliverySummary {
   headline: string;
   explanation: string | null;
   checkedAt: string;
+  issue?: {
+    number: number;
+    url: string;
+    state: 'open' | 'closed' | null;
+    stateReason?: 'completed' | 'not_planned' | 'reopened' | null;
+  } | null;
+  branch?: {
+    name: string;
+    exists: boolean | null;
+    isDefault: boolean;
+    hasOpenPullRequest: boolean | null;
+  } | null;
   pullRequest: {
     number: number;
     url: string;
@@ -1158,6 +1178,8 @@ export interface FactoryDeliverySummary {
   deployment: { status: 'verified' | 'failed' | 'pending' | 'unknown'; url: string | null } | null;
   canMerge: boolean;
   canRerun: boolean;
+  canStartAgain?: boolean;
+  githubActions?: FactoryGitHubActionKind[];
 }
 
 export interface WorkStatus {

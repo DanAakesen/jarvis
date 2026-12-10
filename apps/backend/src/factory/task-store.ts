@@ -195,7 +195,7 @@ export interface TaskStore {
 
 export type TaskControlCommand =
   | { action: 'steer'; message: string }
-  | { action: 'pause' | 'resume' | 'cancel' | 'recover' };
+  | { action: 'pause' | 'resume' | 'cancel' | 'recover' | 'start_again' };
 
 export type TaskControlResult =
   | { kind: 'ok'; task: TaskRecord }

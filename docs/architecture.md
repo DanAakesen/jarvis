@@ -278,7 +278,7 @@ flowchart LR
 
 Factory runtime sandboxes are not this repository's development environment. Credentials belong to the runner, its managed identity and protected secret storage. See the [runner](../runner/README.md) and [infra map](../infra/README.md) for those boundaries.
 
-Factory delivery uses one owner-scoped snapshot of the worker, linked pull request, current commit checks and target-branch requirements. iPhone, Windows and ActivityKit consume the same ordered stage evidence. Jarvis Work Status uses that evidence in Chat and Voice. Signed GitHub events advance receipts for the original conversation and feed the standard reply push outbox without a new model turn. Merge and rerun validate the current PR head at execution time.
+Factory delivery uses one owner-scoped snapshot of the worker, linked issue, branch, pull request, current commit checks and target-branch requirements. iPhone, Windows and ActivityKit consume the same ordered stage evidence. Jarvis Work Status uses that evidence in Chat and Voice. Signed GitHub events advance receipts for the original conversation and feed the standard reply push outbox without a new model turn. Merge and rerun validate the current PR head at execution time. Owner-confirmed GitHub cleanup actions (`POST /factory/tasks/:id/github-actions`) close or reopen the task's issue or pull request and delete the task's own non-default branch after live verification, while Cancel stops the agent only and leaves the issue and branch untouched; tasks that ended normally without a PR can be started again via confirmed `start_again`.
 
 ### Cost
 

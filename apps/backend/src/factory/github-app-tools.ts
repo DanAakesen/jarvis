@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { FactoryGitHubActionKind } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
@@ -71,6 +72,12 @@ interface RequestedGitHubAction {
 class GitHubRequestError extends Error {
   constructor(readonly status: number) {
     super('GitHub request failed');
+  }
+}
+
+export class GitHubPermissionError extends Error {
+  constructor(readonly permission: string) {
+    super(`The GitHub App lacks permission ${permission}.`);
   }
 }
 
@@ -1140,6 +1147,49 @@ async function writeHandler(
   throw new Error('GitHub write tool is not implemented');
 }
 
+function requiredPermissionText(permission: string, access: 'read' | 'write'): string {
+  return `${permission.replaceAll('_', ' ')}: ${access}`;
+}
+
+function isPermissionTokenError(error: unknown): boolean {
+  return (error instanceof GitHubAppRequestError && (error.status === 403 || error.status === 422)) ||
+    (error instanceof Error && error.message === 'GitHub installation permissions are insufficient');
+}
+
+async function issueFactoryWriteToken(
+  issuer: GitHubAppTokenIssuer,
+  repository: string,
+  permissionName: 'issues' | 'pull_requests' | 'contents' | 'actions',
+  allowDefaultIssueFallback = false,
+): Promise<string> {
+  const label = requiredPermissionText(permissionName, 'write');
+  if (issuer.readInstallationPermissions) {
+    let installed: Readonly<Record<string, PermissionAccess>>;
+    try {
+      installed = await issuer.readInstallationPermissions(repository);
+    } catch (error) {
+      if (isPermissionTokenError(error)) throw new GitHubPermissionError(label);
+      throw error;
+    }
+    const granted = installed[permissionName];
+    if (granted !== 'write' && granted !== 'admin') {
+      throw new GitHubPermissionError(label);
+    }
+  }
+  try {
+    if (issuer.issueWithPermissions) {
+      return await issuer.issueWithPermissions(repository, { [permissionName]: 'write' });
+    }
+    if (allowDefaultIssueFallback) {
+      return await issuer.issue(repository);
+    }
+  } catch (error) {
+    if (isPermissionTokenError(error)) throw new GitHubPermissionError(label);
+    throw error;
+  }
+  throw new GitHubPermissionError(label);
+}
+
 /** Writes for an explicit owner action on a freshly verified Factory PR. */
 export async function executeFactoryDeliveryAction(
   issuer: GitHubAppTokenIssuer,
@@ -1165,22 +1215,294 @@ export async function executeFactoryDeliveryAction(
     if (!mergeMethod) {
       throw new ToolRefusal('This repository has disabled squash, merge-commit and rebase merging.');
     }
-    const token = await issuer.issue(repository);
-    const result = object(await githubJson(`${base}/pulls/${action.number}/merge`, token, signal, 'PUT', {
-      merge_method: mergeMethod, sha: action.headSha,
-    }));
+    let token: string;
+    try {
+      token = await issuer.issue(repository);
+    } catch (error) {
+      if (isPermissionTokenError(error)) throw new GitHubPermissionError('pull requests: write');
+      throw error;
+    }
+    let result: Record<string, unknown> | null;
+    try {
+      result = object(await githubJson(`${base}/pulls/${action.number}/merge`, token, signal, 'PUT', {
+        merge_method: mergeMethod, sha: action.headSha,
+      }));
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('pull requests: write');
+      }
+      throw error;
+    }
     if (result?.merged !== true) throw new Error('Merge outcome unverified');
   } else {
-    if (!issuer.issueWithPermissions) throw new Error('Rerun permission unavailable');
-    const token = await issuer.issueWithPermissions(repository, { actions: 'write' });
+    const token = await issueFactoryWriteToken(issuer, repository, 'actions', false);
     const path = `${base}/actions/runs/${action.runId}`;
-    const run = object(await githubJson(path, token, signal));
+    let run: Record<string, unknown> | null;
+    try {
+      run = object(await githubJson(path, token, signal));
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('actions: write');
+      }
+      throw error;
+    }
     if (run?.status !== 'completed' || run.head_sha !== action.headSha || run.event !== 'pull_request' ||
         !['failure', 'cancelled', 'timed_out', 'startup_failure'].includes(String(run.conclusion))) {
       throw new ToolRefusal('This workflow attempt changed. Refresh its status before retrying.');
     }
-    await githubJson(`${path}/rerun-failed-jobs`, token, signal, 'POST', {});
+    try {
+      await githubJson(`${path}/rerun-failed-jobs`, token, signal, 'POST', {});
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('actions: write');
+      }
+      throw error;
+    }
   }
+}
+
+export type FactoryGitHubActionResultStatus =
+  | 'closed'
+  | 'already_closed'
+  | 'reopened'
+  | 'already_open'
+  | 'deleted'
+  | 'already_deleted';
+
+export interface FactoryGitHubActionResult {
+  readonly action: FactoryGitHubActionKind;
+  readonly status: FactoryGitHubActionResultStatus;
+  readonly changed: boolean;
+}
+
+export type FactoryTaskGitHubAction =
+  | { kind: 'close_issue_done'; issueNumber: number }
+  | { kind: 'close_issue_not_planned'; issueNumber: number }
+  | { kind: 'reopen_issue'; issueNumber: number }
+  | { kind: 'close_pull_request'; pullRequestNumber: number }
+  | { kind: 'reopen_pull_request'; pullRequestNumber: number }
+  | { kind: 'delete_branch'; branch: string };
+
+/** Owner-confirmed GitHub actions for a Factory task's issue, pull request, or branch. */
+export async function executeFactoryTaskGitHubAction(
+  issuer: GitHubAppTokenIssuer,
+  repository: string,
+  configuredDefaultBranch: string,
+  action: FactoryTaskGitHubAction,
+  signal: AbortSignal,
+): Promise<FactoryGitHubActionResult> {
+  if (!validRepository(repository)) throw new ToolRefusal('Invalid repository.');
+  const [owner] = repository.split('/');
+  const base = `/repos/${repository.split('/').map(encodeURIComponent).join('/')}`;
+
+  if (action.kind === 'close_issue_done' || action.kind === 'close_issue_not_planned' || action.kind === 'reopen_issue') {
+    if (!Number.isSafeInteger(action.issueNumber) || action.issueNumber < 1) {
+      throw new ToolRefusal('Task has no valid GitHub issue.');
+    }
+    const token = await issueFactoryWriteToken(issuer, repository, 'issues', true);
+    let issue: Record<string, unknown> | null;
+    try {
+      issue = object(await githubJson(`${base}/issues/${action.issueNumber}`, token, signal));
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('issues: write');
+      }
+      if (error instanceof GitHubRequestError && error.status === 404) {
+        throw new ToolRefusal('GitHub issue not found in this repository.');
+      }
+      throw error;
+    }
+    if (!issue || 'pull_request' in issue || (issue.state !== 'open' && issue.state !== 'closed')) {
+      throw new ToolRefusal('Could not verify the GitHub issue state.');
+    }
+    if (action.kind === 'reopen_issue') {
+      if (issue.state === 'open') return { action: action.kind, status: 'already_open', changed: false };
+      let updated: Record<string, unknown> | null;
+      try {
+        updated = object(await githubJson(`${base}/issues/${action.issueNumber}`, token, signal, 'PATCH', {
+          state: 'open',
+          state_reason: 'reopened',
+        }));
+      } catch (error) {
+        if (error instanceof GitHubRequestError && error.status === 403) {
+          throw new GitHubPermissionError('issues: write');
+        }
+        throw error;
+      }
+      if (updated?.state !== 'open') throw new Error('Issue reopen outcome unverified');
+      return { action: action.kind, status: 'reopened', changed: true };
+    }
+    if (issue.state === 'closed') return { action: action.kind, status: 'already_closed', changed: false };
+    const stateReason = action.kind === 'close_issue_done' ? 'completed' : 'not_planned';
+    let updated: Record<string, unknown> | null;
+    try {
+      updated = object(await githubJson(`${base}/issues/${action.issueNumber}`, token, signal, 'PATCH', {
+        state: 'closed',
+        state_reason: stateReason,
+      }));
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('issues: write');
+      }
+      throw error;
+    }
+    if (updated?.state !== 'closed') throw new Error('Issue close outcome unverified');
+    return { action: action.kind, status: 'closed', changed: true };
+  }
+
+  if (action.kind === 'close_pull_request' || action.kind === 'reopen_pull_request') {
+    if (!Number.isSafeInteger(action.pullRequestNumber) || action.pullRequestNumber < 1) {
+      throw new ToolRefusal('Task has no valid linked pull request.');
+    }
+    const token = await issueFactoryWriteToken(issuer, repository, 'pull_requests', true);
+    let pull: Record<string, unknown> | null;
+    try {
+      pull = object(await githubJson(`${base}/pulls/${action.pullRequestNumber}`, token, signal));
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('pull requests: write');
+      }
+      if (error instanceof GitHubRequestError && error.status === 404) {
+        throw new ToolRefusal('Pull request not found in this repository.');
+      }
+      throw error;
+    }
+    if (!pull || (pull.state !== 'open' && pull.state !== 'closed')) {
+      throw new ToolRefusal('Could not verify the pull request state.');
+    }
+    if (pull.merged === true) {
+      throw new ToolRefusal(action.kind === 'close_pull_request'
+        ? 'A merged pull request cannot be closed.'
+        : 'A merged pull request cannot be reopened.');
+    }
+    if (action.kind === 'close_pull_request') {
+      if (pull.state === 'closed') return { action: action.kind, status: 'already_closed', changed: false };
+      let updated: Record<string, unknown> | null;
+      try {
+        updated = object(await githubJson(`${base}/pulls/${action.pullRequestNumber}`, token, signal, 'PATCH', {
+          state: 'closed',
+        }));
+      } catch (error) {
+        if (error instanceof GitHubRequestError && error.status === 403) {
+          throw new GitHubPermissionError('pull requests: write');
+        }
+        throw error;
+      }
+      if (updated?.state !== 'closed') throw new Error('Pull request close outcome unverified');
+      return { action: action.kind, status: 'closed', changed: true };
+    }
+    if (pull.state === 'open') return { action: action.kind, status: 'already_open', changed: false };
+    let updated: Record<string, unknown> | null;
+    try {
+      updated = object(await githubJson(`${base}/pulls/${action.pullRequestNumber}`, token, signal, 'PATCH', {
+        state: 'open',
+      }));
+    } catch (error) {
+      if (error instanceof GitHubRequestError && error.status === 403) {
+        throw new GitHubPermissionError('pull requests: write');
+      }
+      if (error instanceof GitHubRequestError && error.status === 422) {
+        throw new ToolRefusal('This pull request cannot be reopened because its branch is no longer available or changed on GitHub.');
+      }
+      throw error;
+    }
+    if (updated?.state !== 'open') throw new Error('Pull request reopen outcome unverified');
+    return { action: action.kind, status: 'reopened', changed: true };
+  }
+
+  // delete_branch
+  const branch = action.branch.trim();
+  if (!branch || !branchPattern.test(branch) || branch.includes('..') ||
+      branch.startsWith('/') || branch.endsWith('/')) {
+    throw new ToolRefusal('Task has no valid branch name.');
+  }
+  if (branch === configuredDefaultBranch) {
+    throw new ToolRefusal('The repository default branch cannot be deleted.');
+  }
+  let readToken: string;
+  try {
+    readToken = await issuer.issueForRepositoryRead(repository);
+  } catch (error) {
+    if (isPermissionTokenError(error)) throw new GitHubPermissionError('contents: read');
+    throw error;
+  }
+  let repo: Record<string, unknown> | null;
+  try {
+    repo = object(await githubJson(base, readToken, signal));
+  } catch (error) {
+    if (error instanceof GitHubRequestError && error.status === 403) {
+      throw new GitHubPermissionError('contents: read');
+    }
+    throw error;
+  }
+  if (!repo || typeof repo.default_branch !== 'string' || !repo.default_branch) {
+    throw new ToolRefusal('Could not verify the repository default branch.');
+  }
+  if (branch === repo.default_branch) {
+    throw new ToolRefusal('The repository default branch cannot be deleted.');
+  }
+  let openPulls: unknown;
+  try {
+    openPulls = await githubJson(
+      `${base}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=10`,
+      readToken,
+      signal,
+    );
+  } catch (error) {
+    if (error instanceof GitHubRequestError && error.status === 403) {
+      throw new GitHubPermissionError('pull requests: read');
+    }
+    throw error;
+  }
+  if (!Array.isArray(openPulls)) {
+    throw new ToolRefusal('Could not verify whether an open pull request uses this branch.');
+  }
+  if (openPulls.length > 0) {
+    throw new ToolRefusal('Cannot delete a branch while an open pull request uses it.');
+  }
+  const encodedBranch = branch.split('/').map(encodeURIComponent).join('/');
+  let branchExists: boolean;
+  try {
+    const refResponse = await githubJson(`${base}/git/ref/heads/${encodedBranch}`, readToken, signal);
+    const ref = Array.isArray(refResponse) ? null : object(refResponse);
+    branchExists = ref?.ref === `refs/heads/${branch}`;
+  } catch (error) {
+    if (error instanceof GitHubRequestError && error.status === 404) {
+      branchExists = false;
+    } else if (error instanceof GitHubRequestError && error.status === 403) {
+      throw new GitHubPermissionError('contents: read');
+    } else {
+      throw error;
+    }
+  }
+  if (!branchExists) {
+    return { action: 'delete_branch', status: 'already_deleted', changed: false };
+  }
+  const writeToken = await issueFactoryWriteToken(issuer, repository, 'contents', true);
+  try {
+    await githubJson(`${base}/git/refs/heads/${encodedBranch}`, writeToken, signal, 'DELETE');
+  } catch (error) {
+    if (error instanceof GitHubRequestError && error.status === 403) {
+      throw new GitHubPermissionError('contents: write');
+    }
+    if (error instanceof GitHubRequestError && (error.status === 404 || error.status === 422)) {
+      // Re-verify whether the ref was deleted concurrently.
+      try {
+        const refResponse = await githubJson(`${base}/git/ref/heads/${encodedBranch}`, readToken, signal);
+        const ref = Array.isArray(refResponse) ? null : object(refResponse);
+        if (ref?.ref !== `refs/heads/${branch}`) {
+          return { action: 'delete_branch', status: 'already_deleted', changed: false };
+        }
+      } catch (checkError) {
+        if (checkError instanceof GitHubRequestError && checkError.status === 404) {
+          return { action: 'delete_branch', status: 'already_deleted', changed: false };
+        }
+      }
+      throw new ToolRefusal('GitHub refused to delete this branch (it may be protected or already changed).');
+    }
+    throw error;
+  }
+  return { action: 'delete_branch', status: 'deleted', changed: true };
 }
 
 const writeDefinitionsComplete: readonly OperationDefinition[] = [
