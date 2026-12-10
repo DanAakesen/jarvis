@@ -1,12 +1,16 @@
-export const workoutSessionTypes = [
-  'chest_triceps_core', 'back_biceps_core', 'arms_shoulders', 'legs_core', 'cardio', 'other',
-] as const;
-export type WorkoutSessionType = typeof workoutSessionTypes[number];
+import {
+  isWorkoutMuscleGroup, workoutMuscleGroups, workoutSessionTypes,
+  type WorkoutMuscleGroup, type WorkoutSessionType,
+} from '@jarvis/contracts';
+
+export { isWorkoutMuscleGroup, workoutMuscleGroups, workoutSessionTypes };
+export type { WorkoutMuscleGroup, WorkoutSessionType };
 export type VaultState = 'synced' | 'pending';
 
 export interface WorkoutEntry {
   readonly id: string;
   readonly sessionType: WorkoutSessionType;
+  readonly muscleGroups: readonly WorkoutMuscleGroup[];
   readonly title: string | null;
   readonly startedAt: string;
   readonly gymDay: string;
@@ -21,6 +25,7 @@ export interface WorkoutEntry {
 export interface WorkoutCreate {
   readonly idempotencyKey: string;
   readonly sessionType: WorkoutSessionType;
+  readonly muscleGroups: readonly WorkoutMuscleGroup[];
   readonly title: string | null;
   readonly startedAt: string;
   readonly durationMinutes: number | null;
@@ -29,6 +34,7 @@ export interface WorkoutCreate {
 
 export interface WorkoutPatch {
   readonly sessionType?: WorkoutSessionType;
+  readonly muscleGroups?: readonly WorkoutMuscleGroup[];
   readonly title?: string | null;
   readonly durationMinutes?: number | null;
   readonly note?: string | null;
@@ -40,13 +46,88 @@ export type WorkoutParse =
 export type WorkoutPatchParse =
   | { readonly ok: true; readonly patch: WorkoutPatch }
   | { readonly ok: false; readonly reason: string };
+export type MuscleGroupsParse =
+  | { readonly ok: true; readonly groups: readonly WorkoutMuscleGroup[] }
+  | { readonly ok: false; readonly reason: string };
 
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
 const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
-const createKeys = ['idempotencyKey', 'sessionType', 'title', 'startedAt', 'durationMinutes', 'note'];
-const patchKeys = ['sessionType', 'title', 'durationMinutes', 'note'];
+const createKeys = ['idempotencyKey', 'muscleGroups', 'sessionType', 'title', 'startedAt', 'durationMinutes', 'note'];
+const patchKeys = ['muscleGroups', 'sessionType', 'title', 'durationMinutes', 'note'];
 const noteReason = 'Note must be one line of at most 500 characters.';
 const titleReason = 'Title must contain 1 to 80 characters and is only used for the Other session type.';
+
+const muscleGroupOrder = new Map<WorkoutMuscleGroup, number>(
+  workoutMuscleGroups.map((group, index) => [group, index]),
+);
+
+const legacySessionMuscleGroups: Readonly<Record<WorkoutSessionType, readonly WorkoutMuscleGroup[]>> = {
+  chest_triceps_core: ['Chest', 'Triceps', 'Core'],
+  back_biceps_core: ['Back', 'Biceps', 'Core'],
+  arms_shoulders: ['Shoulders', 'Biceps', 'Triceps'],
+  legs_core: ['Core', 'Glutes', 'Quads', 'Hamstrings', 'Calves'],
+  cardio: ['Cardio'],
+  other: [],
+};
+
+const legGroups = new Set<WorkoutMuscleGroup>(['Glutes', 'Quads', 'Hamstrings', 'Calves']);
+const armShoulderGroups = new Set<WorkoutMuscleGroup>(['Shoulders', 'Biceps', 'Triceps', 'Forearms']);
+
+/** Order muscle groups according to the fixed canonical list. */
+export function canonicalizeMuscleGroups(groups: readonly WorkoutMuscleGroup[]): WorkoutMuscleGroup[] {
+  return [...new Set(groups)].sort((left, right) => (muscleGroupOrder.get(left) ?? 99) - (muscleGroupOrder.get(right) ?? 99));
+}
+
+/** Map a legacy session_type value to its muscle groups when a row has no stored muscle group rows. */
+export function muscleGroupsFromLegacySessionType(sessionType: WorkoutSessionType): WorkoutMuscleGroup[] {
+  return [...legacySessionMuscleGroups[sessionType]];
+}
+
+/** Return replacement muscle groups for a PATCH, or undefined to preserve stored groups. */
+export function patchedMuscleGroups(
+  patch: WorkoutPatch,
+  previousSessionType: WorkoutSessionType,
+): WorkoutMuscleGroup[] | undefined {
+  if (patch.muscleGroups !== undefined) return canonicalizeMuscleGroups(patch.muscleGroups);
+  if (patch.sessionType !== undefined && patch.sessionType !== previousSessionType) {
+    return muscleGroupsFromLegacySessionType(patch.sessionType);
+  }
+  return undefined;
+}
+
+/** Return legacy session_type values that imply the given muscle group on older rows without muscle group rows. */
+export function legacySessionTypesForMuscleGroup(group: WorkoutMuscleGroup): WorkoutSessionType[] {
+  return workoutSessionTypes.filter(type => legacySessionMuscleGroups[type].includes(group));
+}
+
+/** Derive a legacy session_type for old clients and SQL compatibility from a workout's muscle groups. */
+export function deriveSessionTypeFromMuscleGroups(groups: readonly WorkoutMuscleGroup[]): WorkoutSessionType {
+  if (groups.length === 1 && groups[0] === 'Cardio') return 'cardio';
+  if (groups.includes('Chest')) return 'chest_triceps_core';
+  if (groups.includes('Back')) return 'back_biceps_core';
+  if (groups.some(group => legGroups.has(group))) return 'legs_core';
+  if (groups.some(group => armShoulderGroups.has(group))) return 'arms_shoulders';
+  return 'other';
+}
+
+export function parseMuscleGroups(value: unknown): MuscleGroupsParse {
+  if (!Array.isArray(value) || value.length < 1 || value.length > workoutMuscleGroups.length) {
+    return { ok: false, reason: 'Choose at least one muscle group.' };
+  }
+  const seen = new Set<WorkoutMuscleGroup>();
+  const parsed: WorkoutMuscleGroup[] = [];
+  for (const item of value) {
+    if (!isWorkoutMuscleGroup(item)) {
+      return { ok: false, reason: 'Muscle group is not supported.' };
+    }
+    if (seen.has(item)) {
+      return { ok: false, reason: 'Muscle groups must not contain duplicates.' };
+    }
+    seen.add(item);
+    parsed.push(item);
+  }
+  return { ok: true, groups: canonicalizeMuscleGroups(parsed) };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -93,9 +174,27 @@ export function parseWorkoutCreate(value: unknown, now: () => number = Date.now)
       !uuid.test(String(value.idempotencyKey ?? ''))) {
     return { ok: false, reason: 'Send an idempotency key and valid workout values.' };
   }
-  if (!isSessionType(value.sessionType)) return { ok: false, reason: 'Session type is not supported.' };
+  let sessionType: WorkoutSessionType;
+  let muscleGroups: readonly WorkoutMuscleGroup[];
+  if ('muscleGroups' in value && value.muscleGroups !== undefined) {
+    const checkedGroups = parseMuscleGroups(value.muscleGroups);
+    if (!checkedGroups.ok) return checkedGroups;
+    muscleGroups = checkedGroups.groups;
+    if ('sessionType' in value && value.sessionType !== undefined) {
+      if (!isSessionType(value.sessionType)) return { ok: false, reason: 'Session type is not supported.' };
+      sessionType = value.sessionType;
+    } else {
+      sessionType = deriveSessionTypeFromMuscleGroups(muscleGroups);
+    }
+  } else if ('sessionType' in value && value.sessionType !== undefined) {
+    if (!isSessionType(value.sessionType)) return { ok: false, reason: 'Session type is not supported.' };
+    sessionType = value.sessionType;
+    muscleGroups = muscleGroupsFromLegacySessionType(sessionType);
+  } else {
+    return { ok: false, reason: 'Choose at least one muscle group.' };
+  }
   const title = value.title === undefined ? null : parseText(value.title, 80);
-  if (title === undefined || title !== null && value.sessionType !== 'other') return { ok: false, reason: titleReason };
+  if (title === undefined || title !== null && sessionType !== 'other') return { ok: false, reason: titleReason };
   const note = value.note === undefined ? null : parseText(value.note, 500);
   if (note === undefined) return { ok: false, reason: noteReason };
   const durationMinutes = value.durationMinutes === undefined ? null : parseDuration(value.durationMinutes);
@@ -105,7 +204,7 @@ export function parseWorkoutCreate(value: unknown, now: () => number = Date.now)
   return {
     ok: true,
     value: {
-      idempotencyKey: String(value.idempotencyKey).toLowerCase(), sessionType: value.sessionType,
+      idempotencyKey: String(value.idempotencyKey).toLowerCase(), sessionType, muscleGroups,
       title, startedAt, durationMinutes, note,
     },
   };
@@ -116,6 +215,14 @@ export function parseWorkoutPatch(value: unknown): WorkoutPatchParse {
     return { ok: false, reason: 'Send one or more valid workout fields to update.' };
   }
   const patch: { -readonly [Key in keyof WorkoutPatch]?: WorkoutPatch[Key] } = {};
+  if ('muscleGroups' in value) {
+    const checkedGroups = parseMuscleGroups(value.muscleGroups);
+    if (!checkedGroups.ok) return checkedGroups;
+    patch.muscleGroups = checkedGroups.groups;
+    if (!('sessionType' in value)) {
+      patch.sessionType = deriveSessionTypeFromMuscleGroups(checkedGroups.groups);
+    }
+  }
   if ('sessionType' in value) {
     if (!isSessionType(value.sessionType)) return { ok: false, reason: 'Session type is not supported.' };
     patch.sessionType = value.sessionType;
@@ -140,14 +247,11 @@ export function parseWorkoutPatch(value: unknown): WorkoutPatchParse {
   return { ok: true, patch };
 }
 
-export function vaultStateOf(entry: { readonly revision: number; readonly vaultSyncedRevision: number | null }): VaultState {
-  return entry.vaultSyncedRevision !== null && entry.vaultSyncedRevision >= entry.revision ? 'synced' : 'pending';
-}
-
 export function presentWorkoutEntry(entry: WorkoutEntry) {
   return {
     id: entry.id,
     sessionType: entry.sessionType,
+    muscleGroups: [...entry.muscleGroups],
     title: entry.title,
     startedAt: entry.startedAt,
     durationMinutes: entry.durationMinutes,
@@ -155,6 +259,7 @@ export function presentWorkoutEntry(entry: WorkoutEntry) {
     deletedAt: entry.deletedAt,
     updatedAt: entry.updatedAt,
     revision: entry.revision,
-    vault: vaultStateOf(entry),
+    // The database is the sole training store; keep the legacy field as 'synced' for installed clients.
+    vault: 'synced' as const,
   };
 }

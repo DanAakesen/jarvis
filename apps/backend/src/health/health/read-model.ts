@@ -6,6 +6,7 @@ import { healthInboxByteLimit, healthInboxRowLimit } from '../health-upload/sql-
 import { healthSqlQuery, healthSqlTransaction } from '../health-upload/sql-transaction.js';
 import { healthDefinitions } from './persistence.js';
 import { dateOnly, instant, key } from './value.js';
+import { appleWorkoutGroup, normalizeAppleWorkoutType } from './workout-type.js';
 import type { MealLogRange } from '../routes/meal-log.js';
 
 type HistoryKind = 'metrics' | 'sleep' | 'workouts';
@@ -76,8 +77,6 @@ interface HistoricalWorkout {
 }
 
 const workoutMatchWindow = 2 * 60 * 60 * 1000;
-const strengthKinds = new Set(['20', '50', '11', '59', '63', 'gym', 'strengthtraining', 'traditionalstrengthtraining',
-  'functionalstrengthtraining', 'highintensityintervaltraining', 'hiit', 'crosstraining', 'coretraining']);
 
 /** Count each synced workout once, matching the nearest compatible unused manual log within two hours. */
 export function monthlyTraining(rows: HistoricalWorkout[]) {
@@ -103,9 +102,7 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
   }
   for (const row of rows.filter(row => !row.manual)) {
     if (!row.started) { count(row.day, row.activeKcal); continue; }
-    const kind = (row.kind ?? '').toLowerCase().replace(/^hkworkoutactivitytype/, '').replace(/[^a-z0-9]/g, '')
-      .replace(/^(?:rawvalue|healthkit)(\d+)$/, '$1').replace('strenght', 'strength');
-    const group = strengthKinds.has(kind) ? 'strength' : ['run', 'running', '37'].includes(kind) ? 'cardio' : 'other';
+    const group = appleWorkoutGroup(row.kind);
     const start = row.started.getTime(), bucket = Math.floor(start / workoutMatchWindow);
     let nearest: HistoricalWorkout | undefined;
     let distance = workoutMatchWindow;
@@ -194,8 +191,14 @@ export class HealthReadModel {
                    END AS activeKcal
               FROM daily.health_workouts WHERE owner_object_id=@owner
             UNION ALL
-            SELECT CAST(1 AS bit), CONVERT(date,gym_day), started_at, session_type, CONVERT(nvarchar(36),id), NULL
-              FROM daily.workout_entries WHERE owner_object_id=@owner AND deleted_at IS NULL
+            SELECT CAST(1 AS bit), CONVERT(date,w.gym_day), w.started_at,
+                   CASE
+                     WHEN EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group <> 'Cardio') THEN 'strength'
+                     WHEN EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group = 'Cardio') THEN 'cardio'
+                     ELSE w.session_type
+                   END,
+                   CONVERT(nvarchar(36),w.id), NULL
+              FROM daily.workout_entries w WHERE w.owner_object_id=@owner AND w.deleted_at IS NULL
           ) workouts WHERE day<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
           ORDER BY day,row_id;`, bounded);
         return { months: monthlyTraining(result.recordset) };
@@ -292,7 +295,7 @@ export class HealthReadModel {
         ? { ...withoutReadColumns(row), fields: fields(row) }
         : kind === 'sleep'
           ? { ...withoutReadColumns(row), ...sourceNames(row) }
-          : row);
+          : { ...row, workout_type: normalizeAppleWorkoutType(row.workout_type) });
       const last = items.at(-1);
       return { items, truncated, next: truncated && last ? { date: dateKey(last[dateColumn]), key: kind === 'sleep' ? dateKey(last[keyColumn]) : String(last[keyColumn]) } : null };
     });
