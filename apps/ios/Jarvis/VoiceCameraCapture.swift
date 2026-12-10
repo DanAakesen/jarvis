@@ -123,6 +123,9 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     var hasFlash: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasFlash == true } }
     var hasTorch: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasTorch == true } }
 
+    /// Whether the active camera's light is on right now.
+    var isTorchLit: Bool { (session.inputs.first as? AVCaptureDeviceInput)?.device.torchMode == .on }
+
     /// Continuous light for the live video preview.
     func setTorch(_ on: Bool) {
         queue.sync {
@@ -286,6 +289,11 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     func stop() {
         stopObservingInterruptions()
         queue.async { [session, output] in
+            if let device = (session.inputs.first as? AVCaptureDeviceInput)?.device, device.hasTorch,
+               device.torchMode == .on, (try? device.lockForConfiguration()) != nil {
+                device.torchMode = .off
+                device.unlockForConfiguration()
+            }
             output.setSampleBufferDelegate(nil, queue: nil)
             if session.isRunning { session.stopRunning() }
             session.inputs.forEach { session.removeInput($0) }

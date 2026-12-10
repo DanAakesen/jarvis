@@ -106,10 +106,11 @@ struct JarvisStandInPictureView: View {
 @MainActor
 final class JarvisCameraModel: ObservableObject {
     enum Phase: Equatable {
-        case starting, live, captured, notAllowed, unavailable
+        case starting, live, captured, notAllowed, unavailable, shotFailed
     }
 
     @Published private(set) var phase: Phase = .starting
+    @Published private(set) var isInterrupted = false
     @Published private(set) var preview: UIImage?
     @Published private(set) var position: AVCaptureDevice.Position = .back
     @Published private(set) var lens: VoiceCameraLens = .wide
@@ -122,6 +123,8 @@ final class JarvisCameraModel: ObservableObject {
     private(set) var photo: Data?
 
     private let sharedCapture: VoiceCameraCapture?
+    private let sharedInterrupted: Bool
+    private var restoreInterruptionHandler: (() -> Void)?
     private var capture: VoiceCameraCapture?
     private var ownsCapture = false
     private var generation = 0
@@ -131,8 +134,10 @@ final class JarvisCameraModel: ObservableObject {
     private var isFixture = false
 
     /// `sharedCapture` is the camera Voice already runs; it is reused and left running when the screen closes.
-    init(sharedCapture: VoiceCameraCapture? = nil) {
+    /// `sharedInterrupted` is whether the system has paused that camera right now.
+    init(sharedCapture: VoiceCameraCapture? = nil, sharedInterrupted: Bool = false) {
         self.sharedCapture = sharedCapture
+        self.sharedInterrupted = sharedInterrupted
 #if targetEnvironment(simulator) && DEBUG
         if let value = ProcessInfo.processInfo.arguments
             .first(where: { $0.hasPrefix("--screenshot-camera=") })?.split(separator: "=").last {
@@ -167,6 +172,10 @@ final class JarvisCameraModel: ObservableObject {
         if let shared = sharedCapture, shared.session.isRunning {
             capture = shared
             ownsCapture = false
+            if restoreInterruptionHandler == nil {
+                observeInterruptions(of: shared, chained: true)
+                isInterrupted = sharedInterrupted
+            }
             refresh()
             phase = .live
             return
@@ -187,36 +196,46 @@ final class JarvisCameraModel: ObservableObject {
         }
         capture = next
         ownsCapture = true
+        observeInterruptions(of: next, chained: false)
+        isInterrupted = false
         refresh()
         phase = .live
     }
 
-    /// Stops the camera this screen started. A camera Voice runs keeps running.
+    /// Stops the camera this screen started. A camera Voice runs keeps running. The system permission alert also
+    /// stops the screen (the scene goes inactive), so a start that is still waiting for the answer is restarted too.
     func stop(restartsLater: Bool = false) {
         generation += 1
-        needsRestart = restartsLater && phase == .live
-        if ownsCapture {
-            capture?.stop()
-            capture = nil
-            ownsCapture = false
+        needsRestart = restartsLater && (phase == .live || phase == .starting)
+        restoreInterruptionHandler?()
+        restoreInterruptionHandler = nil
+        isInterrupted = false
+        releaseOwnedCapture()
+    }
+
+    /// Back in the foreground: restarts a camera that was stopped for the background, and looks again after
+    /// Settings when the camera was not allowed.
+    func resume() async {
+        if needsRestart {
+            needsRestart = false
+            await start()
+        } else if phase == .notAllowed {
+            await start()
         }
     }
 
-    func resume() async {
-        guard needsRestart else { return }
-        needsRestart = false
-        await start()
-    }
-
     func retry() async {
-        capture?.stop()
+        if phase == .shotFailed, let capture, capture.session.isRunning {
+            phase = .live
+            return
+        }
+        releaseOwnedCapture()
         capture = nil
-        ownsCapture = false
         await start()
     }
 
     func shoot() async {
-        guard phase == .live, let capture, !isShooting else { return }
+        guard phase == .live, !isInterrupted, let capture, !isShooting else { return }
         isShooting = true
         defer { isShooting = false }
         do {
@@ -226,10 +245,12 @@ final class JarvisCameraModel: ObservableObject {
             preview = JarvisPhotoEncoder.displayImage(from: data)
             shots += 1
             phase = .captured
+            // The camera does not run while the picture is being looked at; Retake starts it again.
+            releaseOwnedCapture()
         } catch is CancellationError {
             return
         } catch {
-            phase = .unavailable
+            phase = .shotFailed
         }
     }
 
@@ -245,13 +266,13 @@ final class JarvisCameraModel: ObservableObject {
     }
 
     func switchCamera() {
-        guard let capture, phase == .live else { return }
+        guard let capture, phase == .live, !isShooting else { return }
         let target: AVCaptureDevice.Position = position == .back ? .front : .back
         select(capture, position: target, lens: .wide)
     }
 
     func selectLens(_ lens: VoiceCameraLens) {
-        guard let capture, phase == .live, position == .back else { return }
+        guard let capture, phase == .live, !isShooting, position == .back else { return }
         select(capture, position: .back, lens: lens)
     }
 
@@ -268,6 +289,25 @@ final class JarvisCameraModel: ObservableObject {
         guard let capture else { return }
         if began { zoomOrigin = capture.zoomFactor }
         capture.setZoom(zoomOrigin * scale)
+    }
+
+    private func releaseOwnedCapture() {
+        guard ownsCapture else { return }
+        capture?.stop()
+        capture = nil
+        ownsCapture = false
+    }
+
+    /// Voice's camera has one interruption handler; the screen chains onto it and puts it back when it stops.
+    private func observeInterruptions(of capture: VoiceCameraCapture, chained: Bool) {
+        let previous = chained ? capture.onInterruption : nil
+        capture.onInterruption = { [weak self] interrupted in
+            previous?(interrupted)
+            Task { @MainActor in self?.isInterrupted = interrupted }
+        }
+        if chained {
+            restoreInterruptionHandler = { capture.onInterruption = previous }
+        }
     }
 
     private func select(_ capture: VoiceCameraCapture, position: AVCaptureDevice.Position, lens: VoiceCameraLens) {
@@ -315,12 +355,14 @@ private enum JarvisCameraMetrics {
     static let blinkOpacity = 0.7
     static let blinkDuration = 0.12
     static let swipeDistance: CGFloat = 80
+    static let pausedDimOpacity = 0.45
     static let menuIcon: CGFloat = 16
 }
 
 struct JarvisCameraScreen: View {
     /// The camera Voice already runs, when video is on. It is reused and left running.
     var sharedCapture: VoiceCameraCapture?
+    var sharedInterrupted = false
     let onUse: (Data) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -343,10 +385,13 @@ struct JarvisCameraScreen: View {
         case live, review, problem
     }
 
-    init(sharedCapture: VoiceCameraCapture? = nil, onUse: @escaping (Data) -> Void) {
+    init(sharedCapture: VoiceCameraCapture? = nil, sharedInterrupted: Bool = false, onUse: @escaping (Data) -> Void) {
         self.sharedCapture = sharedCapture
+        self.sharedInterrupted = sharedInterrupted
         self.onUse = onUse
-        _model = StateObject(wrappedValue: JarvisCameraModel(sharedCapture: sharedCapture))
+        _model = StateObject(
+            wrappedValue: JarvisCameraModel(sharedCapture: sharedCapture, sharedInterrupted: sharedInterrupted)
+        )
     }
 
     var body: some View {
@@ -424,6 +469,10 @@ struct JarvisCameraScreen: View {
             problemBackdrop(
                 systemImage: "video.slash", title: voice(.cameraUnavailableTitle), message: nil
             )
+        case .shotFailed:
+            problemBackdrop(
+                systemImage: "video.slash", title: voice(.cameraShotFailed), message: nil
+            )
         }
     }
 
@@ -453,6 +502,17 @@ struct JarvisCameraScreen: View {
                 JarvisStandInPictureView()
             }
         }
+        .overlay {
+            if model.isInterrupted {
+                design.palette.page.opacity(JarvisCameraMetrics.pausedDimOpacity)
+                    .overlay {
+                        JarvisPictureMessage(systemImage: "pause", title: voice(.videoPaused), message: nil)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .jarvisMotion(.fast, value: model.isInterrupted)
         .overlay {
             if let mark = focusMark {
                 Circle()
@@ -487,7 +547,7 @@ struct JarvisCameraScreen: View {
     private var rows: Rows {
         switch model.phase {
         case .captured: .review
-        case .notAllowed, .unavailable: .problem
+        case .notAllowed, .unavailable, .shotFailed: .problem
         case .live, .starting: .live
         }
     }
@@ -563,7 +623,7 @@ struct JarvisCameraScreen: View {
             JarvisCameraShutter(
                 title: JarvisVoiceLocalization.string(.takePhoto),
                 identifier: "camera.shutter",
-                isEnabled: model.phase == .live
+                isEnabled: model.phase == .live && !model.isInterrupted
             ) { Task { await model.shoot() } }
             HStack {
                 Spacer(minLength: 0)

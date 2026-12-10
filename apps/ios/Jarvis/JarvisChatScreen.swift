@@ -881,6 +881,8 @@ struct JarvisChatScreen: View {
         // Live video lives in Voice now; open it with the camera already on.
         voiceModel?.startsWithCamera = true
         onNavigate(.voice)
+        // Navigation can be refused; the flag must not wait for a later, unrelated Voice open.
+        if navigation.currentDestination != .voice { voiceModel?.startsWithCamera = false }
     }
 
     private func completeCameraPhoto(_ data: Data) {

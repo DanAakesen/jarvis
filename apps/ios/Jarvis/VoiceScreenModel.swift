@@ -657,11 +657,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
 
-    /// After the camera screen shared this camera: it may have switched lens or side.
+    /// After the camera screen shared this camera: it may have switched lens or side, which turns the light off.
     func refreshCameraPosition() {
-        guard let camera, camera.position != cameraPosition else { return }
+        guard let camera else { return }
         cameraPosition = camera.position
-        isTorchOn = false
+        isTorchOn = camera.isTorchLit
     }
 
     var canSwitchCamera: Bool {

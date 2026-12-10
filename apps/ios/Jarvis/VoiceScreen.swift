@@ -82,6 +82,7 @@ struct VoiceScreenView: View {
 #endif
             enter()
         }
+        .onDisappear { model.startsWithCamera = false }
         .task {
             if !fixtureMode, model.voiceState.canStartSession, !model.skipsAutomaticStart {
                 #if targetEnvironment(simulator)
@@ -105,7 +106,10 @@ struct VoiceScreenView: View {
             if !enabled { videoExpanded = false }
         }
         .fullScreenCover(isPresented: $showsCameraScreen, onDismiss: { model.refreshCameraPosition() }) {
-            JarvisCameraScreen(sharedCapture: model.isCameraEnabled ? model.camera : nil) { photo in
+            JarvisCameraScreen(
+                sharedCapture: model.isCameraEnabled ? model.camera : nil,
+                sharedInterrupted: model.isCameraInterrupted
+            ) { photo in
                 model.attachPhoto(photo)
             }
         }

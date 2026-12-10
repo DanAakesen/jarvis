@@ -186,6 +186,7 @@
 "voice.cameraNotAllowedBody" = "Allow the camera for Jarvis in Settings, then come back.";
 "voice.cameraUnavailableTitle" = "The camera is unavailable";
 "voice.cameraTryAgain" = "Try again";
+"voice.cameraShotFailed" = "The picture could not be taken";
 "voice.cameraRetake" = "Retake";
 "voice.cameraUsePhoto" = "Use photo";
 "voice.cameraCancel" = "Cancel";
