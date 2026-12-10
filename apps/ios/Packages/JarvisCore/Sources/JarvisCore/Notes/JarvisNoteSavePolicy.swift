@@ -53,6 +53,13 @@ public enum JarvisNoteSavePolicy {
         return Naming(title: title, path: path)
     }
 
+    /// A create that may have landed (the response was lost or the read after it failed) keeps its file: the retry
+    /// aims at the same path instead of making a second note, even if the title or first line changed meanwhile.
+    public static func keepingCreated(_ naming: Naming?, unconfirmedPath: String?, body: String) -> Naming? {
+        guard let unconfirmedPath else { return naming }
+        return Naming(title: naming?.title ?? fallbackTitle(body: body), path: unconfirmedPath)
+    }
+
     public static func stamp(_ date: Date = Date()) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

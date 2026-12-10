@@ -260,6 +260,16 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(naming("", "- [ ] **Call** back\n", leaving: true)?.title, "Call back")
         XCTAssertEqual(naming("", "", leaving: true)?.title, "Untitled")
         XCTAssertTrue(try XCTUnwrap(naming("", "text", leaving: true)).path.hasPrefix("Work/"))
+
+        // A create that may have landed is retried against the same file, whatever the title has become.
+        let first = naming("", "Call back\n", leaving: true)
+        let edited = naming("", "Call Mette back\n", leaving: true)
+        XCTAssertNotEqual(first?.path, edited?.path)
+        let retried = JarvisNoteSavePolicy.keepingCreated(edited, unconfirmedPath: first?.path, body: "Call Mette back\n")
+        XCTAssertEqual(retried?.path, first?.path)
+        XCTAssertEqual(retried?.title, "Call Mette back")
+        XCTAssertEqual(JarvisNoteSavePolicy.keepingCreated(naming("", "x", leaving: false), unconfirmedPath: "Work/A.md", body: "x")?.path, "Work/A.md")
+        XCTAssertEqual(JarvisNoteSavePolicy.keepingCreated(edited, unconfirmedPath: nil, body: "x"), edited)
     }
 
     func testMoveTargetsIncludeSubfoldersAndTheirAncestorsIndented() {

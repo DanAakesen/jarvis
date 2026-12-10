@@ -11,7 +11,7 @@ extension JarvisNotePageView {
     /// A failed write keeps the text on the page and says so; a conflict opens the comparison. While typing, a new note
     /// without a title waits; when the owner is leaving it is saved under a title from its first line.
     @MainActor
-    func save(leaving: Bool = false) async {
+    func save(leaving: Bool = false, explicit: Bool = false) async {
         guard !saving, !deleted, isDirty else { return }
         guard let target = pendingWrite(leaving: leaving) else {
             saveState = .needsTitle
@@ -25,22 +25,24 @@ extension JarvisNotePageView {
         saveState = .saving
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
-        await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: leaving)
+        await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: explicit)
         saving = false
         if isDirty, case .saved = saveState { autosaveTick += 1 }
     }
 
     @MainActor
     private func write(path: String, submitted: String, title: String, body: String, explicit: Bool) async {
+        let retriedCreate = baseline == nil && unconfirmedCreate == path
         do {
             if let baseline {
                 _ = try await client.saveNote(path: baseline.path, content: submitted, sha: baseline.sha)
             } else {
+                unconfirmedCreate = path
                 _ = try await client.createNote(path: path, content: submitted)
             }
             await rebase(path: path, title: title, body: body)
         } catch {
-            await handle(error, path: path, submitted: submitted, explicit: explicit)
+            await handle(error, path: path, submitted: submitted, explicit: explicit, retriedCreate: retriedCreate)
         }
     }
 
@@ -58,6 +60,7 @@ extension JarvisNotePageView {
                 }
             }
             baseline = fresh
+            unconfirmedCreate = nil
             heldConflictSha = nil
             saveState = .saved(Date())
         } catch {
@@ -66,19 +69,22 @@ extension JarvisNotePageView {
         }
     }
 
+    /// `retriedCreate`: an earlier create of this very file may have landed, so an existing file there is this note.
     @MainActor
-    private func handle(_ error: Error, path: String, submitted: String, explicit: Bool) async {
+    private func handle(_ error: Error, path: String, submitted: String, explicit: Bool, retriedCreate: Bool) async {
         let exists = (error as? JarvisNotesClientError) == .destinationExists
         switch JarvisNoteSaveFailure.classify(error) {
         case .conflict where baseline != nil && !exists:
             await presentConflict(error, path: path, submitted: submitted, explicit: explicit)
         case .conflict:
-            await adoptExisting(path: path, submitted: submitted)
+            await adoptExisting(path: path, submitted: submitted, ours: retriedCreate)
         case .other where exists:
-            await adoptExisting(path: path, submitted: submitted)
+            await adoptExisting(path: path, submitted: submitted, ours: retriedCreate)
         case .signInRequired:
+            if !retriedCreate { unconfirmedCreate = nil }
             fail((error as? JarvisClientError) == .notOwner ? copy.notOwner : copy.signIn)
         case .notFound:
+            if !retriedCreate { unconfirmedCreate = nil }
             fail(copy.noteMissing)
         case .outcomeUnknown, .other:
             fail(copy.saveFailed(noteTitle), retry: true)
@@ -90,13 +96,18 @@ extension JarvisNotePageView {
         showToast(message, actionTitle: retry ? copy.retry : nil, action: retry ? { autosaveTick += 1 } : nil)
     }
 
-    /// A create that finds the same text already there did land; anything else is a different note with this name.
+    /// A create that finds the same text already there did land, and so did one this page tried before (its response
+    /// was lost); the page then continues on that note and the next save is checked against its version. Anything
+    /// else is a different note with this name.
     @MainActor
-    private func adoptExisting(path: String, submitted: String) async {
-        if let existing = try? await client.readNote(path: path), existing.content == submitted {
+    private func adoptExisting(path: String, submitted: String, ours: Bool) async {
+        if let existing = try? await client.readNote(path: path), ours || existing.content == submitted {
+            await JarvisAppCache.invalidateAll(.notes)
             baseline = existing
+            unconfirmedCreate = nil
             saveState = .saved(Date())
         } else {
+            if !ours { unconfirmedCreate = nil }
             fail(copy[.noteExists])
         }
     }
@@ -158,8 +169,11 @@ extension JarvisNotePageView {
             _ = try await client.saveNote(path: current.path, content: current.content, sha: current.sha, destination: destination)
             await JarvisAppCache.invalidateAll(.notes)
             await JarvisSharedNotes.shared.change(.init(.renameNote, from: current.path, to: destination), client: client)
-            baseline = try await client.readNote(path: destination)
             folder = target
+            // The move landed, so the page follows the note even if reading it again fails: the file keeps its content
+            // and version, and a later save then writes the new path instead of failing as "note missing".
+            baseline = VaultNote(path: destination, content: current.content, sha: current.sha, url: current.url)
+            if let fresh = try? await client.readNote(path: destination) { baseline = fresh }
             showToast(copy.movedTo(target.isEmpty ? copy.vaultRoot : target), actionTitle: copy.undo) {
                 Task { await move(to: previous) }
             }

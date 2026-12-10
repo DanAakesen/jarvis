@@ -67,6 +67,8 @@ struct JarvisNotePageView: View {
     @State var conflict: VaultNote?
     /// The server version the owner chose to keep editing against: the same conflict is not raised again for it.
     @State var heldConflictSha: String?
+    /// The file of a create that may have landed without the page learning it; the retry adopts it.
+    @State var unconfirmedCreate: String?
     @State var toast: JarvisNotesToast?
     @State var tools = JarvisNoteToolStore.load()
     @State var sheet: PageSheet?
@@ -131,8 +133,11 @@ struct JarvisNotePageView: View {
     /// leaving, one taken from its first line, so text is never dropped for lack of a title.
     func pendingWrite(leaving: Bool) -> (path: String, content: String)? {
         if let baseline { return (baseline.path, draftContent) }
-        guard let naming = JarvisNoteSavePolicy.naming(
-            folder: folder, typedTitle: draftTitle, body: bodyText, leaving: leaving, stamp: JarvisNoteSavePolicy.stamp()
+        guard let naming = JarvisNoteSavePolicy.keepingCreated(
+            JarvisNoteSavePolicy.naming(
+                folder: folder, typedTitle: draftTitle, body: bodyText, leaving: leaving, stamp: JarvisNoteSavePolicy.stamp()
+            ),
+            unconfirmedPath: unconfirmedCreate, body: bodyText
         ) else { return nil }
         return (naming.path, JarvisNoteParts(newTitle: naming.title, body: bodyText).content)
     }
@@ -409,7 +414,7 @@ struct JarvisNotePageView: View {
         closing = true
         defer { closing = false }
         focus = nil
-        if await settle(leaving: true) {
+        if await settle(leaving: true, explicit: true) {
             dismiss()
         } else if leaveWarned {
             dismiss()
@@ -419,9 +424,10 @@ struct JarvisNotePageView: View {
         }
     }
 
-    /// Waits for a running save, then saves what is still unsaved, until nothing is left or a save fails.
+    /// Waits for a running save, then saves what is still unsaved, until nothing is left or a save fails. Only the
+    /// owner's own Back is `explicit`: backgrounding or disappearing never re-raises a conflict already put aside.
     @MainActor
-    func settle(leaving: Bool) async -> Bool {
+    func settle(leaving: Bool, explicit: Bool = false) async -> Bool {
         for _ in 0..<4 {
             while saving {
                 guard !Task.isCancelled else { return false }
@@ -429,7 +435,7 @@ struct JarvisNotePageView: View {
             }
             if deleted || !isDirty { return true }
             guard blockedReason(leaving: leaving) == nil else { return false }
-            await save(leaving: leaving)
+            await save(leaving: leaving, explicit: explicit)
             switch saveState {
             case .failed, .needsTitle: return false
             default: break
