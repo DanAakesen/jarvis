@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ToolRefusal } from '../../../core/tool-registry.js';
 import { dayKey, localDateTimeInstant } from '../../../proactive/time.js';
 import type { HealthCoachStore } from '../../../health/coach-store.js';
-import type { WorkoutMuscleGroup } from '@jarvis/contracts';
+import { workoutHistoryDays, workoutHistoryMaxLimit, type WorkoutMuscleGroup } from '@jarvis/contracts';
 import { deriveSessionTypeFromMuscleGroups, muscleGroupsFromLegacySessionType, parseWorkoutPatch, patchedMuscleGroups, presentWorkoutEntry, type WorkoutCreate, type WorkoutEntry, type WorkoutSessionType } from '../../../health/gym/workouts.js';
 import { parseLiftPatch, presentLiftEntry, presentLiftWrite, type LiftCreate, type LiftEntry, type LiftPatch } from '../../../health/lifts/lifts.js';
 import type { LiftHistoryOptions } from '../../../health/lifts/lifts-store.js';
@@ -426,14 +426,18 @@ export class FakeWorkouts {
 
   async history(options: { readonly limit: number; readonly days?: number; readonly muscleGroup?: WorkoutMuscleGroup }, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100) throw new TypeError('Invalid workout history options');
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > workoutHistoryMaxLimit ||
+        options.days !== undefined && (!Number.isSafeInteger(options.days) || options.days < 1 || options.days > Math.max(...workoutHistoryDays))) {
+      throw new TypeError('Invalid workout history options');
+    }
     const since = options.days === undefined ? null : new Date(Date.now() - options.days * 86_400_000).toISOString();
-    const items = this.entries.filter((entry) =>
+    const matching = this.entries.filter((entry) =>
       entry.deletedAt === null &&
       (since === null || entry.startedAt >= since) &&
       (!options.muscleGroup || entry.muscleGroups.includes(options.muscleGroup)))
-      .sort((left, right) => right.startedAt.localeCompare(left.startedAt) || right.id.localeCompare(left.id)).slice(0, options.limit);
-    return { items: items.map(presentWorkoutEntry) };
+      .sort((left, right) => right.startedAt.localeCompare(left.startedAt) || right.id.localeCompare(left.id));
+    const hasMore = matching.length > options.limit;
+    return { items: matching.slice(0, options.limit).map(presentWorkoutEntry), hasMore };
   }
 
   async create(value: WorkoutCreate, signal: AbortSignal) {

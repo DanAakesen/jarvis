@@ -1,4 +1,8 @@
-export { healthViewIds, healthModuleId, healthContractVersion, workoutMuscleGroups, isWorkoutMuscleGroup, workoutSessionTypes } from './health.js';
+export {
+  healthViewIds, healthModuleId, healthContractVersion,
+  workoutMuscleGroups, isWorkoutMuscleGroup, workoutSessionTypes,
+  workoutHistoryDays, isWorkoutHistoryDays, workoutHistoryDefaultLimit, workoutHistoryMaxLimit,
+} from './health.js';
 export { healthQuerySources, healthQuerySourcesV1, healthQuerySourcesV2, healthQuerySourcesV3, healthQuerySourcesV5, healthQuerySourcesV6, healthQuerySourcesV6WithoutTrainingTargets, healthCapabilitiesVersion, healthCapabilitiesAccept, healthQuerySchema, isHealthQuery } from './health.js';
 export { vaultMirrorStatusSchema, vaultMirrorStatusViewSchema } from './vault-mirror.js';
 export { failureCopy, clientFailureCopy } from './failure-copy.js';

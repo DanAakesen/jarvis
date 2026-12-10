@@ -1,6 +1,6 @@
 import sql from 'mssql';
 import type { FastifyRequest } from 'fastify';
-import { healthQuerySources } from '@jarvis/contracts';
+import { healthQuerySources, workoutHistoryDays, workoutHistoryMaxLimit } from '@jarvis/contracts';
 import { ToolFailure } from '../../core/tool-registry.js';
 import { databaseReadRequest } from '../../database/wake-retry.js';
 import { dayKey } from '../../proactive/time.js';
@@ -28,6 +28,7 @@ interface StoredRow {
 }
 
 const uuidPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu;
+const maxWorkoutHistoryDays = Math.max(...workoutHistoryDays);
 const rowFields = 'w.id, w.session_type, w.title, w.started_at, w.gym_day, w.duration_minutes, w.note, w.deleted_at, w.updated_at, w.revision, w.vault_synced_revision';
 const muscleGroupsSubquery = `(SELECT STRING_AGG(mg.muscle_group, ',') FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id) AS muscle_groups_csv`;
 const bareRowFields = 'id, session_type, title, started_at, gym_day, duration_minutes, note, deleted_at, updated_at, revision, vault_synced_revision';
@@ -131,29 +132,38 @@ export class WorkoutEntriesStore {
 
   async history(options: { readonly limit: number; readonly days?: number; readonly muscleGroup?: WorkoutMuscleGroup }, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100 ||
-        options.days !== undefined && (!Number.isSafeInteger(options.days) || options.days < 1 || options.days > 90) ||
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > workoutHistoryMaxLimit ||
+        options.days !== undefined && (!Number.isSafeInteger(options.days) || options.days < 1 || options.days > maxWorkoutHistoryDays) ||
         options.muscleGroup !== undefined && !isWorkoutMuscleGroup(options.muscleGroup)) {
       throw new TypeError('Invalid workout history options');
     }
     const request = bindOwner(databaseReadRequest(this.pool), this.owner)
-      .input('take', sql.Int, options.limit)
-      .input('since', sql.DateTime2(3), options.days === undefined ? null : new Date(Date.now() - options.days * 86_400_000));
+      .input('take', sql.Int, options.limit + 1);
+    let sinceFilter = '';
+    if (options.days !== undefined) {
+      request.input('since', sql.DateTime2(3), new Date(Date.now() - options.days * 86_400_000));
+      sinceFilter = ' AND w.started_at >= @since';
+    }
     let groupFilter = '';
     if (options.muscleGroup !== undefined) {
       request.input('muscleGroup', sql.VarChar(20), options.muscleGroup);
       const legacyTypes = legacySessionTypesForMuscleGroup(options.muscleGroup);
       const legacyClause = legacyTypes.length > 0
-        ? ` OR (NOT EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups any_mg WHERE any_mg.workout_id = w.id) AND w.session_type IN (${legacyTypes.map((_, i) => `@legacy${i}`).join(', ')}))`
+        ? ` OR (w.session_type IN (${legacyTypes.map((_, i) => `@legacy${i}`).join(', ')}) AND NOT EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups any_mg WHERE any_mg.workout_id = w.id))`
         : '';
       legacyTypes.forEach((type, index) => request.input(`legacy${index}`, sql.VarChar(24), type));
       groupFilter = ` AND (EXISTS (SELECT 1 FROM daily.workout_entry_muscle_groups mg WHERE mg.workout_id = w.id AND mg.muscle_group = @muscleGroup)${legacyClause})`;
     }
     const command = `SELECT TOP (@take) ${rowFields}, ${muscleGroupsSubquery} FROM daily.workout_entries w
-      WHERE w.owner_object_id = @owner AND w.deleted_at IS NULL AND (@since IS NULL OR w.started_at >= @since)${groupFilter}
+      WHERE w.owner_object_id = @owner AND w.deleted_at IS NULL${sinceFilter}${groupFilter}
       ORDER BY w.started_at DESC, w.id DESC;`;
     try {
-      return { items: (await run(request, command, signal)).recordset.map(row => decode(row)).map(presentWorkoutEntry) };
+      const rows = (await run(request, command, signal)).recordset;
+      const hasMore = rows.length > options.limit;
+      return {
+        items: rows.slice(0, options.limit).map(row => decode(row)).map(presentWorkoutEntry),
+        hasMore,
+      };
     } catch {
       if (signal.aborted) throw signal.reason;
       throw new ToolFailure('Workout history is unavailable.');
