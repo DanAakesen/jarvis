@@ -16,6 +16,10 @@ struct JarvisHealthSnapshot {
     var liftsFailed = false
     var liftsPartial = false
     var liftsHasMore = false
+    /// An older page of lifts is loading, so the button for more is off.
+    var liftsPaging = false
+    /// The last failure was an older page, so Retry asks for that page again and keeps the loaded ones.
+    var liftsFailedOlderPage = false
     var meals: [JarvisMealLogPage.Meal] = []
     var mealsLoading = false
     var mealsFailed = false
@@ -141,21 +145,45 @@ enum JarvisHealthSeries {
         sessions.map { JarvisTrainingEntry(day: $0.day, kind: $0.kind, minutes: $0.minutes ?? 0) }
     }
 
-    /// Entry ids are the row's position in `rows`, so a record can be traced back to the row it came from.
-    static func liftEntries(_ rows: [[String: JSONValue]]) -> [JarvisLiftEntry] {
-        rows.enumerated().compactMap { index, row in
+    /// A lift row with its stable identity: the write identity when the row is editable, else the row's own id.
+    struct LiftRow {
+        let id: String
+        let row: [String: JSONValue]
+        let editable: JarvisEditableLift?
+    }
+
+    /// Ids never depend on the row's position, so a refresh that adds or removes a lift cannot move one onto another.
+    static func liftRows(_ rows: [[String: JSONValue]]) -> [LiftRow] {
+        var seen: Set<String> = []
+        return rows.enumerated().map { index, row in
+            let editable = JarvisEditableLift(row: row)
+            var id = editable?.id ?? row["id"]?.stringValue ?? "row-\(index)"
+            if !seen.insert(id).inserted {
+                id += "#\(index)"
+                seen.insert(id)
+            }
+            return LiftRow(id: id, row: row, editable: editable)
+        }
+    }
+
+    static func liftEntries(_ rows: [LiftRow]) -> [JarvisLiftEntry] {
+        rows.compactMap { item in
+            let row = item.row
             guard let name = row["exerciseName"]?.stringValue, let weight = row["weightKg"]?.numberValue,
                   let reps = row["reps"]?.numberValue, let sets = row["sets"]?.numberValue,
                   let stamp = row["performedAt"]?.stringValue else { return nil }
             let day = JarvisHealthLogic.day(stamp) ?? String(stamp.prefix(10))
-            return JarvisLiftEntry(id: String(index), exercise: name, day: day, weightKg: weight, reps: Int(reps), sets: Int(sets))
+            return JarvisLiftEntry(id: item.id, exercise: name, day: day, performedAt: instant(stamp),
+                                   weightKg: weight, reps: Int(reps), sets: Int(sets))
         }
     }
 
-    /// The newest reading of one body metric, if the series has any.
+    /// The newest reading of one body metric, if the series has any. With the All span it waits for the full history
+    /// and never falls back to the 30-day series.
     static func bodyTrend(_ snapshot: JarvisHealthSnapshot, metric: JarvisHealthLogic.BodyMetric, span: JarvisHealthSpan) -> JarvisBodyTrend? {
         let rows: [[String: JSONValue]]
-        if span == .all, let all = snapshot.bodyAll {
+        if span == .all {
+            guard let all = snapshot.bodyAll else { return nil }
             rows = all.filter { JarvisHealthLogic.bodyMetricName($0["metric_name"]?.stringValue ?? "", matching: metric) }
         } else if let series = snapshot.data.bodyMetrics.first(where: { JarvisHealthLogic.bodyMetricName($0.metricName, matching: metric) }) {
             rows = series.read.items
@@ -183,6 +211,7 @@ extension JarvisHealthSnapshot {
         case .partial?: return .partial
         default: break
         }
+        if data.hasFailure { return data.isStale ? .stale : .partial }
         if data.isStale { return .stale }
         if data.isPartial { return .partial }
         return .live

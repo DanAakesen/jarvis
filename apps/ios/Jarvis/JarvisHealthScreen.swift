@@ -26,6 +26,8 @@ struct JarvisHealthPage: View {
     @State private var tab: JarvisHealthTab
     @State private var span: JarvisHealthSpan
     @State private var syncOpen: Bool
+    /// Kept here so the filter, the open session and the visible counts survive a switch of tab.
+    @State private var training = JarvisHealthTrainingState()
     @Environment(\.jarvisTheme) private var theme
 
     init(
@@ -145,7 +147,10 @@ struct JarvisHealthPage: View {
             .padding(.bottom, theme.spacing.large)
         }
         .scrollIndicators(.hidden)
-        .refreshable { await actions.refresh() }
+        .refreshable {
+            await actions.refresh()
+            if span == .all, tab == .body || snapshot.bodyAll != nil { await actions.loadAllBody() }
+        }
     }
 
     @ViewBuilder private var notices: some View {
@@ -173,7 +178,7 @@ struct JarvisHealthPage: View {
     @ViewBuilder private var tabContent: some View {
         switch tab {
         case .overview: JarvisHealthOverviewTab(snapshot: snapshot, actions: actions, format: format)
-        case .training: JarvisHealthTrainingTab(snapshot: snapshot, actions: actions, format: format)
+        case .training: JarvisHealthTrainingTab(snapshot: snapshot, actions: actions, format: format, state: $training)
         case .steps: JarvisHealthStepsTab(snapshot: snapshot, actions: actions, format: format)
         case .sleep: JarvisHealthSleepTab(snapshot: snapshot, actions: actions, format: format)
         case .nutrition: JarvisHealthNutritionTab(snapshot: snapshot, actions: actions, format: format)
@@ -202,6 +207,11 @@ struct JarvisHealthSyncSheet: View {
     private func line(_ id: String, _ title: String, _ reads: [JarvisHealthRead]) -> Line {
         if reads.contains(where: { $0.failure != nil && $0.items.isEmpty }) || reads.contains(where: { $0.state == .failed || $0.state == .offline }) {
             return Line(id: id, title: title, kind: .critical, status: "Did not arrive")
+        }
+        if reads.contains(where: { $0.failure != nil || $0.isStale }) {
+            let stamp = reads.compactMap(\.updatedAt).max().flatMap { JarvisHealthSeries.instant($0) }
+            return Line(id: id, title: title, kind: .caution,
+                        status: stamp.map { "Refresh failed, data from " + format.clock($0) } ?? "Refresh failed")
         }
         if reads.isEmpty || reads.contains(where: { $0.state == .loading }) {
             return Line(id: id, title: title, kind: .running, status: "Loading")

@@ -58,6 +58,29 @@ final class HealthInsightsTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(rows[0].change90Days), 12, accuracy: 0.0001)
     }
 
+    func testSameDayLiftsOrderByTimeNotByIdText() throws {
+        let day = "2026-10-20"
+        func lift(_ id: String, hour: Double, kg: Double) -> JarvisLiftEntry {
+            JarvisLiftEntry(id: id, exercise: "Squat", day: day, performedAt: Date(timeIntervalSince1970: 1_760_000_000 + hour * 3_600),
+                            weightKg: kg, reps: 5, sets: 3)
+        }
+        // Ids "10" and "2" sort the wrong way as text; the later lift is the heavier one and must be the record.
+        let records = JarvisLiftStrength.records([lift("2", hour: 1, kg: 100), lift("10", hour: 3, kg: 110)])
+        XCTAssertEqual(records.map(\.id), ["10", "2"])
+        XCTAssertTrue(records[0].isPersonalRecord)
+        XCTAssertNil(records[1].gain)
+        // Without times, the list order (newest first) decides.
+        let flat = ["10", "2"].map { JarvisLiftEntry(id: $0, exercise: "Squat", day: day, weightKg: 100, reps: 5, sets: 3) }
+        XCTAssertEqual(JarvisLiftStrength.records(flat).map(\.id), ["10", "2"])
+    }
+
+    func testCatchUpNeedsNothingOnceTheWeekIsReached() throws {
+        let values = ["2026-10-26": 12_000.0, "2026-10-27": 12_000.0]
+        let week = try XCTUnwrap(JarvisWeekCatchUp(values: values, today: "2026-10-27", weeklyTarget: 21_000))
+        XCTAssertTrue(week.isReached)
+        XCTAssertEqual(week.neededPerDay, 0)
+    }
+
     func testLoggedDaysStretches() {
         let logged: Set<String> = ["2026-10-20", "2026-10-21", "2026-10-22", "2026-10-26", "2026-10-27"]
         let running = JarvisLoggedDays(logged: logged, today: "2026-10-28", windowDays: 14)

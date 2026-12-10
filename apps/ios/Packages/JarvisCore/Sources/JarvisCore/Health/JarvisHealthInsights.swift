@@ -62,6 +62,7 @@ public struct JarvisWeekCatchUp: Equatable, Sendable {
     public let weeklyTarget: Double
     /// What each remaining day (today included) must add; 0 once the week has reached its total.
     public let neededPerDay: Double
+    public let isReached: Bool
 
     public init?(values: [String: Double], today: String, weeklyTarget: Double) {
         guard weeklyTarget.isFinite, weeklyTarget > 0, let start = JarvisHealthDays.weekStart(of: today) else { return nil }
@@ -82,7 +83,8 @@ public struct JarvisWeekCatchUp: Equatable, Sendable {
         self.days = days
         self.total = total
         self.weeklyTarget = weeklyTarget
-        neededPerDay = remaining > 0 ? max(0, weeklyTarget - beforeToday) / Double(remaining) : 0
+        isReached = total >= weeklyTarget
+        neededPerDay = remaining > 0 && !isReached ? max(0, weeklyTarget - beforeToday) / Double(remaining) : 0
     }
 }
 
@@ -198,14 +200,17 @@ public struct JarvisLiftEntry: Equatable, Identifiable, Sendable {
     public let id: String
     public let exercise: String
     public let day: String
+    /// When the lift was performed; orders lifts of the same day.
+    public let performedAt: Date?
     public let weightKg: Double
     public let reps: Int
     public let sets: Int
 
-    public init(id: String, exercise: String, day: String, weightKg: Double, reps: Int, sets: Int) {
+    public init(id: String, exercise: String, day: String, performedAt: Date? = nil, weightKg: Double, reps: Int, sets: Int) {
         self.id = id
         self.exercise = exercise
         self.day = day
+        self.performedAt = performedAt
         self.weightKg = weightKg
         self.reps = reps
         self.sets = sets
@@ -244,8 +249,15 @@ public enum JarvisLiftStrength {
     }
 
     /// Every entry with its estimate, whether it set a record for its lift and the gain over the earlier best. Newest first.
+    /// Entries are given newest first; lifts of the same day order by their time, then by their position in `entries`.
     public static func records(_ entries: [JarvisLiftEntry]) -> [JarvisLiftRecord] {
-        let ordered = entries.sorted { ($0.day, $0.id) < ($1.day, $1.id) }
+        let ordered = entries.enumerated().sorted { lhs, rhs in
+            if lhs.element.day != rhs.element.day { return lhs.element.day < rhs.element.day }
+            let a = lhs.element.performedAt ?? .distantPast
+            let b = rhs.element.performedAt ?? .distantPast
+            if a != b { return a < b }
+            return lhs.offset > rhs.offset
+        }.map(\.element)
         var best: [String: Double] = [:]
         var result: [JarvisLiftRecord] = []
         for entry in ordered {

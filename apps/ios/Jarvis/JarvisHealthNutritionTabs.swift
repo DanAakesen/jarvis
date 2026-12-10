@@ -43,16 +43,20 @@ struct JarvisHealthStepsTab: View {
                     Text(format.number(catchUp.total)).jarvisType(.numLG).foregroundStyle(palette.ink)
                     Text("of \(format.number(catchUp.weeklyTarget))").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                 }
-                if catchUp.neededPerDay > 0 {
+                if catchUp.isReached {
+                    JarvisStatusMark(kind: .positive, title: "Weekly target reached")
+                } else if catchUp.neededPerDay > 0 {
                     Text("\(format.number(catchUp.neededPerDay)) a day needed")
                         .jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                 }
                 JarvisWeekCatchUpChart(catchUp: catchUp, format: format)
-                JarvisLegend(items: [
-                    JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1),
-                    JarvisLegendItem(id: "needed", title: "Needed", value: nil, color: palette.inkFaint),
-                    JarvisLegendItem(id: "target", title: "Target \(format.number(target))", value: nil, color: palette.ink),
-                ])
+                JarvisLegend(items: catchUp.isReached
+                    ? [JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1)]
+                    : [
+                        JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1),
+                        JarvisLegendItem(id: "needed", title: "Needed", value: nil, color: palette.inkFaint),
+                        JarvisLegendItem(id: "target", title: "Target \(format.number(target))", value: nil, color: palette.ink),
+                    ])
             } else {
                 JarvisHealthNote(text: "No daily step target is set, so there is nothing to catch up on. Set one in Settings.")
                 JarvisBarChart(points: weekPoints, height: JarvisHealthLayout.weekBarHeight)
@@ -230,28 +234,52 @@ struct JarvisHealthNutritionTab: View {
         }
     }
 
+    private var mealsKnown: Bool {
+        (!snapshot.mealsLoading && !snapshot.mealsFailed) || !snapshot.meals.isEmpty
+    }
+
+    @ViewBuilder private var mealsStatus: some View {
+        if snapshot.mealsFailed {
+            JarvisFailureNotice(
+                title: JarvisHealthFailure.failed.title(language: snapshot.language),
+                actionTitle: JarvisHealthCopy(language: snapshot.language).text(.retry), action: actions.retry
+            )
+        } else {
+            JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
+        }
+    }
+
     private var today: some View {
         let palette = design.palette
         let budget = snapshot.data.todayBudget?.kcal
+        let energyKnown = budget != nil || mealsKnown
         let eaten = budget?.eatenKcal ?? mealsKcal
         let allowance = budget?.allowanceKcal ?? snapshot.goals.kcal
         let proteinGoal = snapshot.data.nutritionTargets?.targets.proteinGrams ?? snapshot.goals.proteinGrams
         return JarvisPanel(title: "Today") {
-            HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                Text(format.number(eaten)).jarvisType(.numLG).foregroundStyle(palette.ink)
-                Text("of \(format.number(allowance)) kcal").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                Text("\(snapshot.meals.count) meals").jarvisType(.bodySmall).foregroundStyle(palette.inkFaint)
+            if energyKnown {
+                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                    Text(format.number(eaten)).jarvisType(.numLG).foregroundStyle(palette.ink)
+                    Text("of \(format.number(allowance)) kcal").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
+                    if mealsKnown {
+                        Text("\(snapshot.meals.count) meals").jarvisType(.bodySmall).foregroundStyle(palette.inkFaint)
+                    }
+                }
+                JarvisBulletMeter(
+                    name: "Energy", value: eaten, goal: allowance, maximum: nil,
+                    valueText: "\(format.number(eaten)) kcal",
+                    goalText: allowance >= eaten ? "\(format.number(allowance - eaten)) kcal left" : "\(format.number(eaten - allowance)) kcal over"
+                )
             }
-            JarvisBulletMeter(
-                name: "Energy", value: eaten, goal: allowance, maximum: nil,
-                valueText: "\(format.number(eaten)) kcal",
-                goalText: allowance >= eaten ? "\(format.number(allowance - eaten)) kcal left" : "\(format.number(eaten - allowance)) kcal over"
-            )
-            JarvisBulletMeter(
-                name: "Protein", value: mealsProtein, goal: proteinGoal, maximum: nil,
-                valueText: "\(format.number(mealsProtein)) g",
-                goalText: proteinGoal >= mealsProtein ? "\(format.number(proteinGoal - mealsProtein)) g left" : "goal reached"
-            )
+            if mealsKnown {
+                JarvisBulletMeter(
+                    name: "Protein", value: mealsProtein, goal: proteinGoal, maximum: nil,
+                    valueText: "\(format.number(mealsProtein)) g",
+                    goalText: proteinGoal >= mealsProtein ? "\(format.number(proteinGoal - mealsProtein)) g left" : "goal reached"
+                )
+            } else {
+                mealsStatus
+            }
             if snapshot.data.todayBudget == nil && snapshot.data.budgetFailure != nil {
                 JarvisHealthNote(text: "Today's calorie allowance could not be loaded, so the goal set on this iPhone is used.")
             }
@@ -260,7 +288,7 @@ struct JarvisHealthNutritionTab: View {
 
     private var meals: some View {
         let palette = design.palette
-        return JarvisPanel(title: "Meals today (\(snapshot.meals.count))") {
+        return JarvisPanel(title: mealsKnown ? "Meals today (\(snapshot.meals.count))" : "Meals today") {
             HStack(spacing: theme.spacing.small) {
                 JarvisLabelledButton(
                     title: "Log meal", systemImage: "plus", identifier: "health.nutrition.add",

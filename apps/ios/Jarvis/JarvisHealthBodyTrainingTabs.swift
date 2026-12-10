@@ -28,10 +28,12 @@ struct JarvisHealthBodyTab: View {
     }
 
     private var isLoading: Bool {
-        if span == .all { return snapshot.bodyAllLoading && snapshot.bodyAll == nil }
+        if span == .all { return snapshot.bodyAll == nil && !snapshot.bodyAllFailed }
         return snapshot.data.metricCatalog.state == .loading
             || snapshot.data.bodyMetrics.contains { $0.read.state == .loading }
     }
+
+    private var allUnavailable: Bool { span == .all && snapshot.bodyAll == nil && snapshot.bodyAllFailed }
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.large) {
@@ -61,7 +63,7 @@ struct JarvisHealthBodyTab: View {
                 Text("Latest reading \(format.day(latest.day))").jarvisType(.caption).foregroundStyle(palette.inkFaint)
             } else if isLoading {
                 JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
-            } else if span == .all && snapshot.bodyAllFailed {
+            } else if allUnavailable {
                 JarvisFailureNotice(
                     title: JarvisHealthFailure.failed.title(language: snapshot.language),
                     actionTitle: JarvisHealthCopy(language: snapshot.language).text(.retry),
@@ -86,6 +88,8 @@ struct JarvisHealthBodyTab: View {
                 JarvisHealthFacts(facts: facts)
             } else if isLoading {
                 JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
+            } else if allUnavailable {
+                Text("The full history is not available. Retry it in the panels above.").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
             } else {
                 Text("Two weight readings are needed to show a change.").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
             }
@@ -101,9 +105,15 @@ struct JarvisHealthBodyTab: View {
         }
         if let lean, let leanFirst = lean.readings.first, let leanLast = lean.latest, lean.readings.count > 1,
            leanFirst.unit == leanLast.unit, leanLast.unit == last.unit {
-            let leanChange = leanLast.value - leanFirst.value
-            facts.append(JarvisHealthFact(label: "Of which fat", value: format.signed(change - leanChange, fraction: 1), unit: last.unit))
-            facts.append(JarvisHealthFact(label: "Of which lean mass", value: format.signed(leanChange, fraction: 1), unit: last.unit))
+            // The split only holds when both measurements cover the same start and end dates.
+            if leanFirst.day == first.day, leanLast.day == last.day {
+                let leanChange = leanLast.value - leanFirst.value
+                facts.append(JarvisHealthFact(label: "Of which fat", value: format.signed(change - leanChange, fraction: 1), unit: last.unit))
+                facts.append(JarvisHealthFact(label: "Of which lean mass", value: format.signed(leanChange, fraction: 1), unit: last.unit))
+            } else {
+                facts.append(JarvisHealthFact(label: "Of which fat", value: "–"))
+                facts.append(JarvisHealthFact(label: "Of which lean mass", value: "–"))
+            }
         }
         if let fat, let fatFirst = fat.readings.first, let fatLast = fat.latest, fat.readings.count > 1 {
             facts.append(JarvisHealthFact(label: "Body fat", value: format.signed(fatLast.value - fatFirst.value, fraction: 1), unit: fatLast.unit))
@@ -119,18 +129,9 @@ struct JarvisHealthBodyTab: View {
 
 // MARK: - Training
 
-struct JarvisHealthTrainingTab: View {
-    let snapshot: JarvisHealthSnapshot
-    let actions: JarvisHealthActions
-    let format: JarvisHealthFormat
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-    @State private var filter = Filter.all
-    @State private var expanded: String?
-    @State private var visibleSessions = 10
-    @State private var visibleRecords = 10
-
-    private enum Filter: String, CaseIterable, Identifiable {
+/// The Training tab's choices. The page owns them so they survive a switch of tab.
+struct JarvisHealthTrainingState {
+    enum Filter: String, CaseIterable, Identifiable {
         case all, gym, run
         var id: String { rawValue }
         var title: String {
@@ -141,6 +142,23 @@ struct JarvisHealthTrainingTab: View {
             }
         }
     }
+
+    var filter = Filter.all
+    var expanded: String?
+    var visibleSessions = 10
+    var visibleRecords = 10
+}
+
+struct JarvisHealthTrainingTab: View {
+    let snapshot: JarvisHealthSnapshot
+    let actions: JarvisHealthActions
+    let format: JarvisHealthFormat
+    @Binding var state: JarvisHealthTrainingState
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisOpenSwipeRow) private var openSwipe
+
+    private typealias Filter = JarvisHealthTrainingState.Filter
 
     private let weekCount = 26
 
@@ -153,7 +171,8 @@ struct JarvisHealthTrainingTab: View {
             gymTarget: targets?.gymSessionsPerWeek, runTarget: targets?.runSessionsPerWeek
         )
     }
-    private var entries: [JarvisLiftEntry] { JarvisHealthSeries.liftEntries(snapshot.lifts) }
+    private var liftRows: [JarvisHealthSeries.LiftRow] { JarvisHealthSeries.liftRows(snapshot.lifts) }
+    private var entries: [JarvisLiftEntry] { JarvisHealthSeries.liftEntries(liftRows) }
     private var records: [JarvisLiftRecord] { JarvisLiftStrength.records(entries) }
 
     var body: some View {
@@ -165,6 +184,7 @@ struct JarvisHealthTrainingTab: View {
             strength
             recordsPanel
         }
+        .onChange(of: records.map(\.entry.id)) { _, _ in openSwipe?.wrappedValue = nil }
     }
 
     private var logButtons: some View {
@@ -253,7 +273,7 @@ struct JarvisHealthTrainingTab: View {
                     JarvisLegendItem(id: "run", title: "Run", value: nil, color: palette.data2),
                 ])
                 JarvisHealthFacts(facts: [
-                    JarvisHealthFact(label: "Sessions", value: "\(totalGym + totalRuns + otherCount)"),
+                    JarvisHealthFact(label: "Sessions", value: "\(windowSessions.count)"),
                     JarvisHealthFact(label: "Gym a week", value: format.number(Double(totalGym) / Double(weekCount), fraction: 1)),
                     JarvisHealthFact(label: "Runs a week", value: format.number(Double(totalRuns) / Double(weekCount), fraction: 1)),
                     JarvisHealthFact(label: "Training time", value: format.minutes(totalMinutes)),
@@ -264,13 +284,17 @@ struct JarvisHealthTrainingTab: View {
         }
     }
 
-    private var otherCount: Int { sessions.filter { $0.kind == .other }.count }
+    /// Only the sessions inside the 26 weeks the totals cover.
+    private var windowSessions: [JarvisHealthSession] {
+        guard let start = weeks.first?.weekStart else { return sessions }
+        return sessions.filter { $0.day >= start && $0.day <= snapshot.today }
+    }
 
     private var filtered: [JarvisHealthSession] {
-        switch filter {
-        case .all: sessions
-        case .gym: sessions.filter { $0.kind == .gym }
-        case .run: sessions.filter { $0.kind == .run }
+        switch state.filter {
+        case .all: windowSessions
+        case .gym: windowSessions.filter { $0.kind == .gym }
+        case .run: windowSessions.filter { $0.kind == .run }
         }
     }
 
@@ -278,12 +302,12 @@ struct JarvisHealthTrainingTab: View {
         let palette = design.palette
         let list = filtered
         let prDays = Set(records.filter(\.isPersonalRecord).map(\.entry.day))
-        return JarvisPanel(title: "Sessions", subtitle: "\(sessions.count) in \(weekCount) weeks") {
+        return JarvisPanel(title: "Sessions", subtitle: "\(windowSessions.count) in \(weekCount) weeks") {
             HStack(spacing: theme.spacing.small) {
                 ForEach(Filter.allCases) { option in
-                    JarvisChip(title: option.title, isOn: filter == option, isLarge: false, identifier: "health.sessions.\(option.rawValue)") {
-                        filter = option
-                        visibleSessions = 10
+                    JarvisChip(title: option.title, isOn: state.filter == option, isLarge: false, identifier: "health.sessions.\(option.rawValue)") {
+                        state.filter = option
+                        state.visibleSessions = 10
                     }
                 }
             }
@@ -299,14 +323,14 @@ struct JarvisHealthTrainingTab: View {
                     }
                     .jarvisType(.caption).foregroundStyle(palette.inkFaint)
                     JarvisDivider()
-                    ForEach(list.prefix(visibleSessions)) { session in
+                    ForEach(list.prefix(state.visibleSessions)) { session in
                         sessionRow(session, isPersonalRecordDay: session.kind == .gym && prDays.contains(session.day))
                         JarvisDivider()
                     }
                 }
-                if list.count > visibleSessions {
+                if list.count > state.visibleSessions {
                     JarvisLabelledButton(title: "Show more", identifier: "health.sessions.more", isFullWidth: true) {
-                        visibleSessions += 10
+                        state.visibleSessions += 10
                     }
                 }
             }
@@ -315,9 +339,9 @@ struct JarvisHealthTrainingTab: View {
 
     private func sessionRow(_ session: JarvisHealthSession, isPersonalRecordDay: Bool) -> some View {
         let palette = design.palette
-        let isOpen = expanded == session.id
+        let isOpen = state.expanded == session.id
         return VStack(alignment: .leading, spacing: theme.spacing.small) {
-            JarvisRowButton(identifier: "health.session." + session.id, action: { expanded = isOpen ? nil : session.id }) {
+            JarvisRowButton(identifier: "health.session." + session.id, action: { state.expanded = isOpen ? nil : session.id }) {
                 HStack(spacing: theme.spacing.small) {
                     VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
                         Text(session.name).jarvisType(.body).foregroundStyle(palette.ink)
@@ -396,6 +420,7 @@ struct JarvisHealthTrainingTab: View {
                         JarvisDivider()
                     }
                 }
+                partialHistoryNote
             }
         }
     }
@@ -413,41 +438,51 @@ struct JarvisHealthTrainingTab: View {
         }
     }
 
+    @ViewBuilder private var partialHistoryNote: some View {
+        if snapshot.liftsFailed || snapshot.liftsPartial || snapshot.liftsHasMore {
+            JarvisHealthNote(text: JarvisHealthCopy(language: snapshot.language).text(.partial))
+        }
+    }
+
     private var recordsPanel: some View {
         let list = records
+        let editables = Dictionary(
+            liftRows.compactMap { item in item.editable.map { (item.id, $0) } },
+            uniquingKeysWith: { first, _ in first }
+        )
         return JarvisPanel(title: "Records", subtitle: "\(list.count) lifts") {
             if list.isEmpty {
                 liftStatus(emptyText: "No lifts logged yet.")
             } else {
-                if snapshot.liftsFailed || snapshot.liftsPartial {
-                    JarvisHealthNote(text: JarvisHealthCopy(language: snapshot.language).text(.partial))
-                }
+                partialHistoryNote
                 VStack(spacing: 0) {
-                    ForEach(list.prefix(visibleRecords)) { record in
-                        recordRow(record)
+                    ForEach(list.prefix(state.visibleRecords)) { record in
+                        recordRow(record, editable: editables[record.entry.id])
+                            .id(record.entry.id)
                         JarvisDivider()
                     }
                 }
-                if list.count > visibleRecords {
+                if list.count > state.visibleRecords {
                     JarvisLabelledButton(title: "Show more", identifier: "health.lifts.more", isFullWidth: true) {
-                        visibleRecords += 10
+                        state.visibleRecords += 10
                     }
                 } else if snapshot.liftsHasMore {
-                    JarvisLabelledButton(title: "Load older lifts", identifier: "health.lifts.loadMore", isFullWidth: true,
+                    JarvisLabelledButton(title: "Load older lifts", identifier: "health.lifts.loadMore",
+                                         isBusy: snapshot.liftsPaging, isDisabled: snapshot.liftsPaging, isFullWidth: true,
                                          action: actions.loadMoreLifts)
                 }
                 if snapshot.liftsFailed {
-                    JarvisLabelledButton(title: JarvisHealthCopy(language: snapshot.language).text(.retry),
-                                         identifier: "health.lifts.retry", isFullWidth: true, action: actions.retryLifts)
+                    JarvisLabelledButton(
+                        title: snapshot.liftsFailedOlderPage ? "Retry older lifts" : JarvisHealthCopy(language: snapshot.language).text(.retry),
+                        identifier: "health.lifts.retry", isDisabled: snapshot.liftsPaging, isFullWidth: true, action: actions.retryLifts
+                    )
                 }
             }
         }
     }
 
-    private func recordRow(_ record: JarvisLiftRecord) -> some View {
+    private func recordRow(_ record: JarvisLiftRecord, editable: JarvisEditableLift?) -> some View {
         let palette = design.palette
-        let index = Int(record.entry.id)
-        let editable = index.flatMap { snapshot.lifts.indices.contains($0) ? JarvisEditableLift(row: snapshot.lifts[$0]) : nil }
         let content = HStack(spacing: theme.spacing.small) {
             VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
                 Text(record.entry.exercise).jarvisType(.body).foregroundStyle(palette.ink)
@@ -465,6 +500,7 @@ struct JarvisHealthTrainingTab: View {
                 }
             }
         }
+        .accessibilityElement(children: .combine)
         return Group {
             if let editable {
                 JarvisEditableRow(
@@ -478,7 +514,6 @@ struct JarvisHealthTrainingTab: View {
                 content.frame(minHeight: theme.size.touchTarget)
             }
         }
-        .accessibilityElement(children: .combine)
     }
 }
 

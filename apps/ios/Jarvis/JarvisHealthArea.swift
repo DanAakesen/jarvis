@@ -236,7 +236,7 @@ struct JarvisHealthArea: View {
     @State private var mealSheetPresented = false
     @State private var mealReceipt: Double?
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
-    @State private var mealsLoading = false
+    @State private var mealsLoading = true
     @State private var mealsFailed = false
     @State private var bodyAll: [[String: JSONValue]]?
     @State private var bodyAllLoading = false
@@ -269,6 +269,7 @@ struct JarvisHealthArea: View {
     @State private var liftsLoaded = false
     @State private var liftLoadID: UUID?
     @State private var liftFailure: JarvisHealthFailure?
+    @State private var liftFailedMore = false
     @State private var previewSheetPresented = false
 
     init(
@@ -392,7 +393,10 @@ struct JarvisHealthArea: View {
                 }.jarvisSheetChrome(detents: [.medium, .large])
             }
         }
-        .task(id: refreshVersion) { await loadTodayMeals() }
+        .task(id: refreshVersion) {
+            mealReceipt = nil
+            await loadTodayMeals()
+        }
         .task {
             guard observeRefreshEvents, let client else { return }
             do {
@@ -423,7 +427,8 @@ struct JarvisHealthArea: View {
         async let workouts: Void = loadDeviceWorkouts()
         async let steps: Void = loadDeviceSteps()
         async let activity: Void = loadDeviceActivity()
-        _ = await (dashboard, lifts, vault, workouts, steps, activity)
+        async let meals: Void = loadTodayMeals()
+        _ = await (dashboard, lifts, vault, workouts, steps, activity, meals)
     }
 
     private var page: some View {
@@ -444,6 +449,8 @@ struct JarvisHealthArea: View {
         value.liftsFailed = (liftFailure != nil && liftFailure != .unavailable) || vaultLiftsFailed
         value.liftsPartial = vaultLiftsPartial
         value.liftsHasMore = liftCursor != nil || vaultNextOffset != nil
+        value.liftsPaging = liftsLoading || vaultLiftsLoading
+        value.liftsFailedOlderPage = liftFailedMore && liftFailure != nil && liftFailure != .unavailable
         value.meals = todayMeals
         value.mealsLoading = mealsLoading
         value.mealsFailed = mealsFailed
@@ -475,15 +482,16 @@ struct JarvisHealthArea: View {
         value.editLift = { editedLift = $0 }
         value.deleteLift = { lift in Task { await deleteLift(lift) } }
         value.loadMoreLifts = {
+            guard !liftsLoading, !vaultLiftsLoading else { return }
             Task {
                 if let offset = vaultNextOffset { await loadVaultLifts(offset: offset) }
-                if liftCursor != nil, !liftsLoading { await loadLifts(more: true) }
+                if liftCursor != nil { await loadLifts(more: true) }
             }
         }
         value.retryLifts = {
             Task {
                 if vaultLiftsFailed { await loadVaultLifts(offset: vaultNextOffset ?? 0) }
-                if liftFailure != nil, liftFailure != .unavailable { await loadLifts() }
+                if liftFailure != nil, liftFailure != .unavailable { await loadLifts(more: liftFailedMore) }
             }
         }
         value.loadAllBody = { await loadAllBody() }
@@ -493,7 +501,10 @@ struct JarvisHealthArea: View {
 
     @MainActor
     private func loadTodayMeals() async {
-        guard let client else { return }
+        guard let client else {
+            mealsLoading = false
+            return
+        }
         mealsLoading = true
         defer { mealsLoading = false }
         do {
@@ -699,6 +710,7 @@ struct JarvisHealthArea: View {
     @MainActor
     private func loadVaultLifts(offset: Int = 0) async {
         guard observeRefreshEvents, let notes = gymModel?.notesClient else { return }
+        guard offset == 0 || !vaultLiftsLoading else { return }
         let loadID = UUID()
         if offset == 0 { vaultNextOffset = nil }
         vaultLoadID = loadID
@@ -769,7 +781,10 @@ struct JarvisHealthArea: View {
             liftFailure = nil
         } catch is CancellationError {
         } catch {
-            if liftLoadID == loadID { liftFailure = JarvisHealthFailure(error) }
+            if liftLoadID == loadID {
+                liftFailure = JarvisHealthFailure(error)
+                liftFailedMore = more
+            }
         }
     }
 
