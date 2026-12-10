@@ -5,8 +5,8 @@ import { ToolRefusal } from './tool-registry.js';
 export const webSearchTimeoutMs = 8_000;
 /** Tavily's free plan gives 1,000 credits a month; a basic search costs one, so 800 leaves a fifth in reserve. */
 export const defaultWebSearchMonthlyCreditCap = 800;
-/** One night of wakes must not spend the month: at most 40 credits (5% of the free plan) a UTC day. */
-export const defaultWebSearchDailyCreditCap = 40;
+/** One day must not spend the month: at most 100 credits (an eighth of the 800 monthly cap) a UTC day. */
+export const defaultWebSearchDailyCreditCap = 100;
 
 const maxResults = 5;
 const maxTextPerResult = 1_600;
@@ -162,7 +162,7 @@ export interface WebSearchModuleOptions {
   readonly store: WebSearchUsageStore;
   /** Provider credits allowed per calendar month (UTC). */
   readonly monthlyCreditCap: number;
-  /** Provider credits allowed per day (UTC); defaults to 40. */
+  /** Provider credits allowed per day (UTC); defaults to 100. */
   readonly dailyCreditCap?: number;
   readonly timeoutMs?: number;
   readonly now?: () => Date;
