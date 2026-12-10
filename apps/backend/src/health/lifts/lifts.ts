@@ -1,3 +1,7 @@
+import type { ExerciseSummary } from '@jarvis/contracts';
+
+export type { ExerciseSummary };
+
 export interface LiftEntry {
   readonly id: string;
   readonly exerciseName: string;
@@ -12,6 +16,7 @@ export interface LiftEntry {
   readonly workoutId: string | null;
   readonly gymDay: string | null;
   readonly vaultSyncedRevision: number | null;
+  readonly isBest?: boolean;
 }
 
 export interface LiftCreate {
@@ -26,6 +31,11 @@ export interface LiftCreate {
 }
 
 export type LiftPatch = Readonly<Partial<Pick<LiftCreate, 'exerciseName' | 'weightKg' | 'reps' | 'sets'>>>;
+
+/** Max lift aliases matching the training-log contract terminology. */
+export type MaxLiftRecord = LiftEntry;
+export type MaxLiftCreate = LiftCreate;
+export type MaxLiftPatch = LiftPatch;
 
 export type LiftParse =
   | { readonly ok: true; readonly value: LiftCreate }
@@ -143,6 +153,20 @@ export function parseLiftPatch(value: unknown): LiftPatchParse {
   return { ok: true, patch };
 }
 
+/** Compare two lifts for the same exercise: higher kg wins, ties broken by higher reps. */
+export function isBestLift(candidate: Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps'>, allLive: readonly Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps' | 'deletedAt'>[]): boolean {
+  let bestWeight = -1;
+  let bestReps = -1;
+  for (const row of allLive) {
+    if (row.deletedAt !== null || row.exerciseKey !== candidate.exerciseKey) continue;
+    if (row.weightKg > bestWeight || (row.weightKg === bestWeight && row.reps > bestReps)) {
+      bestWeight = row.weightKg;
+      bestReps = row.reps;
+    }
+  }
+  return bestWeight >= 0 && candidate.weightKg === bestWeight && candidate.reps === bestReps;
+}
+
 export function presentLiftEntry(entry: LiftEntry) {
   return {
     id: entry.id,
@@ -154,10 +178,24 @@ export function presentLiftEntry(entry: LiftEntry) {
     deletedAt: entry.deletedAt,
     updatedAt: entry.updatedAt,
     revision: entry.revision,
+    workoutId: entry.workoutId,
+    isBest: entry.isBest === true,
   };
 }
 
 export function presentLiftWrite(entry: LiftEntry) {
-  const synced = entry.vaultSyncedRevision !== null && entry.vaultSyncedRevision >= entry.revision;
-  return { ...presentLiftEntry(entry), workoutId: entry.workoutId, vault: synced ? 'synced' as const : 'pending' as const };
+  // The database is the sole training store; keep the legacy field as 'synced' for installed clients.
+  return {
+    id: entry.id,
+    exerciseName: entry.exerciseName,
+    weightKg: entry.weightKg,
+    reps: entry.reps,
+    sets: entry.sets,
+    performedAt: entry.performedAt,
+    deletedAt: entry.deletedAt,
+    updatedAt: entry.updatedAt,
+    revision: entry.revision,
+    workoutId: entry.workoutId,
+    vault: 'synced' as const,
+  };
 }

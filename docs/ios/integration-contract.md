@@ -221,7 +221,7 @@ Normal reply pushes open the exact committed session and message. Approval and p
 | Load the graph | `GET /knowledge/graph` returns the graph nodes and edges. |
 | Search note graph nodes | `GET /knowledge/search?q=TEXT` returns matching graph `nodeId`s and snippets. Load the graph first so results can be resolved to note paths. |
 | List Jarvis Inbox items | Owner `GET /inbox/items` takes optional `scope` (`work` or `personal`), `includeClosed` (default false), `query` (up to 300 characters) and `limit` (1–200, default 100). It returns `{items, truncated}`; each item has `id`, `path`, `title`, `excerpt`, `closed` and optional `scope` and `date`. The response is `no-store`; 400 for an invalid query, 503 when the Inbox is unavailable. |
-| Delete a legacy lift log | Owner `DELETE /notes/gym-lift` with `{path, sha}` deletes one Vault lift note under `Personal/Health/Gym log/` after checking its SHA. It returns 204, 400 for a path or note that is not a lift log, 404 for a missing note, 409 with `currentSha` and `content` for a stale SHA, and 503 when deletion cannot be verified. SQL lifts use `DELETE /health/lifts/:id` ([section 13](#13-workout-lift-logs)). |
+| Delete a legacy lift log | Owner `DELETE /notes/gym-lift` with `{path, sha}` deletes one legacy Vault lift note under `Personal/Health/Gym log/` after checking its SHA. It returns 204, 400 for a path or note that is not a lift log, 404 for a missing note, 409 with `currentSha` and `content` for a stale SHA, and 503 when deletion cannot be verified. Max lifts in SQL use `DELETE /health/max-lifts/:id` (or alias `DELETE /health/lifts/:id`, [section 13](#13-training-log-workouts-max-lifts-and-exercises)). |
 
 Read graph notes through `/notes/note`, not Personal Memory. Screen endpoints are separate from assistant tools. Empty folders use `.gitkeep`, not a note. A warm snapshot is not proof of freshness or a confirmed write. See the [Vault routes](../../apps/backend/src/vault/index.ts) and [Notes client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Notes/JarvisNotesClient.swift).
 
@@ -291,11 +291,11 @@ Foreground Chat, Voice and Health sync permitted Copenhagen-day active energy. H
 
 | Dashboard block or action | Existing endpoint and source |
 |---|---|
-| Gym and Run rings; recent-session rows | `POST /health/query` with `source: "daily.health.workouts"` and the selected Copenhagen date range. |
+| Gym and Run rings; recent-session rows | `POST /health/query` with `source: "daily.health.workouts"` and the selected Copenhagen date range. `workout_type` is normalised on read to canonical snake_case (e.g. `traditional_strength_training`, `walking`, `running`) without rewriting stored rows. |
 | Steps ring | `POST /health/query` with `source: "daily.health.metrics"`, `metric: "step_count"` and the selected date range. Targets come from `GET /health/training-targets`. |
 | Nutrition | Today reads calories eaten, allowance and calories left from `GET /health/nutrition-budget`. Period averages and macros use `daily.nutrition.days` from `POST /health/query`. The protein target comes from `GET /health/nutrition-targets`. |
 | Log one meal | `POST /health/meals` takes `idempotencyKey` (UUID), `occurredAt` (ISO timestamp), `energyKcal` (>0–10,000) and `proteinGrams?` (0–1,000). Replay the identical payload; the receipt confirms values and Copenhagen `mealDate`. |
-| Log or list manual workouts | Owner `POST /health/workouts` takes `idempotencyKey` (UUID), `sessionType` (`chest_triceps_core`, `back_biceps_core`, `arms_shoulders`, `legs_core`, `cardio` or `other`), `startedAt?` (ISO timestamp; default now), `durationMinutes?` (1–1,440), `note?` (one line, up to 500 characters) and `title?` (1–80 characters, only for `other`). The body is at most 2 KB. A new entry returns 201 and a replay 200, each with `{entry, replayed}`. The entry's `vault` is `synced` or `pending`: a pending Gym log note copy keeps the entry, and replaying the same draft retries the copy. `GET /health/workouts` takes `days` (7, 14 or 30) and `limit` (1–100, default 50) and returns `{items}`. Both return 400 for invalid input and 503 when the store fails. |
+| Log or list manual workouts | Owner `GET` / `POST /health/workouts`, `PATCH` / `DELETE /health/workouts/:id` ([section 13](#13-training-log-workouts-max-lifts-and-exercises)). Stored in SQL only; no Vault notes are written. `muscleGroups` replaces single `sessionType` while keeping `sessionType` readable and accepted for installed clients. |
 | Sleep value and sleep-night detail | `POST /health/query` with `source: "daily.health.sleep"`; the selected night is queried again for its detail screen. |
 | All history | Owner `GET /health/dashboard-history/:kind` returns monthly history for `training`, `steps`, `sleep` or `nutrition`. Training months retain workout count in **total** and add **activeKcal** and **measuredWorkouts** for energy coverage. For `body` it returns occupied date ranges per metric and year for the paged measurements query. |
 | Open a workout | `POST /health/query` with `source: "daily.health.workout"` and the exact `workoutId`. Optional heart-rate samples use `source: "daily.health.heart-rate"` with that same ID. |
@@ -326,31 +326,101 @@ The authenticated [Factory routes](../../apps/backend/src/factory/index.ts) own 
 | Create a task | `POST /factory/tasks` takes `{projectId,submissionId,title,request,agent?,modelOverride?,reasoningOverride?}` and returns the linked issue and task. Retry uncertain submission with the exact payload and same UUID. Save completion policy separately with `PATCH /factory/projects/:id`. |
 | Releases and commits | `GET /factory/projects/:id/releases` supplies linked PRs, runs, deployments and optional `graph.commits`. `GET /factory/releases/:id` resolves the project. Recent commits use the flat list and its truncation flag, not a separate endpoint. |
 
-## 13. Workout lift logs
+## 13. Training log: workouts, max lifts and exercises
 
-Web Health and iPhone Training use the same owner routes.
+The SQL database (`daily.workout_entries`, `daily.workout_entry_muscle_groups`, `daily.lift_entries`) is the store for manual training. The backend never writes Vault notes for workouts or max lifts. All routes in this section are owner-only (`Cache-Control: no-store`; the Jarvis agent token and health connector token receive 403), return `400` on invalid input, `404` for a missing or deleted ID, and `503` when the store fails.
 
-- Capability version 6 advertises `daily.health.lifts`. Query it with
-  `POST /health/query` and `{source: "daily.health.lifts", limit?, cursor?,
-  lastPerExercise?}`. `limit` is 1–100 (default 50); replay the exact
-  `coverage.next` cursor `{performedAt, id}`. Without `lastPerExercise`, this
-  returns recent non-deleted entries. With it true, the result contains the
-  latest non-deleted row for each normalized exercise key. The response uses
-  the standard Daily `items`, `units`, `freshness`, `coverage` and `revision`
-  envelope; weight is `kg`, and reps/sets are counts.
-- Create with `POST /health/lifts` and a JSON body containing a UUID
-  `idempotencyKey`, `exerciseName` (1–80 characters), `weightKg` (0–1000,
-  at most two decimals), `reps` (1–1000), `sets` (1–100), and optional
-  `performedAt` ISO timestamp. If omitted, the server records the current
-  time. A new row responds 201; a matching retry responds 200 with the prior
-  entry and `replayed: true`.
-- Correct any subset of `exerciseName`, `weightKg`, `reps` and `sets` with
-  `PATCH /health/lifts/:id`. Soft-delete with `DELETE /health/lifts/:id`.
-  Successful corrections and deletes return `{entry}`; missing/deleted IDs
-  return 404. Bodies are strict and bounded; invalid requests return 400,
-  store failures 503. These routes and lift reads are owner-only; the Jarvis
-  agent token does not have access.
-- Watch free-form capture uses `POST /health/lifts/capture` through the phone. iPhone Home saves a Vault note through `POST /notes`. Training edits lifts at their source: the [SQL lift routes](../../apps/backend/src/health/routes/lifts.ts) or the SHA-checked Notes API. The [Gym tool](../../apps/backend/src/health/tools/gym.ts) reads both.
+### Workouts (`/health/workouts`)
+
+Fixed `muscleGroups` vocabulary (12 values, canonical order): `Chest`, `Back`, `Shoulders`, `Biceps`, `Triceps`, `Forearms`, `Core`, `Glutes`, `Quads`, `Hamstrings`, `Calves`, `Cardio`. When supplied, `muscleGroups` must contain at least one valid group with no duplicates.
+
+Legacy `sessionType` compatibility:
+- Old rows with no `daily.workout_entry_muscle_groups` rows map on read: `chest_triceps_core` → `["Chest"]`, `back_biceps_core` → `["Back"]`, `arms_shoulders` → `["Biceps", "Triceps"]`, `legs_core` → `["Glutes", "Quads", "Hamstrings", "Calves"]`, `cardio` → `["Cardio"]`, `other` → `[]`.
+- New writes that supply `muscleGroups` without `sessionType` derive `sessionType` for older clients: only `["Cardio"]` → `cardio`; contains `Chest` → `chest_triceps_core`; else contains `Back` → `back_biceps_core`; else contains any of `Glutes`/`Quads`/`Hamstrings`/`Calves` → `legs_core`; else contains any of `Shoulders`/`Biceps`/`Triceps`/`Forearms` → `arms_shoulders`; otherwise (e.g. `Core` alone) → `other`.
+- `vault` is always `"synced"` on returned entries to preserve installed client decoding.
+
+Workout entry shape:
+```json
+{
+  "id": "<uuid>",
+  "sessionType": "chest_triceps_core",
+  "muscleGroups": ["Chest", "Triceps"],
+  "title": null,
+  "startedAt": "2026-06-04T10:00:00.000Z",
+  "durationMinutes": 55,
+  "note": null,
+  "deletedAt": null,
+  "updatedAt": "2026-06-04T10:00:00.000Z",
+  "revision": 1,
+  "vault": "synced"
+}
+```
+
+- `GET /health/workouts?days=7|14|30&limit=1..100&muscleGroup=<group>` — returns `200 { "items": TrainingWorkoutEntry[] }` newest first (default `limit` 50). `muscleGroup` filters by stored muscle groups and matches legacy rows via the mapping above.
+- `POST /health/workouts` (max 2 KB) — body `{ "idempotencyKey": "<uuid>", "muscleGroups"?: WorkoutMuscleGroup[], "sessionType"?: WorkoutSessionType, "title"?: string | null, "startedAt"?: "<ISO-8601>", "durationMinutes"?: 1..1440 | null, "note"?: string | null }`. Requires `muscleGroups` or legacy `sessionType`; `title` (1–80 chars) is allowed only when `sessionType` is `"other"`; `note` is one line up to 500 chars. Returns `201 { "entry", "replayed": false }` on creation or `200 { "entry", "replayed": true }` on matching `idempotencyKey`.
+- `PATCH /health/workouts/:id` (max 2 KB) — body with one or more of `muscleGroups`, `sessionType`, `title`, `durationMinutes`, `note`. Returns `200 { "entry" }` or `404`.
+- `DELETE /health/workouts/:id` — soft-deletes the workout and returns `200 { "entry" }` or `404`.
+
+### Max lifts (`/health/max-lifts` and legacy alias `/health/lifts`)
+
+A max lift is a notable lift logged now and then on a good day (exercise name, kg, reps and sets). Every route under `/health/max-lifts` is also mounted unchanged under `/health/lifts` for installed iPhone builds.
+
+Max lift read item (`GET /health/max-lifts`, `GET /health/lifts`, and `POST /health/query` with `source: "daily.health.lifts"`):
+```json
+{
+  "id": "<uuid>",
+  "exerciseName": "Bench Press",
+  "weightKg": 90,
+  "reps": 3,
+  "sets": 1,
+  "performedAt": "2026-06-03T10:00:00.000Z",
+  "deletedAt": null,
+  "updatedAt": "2026-06-03T10:00:00.000Z",
+  "revision": 1,
+  "workoutId": null,
+  "isBest": true
+}
+```
+`isBest` is computed on the server across all non-deleted entries for that owner's normalized `exercise_key`: highest `weightKg` wins, ties broken by highest `reps` (entries tied on both kg and reps all get `isBest: true`).
+
+Max lift write item (`POST`, `PATCH`, `DELETE`): same fields as above except `vault: "synced"` instead of `isBest` (preserving installed client decoding).
+
+- `GET /health/max-lifts` (alias `GET /health/lifts`) — query params `limit` (1–100, default 50), `lastPerExercise` (`"true"` | `"false"`), `cursorPerformedAt` + `cursorId` (must be paired). Returns `200 { "items": MaxLiftEntry[], "next": { "performedAt": string, "id": string } | null }`.
+- `POST /health/query` with `{ "source": "daily.health.lifts", "limit"?, "cursor"?, "lastPerExercise"? }` (advertised by capability version 6) — returns the standard Daily envelope with `MaxLiftEntry` items (including `isBest`), `units: { weightKg: "kg", reps: "reps", sets: "sets" }`, `freshness`, `coverage`, and `revision`.
+- `POST /health/max-lifts` (alias `POST /health/lifts`, max 1 KB) — body `{ "idempotencyKey": "<uuid>", "exerciseName": string (1–80), "weightKg": number (0–1000, <=2 decimals), "reps": int (1–1000), "sets": int (1–100), "performedAt"?: "<ISO-8601>", "workoutId"?: "<uuid>" | null }`. Returns `201 { "entry", "replayed": false }` or `200 { "entry", "replayed": true }`.
+- `PATCH /health/max-lifts/:id` (alias `PATCH /health/lifts/:id`, max 1 KB) — body with one or more of `exerciseName`, `weightKg`, `reps`, `sets`. Returns `200 { "entry" }` or `404`.
+- `DELETE /health/max-lifts/:id` (alias `DELETE /health/lifts/:id`) — soft-deletes the entry and returns `200 { "entry" }` or `404`.
+- `POST /health/max-lifts/capture` (alias `POST /health/lifts/capture`, max 16 KB) — Watch free-form capture through the phone; returns `200` on replay/commit or `410` (`code: "lift_deleted"`) if the previously captured entry was deleted.
+
+### Exercise list (`GET /health/exercises`)
+
+- `GET /health/exercises?limit=1..200` (default `limit` 100) — returns distinct non-deleted exercise names used by the owner (grouped by normalized `exercise_key`), ordered most recently used first, with the last logged values for each:
+```json
+{
+  "items": [
+    {
+      "exerciseName": "Bench Press",
+      "exerciseKey": "bench press",
+      "weightKg": 90,
+      "reps": 3,
+      "sets": 1,
+      "performedAt": "2026-06-03T10:00:00.000Z"
+    }
+  ]
+}
+```
+
+### One-time Gym log note import (`POST /health/training/import-gym-notes`)
+
+Owner-only endpoint (max 1 KB) to import legacy iPhone notes matching `Personal/Health/Gym log/<yyyy-MM-dd>-<HHmm>-<session>.md` into SQL workouts (with muscle groups) and linked max lifts. Read-only against the Vault: never modifies or deletes notes. Idempotent across repeated runs via deterministic SHA-256 UUID idempotency keys.
+
+- Dry run: `POST /health/training/import-gym-notes` with `{}` or `{ "mode": "dry-run" }` → `200` with counts only:
+  `{ "mode": "dry-run", "notesRead": number, "workoutsToCreate": number, "liftsToCreate": number, "unparsedLines": number, "duplicatesSkipped": number }`.
+- Apply: `POST /health/training/import-gym-notes` with `{ "mode": "apply", "confirm": true }` (omitting `confirm: true` returns `400`) → `200`:
+  `{ "mode": "apply", "notesRead": number, "workoutsCreated": number, "liftsCreated": number, "unparsedLines": number, "duplicatesSkipped": number }`.
+- Returns `400` on invalid body or missing confirmation, `403` for non-owner/agent/connector callers, and `503` if Vault or SQL is unavailable.
+
+The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`, `gym_lifts`) operate on the same SQL tables and still read legacy Vault notes read-only for visibility until the import has run.
 
 ## 14. Usage, Status and Proactive
 
