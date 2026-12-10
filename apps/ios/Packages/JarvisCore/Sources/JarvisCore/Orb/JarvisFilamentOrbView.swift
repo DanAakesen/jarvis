@@ -359,7 +359,8 @@ struct JarvisFilamentOrbPainter {
 }
 
 /// Gathers many small strokes or dots into one path per colour, opacity step and width step, so a frame is a few
-/// hundred draw calls instead of several thousand. Opacity steps are finer near zero, where the eye sees them.
+/// hundred draw calls instead of several thousand. Opacity steps are finer near zero, where the eye sees them. Paths
+/// are drawn in key order, so the order is stable from frame to frame (it matters on light, where nothing adds).
 private struct BatchedPaths {
     private static let alphaSteps = 32.0
     private static let widthStep = 0.2
@@ -380,7 +381,8 @@ private struct BatchedPaths {
     }
 
     func stroke(in context: inout GraphicsContext, colour: (Int) -> JarvisFilamentOrbPainter.RGB) {
-        for (key, path) in paths {
+        for key in paths.keys.sorted() {
+            guard let path = paths[key] else { continue }
             let style = decode(key)
             context.stroke(path, with: .color(Self.color(colour(style.colour), style.alpha)),
                            style: StrokeStyle(lineWidth: max(0.1, style.width), lineCap: .round))
@@ -388,7 +390,8 @@ private struct BatchedPaths {
     }
 
     func fill(in context: inout GraphicsContext, colour: (Int) -> JarvisFilamentOrbPainter.RGB) {
-        for (key, path) in paths {
+        for key in paths.keys.sorted() {
+            guard let path = paths[key] else { continue }
             let style = decode(key)
             context.fill(path, with: .color(Self.color(colour(style.colour), style.alpha)))
         }

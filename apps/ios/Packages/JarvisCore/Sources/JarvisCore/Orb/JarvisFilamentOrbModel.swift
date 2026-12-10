@@ -149,7 +149,8 @@ public struct JarvisFilamentOrbInput: Equatable, Sendable {
     public var audioLevel: Double?
     /// Mute does not change the orb: it only stops it following the microphone while listening.
     public var isMicMuted: Bool
-    /// The profile's `motionScale`, 0 to 2. Every duration is multiplied by it; 0 is a still picture.
+    /// The profile's `motionScale`, 0 to 2. It multiplies the blend between states and speeds up the ambient motion
+    /// (loop periods are divided by it, as in `bundle.css`); 0 is a still picture.
     public var motionScale: Double
     /// The system's Reduce Motion. It always wins: the orb is a still picture of its state.
     public var reduceMotion: Bool
@@ -202,7 +203,7 @@ public struct JarvisFilamentOrbAnimator: Sendable {
     /// The voice level attacks fast and releases slowly.
     public static let levelRise = 12.0
     public static let levelFall = 5.0
-    /// `orb2.js` caps its speed at 1.6 times; durations never get shorter than that.
+    /// `orb2.js` caps the ambient speed at 1.6 times, whatever `motionScale` is.
     public static let maximumSpeed = 1.6
 
     public private(set) var current: JarvisFilamentOrbFrame?
@@ -246,10 +247,11 @@ public struct JarvisFilamentOrbAnimator: Sendable {
             level: 0, time: Self.stillTime, turn: Self.stillTime, isStill: false
         )
         let real = current == nil ? 1.0 / 60 : min(Self.maximumStep, max(0, delta.isFinite ? delta : 0))
-        // Every duration is multiplied by `motionScale`: the blend takes `scale` times as long, and the ambient
-        // clock runs at 1 / `scale`, capped at `orb2.js`'s 1.6.
+        // As `bundle.css` does: a transition's duration is multiplied by `motionScale` (the blend takes `scale` times
+        // as long), while a loop's period is divided by it, so the ambient clock runs `scale` times as fast, capped at
+        // `orb2.js`'s 1.6.
         let blend = real / scale
-        let clock = real * min(Self.maximumSpeed, 1 / scale)
+        let clock = real * min(Self.maximumSpeed, scale)
         let shape = previous.shape.following(.target(for: input.state), step: blend, rate: Self.shapeRate)
         let weights = previous.weights.following(.target(for: input.state), step: blend)
         let time = previous.time + clock

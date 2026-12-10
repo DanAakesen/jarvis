@@ -72,6 +72,13 @@ final class JarvisOrbTests: XCTestCase {
         }
         XCTAssertLessThan(blendProgress(motionScale: 2), blendProgress(motionScale: 1))
         XCTAssertGreaterThan(blendProgress(motionScale: 0.5), blendProgress(motionScale: 1))
+        // Loops go the other way: a higher motionScale runs the ambient clock faster.
+        func clockAdvance(motionScale: Double) -> Double {
+            var animator = JarvisFilamentOrbAnimator()
+            let start = animator.advance(by: 0, .init(state: .idle, motionScale: motionScale))
+            return run(&animator, .init(state: .idle, motionScale: motionScale), seconds: 1).time - start.time
+        }
+        XCTAssertGreaterThan(clockAdvance(motionScale: 1.5), clockAdvance(motionScale: 1))
 
         // Reduce Motion beats any motion setting, and motion 0 is the same still picture: the state at once.
         var animator = JarvisFilamentOrbAnimator()
