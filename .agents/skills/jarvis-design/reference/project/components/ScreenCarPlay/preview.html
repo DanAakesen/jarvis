@@ -1,0 +1,1549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CarPlay: Voice and companion tabs</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif);
+    color: var(--foreground, #f4f1ef);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    width: 100%;
+    max-width: 712px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Control bar using thread CSS vars */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--radius, 8px);
+    background: var(--secondary, rgba(127,127,127,0.14));
+    border: 1px solid var(--border, rgba(127,127,127,0.22));
+  }
+
+  .seg-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground, #9a9691);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: calc(var(--radius, 8px) - 2px);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .seg-btn:hover { color: var(--foreground, #f4f1ef); }
+  .seg-btn.active {
+    background: var(--card, #23211e);
+    color: var(--foreground, #f4f1ef);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.18);
+  }
+
+  .swatches {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 7px;
+    border-radius: var(--radius, 8px);
+    background: var(--secondary, rgba(127,127,127,0.14));
+    border: 1px solid var(--border, rgba(127,127,127,0.22));
+  }
+  .swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 1.5px solid transparent;
+    padding: 0;
+    cursor: pointer;
+    background: var(--sw);
+  }
+  .swatch.active {
+    box-shadow: 0 0 0 2px var(--card, #1d1b19), 0 0 0 3.5px var(--sw);
+  }
+
+  .right-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .toggle-pill {
+    appearance: none;
+    border: 1px solid var(--border, rgba(127,127,127,0.24));
+    background: var(--secondary, rgba(127,127,127,0.12));
+    color: var(--muted-foreground, #9a9691);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: var(--radius, 8px);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .toggle-pill.active {
+    background: var(--card, #23211e);
+    color: var(--foreground, #f4f1ef);
+    border-color: var(--ring, #ffb45c);
+  }
+
+  /* CarPlay head-unit bezel + theme variables */
+  .carplay-shell {
+    border-radius: 16px;
+    padding: 9px;
+    background: #000000;
+    border: 1px solid rgba(255,255,255,0.12);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.42);
+  }
+
+  /* Jarvis palette scoped inside the CarPlay screen */
+  .carplay-screen {
+    --jv-motion: 1;
+    --cp-bg: #000000;
+    --cp-dock: #000000;
+    --cp-card: #1d1b19;
+    --cp-card-hover: #262421;
+    --cp-pill: #1d1b19;
+    --cp-border: rgba(244,241,239,0.10);
+    --cp-ink: #f4f1ef;
+    --cp-muted: #b5b0ac;
+    --cp-faint: #8f8b87;
+    --ink: #f4f1ef;
+    --accent: #ffb45c;
+    --on-accent: #100d09;
+    --accent-soft: rgba(255,180,92,0.16);
+    --caution: #f1bf4e;
+    --caution-soft: rgba(241,191,78,0.18);
+    --critical: #ff645f;
+    --critical-soft: rgba(255,100,95,0.16);
+    --positive: #67d283;
+
+    position: relative;
+    width: 100%;
+    height: 392px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--cp-bg);
+    color: var(--cp-ink);
+    display: grid;
+    grid-template-columns: 60px 1fr;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    user-select: none;
+  }
+
+  .carplay-screen[data-mode="light"] {
+    --cp-bg: #f7f5f4;
+    --cp-dock: #e8e6e3;
+    --cp-card: #ffffff;
+    --cp-card-hover: #f0eeec;
+    --cp-pill: #ffffff;
+    --cp-border: rgba(29,26,23,0.11);
+    --cp-ink: #1d1a17;
+    --cp-muted: #56524d;
+    --cp-faint: #75706a;
+    --ink: #1d1a17;
+    --caution: #926209;
+    --caution-soft: rgba(146,98,9,0.16);
+    --critical: #c2181d;
+    --critical-soft: rgba(194,24,29,0.15);
+    --positive: #057836;
+  }
+
+  .carplay-screen[data-theme="orange"][data-mode="dark"] { --cp-card: #1d1b19; --cp-card-hover: #262421; --cp-pill: #1d1b19; }
+  .carplay-screen[data-theme="red"][data-mode="dark"]    { --cp-card: #1d1a1a; --cp-card-hover: #272323; --cp-pill: #1d1a1a; }
+  .carplay-screen[data-theme="teal"][data-mode="dark"]   { --cp-card: #191c1b; --cp-card-hover: #222524; --cp-pill: #191c1b; }
+  .carplay-screen[data-theme="blue"][data-mode="dark"]   { --cp-card: #1a1b1d; --cp-card-hover: #232527; --cp-pill: #1a1b1d; }
+
+  .carplay-screen[data-theme="orange"][data-mode="dark"]  { --accent: #ffb45c; --accent-soft: rgba(255,180,92,0.18); }
+  .carplay-screen[data-theme="orange"][data-mode="light"] { --accent: #ba7406; --accent-soft: rgba(186,116,6,0.14); }
+  .carplay-screen[data-theme="red"][data-mode="dark"]     { --accent: #f66e5d; --accent-soft: rgba(246,110,93,0.18); }
+  .carplay-screen[data-theme="red"][data-mode="light"]    { --accent: #e24a3b; --accent-soft: rgba(226,74,59,0.14); }
+  .carplay-screen[data-theme="teal"][data-mode="dark"]    { --accent: #14cba5; --accent-soft: rgba(20,203,165,0.18); }
+  .carplay-screen[data-theme="teal"][data-mode="light"]   { --accent: #069b7d; --accent-soft: rgba(6,155,125,0.14); }
+  .carplay-screen[data-theme="blue"][data-mode="dark"]    { --accent: #629dfd; --accent-soft: rgba(98,157,253,0.18); }
+  .carplay-screen[data-theme="blue"][data-mode="light"]   { --accent: #3e82f0; --accent-soft: rgba(62,130,240,0.14); }
+
+  .carplay-screen[data-motion="reduced"] { --jv-motion: 0; }
+
+  /* Apple CarPlay left dock */
+  .cp-dock {
+    background: var(--cp-dock);
+    border-right: 1px solid var(--cp-border);
+    padding: 12px 6px 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .cp-status {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+  .cp-time {
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    color: var(--cp-ink);
+  }
+  .cp-signal {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 9px;
+  }
+  .cp-signal span {
+    width: 2.5px;
+    border-radius: 1px;
+    background: var(--cp-muted);
+  }
+  .cp-signal span:nth-child(1) { height: 3px; }
+  .cp-signal span:nth-child(2) { height: 5px; }
+  .cp-signal span:nth-child(3) { height: 7px; }
+  .cp-signal span:nth-child(4) { height: 9px; opacity: 0.4; }
+
+  .cp-dock-apps {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    align-items: center;
+  }
+  .cp-app-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    background: #141211;
+    border: 1px solid var(--cp-border);
+    color: var(--cp-muted);
+    overflow: hidden;
+  }
+  .carplay-screen[data-mode="light"] .cp-app-icon { background: #ffffff; }
+  .cp-app-icon.jarvis-active {
+    background: #141211;
+    border-color: var(--accent);
+  }
+  .cp-app-icon img { width: 22px; height: 22px; object-fit: contain; display: block; }
+
+  .cp-home-dots {
+    display: grid;
+    grid-template-columns: repeat(3, 4px);
+    gap: 3px;
+    opacity: 0.7;
+  }
+  .cp-home-dots span {
+    width: 4px;
+    height: 4px;
+    border-radius: 1px;
+    background: var(--cp-ink);
+  }
+
+  /* Main CarPlay template viewport */
+  .cp-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    height: 392px;
+    overflow: hidden;
+  }
+
+  .cp-view {
+    display: none;
+    flex-direction: column;
+    height: 392px;
+  }
+  .cp-view.active { display: flex; }
+
+  /* Apple Navigation / Tab Bar */
+  .cp-navbar {
+    height: 48px;
+    padding: 0 14px;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    border-bottom: 1px solid var(--cp-border);
+    flex-shrink: 0;
+  }
+  .cp-nav-left { display: flex; align-items: center; gap: 6px; justify-self: start; }
+  .cp-nav-center { display: flex; align-items: center; justify-self: center; gap: 6px; }
+  .cp-nav-right { display: flex; align-items: center; gap: 6px; justify-self: end; }
+
+  .cp-nav-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--cp-ink);
+  }
+
+  .cp-bar-btn {
+    appearance: none;
+    border: 1px solid var(--cp-border);
+    background: var(--cp-pill);
+    color: var(--cp-ink);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 15px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .cp-bar-btn:hover { background: var(--cp-card-hover); }
+  .cp-bar-btn.accent {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--cp-ink);
+  }
+  .cp-bar-btn img { width: 15px; height: 15px; object-fit: contain; }
+
+  /* Apple CPTabBarTemplate bar */
+  .cp-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--cp-pill);
+    border: 1px solid var(--cp-border);
+    padding: 3px;
+    border-radius: 17px;
+  }
+  .cp-tab {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--cp-muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 14px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .cp-tab.active {
+    background: var(--cp-card-hover);
+    color: var(--cp-ink);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.28);
+  }
+  .carplay-screen[data-mode="light"] .cp-tab.active {
+    background: #efedeb;
+    box-shadow: none;
+  }
+
+  /* === 1. CPVoiceControlTemplate === */
+  .voice-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 10px 24px 18px;
+    gap: 10px;
+  }
+
+  .orb-slot {
+    position: relative;
+    width: 150px;
+    height: 150px;
+    display: grid;
+    place-items: center;
+  }
+  .orb-slot canvas {
+    width: 150px;
+    height: 150px;
+    display: block;
+  }
+
+  .voice-title-slot {
+    position: relative;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--cp-ink);
+    min-height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 10px;
+  }
+
+  .voice-muted-note {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--caution);
+    min-height: 16px;
+  }
+
+  .voice-buttons-slot {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    margin-top: 4px;
+    padding: 6px 12px;
+  }
+
+  .cp-action-btn {
+    appearance: none;
+    border: 1px solid var(--cp-border);
+    background: var(--cp-card);
+    color: var(--cp-ink);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    min-width: 112px;
+    height: 44px;
+    padding: 0 16px;
+    border-radius: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+  .cp-action-btn:hover { background: var(--cp-card-hover); }
+  .cp-action-btn.caution {
+    background: var(--caution-soft);
+    border-color: var(--caution);
+    color: var(--caution);
+  }
+  .cp-action-btn.critical {
+    background: var(--critical-soft);
+    border-color: var(--critical);
+    color: var(--critical);
+  }
+  .cp-action-btn.accent {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--cp-ink);
+  }
+
+  /* === 2. CPListTemplate + CPListTemplateDetailsHeader === */
+  .cp-list-body {
+    flex: 1;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+
+  .details-header {
+    position: relative;
+    background: var(--cp-card);
+    border: 1px solid var(--cp-border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: grid;
+    grid-template-columns: 44px 1fr auto;
+    align-items: center;
+    gap: 12px;
+  }
+  .details-thumb {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    background: var(--cp-dock);
+    border: 1px solid var(--cp-border);
+    display: grid;
+    place-items: center;
+  }
+  .details-thumb img { width: 26px; height: 26px; object-fit: contain; }
+  .details-copy h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--cp-ink);
+  }
+  .details-copy p {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--cp-muted);
+  }
+  .details-cta {
+    appearance: none;
+    border: 0;
+    background: var(--accent);
+    color: var(--on-accent);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .cp-filter-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .cp-section-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--cp-faint);
+  }
+  .cp-filter-pills {
+    display: inline-flex;
+    gap: 6px;
+  }
+  .cp-filter-pill {
+    appearance: none;
+    border: 1px solid var(--cp-border);
+    background: var(--cp-pill);
+    color: var(--cp-muted);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+  }
+  .cp-filter-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--cp-ink);
+  }
+
+  .cp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .cp-row {
+    appearance: none;
+    width: 100%;
+    text-align: left;
+    background: var(--cp-card);
+    border: 1px solid var(--cp-border);
+    border-radius: 10px;
+    padding: 9px 12px;
+    display: grid;
+    grid-template-columns: 20px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    color: var(--cp-ink);
+    font: inherit;
+  }
+  .cp-row:hover { background: var(--cp-card-hover); }
+  .cp-row-title { font-size: 13.5px; font-weight: 600; color: var(--cp-ink); }
+  .cp-row-detail { font-size: 12px; color: var(--cp-muted); margin-top: 1px; }
+  .cp-row-right {
+    font-size: 11.5px;
+    color: var(--cp-faint);
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* === 3. CPInformationTemplate === */
+  .info-body {
+    flex: 1;
+    padding: 14px 18px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .info-items {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .info-item {
+    background: var(--cp-card);
+    border: 1px solid var(--cp-border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    display: grid;
+    grid-template-columns: 110px 1fr;
+    gap: 12px;
+    align-items: baseline;
+  }
+  .info-item.stack {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .info-k { font-size: 12px; font-weight: 600; color: var(--cp-muted); }
+  .info-v { font-size: 13.5px; color: var(--cp-ink); line-height: 1.45; }
+  .info-actions {
+    display: flex;
+    gap: 10px;
+  }
+  .cp-text-btn {
+    appearance: none;
+    flex: 1;
+    height: 40px;
+    border-radius: 10px;
+    border: 1px solid var(--cp-border);
+    background: var(--cp-card);
+    color: var(--cp-ink);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .cp-text-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+  .cp-text-btn:hover { filter: brightness(1.06); }
+
+  /* === 4. CPAlertTemplate overlay === */
+  .cp-alert-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0,0,0,0.58);
+    display: none;
+    place-items: center;
+    padding: 24px;
+    z-index: 20;
+  }
+  .cp-alert-backdrop.open { display: grid; }
+  .cp-alert-card {
+    width: 340px;
+    background: var(--cp-card);
+    border: 1px solid var(--cp-border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    text-align: center;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.42);
+  }
+  .cp-alert-card h4 {
+    margin: 0 0 6px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--cp-ink);
+  }
+  .cp-alert-card p {
+    margin: 0 0 16px;
+    font-size: 12.5px;
+    color: var(--cp-muted);
+  }
+  .cp-alert-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  /* Apple Slot Overlay (optional visual guide) */
+  .slot-only { display: none; }
+  .carplay-screen.show-slots .slot-only { display: inline-flex; }
+  .slot-tag {
+    display: none;
+    position: absolute;
+    top: -9px;
+    left: 6px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--accent);
+    color: var(--on-accent);
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 5;
+  }
+  .carplay-screen.show-slots .slot-box {
+    outline: 1.5px dashed var(--accent);
+    outline-offset: 2px;
+    border-radius: 10px;
+  }
+  .carplay-screen.show-slots .slot-tag { display: inline-block; }
+
+  /* === 5-State Voice Matrix Strip === */
+  .matrix-box {
+    padding: 12px 14px;
+    border-radius: var(--radius, 10px);
+    background: var(--card, rgba(127,127,127,0.08));
+    border: 1px solid var(--border, rgba(127,127,127,0.22));
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .matrix-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .matrix-head h2 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--foreground, #f4f1ef);
+  }
+  .matrix-meta {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    color: var(--muted-foreground, #9a9691);
+  }
+
+  .state-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .state-tile {
+    --jv-motion: 1;
+    --ink: #f4f1ef;
+    --accent: #ffb45c;
+    --caution: #f1bf4e;
+    --critical: #ff645f;
+    appearance: none;
+    border: 1px solid var(--border, rgba(127,127,127,0.22));
+    background: #000000;
+    color: #f4f1ef;
+    border-radius: 10px;
+    padding: 10px 6px 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    text-align: center;
+    font: inherit;
+    transition: border-color 140ms ease, transform 120ms ease;
+  }
+  .state-tile[data-mode="light"] {
+    --ink: #1d1a17;
+    --caution: #926209;
+    --critical: #c2181d;
+    background: #f7f5f4;
+    color: #1d1a17;
+  }
+  .state-tile[data-theme="orange"][data-mode="dark"]  { --accent: #ffb45c; }
+  .state-tile[data-theme="orange"][data-mode="light"] { --accent: #ba7406; }
+  .state-tile[data-theme="red"][data-mode="dark"]     { --accent: #f66e5d; }
+  .state-tile[data-theme="red"][data-mode="light"]    { --accent: #e24a3b; }
+  .state-tile[data-theme="teal"][data-mode="dark"]    { --accent: #14cba5; }
+  .state-tile[data-theme="teal"][data-mode="light"]   { --accent: #069b7d; }
+  .state-tile[data-theme="blue"][data-mode="dark"]    { --accent: #629dfd; }
+  .state-tile[data-theme="blue"][data-mode="light"]   { --accent: #3e82f0; }
+  .state-tile[data-motion="reduced"] { --jv-motion: 0; }
+
+  .state-tile.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  .state-tile canvas { width: 68px; height: 68px; display: block; }
+  .state-name {
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+  .state-btns {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    opacity: 0.7;
+  }
+
+  .constraints-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--muted-foreground, #9a9691);
+    border-top: 1px solid var(--border, rgba(127,127,127,0.18));
+    padding-top: 8px;
+  }
+  .constraints-row strong {
+    color: var(--foreground, #f4f1ef);
+    font-weight: 600;
+  }
+
+  @media (max-width: 600px) {
+    .state-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .constraints-row { grid-template-columns: 1fr; }
+    .carplay-screen { grid-template-columns: 48px 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- Interactive Controls -->
+  <div class="controls">
+    <div class="seg-group" role="tablist" aria-label="CarPlay template">
+      <button class="seg-btn active" data-screen="voice">Voice (Modal)</button>
+      <button class="seg-btn" data-screen="today">Today</button>
+      <button class="seg-btn" data-screen="tasks">Tasks</button>
+      <button class="seg-btn" data-screen="notes">Notes</button>
+      <button class="seg-btn" data-screen="alert">Error Alert</button>
+    </div>
+
+    <div class="right-controls">
+      <div class="seg-group" aria-label="Car appearance">
+        <button class="seg-btn active" data-mode-btn="dark">Dark</button>
+        <button class="seg-btn" data-mode-btn="light">Light</button>
+      </div>
+      <div class="swatches" aria-label="Jarvis theme">
+        <button class="swatch active" data-theme-btn="orange" style="--sw:#ffb45c" title="Orange"></button>
+        <button class="swatch" data-theme-btn="red" style="--sw:#f66e5d" title="Red"></button>
+        <button class="swatch" data-theme-btn="teal" style="--sw:#14cba5" title="Teal"></button>
+        <button class="swatch" data-theme-btn="blue" style="--sw:#629dfd" title="Blue"></button>
+      </div>
+      <button class="toggle-pill" id="btn-slots">Apple slots</button>
+      <button class="toggle-pill" id="btn-motion">Reduce motion</button>
+    </div>
+  </div>
+
+  <!-- CarPlay Head Unit Display -->
+  <div class="carplay-shell">
+    <div class="carplay-screen" id="cp-screen" data-mode="dark" data-theme="orange" data-motion="live">
+
+      <!-- Apple CarPlay System Dock (Left) -->
+      <aside class="cp-dock" aria-label="CarPlay sidebar">
+        <div class="cp-status">
+          <span class="cp-time">16:34</span>
+          <div class="cp-signal" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        </div>
+        <div class="cp-dock-apps">
+          <div class="cp-app-icon jarvis-active" title="Jarvis">
+            <img src="../../../assets/logo/mark-on-dark-64.png" alt="Jarvis">
+          </div>
+          <div class="cp-app-icon" title="Maps">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+          </div>
+          <div class="cp-app-icon" title="Audio">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          </div>
+        </div>
+        <div class="cp-home-dots" aria-hidden="true">
+          <span></span><span></span><span></span>
+          <span></span><span></span><span></span>
+          <span></span><span></span><span></span>
+        </div>
+      </aside>
+
+      <!-- Main Template Viewport -->
+      <main class="cp-stage">
+
+        <!-- VIEW 1: CPVoiceControlTemplate (Modal) -->
+        <section class="cp-view active" id="view-voice" aria-label="Voice Control Template">
+          <div class="cp-navbar">
+            <div class="cp-nav-left">
+              <button class="cp-bar-btn" id="voice-close">Close</button>
+            </div>
+            <div class="cp-nav-center">
+              <span class="cp-nav-title">Jarvis</span>
+            </div>
+            <div class="cp-nav-right">
+              <span class="slot-only" style="font-size:11px;color:var(--accent);font-family:var(--font-mono,monospace);padding:2px 7px;border-radius:6px;background:var(--accent-soft);border:1px dashed var(--accent)" id="voice-state-badge">State 2 / 5</span>
+            </div>
+          </div>
+
+          <div class="voice-body">
+            <div class="orb-slot slot-box">
+              <span class="slot-tag">image (max 150x150 pt)</span>
+              <canvas id="main-orb" data-orb data-state="listening" data-level="auto" data-settled></canvas>
+            </div>
+
+            <div class="voice-title-slot slot-box">
+              <span class="slot-tag">titleVariants</span>
+              <span id="voice-title">Listening</span>
+            </div>
+
+            <div class="voice-muted-note" id="voice-muted-note"></div>
+
+            <div class="voice-buttons-slot slot-box" id="voice-action-bar">
+              <span class="slot-tag">actionButtons (CPButton)</span>
+              <button class="cp-action-btn" id="voice-btn-primary">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+                <span>Mute</span>
+              </button>
+              <button class="cp-action-btn critical" id="voice-btn-end">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                <span>End</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: Today (CPTabBarTemplate + CPListTemplate + CPListTemplateDetailsHeader) -->
+        <section class="cp-view" id="view-today" aria-label="Today List Template">
+          <div class="cp-navbar">
+            <div class="cp-nav-left"></div>
+            <div class="cp-nav-center">
+              <div class="cp-tabs slot-box">
+                <span class="slot-tag">CPTabBarTemplate</span>
+                <button class="cp-tab active" data-tab="today">Today</button>
+                <button class="cp-tab" data-tab="tasks">Tasks</button>
+                <button class="cp-tab" data-tab="notes">Notes</button>
+              </div>
+            </div>
+            <div class="cp-nav-right">
+              <button class="cp-bar-btn accent js-open-voice">
+                <img class="jarvis-mark-img" src="../../../assets/logo/mark-on-dark-64.png" alt="">
+                <span>Talk</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cp-list-body">
+            <div class="details-header slot-box">
+              <span class="slot-tag">CPListTemplateDetailsHeader (iOS 26.4+)</span>
+              <div class="details-thumb">
+                <img class="jarvis-mark-img" src="../../../assets/logo/mark-on-dark-64.png" alt="Jarvis">
+              </div>
+              <div class="details-copy">
+                <h3>Jarvis Voice</h3>
+                <p>Next: Design review at 17:00</p>
+              </div>
+              <button class="details-cta js-open-voice">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+                <span>Talk</span>
+              </button>
+            </div>
+
+            <div class="cp-filter-row">
+              <span class="cp-section-label" id="sched-heading">Today (3)</span>
+              <div class="cp-filter-pills">
+                <button class="cp-filter-pill active" data-sched="today">Today</button>
+                <button class="cp-filter-pill" data-sched="later">Later</button>
+              </div>
+            </div>
+
+            <div class="cp-list slot-box" id="sched-list">
+              <span class="slot-tag">CPListItem rows (clamped to maximumItemCount)</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: Tasks (CPListTemplate) -->
+        <section class="cp-view" id="view-tasks" aria-label="Tasks List Template">
+          <div class="cp-navbar">
+            <div class="cp-nav-left"></div>
+            <div class="cp-nav-center">
+              <div class="cp-tabs">
+                <button class="cp-tab" data-tab="today">Today</button>
+                <button class="cp-tab active" data-tab="tasks">Tasks</button>
+                <button class="cp-tab" data-tab="notes">Notes</button>
+              </div>
+            </div>
+            <div class="cp-nav-right">
+              <button class="cp-bar-btn accent js-open-voice">
+                <img class="jarvis-mark-img" src="../../../assets/logo/mark-on-dark-64.png" alt="">
+                <span>Talk</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cp-list-body">
+            <div class="cp-filter-row">
+              <span class="cp-section-label" id="task-heading">Work tasks</span>
+              <div class="cp-filter-pills">
+                <button class="cp-filter-pill active" data-task-filter="work">Work</button>
+                <button class="cp-filter-pill" data-task-filter="personal">Personal</button>
+              </div>
+            </div>
+            <div class="cp-list" id="task-list"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: Notes (CPListTemplate) -->
+        <section class="cp-view" id="view-notes" aria-label="Notes List Template">
+          <div class="cp-navbar">
+            <div class="cp-nav-left"></div>
+            <div class="cp-nav-center">
+              <div class="cp-tabs">
+                <button class="cp-tab" data-tab="today">Today</button>
+                <button class="cp-tab" data-tab="tasks">Tasks</button>
+                <button class="cp-tab active" data-tab="notes">Notes</button>
+              </div>
+            </div>
+            <div class="cp-nav-right">
+              <button class="cp-bar-btn accent js-open-voice">
+                <img class="jarvis-mark-img" src="../../../assets/logo/mark-on-dark-64.png" alt="">
+                <span>Talk</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cp-list-body">
+            <div class="cp-filter-row">
+              <span class="cp-section-label" id="note-heading">Pinned notes</span>
+              <div class="cp-filter-pills">
+                <button class="cp-filter-pill active" data-note-filter="pinned">Pinned</button>
+                <button class="cp-filter-pill" data-note-filter="recent">Recent</button>
+              </div>
+            </div>
+            <div class="cp-list" id="note-list"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: CPInformationTemplate (Pushed Detail View for Task or Note) -->
+        <section class="cp-view" id="view-info" aria-label="Information Template">
+          <div class="cp-navbar">
+            <div class="cp-nav-left">
+              <button class="cp-bar-btn" id="info-back">&lsaquo; Back</button>
+            </div>
+            <div class="cp-nav-center">
+              <span class="cp-nav-title" id="info-title">Detail</span>
+            </div>
+            <div class="cp-nav-right"></div>
+          </div>
+          <div class="info-body slot-box">
+            <span class="slot-tag">CPInformationTemplate (pushed, depth 2 of 3)</span>
+            <div class="info-items" id="info-items"></div>
+            <div class="info-actions" id="info-actions"></div>
+          </div>
+        </section>
+
+        <!-- MODAL: CPAlertTemplate (Terminal Voice Failures) -->
+        <div class="cp-alert-backdrop" id="cp-alert">
+          <div class="cp-alert-card slot-box">
+            <span class="slot-tag">CPAlertTemplate (terminal errors)</span>
+            <h4 id="alert-title">Microphone unavailable</h4>
+            <p id="alert-body">Allow microphone access for Jarvis on iPhone, then try again.</p>
+            <div class="cp-alert-actions">
+              <button class="cp-text-btn" id="alert-ok">OK</button>
+              <button class="cp-text-btn primary" id="alert-retry">Retry</button>
+            </div>
+          </div>
+        </div>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- All 5 Allowed CPVoiceControlStates at a Glance -->
+  <div class="matrix-box">
+    <div class="matrix-head">
+      <h2>5-state voice budget (click any state to preview in CarPlay)</h2>
+      <span class="matrix-meta">Apple hard cap: 5 CPVoiceControlState slots</span>
+    </div>
+
+    <div class="state-grid" id="state-grid">
+      <button class="state-tile" data-vstate="connecting" data-mode="dark" data-theme="orange" data-motion="live">
+        <canvas data-orb data-state="connecting" data-settled></canvas>
+        <div class="state-name">Connecting…</div>
+        <div class="state-btns">End</div>
+      </button>
+      <button class="state-tile active" data-vstate="listening" data-mode="dark" data-theme="orange" data-motion="live">
+        <canvas data-orb data-state="listening" data-level="auto" data-settled></canvas>
+        <div class="state-name">Listening</div>
+        <div class="state-btns">Mute · End</div>
+      </button>
+      <button class="state-tile" data-vstate="thinking" data-mode="dark" data-theme="orange" data-motion="live">
+        <canvas data-orb data-state="thinking" data-settled></canvas>
+        <div class="state-name">Thinking</div>
+        <div class="state-btns">Mute · End</div>
+      </button>
+      <button class="state-tile" data-vstate="speaking" data-mode="dark" data-theme="orange" data-motion="live">
+        <canvas data-orb data-state="speaking" data-level="auto" data-settled></canvas>
+        <div class="state-name">Speaking</div>
+        <div class="state-btns">Mute · End</div>
+      </button>
+      <button class="state-tile" data-vstate="reconnecting" data-mode="dark" data-theme="orange" data-motion="live">
+        <canvas data-orb data-state="reconnecting" data-settled></canvas>
+        <div class="state-name">Reconnecting…</div>
+        <div class="state-btns">Retry · End</div>
+      </button>
+    </div>
+
+    <div class="constraints-row">
+      <div><strong>Voice BG:</strong> Flat pure black (#000000) matching Audi dock — no gradients, no dots.</div>
+      <div><strong>Rows &amp; controls:</strong> Warm dark surface (#1d1b19); Apple owns native list row chrome in CarPlay.</div>
+      <div><strong>Orb &amp; mute:</strong> Transparent 150x150 pt filament orb on black; Mute lights in caution colour.</div>
+    </div>
+  </div>
+
+  <!-- Preload both dark and light marks in HTML so both inline cleanly -->
+  <div style="display:none" aria-hidden="true">
+    <img id="preload-mark-dark" src="../../../assets/logo/mark-on-dark-64.png" alt="">
+    <img id="preload-mark-light" src="../../../assets/logo/mark-on-light-64.png" alt="">
+  </div>
+
+</div>
+
+<!-- Real Jarvis Filament Orb (ported verbatim from jarvis-design/reference/assets/orb2.js) -->
+<script>
+(function () {
+  function rng(s) { return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+  var R = rng(1207), P = [], N = 1150, i, ORB = [.34, .42, .5, .6, .68, .76, .9, .96];
+  for (i = 0; i < N; i++) {
+    var u = R(), band = u < .22 ? 0 : u < .5 ? 1 : u < .8 ? 2 : 3;
+    var r = band === 0 ? .04 + R() * .25 : band === 1 ? .3 + R() * .26 : band === 2 ? .56 + R() * .26 : .86 + R() * .12;
+    if (band > 0 && R() < .62) r = ORB[(band === 1 ? 0 : band === 2 ? 3 : 6) + ((R() * (band === 3 ? 2 : 3)) | 0)] + (R() - .5) * .014;
+    var inc = band === 0 ? R() * 3.1416 : R() < (band === 3 ? .3 : .14) ? (R() - .5) * .3 : (R() - .5) * 2.5;
+    var dir = (band === 2 ? -1 : 1) * (R() < .14 ? -1 : 1);
+    P.push({ r: r, inc: inc, om: R() * 6.2832, ph: R() * 6.2832, w: dir * (.22 + R() * .45) / Math.sqrt(r + .12),
+      len: band === 0 ? .5 + R() * 1.7 : .03 + R() * R() * .55, b: .3 + R() * .7, k: R(), g: i % 12, band: band,
+      tick: band > 0 && R() < .13, lw: .55 + R() * .9 });
+  }
+  var DUST = []; for (i = 0; i < 1500; i++) { var dy0 = 1 - 2 * (i + .5) / 1500, dq0 = Math.sqrt(1 - dy0 * dy0), da0 = i * 2.399963; DUST.push([Math.cos(da0) * dq0, dy0, Math.sin(da0) * dq0, .3 + R() * .7]); }
+  var probeC = document.createElement('canvas'); probeC.width = probeC.height = 1; var probe = probeC.getContext('2d', { willReadFrequently: true });
+  function colour(el, v) { var s = document.createElement('span'); s.style.color = 'var(' + v + ')'; s.style.display = 'none'; el.appendChild(s); var c = getComputedStyle(s).color; el.removeChild(s); probe.clearRect(0, 0, 1, 1); probe.fillStyle = '#888'; probe.fillStyle = c; probe.fillRect(0, 0, 1, 1); var p = probe.getImageData(0, 0, 1, 1).data; return [p[0], p[1], p[2]]; }
+  function mix(a, b, t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+  function rgba(c, a) { return 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + (a < 0 ? 0 : a > 1 ? 1 : a).toFixed(3) + ')'; }
+  function follow(cur, goal, dt, up, down) { return cur + (goal - cur) * (1 - Math.exp(-(goal > cur ? up : down) * dt)); }
+  var still = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var S = {
+    off:          [.12, .45, 0,   .2,  0,   .22, .92],
+    idle:         [.42, 1,   .55, .15, .1,  .8,  1],
+    connecting:   [1.1, 1.7, .25, .6,  .1,  .55, .96],
+    listening:    [.3,  .85, .45, .35, 0,   .9,  1],
+    thinking:     [1.2, 1.8, .9,  0,   .35, .9,  .97],
+    acting:       [1.3, 1.2, .8,  .3,  .15, .95, 1],
+    speaking:     [.5,  1.1, .75, .92, 0,   .95, 1],
+    reconnecting: [.6,  .9,  .2,  .5,  .1,  .7,  .98],
+    error:        [.03, .5,  .25, .2,  0,   .75, .98]
+  }, KEYS = ['spin', 'len', 'core', 'order', 'turb', 'alpha', 'spread'];
+
+  var instances = [];
+  function mount(cv) {
+    var ctx = cv.getContext('2d'), q = null, W = { listen: 0, think: 0, act: 0, speak: 0, err: 0, conn: 0, recon: 0 }, lvl = 0, t = 0, T = 0, L = 0, last = 0, col = null, colAt = -9, drawn = 0;
+    function invalidateColor() { colAt = -9999; }
+    instances.push({ invalidateColor: invalidateColor });
+    function frame(now) {
+      if (!cv.isConnected) return;
+      var dt = last ? Math.min(.05, (now - last) / 1000) : .016; last = now;
+      var st = cv.getAttribute('data-state') || 'idle', goalS = S[st] || S.idle, k, j;
+      var ms = parseFloat(getComputedStyle(cv).getPropertyValue('--jv-motion')); if (!(ms >= 0)) ms = 1; if (still) ms = 0;
+      var goal = { listen: st === 'listening', think: st === 'thinking', act: st === 'acting', speak: st === 'speaking', err: st === 'error', conn: st === 'connecting', recon: st === 'reconnecting' };
+      var snap = ms === 0 || !q || (!drawn && cv.hasAttribute('data-settled'));
+      if (!q) q = {};
+      for (j = 0; j < KEYS.length; j++) q[KEYS[j]] = snap ? goalS[j] : follow(q[KEYS[j]], goalS[j], dt, 3.2, 3.2);
+      for (k in W) W[k] = snap ? (goal[k] ? 1 : 0) : follow(W[k], goal[k] ? 1 : 0, dt, 5, 4);
+      if (ms === 0) { dt = 0; t = 2.6; T = 2.6; L = 5.2; } else { dt *= Math.min(1.6, ms); if (snap && !drawn) { t = 2.6; T = 2.6; L = 5.2; } }
+      t += dt; T += dt * q.spin;
+      var la = cv.getAttribute('data-level'), target = 0, voiced = st === 'speaking' || st === 'listening';
+      if (la === 'auto' || la == null) {
+        if (st === 'listening') {
+          target = .35 + .22 * Math.sin(t * 1.4);
+        } else if (st === 'speaking') {
+          var v = Math.sin(t * 4.6) * Math.sin(t * 1.7 + 1) + .3 * Math.sin(t * 8.3) + .25;
+          target = Math.max(.04, Math.min(1, v * .9 + .3));
+        } else {
+          target = 0;
+        }
+      } else target = parseFloat(la) || 0;
+      lvl = ms === 0 ? (voiced ? .62 : 0) : follow(lvl, target, dt, 12, 5); if (cv.getAttribute('data-mic') === 'off' && st === 'listening') lvl = 0;
+      L += dt * (2.0 + lvl * 1.2);
+
+      var dpr = Math.min(2, window.devicePixelRatio || 1), w = cv.clientWidth, h = cv.clientHeight;
+      if (!w || !h) { requestAnimationFrame(frame); return; }
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+      if (!col || now - colAt > 350) { var e = cv.parentNode || cv; col = { ink: colour(e, '--ink'), acc: colour(e, '--accent'), cau: colour(e, '--caution'), cri: colour(e, '--critical') }; colAt = now; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+      var dark = col.ink[0] * .3 + col.ink[1] * .59 + col.ink[2] * .11 > 128;
+      var tone = mix(mix(col.acc, col.cau, W.recon), col.cri, W.err);
+      var hot = dark ? mix(tone, [255, 232, 176], .55) : mix(tone, col.ink, .5);
+      var cx = w / 2, cy = h / 2, Rp = Math.min(w, h) / 2 * .93, tiny = Rp < 26, small = Rp < 70, step = tiny ? 6 : small ? 2 : 1;
+      var lwS = Math.max(.75, Rp / 118) * (tiny ? 1.25 : small ? 1.2 : 1), aS = (dark ? 1 : 1.15) * (tiny ? .8 : small ? 1.2 : 1);
+      var ga = Math.sin(t * .21) * .95 * (1 - q.order * q.order), cgT = Math.cos(ga), sgT = Math.sin(ga), cg = 1, sg = 0, shake = 0;
+      ctx.globalCompositeOperation = dark ? 'lighter' : 'source-over'; ctx.lineCap = 'round';
+
+      var cl = q.core * (1 + W.speak * lvl * .25), gr = Rp * (.36 + .05 * W.think);
+      if (cl > .01) { var g = ctx.createRadialGradient(cx, cy, 0, cx, cy, gr); cl *= tiny ? .35 : small ? .6 : 1; g.addColorStop(0, rgba(hot, (dark ? .42 : .2) * cl)); g.addColorStop(.35, rgba(tone, (dark ? .2 : .1) * cl)); g.addColorStop(1, rgba(tone, 0)); ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, gr, 0, 6.2832); ctx.fill(); }
+
+      function pos(a, r, ci, si, co, so, out) { var x0 = Math.cos(a) * r, y0 = Math.sin(a) * r, y1 = y0 * ci, z1 = y0 * si, x2 = x0 * co - y1 * so, y2 = x0 * so + y1 * co, x3 = x2 * cg + z1 * sg, z3 = -x2 * sg + z1 * cg, s = 1 / (1 - z3 * .3); out[0] = cx + shake + x3 * s * Rp; out[1] = cy + y2 * s * Rp; out[2] = z3; }
+      var A = [0, 0, 0], B = [0, 0, 0], p, a, r, inc, ci, si, co, so, len, al, c, n, m;
+
+      if (!tiny) for (j = 0; j < ORB.length; j++) { if (small && j % 2) continue; inc = (j === 7 ? .05 : j === 6 ? 1.35 : .35 + j * .21) * (1 - q.order); ci = Math.cos(inc); si = Math.sin(inc); co = Math.cos(j * 1.9); so = Math.sin(j * 1.9); cg = cgT; sg = sgT; r = ORB[j] * q.spread; var wv = W.speak * lvl * (j > 5 ? .035 : .11), wf = 5 + j % 3 * 2, wp = t * (j % 2 ? 3.1 : -2.6) + j;
+        var a0 = T * (j % 2 ? -.3 : .22) + j, gap = j % 3 === 0 ? 4.6 : 5.6; ctx.strokeStyle = rgba(tone, (j > 5 ? .3 : .16) * q.alpha * aS * (W.recon ? 1 - W.recon * .6 * (Math.sin(t * 5 + j * 1.7) > 0 ? 1 : 0) : 1)); ctx.lineWidth = lwS * (j > 5 ? .8 : .6); ctx.beginPath();
+        for (m = 0; m <= 40; m++) { pos(a0 + m / 40 * gap, r * (1 + wv * Math.sin((a0 + m / 40 * gap) * wf + wp) * Math.sin((a0 + m / 40 * gap) * 2 + wp * .4)), ci, si, co, so, A); if (m) ctx.lineTo(A[0], A[1]); else ctx.moveTo(A[0], A[1]); } ctx.stroke();
+        if (j % 2 === 0 || j === 7) { ctx.strokeStyle = rgba(mix(tone, hot, .4), .62 * q.alpha * aS * (1 - W.err * .5) * (1 - W.recon * .5)); ctx.lineWidth = lwS * 1.5; ctx.beginPath(); var a1 = T * (j % 4 ? .55 : -.4) + j * 2.3, sp = .5 + .35 * q.len; for (m = 0; m <= 12; m++) { pos(a1 + m / 12 * sp, r, ci, si, co, so, A); if (m) ctx.lineTo(A[0], A[1]); else ctx.moveTo(A[0], A[1]); } ctx.stroke(); } }
+
+      if (!tiny) for (i = 0; i < DUST.length; i += small ? 4 : 1) { var du = DUST[i], ya = T * .12, dx = du[0] * Math.cos(ya) + du[2] * Math.sin(ya), dz = -du[0] * Math.sin(ya) + du[2] * Math.cos(ya), limb = 1 - Math.abs(dz); limb *= limb * limb; if (limb < .05) continue;
+        ctx.fillStyle = rgba(tone, limb * du[3] * .55 * q.alpha * aS * (1 - W.err * .5)); ctx.beginPath(); ctx.arc(cx + dx * Rp * q.spread, cy + du[1] * Rp * q.spread, lwS * (.35 + du[3] * .4), 0, 6.2832); ctx.fill(); }
+      for (i = 0; i < N; i += step) {
+        p = P[i]; a = p.ph + p.w * T; r = p.r * q.spread; cg = cgT; sg = sgT;
+        inc = p.inc * (1 - q.order * (p.band ? 1 : .35)); ci = Math.cos(inc); si = Math.sin(inc); co = Math.cos(p.om); so = Math.sin(p.om);
+        if (W.speak > .01 && p.band > 0) { var wj = (p.r * 50 | 0) % 3; r *= 1 + W.speak * lvl * (p.band === 3 ? .035 : .11) * Math.sin(a * (5 + wj * 2) + t * (wj % 2 ? 3.1 : -2.6) + wj) * Math.sin(a * 2 + t); }
+        if (q.turb > .01) r *= 1 + q.turb * .09 * Math.sin(t * 2.6 * p.b + p.ph * 5);
+        al = p.b * q.alpha * aS;
+        if (W.listen > .01 && p.band > 0) { var lw2 = .5 + .5 * Math.sin(p.r * 13 + L); al *= 1 - W.listen * .45 + W.listen * (.35 + lvl * 1.0) * lw2 * lw2; }
+        if (W.recon > .01) al *= 1 - W.recon * .85 * (Math.sin(t * 5 + p.g * 1.7) > 0 ? 1 : 0);
+        if (W.err > .01) al *= 1 - W.err * (p.g % 3 ? .7 : 0) - W.err * (((a % 6.2832) + 6.2832) % 6.2832 < 1.5 ? .9 : 0);
+        if (W.conn > .01) { var d = ((a - t * 2.2) % 6.2832 + 6.2832) % 6.2832; al *= 1 - W.conn * .75 * Math.min(1, d / 4.2); }
+        c = p.band === 0 ? hot : mix(tone, hot, p.b * p.b * .4); if (p.band === 0) al *= (.25 + q.core * .85) * (tiny ? .45 : small ? .7 : 1); else al *= 1.6;
+        ctx.lineWidth = p.lw * lwS;
+        if (W.act > .01 && p.band > 0 && p.k < .4) { var bp = (t * .85 + p.g / 12) % 1, e2 = bp * bp; pos(a, r * (1 + W.act * e2 * .55), ci, si, co, so, A); pos(a, r * (1 + W.act * Math.max(0, e2 - .16) * .55), ci, si, co, so, B); ctx.strokeStyle = rgba(hot, al * (1 - bp) * 1.3); ctx.beginPath(); ctx.moveTo(B[0], B[1]); ctx.lineTo(A[0], A[1]); ctx.stroke(); if (W.act > .9) continue; al *= 1 - W.act; }
+        if (p.tick && !tiny) { pos(a, r, ci, si, co, so, A); pos(a, r + .038, ci, si, co, so, B); ctx.strokeStyle = rgba(c, al * .7 * (.55 + .45 * (A[2] + 1) / 2)); ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); continue; }
+        len = Math.min(3.2, p.len * q.len) * (p.w < 0 ? -1 : 1); n = Math.abs(len) > .7 ? 6 : Math.abs(len) > .2 ? 3 : 2;
+        pos(a, r, ci, si, co, so, A); var fr = (A[2] + 1) / 2; al *= p.band === 0 ? .5 + .5 * fr : .16 + .84 * fr * fr; ctx.lineWidth = p.lw * lwS * (.7 + .6 * fr);
+        for (m = 1; m <= n; m++) { pos(a - len * m / n, r * (p.band === 0 ? 1 + .25 * Math.sin(p.ph + m * .5 + t * (.6 + W.think * 1.6)) * m / n : 1), ci, si, co, so, B); ctx.strokeStyle = rgba(c, al * (1 - (m - 1) / n) * (m === 1 ? 1 : .7)); ctx.beginPath(); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); ctx.stroke(); A[0] = B[0]; A[1] = B[1]; }
+      }
+      if (W.think > .02 && !tiny) { cg = 1; sg = 0; ctx.lineWidth = lwS * 1.1; for (j = 0; j < 7; j++) { var cyc = t * .45 + j * .37, ph2 = cyc % 1, sd = Math.floor(cyc) * 7.13 + j * 2.4, ang = sd * 2.399, r0 = .55 + .4 * ((sd * .618) % 1), bend = (j % 2 ? 1 : -1) * .5, x0 = Math.cos(ang) * r0, y0 = Math.sin(ang) * r0, qx = x0 * .45 - y0 * bend, qy = y0 * .45 + x0 * bend, head = Math.min(1, ph2 * 1.6), tail = Math.max(0, ph2 * 1.6 - .6);
+          ctx.strokeStyle = rgba(hot, W.think * .85 * Math.sin(3.1416 * ph2)); ctx.beginPath(); for (m = 0; m <= 14; m++) { var uu = tail + (head - tail) * m / 14, iu = 1 - uu, px = iu * iu * x0 + 2 * iu * uu * qx, py = iu * iu * y0 + 2 * iu * uu * qy; if (m) ctx.lineTo(cx + px * Rp, cy + py * Rp); else ctx.moveTo(cx + px * Rp, cy + py * Rp); } ctx.stroke();
+          ctx.fillStyle = rgba(hot, W.think * Math.sin(3.1416 * ph2)); ctx.beginPath(); ctx.arc(cx + x0 * Rp, cy + y0 * Rp, lwS * 1.8, 0, 6.2832); ctx.fill(); } }
+      if (W.conn > .02) { a = t * 2.2; ctx.strokeStyle = rgba(hot, W.conn * .8); ctx.lineWidth = lwS * 1.6; ctx.beginPath(); ctx.arc(cx, cy, Rp * .99, a - .9, a); ctx.stroke(); }
+      ctx.globalCompositeOperation = 'source-over'; drawn = 1;
+      if (ms !== 0) requestAnimationFrame(frame); else setTimeout(function () { requestAnimationFrame(frame); }, 350);
+    }
+    requestAnimationFrame(frame);
+  }
+  window.JVOrb = {
+    mount: mount,
+    refreshColors: function () { instances.forEach(function (x) { x.invalidateColor(); }); }
+  };
+  Array.prototype.forEach.call(document.querySelectorAll('canvas[data-orb]'), function (c) { mount(c); });
+})();
+</script>
+
+<script>
+(function () {
+  var MARK_DARK = document.getElementById('preload-mark-dark').src;
+  var MARK_LIGHT = document.getElementById('preload-mark-light').src;
+
+  var screen = document.getElementById('cp-screen');
+  var mainOrb = document.getElementById('main-orb');
+  var voiceTitle = document.getElementById('voice-title');
+  var voiceMutedNote = document.getElementById('voice-muted-note');
+  var voiceBadge = document.getElementById('voice-state-badge');
+  var btnPrimary = document.getElementById('voice-btn-primary');
+  var btnEnd = document.getElementById('voice-btn-end');
+  var alertBox = document.getElementById('cp-alert');
+
+  var VOICE_STATES = {
+    connecting:   { idx: 1, title: 'Connecting to Jarvis\u2026', primary: null },
+    listening:    { idx: 2, title: 'Listening',                  primary: 'mute' },
+    thinking:     { idx: 3, title: 'Thinking',                   primary: 'mute' },
+    speaking:     { idx: 4, title: 'Speaking',                   primary: 'mute' },
+    reconnecting: { idx: 5, title: 'Reconnecting\u2026',         primary: 'retry' }
+  };
+
+  var state = {
+    view: 'voice',
+    voiceState: 'listening',
+    muted: false,
+    mode: 'dark',
+    theme: 'orange',
+    reducedMotion: false,
+    schedFilter: 'today',
+    taskFilter: 'work',
+    noteFilter: 'pinned',
+    backView: 'tasks'
+  };
+
+  var DATA = {
+    schedule: {
+      today: [
+        { title: 'Design review', time: '17:00 \u2013 17:45', loc: 'Room 4B' },
+        { title: 'Pick up parcel', time: '18:30', loc: 'Station locker' },
+        { title: 'Dinner reservation', time: '19:30 \u2013 21:00', loc: 'Harbour Street' }
+      ],
+      later: [
+        { title: 'Quarterly planning', time: 'Tomorrow 09:30', loc: 'Main studio' },
+        { title: 'Dentist checkup', time: 'Tomorrow 14:00', loc: 'Central Clinic' },
+        { title: 'Flight check-in opens', time: 'Friday 11:00', loc: 'Terminal 2' }
+      ]
+    },
+    tasks: {
+      work: [
+        { title: 'Send quarterly summary', due: 'Today 18:00', list: 'Work', detail: 'Share final numbers with the team before end of day.' },
+        { title: 'Review architecture draft', due: 'Tomorrow', list: 'Work', detail: 'Check storage retention section and sign-off notes.' },
+        { title: 'Book service check', due: 'Friday', list: 'Work', detail: 'Confirm loaner vehicle availability.' }
+      ],
+      personal: [
+        { title: 'Buy coffee beans', due: 'Today', list: 'Personal', detail: 'Whole bean light roast, 500 g.' },
+        { title: 'Renew parking permit', due: 'Monday', list: 'Personal', detail: 'Submit plate update online.' }
+      ]
+    },
+    notes: {
+      pinned: [
+        { title: 'Grocery list', updated: 'Updated 2h ago', body: 'Oat milk, sourdough, tomatoes, basil, coffee beans, sparkling water.' },
+        { title: 'Car maintenance log', updated: 'Updated Apr 12', body: 'Summer tyres fitted at 24,800 km. Next inspection due in October.' },
+        { title: 'Parking garage code', updated: 'Updated Mar 28', body: 'South entrance level 2, EV bays on the north wall.' }
+      ],
+      recent: [
+        { title: 'Meeting notes: Q4 roadmap', updated: 'Updated today', body: 'Keep CarPlay focused on Voice first, with fast read-only access to schedule, tasks, and pinned notes.' },
+        { title: 'Weekend packing list', updated: 'Updated yesterday', body: 'Rain jacket, chargers, running shoes, headlamp.' }
+      ]
+    }
+  };
+
+  var MIC_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>';
+  var MIC_OFF_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>';
+  var RETRY_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
+
+  function renderVoice() {
+    var cfg = VOICE_STATES[state.voiceState];
+    mainOrb.setAttribute('data-state', state.voiceState);
+    mainOrb.setAttribute('data-mic', state.muted ? 'off' : 'on');
+    voiceTitle.textContent = cfg.title;
+    voiceBadge.textContent = 'State ' + cfg.idx + ' / 5';
+    voiceMutedNote.textContent = (state.muted && cfg.primary === 'mute') ? 'Microphone muted' : '';
+
+    btnPrimary.className = 'cp-action-btn';
+    if (!cfg.primary) {
+      btnPrimary.style.display = 'none';
+    } else if (cfg.primary === 'mute') {
+      btnPrimary.style.display = 'inline-flex';
+      if (state.muted) {
+        btnPrimary.classList.add('caution');
+        btnPrimary.innerHTML = MIC_OFF_SVG + '<span>Unmute</span>';
+      } else {
+        btnPrimary.innerHTML = MIC_SVG + '<span>Mute</span>';
+      }
+    } else if (cfg.primary === 'retry') {
+      btnPrimary.style.display = 'inline-flex';
+      btnPrimary.classList.add('accent');
+      btnPrimary.innerHTML = RETRY_SVG + '<span>Retry</span>';
+    }
+
+    document.querySelectorAll('.state-tile').forEach(function (el) {
+      el.classList.toggle('active', el.getAttribute('data-vstate') === state.voiceState);
+    });
+  }
+
+  function showView(v) {
+    alertBox.classList.remove('open');
+    if (v === 'alert') {
+      state.view = 'today';
+      syncViews();
+      alertBox.classList.add('open');
+      setTopActive('alert');
+      return;
+    }
+    state.view = v;
+    syncViews();
+    setTopActive(v === 'info' ? state.backView : v);
+  }
+
+  function syncViews() {
+    ['voice', 'today', 'tasks', 'notes', 'info'].forEach(function (id) {
+      document.getElementById('view-' + id).classList.toggle('active', state.view === id);
+    });
+  }
+
+  function setTopActive(key) {
+    document.querySelectorAll('[data-screen]').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-screen') === key);
+    });
+  }
+
+  function renderSchedule() {
+    var list = document.getElementById('sched-list');
+    var rows = DATA.schedule[state.schedFilter];
+    document.getElementById('sched-heading').textContent = (state.schedFilter === 'today' ? 'Today' : 'Later') + ' (' + rows.length + ')';
+    list.innerHTML = '<span class="slot-tag">CPListItem rows (clamped to maximumItemCount)</span>' + rows.map(function (ev) {
+      return '<button class="cp-row" type="button">' +
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>' +
+        '<div><div class="cp-row-title">' + ev.title + '</div><div class="cp-row-detail">' + ev.loc + '</div></div>' +
+        '<div class="cp-row-right">' + ev.time + '</div></button>';
+    }).join('');
+  }
+
+  function renderTasks() {
+    var list = document.getElementById('task-list');
+    var rows = DATA.tasks[state.taskFilter];
+    document.getElementById('task-heading').textContent = (state.taskFilter === 'work' ? 'Work' : 'Personal') + ' tasks (' + rows.length + ')';
+    list.innerHTML = rows.map(function (t, idx) {
+      return '<button class="cp-row" type="button" data-task-idx="' + idx + '">' +
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="12" cy="12" r="9"/></svg>' +
+        '<div><div class="cp-row-title">' + t.title + '</div><div class="cp-row-detail">' + t.due + '</div></div>' +
+        '<div class="cp-row-right"><span>&rsaquo;</span></div></button>';
+    }).join('');
+    list.querySelectorAll('[data-task-idx]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var t = rows[parseInt(btn.getAttribute('data-task-idx'), 10)];
+        openTaskInfo(t);
+      });
+    });
+  }
+
+  function renderNotes() {
+    var list = document.getElementById('note-list');
+    var rows = DATA.notes[state.noteFilter];
+    document.getElementById('note-heading').textContent = (state.noteFilter === 'pinned' ? 'Pinned' : 'Recent') + ' notes (' + rows.length + ')';
+    list.innerHTML = rows.map(function (n, idx) {
+      return '<button class="cp-row" type="button" data-note-idx="' + idx + '">' +
+        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>' +
+        '<div><div class="cp-row-title">' + n.title + '</div><div class="cp-row-detail">' + n.updated + '</div></div>' +
+        '<div class="cp-row-right"><span>&rsaquo;</span></div></button>';
+    }).join('');
+    list.querySelectorAll('[data-note-idx]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var n = rows[parseInt(btn.getAttribute('data-note-idx'), 10)];
+        openNoteInfo(n);
+      });
+    });
+  }
+
+  function openTaskInfo(t) {
+    state.backView = 'tasks';
+    document.getElementById('info-back').innerHTML = '&lsaquo; Tasks';
+    document.getElementById('info-title').textContent = t.title;
+    document.getElementById('info-items').innerHTML =
+      '<div class="info-item"><div class="info-k">Due</div><div class="info-v">' + t.due + '</div></div>' +
+      '<div class="info-item"><div class="info-k">List</div><div class="info-v">' + t.list + '</div></div>' +
+      '<div class="info-item stack"><div class="info-k">Notes</div><div class="info-v">' + t.detail + '</div></div>';
+    document.getElementById('info-actions').innerHTML =
+      '<button class="cp-text-btn primary" id="info-complete">Complete</button>' +
+      '<button class="cp-text-btn" id="info-tomorrow">Tomorrow</button>';
+    document.getElementById('info-complete').onclick = function () { showView('tasks'); };
+    document.getElementById('info-tomorrow').onclick = function () { showView('tasks'); };
+    showView('info');
+  }
+
+  function openNoteInfo(n) {
+    state.backView = 'notes';
+    document.getElementById('info-back').innerHTML = '&lsaquo; Notes';
+    document.getElementById('info-title').textContent = n.title;
+    document.getElementById('info-items').innerHTML =
+      '<div class="info-item"><div class="info-k">Updated</div><div class="info-v">' + n.updated + '</div></div>' +
+      '<div class="info-item stack"><div class="info-k">Excerpt</div><div class="info-v">' + n.body + '</div></div>';
+    document.getElementById('info-actions').innerHTML =
+      '<button class="cp-text-btn primary" id="info-talk-note">Ask Jarvis</button>';
+    document.getElementById('info-talk-note').onclick = function () { showView('voice'); };
+    showView('info');
+  }
+
+  function applyTheme() {
+    screen.setAttribute('data-mode', state.mode);
+    screen.setAttribute('data-theme', state.theme);
+    screen.setAttribute('data-motion', state.reducedMotion ? 'reduced' : 'live');
+    var markSrc = state.mode === 'light' ? MARK_LIGHT : MARK_DARK;
+    document.querySelectorAll('.jarvis-mark-img').forEach(function (img) { img.src = markSrc; });
+    document.querySelectorAll('.state-tile').forEach(function (el) {
+      el.setAttribute('data-mode', state.mode);
+      el.setAttribute('data-theme', state.theme);
+      el.setAttribute('data-motion', state.reducedMotion ? 'reduced' : 'live');
+    });
+    if (window.JVOrb) window.JVOrb.refreshColors();
+  }
+
+  // Bind controls
+  document.querySelectorAll('[data-screen]').forEach(function (b) {
+    b.addEventListener('click', function () { showView(b.getAttribute('data-screen')); });
+  });
+  document.querySelectorAll('[data-tab]').forEach(function (b) {
+    b.addEventListener('click', function () { showView(b.getAttribute('data-tab')); });
+  });
+  document.querySelectorAll('.js-open-voice').forEach(function (b) {
+    b.addEventListener('click', function () { showView('voice'); });
+  });
+  document.getElementById('voice-close').addEventListener('click', function () { showView('today'); });
+  btnEnd.addEventListener('click', function () { showView('today'); });
+  btnPrimary.addEventListener('click', function () {
+    var cfg = VOICE_STATES[state.voiceState];
+    if (cfg.primary === 'mute') {
+      state.muted = !state.muted;
+      renderVoice();
+    } else if (cfg.primary === 'retry') {
+      state.voiceState = 'connecting';
+      renderVoice();
+      setTimeout(function () { state.voiceState = 'listening'; renderVoice(); }, 950);
+    }
+  });
+  document.querySelectorAll('.state-tile').forEach(function (t) {
+    t.addEventListener('click', function () {
+      state.voiceState = t.getAttribute('data-vstate');
+      showView('voice');
+      renderVoice();
+    });
+  });
+  document.getElementById('info-back').addEventListener('click', function () { showView(state.backView); });
+  document.getElementById('alert-ok').addEventListener('click', function () { showView('today'); });
+  document.getElementById('alert-retry').addEventListener('click', function () {
+    state.voiceState = 'connecting';
+    showView('voice');
+    renderVoice();
+    setTimeout(function () { state.voiceState = 'listening'; renderVoice(); }, 950);
+  });
+
+  document.querySelectorAll('[data-sched]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.schedFilter = b.getAttribute('data-sched');
+      document.querySelectorAll('[data-sched]').forEach(function (x) { x.classList.toggle('active', x === b); });
+      renderSchedule();
+    });
+  });
+  document.querySelectorAll('[data-task-filter]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.taskFilter = b.getAttribute('data-task-filter');
+      document.querySelectorAll('[data-task-filter]').forEach(function (x) { x.classList.toggle('active', x === b); });
+      renderTasks();
+    });
+  });
+  document.querySelectorAll('[data-note-filter]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.noteFilter = b.getAttribute('data-note-filter');
+      document.querySelectorAll('[data-note-filter]').forEach(function (x) { x.classList.toggle('active', x === b); });
+      renderNotes();
+    });
+  });
+
+  document.querySelectorAll('[data-mode-btn]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.mode = b.getAttribute('data-mode-btn');
+      document.querySelectorAll('[data-mode-btn]').forEach(function (x) { x.classList.toggle('active', x === b); });
+      applyTheme();
+    });
+  });
+  document.querySelectorAll('[data-theme-btn]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      state.theme = b.getAttribute('data-theme-btn');
+      document.querySelectorAll('[data-theme-btn]').forEach(function (x) { x.classList.toggle('active', x === b); });
+      applyTheme();
+    });
+  });
+  document.getElementById('btn-slots').addEventListener('click', function (e) {
+    e.currentTarget.classList.toggle('active');
+    screen.classList.toggle('show-slots');
+  });
+  document.getElementById('btn-motion').addEventListener('click', function (e) {
+    state.reducedMotion = !state.reducedMotion;
+    e.currentTarget.classList.toggle('active', state.reducedMotion);
+    applyTheme();
+  });
+
+  renderSchedule();
+  renderTasks();
+  renderNotes();
+  renderVoice();
+  applyTheme();
+})();
+</script>
+</body>
+</html>

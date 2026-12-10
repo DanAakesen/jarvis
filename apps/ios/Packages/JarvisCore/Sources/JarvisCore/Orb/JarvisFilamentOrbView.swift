@@ -1,4 +1,7 @@
 #if canImport(SwiftUI)
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 import SwiftUI
 
 /// The live filament orb of the Jarvis design system, for iPhone and (later) the Watch. Give it a state and, while
@@ -74,6 +77,25 @@ public struct JarvisFilamentOrb: View {
     }
 }
 
+/// One deterministic frame of the filament orb, for offscreen surfaces such as CarPlay that render frames to images
+/// instead of running a live SwiftUI timeline.
+public struct JarvisFilamentOrbSnapshot: View {
+    let frame: JarvisFilamentOrbFrame
+    let colors: JarvisFilamentOrbColors
+
+    public init(frame: JarvisFilamentOrbFrame, colors: JarvisFilamentOrbColors) {
+        self.frame = frame
+        self.colors = colors
+    }
+
+    public var body: some View {
+        Canvas { context, size in
+            JarvisFilamentOrbPainter(frame: frame, colors: colors, size: size).paint(&context)
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
 public extension JarvisFilamentOrbColors {
     /// The Orange theme's orb colours for a colour scheme.
     static func orange(_ scheme: ColorScheme) -> Self {
@@ -121,16 +143,18 @@ struct JarvisFilamentOrbPainter {
         return (a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
     }
 
-    private static func color(_ c: RGB, _ alpha: Double) -> Color {
-        Color(.sRGB, red: c.r / 255, green: c.g / 255, blue: c.b / 255, opacity: max(0, min(1, alpha)))
-    }
-
     /// `orb2.js` uses JavaScript's `%`, which keeps the sign of the dividend.
     private static func positiveAngle(_ value: Double) -> Double {
         (value.truncatingRemainder(dividingBy: 6.2832) + 6.2832).truncatingRemainder(dividingBy: 6.2832)
     }
 
     func paint(_ context: inout GraphicsContext) {
+        var surface = SwiftUIOrbContext(context: context)
+        paint(into: &surface)
+        context = surface.context
+    }
+
+    func paint<Surface: JarvisOrbDrawingSurface>(into surface: inout Surface) {
         let w = Double(size.width), h = Double(size.height)
         guard w > 0, h > 0 else { return }
         let q = frame.shape, weights = frame.weights, t = frame.time, turn = frame.turn, level = frame.level
@@ -144,7 +168,7 @@ struct JarvisFilamentOrbPainter {
         let lineScale = max(0.75, radius / 118) * (tiny ? 1.25 : small ? 1.2 : 1)
         let alphaScale = (dark ? 1 : 1.15) * (tiny ? 0.8 : small ? 1.2 : 1)
         let tilt = sin(t * 0.21) * 0.95 * (1 - q.order * q.order), cg = cos(tilt), sg = sin(tilt)
-        context.blendMode = dark ? .plusLighter : .normal
+        surface.setAdditiveBlending(dark)
 
         // Projects a point on a tilted orbit (radius in orb radii) to the canvas; z is depth, 1 nearest.
         func pos(_ a: Double, _ r: Double, _ ci: Double, _ si: Double, _ co: Double, _ so: Double)
@@ -155,12 +179,9 @@ struct JarvisFilamentOrbPainter {
             return (cx + x3 * s * radius, cy + y2 * s * radius, z3)
         }
         func point(_ p: (x: Double, y: Double, z: Double)) -> CGPoint { CGPoint(x: p.x, y: p.y) }
-        let roundCap = StrokeStyle(lineWidth: 1, lineCap: .round)
         func stroke(_ path: Path, _ c: RGB, _ alpha: Double, _ width: Double) {
             guard alpha > 0.002 else { return }
-            var style = roundCap
-            style.lineWidth = width
-            context.stroke(path, with: .color(Self.color(c, alpha)), style: style)
+            surface.stroke(path, color: c, alpha: alpha, width: width)
         }
 
         // Core light.
@@ -168,16 +189,14 @@ struct JarvisFilamentOrbPainter {
         let coreRadius = radius * (0.36 + 0.05 * weights.think)
         if coreLight > 0.01 {
             coreLight *= tiny ? 0.35 : small ? 0.6 : 1
-            let gradient = Gradient(stops: [
-                .init(color: Self.color(hot, (dark ? 0.42 : 0.2) * coreLight), location: 0),
-                .init(color: Self.color(tone, (dark ? 0.2 : 0.1) * coreLight), location: 0.35),
-                .init(color: Self.color(tone, 0), location: 1),
-            ])
-            context.fill(
-                Path(ellipseIn: CGRect(x: cx - coreRadius, y: cy - coreRadius, width: coreRadius * 2,
-                                       height: coreRadius * 2)),
-                with: .radialGradient(gradient, center: CGPoint(x: cx, y: cy), startRadius: 0,
-                                      endRadius: coreRadius)
+            surface.fillRadialGlow(
+                center: CGPoint(x: cx, y: cy),
+                radius: coreRadius,
+                stops: [
+                    (hot, (dark ? 0.42 : 0.2) * coreLight, 0),
+                    (tone, (dark ? 0.2 : 0.1) * coreLight, 0.35),
+                    (tone, 0, 1),
+                ]
             )
         }
 
@@ -236,7 +255,7 @@ struct JarvisFilamentOrbPainter {
                                                height: dotRadius * 2))
                 }
             }
-            dust.fill(in: &context) { _ in tone }
+            dust.fill(in: &surface) { _ in tone }
         }
 
         // The streaks and the core filaments.
@@ -319,7 +338,7 @@ struct JarvisFilamentOrbPainter {
                 from = to
             }
         }
-        streaks.stroke(in: &context) { streakColours[$0] }
+        streaks.stroke(in: &surface) { streakColours[$0] }
 
         // Thinking: threads drawn in curves from points on the shells into the centre, a few at a time.
         if weights.think > 0.02 && !tiny {
@@ -342,9 +361,9 @@ struct JarvisFilamentOrbPainter {
                 }
                 stroke(thread, hot, weights.think * 0.85 * fade, lineScale * 1.1)
                 let dot = lineScale * 1.8
-                context.fill(Path(ellipseIn: CGRect(x: cx + x0 * radius - dot, y: cy + y0 * radius - dot,
+                surface.fill(Path(ellipseIn: CGRect(x: cx + x0 * radius - dot, y: cy + y0 * radius - dot,
                                                     width: dot * 2, height: dot * 2)),
-                             with: .color(Self.color(hot, weights.think * fade)))
+                             color: hot, alpha: weights.think * fade)
             }
         }
 
@@ -359,9 +378,137 @@ struct JarvisFilamentOrbPainter {
             }
             stroke(arc, hot, weights.connect * 0.8, lineScale * 1.6)
         }
-        context.blendMode = .normal
+        surface.setAdditiveBlending(false)
     }
 }
+
+protocol JarvisOrbDrawingSurface {
+    mutating func setAdditiveBlending(_ additive: Bool)
+    mutating func fillRadialGlow(center: CGPoint, radius: Double, stops: [(JarvisFilamentOrbPainter.RGB, Double, Double)])
+    mutating func stroke(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double, width: Double)
+    mutating func fill(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double)
+}
+
+private struct SwiftUIOrbContext: JarvisOrbDrawingSurface {
+    var context: GraphicsContext
+
+    mutating func setAdditiveBlending(_ additive: Bool) {
+        context.blendMode = additive ? .plusLighter : .normal
+    }
+
+    mutating func fillRadialGlow(center: CGPoint, radius: Double, stops: [(JarvisFilamentOrbPainter.RGB, Double, Double)]) {
+        let gradient = Gradient(stops: stops.map { rgb, alpha, location in
+            .init(color: Self.color(rgb, alpha), location: location)
+        })
+        context.fill(
+            Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
+            with: .radialGradient(gradient, center: center, startRadius: 0, endRadius: radius)
+        )
+    }
+
+    mutating func stroke(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double, width: Double) {
+        context.stroke(path, with: .color(Self.color(color, alpha)),
+                       style: StrokeStyle(lineWidth: max(0.1, width), lineCap: .round))
+    }
+
+    mutating func fill(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double) {
+        context.fill(path, with: .color(Self.color(color, alpha)))
+    }
+
+    private static func color(_ c: JarvisFilamentOrbPainter.RGB, _ alpha: Double) -> Color {
+        Color(.sRGB, red: c.r / 255, green: c.g / 255, blue: c.b / 255, opacity: max(0, min(1, alpha)))
+    }
+}
+
+#if canImport(CoreGraphics)
+/// Off-main-thread CoreGraphics renderer for CarPlay orb frames (including seamless two-frame periodic cross-fades).
+public enum JarvisFilamentOrbImageRenderer {
+    public static func renderCGImage(
+        primary: JarvisFilamentOrbFrame,
+        secondary: JarvisFilamentOrbFrame? = nil,
+        blend: Double = 0,
+        colors: JarvisFilamentOrbColors,
+        size: CGSize,
+        scale: CGFloat = 1
+    ) -> CGImage? {
+        let pixelWidth = max(1, Int((size.width * scale).rounded()))
+        let pixelHeight = max(1, Int((size.height * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let cg = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        cg.translateBy(x: 0, y: CGFloat(pixelHeight))
+        cg.scaleBy(x: scale, y: -scale)
+        cg.setLineCap(.round)
+        if let secondary, blend > 0.001 {
+            let clamped = max(0, min(1, blend))
+            var primarySurface = CGOrbContext(cg: cg, colorSpace: colorSpace, opacity: 1 - clamped)
+            JarvisFilamentOrbPainter(frame: primary, colors: colors, size: size).paint(into: &primarySurface)
+            var secondarySurface = CGOrbContext(cg: cg, colorSpace: colorSpace, opacity: clamped)
+            JarvisFilamentOrbPainter(frame: secondary, colors: colors, size: size).paint(into: &secondarySurface)
+        } else {
+            var surface = CGOrbContext(cg: cg, colorSpace: colorSpace, opacity: 1)
+            JarvisFilamentOrbPainter(frame: primary, colors: colors, size: size).paint(into: &surface)
+        }
+        return cg.makeImage()
+    }
+}
+
+private struct CGOrbContext: JarvisOrbDrawingSurface {
+    let cg: CGContext
+    let colorSpace: CGColorSpace
+    let opacity: Double
+
+    mutating func setAdditiveBlending(_ additive: Bool) {
+        cg.setBlendMode(additive ? .plusLighter : .normal)
+    }
+
+    mutating func fillRadialGlow(center: CGPoint, radius: Double, stops: [(JarvisFilamentOrbPainter.RGB, Double, Double)]) {
+        let cgColors: [CGColor] = stops.map { rgb, alpha, _ in
+            let components: [CGFloat] = [
+                CGFloat(rgb.r / 255), CGFloat(rgb.g / 255), CGFloat(rgb.b / 255),
+                CGFloat(max(0, min(1, alpha * opacity))),
+            ]
+            return CGColor(colorSpace: colorSpace, components: components) ?? CGColor(gray: 0, alpha: 0)
+        }
+        let locations = stops.map { CGFloat($0.2) }
+        guard let gradient = CGGradient(colorsSpace: colorSpace, colors: cgColors as CFArray, locations: locations) else {
+            return
+        }
+        cg.saveGState()
+        cg.addEllipse(in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+        cg.clip()
+        cg.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
+        cg.restoreGState()
+    }
+
+    mutating func stroke(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double, width: Double) {
+        let effective = max(0, min(1, alpha * opacity))
+        guard effective > 0.002 else { return }
+        cg.setStrokeColor(red: CGFloat(color.r / 255), green: CGFloat(color.g / 255), blue: CGFloat(color.b / 255),
+                          alpha: CGFloat(effective))
+        cg.setLineWidth(CGFloat(max(0.1, width)))
+        cg.setLineCap(.round)
+        cg.addPath(path.cgPath)
+        cg.strokePath()
+    }
+
+    mutating func fill(_ path: Path, color: JarvisFilamentOrbPainter.RGB, alpha: Double) {
+        let effective = max(0, min(1, alpha * opacity))
+        guard effective > 0.002 else { return }
+        cg.setFillColor(red: CGFloat(color.r / 255), green: CGFloat(color.g / 255), blue: CGFloat(color.b / 255),
+                        alpha: CGFloat(effective))
+        cg.addPath(path.cgPath)
+        cg.fillPath()
+    }
+}
+#endif
 
 /// Gathers many small strokes or dots into one path per colour, opacity step and width step, so a frame is a few
 /// hundred draw calls instead of several thousand. Opacity steps are finer near zero, where the eye sees them. Paths
@@ -385,25 +532,20 @@ private struct BatchedPaths {
         return (key >> 20, alpha * alpha, Double(key & 0xfff) * Self.widthStep)
     }
 
-    func stroke(in context: inout GraphicsContext, colour: (Int) -> JarvisFilamentOrbPainter.RGB) {
+    func stroke<Surface: JarvisOrbDrawingSurface>(in surface: inout Surface, colour: (Int) -> JarvisFilamentOrbPainter.RGB) {
         for key in paths.keys.sorted() {
             guard let path = paths[key] else { continue }
             let style = decode(key)
-            context.stroke(path, with: .color(Self.color(colour(style.colour), style.alpha)),
-                           style: StrokeStyle(lineWidth: max(0.1, style.width), lineCap: .round))
+            surface.stroke(path, color: colour(style.colour), alpha: style.alpha, width: max(0.1, style.width))
         }
     }
 
-    func fill(in context: inout GraphicsContext, colour: (Int) -> JarvisFilamentOrbPainter.RGB) {
+    func fill<Surface: JarvisOrbDrawingSurface>(in surface: inout Surface, colour: (Int) -> JarvisFilamentOrbPainter.RGB) {
         for key in paths.keys.sorted() {
             guard let path = paths[key] else { continue }
             let style = decode(key)
-            context.fill(path, with: .color(Self.color(colour(style.colour), style.alpha)))
+            surface.fill(path, color: colour(style.colour), alpha: style.alpha)
         }
-    }
-
-    private static func color(_ c: JarvisFilamentOrbPainter.RGB, _ alpha: Double) -> Color {
-        Color(.sRGB, red: c.r / 255, green: c.g / 255, blue: c.b / 255, opacity: max(0, min(1, alpha)))
     }
 }
 #endif
