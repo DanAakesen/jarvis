@@ -258,4 +258,67 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(JarvisGraphTaskSummary(openTaskCount: 0), .none)
         XCTAssertEqual(JarvisGraphTaskSummary(openTaskCount: nil), .unavailable)
     }
+
+    // MARK: Sphere (ScreenPhoneGraph, graph2.js)
+
+    func testSphereLayoutIsDeterministicAndColoursFoldersLargestFirst() {
+        let folders = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        var nodes: [KnowledgeGraphNode] = []
+        for (rank, folder) in folders.enumerated() {
+            nodes += (0..<(10 - rank)).map { node("\(folder)-\($0)", folder + "/Sub") }
+        }
+        let source = graph(nodes, [edge("A-0", "A-1"), edge("A-0", "B-0"), edge("A-0", "B-0", .similar), edge("A-1", "missing")])
+        let sphere = JarvisGraphSphere.make(source)
+        let shuffled = JarvisGraphSphere.make(graph(nodes.reversed(), source.edges.reversed()))
+
+        XCTAssertEqual(sphere, shuffled)
+        XCTAssertEqual(sphere, JarvisGraphSphere.make(source))
+        XCTAssertEqual(sphere.folders.map(\.key), folders)
+        XCTAssertEqual(sphere.folders.map(\.colorSlot), [0, 1, 2, 3, 4, 5, 6, 6])
+        XCTAssertEqual(sphere.linkCount, 2)
+        XCTAssertEqual(sphere.links.count, 2)
+        let hub = sphere.indexByID["A-0"]!
+        XCTAssertEqual(sphere.nodes[hub].degree, 2)
+        XCTAssertTrue(sphere.nodes.allSatisfy { $0.home.length > 0.6 && $0.home.length < 1.86 })
+        XCTAssertEqual(JarvisGraphSphere.dust(count: 50, folders: 8), JarvisGraphSphere.dust(count: 50, folders: 8))
+    }
+
+    func testSphereSearchBringsMatchesToTheFrontAndClearingSendsThemHome() {
+        let sphere = JarvisGraphSphere.make(synthetic(120))
+        let moving = JarvisGraphSphereMotion(scale: 1, reduceMotion: false)
+        var state = JarvisGraphSphereState(sphere: sphere)
+        let matches: Set<Int> = [3, 40, 77, 101]
+        state.search(matches, motion: moving)
+        for _ in 0..<600 { state.advance(by: 1.0 / 60, motion: moving) }
+        let projection = JarvisGraphSphereProjection(width: 390, height: 380, state: state)
+        XCTAssertTrue(matches.allSatisfy { projection.project(state.positions[$0]).depth > 0.3 })
+        XCTAssertEqual(state.fade, 1, accuracy: 0.01)
+
+        state.search([], motion: moving)
+        for _ in 0..<900 { state.advance(by: 1.0 / 60, motion: moving) }
+        XCTAssertEqual(state.positions, sphere.nodes.map(\.home))
+        XCTAssertEqual(state.fade, 0, accuracy: 0.01)
+
+        // Reduce Motion: nothing turns by itself, and a search shows its result without travelling.
+        let still = JarvisGraphSphereMotion(scale: 1, reduceMotion: true)
+        var calm = JarvisGraphSphereState(sphere: sphere)
+        let yaw = calm.yaw
+        for _ in 0..<120 { calm.advance(by: 1.0 / 60, motion: still) }
+        XCTAssertEqual(calm.yaw, yaw)
+        calm.search(matches, motion: still)
+        for _ in 0..<60 { calm.advance(by: 1.0 / 60, motion: still) }
+        XCTAssertEqual(calm.hits.filter { $0 }.count, matches.count)
+        XCTAssertEqual(calm.presence, 1)
+        XCTAssertFalse(calm.needsFrames(still))
+    }
+
+    func testSphereTapPicksTheFrontPointThenTheNearestWithinReach() {
+        func candidate(_ index: Int, _ x: Double, _ y: Double, depth: Double, radius: Double = 3) -> JarvisGraphSphereHitTest.Candidate {
+            .init(index: index, point: JarvisGraphSpherePoint(x: x, y: y, depth: depth), radius: radius)
+        }
+        let points = [candidate(0, 100, 100, depth: -0.5), candidate(1, 101, 100, depth: 0.8), candidate(2, 150, 100, depth: 1)]
+        XCTAssertEqual(JarvisGraphSphereHitTest.index(atX: 100, y: 100, in: points), 1)
+        XCTAssertEqual(JarvisGraphSphereHitTest.index(atX: 135, y: 100, in: points), 2)
+        XCTAssertNil(JarvisGraphSphereHitTest.index(atX: 300, y: 300, in: points))
+    }
 }
