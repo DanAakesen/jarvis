@@ -140,8 +140,7 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
   }
   add('background_jobs', jobs ? jobs.count ? 'degraded' : 'ok' : 'unknown',
     jobs ? `${jobs.count === 1_000 ? '1000 or more' : jobs.count} failed background jobs in the last hour of retained history.` :
-      'Background job history is unavailable.', new Date(now).toISOString(),
-    jobs?.retryable ? [{ tool: 'retry_job', description: 'List failed jobs, then retry an eligible research job by jobId.' }] : []);
+      'Background job history is unavailable.', new Date(now).toISOString());
 
   const project = projects?.find((item) => item.active && item.repo.toLowerCase() === JARVIS_REPOSITORY.toLowerCase());
   const records = project && app.releaseViewStore

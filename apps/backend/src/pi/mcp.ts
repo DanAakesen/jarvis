@@ -94,7 +94,7 @@ const would = (what: string) => () => `would have tried to ${what}`;
  */
 export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, unknown>) => string>> = {
   search_x: searchedFor('X'),
-  web_research: searchedFor('the web'),
+  search_web: searchedFor('the web'),
   apple_maps: would('look up Apple Maps on the iPhone or the server'),
   show_in_chat: would('show a block in Chat'),
   health_show: would('show Health data on screen'),
@@ -378,7 +378,7 @@ export function createPiMcpRoutes(options: {
     if (name.startsWith('calendar_')) return ['calendar'];
     if (name.startsWith('mail_')) return ['mail'];
     if (name === 'search_x') return ['x'];
-    if (name === 'web_research') return ['news'];
+    if (name === 'search_web') return ['news'];
     if (name === 'weather') return ['weather'];
     if (name === 'get_settings' && args.area === 'location') return ['location'];
     if (name.startsWith('memory_')) return ['memory'];
