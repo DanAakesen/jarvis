@@ -1166,7 +1166,10 @@ struct JarvisChatScreen: View {
             presentedSheet = .activity(.activity)
             Task { await model.refreshActivity() }
         }
-        .background { Capsule().fill(design.palette.surface) }
+        .background {
+            RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.card, style: .continuous)
+                .fill(design.palette.surface)
+        }
         .jarvisPadding(.horizontal, .large)
     }
 
