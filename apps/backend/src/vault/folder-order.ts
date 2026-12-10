@@ -12,11 +12,48 @@ export interface NotesFolderOrder {
 export interface NotesFolderOrderStore {
   read(ownerObjectId: string, signal: AbortSignal): Promise<NotesFolderOrder[]>;
   replace(ownerObjectId: string, parent: string, folders: readonly string[], signal: AbortSignal): Promise<void>;
+  /** Follows a renamed vault folder: its order entry and everything stored under it. */
+  moveFolder(ownerObjectId: string, from: string, to: string, signal: AbortSignal): Promise<void>;
+  /** Forgets a deleted vault folder: its order entry and everything stored under it. */
+  removeFolder(ownerObjectId: string, path: string, signal: AbortSignal): Promise<void>;
 }
 
 const maxPathLength = 180;
 export const maxOrderedFolders = 500;
 const unsafeSegment = /[\\?#%]/u;
+
+const parentOf = (path: string): string => path.slice(0, Math.max(path.lastIndexOf('/'), 0));
+const within = (path: string, folder: string): boolean => path === folder || path.startsWith(`${folder}/`);
+
+/** The orders after folder `path` and all of its subfolders are gone. Orders that end up empty are dropped. */
+export function ordersAfterRemove(orders: readonly NotesFolderOrder[], path: string): NotesFolderOrder[] {
+  return orders
+    .filter((order) => !within(order.parent, path))
+    .map((order) => ({ parent: order.parent, folders: order.folders.filter((folder) => !within(folder, path)) }))
+    .filter((order) => order.folders.length > 0);
+}
+
+/**
+ * The orders after folder `from` (and its subfolders) became `to`. The entry keeps its place when the parent is the same; under a
+ * new parent it is appended to that parent's order, if the parent has one. Leftovers stored under `to` are discarded first.
+ */
+export function ordersAfterMove(orders: readonly NotesFolderOrder[], from: string, to: string): NotesFolderOrder[] {
+  const remap = (path: string): string => within(path, from) ? `${to}${path.slice(from.length)}` : path;
+  const sameParent = parentOf(from) === parentOf(to);
+  const result: { parent: string; folders: string[] }[] = ordersAfterRemove(orders, to)
+    .map((order) => {
+      const parent = remap(order.parent);
+      return { parent, folders: order.folders.map(remap).filter((folder) => parentOf(folder) === parent) };
+    })
+    .filter((order) => order.folders.length > 0);
+  if (!sameParent) {
+    const target = result.find((order) => order.parent === parentOf(to));
+    if (target && target.folders.length < maxOrderedFolders && orders.some((order) => order.folders.includes(from))) {
+      target.folders.push(to);
+    }
+  }
+  return result;
+}
 
 function hasControlCharacters(value: string): boolean {
   return Array.from(value).some((character) => {

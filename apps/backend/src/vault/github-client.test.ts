@@ -76,6 +76,55 @@ describe('vault client move', () => {
   });
 });
 
+describe('vault client rewriteTree', () => {
+  const listing = [
+    { path: 'Work', type: 'tree', mode: '040000', sha: '7'.repeat(40) },
+    { path: 'Work/a.md', type: 'blob', mode: '100644', sha: sourceSha },
+  ];
+  const rewriteFixture = (refStatus = 200) => {
+    const requests: Array<{ method: string; url: string; body?: unknown }> = [];
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      requests.push({ method, url, ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) as unknown } : {}) });
+      if (url.endsWith('/git/ref/heads/master')) return json({ object: { sha: head } });
+      if (url.endsWith(`/git/commits/${head}`)) return json({ tree: { sha: baseTree } });
+      if (url.endsWith(`/git/trees/${baseTree}?recursive=1`)) return json({ tree: listing, truncated: false });
+      if (method === 'POST' && url.endsWith('/git/trees')) return json({ sha: newTree });
+      if (method === 'POST' && url.endsWith('/git/commits')) return json({ sha: newCommit });
+      if (method === 'PATCH' && url.endsWith('/git/refs/heads/master')) return json({}, refStatus);
+      return json({}, 500);
+    }) as typeof fetch;
+    return { requests, client: createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher }) };
+  };
+
+  it('plans against the complete head tree and writes all changes as one fast-forward commit', async () => {
+    const { client, requests } = rewriteFixture();
+    const outcome = await client.rewriteTree((entries) => ({
+      changes: [{ path: 'Play/a.md', sha: sourceSha }, { path: 'Work/a.md', sha: null }],
+      result: entries.length,
+    }), 'rename', signal);
+    expect(outcome).toEqual({ commit: newCommit, result: 2 });
+    expect(requests.find((entry) => entry.url.endsWith('/git/trees'))?.body).toEqual({
+      base_tree: baseTree,
+      tree: [
+        { path: 'Play/a.md', mode: '100644', type: 'blob', sha: sourceSha },
+        { path: 'Work/a.md', mode: '100644', type: 'blob', sha: null },
+      ],
+    });
+    expect(requests.at(-1)).toMatchObject({ method: 'PATCH', body: { sha: newCommit, force: false } });
+  });
+
+  it('writes nothing when the plan refuses, and reports a moved branch as a conflict', async () => {
+    const refused = rewriteFixture();
+    await expect(refused.client.rewriteTree(() => { throw new Error('refused'); }, 'x', signal)).rejects.toThrow('refused');
+    expect(refused.requests.some((entry) => entry.method !== 'GET')).toBe(false);
+    const moved = rewriteFixture(422);
+    await expect(moved.client.rewriteTree(() => ({ changes: [{ path: 'Work/a.md', sha: null }], result: 0 }), 'x', signal))
+      .rejects.toBeInstanceOf(VaultWriteConflictError);
+  });
+});
+
 describe('vault client read', () => {
   it.each([
     ['announced by its length', () => new Response('{}', { headers: { 'content-length': String(1024 * 1024) } })],
