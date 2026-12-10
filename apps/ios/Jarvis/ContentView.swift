@@ -262,16 +262,13 @@ struct ContentView: View {
                                 .environment(\.jarvisSearchPlacement, destination == .today ? .header : .bar)
                         }
                     }
-                    // Reserve the navigation row inside the stack's root page: an inset set outside the stack does
-                    // not reach it, and the page's own bottom docks (the Home composer, floating bars) must sit above
-                    // the navigation.
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        Color.clear.frame(height: showsNavigation ? JarvisShellMetrics.navHeight : 0)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
                     .jarvisSwipeBack()
                 }
+                // Every page, the root and each pushed page alike, ends at the top of the navigation, so its own
+                // bottom docks (the Home composer, floating bars, the note reader's Back and More) sit above it as
+                // ScreenPhoneApp and ScreenPhoneNoteOpen draw. A frame padding reaches pushed pages; a safe-area inset
+                // on the stack does not. The shell's background still draws under the navigation.
+                .padding(.bottom, showsNavigation ? JarvisShellMetrics.navHeight + safeAreaInsets.bottom : 0)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
