@@ -29,6 +29,23 @@ struct JarvisTodayFixture {
         return JarvisDailyActivitySnapshot(days: days, fetchedAt: now)
     }
 
+    /// Last night and the one before, for the Sleep tile.
+    var sleep: JarvisHomeSleep {
+        let row: [String: JSONValue] = [
+            "sleep_date": .string("2026-11-02"), "total_sleep_hours": .number(6.9), "deep_hours": .number(0.8),
+            "rem_hours": .number(1.5), "core_hours": .number(4.3), "awake_hours": .number(0.3),
+        ]
+        return JarvisHomeSleep(last: JarvisHealthSleepNight.nights(from: [row])["2026-11-02"]!, previousTotal: 7.2)
+    }
+
+    /// Energy left today for the Energy tile.
+    var energy: JarvisTodayNutritionBudget? {
+        let json = """
+        {"localDate":"2026-11-02","kcal":{"restingKcal":1800,"activeKcal":420,"deficitKcal":300,"eatenKcal":1134,"allowanceKcal":1920,"remainingKcal":786}}
+        """
+        return try? JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(json.utf8))
+    }
+
     var maxBriefLines: Int {
         let value = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--home-brief-lines=") }
             .flatMap { Int($0.dropFirst("--home-brief-lines=".count)) } ?? 3
