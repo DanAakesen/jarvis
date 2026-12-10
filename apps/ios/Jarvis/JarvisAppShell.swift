@@ -726,12 +726,21 @@ struct JarvisSearchOverlay: View {
                 .ignoresSafeArea()
                 .onTapGesture { shell.dismissSearch() }
                 .accessibilityHidden(true)
-            JarvisSearchBar(text: $shell.query) { shell.dismissSearch() }
-                .padding(.horizontal, 10)
-                .padding(.bottom, bottomInset + 8)
-                .gesture(DragGesture(minimumDistance: 12).onEnded { value in
-                    if value.translation.height > 40 { shell.dismissSearch() }
-                })
+            VStack(spacing: 10) {
+                // Results come with the Home and Chat work. Until then the overlay says so plainly (the empty state
+                // of ScreenPhoneStates) rather than look like a search that finds nothing.
+                JarvisPanel {
+                    JarvisEmptyState(title: "Search is not available yet",
+                                     message: "Results from notes, tasks, events and chats come in a later update.")
+                }
+                .accessibilityIdentifier("search.unavailable")
+                JarvisSearchBar(text: $shell.query) { shell.dismissSearch() }
+                    .gesture(DragGesture(minimumDistance: 12).onEnded { value in
+                        if value.translation.height > 40 { shell.dismissSearch() }
+                    })
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, bottomInset + 8)
         }
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { shell.dismissSearch() }

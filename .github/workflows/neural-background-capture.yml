@@ -91,6 +91,11 @@ jobs:
               run --ui-test-navigation --screenshot-screen="$page"; sleep 4; shot "shell-$page-$mode"
             done
             run --screenshot-settings-fixture; sleep 4; shot "shell-settings-$mode"
+            # Pushed pages (ScreenPhoneNoteOpen): their own bottom bar sits above the navigation.
+            run --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board --screenshot-notes-state=reader
+            sleep 6; shot "shell-notes-reader-$mode"
+            run --ui-test-navigation --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=detail
+            sleep 6; shot "shell-factory-detail-$mode"
             # The components and the three states (ScreenPhoneStates), from the debug gallery.
             for page in controls selection data charts messages states-empty states-offline states-failed; do
               run --component-gallery --gallery-page="$page"; sleep 3; shot "gallery-$page-$mode"
