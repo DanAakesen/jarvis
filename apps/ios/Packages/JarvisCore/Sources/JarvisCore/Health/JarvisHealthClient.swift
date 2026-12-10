@@ -456,6 +456,18 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         guard (1...100).contains(limit), days.map({ [7, 14, 30].contains($0) }) ?? true else {
             throw JarvisClientError.invalidRequest
         }
+        return try await workoutsPage(days: days, limit: limit).items
+    }
+
+    /// The `days` values `GET /health/workouts` accepts. 90, 182 and 365 and a `limit` above 100 exist only on a server
+    /// that also answers `hasMore`; an older one refuses them with 400.
+    public static let workoutDays = [7, 14, 30, 90, 182, 365]
+
+    /// One page of saved workouts. `hasMore` is nil when the server does not say (an older one).
+    public func workoutsPage(days: Int?, limit: Int) async throws -> JarvisWorkoutPage {
+        guard (1...500).contains(limit), days.map({ Self.workoutDays.contains($0) }) ?? true else {
+            throw JarvisClientError.invalidRequest
+        }
         var query = [URLQueryItem(name: "limit", value: String(limit))]
         if let days { query.append(URLQueryItem(name: "days", value: String(days))) }
         let response = try await client.performAuthenticatedRequest(
@@ -464,12 +476,13 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
             queryItems: query,
             idempotent: true
         )
+        if response.statusCode == 400 { throw JarvisClientError.httpStatus(400) }
         guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
         let result: WorkoutListEnvelope = try decode(response.body)
         guard result.items.count <= limit, result.items.allSatisfy(\.isValid) else {
             throw JarvisHealthClientError.invalidResponse
         }
-        return result.items
+        return JarvisWorkoutPage(items: result.items, hasMore: result.hasMore)
     }
 
     public func updateWorkout(id: String, edit: JarvisWorkoutEdit) async throws {
@@ -507,7 +520,10 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
     }
 
     private struct WorkoutEnvelope: Decodable { let entry: JarvisWorkoutEntry }
-    private struct WorkoutListEnvelope: Decodable { let items: [JarvisWorkoutEntry] }
+    private struct WorkoutListEnvelope: Decodable {
+        let items: [JarvisWorkoutEntry]
+        let hasMore: Bool?
+    }
 
     public func query(_ query: JarvisHealthQuery) async throws -> JarvisHealthQueryResult {
         let body: Data

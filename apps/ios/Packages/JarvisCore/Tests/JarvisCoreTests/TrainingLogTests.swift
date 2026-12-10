@@ -100,21 +100,46 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertFalse(JarvisWorkoutEdit(minutes: .set(0)).isValid)
     }
 
-    func testSavedWorkoutsSayFromWhenTheListIsCompleteWhenThePageIsFull() throws {
+    func testSavedWorkoutsSayFromWhenTheListIsCompleteWhenTheServerCutsIt() throws {
         func workout(_ index: Int, day: Int) throws -> JarvisWorkoutEntry {
             let json = #"{"id":"w\#(index)","sessionType":"other","muscleGroups":["Core"],"title":null,"startedAt":"2026-03-\#(String(format: "%02d", day))T10:00:00.000Z","durationMinutes":20,"note":null,"vault":"synced"}"#
             return try JSONDecoder().decode(JarvisWorkoutEntry.self, from: Data(json.utf8))
         }
         let since = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-03-01T00:00:00Z"))
-        let two = try [workout(1, day: 5), workout(2, day: 9)]
-        let partial = try JarvisManualWorkoutSource.saved(from: two, since: since, limit: 2)
-        XCTAssertEqual(partial.entries.count, 2)
-        XCTAssertEqual(partial.completeFrom, try XCTUnwrap(two[0].startedAtDate))
-        XCTAssertEqual(partial.entries.first?.session, .strength)
-        XCTAssertEqual(partial.entries.first?.manualDurationMinutes, 20)
+        let before = since.addingTimeInterval(-86_400)
+        let items = try [workout(1, day: 5), workout(2, day: 9)]
+        let oldest = try XCTUnwrap(items[0].startedAtDate)
 
-        let whole = try JarvisManualWorkoutSource.saved(from: two, since: since, limit: 100)
+        let more = try JarvisManualWorkoutSource.saved(
+            from: JarvisWorkoutPage(items: items, hasMore: true), since: since, coverStart: before, limit: 500)
+        XCTAssertEqual(more.entries.count, 2)
+        XCTAssertEqual(more.completeFrom, oldest)
+        XCTAssertEqual(more.entries.first?.session, .strength)
+        XCTAssertEqual(more.entries.first?.manualDurationMinutes, 20)
+
+        let whole = try JarvisManualWorkoutSource.saved(
+            from: JarvisWorkoutPage(items: items, hasMore: false), since: since, coverStart: before, limit: 500)
         XCTAssertNil(whole.completeFrom)
+
+        // An older server (no hasMore) is complete only while its page is not full.
+        XCTAssertNil(try JarvisManualWorkoutSource.saved(
+            from: JarvisWorkoutPage(items: items, hasMore: nil), since: since, coverStart: before, limit: 100).completeFrom)
+        XCTAssertEqual(try JarvisManualWorkoutSource.saved(
+            from: JarvisWorkoutPage(items: items, hasMore: nil), since: since, coverStart: before, limit: 2).completeFrom, oldest)
+
+        // The 30-day fallback reaches back less far than the window, whatever its page holds.
+        let cut = since.addingTimeInterval(20 * 86_400)
+        XCTAssertEqual(try JarvisManualWorkoutSource.saved(
+            from: JarvisWorkoutPage(items: [], hasMore: nil), since: since, coverStart: cut, limit: 100).completeFrom, cut)
+    }
+
+    func testWorkoutWindowAsksForTheSmallestDaysThatCoverIt() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func days(_ back: Double) -> Int { JarvisManualWorkoutSource.days(covering: now.addingTimeInterval(-back * 86_400), now: now) }
+        XCTAssertEqual(days(29.5), 30)
+        XCTAssertEqual(days(30.5), 90)
+        XCTAssertEqual(days(181.9), 182)
+        XCTAssertEqual(days(400), 365)
     }
 
     func testWorkoutDecodesLegacyRowWithoutMuscleGroups() throws {

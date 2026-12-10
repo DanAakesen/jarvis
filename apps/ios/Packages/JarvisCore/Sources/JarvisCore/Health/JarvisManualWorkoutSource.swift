@@ -1,17 +1,22 @@
 import Foundation
 
+/// One page of `GET /health/workouts`.
+public struct JarvisWorkoutPage: Equatable, Sendable {
+    public let items: [JarvisWorkoutEntry]
+    /// nil when the server does not say, as an older one.
+    public let hasMore: Bool?
+}
+
 /// The saved training workouts the server returned for a window, and from when that list is known to be complete.
 public struct JarvisSavedWorkouts: Equatable, Sendable {
     public let entries: [JarvisGymLogEntry]
-    /// nil when the whole window was read. When the server filled its page (the newest 100, with no way to page
-    /// further back), only workouts after this instant are known to be all here.
+    /// nil when the whole window was read. Otherwise only workouts after this instant are known to be all here: the
+    /// server could not or did not return anything older.
     public let completeFrom: Date?
 }
 
 /// Includes workouts saved by Jarvis in Home and Health. This adapter performs no writes.
 public struct JarvisManualWorkoutSource: JarvisGymLogStore {
-    /// What one `GET /health/workouts` page holds at most.
-    static let pageLimit = 100
     private let client: JarvisHealthClient
 
     public init(client: JarvisHealthClient) { self.client = client }
@@ -20,14 +25,33 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
         try await saved(since: since).entries
     }
 
-    /// The newest saved workouts on or after `since`. The route has no cursor and its `days` filter stops at 30, so a
-    /// longer window is read without `days` and the result says when the page was full.
-    public func saved(since: Date) async throws -> JarvisSavedWorkouts {
-        try Self.saved(from: try await client.recentWorkouts(limit: Self.pageLimit), since: since)
+    /// The saved workouts on or after `since`. A window longer than 30 days asks for the smallest `days` the route
+    /// offers that covers it, up to 500 rows. A server without those (it answers 400) is asked for 30 days and 100 rows
+    /// instead, and the result then says it is complete only from that cut.
+    public func saved(since: Date, now: Date = Date()) async throws -> JarvisSavedWorkouts {
+        let days = Self.days(covering: since, now: now)
+        if days <= 30 {
+            return try Self.saved(from: try await client.workoutsPage(days: 30, limit: 100), since: since,
+                                  coverStart: now.addingTimeInterval(-30 * 86_400), limit: 100)
+        }
+        do {
+            return try Self.saved(from: try await client.workoutsPage(days: days, limit: 500), since: since,
+                                  coverStart: now.addingTimeInterval(-Double(days) * 86_400), limit: 500)
+        } catch JarvisClientError.httpStatus(400) {
+            return try Self.saved(from: try await client.workoutsPage(days: 30, limit: 100), since: since,
+                                  coverStart: now.addingTimeInterval(-30 * 86_400), limit: 100)
+        }
     }
 
-    static func saved(from workouts: [JarvisWorkoutEntry], since: Date, limit: Int = pageLimit) throws -> JarvisSavedWorkouts {
-        let all = try workouts.map { entry -> JarvisGymLogEntry in
+    /// The smallest `days` the route offers that reaches back to `since`.
+    static func days(covering since: Date, now: Date) -> Int {
+        let wanted = now.timeIntervalSince(since) / 86_400
+        return JarvisHealthClient.workoutDays.first { Double($0) >= wanted } ?? JarvisHealthClient.workoutDays.last ?? 30
+    }
+
+    /// `coverStart` is how far back the request reached; `limit` the rows it asked for.
+    static func saved(from page: JarvisWorkoutPage, since: Date, coverStart: Date, limit: Int) throws -> JarvisSavedWorkouts {
+        let all = try page.items.map { entry -> JarvisGymLogEntry in
             guard let date = entry.startedAtDate else { throw JarvisHealthClientError.invalidResponse }
             return JarvisGymLogEntry(
                 performedAt: date, session: .derived(muscleGroups: entry.muscleGroups, sessionType: entry.sessionType),
@@ -35,9 +59,14 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
                 manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes
             )
         }
+        // A server that does not say `hasMore` has a full page when it returned as many rows as asked for.
+        let truncated = page.hasMore ?? (all.count >= limit)
         let oldest = all.map(\.performedAt).min()
-        let completeFrom = all.count >= limit ? oldest.flatMap { $0 > since ? $0 : nil } : nil
-        return JarvisSavedWorkouts(entries: all.filter { $0.performedAt >= since }, completeFrom: completeFrom)
+        let cuts = [
+            coverStart > since ? coverStart : nil,
+            truncated ? oldest.flatMap { $0 > since ? $0 : nil } : nil,
+        ].compactMap { $0 }
+        return JarvisSavedWorkouts(entries: all.filter { $0.performedAt >= since }, completeFrom: cuts.max())
     }
 }
 

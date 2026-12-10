@@ -411,7 +411,7 @@ struct JarvisHealthTrainingTab: View {
         let list = filtered
         return JarvisPanel(title: "Sessions", subtitle: "\(windowSessions.count) in \(weekCount) weeks") {
             if let from = snapshot.savedWorkoutsFrom {
-                JarvisHealthNote(text: "Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)). Older ones are listed without them.")
+                JarvisHealthNote(text: "Not all older saved workouts are shown. Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)) only.")
                     .accessibilityIdentifier("health.sessions.coverage")
             }
             ScrollView(.horizontal, showsIndicators: false) {

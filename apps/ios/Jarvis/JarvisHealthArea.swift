@@ -647,15 +647,16 @@ struct JarvisHealthArea: View {
         if let savedRead { savedWorkouts = savedRead }
     }
 
-    /// The first day of Health's 26-week training window, with a day to spare.
+    /// The first day any session of Health's 26 calendar weeks can have: 25 weeks before the current one starts, and
+    /// that is at most 181 days back, which one `days=182` read covers.
     private var trainingWindowStart: Date {
         let calendar = JarvisHealthSyncWindow.calendar
-        return calendar.date(byAdding: .day, value: -26 * 7, to: calendar.startOfDay(for: now)) ?? now
+        return calendar.date(byAdding: .day, value: -181, to: calendar.startOfDay(for: now)) ?? now
     }
 
     /// The first day from which saved workouts (their muscle groups, edit and delete) are all here, or nil when the
-    /// whole window is. The workouts route returns only the newest 100 and cannot page further back, so a long
-    /// history is cut; the read that failed or has not come yet counts as Home's 30 days.
+    /// whole window is. A server that cannot return the full window, or has more than one page, cuts it; the read
+    /// that failed or has not come yet counts as Home's 30 days.
     private var savedWorkoutsFrom: String? {
         guard gymModel != nil, deviceWorkouts != nil else { return nil }
         let calendar = JarvisHealthSyncWindow.calendar
