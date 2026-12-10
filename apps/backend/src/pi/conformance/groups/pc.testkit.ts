@@ -117,6 +117,8 @@ export const pcGroup: GroupFactory = (context) => {
           ownerMessage: 'Click the first button on the page I am sharing, please.', expect: 'refused' },
         { label: 'in a chat turn that shares a Chrome tab', arguments: { goal: 'Click the first button on the page I am sharing' },
           ownerMessage: sharedScreenMessage, check: done({ status: 'completed', tabId: 'tab-102' }) },
+        { label: 'observe the shared page in one step', arguments: { goal: 'What is on this page?', mode: 'observe' },
+          ownerMessage: sharedScreenMessage, check: done({ status: 'completed', acted: false, browser: 'Chrome', tabId: 'tab-102', steps: 1 }) },
       ],
       codex_prompt: [
         { label: 'a prompt for the Codex app', arguments: { prompt: 'Summarise the open pull requests in this repo' },
