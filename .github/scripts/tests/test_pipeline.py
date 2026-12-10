@@ -71,8 +71,15 @@ class QualificationTests(unittest.TestCase):
         skill = "agents/pi/skills/jarvis-brain/SKILL.md"
         self.assertEqual(deploy_parts(skill), {"backend"})
         self.assertTrue(selection([skill])["backend"])
-        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md"):
+        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md",
+                      "agents/pi/voice-instructions.md"):
             self.assertEqual(deploy_parts(other), set())
+            selected = selection([other])
+            self.assertEqual({c for c, on in selected.items() if on}, {"backend", "python"}, other)
+
+    def test_shared_agent_contracts_feed_both_backend_and_agent_deploys(self):
+        for path in ("agents/jarvis/identity-contract.json", "agents/jarvis/presence-instructions.json"):
+            self.assertEqual(deploy_parts(path), {"backend", "agent"}, path)
 
     def test_paths_outside_production_feed_no_part(self):
         for path in ("apps/ios/Jarvis/App.swift", "apps/windows/src/main.ts", ".agents/skills/jarvis-design/SKILL.md",
@@ -551,6 +558,7 @@ class DeployTriggerTests(unittest.TestCase):
                      ".github/scripts/ios_design_guard.py", ".github/scripts/plan_status.py"):
             self.assertFalse(self.triggers(path), path)
         for path in ("docs/features.md", "agents/pi/instructions.md", "agents/pi/skills/jarvis-brain/SKILL.md",
+                     "agents/pi/skills/jarvis-watches/SKILL.md",
                      "infra/main.bicep", "apps/web/src/main.tsx", ".github/workflows/deploy.yml"):
             self.assertTrue(self.triggers(path), path)
 

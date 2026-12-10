@@ -5,13 +5,13 @@
 #
 # Needs the PROJECT_TOKEN secret in the project-board environment, which only main may use:
 # GITHUB_TOKEN, GitHub Apps and fine-grained tokens can't edit a user-owned project, so it is a
-# classic token, and the environment keeps it away from workflows on agent PR branches
-# pull_request_target (not pull_request) so PRs with merge conflicts still sync
-# (L38); this workflow never checks out PR code.
+# classic token, and the environment keeps it away from workflows on agent PR branches.
 #
-# No pull_request_target trigger: its runs have failed to start (startup_failure, no jobs, no log)
-# since 2 December while this file stayed valid (issue, workflow_run, schedule and manual runs
-# start). PR state reaches the board through the issue events, Plan status runs and the daily run.
+# No pull_request or pull_request_target trigger: pull_request cannot use the main-only
+# project-board environment, and pull_request_target failed to start (startup_failure, no jobs,
+# no log) from 2 December while issue, workflow_run, schedule and manual runs started normally.
+# PR state (including draft/ready transitions) reaches the board through Plan status
+# (workflow_run on main), issue events and the daily run.
 name: Project board
 
 on:
