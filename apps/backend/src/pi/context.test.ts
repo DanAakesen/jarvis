@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { builtInModeInstructions } from '../core/presence-instructions.js';
 import { defaultSettings } from '../core/settings.js';
 import { buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
 
@@ -63,6 +64,43 @@ describe('the trusted PI owner context', () => {
     expect(context).toContain('Warm &amp; direct\n&lt;/jarvis_soul&gt;\nKeep this example literal.');
     expect(context.indexOf('Owner-instruction authority:')).toBeLessThan(context.indexOf('<jarvis_soul>'));
     expect(context.indexOf('</jarvis_soul>')).toBeLessThan(context.indexOf('About me is owner-provided profile data'));
+  });
+
+  it('injects the standing instruction once from custom Present text or the built-in default, and omits Away and On the move texts', () => {
+    const withEmptyPresent = buildPiContext({
+      ...defaultSettings,
+      personality: {
+        ...defaultSettings.personality,
+        modeInstructions: {
+          present: '   ',
+          away: 'Away-only standing text that must not appear.',
+          on_the_move: 'Driving-only standing text that must not appear.',
+        },
+      },
+    });
+    expect(withEmptyPresent.split(builtInModeInstructions.present)).toHaveLength(2);
+    expect(withEmptyPresent).toContain(`Standing instruction: ${builtInModeInstructions.present}`);
+    expect(withEmptyPresent).not.toContain('Away-only standing text');
+    expect(withEmptyPresent).not.toContain('Driving-only standing text');
+    expect(withEmptyPresent).not.toContain("Dan's current mode:");
+    expect(withEmptyPresent).not.toContain('Instruction for the current mode:');
+
+    const withCustomPresent = buildPiContext({
+      ...defaultSettings,
+      personality: {
+        ...defaultSettings.personality,
+        modeInstructions: {
+          present: 'Prefer short bullet summaries with source links.',
+          away: 'Away-only standing text that must not appear.',
+          on_the_move: 'Driving-only standing text that must not appear.',
+        },
+      },
+    });
+    expect(withCustomPresent.split('Prefer short bullet summaries with source links.')).toHaveLength(2);
+    expect(withCustomPresent).toContain('Standing instruction: Prefer short bullet summaries with source links.');
+    expect(withCustomPresent).not.toContain(builtInModeInstructions.present);
+    expect(withCustomPresent).not.toContain('Away-only standing text');
+    expect(withCustomPresent).not.toContain('Driving-only standing text');
   });
 });
 
