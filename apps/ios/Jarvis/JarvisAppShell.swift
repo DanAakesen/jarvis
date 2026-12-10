@@ -67,7 +67,18 @@ private struct JarvisShellModelKey: EnvironmentKey {
     static let defaultValue: JarvisShellModel? = nil
 }
 
+private struct JarvisFloatingBarOpaqueKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    /// A page whose rows scroll under its floating bar and search field sets this so the surface is solid and
+    /// nothing behind it can be read. The default keeps the card's blurred surface.
+    var jarvisFloatingBarOpaque: Bool {
+        get { self[JarvisFloatingBarOpaqueKey.self] }
+        set { self[JarvisFloatingBarOpaqueKey.self] = newValue }
+    }
+
     var jarvisSearchPlacement: JarvisSearchPlacement {
         get { self[JarvisSearchPlacementKey.self] }
         set { self[JarvisSearchPlacementKey.self] = newValue }
@@ -540,12 +551,13 @@ struct JarvisFloatingBar<Content: View>: View {
 struct JarvisFloatingBarChrome: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.jarvisFloatingBarOpaque) private var isOpaque
 
     var body: some View {
         let palette = design.palette
         Capsule()
-            .fill(.ultraThinMaterial)
-            .overlay { Capsule().fill(palette.surfaceRaised.opacity(0.84)) }
+            .fill(isOpaque ? AnyShapeStyle(palette.surfaceRaised) : AnyShapeStyle(.ultraThinMaterial))
+            .overlay { Capsule().fill(palette.surfaceRaised.opacity(isOpaque ? 0 : 0.84)) }
             .overlay { Capsule().strokeBorder(palette.lineStrong, lineWidth: 1) }
             .shadow(color: .black.opacity(colorScheme == .dark ? 0.75 : 0.18), radius: 14, y: 14)
     }
@@ -648,6 +660,9 @@ struct JarvisSearchBar: View {
     @Binding var text: String
     var placeholder = "Search everything"
     var focusesOnAppear = true
+    /// A short count beside the field ("71 matches"). It sits in the row, left of the clear button, and truncates
+    /// before it can reach it; the field keeps a minimum width.
+    var trailingLabel: String?
     let onClose: () -> Void
     @FocusState private var isFocused: Bool
     @Environment(\.jarvisDesign) private var design
@@ -668,7 +683,16 @@ struct JarvisSearchBar: View {
                     .autocorrectionDisabled()
                     .submitLabel(.search)
                     .focused($isFocused)
+                    .frame(minWidth: trailingLabel == nil ? 0 : 72)
                     .accessibilityIdentifier("search.field")
+                if let trailingLabel, !text.isEmpty {
+                    Text(trailingLabel)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkFaint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityIdentifier("search.count")
+                }
                 if !text.isEmpty {
                     Button { text = "" } label: {
                         Image(systemName: "xmark")
