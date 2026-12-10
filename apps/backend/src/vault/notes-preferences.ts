@@ -31,7 +31,13 @@ const batch = z.strictObject({
   operations: z.array(operation).min(1).max(500),
 });
 export type NotesPreferenceBatch = z.infer<typeof batch>;
-export type VaultPreferenceChange = Extract<z.infer<typeof operation>, { op: 'renameNote' | 'removeNote' | 'replaceTask' | 'unpinTask' }>;
+export type VaultPreferenceChange =
+  | Extract<z.infer<typeof operation>, { op: 'renameNote' | 'removeNote' | 'replaceTask' | 'unpinTask' }>
+  | FolderPreferenceChange;
+/** Server-only: a folder rename or delete moves or removes many notes at once. It is not part of the client-facing batch. */
+export type FolderPreferenceChange =
+  | { readonly op: 'renameNotes'; readonly moves: readonly { readonly from: string; readonly to: string }[] }
+  | { readonly op: 'removeNotes'; readonly paths: readonly string[] };
 export interface NotesPreferences {
   pinnedNotePaths: string[];
   pinnedTaskIds: string[];
@@ -86,9 +92,18 @@ export function applyNotesPreferences(state: StoredNotesPreferences, change: Not
   state.cursors[change.clientId] = change.sequence;
   return true;
 }
-export function applyPreferenceOperations(state: StoredNotesPreferences, operations: NotesPreferenceBatch['operations']): void {
+export function applyPreferenceOperations(
+  state: StoredNotesPreferences,
+  operations: readonly (NotesPreferenceBatch['operations'][number] | FolderPreferenceChange)[],
+): void {
   for (const op of operations) {
     switch (op.op) {
+      case 'renameNotes':
+        applyPreferenceOperations(state, op.moves.map(({ from, to }) => ({ op: 'renameNote' as const, from, to })));
+        break;
+      case 'removeNotes':
+        applyPreferenceOperations(state, op.paths.map(path => ({ op: 'removeNote' as const, path })));
+        break;
       case 'initialize': {
         for (const path of op.pinnedNotePaths) if (!state.unpinnedNotes.includes(path)) remember(state.pinnedNotePaths, path);
         for (const id of op.pinnedTaskIds) {

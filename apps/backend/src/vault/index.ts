@@ -47,6 +47,8 @@ import {
   VaultWriteConflictError,
   createGitHubVaultClient,
   type VaultFile,
+  type VaultTreeEntry,
+  type VaultTreeRewrite,
 } from './github-client.js';
 import {
   readVaultTasks, filterVaultTasks, inScope as inTaskScope, TodoDiscoveryError, type VaultTaskState,
@@ -59,6 +61,7 @@ import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
+import { FolderChangeError, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
 const skippedFolders = new Set(['.git', '.obsidian', '.github', '.codex', '.vscode']);
@@ -100,6 +103,13 @@ const piTaskEditSchema = {
   ...taskEditSchema,
   properties: { ...taskEditSchema.properties, ownerMessageId: ownerMessageIdProperty },
 };
+
+/** A vault folder was renamed or deleted; stored folder metadata follows it. */
+export type VaultFolderChange =
+  | { readonly op: 'rename'; readonly from: string; readonly to: string }
+  | { readonly op: 'remove'; readonly path: string };
+
+const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
 
 export interface VaultLogFields {
   readonly outcome: 'ok' | 'error' | 'refused';
@@ -1000,6 +1010,7 @@ export function createVaultModule(options: {
   readonly memoryStore: Pick<MemoryStore, 'getSourceMessage'>;
   readonly apiMemoryStore?: MemoryStore;
   readonly onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
+  readonly onFolderChange?: (change: VaultFolderChange) => Promise<void>;
   readonly onTaskWrite?: () => void;
   readonly onIndexChange?: (change: VaultIndexChange) => Promise<void>;
   readonly embedder?: MemoryEmbedder;
@@ -1031,6 +1042,7 @@ export function createVaultModule(options: {
   let lastIndexOutcome: VaultIndexOutcome = { outcome: 'pending', at: null };
   let directoryTree: VaultDirectoryTree | undefined;
   const pendingVaultDeletions = new Set<string>();
+  let folderChangeActive = false;
   let graphCache: { readonly key: string; readonly value: Promise<KnowledgeGraph> } | undefined;
 
   async function memorySettings() {
@@ -1847,6 +1859,27 @@ export function createVaultModule(options: {
     }
     log('vault.write', { outcome: 'ok', folder: loggedFolder(path) });
     return commit;
+  }
+
+  /** Runs after a folder commit succeeded: every step is auxiliary, so a failure is logged and never invites repeating the commit. */
+  async function followFolderChange(
+    notePaths: readonly string[],
+    preferences: VaultPreferenceChange | undefined,
+    folder: VaultFolderChange,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      if (preferences) await reconcilePreferences(preferences);
+      for (let attempt = 0; options.onFolderChange && attempt < 2; attempt += 1) {
+        try { await options.onFolderChange(folder); break; }
+        catch { if (attempt === 1) log('vault.write', { outcome: 'error', folder: 'notes-folder-order' }); }
+      }
+      try { await options.indexStore.deleteFiles([...notePaths], signal); }
+      catch { log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 }); }
+    } finally {
+      graphCache = undefined;
+      indexAfterNoteWrite();
+    }
   }
 
   const taskWriter = createTaskWriter({
@@ -2725,6 +2758,132 @@ export function createVaultModule(options: {
           if (error instanceof VaultWriteConflictError) return reply.code(409).send({ error: 'This folder already exists' });
           return reply.code(503).send({ error: 'Vault folder could not be created' });
         }
+      });
+
+      const folderChangeResponse = {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          commit: { type: 'string', pattern: '^[\\da-f]{40}$' },
+          noteCount: { type: 'integer', minimum: 0 },
+          fileCount: { type: 'integer', minimum: 1 },
+        },
+        required: ['path', 'commit', 'noteCount', 'fileCount'],
+        additionalProperties: false,
+      };
+      const folderChangeErrors = { 400: apiError, 403: apiError, 404: apiError, 409: apiError, 422: apiError, 503: apiError };
+      const folderPathProperty = { type: 'string', minLength: 1, maxLength: maxPathLength - 9 };
+      const noteCountProperty = { type: 'integer', minimum: 0, maximum: maxMarkdownFiles };
+
+      /** The exact, visible folder path the notes tree shows; the root, a hidden folder and a top-level scope folder are refused. */
+      function validateChangeableFolder(value: string, isSource: boolean): string {
+        const path = validateDirectoryPath(value);
+        if (!path || path !== value || path.length > maxPathLength - 9 || !path.split('/').every(visibleDirectorySegment)) {
+          throw new ToolRefusal('Use the exact path of a visible folder inside the vault.');
+        }
+        if (isSource && folderNames.has(path)) throw new ToolRefusal('A top-level scope folder cannot be changed here.');
+        return path;
+      }
+
+      /** Runs one folder rename or delete: one commit through the Git tree, then the metadata that points into the folder follows. */
+      async function changeFolder(
+        reply: import('fastify').FastifyReply,
+        path: string,
+        plan: (entries: readonly VaultTreeEntry[]) => VaultTreeRewrite<FolderChangeResult>,
+        message: string,
+        after: (result: FolderChangeResult, signal: AbortSignal) => Promise<void>,
+        resultPath: string,
+      ) {
+        if (folderChangeActive || pendingVaultDeletions.size > 0) {
+          return reply.code(409).send({ error: 'Another change to the vault is in progress. Refresh before retrying.' });
+        }
+        folderChangeActive = true;
+        const folder = loggedFolder(`${path}/x`);
+        try {
+          const { commit, result: changed } = await options.client.rewriteTree(plan, message, AbortSignal.timeout(30_000));
+          await after(changed, AbortSignal.timeout(30_000));
+          log('vault.write', { outcome: 'ok', folder });
+          return { path: resultPath, commit, noteCount: changed.noteCount, fileCount: changed.fileCount };
+        } catch (error) {
+          log('vault.write', { outcome: error instanceof FolderChangeError ? 'refused' : 'error', folder });
+          if (error instanceof FolderChangeError) return reply.code(error.status).send({ error: error.message });
+          if (error instanceof VaultWriteConflictError) {
+            return reply.code(409).send({ error: 'The folder changed while it was being updated. Refresh before retrying.' });
+          }
+          return reply.code(503).send({ error: 'The folder change could not be verified. Refresh before retrying.' });
+        } finally {
+          folderChangeActive = false;
+        }
+      }
+
+      app.patch<{ Body: { path: string; destination: string; noteCount: number } }>('/notes/folders', {
+        bodyLimit: 2048,
+        schema: {
+          body: {
+            type: 'object',
+            properties: { path: folderPathProperty, destination: folderPathProperty, noteCount: noteCountProperty },
+            required: ['path', 'destination', 'noteCount'],
+            additionalProperties: false,
+          },
+          response: { 200: folderChangeResponse, ...folderChangeErrors },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        let from: string;
+        let to: string;
+        try {
+          from = validateChangeableFolder(request.body.path, true);
+          to = validateChangeableFolder(request.body.destination, false);
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
+          throw error;
+        }
+        return changeFolder(
+          reply, from,
+          (entries) => planFolderRename(entries, from, to, request.body.noteCount, folderRules),
+          'jarvis: rename folder\n\nCo-authored-by: Jarvis',
+          async (result, signal) => {
+            const notes = new Set(result.notePaths);
+            await followFolderChange(
+              result.notePaths,
+              { op: 'renameNotes', moves: result.moves.filter((move) => notes.has(move.from)) },
+              { op: 'rename', from, to },
+              signal,
+            );
+          },
+          to,
+        );
+      });
+
+      app.delete<{ Body: { path: string; noteCount: number } }>('/notes/folders', {
+        bodyLimit: 2048,
+        schema: {
+          body: {
+            type: 'object',
+            properties: { path: folderPathProperty, noteCount: noteCountProperty },
+            required: ['path', 'noteCount'],
+            additionalProperties: false,
+          },
+          response: { 200: folderChangeResponse, ...folderChangeErrors },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        let path: string;
+        try {
+          path = validateChangeableFolder(request.body.path, true);
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
+          throw error;
+        }
+        return changeFolder(
+          reply, path,
+          (entries) => planFolderDelete(entries, path, request.body.noteCount, folderRules),
+          'jarvis: delete folder\n\nCo-authored-by: Jarvis',
+          (result, signal) => followFolderChange(
+            result.notePaths, { op: 'removeNotes', paths: result.notePaths }, { op: 'remove', path }, signal,
+          ),
+          path,
+        );
       });
 
       app.get<{ Querystring: { q?: string; state?: VaultTaskState } }>('/vault/tasks', {
