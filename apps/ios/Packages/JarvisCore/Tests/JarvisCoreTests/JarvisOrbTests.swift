@@ -91,6 +91,30 @@ final class JarvisOrbTests: XCTestCase {
         XCTAssertEqual(reduced.time, JarvisFilamentOrbAnimator.stillTime)
     }
 
+    func testFilamentOrbListeningPhaseNeverJumpsWhenTheLevelMoves() {
+        var animator = JarvisFilamentOrbAnimator()
+        var phase = run(&animator, .init(state: .listening, audioLevel: 0), seconds: 1).listenPhase
+        let start = phase
+        for step in 0..<240 {
+            let frame = animator.advance(by: 1.0 / 60, .init(state: .listening, audioLevel: step % 20 < 10 ? 1 : 0))
+            XCTAssertGreaterThan(frame.listenPhase, phase)
+            // Each step adds at most one frame of the fastest speed; total time times the level cannot show up.
+            XCTAssertLessThanOrEqual(frame.listenPhase - phase, (2.2 + 2.5) / 60 + 1e-9)
+            phase = frame.listenPhase
+        }
+        XCTAssertGreaterThan(phase - start, 2.2 * 4)
+        XCTAssertLessThan(phase - start, 4.7 * 4)
+
+        // At a steady level the phase runs at 2.2 + 2.5 × level per second, as before the fix.
+        var steady = JarvisFilamentOrbAnimator()
+        let settled = run(&steady, .init(state: .listening, audioLevel: 0.5), seconds: 3)
+        let next = steady.advance(by: 1.0 / 60, .init(state: .listening, audioLevel: 0.5))
+        XCTAssertEqual(next.listenPhase - settled.listenPhase, (2.2 + 2.5 * 0.5) / 60, accuracy: 1e-4)
+        XCTAssertEqual(JarvisFilamentOrbAnimator.still(.init(state: .listening)).listenPhase,
+                       JarvisFilamentOrbAnimator.stillTime * (2.2 + 2.5 * JarvisFilamentOrbAnimator.stillLevel),
+                       accuracy: 1e-9)
+    }
+
     func testFilamentOrbMuteOnlyStopsFollowingTheMicrophone() {
         var animator = JarvisFilamentOrbAnimator()
         let muted = run(&animator, .init(state: .listening, audioLevel: 1, isMicMuted: true), seconds: 1)

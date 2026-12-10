@@ -183,7 +183,12 @@ struct WatchLiftCaptureView: View {
 struct WatchLogLiftShortcut: View {
     var body: some View {
         NavigationLink(value: WatchRoute.logLift) {
-            Label("Log lift", systemImage: "plus").frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-        }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityIdentifier("watch.logLift")
+            WatchRow {
+                HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
+                    JarvisIcon(.plus).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
+                    Text("Log lift").watchType(.rowTitle).foregroundStyle(WatchColor.ink)
+                }
+            }
+        }.buttonStyle(.plain).accessibilityIdentifier("watch.logLift")
     }
 }

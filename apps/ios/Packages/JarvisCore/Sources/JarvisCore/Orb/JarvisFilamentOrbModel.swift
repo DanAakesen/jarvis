@@ -181,6 +181,10 @@ public struct JarvisFilamentOrbFrame: Equatable, Sendable {
     public var time: Double
     /// Integrated turning (`T`): the body turns at `shape.spin`, so a change of speed never jumps.
     public var turn: Double
+    /// Integrated phase of the streaks' brightness wave while listening. Its speed follows the voice level, so it
+    /// is summed from each step (`phase += dt × speed(level)`) rather than computed from the total time, which made
+    /// the wave jump whenever the level moved (#2358).
+    public var listenPhase: Double
     /// True when the frame is a still picture (Reduce Motion or `motionScale` 0).
     public var isStill: Bool
 }
@@ -221,13 +225,17 @@ public struct JarvisFilamentOrbAnimator: Sendable {
         return max(0.04, min(1, v * 0.9 + 0.3))
     }
 
+    /// The speed of the listening wave's phase: 2.2 rad/s, up to 4.7 rad/s at full voice level.
+    static func listenPhaseSpeed(level: Double) -> Double { 2.2 + level * 2.5 }
+
     /// The still picture of a state: what Reduce Motion, `motionScale` 0 and small places show.
     public static func still(_ input: JarvisFilamentOrbInput) -> JarvisFilamentOrbFrame {
         let mutes = input.isMicMuted && input.state == .listening
+        let level = input.state.followsVoice && !mutes ? stillLevel : 0
         return JarvisFilamentOrbFrame(
             shape: .target(for: input.state), weights: .target(for: input.state),
-            level: input.state.followsVoice && !mutes ? stillLevel : 0,
-            time: stillTime, turn: stillTime, isStill: true
+            level: level,
+            time: stillTime, turn: stillTime, listenPhase: stillTime * listenPhaseSpeed(level: level), isStill: true
         )
     }
 
@@ -244,7 +252,8 @@ public struct JarvisFilamentOrbAnimator: Sendable {
         // The first frame shows the state at once, as `orb2.js` does when it mounts.
         let previous = current ?? JarvisFilamentOrbFrame(
             shape: .target(for: input.state), weights: .target(for: input.state),
-            level: 0, time: Self.stillTime, turn: Self.stillTime, isStill: false
+            level: 0, time: Self.stillTime, turn: Self.stillTime,
+            listenPhase: Self.stillTime * Self.listenPhaseSpeed(level: 0), isStill: false
         )
         let real = current == nil ? 1.0 / 60 : min(Self.maximumStep, max(0, delta.isFinite ? delta : 0))
         // As `bundle.css` does: a transition's duration is multiplied by `motionScale` (the blend takes `scale` times
@@ -264,8 +273,9 @@ public struct JarvisFilamentOrbAnimator: Sendable {
         }
         var level = Self.follow(previous.level, target, step: clock, rise: Self.levelRise, fall: Self.levelFall)
         if input.isMicMuted && input.state == .listening { level = 0 }
+        let listenPhase = previous.listenPhase + clock * Self.listenPhaseSpeed(level: level)
         let frame = JarvisFilamentOrbFrame(shape: shape, weights: weights, level: level, time: time, turn: turn,
-                                           isStill: false)
+                                           listenPhase: listenPhase, isStill: false)
         current = frame
         return frame
     }

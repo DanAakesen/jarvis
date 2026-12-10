@@ -8,6 +8,9 @@ import WatchKit
 struct JarvisWatchApp: App {
     @WKApplicationDelegateAdaptor(WatchAppDelegate.self) private var delegate
     @StateObject private var model = WatchModel()
+
+    init() { WatchFonts.register() }
+
     var body: some Scene {
         WindowGroup {
             WatchRoot().environmentObject(model).environmentObject(model.connection)
@@ -17,7 +20,7 @@ struct JarvisWatchApp: App {
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, nutrition, logLift
+    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, nutrition, logLift
     #if DEBUG
     case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, project, factoryNewTask, newLift
     #endif
@@ -34,6 +37,7 @@ struct WatchRoot: View {
         guard arguments.contains("--watch-fixture") else { return }
         var path: [WatchRoute] = []
         if arguments.contains("--watch-screen=chat") { path = [.chat] }
+        if arguments.contains("--watch-screen=start-chat") { path = [.startChat] }
         if arguments.contains("--watch-screen=actions") { path = [.menu] }
         if arguments.contains("--watch-screen=health") { path = [.health] }
         if arguments.contains("--watch-screen=tasks") { path = [.tasks] }
@@ -60,11 +64,17 @@ struct WatchRoot: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            WatchDashboardView(voiceActive: model.voiceID != nil)
-                .navigationTitle("Jarvis")
+            WatchHomeView(voiceActive: model.voiceID != nil)
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
                 case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
+                case .startChat:
+                    WatchStartChatView(
+                        talk: { path = [.chat]; Task { await model.startVoice() } },
+                        dictate: { path = [.chat]; pendingDictation = true },
+                        write: { path = [.chat] }
+                    )
+                    .watchCaptureReady("start-chat")
                 case .menu:
                     menu.watchCaptureReady("actions")
                 case .health:
