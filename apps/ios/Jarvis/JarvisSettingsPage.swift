@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Builds the in-place rows for one saved setting from its dotted path. Every row reads `pending ?? saved` and
 /// writes through the save model, so nothing is sent for an unchanged value and a typed value is never lost.
+@MainActor
 struct JarvisSettingsFields {
     let model: JarvisSettingsSaveModel
     var language: JarvisAppLanguage = .default
