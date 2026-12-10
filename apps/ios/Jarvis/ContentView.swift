@@ -39,6 +39,7 @@ struct ContentView: View {
     private let activityScreenshotState: String?
     private let sessionEpoch: Int
     private let openedURL: JarvisOpenedURL?
+    private let openedNotification: JarvisOpenedNotification?
     @State private var appliedSessionEpoch: Int
 
     private var language: JarvisAppLanguage {
@@ -50,10 +51,12 @@ struct ContentView: View {
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
         onColdStartData: (@MainActor () -> Void)? = nil,
-        openedURL: JarvisOpenedURL? = nil
+        openedURL: JarvisOpenedURL? = nil,
+        openedNotification: JarvisOpenedNotification? = nil
     ) {
         self.sessionEpoch = sessionEpoch
         self.openedURL = openedURL
+        self.openedNotification = openedNotification
         self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
         let arguments = ProcessInfo.processInfo.arguments
@@ -205,23 +208,18 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
-        .onAppear {
-            openProactiveNotificationIfNeeded()
-            openReplyNotificationIfNeeded()
-        }
         .task {
             guard let onColdStartData else { return }
             if !fixtureMode { await todayModel.refresh(force: true) }
             await onColdStartData()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
-            openProactiveNotificationIfNeeded()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
-            openReplyNotificationIfNeeded()
-        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
+        }
+        .onChange(of: openedNotification) { _, opened in
+            // The gate passes a tapped notification on only once the app is unlocked, and only once.
+            guard let target = opened?.target else { return }
+            openNotification(target)
         }
         .onChange(of: openedURL) { _, opened in
             // The gate passes a widget, control or activity link on only once the app is unlocked.
@@ -284,8 +282,6 @@ struct ContentView: View {
                         await voiceModel.end(returnToChat: false)
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
-                        openProactiveNotificationIfNeeded()
-                        openReplyNotificationIfNeeded()
                         if navigation.currentDestination == .voice {
                             workspaceRuntime.beginVoiceVisuals()
                             await voiceModel.start()
@@ -609,46 +605,41 @@ struct ContentView: View {
         )
     }
 
-    private func openProactiveNotificationIfNeeded() {
-        guard let id = UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey),
-              UUID(uuidString: id) != nil, openingProactiveItemID == nil else { return }
+    private func openNotification(_ notification: JarvisNotificationTarget) {
+        switch notification {
+        case .proactive(let itemID):
+            openProactiveNotification(itemID: itemID)
+        case .reply(let replyTarget):
+            openingProactiveItemID = nil
+            openingReplyTarget = replyTarget
+            replyOpenRevision += 1
+            navigate(to: .chat)
+        }
+    }
+
+    /// Runs once per released tap. A newer tap that arrives while this one loads supersedes it.
+    private func openProactiveNotification(itemID id: String) {
         openingProactiveItemID = id
         proactiveOpenError = nil
         let epoch = sessionEpoch
         Task { @MainActor in
-            defer {
-                openingProactiveItemID = nil
-                // A different notification may have arrived while this one loaded.
-                if let pending = UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey),
-                   pending != id { openProactiveNotificationIfNeeded() }
-            }
             do {
                 guard let proactiveClient else { throw JarvisInsightsError.invalidRequest }
                 try await proactiveClient.openConversation(id: id)
-                guard !Task.isCancelled, epoch == appliedSessionEpoch else { return }
-                if UserDefaults.standard.string(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) == id {
-                    UserDefaults.standard.removeObject(forKey: JarvisApprovalNotificationCoordinator.pendingProactiveItemKey)
-                }
+                guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
+                openingProactiveItemID = nil
                 proactiveOpenError = nil
                 navigate(to: .chat)
             } catch {
-                guard !Task.isCancelled, epoch == appliedSessionEpoch else { return }
+                guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
+                openingProactiveItemID = nil
                 navigate(to: .chat)
                 proactiveOpenError = "Chat is open, but Jarvis has not loaded this notification's context. Open the notification again to retry."
             }
         }
     }
 
-    private func openReplyNotificationIfNeeded() {
-        guard let target = JarvisReplyNotificationTarget.pending() else { return }
-        openingReplyTarget = target
-        replyOpenRevision += 1
-        navigate(to: .chat)
-    }
-
     private func replyTargetOpened() {
-        guard let target = openingReplyTarget else { return }
-        target.clear()
         openingReplyTarget = nil
     }
 

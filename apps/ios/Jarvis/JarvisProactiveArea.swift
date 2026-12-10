@@ -53,11 +53,6 @@ struct JarvisProactiveArea: View {
     @State private var runsFailure: JarvisInsightsFailure?
     @State private var showAllRuns = false
 
-    @AppStorage(JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) private var pendingNotificationID = ""
-    @State private var notificationItem: JarvisProactiveItem?
-    @State private var notificationFailure: JarvisInsightsFailure?
-    @State private var notificationRetryID = ""
-
     @State private var expandedID: String?
     @State private var busyIDs: Set<String> = []
     @State private var addedTaskIDs: Set<String> = []
@@ -95,11 +90,7 @@ struct JarvisProactiveArea: View {
     }
 
     private var mergedItems: [JarvisProactiveItem] {
-        let base = JarvisProactiveLogic.merge(open: openItems, all: allItems)
-        guard let notificationItem, !base.contains(where: { $0.id == notificationItem.id }) else {
-            return base
-        }
-        return [notificationItem] + base
+        JarvisProactiveLogic.merge(open: openItems, all: allItems)
     }
 
     private var filteredItems: [JarvisProactiveItem] {
@@ -186,9 +177,6 @@ struct JarvisProactiveArea: View {
             if tab == .checks, let client, !runsLoaded {
                 await loadRuns(client, force: false)
             }
-        }
-        .task(id: pendingNotificationID) {
-            await openNotification()
         }
     }
 
@@ -285,18 +273,6 @@ struct JarvisProactiveArea: View {
                 action: canRetry(failure) ? { reloadToken += 1 } : nil
             )
             .accessibilityIdentifier("proactive.refreshFailed")
-        }
-        if let notificationFailure {
-            JarvisStatusBanner(
-                systemImage: "bell.slash",
-                title: text(.proactiveNotificationFailed),
-                message: failureMessage(notificationFailure),
-                isBad: true,
-                actionTitle: notificationRetryID.isEmpty ? nil : text(.retry),
-                action: notificationRetryID.isEmpty ? nil : {
-                    pendingNotificationID = notificationRetryID
-                }
-            )
         }
         if let actionFailure {
             JarvisStatusBanner(
@@ -1099,9 +1075,6 @@ struct JarvisProactiveArea: View {
             } else {
                 openItems.removeAll { $0.id == item.id }
             }
-            if notificationItem?.id == item.id {
-                notificationItem = updated
-            }
             switch action {
             case .dismiss, .snooze:
                 if expandedID == item.id { expandedID = nil }
@@ -1137,30 +1110,6 @@ struct JarvisProactiveArea: View {
         } catch {
             actionFailure = text(.proactiveChatFailed)
         }
-    }
-
-    private func openNotification() async {
-        let id = pendingNotificationID
-        guard !id.isEmpty, let client else { return }
-        notificationItem = nil
-        notificationFailure = nil
-        notificationRetryID = ""
-        do {
-            let value = try await client.item(id: id)
-            guard pendingNotificationID == id else { return }
-            notificationItem = value
-            tab = .log
-            filter = .all
-            expandedID = value.id
-            if value.state == .new {
-                await perform(.seen, on: value)
-            }
-        } catch {
-            if Task.isCancelled || pendingNotificationID != id { return }
-            notificationRetryID = id
-            notificationFailure = JarvisInsightsFailure(error)
-        }
-        if pendingNotificationID == id { pendingNotificationID = "" }
     }
 
     // MARK: Formatting & copy helpers

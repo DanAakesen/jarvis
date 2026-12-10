@@ -3,8 +3,6 @@ import UserNotifications
 import UIKit
 
 extension Notification.Name {
-    static let jarvisProactiveNotificationOpened = Notification.Name("JarvisProactiveNotificationOpened")
-    static let jarvisReplyNotificationOpened = Notification.Name("JarvisReplyNotificationOpened")
     static let jarvisApprovalActionCompleted = Notification.Name("JarvisApprovalActionCompleted")
 }
 
@@ -14,7 +12,6 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     static let actionResultKey = "jarvis.lockScreenApprovalAction"
 
     private static let categoryID = "jarvis.approval"
-    static let pendingProactiveItemKey = "jarvis.proactive.pendingItemID"
     private static let proactiveCategoryID = "jarvis.proactive"
     private static let replyCategoryID = "jarvis.reply"
     private static let privateCategoryID = "jarvis.approval.private"
@@ -27,8 +24,26 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     private var deviceToken: String?
     /// Set by the root view: whether the Chat screen is the one the owner is looking at.
     var isChatOpen = false
+    /// Where a tapped proactive or reply notification goes: the unlock gate, which is the only owner of it. A tap
+    /// that arrives before the gate exists (a cold start from the notification) waits here in memory, never in storage,
+    /// and is handed over as soon as the gate attaches. A newer tap replaces an older one that was not yet handed over.
+    var tapHandler: ((JarvisNotificationTarget) -> Void)? {
+        didSet { deliverTap() }
+    }
+    private var undeliveredTap: JarvisNotificationTarget?
     private override init() {
         super.init()
+    }
+
+    private func tapped(_ target: JarvisNotificationTarget) {
+        undeliveredTap = target
+        deliverTap()
+    }
+
+    private func deliverTap() {
+        guard let tapHandler, let target = undeliveredTap else { return }
+        undeliveredTap = nil
+        tapHandler(target)
     }
 
     func activate() {
@@ -143,7 +158,6 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     }
 
     func unregisterDeviceToken() async {
-        JarvisReplyNotificationTarget.pending()?.clear()
         guard let deviceToken else { return }
         try? await approvalsClient?.unregisterDeviceToken(deviceToken)
     }
@@ -196,16 +210,14 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
                let target = JarvisReplyNotificationTarget(
                    userInfo: response.notification.request.content.userInfo
                ) {
-                target.store()
-                NotificationCenter.default.post(name: .jarvisReplyNotificationOpened, object: nil)
+                tapped(.reply(target))
                 return
             }
             if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
                response.notification.request.content.categoryIdentifier == Self.proactiveCategoryID,
                let id = response.notification.request.content.userInfo["proactiveItemID"] as? String,
-               UUID(uuidString: id) != nil {
-                UserDefaults.standard.set(id, forKey: Self.pendingProactiveItemKey)
-                NotificationCenter.default.post(name: .jarvisProactiveNotificationOpened, object: nil)
+               let target = JarvisNotificationTarget(proactiveItemID: id) {
+                tapped(target)
                 return
             }
             guard let decision = Self.decision(for: response.actionIdentifier),
