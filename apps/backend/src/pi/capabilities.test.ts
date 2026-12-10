@@ -12,7 +12,7 @@ const names = [
   'github_read', 'github_write', 'repo_search', 'pr_get', 'pc_open', 'pc_media', 'browser_do', 'pc_act',
   'workspace_command', 'show_in_chat', 'workspaces_open', 'create_html_view', 'memory_search', 'memory_remember', 'conversation_search',
   'attachment_read', 'search_web', 'list_jobs', 'weather', 'watch_for', 'stop_watching_for',
-  'get_settings', 'set_presence_mode', 'get_system_health', 'get_usage', 'proactive_recent_items', 'proactive_item_feedback',
+  'get_settings', 'get_system_health', 'get_usage', 'proactive_recent_items', 'proactive_item_feedback',
   'proactive_preferences',
 ];
 const registry: ToolRegistry = {

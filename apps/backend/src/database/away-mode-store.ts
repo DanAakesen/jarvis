@@ -1,5 +1,4 @@
 import sql from 'mssql';
-import { databaseReadRequest } from './wake-retry.js';
 import {
   defaultAwayModeState,
   isLegacyAwayModeState,
@@ -87,13 +86,9 @@ export function createAwayModeStore(
   }
 
   return {
+    // Presence modes are retired: always read present without modifying or deleting any stored row.
     async read() {
-      try {
-        const request = databaseReadRequest(pool);
-        return (await read(request)).state;
-      } catch {
-        throw new Error('Away mode is unavailable');
-      }
+      return { ...defaultAwayModeState };
     },
     async set(mode: PresenceMode, source: AwayModeSource = 'manual', at = new Date()) {
       let ignored: 'recent_manual' | undefined;

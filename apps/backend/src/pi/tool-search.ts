@@ -118,9 +118,6 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: ['diagram*', 'chart*', 'graf*', 'graph*', 'plot*', 'visualis*', 'figur*'], terms: ['chart'] },
   { stems: ['setting*', 'indstilling*', 'konfigur*', 'config*', 'præference*', 'preference*'], terms: ['settings'] },
   { stems: ['tema*', 'theme', 'farve*', 'colour*', 'color*', 'mørk*', 'dark', 'animation*', 'motion'], terms: ['theme'] },
-  { stems: ['væk*', 'away', 'tilstand*', 'presence'],
-    phrases: ['leaving the house', 'i am leaving', 'heading out', 'on the move', 'kører bil', 'på farten', 'hjemme igen', 'back home', 'jeg er tilbage'],
-    terms: ['presence', 'away', 'mode'] },
   { stems: ['model*', 'modeller', 'reasoning', 'tænkning*'], terms: ['model', 'settings'] },
   { stems: ['personality', 'personlighed*', 'tone', 'tonen'], phrases: ['home city', 'home location', 'hjemby'], terms: ['settings'] },
   { stems: [], phrases: ['where am i', 'my location', 'my current location', 'my precise location', 'my coordinates', 'my current address', 'device location', 'hvor er jeg', 'min placering', 'min position', 'mine koordinater', 'hvilken adresse er jeg på'], terms: ['get_current_location'] },
@@ -222,10 +219,9 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: [], phrases: ['less often', 'more often', 'sjældnere', 'oftere', 'change how often', 'skift hvor ofte'], also: ['watch*', 'overvåg*', 'price', 'prisen', 'pris*', 'camera*', 'kamera*'], terms: ['watch', 'update'] },
   { stems: [], phrases: ['afslut overvågning', 'stop overvågning', 'end the watch', 'stop the watch'], terms: ['watch', 'stop'] },
   { stems: ['monitor*'], phrases: ['følg med'], terms: ['watch', 'create'] },
-  // Settings, presence, loose ends, proactive findings
+  // Settings, loose ends, proactive findings
   { stems: ['*model*'], terms: ['model', 'settings'] },
   { stems: ['skift*', 'switch'], light: true, terms: ['update', 'set'] },
-  { stems: ['fravær*', 'fraevaer*'], phrases: ['back at my desk', 'at my desk', 'i am back', 'away mode'], terms: ['presence', 'away', 'mode'] },
   { stems: [], phrases: ['løse ender', 'løse tanker', 'loose ends', 'i need to', 'we need to', 'i should', 'we should', 'jeg skal', 'vi skal', 'jeg burde', 'vi burde'], terms: ['vault', 'task', 'create'] },
   { stems: ['proactive*', 'proaktiv*', 'finding*', 'fund', 'observation*'], terms: ['proactive'] },
   { stems: [], phrases: ['not useful', 'ikke nyttig', 'was wrong', 'var forkert', 'not helpful', 'ikke hjælpsom'], also: ['finding*', 'fund', 'observation*', 'proactive*', 'proaktiv*', 'suggestion*', 'forslag*', 'item*'], terms: ['proactive', 'item', 'feedback'] },
