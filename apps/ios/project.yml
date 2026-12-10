@@ -100,7 +100,10 @@ targets:
     sources:
       - path: WatchWidgets
       - path: Watch/WatchDesign.swift
+      - path: Watch/WatchComplicationDesign.swift
       - path: Watch/WatchComplicationViews.swift
+      - path: Jarvis/Fonts
+      - path: Widgets/Assets.xcassets
     dependencies:
       - package: JarvisCore
         product: JarvisCore
