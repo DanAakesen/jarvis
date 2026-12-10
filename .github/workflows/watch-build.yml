@@ -1,8 +1,13 @@
 name: Apple Watch build
 on:
   pull_request:
+    # Only what the Watch targets are built from. iPhone-only changes under apps/ios/Jarvis do not start this job,
+    # so they do not hold a Mac runner.
     paths:
-      - 'apps/ios/**'
+      - 'apps/ios/Watch/**'
+      - 'apps/ios/WatchWidgets/**'
+      - 'apps/ios/Shared/**'
+      - 'apps/ios/project.yml'
       - '.github/workflows/watch-build.yml'
 permissions:
   contents: read
