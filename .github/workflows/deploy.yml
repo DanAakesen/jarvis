@@ -106,6 +106,7 @@ jobs:
       web: ${{ steps.plan.outputs.web }}
       agent: ${{ steps.plan.outputs.agent }}
       superseded: ${{ steps.plan.outputs.superseded }}
+      mirror_wait: ${{ steps.plan.outputs.mirror_wait }}
       attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -529,7 +530,7 @@ jobs:
         if: needs.plan.outputs.infra == 'true'
         run: python .github/scripts/deploy_smoke.py --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --outputs "$RUNNER_TEMP/infra-outputs.json" --principal "$(jq -er .deploy.servicePrincipalId infra/bootstrap.output.json)"
       - name: Verify the latest scheduled Vault Mirror execution
-        if: env.JARVIS_VAULT_MIRROR_ENABLED == 'true'
+        if: env.JARVIS_VAULT_MIRROR_ENABLED == 'true' && needs.plan.outputs.mirror_wait == 'true'
         run: |
           python .github/scripts/vault_mirror_probe.py \
             --subscription "$SUBSCRIPTION_ID" \
@@ -538,6 +539,9 @@ jobs:
             --max-changed "${JARVIS_VAULT_MIRROR_MAX_CHANGED:-25}" \
             --max-deletes "${JARVIS_VAULT_MIRROR_MAX_DELETES:-3}" \
             --wait-seconds 1200
+      - name: Note the skipped Vault Mirror wait
+        if: env.JARVIS_VAULT_MIRROR_ENABLED == 'true' && needs.plan.outputs.mirror_wait != 'true'
+        run: echo "::notice title=Vault Mirror::Skipped. Infrastructure was not applied in this deploy and the previous release was accepted, so the mirror was already verified."
       - name: Check retained or newly applied web readiness
         run: |
           for path in / /settings; do

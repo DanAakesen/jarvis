@@ -13,7 +13,7 @@ from pipeline_evidence import ci_evidence
 from hermetic import setUpModule  # noqa: F401
 from pipeline_impact import CHECKS, PARTS, deploy_parts, require_results, selection, workflow_recipe
 from release_state import (
-    budget_contacts_match, component_selection, prepare, qualify, record, select,
+    budget_contacts_match, component_selection, mirror_wait_needed, prepare, qualify, record, select,
 )
 from smoke_reasons import CHECK_IDS, report_ok, safe_report
 
@@ -231,6 +231,16 @@ class SecretHandlingTests(unittest.TestCase):
 
 
 class ReleaseStateTests(unittest.TestCase):
+    def test_mirror_wait_follows_infrastructure_or_an_unaccepted_previous_release(self):
+        reused = dict.fromkeys(PARTS, False)
+        for selected, prior, expected in (
+            ({**reused, "infra": True}, previous() | {"accepted": True}, True),
+            (reused, previous() | {"accepted": True}, False),
+            (reused, previous(), True),
+            (reused, None, True),
+        ):
+            self.assertEqual(mirror_wait_needed({"selected": selected, "previous": prior}), expected)
+
     def test_acceptance_failure_does_not_reapply_healthy_exact_inputs(self):
         self.assertEqual(component_selection(INPUTS, previous(), True), dict.fromkeys(PARTS, False))
 
