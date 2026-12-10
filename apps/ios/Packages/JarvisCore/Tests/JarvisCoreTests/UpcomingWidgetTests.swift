@@ -55,10 +55,9 @@ final class UpcomingWidgetTests: XCTestCase {
             try entry("tomorrow", "2026-11-30T10:00:00Z", "2026-11-30T11:00:00Z"),
             try entry("far", "2026-12-05T10:00:00Z", "2026-12-05T11:00:00Z"),
         ])
-        XCTAssertEqual(data.events.map(\.id), ["holiday", "done", "running", "later", "tomorrow"])
+        XCTAssertEqual(data.events.map(\.id), ["done", "running", "later", "tomorrow"])
         XCTAssertEqual(data.upcoming(at: now).map(\.id), ["running", "later", "tomorrow"])
         XCTAssertEqual(data.timed(on: now, calendar: calendar).map(\.id), ["done", "running", "later"])
-        XCTAssertEqual(data.allDay(on: now, calendar: calendar).map(\.id), ["holiday"])
 
         let snapshot = JarvisWidgetSnapshot(agenda: .init(status: .ok, value: data))
         let plan = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .agenda, now: now, calendar: calendar)
@@ -66,6 +65,33 @@ final class UpcomingWidgetTests: XCTestCase {
         let afterRunning = try XCTUnwrap(plan.entries.first { $0.date == tenOClock })
         guard case .content(let value, _) = afterRunning.agenda else { return XCTFail("Expected agenda content") }
         XCTAssertEqual(value.upcoming(at: afterRunning.date).first?.id, "later")
+        let oneOClock = try date("2026-11-29T13:00:00Z")
+        XCTAssertNotNil(plan.entries.first { $0.date == oneOClock }, "An entry that starts is a moment of its own")
+    }
+
+    func testBusyDayKeepsTheMeetingsThatAreStillAhead() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let formatter = ISO8601DateFormatter()
+        func date(_ value: String) throws -> Date { try XCTUnwrap(formatter.date(from: value)) }
+        let now = try date("2026-11-29T15:00:00Z")
+        var entries = [
+            JarvisTodayCalendarEntry(id: "holiday-1", title: "holiday-1", start: try date("2026-11-29T00:00:00Z"),
+                                     end: try date("2026-11-30T00:00:00Z"), allDay: true),
+            JarvisTodayCalendarEntry(id: "holiday-2", title: "holiday-2", start: try date("2026-11-29T00:00:00Z"),
+                                     end: try date("2026-11-30T00:00:00Z"), allDay: true),
+        ]
+        for hour in 8..<14 {
+            entries.append(JarvisTodayCalendarEntry(
+                id: "early-\(hour)", title: "early-\(hour)",
+                start: try date(String(format: "2026-11-29T%02d:00:00Z", hour)),
+                end: try date(String(format: "2026-11-29T%02d:30:00Z", hour))))
+        }
+        entries.append(JarvisTodayCalendarEntry(id: "later", title: "later", start: try date("2026-11-29T17:00:00Z"),
+                                                end: try date("2026-11-29T18:00:00Z")))
+        let data = JarvisWidgetBuilder.agenda(now: now, calendar: calendar, entries: entries)
+        XCTAssertEqual(data.upcoming(at: now).map(\.id), ["later"])
+        XCTAssertEqual(data.events.map(\.id), ["early-13", "later"])
     }
 
     func testAgendaEventsCarryTheirCalendarColourAndNotesCountTheWeek() throws {

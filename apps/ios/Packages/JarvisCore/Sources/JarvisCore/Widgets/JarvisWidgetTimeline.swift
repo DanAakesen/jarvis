@@ -206,9 +206,10 @@ public enum JarvisWidgetTimeline {
            let midnight = calendar.dateInterval(of: .day, for: now)?.end {
             transitions.insert(midnight)
         }
-        // Up next moves on when an entry ends, without waiting for a refresh.
+        // Up next moves on when an entry starts (its countdown ends) or ends, without waiting for a refresh.
         if [.agenda, .home].contains(topic), let events = snapshot?.agenda.value?.events {
-            transitions.formUnion(events.filter { !$0.allDay }.map(\.end).filter { $0 > now }.sorted().prefix(6))
+            let moments = events.filter { !$0.allDay }.flatMap { [$0.start, $0.end] }.filter { $0 > now }
+            transitions.formUnion(Set(moments).sorted().prefix(8))
             if let midnight = calendar.dateInterval(of: .day, for: now)?.end { transitions.insert(midnight) }
         }
         let dates = [now] + transitions.sorted()

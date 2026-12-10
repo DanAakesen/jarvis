@@ -82,29 +82,57 @@ struct JarvisGymMediumWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.composition, language: language, emptyCopy: .emptyGym, skeletonRows: 3) { data, stale in
-            VStack(alignment: .leading, spacing: 8) {
-                JarvisWidgetHeader(
-                    title: JarvisWidgetCopy.healthPeriod.text(language: language),
-                    trailing: JarvisWidgetCopy.healthAt.formatted(
-                        JarvisWidgetPhrase.time(data.generatedAt, language: language), language: language
+        VStack(alignment: .leading, spacing: 8) {
+            JarvisWidgetHeader(
+                title: JarvisWidgetCopy.healthPeriod.text(language: language),
+                trailing: composition.map {
+                    JarvisWidgetCopy.healthAt.formatted(
+                        JarvisWidgetPhrase.time($0.generatedAt, language: language), language: language
                     )
-                )
-                HStack(alignment: .top, spacing: 10) {
-                    tile(.weight, unit: "kg", points: data.weight, lowerIsBetter: true)
-                    tile(.bodyFat, unit: "%", points: data.bodyFat, lowerIsBetter: true)
-                    tile(.leanMass, unit: "kg", points: data.leanMass, lowerIsBetter: false)
                 }
-                Spacer(minLength: 0)
-                if let line = JarvisWidgetAgenda.healthLine(entry) {
-                    JarvisWidgetFooter(text: line)
-                }
+            )
+            trends(language: language)
+            Spacer(minLength: 0)
+            if let line = JarvisWidgetAgenda.healthLine(entry) {
+                JarvisWidgetFooter(text: line)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .privacySensitive()
-            .jarvisWidgetStaleAppearance(stale)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .privacySensitive()
         .jarvisWidgetSurface()
+    }
+
+    private var composition: JarvisWidgetComposition? {
+        if case .content(let data, _) = entry.composition { return data }
+        return nil
+    }
+
+    /// The three trends when the composition is cached; otherwise one line, so the training line below still shows.
+    @ViewBuilder
+    private func trends(language: JarvisAppLanguage) -> some View {
+        if case .content(let data, let stale) = entry.composition {
+            HStack(alignment: .top, spacing: 10) {
+                tile(.weight, unit: "kg", points: data.weight, lowerIsBetter: true)
+                tile(.bodyFat, unit: "%", points: data.bodyFat, lowerIsBetter: true)
+                tile(.leanMass, unit: "kg", points: data.leanMass, lowerIsBetter: false)
+            }
+            .jarvisWidgetStaleAppearance(stale)
+        } else {
+            Text(compositionMessage(language: language))
+                .font(JarvisWidgetType.text(12))
+                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+
+    private func compositionMessage(language: JarvisAppLanguage) -> String {
+        switch entry.composition {
+        case .loading: JarvisWidgetCopy.loading.text(language: language)
+        case .empty: JarvisWidgetCopy.emptyGym.text(language: language)
+        case .error: JarvisWidgetCopy.error.text(language: language)
+        case .offline: JarvisWidgetCopy.offline.text(language: language)
+        case .content: ""
+        }
     }
 
     private func tile(

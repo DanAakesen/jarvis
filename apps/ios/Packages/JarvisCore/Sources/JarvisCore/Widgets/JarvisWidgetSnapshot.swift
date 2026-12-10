@@ -407,13 +407,6 @@ public struct JarvisAgendaWidgetData: Codable, Equatable, Sendable {
     public func timed(on date: Date, calendar: Calendar) -> [Event] {
         events.filter { !$0.allDay && calendar.isDate($0.start, inSameDayAs: date) }
     }
-
-    /// All-day entries on the calendar day of `date`.
-    public func allDay(on date: Date, calendar: Calendar) -> [Event] {
-        let dayStart = calendar.startOfDay(for: date)
-        let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart
-        return events.filter { $0.allDay && $0.start < dayEnd && $0.end > dayStart }
-    }
 }
 
 /// Reads and writes the snapshot as one JSON file in a shared directory (the App Group container in production).

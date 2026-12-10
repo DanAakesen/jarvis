@@ -21,6 +21,12 @@ private enum JarvisGateRootMetrics {
     static let openingReducedFadeDuration: Double = 0.15
 }
 
+/// A widget or activity link that has passed the gate. Each one is distinct, so the same link twice still opens twice.
+struct JarvisOpenedURL: Equatable {
+    let id = UUID()
+    let url: URL
+}
+
 private enum JarvisLockState: Equatable {
     case waiting
     case failed
@@ -152,6 +158,15 @@ private final class JarvisGateModel: ObservableObject {
 
     var shouldCoverContent: Bool {
         presentation != .unlocked || isPrivacyCoverVisible
+    }
+
+    /// True once the user has been shown a lock or sign-in outcome that is not "still waiting": a cancelled or failed
+    /// Face ID, a passcode prompt, a signed-out lock or the sign-in screen.
+    var unlockWasRefused: Bool {
+        switch presentation {
+        case .signIn, .lock(.failed), .lock(.passcode), .lock(.signedOut): true
+        case .loading, .lock(.waiting), .unlocked: false
+        }
     }
 
     /// The overlay window stays up while the opening fades, even once Home no longer needs covering.
@@ -506,6 +521,10 @@ private final class JarvisGateModel: ObservableObject {
 }
 
 struct JarvisGateRootView: View {
+    /// A widget or activity link the gate has let through: held while the app is locked, handed on after unlock.
+    @State private var heldURL: URL?
+    @State private var openedURL: JarvisOpenedURL?
+
     /// Plain opening colour over the first frames; see the overlay in `body`.
     @ViewBuilder
     private var openingColourCover: some View {
@@ -544,7 +563,8 @@ struct JarvisGateRootView: View {
                 } else {
                     ContentView(
                         sessionEpoch: model.contentEpoch,
-                        onColdStartData: coldStartCallback
+                        onColdStartData: coldStartCallback,
+                        openedURL: openedURL
                     )
                 }
             }
@@ -573,6 +593,22 @@ struct JarvisGateRootView: View {
         .onChange(of: model.shouldCoverContent) { _, covered in
             if covered { navigation.closeSidebar() }
             model.refreshOverlay()
+            if !covered, let url = heldURL {
+                heldURL = nil
+                openedURL = JarvisOpenedURL(url: url)
+            }
+        }
+        .onChange(of: model.unlockWasRefused) { _, refused in
+            if refused { heldURL = nil }
+        }
+        // A widget or activity link opens nothing until the gate is open: no screen under the overlay may start
+        // work (a Keychain read, the microphone) before Face ID has passed. A refused unlock drops the link.
+        .onOpenURL { url in
+            if model.shouldCoverContent {
+                heldURL = url
+            } else {
+                openedURL = JarvisOpenedURL(url: url)
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)

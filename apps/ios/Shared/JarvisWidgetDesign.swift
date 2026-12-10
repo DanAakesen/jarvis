@@ -107,8 +107,19 @@ struct JarvisWidgetMark: View {
 /// The header row of a widget card: mark, title, and one short line on the right.
 struct JarvisWidgetHeader: View {
     let title: String
-    var trailing: String?
-    var trailingIsAccent = false
+    private let trailing: Text?
+    private let trailingIsAccent: Bool
+
+    init(title: String, trailing: String? = nil, trailingIsAccent: Bool = false) {
+        self.init(title: title, trailingText: trailing.map { Text(verbatim: $0) }, trailingIsAccent: trailingIsAccent)
+    }
+
+    /// The right-hand line as a `Text`, for a date style that the system keeps current without a new entry.
+    init(title: String, trailingText: Text?, trailingIsAccent: Bool = false) {
+        self.title = title
+        self.trailing = trailingText
+        self.trailingIsAccent = trailingIsAccent
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -121,7 +132,7 @@ struct JarvisWidgetHeader: View {
             Spacer(minLength: 6)
             if let trailing {
                 // The line on the right is the news; it always shows in full and the title gives way.
-                Text(trailing)
+                trailing
                     .font(JarvisWidgetType.text(11.5))
                     .foregroundStyle(trailingIsAccent ? JarvisWidgetTone.accent : JarvisWidgetTone.inkFaint)
                     .lineLimit(1)

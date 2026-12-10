@@ -32,27 +32,58 @@ struct JarvisHomeSmallWidgetView: View {
     }
 }
 
+/// The agenda part of Today and Day: the entries, or one line that says why there are none. The tasks, approvals and
+/// health line around it show from what is cached and never wait on the calendar.
+private struct JarvisAgendaSection<Content: View>: View {
+    let state: JarvisWidgetViewState<JarvisAgendaWidgetData>
+    let language: JarvisAppLanguage
+    @ViewBuilder let content: (JarvisAgendaWidgetData) -> Content
+
+    var body: some View {
+        switch state {
+        case .content(let data, let stale):
+            content(data).jarvisWidgetStaleAppearance(stale)
+        case .empty:
+            line(.nothingMoreToday)
+        case .loading:
+            line(.loading)
+        case .error:
+            line(.error)
+        case .offline:
+            line(.offline)
+        }
+    }
+
+    private func line(_ copy: JarvisWidgetCopy) -> some View {
+        Text(copy.text(language: language))
+            .font(JarvisWidgetType.text(12))
+            .foregroundStyle(JarvisWidgetTone.inkMuted)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
 /// Today (medium): the entries still to come on the left, the open tasks on the right.
 struct JarvisHomeMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.agenda, language: language, emptyCopy: .nothingPlanned, skeletonRows: 3) { data, stale in
-            VStack(alignment: .leading, spacing: 9) {
-                JarvisWidgetHeader(
-                    title: "\(JarvisWidgetCopy.today.text(language: language)) \u{00b7} \(JarvisWidgetAgenda.shortDay(entry.date, language: language))",
-                    trailing: tasksText(language: language)
-                )
-                HStack(alignment: .top, spacing: 14) {
+        VStack(alignment: .leading, spacing: 9) {
+            JarvisWidgetHeader(
+                title: "\(JarvisWidgetCopy.today.text(language: language)) \u{00b7} \(JarvisWidgetAgenda.shortDay(entry.date, language: language))",
+                trailing: tasksText(language: language)
+            )
+            HStack(alignment: .top, spacing: 14) {
+                JarvisAgendaSection(state: entry.agenda, language: language) { data in
                     events(data, language: language)
-                    tasks(language: language)
                 }
-                .frame(maxHeight: .infinity, alignment: .top)
+                .privacySensitive()
+                tasks(language: language)
+                    .privacySensitive()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .jarvisWidgetStaleAppearance(stale)
+            .frame(maxHeight: .infinity, alignment: .top)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .jarvisWidgetSurface()
     }
 
@@ -115,25 +146,27 @@ struct JarvisHomeLargeWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.agenda, language: language, emptyCopy: .nothingPlanned, skeletonRows: 4) { data, stale in
-            VStack(alignment: .leading, spacing: 9) {
-                JarvisWidgetHeader(
-                    title: JarvisWidgetAgenda.longDay(entry.date, language: language),
-                    trailing: JarvisWidgetAgenda.needsYou(entry),
-                    trailingIsAccent: true
-                )
-                JarvisWidgetDivider()
+        VStack(alignment: .leading, spacing: 9) {
+            JarvisWidgetHeader(
+                title: JarvisWidgetAgenda.longDay(entry.date, language: language),
+                trailing: JarvisWidgetAgenda.needsYou(entry),
+                trailingIsAccent: true
+            )
+            JarvisWidgetDivider()
+            JarvisAgendaSection(state: entry.agenda, language: language) { data in
                 events(data, language: language)
-                JarvisWidgetDivider()
-                tasks(language: language)
-                Spacer(minLength: 0)
-                if let line = JarvisWidgetAgenda.healthLine(entry) {
-                    JarvisWidgetFooter(text: line)
-                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .jarvisWidgetStaleAppearance(stale)
+            .privacySensitive()
+            JarvisWidgetDivider()
+            tasks(language: language)
+                .privacySensitive()
+            Spacer(minLength: 0)
+            if let line = JarvisWidgetAgenda.healthLine(entry) {
+                JarvisWidgetFooter(text: line)
+                    .privacySensitive()
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .jarvisWidgetSurface()
     }
 

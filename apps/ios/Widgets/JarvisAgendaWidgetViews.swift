@@ -93,16 +93,21 @@ struct JarvisAgendaSmallWidgetView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .privacySensitive()
             .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
 
-    private func headerTrailing(_ next: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage) -> String {
+    /// "Tomorrow", "Now", or a relative date the system keeps counting without a new timeline entry.
+    private func headerTrailing(_ next: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage) -> Text {
         guard Calendar.current.isDate(next.start, inSameDayAs: entry.date) else {
-            return JarvisWidgetCopy.tomorrow.text(language: language)
+            return Text(verbatim: JarvisWidgetCopy.tomorrow.text(language: language))
         }
-        return JarvisWidgetPhrase.countdown(from: entry.date, to: next.start, language: language)
+        guard next.start > entry.date else {
+            return Text(verbatim: JarvisWidgetCopy.now.text(language: language))
+        }
+        return Text(next.start, style: .relative)
     }
 
     private func card(
@@ -111,7 +116,7 @@ struct JarvisAgendaSmallWidgetView: View {
         VStack(alignment: .leading, spacing: 0) {
             JarvisWidgetHeader(
                 title: JarvisWidgetCopy.upNext.text(language: language),
-                trailing: headerTrailing(next, language: language)
+                trailingText: headerTrailing(next, language: language)
             )
             Spacer(minLength: 4)
             Text(JarvisWidgetPhrase.time(next.start, language: language))

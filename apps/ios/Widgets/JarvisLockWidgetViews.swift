@@ -29,6 +29,8 @@ struct JarvisLockUpNextWidgetView: View {
                 message(JarvisWidgetCopy.nothingPlanned.text(language: language))
             }
         }
+        // Event titles, times and places are redacted while the device is locked.
+        .privacySensitive()
         .containerBackground(for: .widget) { Color.clear }
     }
 
@@ -121,6 +123,7 @@ struct JarvisLockFactoryWidgetView: View {
                         Text(third)
                             .font(JarvisWidgetType.text(12))
                             .lineLimit(1)
+                            .privacySensitive()
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,6 +152,8 @@ struct JarvisLockFactoryWidgetView: View {
 struct JarvisLockTalkWidgetView: View {
     var body: some View {
         JarvisWidgetMark(size: 30)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(JarvisWidgetCopy.talk.text(language: .default))
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
     }
 }

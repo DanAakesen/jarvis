@@ -234,11 +234,19 @@ public enum JarvisWidgetBuilder {
             guard let info else { return nil }
             return JarvisCalendarColour.slot(forHex: info.colour, fallbackIndex: calendars.firstIndex { $0.id == info.id } ?? 0)
         }
-        let events = entries
+        let candidates = entries
             .filter { $0.end > start && $0.start < end }
+            // All-day and multi-day entries are not rows on any widget; they must not use up the room for real ones.
+            .filter { !($0.allDay ?? false) && $0.end.timeIntervalSince($0.start) < 86_400 }
             .map { JarvisAgendaWidgetData.Event(id: $0.id, title: $0.title, start: $0.start, end: $0.end,
-                                                allDay: $0.allDay ?? false, location: $0.location,
+                                                allDay: false, location: $0.location,
                                                 colourSlot: slot($0)) }
+            .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
+        // Keep the one entry that just ended, for context, and then the ones running or still to come: the limit
+        // applies after this, so a busy morning does not push out the afternoon.
+        let ahead = candidates.filter { $0.end > now }
+        let context = candidates.last { $0.end <= now && calendar.isDate($0.start, inSameDayAs: now) }
+        let events = (context.map { [$0] } ?? []) + Array(ahead.prefix(JarvisAgendaWidgetData.maxEvents - (context == nil ? 0 : 1)))
         return JarvisAgendaWidgetData(generatedAt: now, events: events)
     }
 

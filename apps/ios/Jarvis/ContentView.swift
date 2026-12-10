@@ -37,6 +37,7 @@ struct ContentView: View {
     private let healthScreenshotState: String?
     private let activityScreenshotState: String?
     private let sessionEpoch: Int
+    private let openedURL: JarvisOpenedURL?
     @State private var appliedSessionEpoch: Int
 
     private var language: JarvisAppLanguage {
@@ -47,9 +48,11 @@ struct ContentView: View {
     /// settled, so the opening screen can end. It is never called by a timer.
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
-        onColdStartData: (@MainActor () -> Void)? = nil
+        onColdStartData: (@MainActor () -> Void)? = nil,
+        openedURL: JarvisOpenedURL? = nil
     ) {
         self.sessionEpoch = sessionEpoch
+        self.openedURL = openedURL
         self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
         let arguments = ProcessInfo.processInfo.arguments
@@ -215,12 +218,12 @@ struct ContentView: View {
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
-        .onOpenURL { url in
-            if let destination = JarvisWidgetLink.destination(for: url) {
-                // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
-                if destination == .notes { notesSelectedTab = .tasks }
-                navigate(to: destination)
-            }
+        .onChange(of: openedURL) { _, opened in
+            // The gate passes a widget or activity link on only once the app is unlocked.
+            guard let url = opened?.url, let destination = JarvisWidgetLink.destination(for: url) else { return }
+            // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
+            if destination == .notes { notesSelectedTab = .tasks }
+            navigate(to: destination)
         }
     }
 
