@@ -251,7 +251,7 @@ The normal reply sender is [`reply-notifications.ts`](../apps/backend/src/push/r
 
 ```mermaid
 flowchart LR
-    PR["Ready PR on current main"] --> CI["Exact-head CI and independent review"]
+    PR["Ready PR on current main"] --> CI["Exact-head CI and, for sensitive changes, independent review"]
     CI --> RECEIPT[("Qualification receipt: head, tree, checks")]
     CI --> MERGE["Integration merges tested tree"]
     RECEIPT --> DEPLOY["Deploy verifies tree before Azure access"]
@@ -263,6 +263,8 @@ flowchart LR
 
 - [Bicep](../infra/README.md) owns Azure resources. The backend uses managed identity and clients use Entra; credentials stay server-side.
 - [CI](../.github/workflows/ci.yml) qualifies the exact PR head. [Deploy](../.github/workflows/deploy.yml) verifies the merged tree, reuses compatible inputs and records [release evidence](../.github/scripts/release_state.py).
+- Deploy starts only for production inputs: an explicit `paths` list in the workflow (backend, web, vault-mirror, agents, contracts, `db`, `infra`, root package files, Deploy's own scripts, `docs/features.md` and `agents/pi/**`). A test (`DeployTriggerTests`) fails when a folder a production Dockerfile copies, or a script the workflow runs, is missing from it. [The impact rules](../.github/scripts/pipeline_impact.py) treat a path they do not know, `apps/ios/**`, `apps/windows/**` and `.agents/**` as no production part. The PI agent step runs only when the backend, infrastructure or agent image is applied, the previous release was not accepted, or `agents/pi/**`, its provisioning script or the step's own definition changed; otherwise the receipt records it as skipped and the release is still accepted.
+- Deploy gets repository variables by name, per job or step, never as a whole (`toJSON(vars)`). The release fingerprint covers the 13 variables Deploy uses, so an unrelated variable changes nothing. Variables are not masked in Actions logs: a step that receives one shows it in its own header.
 - Readiness verifies provisioning and the applied revision, not live conversations. [TestFlight](agent-context.md#testflight-build) separates signing and Apple availability from device acceptance.
 
 <a name="sandbox-credentials"></a>
@@ -282,7 +284,7 @@ Foreground PI tracks input, cached input and output separately; background reser
 - **P0: same tools in Chat and Voice.** One foreground PI conversation and dispatcher; do not add a second provider or path to mask failure.
 - **Model decides; code proves facts.** No new approval or confirmation gates for PI except delete and the approvals Dan keeps: calendar changes, Windows PC control, Foundry model deployment changes, and saving a nutrition estimate, which stays a proposal until he confirms it ([decisions](decisions.md#2026-12-07--local-development-workers-orchestrator-merge-and-approvals-that-stay)). That product rule does not remove sign-in, owner identity, data provenance or safe delivery checks. An accepted request or APNs send is not proof of the final outcome.
 - **Unknown outcomes stay unknown.** Use actual receipts and require a readback before recommending a retry of a potentially committed action.
-- **Qualify the exact tree.** Merge through a PR with independent review and green checks for its current head on current `main`; the PR author may merge after those checks. See [merge and release](agent-context.md#merge-and-release).
+- **Qualify the exact tree.** Merge through a PR with green checks for its current head on current `main`, plus an independent review when the change is sensitive (production data, sign-in and permissions, infrastructure and deploy, workflows that use secrets, OIDC, permissions or the Runner deploy, large iPhone changes; see the merge gate); the PR author may merge after those checks. See [merge and release](agent-context.md#merge-and-release).
 
 ## Windows app
 

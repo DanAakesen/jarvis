@@ -14,7 +14,7 @@ import urllib.request
 import zipfile
 
 from pipeline_evidence import identity
-from pipeline_impact import PARTS, fingerprints, git
+from pipeline_impact import PARTS, fingerprints, git, pi_agent_inputs_changed
 
 MAX_BYTES = 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -174,6 +174,26 @@ def valid_version(part: str, value: object) -> bool:
     return all(re.fullmatch(r"[A-Za-z0-9_.:@/-]{1,256}", v) for v in value.values())
 
 
+# Components whose deployment can overwrite the PI agent's backend configuration; web cannot.
+PI_PARTS = ("infra", "backend", "agent")
+
+
+def pi_agent_needed(selected: dict, previous: dict | None, compatible: bool, horizon: str,
+                    head: str, event: str) -> bool:
+    """The PI agent job redefines the agent and reconfigures the backend revision.
+
+    It runs when infrastructure, the backend or the Jarvis agent was applied (each can
+    overwrite its configuration), for a manual run, when the
+    previous release was not accepted or is unusable, and when a file the job
+    itself reads changed since that release.
+    """
+    if event == "workflow_dispatch" or any(selected[part] for part in PI_PARTS):
+        return True
+    if not previous or not compatible or previous.get("accepted") is not True:
+        return True
+    return pi_agent_inputs_changed(horizon, head)
+
+
 def prepare() -> None:
     context = identity()
     head = context["source"]
@@ -181,6 +201,7 @@ def prepare() -> None:
     superseded = False
     compatible = False
     applied_head = head
+    horizon = head
     if run:
         horizon = (previous or {}).get("applied_head", run["head_sha"])
         if not SHA.fullmatch(horizon):
@@ -195,17 +216,23 @@ def prepare() -> None:
     selected = dict.fromkeys(PARTS, False) if superseded else component_selection(
         inputs, previous, compatible,
     )
+    pi_agent = not superseded and pi_agent_needed(
+        selected, previous, compatible, horizon, head, os.environ.get("GITHUB_EVENT_NAME", ""),
+    )
     qualification = None if superseded else qualify(head)
-    plan = {**context, "inputs": inputs, "selected": selected, "superseded": superseded,
-            "applied_head": applied_head, "qualification": qualification, "previous": previous}
+    plan = {**context, "inputs": inputs, "selected": selected, "pi_agent": pi_agent,
+            "superseded": superseded, "applied_head": applied_head,
+            "qualification": qualification, "previous": previous}
     Path("release-plan.json").write_text(json.dumps(plan), encoding="utf-8")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for part in PARTS:
             output.write(f"{part}={str(selected[part]).lower()}\n")
+        output.write(f"pi_agent={str(pi_agent).lower()}\n")
         output.write(f"superseded={str(superseded).lower()}\n")
     print("Release superseded" if superseded else
           "Apply: " + (", ".join(part for part in PARTS if selected[part]) or
-                       "none; compatible applied versions retained"))
+                       "none; compatible applied versions retained")
+          + ("; PI agent" if pi_agent else "; PI agent skipped (nothing it depends on changed)"))
 
 
 def is_ancestor(base: str, head: str) -> bool:
@@ -249,10 +276,14 @@ def select() -> None:
             print("Sensitive infrastructure configuration changed; re-prove downstream state.")
         else:
             print("Sensitive infrastructure configuration matches; no value or hash retained.")
+    # Re-proved components can overwrite the PI configuration, so the PI job follows them.
+    plan["pi_agent"] = not plan["superseded"] and (
+        bool(plan.get("pi_agent", True)) or any(plan["selected"][part] for part in PI_PARTS))
     path.write_text(json.dumps(plan), encoding="utf-8")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for part in PARTS:
             output.write(f"{part}={str(plan['selected'][part]).lower()}\n")
+        output.write(f"pi_agent={str(plan['pi_agent']).lower()}\n")
         output.write(f"superseded={str(plan['superseded']).lower()}\n")
         output.write(f"mirror_wait={str(mirror_wait_needed(plan)).lower()}\n")
 
@@ -327,13 +358,15 @@ def record() -> int:
     superseded = bool(plan and plan["superseded"])
     # Live acceptance spends money, so it only runs by hand; a skipped run is "not run", not a failure.
     acceptance_not_run = results.get("acceptance", {}).get("result") == "skipped"
+    # A skipped PI job is expected, and still accepted, when nothing it depends on changed.
+    pi_agent_result = "success" if not plan or plan.get("pi_agent", True) else "skipped"
     accepted = (
         set(results) == expected and results["plan"]["result"] == "success" and not superseded
         and all(item.get("state") in {"applied", "reused"} for item in components.values())
         and all(results[key]["result"] == ("success" if plan["selected"][key] else "skipped")
                 for key in PARTS)
         and results["smoke"]["result"] == "success"
-        and results["pi-agent"]["result"] == "success"
+        and results["pi-agent"]["result"] == pi_agent_result
         and (results["acceptance"]["result"] == "success" or acceptance_not_run)
     )
     statuses = {"success", "failure", "cancelled", "skipped"}
