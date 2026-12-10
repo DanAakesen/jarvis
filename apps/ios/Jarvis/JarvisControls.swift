@@ -1,3 +1,4 @@
+import Combine
 import JarvisCore
 import SwiftUI
 import UIKit
@@ -77,7 +78,7 @@ extension View {
     }
 
     /// The dock under the composer: `surface-raised` letting the page through as Glass asks, a strong hairline and
-    /// a soft float shadow (the design's `.jv-dock`).
+    /// a soft float shadow (the design's `.jv-dock`). `isFocused` draws the focus border, for when the lights are still.
     func jarvisComposerGlassSurface(isFocused: Bool = false) -> some View {
         modifier(JarvisDockSurface(isFocused: isFocused))
     }
@@ -99,7 +100,8 @@ extension View {
 }
 
 /// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass,
-/// line-strong (accent-tinted in focus), radius card and the float shadow.
+/// line-strong, radius card and the float shadow. Its corners are circular so the composer's lights run exactly on
+/// its edge. The lights show focus; when they cannot move (Reduce Motion) the caller asks for the plain focus border.
 struct JarvisDockSurface: ViewModifier {
     var isFocused = false
     @Environment(\.jarvisDesign) private var design
@@ -108,12 +110,12 @@ struct JarvisDockSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .circular)
         content.background {
             shape.fill(.ultraThinMaterial)
                 .overlay { shape.fill(palette.surfaceRaised.opacity(1 - design.glass * 0.58)) }
                 .overlay {
-                    shape.strokeBorder(isFocused ? palette.accent.opacity(0.4) : palette.lineStrong,
+                    shape.strokeBorder(isFocused ? palette.focus : palette.lineStrong,
                                        lineWidth: JarvisControlMetrics.hairline)
                 }
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.12), radius: 16, y: 12)
@@ -149,103 +151,459 @@ struct JarvisSettingsSwitch: View {
     }
 }
 
-/// What the composer is doing: sets the composer light's strength and how it moves (the design's `.jv-dock`).
-enum JarvisRimState {
+/// What the composer is doing, for its two border lights: idle, typing (the field in use or holding text), listening
+/// to dictation, or Jarvis working on a reply.
+enum JarvisRimState: Equatable {
     case idle, typing, thinking, listening
 
-    /// The light's strength: idle drifts faintly, focus (typing, listening) is full, busy (thinking) sweeps.
-    var strength: Double {
+    /// Where the lights go: at the caret while the field is in use, a fast lap while Jarvis works, a slow lap idle.
+    func lightsMode(isFocused: Bool) -> ComposerLights.Mode {
         switch self {
-        case .idle: 0.38
-        case .typing, .listening: 1
-        case .thinking: 0.85
+        case .thinking: .working
+        case .typing, .listening: .caret
+        case .idle: isFocused ? .caret : .idle
         }
     }
 }
 
-/// The composer light (`.jv-dock`): an accent light along the dock's bottom edge with a glow under it and a fainter
-/// reflection on the top edge. At idle it drifts slowly from side to side (16 s), in focus it holds full, while
-/// Jarvis works it sweeps across (2.6 s). Durations follow Appearance > Motion; Reduce Motion holds it still.
-struct JarvisRim: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.jarvisTheme) private var theme
-    @Environment(\.jarvisDesign) private var design
-    let state: JarvisRimState
-    let isAnimated: Bool
+/// The clock the lights and their ripples run on.
+private var jarvisLightsNow: TimeInterval { Date().timeIntervalSinceReferenceDate }
 
-    private var isStatic: Bool { reduceMotion || !isAnimated || theme.motion.scale == 0 || state == .typing || state == .listening }
+/// The composer's lights between frames: where they are, the caret, the typing rhythm and the ripples. The text field
+/// writes the caret here and the frame loop reads it, without re-rendering a view. Only `awakeUntil` and `sends` are
+/// observed: a key or a change of mode keeps the frame loop running a little longer, and a send pulses the button.
+@MainActor @Observable
+final class JarvisComposerLightsDriver {
+    @ObservationIgnored private var state = ComposerLights.State()
+    @ObservationIgnored private(set) var drawn = ComposerLights.drawn(ComposerLights.State())
+    @ObservationIgnored private(set) var ripples: [ComposerRipple] = []
+    @ObservationIgnored private(set) var geo = ComposerLights.Geometry.zero
+    @ObservationIgnored private var width = 0.0
+    @ObservationIgnored private var originX: CGFloat = 0
+    @ObservationIgnored private var caretX = 48.0
+    @ObservationIgnored private var line = 0
+    @ObservationIgnored private var tempo = 0.0
+    @ObservationIgnored private var lastKey: TimeInterval = 0
+    @ObservationIgnored private var lastFrame: TimeInterval?
+    /// Written by the lights view on every render.
+    @ObservationIgnored var ripplesAllowed = false
+    @ObservationIgnored var motion = 1.0
+    @ObservationIgnored var mode = ComposerLights.Mode.idle
+    /// The frame loop keeps running until then, so the lights can reach the caret and the ripples can finish.
+    private(set) var awakeUntil: TimeInterval = 0
+    /// Counts sends; the trailing button pulses its ring once for each.
+    private(set) var sends = 0
 
-    func body(content: Content) -> some View {
-        content
-            .background {
-                light { x in
-                    GeometryReader { proxy in
-                        Ellipse()
-                            .fill(design.palette.accent.opacity(state.strength * 0.42))
-                            .frame(width: 220, height: 24)
-                            .blur(radius: 16)
-                            .position(x: x * proxy.size.width, y: proxy.size.height - 3)
-                    }
-                }
-            }
-            .overlay {
-                light { x in edges(x: x) }
-            }
+    /// The composer's size and corner, and where its left side is in the window (the caret arrives in window points).
+    func layout(size: CGSize, radius: CGFloat, originX: CGFloat) {
+        self.originX = originX
+        width = Double(size.width)
+        geo = ComposerLights.measure(width: width, height: Double(size.height), radius: Double(radius))
     }
 
-    @ViewBuilder private func light<Light: View>(@ViewBuilder _ draw: @escaping (CGFloat) -> Light) -> some View {
-        Group {
-            if isStatic {
-                draw(0.5)
+    func wake(for seconds: TimeInterval = 3.5) {
+        let until = jarvisLightsNow + seconds
+        if until > awakeUntil + 0.2 { awakeUntil = until }
+    }
+
+    /// The caret moved to `windowX` on `line`; `typed` when a key changed the text and the field is not empty.
+    func caret(windowX: CGFloat, line: Int, typed: Bool, isFocused: Bool) {
+        let x = width > 28 ? min(max(14, Double(windowX - originX)), width - 14) : 14
+        let now = jarvisLightsNow
+        // A new line: the caret is the lights' target, so they go back to the left by themselves; a ripple runs with them.
+        if ripplesAllowed, isFocused, mode != .working, line > self.line, x < caretX - 24 {
+            ripples += ComposerRipple.newLine(from: caretX, to: x, time: now, motion: motion)
+        }
+        // A key raises the rhythm, which lengthens the lights, and sends four ripples out from the caret.
+        if typed, ripplesAllowed, isFocused {
+            tempo = min(1, tempo + ComposerLights.tempoStep(afterGap: now - lastKey))
+            lastKey = now
+            ripples += ComposerRipple.key(at: x, tempo: tempo, time: now, motion: motion)
+        }
+        caretX = x
+        self.line = line
+        wake()
+    }
+
+    /// The send moment: ripples run along both edges into the button, and its ring pulses once.
+    func sent() {
+        if ripplesAllowed { ripples += ComposerRipple.send(width: width, time: jarvisLightsNow, motion: motion) }
+        sends += 1
+        wake(for: 1.5)
+    }
+
+    /// One frame of the loop.
+    func frame(at time: TimeInterval, mode: ComposerLights.Mode) -> ComposerLights.Drawn {
+        let dt = lastFrame.map { min(0.05, time - $0) } ?? 1.0 / 60
+        guard dt > 0 else { return drawn }
+        lastFrame = time
+        tempo = max(0, tempo - dt / 3)
+        drawn = ComposerLights.step(&state, mode: mode, caret: ComposerLights.edge(geo, x: caretX), tempo: tempo,
+                                    dt: dt, motion: motion)
+        ripples.removeAll { $0.isFinished(at: time) }
+        return drawn
+    }
+
+    /// Still lights that name the state: Reduce Motion, motion off, or Low Power Mode for the idle lap.
+    func still(mode: ComposerLights.Mode) -> ComposerLights.Drawn {
+        lastFrame = nil
+        ripples.removeAll()
+        drawn = ComposerLights.still(&state, mode: mode, geo: geo, width: width, caretX: caretX)
+        return drawn
+    }
+
+    /// The loop sleeps (the lights rest at the caret, or the composer is off screen): they stay where they are.
+    func hold() -> ComposerLights.Drawn {
+        lastFrame = nil
+        return drawn
+    }
+
+    /// One frozen frame for the gallery's pictures: `preview.seconds` into `mode` from rest, at 60 frames a second
+    /// and normal speed, with the ripples of a key or a send that happened a moment before. Ripples are timed at 0.
+    func frozen(_ preview: JarvisComposerLights.Preview, mode: ComposerLights.Mode) -> (ComposerLights.Drawn, [ComposerRipple]) {
+        state = ComposerLights.State()
+        caretX = preview.caretX
+        let caret = ComposerLights.edge(geo, x: caretX)
+        for _ in 0..<Int(preview.seconds * 60) {
+            drawn = ComposerLights.step(&state, mode: mode, caret: caret, tempo: preview.tempo, dt: 1.0 / 60)
+        }
+        var shown: [ComposerRipple] = []
+        if let ago = preview.keyAgo { shown += ComposerRipple.key(at: caretX, tempo: preview.tempo, time: -ago, motion: 1) }
+        if let ago = preview.sendAgo { shown += ComposerRipple.send(width: width, time: -ago, motion: 1) }
+        return (drawn, shown)
+    }
+}
+
+/// The composer's two border lights (`.jv-dock__fx`), in the theme's accent and second accent. Idle they lap the
+/// whole edge in 20 s, opposite each other, at half strength; with the field in use the accent sits on the bottom
+/// edge under the caret and the second accent on the top edge over it, longer as typing gets faster, with a ripple
+/// per key; while Jarvis works they lap the edge in 3.6 s, drifting apart and together, and where they overlap a
+/// pale tint of the accent covers both. Durations follow Appearance > Motion.
+///
+/// Battery: the frame loop runs only while something moves. It stops while the lights rest at the caret, off screen,
+/// in the background, and for the idle lap under Low Power Mode. Reduce Motion (or motion 0, or a fixture run) draws
+/// still lights that name the state.
+struct JarvisComposerLights: View {
+    /// A frozen frame for the component gallery, since a picture cannot show the motion.
+    struct Preview {
+        var seconds = 0.0
+        var caretX = 48.0
+        var tempo = 0.0
+        var keyAgo: Double?
+        var sendAgo: Double?
+    }
+
+    let mode: ComposerLights.Mode
+    let isAnimated: Bool
+    let driver: JarvisComposerLightsDriver
+    var preview: Preview?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.jarvisComposerCovered) private var isCovered
+    @State private var isVisible = false
+    @State private var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var restCheck = 0
+    /// The calm idle lap needs no more than 30 frames a second; typing, work and the send burst run at full rate.
+    private static let idleFrameInterval = 1.0 / 30
+
+    /// One light is six stacked dashes, long and faint to short and solid, so it fades out along the edge.
+    private static let dashes: [(length: Double, opacity: Double)] = [
+        (1, 0.12), (0.8, 0.16), (0.6, 0.22), (0.42, 0.32), (0.26, 0.5), (0.1, 1),
+    ]
+    private static let core: [(extra: Double, opacity: Double)] = [(2, 0.3), (1, 0.6), (0, 1)]
+    /// Room around the composer for the glow's blur, so it is not cut off square at the corners.
+    private static let glowRoom: CGFloat = 10
+
+    var body: some View {
+        let _ = restCheck
+        let isStill = reduceMotion || !isAnimated || theme.motion.scale <= 0
+        let idleStill = mode == .idle && isLowPower
+        let atRest = mode == .caret && jarvisLightsNow > driver.awakeUntil
+        // A sheet or the app's own overlays (sidebar, search) cover the composer without an onDisappear.
+        let runs = !isStill && !idleStill && !atRest && isVisible && !isCovered && scenePhase == .active
+        let calmIdle = mode == .idle && jarvisLightsNow > driver.awakeUntil
+        let _ = configure(isStill: isStill)
+        GeometryReader { proxy in
+            let _ = driver.layout(size: proxy.size, radius: theme.radius.card, originX: proxy.frame(in: .global).minX)
+            if let preview {
+                let frame = driver.frozen(preview, mode: mode)
+                Canvas { context, size in draw(frame.0, ripples: frame.1, time: 0, in: &context, size: size) }
+                    .padding(-Self.glowRoom)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                    draw(position(at: timeline.date))
+                TimelineView(.animation(minimumInterval: calmIdle ? Self.idleFrameInterval : nil, paused: !runs)) { timeline in
+                    let time = timeline.date.timeIntervalSinceReferenceDate
+                    let lights = runs ? driver.frame(at: time, mode: mode)
+                        : (isStill || idleStill) ? driver.still(mode: mode) : driver.hold()
+                    let ripples = runs ? driver.ripples : []
+                    Canvas { context, size in
+                        draw(lights, ripples: ripples, time: time, in: &context, size: size)
+                    }
+                    .padding(-Self.glowRoom)
                 }
             }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-    }
-
-    /// Where the light is, as a fraction of the width.
-    private func position(at date: Date) -> CGFloat {
-        let scale = min(2, max(0.05, theme.motion.scale))
-        let t = date.timeIntervalSinceReferenceDate
-        if state == .thinking {
-            let lap = 2.6 / scale
-            return CGFloat(-0.12 + 1.24 * t.truncatingRemainder(dividingBy: lap) / lap)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .onChange(of: mode) { driver.wake() }
+        .jarvisLowPowerMode($isLowPower)
+        .task(id: driver.awakeUntil) {
+            // Wakes the view once the lights have settled, so the frame loop can stop.
+            let wait = driver.awakeUntil - jarvisLightsNow
+            guard wait > 0 else { return }
+            try? await Task.sleep(for: .seconds(wait + 0.05))
+            guard !Task.isCancelled else { return }
+            restCheck &+= 1
         }
-        let period = 16 / scale
-        let phase = t.truncatingRemainder(dividingBy: period * 2) / period
-        let travel = phase < 1 ? phase : 2 - phase
-        return CGFloat(0.14 + 0.72 * (0.5 - 0.5 * cos(Double.pi * travel)))
     }
 
-    private func edges(x: CGFloat) -> some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            let accent = design.palette.accent
-            let strength = state.strength
-            let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
-            ZStack {
-                EllipticalGradient(colors: [accent.opacity(strength * 0.26), accent.opacity(0)],
-                                   center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
-                    .frame(width: 364, height: 90)
-                    .position(x: x * size.width, y: size.height * 1.18)
-                    .clipShape(shape)
-                ZStack {
-                    EllipticalGradient(colors: [accent.opacity(strength), accent.opacity(0)],
-                                       center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
-                        .frame(width: 315, height: 90)
-                        .position(x: x * size.width, y: size.height)
-                    EllipticalGradient(colors: [accent.opacity(strength * 0.45), accent.opacity(0)],
-                                       center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
-                        .frame(width: 195, height: 60)
-                        .position(x: (1 - x) * size.width, y: 0)
-                }
-                .mask(shape.strokeBorder(lineWidth: JarvisControlMetrics.hairline))
+    private func configure(isStill: Bool) {
+        driver.motion = min(2, max(0.05, theme.motion.scale))
+        driver.mode = mode
+        driver.ripplesAllowed = !isStill
+    }
+
+    /// Draws on a canvas `glowRoom` larger than the composer on every side; everything is placed on the composer.
+    private func draw(_ d: ComposerLights.Drawn, ripples: [ComposerRipple], time: TimeInterval,
+                      in context: inout GraphicsContext, size canvas: CGSize) {
+        let geo = driver.geo
+        guard geo.length > 0 else { return }
+        context.translateBy(x: Self.glowRoom, y: Self.glowRoom)
+        let size = CGSize(width: canvas.width - 2 * Self.glowRoom, height: canvas.height - 2 * Self.glowRoom)
+        let palette = design.palette
+        let edge = Self.edgePath(size: size, radius: CGFloat(geo.radius))
+        func trace(_ layer: inout GraphicsContext, width: CGFloat) {
+            for dash in Self.dashes {
+                Self.stroke(&layer, edge, center: d.pa, length: d.la * dash.length, color: palette.accent,
+                            opacity: dash.opacity, width: width, cap: .round)
+                Self.stroke(&layer, edge, center: d.pb, length: d.lb * dash.length, color: palette.accent2,
+                            opacity: dash.opacity, width: width, cap: .round)
+            }
+            guard d.om > 0 else { return }
+            for dash in Self.core {
+                Self.stroke(&layer, edge, center: d.pm, length: d.lm + dash.extra, color: palette.composerMix,
+                            opacity: dash.opacity * d.om * 0.85, width: width, cap: .butt)
             }
         }
+        context.drawLayer { glow in
+            glow.opacity = d.o * (colorScheme == .light ? 0.32 : 0.55)
+            glow.addFilter(.blur(radius: 4))
+            trace(&glow, width: 5)
+        }
+        context.drawLayer { line in
+            line.opacity = d.o
+            trace(&line, width: 1.5)
+        }
+        guard !ripples.isEmpty else { return }
+        // Short lines of light along the top and bottom edges, kept inside the composer's outline.
+        var edges = context
+        edges.clip(to: RoundedRectangle(cornerRadius: CGFloat(geo.radius) + 0.75, style: .circular)
+            .path(in: CGRect(origin: .zero, size: size)))
+        for ripple in ripples {
+            guard let sample = ripple.sample(at: time) else { continue }
+            let width: CGFloat = ripple.isWide ? 64 : 30
+            let rect = CGRect(x: CGFloat(sample.x) - width / 2, y: ripple.side == .top ? 0 : size.height - 1.5,
+                              width: width, height: 1.5)
+            let color = ripple.side == .top ? palette.accent2 : palette.accent
+            var line = edges
+            line.opacity = sample.opacity
+            line.fill(Path(rect), with: .linearGradient(Gradient(colors: [color.opacity(0), color, color.opacity(0)]),
+                                                       startPoint: CGPoint(x: rect.minX, y: rect.midY),
+                                                       endPoint: CGPoint(x: rect.maxX, y: rect.midY)))
+        }
+    }
+
+    /// The composer's edge as one line, 0.75 inside its bounds, clockwise from where the top straight begins.
+    static func edgePath(size: CGSize, radius r: CGFloat) -> Path {
+        let i: CGFloat = 0.75, w = size.width, h = size.height
+        var path = Path()
+        path.move(to: CGPoint(x: i + r, y: i))
+        path.addLine(to: CGPoint(x: w - i - r, y: i))
+        path.addArc(center: CGPoint(x: w - i - r, y: i + r), radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+        path.addLine(to: CGPoint(x: w - i, y: h - i - r))
+        path.addArc(center: CGPoint(x: w - i - r, y: h - i - r), radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        path.addLine(to: CGPoint(x: i + r, y: h - i))
+        path.addArc(center: CGPoint(x: i + r, y: h - i - r), radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        path.addLine(to: CGPoint(x: i, y: i + r))
+        path.addArc(center: CGPoint(x: i + r, y: i + r), radius: r, startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
+        path.closeSubpath()
+        return path
+    }
+
+    /// One dash of `length` percent of the edge, centred on `center`, wrapping past the start of the line.
+    private static func stroke(_ context: inout GraphicsContext, _ edge: Path, center: Double, length: Double,
+                               color: Color, opacity: Double, width: CGFloat, cap: CGLineCap) {
+        let length = min(100, length)
+        guard length > 0, opacity > 0 else { return }
+        var start = (center - length / 2) / 100
+        start -= start.rounded(.down)
+        let end = start + length / 100
+        var dash = edge.trimmedPath(from: CGFloat(start), to: CGFloat(min(1, end)))
+        if end > 1 { dash.addPath(edge.trimmedPath(from: 0, to: CGFloat(end - 1))) }
+        context.stroke(dash, with: .color(color.opacity(opacity)), style: StrokeStyle(lineWidth: width, lineCap: cap))
+    }
+}
+
+extension View {
+    /// Follows Low Power Mode. The composer treats it like Reduce Motion for its idle animations.
+    func jarvisLowPowerMode(_ isOn: Binding<Bool>) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
+            isOn.wrappedValue = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+    }
+}
+
+private struct JarvisComposerSendsKey: EnvironmentKey { static let defaultValue = 0 }
+private struct JarvisComposerFocusKey: EnvironmentKey { static let defaultValue = false }
+private struct JarvisComposerAnimatedKey: EnvironmentKey { static let defaultValue = true }
+private struct JarvisComposerCoveredKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// Set by the composer for its trailing button: how many sends (each pulses the ring), whether the field has
+    /// focus (the ring gets a soft halo) and whether it may animate (not in fixture runs).
+    var jarvisComposerSends: Int {
+        get { self[JarvisComposerSendsKey.self] }
+        set { self[JarvisComposerSendsKey.self] = newValue }
+    }
+    var jarvisComposerFocused: Bool {
+        get { self[JarvisComposerFocusKey.self] }
+        set { self[JarvisComposerFocusKey.self] = newValue }
+    }
+    var jarvisComposerAnimated: Bool {
+        get { self[JarvisComposerAnimatedKey.self] }
+        set { self[JarvisComposerAnimatedKey.self] = newValue }
+    }
+    /// True while something covers the composer and SwiftUI sends no onDisappear: a sheet or full-screen cover over
+    /// its screen, the sidebar or the search overlay. The border lights and the Voice bars stop their frame loops.
+    var jarvisComposerCovered: Bool {
+        get { self[JarvisComposerCoveredKey.self] }
+        set { self[JarvisComposerCoveredKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// Marks the composer below as covered when `covered`, keeping a cover set further up the hierarchy.
+    func jarvisComposerCovered(_ covered: Bool) -> some View {
+        transformEnvironment(\.jarvisComposerCovered) { $0 = $0 || covered }
+    }
+}
+
+/// The composer's trailing button (`.jv-dock__go`): always a ring with no fill, in one 44 pt cell. Voice while the
+/// field is empty (the accent ring and the waveform, whose bars move a little while idle), Send once there is text
+/// (the accent ring and an up arrow), Stop while Jarvis works (the stop red ring, the same in every theme, round a
+/// square in ink). Changing slot, the old icon leaves upward as the new one rises into place. A send pulses the ring.
+struct JarvisComposerTrailingButton: View {
+    enum Slot: Int, Equatable { case voice, send, stop }
+
+    let slot: Slot
+    let title: String
+    let identifier: String
+    var hint = ""
+    var isDisabled = false
+    var isBusy = false
+    let action: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisComposerSends) private var sends
+    @Environment(\.jarvisComposerFocused) private var isFocused
+    @Environment(\.jarvisComposerAnimated) private var isAnimated
+    @Environment(\.jarvisComposerCovered) private var isCovered
+    @State private var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var isVisible = false
+
+    /// The ring (`.jv-dock__go::before`): 28 pt across, 1.5 pt wide; focus adds a 3 pt soft halo outside it.
+    private static let ring: CGFloat = 28
+    private static let ringWidth: CGFloat = 1.5
+    private static let halo: CGFloat = 3
+
+    private struct Burst {
+        var scale = 1.0
+        var opacity = 0.0
+    }
+
+    var body: some View {
+        let palette = design.palette
+        let moves = isAnimated && !reduceMotion && theme.motion.scale > 0
+        Button(action: action) {
+            ZStack {
+                if isFocused && slot != .stop {
+                    Circle().stroke(palette.accentSoft, lineWidth: Self.halo)
+                        .frame(width: Self.ring + Self.halo, height: Self.ring + Self.halo)
+                }
+                Circle().strokeBorder(slot == .stop ? palette.critical : palette.accentInk, lineWidth: Self.ringWidth)
+                    .frame(width: Self.ring, height: Self.ring)
+                if moves {
+                    Circle().stroke(palette.accent, lineWidth: Self.ringWidth)
+                        .frame(width: Self.ring + Self.ringWidth, height: Self.ring + Self.ringWidth)
+                        .keyframeAnimator(initialValue: Burst(), trigger: sends) { ring, burst in
+                            ring.scaleEffect(burst.scale).opacity(burst.opacity)
+                        } keyframes: { _ in
+                            let duration = 0.6 * max(0.05, theme.motion.scale)
+                            KeyframeTrack(\.scale) {
+                                MoveKeyframe(1)
+                                CubicKeyframe(1.7, duration: duration)
+                            }
+                            KeyframeTrack(\.opacity) {
+                                MoveKeyframe(0.9)
+                                CubicKeyframe(0, duration: duration)
+                            }
+                        }
+                }
+                if isBusy {
+                    JarvisLoadingView(size: .inline)
+                } else {
+                    icons(moves: moves)
+                }
+            }
+            .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+            .contentShape(Rectangle())
+            .opacity(isDisabled ? 0.4 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .accessibilityLabel(title)
+        .accessibilityHint(hint)
+        .accessibilityIdentifier(identifier)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .jarvisLowPowerMode($isLowPower)
+    }
+
+    private func icons(moves: Bool) -> some View {
+        let palette = design.palette
+        let breathes = slot == .voice && moves && !isLowPower && isVisible && !isCovered && scenePhase == .active
+        return ZStack {
+            cell(.voice) {
+                Image(systemName: "waveform")
+                    .font(JarvisFont.font(size: 16, weight: .medium))
+                    .symbolEffect(.variableColor.iterative.reversing, options: .repeating.speed(0.4), isActive: breathes)
+            }
+            cell(.send) {
+                Image(systemName: "arrow.up").font(JarvisFont.font(size: 15, weight: .semibold))
+            }
+            cell(.stop) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(palette.ink)
+                    .frame(width: 8, height: 8)
+            }
+        }
+        .foregroundStyle(palette.accentInk)
+        .jarvisMotion(.base, value: slot)
+    }
+
+    /// One icon in the shared cell: shown in its own slot, waiting below while the slot is earlier, gone above after.
+    private func cell<Icon: View>(_ own: Slot, @ViewBuilder icon: () -> Icon) -> some View {
+        let offset: CGFloat = own.rawValue < slot.rawValue ? -10 : own.rawValue > slot.rawValue ? 10 : 0
+        return icon()
+            .opacity(own == slot ? 1 : 0)
+            .scaleEffect(own == slot ? 1 : 0.7)
+            .offset(y: offset)
+            .accessibilityHidden(true)
     }
 }
 
@@ -277,13 +635,6 @@ struct JarvisShimmer: ViewModifier {
 extension View {
     func jarvisShimmer(isActive: Bool, duration: TimeInterval = 3.2) -> some View {
         modifier(JarvisShimmer(isActive: isActive, duration: duration))
-    }
-}
-
-extension View {
-    /// `isAnimated` is false for fixture and UI-test runs: endless animation keeps XCUITest from ever seeing the app idle.
-    func jarvisRim(state: JarvisRimState, isAnimated: Bool = true) -> some View {
-        modifier(JarvisRim(state: state, isAnimated: isAnimated))
     }
 }
 

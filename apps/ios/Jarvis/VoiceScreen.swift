@@ -14,7 +14,6 @@ enum VoiceScreenMetrics {
     static let voiceVideoEntranceScale: CGFloat = 0.92
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
     static let voiceMinimizeSpringDamping: CGFloat = 0.9
-    static let voiceEndActionColor = Color.red
 }
 
 struct VoiceScreenView: View {
@@ -80,6 +79,8 @@ struct VoiceScreenView: View {
                 showsCameraScreen = true
             }
 #endif
+            // The voice screen shows the stopped call itself.
+            model.acknowledgeStop()
             enter()
         }
         .onDisappear { model.startsWithCamera = false }
@@ -324,7 +325,10 @@ struct VoiceScreenView: View {
                 cameraNote: model.isCameraEnabled || model.isCameraStarting
                     ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
                 tone: stateTone,
-                isWaiting: !fixtureMode && model.voiceState == .thinking
+                isWaiting: !fixtureMode && model.voiceState == .thinking,
+                live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                               isMuted: model.isMuted),
+                isAnimated: !fixtureMode
             )
             .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
             .contentShape(Rectangle())
@@ -576,9 +580,44 @@ private struct VoiceMinimizeAction: ViewModifier {
     }
 }
 
+/// A call that ended or failed while minimised: the bar has gone and the composer is back, so this notice says why
+/// and offers Start voice again (which opens the voice screen). It stays until the owner acts or starts a new call.
+struct VoiceStoppedNotice: View {
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    let model: VoiceScreenModel
+    var announces = false
+    let onOpen: () -> Void
+
+    @ViewBuilder
+    var body: some View {
+        if model.stoppedWhileMinimized {
+            JarvisToast(
+                text: model.stoppedNotice,
+                systemImage: "exclamationmark.triangle",
+                actionTitle: JarvisVoiceLocalization.string(.startVoiceAgain),
+                action: {
+                    model.acknowledgeStop()
+                    onOpen()
+                }
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("voice.stopped")
+            .onAppear {
+                guard announces, voiceOverEnabled else { return }
+                AccessibilityNotification.Announcement(model.stoppedNotice).post()
+            }
+        }
+    }
+}
+
+/// The minimised call (`.jv-pq-vbar`). It takes the composer's place on Home and Chat, so the two are never shown
+/// together, and sits above the navigation on pages without a composer. The wave mark, the state with its looping
+/// icon and the call's time, the last line said, Mute and End. Tapping the bar goes back to the voice screen.
 struct VoiceMiniBar: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.colorScheme) private var colorScheme
     let model: VoiceScreenModel
     var announcesStatus = false
     let onRestore: () -> Void
@@ -594,37 +633,158 @@ struct VoiceMiniBar: View {
         }
     }
 
-    private var controls: some View {
-        JarvisThemeHStack(spacing: .medium) {
-            JarvisLabelledButton(
-                title: model.statusText,
-                subtitle: model.isCameraEnabled
-                    ? JarvisVoiceLocalization.string(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
-                systemImage: "waveform",
-                identifier: "voice.mini.restore",
-                isFullWidth: true,
-                isLeading: true,
-                accessibilityTitle: "\(JarvisVoiceLocalization.string(.restore)). \(model.statusText)",
-                action: onRestore
-            )
+    /// The last line said in the call, newest words kept when it is too long.
+    private var lastLine: String? {
+        let line = model.captionEntries.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return line.isEmpty ? nil : line
+    }
 
-            JarvisIconButton(
-                title: JarvisVoiceLocalization.string(model.isMuted ? .unmute : .mute),
-                systemImage: model.isMuted ? "mic.slash.fill" : "mic.fill",
-                identifier: "voice.mini.mic",
-                isDisabled: !model.canUseControls,
-                isSelected: model.isMuted
-            ) { Task { await model.toggleMute() } }
+    /// "Camera on" (or "Video paused" while the system holds the camera): the camera keeps running while minimised.
+    private var cameraNote: String? {
+        guard model.isCameraEnabled || model.isCameraStarting else { return nil }
+        return JarvisVoiceLocalization.string(model.isCameraInterrupted ? .videoPaused : .videoOn)
+    }
 
-            JarvisIconButton(
-                title: JarvisVoiceLocalization.string(.end),
-                systemImage: "phone.down.fill",
-                identifier: "voice.mini.end",
-                tint: VoiceScreenMetrics.voiceEndActionColor
-            ) { Task { await model.end() } }
+    /// The second line: the camera notice first, then the last line said.
+    @ViewBuilder
+    private var detailLine: some View {
+        let palette = design.palette
+        if cameraNote != nil || lastLine != nil {
+            HStack(spacing: VoiceDesign.miniNoteGap) {
+                if let cameraNote {
+                    HStack(spacing: VoiceDesign.miniCameraGap) {
+                        JarvisIcon(.videoFill)
+                            .font(JarvisFont.font(size: VoiceDesign.miniCameraIcon))
+                            .foregroundStyle(palette.accent)
+                        Text(cameraNote).foregroundStyle(palette.ink)
+                    }
+                    .fixedSize()
+                    if lastLine != nil {
+                        Rectangle()
+                            .fill(palette.lineStrong)
+                            .frame(width: VoiceDesign.controlRingWidth, height: VoiceDesign.miniNoteDivider)
+                    }
+                }
+                if let lastLine {
+                    Text(lastLine)
+                        .foregroundStyle(palette.inkMuted)
+                        .truncationMode(.head)
+                }
+            }
+            .font(JarvisFont.font(size: VoiceDesign.miniCaptionSize))
+            .lineLimit(1)
         }
-        .jarvisPadding(.horizontal, .medium)
-        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
-        .jarvisPadding(.horizontal, .medium)
+    }
+
+    private var controls: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: VoiceDesign.miniRadius, style: .continuous)
+        return HStack(spacing: VoiceDesign.miniGap) {
+            Button(action: onRestore) {
+                HStack(spacing: VoiceDesign.miniGap) {
+                    JarvisIcon(.waveform)
+                        .font(JarvisFont.font(size: VoiceDesign.miniMarkIcon, weight: .medium))
+                        .foregroundStyle(palette.accentInk)
+                        .frame(width: VoiceDesign.miniButton, height: VoiceDesign.miniButton)
+                        .background(palette.accentSoft, in: Circle())
+                    VStack(alignment: .leading, spacing: 0) {
+                        stateLine
+                        detailLine
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(JarvisVoiceLocalization.string(.restore)). \(model.statusText)")
+            .accessibilityValue([cameraNote, lastLine].compactMap { $0 }.joined(separator: ". "))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("voice.mini.restore")
+
+            HStack(spacing: VoiceDesign.miniControlGap) {
+                Button { Task { await model.toggleMute() } } label: {
+                    JarvisIcon(model.isMuted ? .micSlashFill : .micFill)
+                        .font(JarvisFont.font(size: VoiceDesign.miniButtonIcon, weight: .medium))
+                        .frame(width: VoiceDesign.miniButton, height: VoiceDesign.miniButton)
+                        .background(model.isMuted ? palette.fillSelected : palette.fillControl, in: Circle())
+                        .overlay { Circle().strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth) }
+                        .frame(minWidth: VoiceDesign.miniHitTarget, minHeight: VoiceDesign.miniHitTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canUseControls)
+                .opacity(model.canUseControls ? 1 : VoiceDesign.controlDisabledOpacity)
+                .accessibilityLabel(JarvisVoiceLocalization.string(model.isMuted ? .unmute : .mute))
+                .accessibilityAddTraits(model.isMuted ? .isSelected : [])
+                .accessibilityIdentifier("voice.mini.mic")
+
+                Button { Task { await model.end() } } label: {
+                    HStack(spacing: VoiceDesign.miniEndGap) {
+                        JarvisIcon(.xmark).font(JarvisFont.font(size: VoiceDesign.miniButtonIcon, weight: .medium))
+                        Text(JarvisVoiceLocalization.string(.end))
+                            .font(JarvisFont.font(size: VoiceDesign.miniEndFontSize, weight: .medium))
+                    }
+                    .padding(.leading, VoiceDesign.miniEndLeading)
+                    .padding(.trailing, VoiceDesign.miniEndTrailing)
+                    .frame(height: VoiceDesign.miniButton)
+                    .background(palette.fillControl, in: Capsule())
+                    .overlay { Capsule().strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth) }
+                    .padding(.horizontal, -VoiceDesign.miniHitOverhang)
+                    .frame(minHeight: VoiceDesign.miniHitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canEnd)
+                .accessibilityLabel(JarvisVoiceLocalization.string(.end))
+                .accessibilityIdentifier("voice.mini.end")
+            }
+            .padding(.horizontal, VoiceDesign.miniHitOverhang)
+        }
+        .foregroundStyle(palette.ink)
+        .padding(.leading, VoiceDesign.miniPaddingLeading)
+        .padding(.trailing, VoiceDesign.miniPaddingTrailing)
+        .padding(.vertical, VoiceDesign.miniPaddingVertical)
+        .frame(minHeight: VoiceDesign.miniHeight)
+        .background(palette.surfaceRaised, in: shape)
+        .overlay {
+            shape.strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth)
+            shape.strokeBorder(palette.accent.opacity(VoiceDesign.miniRing), lineWidth: VoiceDesign.controlRingWidth)
+        }
+        .shadow(color: palette.shadowFloat, radius: VoiceDesign.miniShadowRadius, y: VoiceDesign.miniShadowY)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("voice.mini")
+    }
+
+    /// The state in words with its looping icon (a plain dot when muted or stopped), and the call's time.
+    private var stateLine: some View {
+        let palette = design.palette
+        return HStack(spacing: VoiceDesign.miniStateGap) {
+            if let kind = JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                     isMuted: model.isMuted) {
+                JarvisLiveIcon(kind: kind, size: VoiceDesign.miniLiveIcon, isAnimated: !model.isPreview)
+            } else {
+                Circle().fill(model.isMuted ? palette.caution : palette.inkFaint)
+                    .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
+            }
+            Text(model.statusText)
+                .font(JarvisFont.font(size: VoiceDesign.miniStateSize, weight: .semibold))
+                .lineLimit(1)
+            if let started = model.sessionStartedAt {
+                TimelineView(.periodic(from: started, by: 1)) { context in
+                    Text(Self.clock(from: started, to: context.date))
+                        .font(JarvisFont.font(size: VoiceDesign.miniTimeSize))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkFaint)
+                }
+            }
+        }
+    }
+
+    /// The call's time as `02:14`, or `1:02:14` past an hour.
+    static func clock(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        let minutes = String(format: "%02d:%02d", seconds / 60 % 60, seconds % 60)
+        return seconds >= 3600 ? "\(seconds / 3600):\(minutes)" : minutes
     }
 }

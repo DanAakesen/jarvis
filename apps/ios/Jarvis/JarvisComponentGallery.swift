@@ -57,7 +57,7 @@ struct JarvisComponentGallery: View {
         ProcessInfo.processInfo.arguments.contains("--gallery-accessibility-size") ? .accessibility2 : nil
     }
 
-    /// `--gallery-page=controls|selection|data|charts|messages|states-empty|states-offline|states-failed` shows one page of the
+    /// `--gallery-page=controls|selection|data|charts|messages|composer|states-empty|states-offline|states-failed` shows one page of the
     /// approved design's components instead of the legacy kit, for the screenshot comparison with the cards.
     private static var launchDesignPage: JarvisDesignGallery.Page? {
         ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--gallery-page=") })
@@ -399,7 +399,7 @@ struct JarvisComponentGallery: View {
 /// comparison with the design cards; no screen ships it.
 struct JarvisDesignGallery: View {
     enum Page: String {
-        case controls, selection, data, charts, messages
+        case controls, selection, data, charts, messages, composer
         case statesEmpty = "states-empty"
         case statesOffline = "states-offline"
         case statesFailed = "states-failed"
@@ -432,6 +432,7 @@ struct JarvisDesignGallery: View {
                     case .data: data
                     case .charts: charts
                     case .messages: messages
+                    case .composer: composerStates
                     case .statesEmpty: statesEmpty
                     case .statesOffline: statesOffline
                     case .statesFailed: statesFailed
@@ -461,6 +462,7 @@ struct JarvisDesignGallery: View {
         case .data: "Data"
         case .charts: "Charts"
         case .messages: "Messages"
+        case .composer: "Composer"
         case .statesEmpty, .statesOffline, .statesFailed: "Notes"
         }
     }
@@ -484,7 +486,7 @@ struct JarvisDesignGallery: View {
                 .padding(.horizontal, Self.pagePad)
                 JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, onNavigate: { _ in }, onMore: {})
             }
-        case .controls, .selection, .data, .charts:
+        case .controls, .selection, .data, .charts, .composer:
             EmptyView()
         }
     }
@@ -669,6 +671,58 @@ struct JarvisDesignGallery: View {
         JarvisToast(text: "Task completed", systemImage: "checkmark", actionTitle: "Undo") {}
         JarvisSkeletonLine(width: 220)
         JarvisSkeletonLine(width: 140)
+    }
+
+    // MARK: Composer (Composer card)
+
+    /// The composer in each state, each frozen at one frame: a picture cannot show the motion. The minimised call bar
+    /// in the composer's place is captured on Home and Chat with `--screenshot-voice-minimized`.
+    @ViewBuilder private var composerStates: some View {
+        composerState("Idle", mode: .idle, slot: .voice, preview: .init(seconds: 6))
+        composerState("Typing", mode: .caret, text: "Move the planning call to 14:00", slot: .send, isFocused: true,
+                      preview: .init(seconds: 1.2, caretX: 250, tempo: 0.6, keyAgo: 0.12))
+        composerState("Working, stop", mode: .working, slot: .stop, preview: .init(seconds: 3.1))
+        composerState("Send moment", mode: .working, slot: .stop, preview: .init(seconds: 0.25, sendAgo: 0.2))
+        composerState("Reduce Motion, focused", mode: .caret, text: "Move the planning call", slot: .send,
+                      isFocused: true)
+        composerState("Low Power Mode, idle", mode: .idle, slot: .voice)
+        JarvisThemeHStack(spacing: .small) {
+            JarvisLiveIcon(kind: .wave, isAnimated: false)
+            JarvisLiveIcon(kind: .think, isAnimated: false)
+            JarvisLiveIcon(kind: .listen, isAnimated: false)
+            JarvisLiveIcon(kind: .connect, isAnimated: false)
+            Text("Replying, thinking, listening, connecting").font(JarvisFont.font(size: 12))
+                .foregroundStyle(design.palette.inkMuted)
+        }
+    }
+
+    /// One composer: a frozen frame of the lights when `preview` is given, otherwise the still lights of Reduce
+    /// Motion (and of Low Power Mode for the idle lap), with the plain focus border when focused.
+    private func composerState(_ title: String, mode: ComposerLights.Mode, text: String? = nil,
+                               slot: JarvisComposerTrailingButton.Slot, isFocused: Bool = false,
+                               preview: JarvisComposerLights.Preview? = nil) -> some View {
+        VStack(alignment: .leading, spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+            Text(title).font(JarvisFont.font(size: 12)).foregroundStyle(design.palette.inkFaint)
+            HStack(spacing: CGFloat(JarvisDesignTokens.Space.s1)) {
+                JarvisComposerMenuButton(title: "Add", systemImage: "plus", identifier: "gallery.composer.plus") {
+                    Button("Attach file") {}
+                }
+                Text(text ?? "Ask Jarvis")
+                    .font(JarvisFont.font(size: 15))
+                    .foregroundStyle(text == nil ? design.palette.inkFaint : design.palette.ink)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                JarvisComposerTrailingButton(slot: slot, title: title, identifier: "gallery.composer.go") {}
+            }
+            .padding(CGFloat(JarvisDesignTokens.Space.s1))
+            .jarvisComposerGlassSurface(isFocused: isFocused && preview == nil)
+            .overlay {
+                JarvisComposerLights(mode: mode, isAnimated: preview != nil, driver: JarvisComposerLightsDriver(),
+                                     preview: preview)
+            }
+            .environment(\.jarvisComposerFocused, isFocused)
+            .environment(\.jarvisComposerAnimated, false)
+        }
     }
 
     // MARK: States (ScreenPhoneStates)
