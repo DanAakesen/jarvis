@@ -354,10 +354,7 @@ struct VoicePhotoWindow: View {
         ZStack {
             design.palette.surfaceSunken
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .accessibilityHidden(true)
+                JarvisFilledPicture(image: image)
             }
         }
         .clipped()

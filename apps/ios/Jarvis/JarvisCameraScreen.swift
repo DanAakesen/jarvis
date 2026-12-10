@@ -78,12 +78,26 @@ enum JarvisStandInPicture {
     }
 }
 
+/// A picture that fills the space it is given and is cut off at its edges. The image sits in an overlay, so its
+/// own size never widens the layout around it.
+struct JarvisFilledPicture: View {
+    let image: UIImage
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            }
+            .clipped()
+            .accessibilityHidden(true)
+    }
+}
+
 struct JarvisStandInPictureView: View {
     var body: some View {
-        Image(uiImage: JarvisStandInPicture.image)
-            .resizable()
-            .scaledToFill()
-            .accessibilityHidden(true)
+        JarvisFilledPicture(image: JarvisStandInPicture.image)
     }
 }
 
@@ -387,10 +401,7 @@ struct JarvisCameraScreen: View {
             ZStack {
                 design.palette.surfaceSunken
                 if let image = model.preview {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .accessibilityHidden(true)
+                    JarvisFilledPicture(image: image)
                 }
             }
             .contentShape(Rectangle())
@@ -407,11 +418,11 @@ struct JarvisCameraScreen: View {
             )
         case .notAllowed:
             problemBackdrop(
-                systemImage: "camera", title: voice(.cameraNotAllowed), message: voice(.cameraNotAllowedBody)
+                systemImage: "camera.slash", title: voice(.cameraNotAllowed), message: voice(.cameraNotAllowedBody)
             )
         case .unavailable:
             problemBackdrop(
-                systemImage: "camera", title: voice(.cameraUnavailableTitle), message: nil
+                systemImage: "camera.slash", title: voice(.cameraUnavailableTitle), message: nil
             )
         }
     }
