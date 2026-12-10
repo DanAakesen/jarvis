@@ -168,7 +168,11 @@ final class VoiceAudioEngine: @unchecked Sendable {
 
     /// Session, graph, tap and engine start. Shared by the first start and the silence recovery, which keeps the
     /// consumer's stream: it only ever sees audio, never the restart.
-    private func attachInput(mode: AVAudioSession.Mode, configureAudioSession: Bool = true) throws {
+    private func attachInput(
+        mode: AVAudioSession.Mode,
+        configureAudioSession: Bool = true,
+        preferSpeakerOnBareHandset: Bool = true
+    ) throws {
         // Activating playAndRecord can change the hardware route on first use.
         // Build the graph only after that, rather than against the previous session.
         if configureAudioSession { try configureSession(mode: mode) }
@@ -189,7 +193,8 @@ final class VoiceAudioEngine: @unchecked Sendable {
         }
         // Voice I/O can renegotiate the route. Pick speaker only at call start on the bare handset.
         let session = AVAudioSession.sharedInstance()
-        if configureAudioSession && session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+        if configureAudioSession && preferSpeakerOnBareHandset
+            && session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
             do { try session.overrideOutputAudioPort(.speaker) }
             catch { log.notice("Built-in speaker override unavailable; using the active call route") }
         }
@@ -309,11 +314,11 @@ final class VoiceAudioEngine: @unchecked Sendable {
     func resumeAfterConfigurationChange(_ changedEngine: AVAudioEngine) throws {
         controlLock.lock()
         defer { controlLock.unlock() }
-        guard changedEngine === engine, ownsActiveSession, hasCaptureTap, !isInterrupted, !engine.isRunning else { return }
+        guard changedEngine === engine, ownsActiveSession, hasCaptureTap, !engine.isRunning else { return }
         stopCaptureGraph()
         drainPlayback()
         replaceGraph()
-        try attachInput(mode: activeMode, configureAudioSession: false)
+        try attachInput(mode: activeMode, configureAudioSession: false, preferSpeakerOnBareHandset: false)
     }
 
     /// A system interruption (phone call, Siri, navigation prompt) suspends audio. Stop the graph while
@@ -327,8 +332,10 @@ final class VoiceAudioEngine: @unchecked Sendable {
         drainPlayback()
     }
 
-    /// Rebuilds the audio session and capture graph after an interruption ends with `.shouldResume`.
-    func resumeAfterInterruption() throws {
+    /// Rebuilds the capture graph after an interruption ends, preserving the owner's chosen output route.
+    /// When `reactivateSession` is false (missing `.shouldResume`), tries the same graph rebuild as a
+    /// configuration change and fails only if rebuilding throws.
+    func resumeAfterInterruption(reactivateSession: Bool) throws {
         controlLock.lock()
         defer { controlLock.unlock() }
         guard isInterrupted else { return }
@@ -337,14 +344,22 @@ final class VoiceAudioEngine: @unchecked Sendable {
         stopCaptureGraph()
         drainPlayback()
         replaceGraph()
-        try attachInput(mode: activeMode, configureAudioSession: true)
-    }
-
-    /// Clears interruption state when the system ends an interruption without permission to resume.
-    func endInterruptionWithoutResume() {
-        controlLock.lock()
-        defer { controlLock.unlock() }
-        isInterrupted = false
+        do {
+            try attachInput(
+                mode: activeMode,
+                configureAudioSession: reactivateSession,
+                preferSpeakerOnBareHandset: false
+            )
+        } catch where !reactivateSession {
+            stopCaptureGraph()
+            drainPlayback()
+            replaceGraph()
+            try attachInput(
+                mode: activeMode,
+                configureAudioSession: true,
+                preferSpeakerOnBareHandset: false
+            )
+        }
     }
     #endif
 

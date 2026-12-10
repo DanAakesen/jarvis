@@ -9,12 +9,13 @@ import SwiftUI
 @MainActor
 final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate, CPTabBarTemplateDelegate {
     private static let backgroundImageSize = CGSize(width: 800, height: 400)
-    private static let orbImageSize = CGSize(width: 150, height: 150)
+    nonisolated private static let orbImageSize = CGSize(width: 150, height: 150)
+    nonisolated private static let orbRenderScale: CGFloat = 1
+    nonisolated private static let orbLoopFrameCount = 10
     private static let markImageSize = CGSize(width: 88, height: 88)
 
-    private struct OrbCacheKey: Equatable {
+    private struct OrbCacheKey: Equatable, Sendable {
         let selection: JarvisThemeSelection
-        let isLight: Bool
         let reduceMotion: Bool
         let motionScale: Double
     }
@@ -44,8 +45,13 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var voiceStateMap: [JarvisCarPlayPresentation.VoiceState: CPVoiceControlState] = [:]
     private var voiceButtons: [JarvisCarPlayPresentation.VoiceActionKind: CPButton] = [:]
     private var lastAppliedMuted: Bool?
+    private var isPreparingVoice = false
+    private var voiceStartingGeneration: UUID?
+    private var isPushingDetail = false
+    private var lastTodaySubtitle: String?
     private var orbCacheKey: OrbCacheKey?
-    private var orbImages: [JarvisCarPlayPresentation.VoiceState: UIImage] = [:]
+    private var orbAssets: [JarvisCarPlayPresentation.VoiceState: UIImageAsset] = [:]
+    private var orbPrewarmTask: Task<Void, Never>?
     private var stillMarkSelection: JarvisThemeSelection?
     private var stillMarkAsset: UIImageAsset?
     private let voice = VoiceScreenModel.shared
@@ -64,6 +70,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var taskLimit = 6
     private var noteLimit = 6
     private var scheduleLimit = 6
+    private var dueTaskLimit = 6
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
         voice.carPlayConnected = true
@@ -84,11 +91,13 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         NotificationCenter.default.addObserver(self, selector: #selector(accountAccessChanged), name: .jarvisAccountAccessChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(revoked), name: .jarvisSessionRevoked, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(notePinsChanged), name: .jarvisNotePinsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(didReceiveMemoryWarning), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         interfaceController.setRootTemplate(root, animated: false) { [weak self] success, _ in
             if success { Task { @MainActor in
                 self?.refresh()
                 self?.pollPreferences()
                 self?.observePhoneVoice()
+                self?.prewarmOrbImages(prioritizing: .connecting)
             } }
         }
     }
@@ -99,10 +108,9 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         voice.carPlayConnected = false
         carScene = nil
         controller = nil
-        orbCacheKey = nil
-        orbImages.removeAll()
-        stillMarkSelection = nil
-        stillMarkAsset = nil
+        clearOrbCache()
+        isPushingDetail = false
+        lastTodaySubtitle = nil
         lists.removeAll()
         dashboard = nil
         clearData()
@@ -112,6 +120,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     func sceneDidBecomeActive(_ scene: UIScene) {
         if voiceTemplate == nil, controller?.rootTemplate === dashboard { refresh() }
         pollPreferences()
+        prewarmOrbImages(prioritizing: .connecting)
     }
 
     func sceneWillResignActive(_ scene: UIScene) { preferencePolling?.cancel() }
@@ -120,10 +129,26 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         preferencePolling?.cancel()
         preferencePolling = Task { [weak self] in
             while !Task.isCancelled {
-                if let client = self?.client { await JarvisSharedNotes.shared.refresh(client) }
+                if let self {
+                    if let client = self.client { await JarvisSharedNotes.shared.refresh(client) }
+                    self.refreshTodayHeaderIfNeeded()
+                }
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+    }
+
+    @objc private func didReceiveMemoryWarning() {
+        clearOrbCache()
+    }
+
+    private func clearOrbCache() {
+        orbPrewarmTask?.cancel()
+        orbPrewarmTask = nil
+        orbCacheKey = nil
+        orbAssets.removeAll()
+        stillMarkSelection = nil
+        stillMarkAsset = nil
     }
 
     @objc nonisolated private func notePinsChanged() {
@@ -143,7 +168,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         let active = withObservationTracking { voice.isSessionActive } onChange: { [weak self] in
             Task { @MainActor in self?.observePhoneVoice() }
         }
-        guard active, voiceTemplate == nil, !JarvisComposition.accountAccessSuspended else { return }
+        guard active, voiceTemplate == nil, !isPreparingVoice, !JarvisComposition.accountAccessSuspended else { return }
         if controller.presentedTemplate != nil {
             controller.dismissTemplate(animated: false) { [weak self] success, _ in
                 Task { @MainActor in
@@ -166,10 +191,18 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     @objc private func revoked() {
         clearData()
         endVoice()
+        isPushingDetail = false
         calendarStatus = "Sign-in required"
         noteStatus = calendarStatus
         taskStatus = calendarStatus
-        if controller?.presentedTemplate != nil { controller?.dismissTemplate(animated: false) { _, _ in } }
+        if let controller {
+            if controller.templates.count > 1 {
+                controller.popToRootTemplate(animated: false) { _, _ in }
+            }
+            if controller.presentedTemplate != nil {
+                controller.dismissTemplate(animated: false) { _, _ in }
+            }
+        }
         renderAll()
     }
 
@@ -330,23 +363,36 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         renderNotes()
     }
 
-    private func renderToday() {
-        guard let list = lists[.today] else { return }
-        let groups = tasks.map { JarvisNotesLogic.taskGroups($0.items, today: $0.today) }
-        let dueTasks = (later ? groups?.upcoming : groups?.today) ?? []
-        let now = Date()
+    private func computeTodaySubtitle(dueTasks: [VaultTask], now: Date) -> String {
         let nextEvent = events.sorted { $0.start < $1.start }.first { later || $0.end > now } ?? events.first
         let nextEventTime: String? = nextEvent.map { event in
             event.allDay == true ? "All day" : event.start.formatted(date: .omitted, time: .shortened)
         }
         let headerStatus = calendarStatus ?? taskStatus
-        let subtitle = JarvisCarPlayPresentation.todayHeaderSubtitle(
+        return JarvisCarPlayPresentation.todayHeaderSubtitle(
             nextEventTitle: nextEvent?.title,
             nextEventTime: nextEventTime,
             dueTaskCount: dueTasks.count,
             isLater: later,
             status: (events.isEmpty && dueTasks.isEmpty) ? headerStatus : nil
         )
+    }
+
+    private func refreshTodayHeaderIfNeeded() {
+        guard dashboard != nil, !JarvisComposition.accountAccessSuspended else { return }
+        let groups = tasks.map { JarvisNotesLogic.taskGroups($0.items, today: $0.today) }
+        let dueTasks = (later ? groups?.upcoming : groups?.today) ?? []
+        let subtitle = computeTodaySubtitle(dueTasks: dueTasks, now: Date())
+        guard subtitle != lastTodaySubtitle else { return }
+        renderToday()
+    }
+
+    private func renderToday() {
+        guard let list = lists[.today] else { return }
+        let groups = tasks.map { JarvisNotesLogic.taskGroups($0.items, today: $0.today) }
+        let dueTasks = (later ? groups?.upcoming : groups?.today) ?? []
+        let subtitle = computeTodaySubtitle(dueTasks: dueTasks, now: Date())
+        lastTodaySubtitle = subtitle
         list.listHeader = makeTodayDetailsHeader(subtitle: subtitle)
 
         var scheduleItems: [CPListItem] = []
@@ -372,7 +418,13 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         }
         if let calendarStatus { scheduleItems.append(statusRow(calendarStatus)) }
 
-        var dueItems = dueTasks.prefix(scheduleLimit).map(taskRow)
+        var dueItems = dueTasks.prefix(dueTaskLimit).map(taskRow)
+        if dueTasks.count > dueTaskLimit {
+            dueItems.append(row("Show more tasks", "\(dueTasks.count - dueTaskLimit) more") { [weak self] in
+                self?.dueTaskLimit += 4
+                self?.renderToday()
+            })
+        }
         if let taskStatus { dueItems.append(statusRow(taskStatus)) }
 
         var sections: [JarvisCarPlayPresentation.ListSection<CPListItem>] = []
@@ -457,6 +509,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 guard let self else { return }
                 self.later.toggle()
                 self.scheduleLimit = 6
+                self.dueTaskLimit = 6
                 self.updateNavigationChrome()
                 self.refreshScheduleOnly()
             }
@@ -504,8 +557,11 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var accountGeneration = UUID()
 
     private func pushInformationTemplate(_ template: CPInformationTemplate) {
-        guard let controller, controller.templates.count < 3 else { return }
-        controller.pushTemplate(template, animated: true) { _, _ in }
+        guard !JarvisComposition.accountAccessSuspended, let controller, !isPushingDetail, controller.templates.count < 2 else { return }
+        isPushingDetail = true
+        controller.pushTemplate(template, animated: true) { [weak self] _, _ in
+            Task { @MainActor in self?.isPushingDetail = false }
+        }
     }
 
     private func makeInformationItems(_ rows: [JarvisCarPlayPresentation.DetailRow]) -> [CPInformationItem] {
@@ -513,7 +569,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func openNoteDetail(_ note: VaultNoteSummary) {
-        guard let client else { return }
+        guard !JarvisComposition.accountAccessSuspended, let client, !isPushingDetail, (controller?.templates.count ?? 0) < 2 else { return }
         let talk = CPTextButton(title: "Talk", textStyle: .confirm) { [weak self] _ in
             self?.controller?.popTemplate(animated: false) { _, _ in
                 Task { @MainActor in self?.startVoice() }
@@ -551,7 +607,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         Task {
             do {
                 let data = try await client.readNote(path: note.path)
-                guard generation == accountGeneration else { return }
+                guard generation == accountGeneration, !JarvisComposition.accountAccessSuspended else { return }
                 let excerpt = JarvisCarPlayPresentation.noteExcerpt(data.content)
                 previews[note.path] = excerpt
                 let updated = JarvisCarPlayPresentation.noteDetailItems(
@@ -563,7 +619,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 renderNotes()
                 await JarvisSharedNotes.shared.change(.visit(note.path), client: client)
             } catch {
-                guard generation == accountGeneration else { return }
+                guard generation == accountGeneration, !JarvisComposition.accountAccessSuspended else { return }
                 let failed = JarvisCarPlayPresentation.noteDetailItems(
                     title: note.title,
                     location: note.directory,
@@ -624,6 +680,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func openEventDetail(_ event: JarvisTodayCalendarEntry, label: String) {
+        guard !JarvisComposition.accountAccessSuspended else { return }
         let track = trackedEvent.map { $0.attributes.eventID != event.id } == true ? nil : trackingChoice(for: event)
         var buttons: [CPTextButton] = []
         if let call = callChoice(for: event) {
@@ -653,6 +710,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func openTaskDetail(_ task: VaultTask) {
+        guard !JarvisComposition.accountAccessSuspended else { return }
         let title = JarvisTaskTitle.plain(task.text)
         let deadline = JarvisCarPlayPresentation.taskDeadline(date: task.dueDate, time: task.dueTime, today: tasks?.today)
         let priority = task.priority == .normal ? nil : task.priority.rawValue.capitalized
@@ -778,11 +836,13 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         for style in [UIUserInterfaceStyle.light, .dark] {
             let scheme: ColorScheme = style == .light ? .light : .dark
             let colors = JarvisFilamentOrbColors(tokens: palette.tokens(scheme))
-            let view = JarvisFilamentOrbSnapshot(frame: stillFrame, colors: colors)
-                .frame(width: Self.markImageSize.width, height: Self.markImageSize.height)
-            let renderer = ImageRenderer(content: view)
-            renderer.scale = scale
-            if let image = renderer.uiImage?.withRenderingMode(.alwaysOriginal) {
+            if let cg = JarvisFilamentOrbImageRenderer.renderCGImage(
+                primary: stillFrame,
+                colors: colors,
+                size: Self.markImageSize,
+                scale: scale
+            ) {
+                let image = UIImage(cgImage: cg, scale: scale, orientation: .up).withRenderingMode(.alwaysOriginal)
                 let traits = UITraitCollection(traitsFrom: [.init(userInterfaceStyle: style), .init(displayScale: scale)])
                 asset.register(image, with: traits)
             }
@@ -851,36 +911,200 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         lastAppliedMuted = isMuted
     }
 
-    private func startVoice(startIfIdle: Bool = true) {
-        guard let controller, voiceTemplate == nil, controller.presentedTemplate == nil else { return }
-        if JarvisComposition.accountAccessSuspended || voice.signInRequired {
-            presentAlert(.signInRequired)
+    private static func currentOrbCacheKey(palette: JarvisDesignPalette) -> OrbCacheKey {
+        OrbCacheKey(
+            selection: palette.selection,
+            reduceMotion: UIAccessibility.isReduceMotionEnabled,
+            motionScale: JarvisSharedThemeProfile.load().motionScale
+        )
+    }
+
+    nonisolated private static func renderOrbFramesOffMain(
+        for voiceState: JarvisCarPlayPresentation.VoiceState,
+        darkColors: JarvisFilamentOrbColors,
+        lightColors: JarvisFilamentOrbColors,
+        reduceMotion: Bool,
+        motionScale: Double
+    ) -> (dark: [CGImage], light: [CGImage], duration: Double?) {
+        let size = orbImageSize
+        let scale = orbRenderScale
+        if reduceMotion || motionScale <= 0 {
+            let still = JarvisFilamentOrbAnimator.still(
+                JarvisFilamentOrbInput(
+                    state: voiceState.orbState,
+                    audioLevel: voiceState.warmupAudioLevel,
+                    motionScale: 0,
+                    reduceMotion: true
+                )
+            )
+            let dark = JarvisFilamentOrbImageRenderer.renderCGImage(
+                primary: still, colors: darkColors, size: size, scale: scale
+            ).map { [$0] } ?? []
+            let light = JarvisFilamentOrbImageRenderer.renderCGImage(
+                primary: still, colors: lightColors, size: size, scale: scale
+            ).map { [$0] } ?? []
+            return (dark, light, nil)
+        }
+        let pairs = voiceState.loopFramePairs(frameCount: orbLoopFrameCount)
+        var darkFrames: [CGImage] = []
+        var lightFrames: [CGImage] = []
+        darkFrames.reserveCapacity(pairs.count)
+        lightFrames.reserveCapacity(pairs.count)
+        for pair in pairs {
+            if let dark = JarvisFilamentOrbImageRenderer.renderCGImage(
+                primary: pair.primary,
+                secondary: pair.secondary,
+                blend: pair.blend,
+                colors: darkColors,
+                size: size,
+                scale: scale
+            ) {
+                darkFrames.append(dark)
+            }
+            if let light = JarvisFilamentOrbImageRenderer.renderCGImage(
+                primary: pair.primary,
+                secondary: pair.secondary,
+                blend: pair.blend,
+                colors: lightColors,
+                size: size,
+                scale: scale
+            ) {
+                lightFrames.append(light)
+            }
+        }
+        return (darkFrames, lightFrames, voiceState.loopDuration(motionScale: motionScale))
+    }
+
+    private static func makeDualAppearanceOrbAsset(
+        dark: [CGImage],
+        light: [CGImage],
+        duration: Double?
+    ) -> UIImageAsset? {
+        func build(_ frames: [CGImage]) -> UIImage? {
+            let uiFrames = frames.map {
+                UIImage(cgImage: $0, scale: orbRenderScale, orientation: .up).withRenderingMode(.alwaysOriginal)
+            }
+            if let duration, uiFrames.count > 1 {
+                return UIImage.animatedImage(with: uiFrames, duration: duration)
+            }
+            return uiFrames.first
+        }
+        guard let darkImage = build(dark), let lightImage = build(light) else { return nil }
+        let asset = UIImageAsset()
+        let scale = orbRenderScale
+        asset.register(darkImage, with: UITraitCollection(traitsFrom: [.init(userInterfaceStyle: .dark), .init(displayScale: scale)]))
+        asset.register(lightImage, with: UITraitCollection(traitsFrom: [.init(userInterfaceStyle: .light), .init(displayScale: scale)]))
+        return asset
+    }
+
+    private func prewarmOrbImages(prioritizing activeState: JarvisCarPlayPresentation.VoiceState = .connecting) {
+        let palette = JarvisDesignPalette.current
+        let key = Self.currentOrbCacheKey(palette: palette)
+        if orbCacheKey != key {
+            orbPrewarmTask?.cancel()
+            orbPrewarmTask = nil
+            orbCacheKey = key
+            orbAssets.removeAll()
+        }
+        let orderedStates = [activeState] + JarvisCarPlayPresentation.VoiceState.allCases.filter { $0 != activeState }
+        let missing = orderedStates.filter { orbAssets[$0] == nil }
+        guard !missing.isEmpty else { return }
+        if orbPrewarmTask != nil, orbAssets[activeState] != nil {
             return
         }
-        if voice.microphoneDenied {
-            presentAlert(.microphoneUnavailable)
+        orbPrewarmTask?.cancel()
+        let darkColors = JarvisFilamentOrbColors(tokens: palette.tokens(.dark))
+        let lightColors = JarvisFilamentOrbColors(tokens: palette.tokens(.light))
+        let reduceMotion = key.reduceMotion
+        let motionScale = key.motionScale
+        orbPrewarmTask = Task { @MainActor [weak self] in
+            for state in missing {
+                guard let self, !Task.isCancelled, self.orbCacheKey == key else { return }
+                if self.orbAssets[state] != nil { continue }
+                let rendered = await Task.detached(priority: .utility) {
+                    Self.renderOrbFramesOffMain(
+                        for: state,
+                        darkColors: darkColors,
+                        lightColors: lightColors,
+                        reduceMotion: reduceMotion,
+                        motionScale: motionScale
+                    )
+                }.value
+                guard !Task.isCancelled, self.orbCacheKey == key else { return }
+                if let asset = Self.makeDualAppearanceOrbAsset(
+                    dark: rendered.dark,
+                    light: rendered.light,
+                    duration: rendered.duration
+                ) {
+                    self.orbAssets[state] = asset
+                }
+            }
+            if let self, self.orbCacheKey == key {
+                self.orbPrewarmTask = nil
+            }
+        }
+    }
+
+    private func initialVoiceState() -> JarvisCarPlayPresentation.VoiceState {
+        guard voice.isSessionActive else { return .connecting }
+        let outcome = JarvisCarPlayPresentation.voiceOutcome(
+            state: voice.voiceState,
+            connection: voice.connectionPresentationState,
+            starting: false,
+            audioReady: voice.isAudioReady,
+            signInRequired: voice.signInRequired,
+            microphoneDenied: voice.microphoneDenied
+        )
+        if case .active(let state) = outcome { return state }
+        return .connecting
+    }
+
+    private func startVoice(startIfIdle: Bool = true) {
+        guard let controller, voiceTemplate == nil, !isPreparingVoice, controller.presentedTemplate == nil else { return }
+        if JarvisComposition.accountAccessSuspended {
+            presentAlert(.signInRequired)
             return
         }
         let generation = UUID()
         voiceGeneration = generation
         let palette = JarvisDesignPalette.current
+        let activeState = initialVoiceState()
+        let key = Self.currentOrbCacheKey(palette: palette)
+        if orbCacheKey == key, orbAssets.count == JarvisCarPlayPresentation.VoiceState.allCases.count {
+            presentVoiceTemplate(generation: generation, palette: palette, initialState: activeState, startIfIdle: startIfIdle)
+            return
+        }
+        isPreparingVoice = true
+        prewarmOrbImages(prioritizing: activeState)
+        let warmTask = orbPrewarmTask
+        Task { @MainActor [weak self] in
+            await warmTask?.value
+            guard let self,
+                  self.voiceGeneration == generation,
+                  self.isPreparingVoice,
+                  self.voiceTemplate == nil,
+                  self.controller?.presentedTemplate == nil else { return }
+            self.isPreparingVoice = false
+            self.presentVoiceTemplate(generation: generation, palette: palette, initialState: activeState, startIfIdle: startIfIdle)
+        }
+    }
+
+    private func presentVoiceTemplate(
+        generation: UUID,
+        palette: JarvisDesignPalette,
+        initialState: JarvisCarPlayPresentation.VoiceState,
+        startIfIdle: Bool
+    ) {
+        guard let controller, voiceGeneration == generation, voiceTemplate == nil, controller.presentedTemplate == nil else { return }
         let buttons = buildVoiceButtons(generation: generation, palette: palette)
         voiceButtons = buttons
-        let isLight = controller.carTraitCollection.userInterfaceStyle == .light
-        let reduceMotion = UIAccessibility.isReduceMotionEnabled
-        let motionScale = JarvisSharedThemeProfile.load().motionScale
-        let cacheKey = OrbCacheKey(
-            selection: palette.selection,
-            isLight: isLight,
-            reduceMotion: reduceMotion,
-            motionScale: motionScale
-        )
-        if orbCacheKey != cacheKey {
-            orbCacheKey = cacheKey
-            orbImages.removeAll()
-        }
         let initialMuted = voice.isMuted
         let maxButtons = CPVoiceControlState.maximumActionButtonCount
+        let style = controller.carTraitCollection.userInterfaceStyle
+        let imageTraits = UITraitCollection(traitsFrom: [
+            .init(userInterfaceStyle: style),
+            .init(displayScale: Self.orbRenderScale),
+        ])
         #if compiler(>=6.4)
         let background: UIImage?
         if #available(iOS 27.0, *) {
@@ -891,13 +1115,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         #endif
         var stateMap: [JarvisCarPlayPresentation.VoiceState: CPVoiceControlState] = [:]
         let states = JarvisCarPlayPresentation.VoiceState.allCases.map { voiceState in
-            let image = orbImage(
-                for: voiceState,
-                palette: palette,
-                isLight: isLight,
-                reduceMotion: reduceMotion,
-                motionScale: motionScale
-            )
+            let image = orbAssets[voiceState]?.image(with: imageTraits)
             let state: CPVoiceControlState
             #if compiler(>=6.4)
             if #available(iOS 27.0, *) {
@@ -933,7 +1151,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         lastAppliedMuted = initialMuted
         let template = CPVoiceControlTemplate(voiceControlStates: states)
         voiceTemplate = template
-        template.activateVoiceControlState(withIdentifier: JarvisCarPlayPresentation.VoiceState.connecting.identifier)
+        template.activateVoiceControlState(withIdentifier: initialState.identifier)
         controller.presentTemplate(template, animated: true) { [weak self] success, _ in
             Task { @MainActor in
                 guard let self, self.voiceGeneration == generation else { return }
@@ -945,79 +1163,30 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 if !self.voice.isSessionActive {
                     guard startIfIdle else { self.endVoice(); return }
                     _ = self.voice.consumeReturnToChatRequest()
+                    self.voiceStartingGeneration = generation
                     self.trackVoice(generation, starting: true)
                     await self.voice.performStart(fromCarPlay: true)
-                } else { self.trackVoice(generation) }
+                    if self.voiceStartingGeneration == generation {
+                        self.voiceStartingGeneration = nil
+                    }
+                    guard self.voiceGeneration == generation else { return }
+                    self.trackVoice(generation, starting: false)
+                } else {
+                    self.trackVoice(generation)
+                }
             }
         }
     }
 
-    private func orbImage(
-        for voiceState: JarvisCarPlayPresentation.VoiceState,
-        palette: JarvisDesignPalette,
-        isLight: Bool,
-        reduceMotion: Bool,
-        motionScale: Double
-    ) -> UIImage? {
-        if let cached = orbImages[voiceState] { return cached }
-        let scale = min(2, max(1, controller?.carTraitCollection.displayScale ?? 2))
-        let colors = JarvisFilamentOrbColors(tokens: palette.tokens(isLight ? .light : .dark))
-        func render(_ frame: JarvisFilamentOrbFrame) -> UIImage? {
-            let view = JarvisFilamentOrbSnapshot(frame: frame, colors: colors)
-                .frame(width: Self.orbImageSize.width, height: Self.orbImageSize.height)
-            let renderer = ImageRenderer(content: view)
-            renderer.scale = scale
-            return renderer.uiImage?.withRenderingMode(.alwaysOriginal)
-        }
-        if reduceMotion || motionScale <= 0 {
-            let still = JarvisFilamentOrbAnimator.still(
-                JarvisFilamentOrbInput(
-                    state: voiceState.orbState,
-                    audioLevel: voiceState.warmupAudioLevel,
-                    motionScale: 0,
-                    reduceMotion: true
-                )
-            )
-            let image = render(still)
-            if let image { orbImages[voiceState] = image }
-            return image
-        }
-        var animator = JarvisFilamentOrbAnimator()
-        // Settle the blend and audio level before capturing the animated image loop.
-        let warmupInput = JarvisFilamentOrbInput(
-            state: voiceState.orbState,
-            audioLevel: voiceState.warmupAudioLevel,
-            motionScale: motionScale,
-            reduceMotion: false
-        )
-        for _ in 0..<16 { _ = animator.advance(by: 0.05, warmupInput) }
-        let frameCount = max(8, Int((voiceState.cycleDuration * 10).rounded()))
-        let step = voiceState.cycleDuration / Double(frameCount)
-        let frames = (0..<frameCount).compactMap { index -> UIImage? in
-            let progress = Double(index) / Double(frameCount)
-            let input = JarvisFilamentOrbInput(
-                state: voiceState.orbState,
-                audioLevel: voiceState.sampleAudioLevel(progress: progress),
-                motionScale: motionScale,
-                reduceMotion: false
-            )
-            return render(animator.advance(by: step, input))
-        }
-        let result: UIImage? = frames.count > 1
-            ? UIImage.animatedImage(with: frames, duration: voiceState.cycleDuration)
-            : frames.first
-        if let result { orbImages[voiceState] = result }
-        return result
-    }
-
     private func trackVoice(_ generation: UUID, starting: Bool = false) {
         guard generation == voiceGeneration, let template = voiceTemplate else { return }
+        let isStartingCall = starting || voiceStartingGeneration == generation
         let snapshot: (outcome: JarvisCarPlayPresentation.VoiceOutcome, muted: Bool) = withObservationTracking {
             (
                 JarvisCarPlayPresentation.voiceOutcome(
                     state: voice.voiceState,
                     connection: voice.connectionPresentationState,
-                    starting: starting,
+                    starting: isStartingCall,
                     audioReady: voice.isAudioReady,
                     signInRequired: voice.signInRequired,
                     microphoneDenied: voice.microphoneDenied
@@ -1042,6 +1211,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func clearVoicePresentation() {
+        isPreparingVoice = false
+        voiceStartingGeneration = nil
         voiceTemplate = nil
         voiceStateMap.removeAll()
         voiceButtons.removeAll()
@@ -1052,9 +1223,11 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         voiceGeneration = UUID()
         let generation = voiceGeneration
         let hadVoiceTemplate = voiceTemplate != nil
+        let shouldEnd = voice.isSessionActive || voice.liveActivitySessionID != nil
         clearVoicePresentation()
         Task {
-            if voice.isSessionActive || voice.liveActivitySessionID != nil {
+            guard voiceGeneration == generation else { return }
+            if shouldEnd {
                 await voice.end(returnToChat: false)
             }
             guard voiceGeneration == generation, let controller else { return }
@@ -1072,13 +1245,16 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func endVoice() {
-        guard voiceTemplate != nil else { return }
+        guard voiceTemplate != nil || isPreparingVoice else { return }
         voiceGeneration = UUID()
-        clearVoicePresentation()
         let generation = voiceGeneration
+        let hadVoiceTemplate = voiceTemplate != nil
+        let shouldEnd = voice.isSessionActive || voice.liveActivitySessionID != nil
+        clearVoicePresentation()
         Task {
-            if voice.isSessionActive || voice.liveActivitySessionID != nil { await voice.end(returnToChat: false) }
-            guard voiceGeneration == generation, let controller, controller.presentedTemplate is CPVoiceControlTemplate else { return }
+            guard voiceGeneration == generation else { return }
+            if shouldEnd { await voice.end(returnToChat: false) }
+            guard voiceGeneration == generation, hadVoiceTemplate, let controller, controller.presentedTemplate is CPVoiceControlTemplate else { return }
             controller.dismissTemplate(animated: true) { [weak self] success, _ in
                 if success { Task { @MainActor in self?.refresh() } }
             }

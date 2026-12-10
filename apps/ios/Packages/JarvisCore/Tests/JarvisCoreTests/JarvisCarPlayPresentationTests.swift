@@ -20,20 +20,67 @@ final class JarvisCarPlayPresentationTests: XCTestCase {
         )
     }
 
-    func testVoiceControlBudgetHasFiveStatesWithinAnimationBounds() {
-        let states = JarvisCarPlayPresentation.VoiceState.allCases
-        XCTAssertEqual(states.count, 5)
-        XCTAssertEqual(states, [.connecting, .listening, .thinking, .speaking, .reconnecting])
-        for state in states {
-            XCTAssertGreaterThanOrEqual(state.cycleDuration, 0.3)
-            XCTAssertLessThanOrEqual(state.cycleDuration, 5.0)
-            XCTAssertFalse(state.titleVariants.isEmpty)
+    func testVoiceOutcomeStartingRecoversFromEarlierFailureAndStaleFlags() {
+        XCTAssertEqual(outcome(.failed, starting: true), .active(.connecting))
+        XCTAssertEqual(outcome(.failed, connection: .lost, starting: true), .active(.connecting))
+        XCTAssertEqual(outcome(.failed, starting: true, signInRequired: true), .active(.connecting))
+        XCTAssertEqual(outcome(.failed, starting: true, microphoneDenied: true), .active(.connecting))
+        XCTAssertEqual(outcome(.idle, starting: true, microphoneDenied: true), .active(.connecting))
+        XCTAssertEqual(outcome(.ended, starting: true, signInRequired: true), .active(.connecting))
+
+        // Once performStart completes (starting: false), terminal flags and failures route to alerts.
+        XCTAssertEqual(outcome(.failed, starting: false), .alert(.voiceUnavailable))
+        XCTAssertEqual(outcome(.failed, starting: false, microphoneDenied: true), .alert(.microphoneUnavailable))
+        XCTAssertEqual(outcome(.failed, starting: false, signInRequired: true), .alert(.signInRequired))
+    }
+
+    func testLoopFramePairsWrapSmoothlyAndScaleDuration() {
+        for state in JarvisCarPlayPresentation.VoiceState.allCases {
+            let pairs = state.loopFramePairs(frameCount: 10)
+            XCTAssertEqual(pairs.count, 10)
+            XCTAssertEqual(pairs[0].blend, 0, accuracy: 0.0001)
+            XCTAssertGreaterThan(pairs[9].blend, 0.85)
+            XCTAssertLessThan(pairs[9].blend, 1.0)
+            let base = state.loopDuration(motionScale: 1.0)
+            let half = state.loopDuration(motionScale: 0.5)
+            XCTAssertEqual(half, min(5.0, base * 2), accuracy: 0.0001)
+            let fast = state.loopDuration(motionScale: 1.5)
+            XCTAssertEqual(fast, max(0.3, base / 1.5), accuracy: 0.0001)
         }
-        // Listening keeps a steady audio level across loop frames so phase never whips.
-        XCTAssertEqual(
-            JarvisCarPlayPresentation.VoiceState.listening.sampleAudioLevel(progress: 0.1),
-            JarvisCarPlayPresentation.VoiceState.listening.sampleAudioLevel(progress: 0.7)
-        )
+    }
+
+    func testVoiceAudioInterruptionBeganAndEndedWithAndWithoutShouldResume() {
+        var machine = VoiceAudioInterruptionStateMachine()
+        XCTAssertEqual(machine.apply(.interruptionBegan), .none)
+
+        machine.apply(.sessionStarted)
+        XCTAssertEqual(machine.apply(.interruptionBegan), .pauseAndStartTimeout)
+        XCTAssertTrue(machine.isInterrupted)
+        XCTAssertEqual(machine.apply(.interruptionBegan), .none)
+        XCTAssertEqual(machine.apply(.interruptionEnded(shouldResume: true)), .resume(reactivateSession: true))
+        XCTAssertFalse(machine.isInterrupted)
+
+        XCTAssertEqual(machine.apply(.interruptionBegan), .pauseAndStartTimeout)
+        XCTAssertEqual(machine.apply(.interruptionEnded(shouldResume: false)), .resume(reactivateSession: false))
+        XCTAssertFalse(machine.isInterrupted)
+    }
+
+    func testVoiceAudioInterruptionNeverEndsAndEndedAfterCallEnded() {
+        var timedOut = VoiceAudioInterruptionStateMachine()
+        timedOut.apply(.sessionStarted)
+        XCTAssertEqual(timedOut.apply(.interruptionBegan), .pauseAndStartTimeout)
+        XCTAssertEqual(timedOut.apply(.interruptionTimedOut), .endCall)
+        XCTAssertFalse(timedOut.isInterrupted)
+        XCTAssertEqual(timedOut.apply(.interruptionEnded(shouldResume: true)), .none)
+
+        var endedByOwner = VoiceAudioInterruptionStateMachine()
+        endedByOwner.apply(.sessionStarted)
+        XCTAssertEqual(endedByOwner.apply(.interruptionBegan), .pauseAndStartTimeout)
+        endedByOwner.apply(.sessionEnded)
+        XCTAssertFalse(endedByOwner.isInterrupted)
+        XCTAssertEqual(endedByOwner.apply(.interruptionEnded(shouldResume: true)), .none)
+        XCTAssertEqual(endedByOwner.apply(.interruptionEnded(shouldResume: false)), .none)
+        XCTAssertEqual(endedByOwner.apply(.interruptionTimedOut), .none)
     }
 
     func testVoiceOutcomeRoutesActiveStatesAndTerminalAlerts() {

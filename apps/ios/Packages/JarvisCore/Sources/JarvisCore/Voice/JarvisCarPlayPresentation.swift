@@ -32,12 +32,34 @@ public enum JarvisCarPlayPresentation {
             }
         }
 
-        /// Animated image loop duration in seconds (within CarPlay's 0.3–5.0 s range).
+        /// Periodic loop frame pair for CarPlay animated images only (blends `primary` into `secondary` across a cycle).
+        public struct LoopFramePair: Equatable, Sendable {
+            public let primary: JarvisFilamentOrbFrame
+            public let secondary: JarvisFilamentOrbFrame
+            public let blend: Double
+
+            public init(primary: JarvisFilamentOrbFrame, secondary: JarvisFilamentOrbFrame, blend: Double) {
+                self.primary = primary
+                self.secondary = secondary
+                self.blend = blend
+            }
+        }
+
+        /// Animator-time cycle matched to each state's dominant periodic motion (within CarPlay's 0.3–5.0 s range).
         public var cycleDuration: Double {
             switch self {
-            case .listening, .reconnecting: 2.4
-            case .connecting, .thinking, .speaking: 2.0
+            case .connecting: 2 * .pi / 2.2
+            case .listening: 2 * .pi / 3.325
+            case .thinking: 1.0 / 0.45
+            case .speaking: 2.0
+            case .reconnecting: 4 * .pi / 5.0
             }
+        }
+
+        /// Playback duration for CarPlay's animated image, scaled by `motionScale` and clamped to 0.3–5.0 s.
+        public func loopDuration(motionScale: Double) -> Double {
+            let speed = min(1.6, max(0.25, motionScale))
+            return min(5.0, max(0.3, cycleDuration / speed))
         }
 
         /// Constant level while listening avoids phase whips when `t * (2.2 + level * 2.5)` is evaluated per frame.
@@ -54,6 +76,48 @@ public enum JarvisCarPlayPresentation {
             case .listening: 0.45
             case .speaking: 0.55 + 0.25 * sin(progress * 2 * .pi)
             case .connecting, .thinking, .reconnecting: nil
+            }
+        }
+
+        /// Produces a seamless periodic CarPlay frame sequence without changing the shared orb formula.
+        /// Captures two cycles and cross-fades `raw[i + count]` into `raw[i]` so the wrap matches frame 0.
+        public func loopFramePairs(frameCount: Int = 10) -> [LoopFramePair] {
+            let count = max(2, frameCount)
+            var animator = JarvisFilamentOrbAnimator()
+            let warmupInput = JarvisFilamentOrbInput(
+                state: orbState,
+                audioLevel: warmupAudioLevel,
+                motionScale: 1,
+                reduceMotion: false
+            )
+            for _ in 0..<16 { _ = animator.advance(by: 0.05, warmupInput) }
+            let step = cycleDuration / Double(count)
+            let substeps = max(1, Int(ceil(step / 0.04)))
+            let subDelta = step / Double(substeps)
+            var raw: [JarvisFilamentOrbFrame] = []
+            raw.reserveCapacity(count * 2)
+            for index in 0..<(count * 2) {
+                let progress = Double(index % count) / Double(count)
+                let input = JarvisFilamentOrbInput(
+                    state: orbState,
+                    audioLevel: sampleAudioLevel(progress: progress),
+                    motionScale: 1,
+                    reduceMotion: false
+                )
+                var frame = animator.advance(by: subDelta, input)
+                if substeps > 1 {
+                    for _ in 1..<substeps {
+                        frame = animator.advance(by: subDelta, input)
+                    }
+                }
+                raw.append(frame)
+            }
+            return (0..<count).map { index in
+                LoopFramePair(
+                    primary: raw[index + count],
+                    secondary: raw[index],
+                    blend: Double(index) / Double(count)
+                )
             }
         }
 
@@ -148,9 +212,13 @@ public enum JarvisCarPlayPresentation {
         signInRequired: Bool,
         microphoneDenied: Bool
     ) -> VoiceOutcome {
+        // While a fresh start or retry is in flight, ignore stale failure state and flags until performStart settles.
+        if starting && (state == .idle || state == .ended || state == .failed) {
+            return .active(.connecting)
+        }
         if microphoneDenied { return .alert(.microphoneUnavailable) }
         if signInRequired { return .alert(.signInRequired) }
-        if state == .ended || state == .idle { return starting ? .active(.connecting) : .ended }
+        if state == .ended || state == .idle { return .ended }
         if state == .failed { return .alert(.voiceUnavailable) }
         if connection == .lost || connection == .retrying { return .active(.reconnecting) }
         switch state {

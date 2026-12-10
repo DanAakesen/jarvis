@@ -79,6 +79,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var startsWithCamera = false
     private var captureTask: Task<Void, Never>?
     private var captureReadinessTask: Task<Void, Never>?
+    private var interruptionTimeoutTask: Task<Void, Never>?
     private var screenShareMonitorTask: Task<Void, Never>?
     var carPlayConnected = false
     private var startedFromCarPlay = false
@@ -92,6 +93,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var sessionGeneration = 0
     private var isStarting = false
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
+    private var interruptionMachine = VoiceAudioInterruptionStateMachine()
+    private var isAudioInterrupted = false
+    private var stateBeforeInterruption: VoiceSessionState?
     private var isEnding = false
     private var screenshotState: VoiceSessionState?
     private var sessionReportsSpeech = false
@@ -890,6 +894,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard screenshotState == nil, captureTask == nil else { return }
         do {
             let stream = try audio.startCapture()
+            _ = interruptionMachine.apply(.sessionStarted)
+            isAudioInterrupted = false
+            stateBeforeInterruption = nil
             isOnSpeaker = Self.usesSpeaker
             let notifications = NotificationCenter.default
             audioRouteObserver = notifications.publisher(for: AVAudioSession.routeChangeNotification)
@@ -910,12 +917,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 }
             isAudioReady = false
             let generation = sessionGeneration
-            captureReadinessTask?.cancel()
-            captureReadinessTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                guard let self, self.sessionGeneration == generation, !self.isAudioReady else { return }
-                self.failAudioCapture()
-            }
+            startCaptureReadinessWatch(generation: generation)
             if let sessionID = liveActivitySessionID {
                 let language = appLanguage
                 do {
@@ -929,7 +931,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             captureTask = Task { @MainActor [weak self] in
                 for await pcm16 in stream {
                     guard let self, !Task.isCancelled, self.sessionGeneration == generation else { return }
-                    guard !pcm16.isEmpty else { continue }
+                    guard !self.isAudioInterrupted, !pcm16.isEmpty else { continue }
                     // Silence still produces PCM frames. A running engine alone
                     // does not prove the microphone tap actually started.
                     if !self.isAudioReady {
@@ -964,25 +966,63 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         .default
     }
 
+    private func startCaptureReadinessWatch(generation: Int) {
+        captureReadinessTask?.cancel()
+        captureReadinessTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard let self, self.sessionGeneration == generation, !self.isAudioReady, !self.isAudioInterrupted else { return }
+            self.failAudioCapture()
+        }
+    }
+
     private func handleAudioInterruption(_ notification: Notification) {
         guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
         switch type {
         case .began:
+            guard interruptionMachine.apply(.interruptionBegan) == .pauseAndStartTimeout else { return }
+            isAudioInterrupted = true
+            stateBeforeInterruption = voiceState
+            isAudioReady = false
+            captureReadinessTask?.cancel()
+            captureReadinessTask = nil
             audio.pauseForInterruption()
-            updateSpeechPresentation()
+            voiceState = .reconnecting(attempt: 0)
+            liveActivity.update(state: voiceState, isMuted: isMuted)
+            let generation = sessionGeneration
+            interruptionTimeoutTask?.cancel()
+            interruptionTimeoutTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(VoiceAudioInterruptionStateMachine.timeoutSeconds)) }
+                catch { return }
+                guard let self, self.sessionGeneration == generation, !self.isEnding else { return }
+                guard self.interruptionMachine.apply(.interruptionTimedOut) == .endCall else { return }
+                await self.end(returnToChat: !self.startedFromCarPlay)
+            }
         case .ended:
             let options = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
                 .map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
-            if options.contains(.shouldResume) {
-                do {
-                    try audio.resumeAfterInterruption()
-                    isOnSpeaker = Self.usesSpeaker
-                } catch {
-                    failAudioCapture()
-                }
-            } else {
-                audio.endInterruptionWithoutResume()
+            let action = interruptionMachine.apply(.interruptionEnded(shouldResume: options.contains(.shouldResume)))
+            guard case .resume(let reactivateSession) = action else { return }
+            interruptionTimeoutTask?.cancel()
+            interruptionTimeoutTask = nil
+            guard !isEnding, isSessionActive, captureTask != nil else {
+                isAudioInterrupted = false
+                stateBeforeInterruption = nil
+                return
+            }
+            do {
+                try audio.resumeAfterInterruption(reactivateSession: reactivateSession)
+                isAudioInterrupted = false
+                let restored = stateBeforeInterruption ?? .listening
+                stateBeforeInterruption = nil
+                voiceState = restored
+                isOnSpeaker = Self.usesSpeaker
+                liveActivity.update(state: voiceState, isMuted: isMuted)
+                updateSpeechPresentation()
+                startCaptureReadinessWatch(generation: sessionGeneration)
+            } catch {
+                isAudioInterrupted = false
+                stateBeforeInterruption = nil
                 failAudioCapture()
             }
         @unknown default:
@@ -1004,6 +1044,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private var canSendAudio: Bool {
+        guard !isAudioInterrupted else { return false }
         switch voiceState {
         case .thinking, .listening, .speaking:
             return true
@@ -1014,6 +1055,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func stopAudio() {
         mapSpeech.stop()
+        interruptionTimeoutTask?.cancel()
+        interruptionTimeoutTask = nil
+        _ = interruptionMachine.apply(.sessionEnded)
+        isAudioInterrupted = false
+        stateBeforeInterruption = nil
         captureReadinessTask?.cancel()
         captureReadinessTask = nil
         captureTask?.cancel()
@@ -1025,7 +1071,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func updateSpeechPresentation() {
-        guard sessionReportsSpeech, !isEnding else { return }
+        guard sessionReportsSpeech, !isEnding, !isAudioInterrupted else { return }
         let next: VoiceSessionState = audio.isPlayingSpeech ? .speaking : (relayThinking ? .thinking : .listening)
         guard voiceState != next else { return }
         voiceState = next
@@ -1034,6 +1080,34 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func receiveSessionState(_ state: VoiceSessionState) {
         sessionReportsSpeech = state == .speaking
+        if isAudioInterrupted {
+            if state == .failed || state == .ended {
+                interruptionTimeoutTask?.cancel()
+                interruptionTimeoutTask = nil
+                _ = interruptionMachine.apply(.sessionEnded)
+                isAudioInterrupted = false
+                stateBeforeInterruption = nil
+            } else {
+                switch state {
+                case .thinking, .listening:
+                    connectionPresentationState = connectionPresentationMachine.apply(.connected)
+                case .reconnecting:
+                    connectionPresentationState = connectionPresentationMachine.apply(.connectionDropped)
+                    activeResponseID = nil
+                    audio.stopPlayback()
+                case .connecting where connectionPresentationState == .lost:
+                    connectionPresentationState = connectionPresentationMachine.apply(.retryRequested)
+                case .idle, .connecting, .speaking, .failed, .ended:
+                    break
+                }
+                stateBeforeInterruption = state
+                if case .reconnecting = state {
+                    voiceState = state
+                    liveActivity.update(state: state, isMuted: isMuted)
+                }
+                return
+            }
+        }
         if sessionReportsSpeech {
             updateSpeechPresentation()
             return
