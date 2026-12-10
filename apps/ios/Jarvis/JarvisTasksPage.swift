@@ -384,9 +384,11 @@ struct JarvisTasksPage: View {
     // MARK: Floating layer
 
     @ViewBuilder private var floating: some View {
-        VStack(alignment: .trailing, spacing: JarvisTaskMetrics.gap) {
+        HStack(alignment: .bottom, spacing: JarvisTaskMetrics.gap) {
             if let toast = controller.toast {
                 toastView(toast)
+            } else {
+                Spacer(minLength: 0)
             }
             if draft == nil, openID == nil {
                 addButton
