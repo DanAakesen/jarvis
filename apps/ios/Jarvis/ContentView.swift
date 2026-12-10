@@ -67,7 +67,11 @@ struct ContentView: View {
         let settingsPreview = arguments.contains("--screenshot-settings-fixture")
         let voiceConnectionScreenshot = arguments.contains("--screenshot-voice-connection-lost")
         let factoryScreenshot = JarvisFactoryScreenshotConfiguration.parse(arguments: arguments)
+#if DEBUG
         let factoryFixtureMode = navigationFixtureMode || arguments.contains("--screenshot-factory-fixture")
+#else
+        let factoryFixtureMode = false
+#endif
         let healthFixtureMode = navigationFixtureMode || arguments.contains("--screenshot-health-fixture")
         let healthState = healthFixtureMode ? arguments.first(where: {
             $0.hasPrefix("--screenshot-health-state=")
