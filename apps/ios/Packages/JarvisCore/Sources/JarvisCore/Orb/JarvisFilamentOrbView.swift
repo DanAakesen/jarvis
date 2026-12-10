@@ -20,6 +20,7 @@ public struct JarvisFilamentOrb: View {
     let colors: JarvisFilamentOrbColors?
     let motionScale: Double?
     let isPaused: Bool
+    let maximumFramesPerSecond: Double
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -35,14 +36,17 @@ public struct JarvisFilamentOrb: View {
     ///   - colors: the theme's ink, accent, caution and critical. `nil` uses Orange for the current colour scheme.
     ///   - motionScale: overrides the profile's `motionScale` (0 to 2). `nil` reads it from the environment.
     ///   - isPaused: holds the current frame while the orb is covered or off screen.
+    ///   - maximumFramesPerSecond: the frame-rate ceiling; the Watch uses 30 to save battery.
     public init(state: JarvisFilamentOrbState, audioLevel: Double? = nil, isMicMuted: Bool = false,
-                colors: JarvisFilamentOrbColors? = nil, motionScale: Double? = nil, isPaused: Bool = false) {
+                colors: JarvisFilamentOrbColors? = nil, motionScale: Double? = nil, isPaused: Bool = false,
+                maximumFramesPerSecond: Double = 60) {
         self.state = state
         self.audioLevel = audioLevel
         self.isMicMuted = isMicMuted
         self.colors = colors
         self.motionScale = motionScale
         self.isPaused = isPaused
+        self.maximumFramesPerSecond = max(1, maximumFramesPerSecond)
     }
 
     public var body: some View {
@@ -54,7 +58,8 @@ public struct JarvisFilamentOrb: View {
             if input.effectiveScale == 0 {
                 canvas(clock.frame(at: nil, input), palette)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 60, paused: isPaused || scenePhase != .active)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / maximumFramesPerSecond,
+                                        paused: isPaused || scenePhase != .active)) { timeline in
                     canvas(clock.frame(at: timeline.date, input), palette)
                 }
             }
@@ -281,7 +286,7 @@ struct JarvisFilamentOrbPainter {
             if q.turbulence > 0.01 { r *= 1 + q.turbulence * 0.09 * sin(t * 2.6 * p.brightness + p.phase * 5) }
             var alpha = p.brightness * q.alpha * alphaScale
             if weights.listen > 0.01 && p.band > 0 {
-                let band = 0.5 + 0.5 * sin(p.radius * 13 + t * (2.2 + level * 2.5))
+                let band = 0.5 + 0.5 * sin(p.radius * 13 + frame.listenPhase)
                 alpha *= 1 - weights.listen * 0.55 + weights.listen * (0.35 + level * 1.5) * band * band * band
             }
             if weights.reconnect > 0.01 {

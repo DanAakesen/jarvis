@@ -60,5 +60,5 @@ The lights' frame loop stops while the composer is covered (a sheet, the sidebar
 
 - **iPhone:** `JarvisComposerBar` (Home and Chat), `JarvisComposerLights`, `JarvisComposerTrailingButton` and `JarvisLiveIcon` in the app; the geometry in `JarvisCore/Chat/ComposerLights.swift`.
 - **Windows:** `ComposerDock` and `composer-lights.mjs`; `LiveIcon` for the live icons.
-- **Apple Watch:** the idle and working laps and the ring buttons, with no caret mode (there is no text field with a caret). Not built yet.
+- **Apple Watch:** the idle and working laps and the ring buttons, with no caret mode (there is no text field with a caret). Built in `apps/ios/Watch/WatchComposerLights.swift` and `WatchComponents.swift`; the edge path is a copy of the iPhone `JarvisComposerLights` because that lives in the iPhone target.
 - **Windows widget:** its compact composer (`.jv-composer`) has the ring button; its lights follow the app's composer when the widget is built.

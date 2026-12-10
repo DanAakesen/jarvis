@@ -189,7 +189,7 @@ export class WorkspaceCommandBroker {
   requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal) {
     const connection = this.originatingConnection(origin);
     if (!connection?.snapshot || (origin.tabId && request.tabId !== origin.tabId)) {
-      throw new ToolRefusal('The originating Windows browser tab is unavailable.');
+      throw new ToolRefusal('The originating internal browser tab is unavailable.');
     }
     return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant);
   }

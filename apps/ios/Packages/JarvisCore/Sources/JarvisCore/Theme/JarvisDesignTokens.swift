@@ -214,6 +214,16 @@ public struct JarvisShadowToken: Equatable, Sendable {
 
 public enum JarvisFontWeight: Int, Sendable {
     case regular = 400, medium = 500, semibold = 600
+
+    /// The PostScript name of the bundled Geist (or Geist Mono) face for this weight, shared by iPhone and Watch.
+    public func fontFaceName(mono: Bool = false) -> String {
+        let family = mono ? "GeistMono" : "Geist"
+        switch self {
+        case .regular: return family + "-Regular"
+        case .medium: return family + "-Medium"
+        case .semibold: return family + "-SemiBold"
+        }
+    }
 }
 
 /// One text style of the type scale. Sizes are points; tracking is in em.

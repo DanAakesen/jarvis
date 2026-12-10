@@ -29,7 +29,7 @@ export function createRecipeModule(): BackendModule {
           },
         }, async (_request, reply) => {
           reply.header('Cache-Control', 'no-store');
-          return reply.code(204).send();
+          return reply.code(404).send({ error: 'Routine not found' });
         });
       }
       for (const path of ['/routines/:id', '/recipes/:id']) {
@@ -42,7 +42,7 @@ export function createRecipeModule(): BackendModule {
           },
         }, async (_request, reply) => {
           reply.header('Cache-Control', 'no-store');
-          return reply.code(204).send();
+          return reply.code(404).send({ error: 'Routine not found' });
         });
       }
     },

@@ -4,7 +4,7 @@ import SwiftUI
 /// The pages Settings pushes. Rows that need the older resource views (routines, targets, deployments and so on)
 /// keep those views until they are rebuilt.
 enum JarvisSettingsPageID: Hashable {
-    case instructions, models, roleModels, limits, factory, appearance, proactive, account, location
+    case instructions, models, roleModels, limits, factory, appearance, proactive, account, location, notifications
     case savedMemories, routines, trainingTargets, nutritionTargets, healthGoals, healthCredential
     case deployments, newDeployment
 }

@@ -78,6 +78,7 @@ targets:
     sources:
       - path: Watch
       - path: Jarvis/VoiceAudioEngine.swift
+      - path: Jarvis/Fonts
     dependencies:
       - package: JarvisCore
         product: JarvisCore

@@ -506,7 +506,7 @@ describe('PI gateway', () => {
       expect(JSON.stringify(turnLogs)).not.toContain(description);
     });
 
-    it('adds a shared-tab hint on typed Windows browser turns, omits it when unshared, and leaves Voice unchanged', async () => {
+    it('adds shared internal-browser hints on Windows Chat and Voice turns and uses the internal-browser default when unshared', async () => {
       const { gateway, calls } = setup([reply, reply, reply]);
       const signal = new AbortController().signal;
       for await (const chunk of gateway.stream({
@@ -521,14 +521,16 @@ describe('PI gateway', () => {
 
       const texts = turnTexts(calls);
       expect(texts).toHaveLength(3);
-      expect(texts[0]).toContain('The owner shared the originating Windows browser tab for this turn.');
-      expect(texts[0]).toContain('call with mode "observe"');
-      expect(texts[0]).toContain('A request to go to another site, or anything needing Dan’s sign-ins');
-      expect(texts[0]).not.toContain('only shows pages for Dan to read');
-      expect(texts[1]).not.toContain('The owner shared the originating Windows browser tab for this turn.');
-      expect(texts[1]).toContain('only shows pages for Dan to read');
-      expect(texts[2]).toContain('The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared.');
-      expect(texts[2]).toContain('only shows pages for Dan to read');
+      expect(texts[0]).toContain('The owner shared the originating internal browser tab for this turn.');
+      expect(texts[0]).toContain('make ONE call with mode "observe"');
+      expect(texts[0]).toContain('ONLY when Dan explicitly asks for the external browser (Chrome)');
+      expect(texts[0]).not.toContain('ask Dan to share the tab before reading');
+      expect(texts[1]).not.toContain('The owner shared the originating internal browser tab for this turn.');
+      expect(texts[1]).toContain('By default, web navigation');
+      expect(texts[1]).toContain('internal browser');
+      expect(texts[2]).toContain('The owner shared the originating internal browser tab for this call.');
+      expect(texts[2]).toContain('explicitly shared with this turn');
+      expect(texts[2]).toContain('make ONE call with mode "observe"');
     });
   });
 

@@ -53,7 +53,7 @@ describe('a browser task that cannot start says why and what to do', () => {
     const tabs = ['tab_1', 'tab_2'].map((id) => ({ id, title: `Page ${id}`, url: `https://example.com/${id}`, focused: false }));
     const error = await refusal(run({ pc_browser_tabs: { tabs, nextOffset: null } }, { goal: 'Click the Search button' }));
     expect(error.message).toBe(
-      'Chrome has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
+      'The external browser (Chrome) has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
     );
   });
 });

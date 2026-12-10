@@ -408,11 +408,13 @@ describe('Fastify backend', () => {
 
     for (const url of [`/routines/${id}`, `/recipes/${id}`]) {
       const patch = await app.inject({ method: 'PATCH', url, headers, payload: { name: 'Renamed' } });
-      expect(patch.statusCode).toBe(204);
+      expect(patch.statusCode).toBe(404);
       expect(patch.headers['cache-control']).toBe('no-store');
+      expect(patch.json()).toEqual({ error: 'Routine not found' });
       const del = await app.inject({ method: 'DELETE', url, headers });
-      expect(del.statusCode).toBe(204);
+      expect(del.statusCode).toBe(404);
       expect(del.headers['cache-control']).toBe('no-store');
+      expect(del.json()).toEqual({ error: 'Routine not found' });
     }
 
     expect((await app.inject({ method: 'DELETE', url: '/recipes/not-a-valid-id', headers })).statusCode).toBe(400);

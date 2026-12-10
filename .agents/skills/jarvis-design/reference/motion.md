@@ -127,7 +127,7 @@ Dan's rules: "significant movement when speaking, less when acting, and more cal
 ## Watch, widgets, notifications
 
 - **Watch Home:** scroll with the crown through what matters now; the pages are the last part of the same list. A button at the top starts a chat.
-- **Watch composer and buttons:** the idle and working laps of the composer lights and the ring buttons (Voice, Send, Stop), with no caret mode. Not built yet.
+- **Watch composer and buttons:** the idle and working laps of the composer lights and the ring buttons (Voice, Send, Stop), with no caret mode. Built for Chat in `WatchComposerLights`; Chat and Voice use `WatchMotion`, which reads the same durations and Reduce Motion rule as the iPhone.
 - **Smart Stack:** Up next rises by itself before an event.
 - **Live Activities:** a running Factory task and a voice session. No travel or driving activities.
 - **Dictate** (widget, Control Centre, Action button): opens a small dialog to write or dictate and send; Jarvis decides whether it is a task, a note or an order.

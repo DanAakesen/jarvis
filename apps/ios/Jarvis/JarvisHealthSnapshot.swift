@@ -29,6 +29,12 @@ struct JarvisHealthSnapshot {
     var scaleRefreshFailed = false
     var liftWriteFailed = false
     var deletingLiftID: String?
+    /// Workouts and lifts saved on this iPhone that the server has not accepted yet.
+    var pending: [JarvisPendingTraining] = []
+    /// The first day from which saved workouts are all loaded (muscle groups, edit, filter); nil when the whole window is.
+    var savedWorkoutsFrom: String?
+    var deletingWorkoutID: String?
+    var workoutWriteFailed = false
     var canLog = true
     var canLogMeal = true
     /// Every body reading ever stored; nil until the All span was opened.
@@ -50,10 +56,22 @@ struct JarvisHealthActions {
     var logWorkout: () -> Void = {}
     var editLift: (JarvisEditableLift) -> Void = { _ in }
     var deleteLift: (JarvisEditableLift) -> Void = { _ in }
+    var editWorkout: (JarvisEditableWorkout) -> Void = { _ in }
+    var deleteWorkout: (String) -> Void = { _ in }
+    var retryPending: (UUID) -> Void = { _ in }
+    var discardPending: (UUID) -> Void = { _ in }
     var loadMoreLifts: () -> Void = {}
     var retryLifts: () -> Void = {}
     var loadAllBody: () async -> Void = {}
     var photo: ((Data) -> Void)?
+}
+
+/// A saved workout the person can change. The id is the server's own, never derived from what is shown.
+struct JarvisEditableWorkout: Identifiable, Equatable {
+    let id: String
+    let muscleGroups: [JarvisMuscleGroup]
+    /// The minutes saved on the workout itself, not the device's duration of a merged workout.
+    let durationMinutes: Int?
 }
 
 struct JarvisHealthSession: Identifiable {
@@ -66,6 +84,16 @@ struct JarvisHealthSession: Identifiable {
     let minutes: Double?
     let averageHeartRate: Double?
     let kcal: Double?
+    let muscleGroups: [JarvisMuscleGroup]
+    /// The id of the saved training workout behind this row, when it has one.
+    let manualID: String?
+    /// The minutes saved on the training workout; nil when it has none or the row has no saved workout.
+    let manualMinutes: Int?
+
+    var editable: JarvisEditableWorkout? {
+        guard let manualID else { return nil }
+        return JarvisEditableWorkout(id: manualID, muscleGroups: muscleGroups, durationMinutes: manualMinutes)
+    }
 }
 
 enum JarvisHealthSeries {
@@ -130,12 +158,20 @@ enum JarvisHealthSeries {
                 ?? start.map({ JarvisHealthPeriod.make(.today, now: $0).startDate }) else { return nil }
             let id = row["id"]?.stringValue ?? row["healthkit_id"]?.stringValue
                 ?? "\(day)-\(row["start_at"]?.stringValue ?? String(index))"
+            let groups: [JarvisMuscleGroup]
+            if case .array(let values)? = row["muscle_groups"] {
+                groups = JarvisMuscleGroup.normalized(values.compactMap { $0.stringValue.flatMap(JarvisMuscleGroup.init(rawValue:)) })
+            } else {
+                groups = []
+            }
             return JarvisHealthSession(
                 id: id, row: row, day: day, start: start,
                 name: workoutName(row, language: language),
                 kind: JarvisHealthLogic.workoutKind(row["workout_type"]?.stringValue),
                 minutes: row["duration_seconds"]?.numberValue.map { $0 / 60 },
-                averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row)
+                averageHeartRate: row["avg_heart_rate"]?.numberValue, kcal: workoutKcal(row),
+                muscleGroups: groups, manualID: row["manual_workout_id"]?.stringValue,
+                manualMinutes: row["manual_workout_minutes"]?.numberValue.map { Int($0.rounded()) }
             )
         }
         return list.sorted { ($0.start ?? .distantPast, $0.id) > ($1.start ?? .distantPast, $1.id) }
@@ -173,8 +209,10 @@ enum JarvisHealthSeries {
                   let reps = row["reps"]?.numberValue, let sets = row["sets"]?.numberValue,
                   let stamp = row["performedAt"]?.stringValue else { return nil }
             let day = JarvisHealthLogic.day(stamp) ?? String(stamp.prefix(10))
+            var isBest = false
+            if case .bool(true)? = row["isBest"] { isBest = true }
             return JarvisLiftEntry(id: item.id, exercise: name, day: day, performedAt: instant(stamp),
-                                   weightKg: weight, reps: Int(reps), sets: Int(sets))
+                                   weightKg: weight, reps: Int(reps), sets: Int(sets), isBest: isBest)
         }
     }
 

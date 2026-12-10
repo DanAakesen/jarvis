@@ -1,7 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// Home and Health share the same dated workout and lift forms.
+/// Home and Health share the same dated workout and max-lift forms. Both save through the on-device outbox, so an
+/// entry that cannot be sent stays on the iPhone, is shown as not sent, and goes out once when the connection is back.
 struct JarvisTodayGymSheet: View {
     enum Kind { case workout, lift }
 
@@ -9,7 +10,9 @@ struct JarvisTodayGymSheet: View {
         case idle
         case saving
         case saved
-        case failed(JarvisTodayLocalizationKey)
+        /// Kept on this iPhone and not accepted by the server yet; saving again would add a second entry.
+        case kept(rejected: Bool)
+        case failed(String)
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -21,21 +24,26 @@ struct JarvisTodayGymSheet: View {
     let language: JarvisAppLanguage
     let kind: Kind
 
-    @State private var session: JarvisGymSessionType?
+    @State private var groups: [JarvisMuscleGroup] = []
+    @State private var minutes = ""
     @State private var liftName = ""
-    @State private var manualSession: JarvisGymSessionType = .chest
-    @State private var memory = JarvisLiftNameMemory.load()
     @State private var weight = ""
     @State private var reps = ""
     @State private var sets = ""
+    @State private var valuesFromPrefill = false
+    @State private var exercises: [JarvisExerciseSuggestion] = []
     @State private var date: Date?
+    @State private var openedAt: Date
     @State private var status: Status = .idle
 
     init(model: JarvisTodayModel, language: JarvisAppLanguage, kind: Kind) {
         self.model = model
         self.language = language
         self.kind = kind
-        _date = State(initialValue: model.now)
+        // The model's clock can be hours old (after midnight, before a refresh); the sheet starts from the real now.
+        let opened = Date()
+        _openedAt = State(initialValue: opened)
+        _date = State(initialValue: opened)
     }
 
     private var prefix: String { kind == .workout ? "today.workout" : "today.lift" }
@@ -45,42 +53,61 @@ struct JarvisTodayGymSheet: View {
     }
 
     private var trimmedName: String { liftName.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var knownSession: JarvisGymSessionType? { memory.session(for: trimmedName) }
-    private var liftSession: JarvisGymSessionType { knownSession ?? manualSession }
 
-    private var parsedLift: JarvisGymLift? {
-        guard !trimmedName.isEmpty,
-              let kilos = Double(weight.replacingOccurrences(of: ",", with: ".")),
-              let repCount = Int(reps), let setCount = Int(sets) else { return nil }
-        let lift = JarvisGymLift(exercise: trimmedName, weightKg: kilos, reps: repCount, sets: setCount)
-        return lift.isValid ? lift : nil
+    /// The workout minutes: empty is fine, anything else must be a whole number the server accepts.
+    private var parsedMinutes: (isValid: Bool, value: Int?) {
+        let text = minutes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return (true, nil) }
+        guard case .success(let value) = JarvisNumberInput.integer(text, in: JarvisTrainingLimits.minutes) else { return (false, nil) }
+        return (true, value)
+    }
+
+    private var minutesMessage: String? {
+        parsedMinutes.isValid ? nil : "Minutes must be a whole number from 1 to \(JarvisTrainingLimits.minutes.upperBound)."
+    }
+
+    private var liftNumbers: Result<JarvisLiftNumbers, JarvisLiftNumbers.Problem> {
+        JarvisLiftNumbers.parse(weight: weight, reps: reps, sets: sets)
+    }
+
+    /// Shown only for a field that has text, so an empty form does not start with a complaint.
+    private var liftMessage: String? {
+        JarvisLiftNumbers.typedProblem(weight: weight, reps: reps, sets: sets)?.message
+    }
+
+    private func liftDraft() -> JarvisLiftDraft? {
+        guard case .success(let numbers) = liftNumbers else { return nil }
+        let draft = JarvisLiftDraft(
+            idempotencyKey: UUID(), exerciseName: trimmedName, weightKg: numbers.weightKg, reps: numbers.reps, sets: numbers.sets
+        )
+        return draft.isValid ? draft : nil
     }
 
     private var canSave: Bool {
         guard date != nil else { return false }
         switch status {
-        case .saving, .saved, .failed(.saveOutcomeUnknown): return false
+        case .saving, .saved, .kept: return false
         default: break
         }
         switch kind {
-        case .workout: return session != nil
-        case .lift: return parsedLift != nil
+        case .workout: return !groups.isEmpty && parsedMinutes.isValid
+        case .lift: return liftDraft() != nil
         }
     }
 
     private var dateBinding: Binding<Date> {
-        Binding(get: { date ?? model.now }, set: { date = $0 })
+        Binding(get: { date ?? openedAt }, set: { date = $0 })
     }
 
     private func resetStatus() {
-        if status != .saving, status != .saved { status = .idle }
+        if case .failed = status { status = .idle }
     }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    DatePicker(copy(.logDate), selection: dateBinding, in: ...model.now, displayedComponents: .date)
+                    DatePicker(copy(.logDate), selection: dateBinding, in: ...openedAt, displayedComponents: .date)
                         .environment(\.locale, language.locale)
                         .accessibilityIdentifier("today.log.date")
                         .padding(.horizontal)
@@ -89,17 +116,7 @@ struct JarvisTodayGymSheet: View {
                     if kind == .lift {
                         liftFields
                     } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(copy(.sessionTypeGroup)).font(.headline)
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), alignment: .leading) {
-                                ForEach(JarvisGymSessionType.loggable) { option in
-                                    choiceRow(title: option.title(language: language), isSelected: session == option,
-                                              identifier: "today.workout.session.\(option.rawValue)") { session = option }
-                                }
-                            }
-                        }
-                        .padding()
-                        .jarvisDashboardSurface()
+                        workoutFields
                     }
                 }
                 .padding(.horizontal)
@@ -109,19 +126,7 @@ struct JarvisTodayGymSheet: View {
             .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
             .jarvisAmbientBackground()
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if let message = statusMessage {
-                    Label(message.text, systemImage: message.symbol)
-                        .foregroundStyle(message.isError ? JarvisStatusRole.failure.color : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-                        .padding(.horizontal)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityAddTraits(.updatesFrequently)
-                        .accessibilityIdentifier("today.log.status")
-                        .id(status == .saved)
-                        .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
-                }
-            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { statusView }
             .navigationTitle(copy(kind == .workout ? .logWorkout : .logLift))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -135,12 +140,52 @@ struct JarvisTodayGymSheet: View {
                 )
             }
         }
-        .jarvisSheetChrome(detents: [.height(formHeight > 0 ? formHeight + 66 + (statusMessage == nil ? 0 : 48) : 390), .large], dragIndicator: .visible)
+        .jarvisSheetChrome(detents: [.height(formHeight > 0 ? formHeight + 66 + 72 : 390), .large], dragIndicator: .visible)
         .accessibilityIdentifier("\(prefix).sheet")
         .interactiveDismissDisabled(status == .saving)
         .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisThemeSpec.baseline.motion.short), value: status)
         .jarvisHaptics(.success, trigger: status == .saved) { _, saved in saved }
+        .task {
+            guard kind == .lift else { return }
+            let cache = JarvisExerciseCache()
+            exercises = cache.load()
+            guard let client = model.healthClient, let fresh = try? await client.exercises() else { return }
+            exercises = fresh
+            cache.save(fresh)
+        }
     }
+
+    // MARK: Workout
+
+    private var workoutFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Muscle groups trained").font(.headline)
+            Text("Tap every group you trained in this workout. Pick at least one.")
+                .font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), alignment: .leading) {
+                ForEach(JarvisMuscleGroup.allCases) { group in
+                    JarvisChip(
+                        title: group.title, isOn: groups.contains(group), isLarge: false,
+                        identifier: "today.workout.group.\(group.rawValue)"
+                    ) {
+                        if let index = groups.firstIndex(of: group) {
+                            groups.remove(at: index)
+                        } else {
+                            groups = JarvisMuscleGroup.normalized(groups + [group])
+                        }
+                        resetStatus()
+                    }
+                }
+            }
+            Divider()
+            numberField("Minutes (optional)", text: $minutes, keyboard: .numberPad, id: "minutes", prefix: "today.workout")
+            if let minutesMessage { problemText(minutesMessage, id: "today.workout.minutes.problem") }
+        }
+        .padding()
+        .jarvisDashboardSurface()
+    }
+
+    // MARK: Max lift
 
     private var liftFields: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -149,120 +194,157 @@ struct JarvisTodayGymSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .textInputAutocapitalization(.sentences)
                 .accessibilityIdentifier("today.lift.name")
-                .onChange(of: liftName) { resetStatus() }
-            let suggestions = memory.suggestions(matching: liftName, language: language)
+                .onChange(of: liftName) {
+                    resetStatus()
+                    prefillIfKnown()
+                }
+            let suggestions = JarvisExerciseList.matching(liftName, in: exercises)
             if !suggestions.isEmpty {
                 ScrollView(.horizontal) {
                     JarvisThemeHStack(spacing: .small) {
                         ForEach(suggestions) { suggestion in
-                            JarvisLabelledButton(title: suggestion.name, identifier: "today.lift.suggestion.\(suggestion.id)", isCompact: true) {
-                                liftName = suggestion.name
-                                resetStatus()
+                            JarvisLabelledButton(title: suggestion.exerciseName, identifier: "today.lift.suggestion.\(suggestion.exerciseKey)", isCompact: true) {
+                                liftName = suggestion.exerciseName
+                                fill(from: suggestion)
                             }
                         }
                     }
                 }
                 .scrollIndicators(.hidden)
             }
-            if !trimmedName.isEmpty, knownSession == nil {
-                LabeledContent(copy(.sessionTypeGroup)) {
-                    Picker(copy(.sessionTypeGroup), selection: $manualSession) {
-                        ForEach(JarvisGymSessionType.loggable) { option in
-                            Text(option.title(language: language)).tag(option)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .accessibilityIdentifier("today.lift.session")
-                }
-            }
             Divider()
             let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 12))
             layout {
-                numberField("kg", text: $weight, keyboard: .decimalPad, id: "weight")
-                numberField(copy(.reps), text: $reps, keyboard: .numberPad, id: "reps")
-                numberField(copy(.sets), text: $sets, keyboard: .numberPad, id: "sets")
+                numberField("kg", text: $weight, keyboard: .decimalPad, id: "weight", prefix: "today.lift")
+                numberField(copy(.reps), text: $reps, keyboard: .numberPad, id: "reps", prefix: "today.lift")
+                numberField(copy(.sets), text: $sets, keyboard: .numberPad, id: "sets", prefix: "today.lift")
             }
+            if let liftMessage { problemText(liftMessage, id: "today.lift.problem") }
         }
         .padding()
         .jarvisDashboardSurface()
     }
 
-    private func numberField(_ title: String, text: Binding<String>, keyboard: UIKeyboardType, id: String) -> some View {
+    private func problemText(_ message: String, id: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(.subheadline)
+            .foregroundStyle(JarvisStatusRole.failure.color)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(id)
+    }
+
+    private func fill(from suggestion: JarvisExerciseSuggestion) {
+        weight = suggestion.weightKg.formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
+        reps = String(suggestion.reps)
+        sets = String(suggestion.sets)
+        valuesFromPrefill = true
+        resetStatus()
+    }
+
+    /// An exact earlier exercise fills kg, reps and sets once, and never over numbers the person typed.
+    private func prefillIfKnown() {
+        guard let known = JarvisExerciseList.prefill(for: liftName, in: exercises),
+              valuesFromPrefill || (weight.isEmpty && reps.isEmpty && sets.isEmpty) else { return }
+        fill(from: known)
+    }
+
+    private func numberField(_ title: String, text: Binding<String>, keyboard: UIKeyboardType, id: String, prefix: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             TextField("—", text: text)
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(keyboard)
                 .accessibilityLabel(title)
-                .accessibilityIdentifier("today.lift.\(id)")
+                .accessibilityIdentifier("\(prefix).\(id)")
+                .onChange(of: text.wrappedValue) {
+                    if id != "minutes", !(valuesFromPrefill && text.wrappedValue == fillValue(id)) { valuesFromPrefill = false }
+                    resetStatus()
+                }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func choiceRow(
-        title: String, isSelected: Bool, identifier: String, action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            action()
-            resetStatus()
-        } label: {
-            HStack(spacing: 6) {
-                JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
-                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
-                    .accessibilityHidden(true)
-                Text(title).font(.subheadline).multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
-            .contentShape(Rectangle())
+    private func fillValue(_ id: String) -> String? {
+        guard let known = JarvisExerciseList.prefill(for: liftName, in: exercises) else { return nil }
+        switch id {
+        case "weight": return known.weightKg.formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
+        case "reps": return String(known.reps)
+        case "sets": return String(known.sets)
+        default: return nil
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier(identifier)
     }
 
-    private struct StatusMessage {
-        let text: String
-        let symbol: String
-        let isError: Bool
-    }
+    // MARK: Status and save
 
-    private var statusMessage: StatusMessage? {
+    @ViewBuilder
+    private var statusView: some View {
         switch status {
         case .idle:
-            return nil
+            EmptyView()
         case .saving:
-            return StatusMessage(text: copy(.saving), symbol: "arrow.triangle.2.circlepath", isError: false)
+            Label(copy(.saving), systemImage: "arrow.triangle.2.circlepath")
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+                .padding(.horizontal)
+                .accessibilityIdentifier("today.log.status")
         case .saved:
-            return StatusMessage(text: copy(.savedToVault), symbol: "checkmark.circle", isError: false)
-        case .failed(let key):
-            return StatusMessage(text: copy(key), symbol: "exclamationmark.triangle", isError: true)
+            EmptyView()
+        case .kept(let rejected):
+            VStack(alignment: .leading, spacing: 4) {
+                JarvisNotSentMark()
+                Text(rejected
+                    ? "The server did not accept this entry. It stays under Health > Training, where you can discard it."
+                    : "Kept on this iPhone. It is sent once when the connection is back.")
+                    .font(.subheadline)
+            }
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+            .padding(.horizontal)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.updatesFrequently)
+            .accessibilityIdentifier("today.log.status")
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(JarvisStatusRole.failure.color)
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+                .padding(.horizontal)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.updatesFrequently)
+                .accessibilityIdentifier("today.log.status")
         }
+    }
+
+    /// The chosen day at the current time of day.
+    private func moment(on day: Date) -> Date {
+        let calendar = Calendar.current
+        let now = Date()
+        let time = calendar.dateComponents([.hour, .minute], from: now)
+        var parts = calendar.dateComponents([.year, .month, .day], from: day)
+        parts.hour = time.hour
+        parts.minute = time.minute
+        return min(calendar.date(from: parts) ?? day, now)
     }
 
     private func save() async {
         guard let date, canSave else { return }
-        let target = kind == .workout ? session : liftSession
-        guard let target else { return }
-        status = .saving
-        do {
-            try await model.saveGymLog(
-                session: target, lift: kind == .lift ? parsedLift : nil, on: date
+        let payload: JarvisPendingTraining.Payload
+        switch kind {
+        case .workout:
+            payload = .workout(muscleGroups: groups, durationMinutes: parsedMinutes.value, startedAt: moment(on: date))
+        case .lift:
+            guard let draft = liftDraft() else { return }
+            payload = .lift(
+                exerciseName: draft.exerciseName, weightKg: draft.weightKg, reps: draft.reps, sets: draft.sets,
+                performedAt: moment(on: date)
             )
+        }
+        status = .saving
+        switch await model.logTraining(payload) {
+        case .saved:
             status = .saved
-            if kind == .lift {
-                memory.record(name: trimmedName, session: liftSession)
-                memory.save()
-            }
             dismiss()
-        } catch let error as JarvisGymLogError {
-            switch error {
-            case .unavailable: status = .failed(.saveUnavailable)
-            case .outcomeUnknown: status = .failed(.saveOutcomeUnknown)
-            case .invalidEntry, .failed: status = .failed(.saveFailed)
-            }
-        } catch {
-            status = .failed(.saveFailed)
+        case .notSent(let rejected):
+            status = .kept(rejected: rejected)
+        case .unavailable:
+            status = .failed(copy(.saveUnavailable))
         }
     }
 }
