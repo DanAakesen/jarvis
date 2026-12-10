@@ -11,6 +11,7 @@ export interface ProductionModules {
   readonly inbox?: BackendModule | undefined;
   readonly pi?: BackendModule | undefined;
   readonly webResearch: BackendModule | undefined;
+  readonly webSearch?: BackendModule | undefined;
   readonly htmlResearch: BackendModule | undefined;
   readonly google: BackendModule | undefined;
   readonly githubWebhook: BackendModule;
@@ -45,6 +46,7 @@ export function createProductionModules(modules: ProductionModules): BackendModu
     ...(modules.inbox ? [modules.inbox] : []),
     ...(modules.pi ? [modules.pi] : []),
     ...(modules.webResearch ? [modules.webResearch] : []),
+    ...(modules.webSearch ? [modules.webSearch] : []),
     ...(modules.htmlResearch ? [modules.htmlResearch] : []),
     ...(modules.google ? [modules.google] : []),
     modules.githubWebhook,

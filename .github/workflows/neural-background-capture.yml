@@ -254,6 +254,24 @@ jobs:
           done
           xcrun simctl ui "$PHONE_ID" appearance dark
           # --- End of the Voice screen block. ---
+          # --- Notes Graph, the native sphere (#2318): made-up vault, dark and light, then a short rotation. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for graph in rest search selected zoomed; do
+              run --graph-preview --graph-state="$graph"
+              sleep 6; shot "graph-$graph-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          run --graph-preview --graph-state=rest
+          sleep 3
+          GRAPH_SIMCTL="$(xcrun -f simctl)"
+          perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$GRAPH_SIMCTL" io "$PHONE_ID" recordVideo --codec=h264 --force "$OUT/graph-rotation.mp4" & GRAPH_REC=$!
+          sleep 8
+          kill -INT "$GRAPH_REC" 2>/dev/null || true
+          for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
+          kill -KILL "$GRAPH_REC" 2>/dev/null || true
+          # --- End of the Notes Graph. ---
           # --- iPhone camera and live video in the new design (#2309): neutral stand-in picture, dark and light.
           # Names start with camera-new- and video-new-. ---
           for appearance in dark light; do

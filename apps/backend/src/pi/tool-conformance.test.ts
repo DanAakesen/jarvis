@@ -40,8 +40,8 @@ it('can cite an original email, a primary calendar event, a Vault note and publi
     const note = await read('vault_read', { path: 'Personal/Reading list.md' }) as { evidence: object };
     const mail = await read('mail_search', { query: 'from:anna invoice' }) as { messages: { evidence: object }[] };
     const calendar = await read('calendar_list_events', { start: '2026-11-23', end: '2026-11-27' }) as { events: { evidence: object }[] };
-    const news = await read('web_research', { query: 'public library opening hours' }) as { sources: { evidence: object }[] };
-    const evidence = [note.evidence, mail.messages[0]!.evidence, calendar.events[0]!.evidence, news.sources[0]!.evidence];
+    const news = await read('search_web', { query: 'public library opening hours' }) as { results: { evidence: object }[] };
+    const evidence = [note.evidence, mail.messages[0]!.evidence, calendar.events[0]!.evidence, news.results[0]!.evidence];
     expect(evidence).toMatchObject([{ source: 'notes' }, { source: 'mail' }, { source: 'calendar' }, { source: 'news' }]);
     expect(JSON.stringify(wake.grant.brain!.evidence)).not.toContain('DKK 12,450');
     await read('message_dan', { text: 'I checked the original invoice and the calendar entry for your review.',
