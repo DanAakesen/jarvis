@@ -24,9 +24,12 @@ VISIBLE_COMPONENTS = (
     "JarvisField", "JarvisToggleStyle", "JarvisCheckMark", "JarvisSlider", "JarvisUnderlineTabs",
     "JarvisDesignButtonStyle", "JarvisPanel", "JarvisGroupHeading", "JarvisKpiTile", "JarvisSparkline",
     "JarvisBarChart", "JarvisTimeSeries", "JarvisLegend", "JarvisBulletMeter", "JarvisSplitBar", "JarvisHeatmap",
+    "JarvisStackedBarChart",
     "JarvisToast", "JarvisEmptyState", "JarvisFailureNotice", "JarvisStatusBanner", "JarvisSkeletonLine",
     "JarvisTaskRow", "JarvisMessageBubble", "JarvisReply", "JarvisComposer", "JarvisThemePicker",
-    "JarvisAppearanceRow", "JarvisFloatingBar", "JarvisFloatingBarTabs", "JarvisSearchBar",
+    "JarvisAppearanceRow", "JarvisStatusDot", "JarvisStatusStrip", "JarvisKeyValueRow", "JarvisShareBarRow",
+    "JarvisInlineTag", "JarvisOpsOpenCard", "JarvisOpsRow", "JarvisOpsTable", "JarvisFeedbackPair",
+    "JarvisFloatingBar", "JarvisFloatingBarTabs", "JarvisFloatingBarMenu", "JarvisSearchBar",
     "JarvisBottomNavigation",
     # First run and the gate (JarvisDesignComponents).
     "JarvisBrandMark", "JarvisGateText", "JarvisLargeButton", "JarvisNote", "JarvisFaceTile", "JarvisPermissionList",

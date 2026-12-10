@@ -1,3 +1,4 @@
+import type sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { buildApp } from '../../app.js';
@@ -19,6 +20,7 @@ import {
   deriveSessionTypeFromMuscleGroups, muscleGroupsFromLegacySessionType, parseMuscleGroups,
   parseWorkoutCreate, parseWorkoutPatch, patchedMuscleGroups,
 } from './workouts.js';
+import { WorkoutEntriesStore } from './workouts-store.js';
 
 const ownerId = 'f00abaaa-1111-4111-8111-111111111111';
 const sampleKey = (suffix: string) => `00000000-0000-4000-8000-${suffix.padStart(12, '0')}`;
@@ -412,5 +414,144 @@ describe('training routes: max lifts, legacy aliases, exercises, muscle-group fi
       unparsedLines: 0,
       duplicatesSkipped: 0,
     });
+  });
+});
+
+describe('GET /health/workouts history windows, limit, and hasMore', () => {
+  const config = loadConfig({ JARVIS_OWNER_SESSION_ENABLED: 'true', ENTRA_OWNER_OBJECT_ID: ownerId });
+  const ownerSessions = new OwnerSessionService({
+    store: new InMemoryOwnerSessionStore(), ownerObjectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId,
+  });
+  const workouts = new FakeWorkouts(fakeContext, fakeChanges);
+  const app = buildApp(config, createLogger({ logLevel: 'fatal' }), {
+    ownerSessions,
+    modules: [{
+      id: 'health', tools: [],
+      async registerRoutes(server) {
+        await server.register(workoutRoutes(() => workouts));
+      },
+    }],
+  });
+
+  let authorization: string;
+  const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+
+  beforeAll(async () => {
+    const session = await ownerSessions.create({ ownerObjectId: config.auth.ownerObjectId, displayName: 'Owner', deviceLabel: 'Test Device' });
+    authorization = 'Bearer ' + session.token;
+  });
+  afterAll(() => app.close());
+
+  it('accepts 7, 14, 30, 90, 182 and 365 day windows, limit up to 500, and muscleGroup across longer windows while rejecting invalid values with 400', async () => {
+    const headers = { authorization, accept: 'application/json' };
+    const recentId = workouts.seed({ type: 'chest_triceps_core', muscleGroups: ['Chest'], startedAt: daysAgo(5), durationMinutes: 45 });
+    const quarterId = workouts.seed({ type: 'back_biceps_core', muscleGroups: ['Back'], startedAt: daysAgo(60), durationMinutes: 50 });
+    const halfYearId = workouts.seed({ type: 'chest_triceps_core', muscleGroups: ['Chest', 'Triceps'], startedAt: daysAgo(150), durationMinutes: 55 });
+    const yearId = workouts.seed({ type: 'cardio', muscleGroups: ['Cardio'], startedAt: daysAgo(250), durationMinutes: 40 });
+    const olderId = workouts.seed({ type: 'cardio', muscleGroups: ['Cardio'], startedAt: daysAgo(400), durationMinutes: 30 });
+
+    const byDays = async (query: string) => {
+      const response = await app.inject({ method: 'GET', url: `/health/workouts${query}`, headers });
+      expect(response.statusCode, query).toBe(200);
+      return response.json() as { items: { id: string; vault: string; muscleGroups: string[] }[]; hasMore: boolean };
+    };
+
+    expect((await byDays('?days=7')).items.map(item => item.id)).toEqual([recentId]);
+    expect((await byDays('?days=14')).items.map(item => item.id)).toEqual([recentId]);
+    expect((await byDays('?days=30')).items.map(item => item.id)).toEqual([recentId]);
+    expect((await byDays('?days=90')).items.map(item => item.id)).toEqual([recentId, quarterId]);
+    expect((await byDays('?days=182&limit=500')).items.map(item => item.id)).toEqual([recentId, quarterId, halfYearId]);
+    expect((await byDays('?days=365&limit=500')).items.map(item => item.id)).toEqual([recentId, quarterId, halfYearId, yearId]);
+    expect((await byDays('')).items.map(item => item.id)).toEqual([recentId, quarterId, halfYearId, yearId, olderId]);
+
+    const filteredHalfYear = await byDays('?days=182&muscleGroup=Chest');
+    expect(filteredHalfYear.items.map(item => item.id)).toEqual([recentId, halfYearId]);
+    expect(filteredHalfYear.hasMore).toBe(false);
+
+    for (const invalid of ['?days=0', '?days=60', '?days=180', '?days=366', '?limit=0', '?limit=501', '?limit=1000']) {
+      const response = await app.inject({ method: 'GET', url: `/health/workouts${invalid}`, headers });
+      expect(response.statusCode, invalid).toBe(400);
+    }
+  });
+
+  it('reports hasMore accurately on cut and exact-fit pages while preserving existing workout entry fields', async () => {
+    const headers = { authorization, accept: 'application/json' };
+    const cut = await app.inject({ method: 'GET', url: '/health/workouts?days=365&limit=2', headers });
+    expect(cut.statusCode).toBe(200);
+    const cutBody = cut.json() as { items: Record<string, unknown>[]; hasMore: boolean };
+    expect(cutBody.items).toHaveLength(2);
+    expect(cutBody.hasMore).toBe(true);
+    expect(cutBody.items[0]).toMatchObject({
+      sessionType: 'chest_triceps_core',
+      muscleGroups: ['Chest'],
+      durationMinutes: 45,
+      vault: 'synced',
+    });
+
+    const exact = await app.inject({ method: 'GET', url: '/health/workouts?days=365&limit=4', headers });
+    expect(exact.statusCode).toBe(200);
+    const exactBody = exact.json() as { items: unknown[]; hasMore: boolean };
+    expect(exactBody.items).toHaveLength(4);
+    expect(exactBody.hasMore).toBe(false);
+  });
+
+  it('fetches limit+1 in one SQL query in WorkoutEntriesStore.history and bounds days/limit up to 365/500', async () => {
+    const calls: { command: string; inputs: Record<string, unknown> }[] = [];
+    const makeRow = (suffix: string, startedAt: string) => ({
+      id: sampleKey(suffix),
+      session_type: 'chest_triceps_core',
+      title: null,
+      started_at: startedAt,
+      gym_day: startedAt.slice(0, 10),
+      duration_minutes: 45,
+      note: null,
+      deleted_at: null,
+      updated_at: startedAt,
+      revision: 1,
+      vault_synced_revision: 1,
+      muscle_groups_csv: 'Chest,Triceps',
+    });
+    let nextRows: unknown[] = [];
+    const fakePool = {
+      request() {
+        const inputs: Record<string, unknown> = {};
+        const req = {
+          input(name: string, _type: unknown, value: unknown) { inputs[name] = value; return req; },
+          cancel() {},
+          async query(command: string) {
+            calls.push({ command, inputs: { ...inputs } });
+            return { recordset: nextRows };
+          },
+        };
+        return req;
+      },
+    } as unknown as sql.ConnectionPool;
+    const store = WorkoutEntriesStore.forOwner(fakePool, ownerId, fakeChanges);
+    const signal = AbortSignal.timeout(5000);
+
+    nextRows = [makeRow('41', '2026-06-05T10:00:00.000Z'), makeRow('42', '2026-06-04T10:00:00.000Z'), makeRow('43', '2026-06-03T10:00:00.000Z')];
+    const pageWithMore = await store.history({ limit: 2, days: 182, muscleGroup: 'Chest' }, signal);
+    expect(pageWithMore.items).toHaveLength(2);
+    expect(pageWithMore.hasMore).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.inputs.take).toBe(3);
+    expect(calls[0]?.inputs.since).toBeInstanceOf(Date);
+    expect(calls[0]?.command).toContain('AND w.started_at >= @since');
+    expect(calls[0]?.command).not.toContain('@since IS NULL');
+
+    nextRows = [makeRow('44', '2026-06-05T10:00:00.000Z')];
+    const maxPage = await store.history({ limit: 500, days: 365 }, signal);
+    expect(maxPage.items).toHaveLength(1);
+    expect(maxPage.hasMore).toBe(false);
+    expect(calls[1]?.inputs.take).toBe(501);
+
+    nextRows = [];
+    const unbounded = await store.history({ limit: 50 }, signal);
+    expect(unbounded).toEqual({ items: [], hasMore: false });
+    expect(calls[2]?.inputs).not.toHaveProperty('since');
+    expect(calls[2]?.command).not.toContain('@since');
+
+    await expect(store.history({ limit: 501 }, signal)).rejects.toThrow(TypeError);
+    await expect(store.history({ limit: 50, days: 366 }, signal)).rejects.toThrow(TypeError);
   });
 });

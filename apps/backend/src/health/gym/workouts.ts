@@ -1,10 +1,14 @@
 import {
-  isWorkoutMuscleGroup, workoutMuscleGroups, workoutSessionTypes,
-  type WorkoutMuscleGroup, type WorkoutSessionType,
+  isWorkoutHistoryDays, isWorkoutMuscleGroup, workoutHistoryDays, workoutHistoryDefaultLimit, workoutHistoryMaxLimit,
+  workoutMuscleGroups, workoutSessionTypes,
+  type WorkoutHistoryDays, type WorkoutMuscleGroup, type WorkoutSessionType,
 } from '@jarvis/contracts';
 
-export { isWorkoutMuscleGroup, workoutMuscleGroups, workoutSessionTypes };
-export type { WorkoutMuscleGroup, WorkoutSessionType };
+export {
+  isWorkoutHistoryDays, isWorkoutMuscleGroup, workoutHistoryDays, workoutHistoryDefaultLimit, workoutHistoryMaxLimit,
+  workoutMuscleGroups, workoutSessionTypes,
+};
+export type { WorkoutHistoryDays, WorkoutMuscleGroup, WorkoutSessionType };
 export type VaultState = 'synced' | 'pending';
 
 export interface WorkoutEntry {
