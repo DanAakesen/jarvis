@@ -15,7 +15,7 @@ Three phones. The first is live: type in the composer or press the buttons. The 
 - Home has the **composer**, as on the desktop, so a chat can start from Home. It floats above the navigation.
 - **Type and send:** the Home content moves up and fades, the Chat thread comes in from below, and the composer stays where it is. Your message is the newest bubble. The navigation moves to Chat.
 - **Press Voice** (the trailing button while the field is empty): the composer shrinks away, the orb grows out of the Voice button and the screen becomes the voice stage ("Voice, iPhone"). Navigation and composer are hidden during voice. **End** returns to Chat, where the voice turns are part of the thread.
-- The trailing button is Voice when the field is empty and Send when there is text, as today.
+- The trailing button is Voice when the field is empty and Send when there is text, as today, and Stop while a reply runs. It is always a ring with no fill, and two lights travel the composer's border (see `Composer`). Home and Chat use the same composer component.
 
 ## Chat
 

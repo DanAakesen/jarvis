@@ -48,7 +48,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenCalendarDesktop` | Calendar, desktop | `pictures/ScreenCalendarDesktop.jpg` |  |
 | `ScreenCalendarEventDesktop` | Calendar event editor, desktop | `pictures/ScreenCalendarEventDesktop.jpg` |  |
 | `ScreenCalendarMonthDesktop` | Calendar month, desktop | `pictures/ScreenCalendarMonthDesktop.jpg` |  |
-| `ScreenChatDesktop` | Chat, desktop | `pictures/ScreenChatDesktop.jpg` |  |
+| `ScreenChatDesktop` | Chat, desktop | `pictures/ScreenChatDesktop.jpg` | picture out of date (10 Dec): composer lights, ring button, live icons; the preview is current |
 | `ScreenChatVoiceDesktop` | Chat: voice mode, desktop | none |  |
 | `ScreenChatVoiceStatesDesktop` | The orb in every state | `pictures/ScreenChatVoiceStatesDesktop.jpg` |  |
 | `ScreenFactoryBoardDesktop` | Factory board, desktop | `pictures/ScreenFactoryBoardDesktop.jpg` |  |
@@ -94,8 +94,8 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 
 | Card | What it is | Picture | Note |
 |---|---|---|---|
-| `ScreenWidgetDesktop` | Windows widget: at rest, mini bar, chat | `pictures/ScreenWidgetDesktop.jpg` |  |
-| `ScreenWidgetMoreDesktop` | Windows widget: voice, More, docking and size | `pictures/ScreenWidgetMoreDesktop.jpg` |  |
+| `ScreenWidgetDesktop` | Windows widget: at rest, mini bar, chat | `pictures/ScreenWidgetDesktop.jpg` | picture out of date (10 Dec): ring button; the preview is current |
+| `ScreenWidgetMoreDesktop` | Windows widget: voice, More, docking and size | `pictures/ScreenWidgetMoreDesktop.jpg` | picture out of date (10 Dec): ring button; the preview is current |
 | `ScreenWidgetPagesDesktop` | Windows widget: Notes and Tasks | `pictures/ScreenWidgetPagesDesktop.jpg` |  |
 
 ## iPhone
@@ -103,14 +103,14 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | Card | What it is | Picture | Note |
 |---|---|---|---|
 | `ScreenHomeMobile` | iPhone and Apple Watch | none | early draft; ScreenPhoneApp is the iPhone Home |
-| `ScreenPhoneApp` | iPhone: Home, Chat and navigation | `pictures/ScreenPhoneApp.jpg` |  |
+| `ScreenPhoneApp` | iPhone: Home, Chat and navigation | `pictures/ScreenPhoneApp.jpg` | picture out of date (10 Dec): composer lights, ring button, live icons; the preview is current |
 | `ScreenPhoneCalendar` | iPhone: Calendar | `pictures/ScreenPhoneCalendar.jpg` |  |
 | `ScreenPhoneCalendarAccounts` | iPhone: Calendar, read-only events, choosing a calendar, adding an account | `pictures/ScreenPhoneCalendarAccounts.jpg` |  |
 | `ScreenPhoneCalendarEdit` | iPhone: Calendar, create, edit and move | `pictures/ScreenPhoneCalendarEdit.jpg` |  |
 | `ScreenPhoneCalendarMore` | iPhone: Calendar, calendars and the event box | `pictures/ScreenPhoneCalendarMore.jpg` |  |
-| `ScreenPhoneCamera` | iPhone: Camera, taking a picture | `pictures/ScreenPhoneCamera.jpg` | added after the rest; has its own styles and a list of what the shared layer needs |
-| `ScreenPhoneChatExtras` | iPhone: Chat extras | `pictures/ScreenPhoneChatExtras.jpg` |  |
-| `ScreenPhoneChatToVoice` | iPhone: from Chat into voice | `pictures/ScreenPhoneChatToVoice.jpg` |  |
+| `ScreenPhoneCamera` | iPhone: Camera, taking a picture | `pictures/ScreenPhoneCamera.jpg` | added after the rest; has its own styles and a list of what the shared layer needs; picture out of date (10 Dec): composer lights, ring button, live icons; the preview is current |
+| `ScreenPhoneChatExtras` | iPhone: Chat extras | `pictures/ScreenPhoneChatExtras.jpg` | picture out of date (10 Dec): composer lights, ring button, live icons, voice bar in the composer's place; the preview is current |
+| `ScreenPhoneChatToVoice` | iPhone: from Chat into voice | `pictures/ScreenPhoneChatToVoice.jpg` | picture out of date (10 Dec): composer lights, ring button, live icons; the preview is current |
 | `ScreenPhoneFactory` | iPhone: Software Factory | `pictures/ScreenPhoneFactory.jpg` |  |
 | `ScreenPhoneFactoryBoard` | iPhone: Factory, Board, Releases and New task | `pictures/ScreenPhoneFactoryBoard.jpg` |  |
 | `ScreenPhoneFirstRun` | iPhone: first run, sign-in and permissions | `pictures/ScreenPhoneFirstRun.jpg` |  |
@@ -121,7 +121,7 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenPhoneHealthLog` | iPhone: Health, logging a lift, a workout, and syncing | `pictures/ScreenPhoneHealthLog.jpg` |  |
 | `ScreenPhoneHealthTraining` | iPhone: Health, Training | `pictures/ScreenPhoneHealthTraining.jpg` |  |
 | `ScreenPhoneLiveActivities` | iPhone: Live Activities and the Dynamic Island | `pictures/ScreenPhoneLiveActivities.jpg` |  |
-| `ScreenPhoneLiveVideo` | iPhone: Live video in voice | `pictures/ScreenPhoneLiveVideo.jpg` | added after the rest; wins over ScreenVoicePhone and ScreenPhoneChatExtras for video |
+| `ScreenPhoneLiveVideo` | iPhone: Live video in voice | `pictures/ScreenPhoneLiveVideo.jpg` | added after the rest; wins over ScreenVoicePhone and ScreenPhoneChatExtras for video; picture out of date (10 Dec): composer lights, ring button, live icons, voice bar in the composer's place; the preview is current |
 | `ScreenPhoneNoteEmbed` | iPhone: a note, embeds, comments and attachments | `pictures/ScreenPhoneNoteEmbed.jpg` |  |
 | `ScreenPhoneNoteFind` | iPhone: a note, find, properties and the keyboard bar's list | `pictures/ScreenPhoneNoteFind.jpg` |  |
 | `ScreenPhoneNoteInsert` | iPhone: a note, tag, attach and link | `pictures/ScreenPhoneNoteInsert.jpg` |  |
@@ -139,8 +139,8 @@ One row per card. The description is `project/components/<Card>/README.md`, the 
 | `ScreenPhoneUsage` | iPhone: Usage | `pictures/ScreenPhoneUsage.jpg` |  |
 | `ScreenPhoneWidgets` | iPhone: Home Screen and Lock Screen widgets | `pictures/ScreenPhoneWidgets.jpg` |  |
 | `ScreenPhoneWidgetsMore` | iPhone: health widgets, Dictate and Control Centre | `pictures/ScreenPhoneWidgetsMore.jpg` |  |
-| `ScreenVoicePhone` | Voice, iPhone | `pictures/ScreenVoicePhone.jpg` |  |
-| `ScreenVoicePhoneStates` | Voice states, iPhone | `pictures/ScreenVoicePhoneStates.jpg` |  |
+| `ScreenVoicePhone` | Voice, iPhone | `pictures/ScreenVoicePhone.jpg` | picture out of date (10 Dec): live icons in the state line; the preview is current |
+| `ScreenVoicePhoneStates` | Voice states, iPhone | `pictures/ScreenVoicePhoneStates.jpg` | picture out of date (10 Dec): live icons in the state line; the preview is current |
 
 ## Watch
 
