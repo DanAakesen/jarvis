@@ -176,10 +176,6 @@ struct JarvisTodayActivityCard: View {
 
     // MARK: Missing data
 
-    private func copy(_ key: JarvisTodayLocalizationKey) -> String {
-        JarvisTodayLocalization.string(key, language: language)
-    }
-
     /// What a tile says when it has nothing to show: still loading, offline or failed. A failed or offline source
     /// offers a retry; a source that is not available does not.
     private func missingFoot(_ isLoading: Bool, _ failure: JarvisTodayFailure?, _ name: String) -> some View {
