@@ -3,27 +3,38 @@ on:
   pull_request:
     # Only what the Watch targets are built from. iPhone-only changes under apps/ios/Jarvis do not start this job,
     # so they do not hold a Mac runner.
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
     paths:
       - 'apps/ios/Watch/**'
       - 'apps/ios/WatchWidgets/**'
       - 'apps/ios/Shared/**'
       - 'apps/ios/project.yml'
       - '.github/workflows/watch-build.yml'
+  workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: watch-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
   watch:
+    # Draft PRs do not start a Mac runner. Adding a label other than `screenshots` does not rebuild.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'screenshots'))
+    concurrency:
+      group: watch-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: macos-26
-    # The three native builds take about 40 minutes and the screenshots about 25 more. The capture
-    # steps have their own limits and stop starting after 50 minutes, so a stuck simulator cannot
+    # Screenshots run only with the `screenshots` label or by hand (workflow_dispatch). They are skipped on every
+    # other run, so the job is the three native builds only: about 30 minutes, 45 as the limit. A capture run gets
+    # 70: the capture steps have their own limits and stop starting after 50 minutes, so a stuck simulator cannot
     # hold a Mac runner for the old 80 minutes.
-    timeout-minutes: 70
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'screenshots')) && 70 || 45 }}
+    env:
+      CAPTURE: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'screenshots') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Prepare bounded simulator helpers
+        if: env.CAPTURE == 'true'
         run: |
           date +%s > "$RUNNER_TEMP/job-start"
           cat > "$RUNNER_TEMP/sim-helpers.sh" <<'HELPERS'
@@ -77,15 +88,13 @@ jobs:
           set -o pipefail
           xcodegen generate
           xcodebuild -project Jarvis.xcodeproj -scheme JarvisWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath "$RUNNER_TEMP/WatchBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/watch-build.log"
-          source "$RUNNER_TEMP/sim-helpers.sh"
-          PHONE_ID="$(phone_id)"
-          if [[ -n "$PHONE_ID" ]]; then SIM_ID="$PHONE_ID"; bounded xcrun simctl boot "$PHONE_ID" || true; fi
       - name: Compile release for physical Watch architectures
         working-directory: apps/ios
         run: |
           set -o pipefail
           xcodebuild -project Jarvis.xcodeproj -scheme JarvisWatch -destination 'generic/platform=watchOS' -configuration Release -derivedDataPath "$RUNNER_TEMP/WatchDeviceBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/watch-device-build.log"
       - name: Capture isolated Watch previews
+        if: env.CAPTURE == 'true'
         # Screenshots are evidence, not a gate: a flaky simulator launch must not turn the build red.
         continue-on-error: true
         timeout-minutes: 8
@@ -124,7 +133,7 @@ jobs:
           set -o pipefail
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
       - name: Capture iPhone opening screen
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 6
@@ -149,7 +158,7 @@ jobs:
           sleep 1.6; shot opening-5s
           sleep 1; kill -INT "$RECORDING" 2>/dev/null; wait "$RECORDING" || true
       - name: Capture measured opening progress
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 4
@@ -168,7 +177,7 @@ jobs:
           sleep 10; shot opening-measured
 
       - name: Capture iPhone orb gallery
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 5
@@ -197,7 +206,7 @@ jobs:
           sleep 3; shot orb-gallery-dark
 
       - name: Capture Home widget layouts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 4
@@ -216,7 +225,7 @@ jobs:
           sleep 3; shot widget-gallery
           bounded xcrun simctl terminate "$SIM_ID" com.danaakesen.jarvis || true
       - name: Capture Notes redesign states
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         continue-on-error: true
         timeout-minutes: 12
         run: |
@@ -260,7 +269,7 @@ jobs:
           bounded xcrun simctl ui "$SIM_ID" appearance dark || true
           bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
       - name: Capture app polish states
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         continue-on-error: true
         timeout-minutes: 15
         run: |
