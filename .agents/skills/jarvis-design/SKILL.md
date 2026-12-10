@@ -70,7 +70,7 @@ The previews are HTML and CSS. They are the specification, not the code to ship.
 
 ## Known gaps
 
-- The Graph is native on iPhone (`JarvisNotesGraphView`, model in `JarvisCore/Graph`); there is none yet for watchOS or Windows. The orb is native on Windows (`apps/windows/src/orb/filament-orb.ts`) and on iPhone as a component (`JarvisFilamentOrb` in `JarvisCore/Orb`) that only the Voice screen uses so far (Chat, Opening, the gate and the Live Activity still draw the old lattice orb); the Watch draws it in Voice (`WatchFilamentOrb`). The Watch's Home, Start a chat, Chat and Voice are built on the design (`apps/ios/Watch/WatchDesignSystem.swift`, `WatchComponents.swift`); its other screens, the complications and the Smart Stack still use the older look.
+- The Graph is native on iPhone (`JarvisNotesGraphView`, model in `JarvisCore/Graph`); there is none yet for watchOS or Windows. The orb is native on Windows (`apps/windows/src/orb/filament-orb.ts`) and on iPhone as a component (`JarvisFilamentOrb` in `JarvisCore/Orb`) that only the Voice screen uses so far (Chat, Opening, the gate and the Live Activity still draw the old lattice orb); the Watch draws it in Voice (`WatchFilamentOrb`). The Watch's Home, Start a chat, Chat and Voice are built on the design (`apps/ios/Watch/WatchDesignSystem.swift`, `WatchComponents.swift`); its other screens (Agenda, Tasks, Notes, Menu, Health, Workouts, Lifts, Factory, Nutrition, Body Fat and the Home brief) use the same layer (`WatchPage.swift`, `WatchControls.swift`); the complications and the Smart Stack still use the older look.
 - The logo exists as PNG only (no SVG, no `.ico`).
 - Haptics and sound are not designed; use the platform defaults.
 - iPhone landscape is not designed.

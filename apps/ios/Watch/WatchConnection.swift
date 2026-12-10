@@ -17,6 +17,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     var dashboardSnapshot: WatchDashboardSnapshot? { dashboard }
     @Published private(set) var dashboardError: String?
     @Published private(set) var briefError: String?
+    /// Counts sign-outs. Screens that hold values of their own clear them when it changes.
+    @Published private(set) var signOutGeneration = 0
+    var isSignedOut: Bool { dashboardError == WatchFailure.signInRequired.message }
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -341,6 +344,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     }
     private func clearCachedData() {
         cacheGeneration = UUID()
+        signOutGeneration += 1
+        WatchLocalDrafts.discardAll()
         WatchDirectDictation.clear()
         onSignOut?()
         snapshot = nil; dashboard = nil; cachedBrief = nil

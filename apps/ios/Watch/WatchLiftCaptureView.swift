@@ -86,6 +86,22 @@ final class WatchLiftCaptureModel: ObservableObject {
         }
     }
 
+    /// Sign-out drops the pending lift: its file is already removed, so start from an empty draft.
+    func reset() {
+        error = nil
+        storageAvailable = true
+        draft = WatchLiftCaptureDraft()
+        store = nil
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return }
+        #endif
+        if let directory = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                        appropriateFor: nil, create: true),
+           let fresh = try? WatchLiftCaptureStore(fileURL: directory.appendingPathComponent("lift-capture.json")) {
+            store = fresh
+        } else { storageFailure() }
+    }
+
     func startAnother() {
         guard storageAvailable else { return }
         #if DEBUG
@@ -114,72 +130,76 @@ struct WatchLiftCaptureView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if case .saved(let entry, _) = capture.draft.result, capture.draft.phase == .saved {
-                    Label("Saved", systemImage: "checkmark.circle.fill")
-                        .font(.headline).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                    Text(entry.exerciseName).font(.body)
-                    Text("\(entry.weightKg.formatted()) kg · \(entry.reps) reps × \(entry.sets) sets")
-                        .font(.body).accessibilityLabel("\(entry.weightKg.formatted()) kilograms, \(entry.reps) repetitions, \(entry.sets) sets")
-                    WatchPrimaryAction(title: "Log another lift", action: capture.startAnother)
-                        .disabled(!capture.storageAvailable)
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                if connection.isSignedOut {
+                    WatchStateView.signedOut(retry: { Task { await connection.refresh() } })
+                } else if case .saved(let entry, _) = capture.draft.result, capture.draft.phase == .saved {
+                    WatchStateView(icon: .checkmarkCircleFill, title: "Saved", message: nil)
+                    WatchFactRow(label: entry.exerciseName,
+                                 value: "\(entry.weightKg.formatted()) kg · \(entry.reps) reps × \(entry.sets) sets")
+                    WatchPill(title: "Log another lift", kind: .go, isEnabled: capture.storageAvailable,
+                              action: capture.startAnother)
                 } else if capture.draft.phase == .deleted {
-                    Label("Lift deleted", systemImage: "trash").font(.headline)
-                    Text("This lift was deleted. Check history before starting a new lift.").font(.body)
-                    Text(capture.draft.text).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    WatchPrimaryAction(title: "Log another lift", action: capture.startAnother)
-                        .disabled(!capture.storageAvailable)
+                    WatchStateView(icon: .tray, title: "Lift deleted",
+                                   message: "This lift was deleted. Check history before starting a new lift.")
+                    if !capture.draft.text.isEmpty { WatchNote(text: capture.draft.text) }
+                    WatchPill(title: "Log another lift", kind: .go, isEnabled: capture.storageAvailable,
+                              action: capture.startAnother)
                 } else {
-                    WatchTextInput(title: "Lift details", text: Binding(
-                        get: { capture.draft.text },
-                        set: { capture.updateText($0) }
-                    ), multiline: true, alignment: .bottom, minimumMultilineHeight: 54)
-                    .padding(10).modifier(WatchSurface())
-                    .disabled(!capture.draft.canEdit || !capture.storageAvailable)
-                    if capture.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Enter exercise, weight and reps. Sets are optional.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    } else if capture.draft.text.utf16.count > JarvisLiftCaptureRequest.maximumTextUTF16Count ||
-                                capture.draft.text.utf8.count > JarvisLiftCaptureRequest.maximumTextBytes {
-                        Text("Use up to 2,000 characters.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    } else if JarvisLiftCaptureRequest.containsUnsupportedCharacters(in: capture.draft.text) {
-                        Text("Remove unsupported invisible characters.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    }
-                    if case .needsDetails(let question) = capture.draft.result {
-                        Text(question).font(.caption)
-                    }
-                    if capture.draft.phase == .uncertain {
-                        Text("Save not confirmed. Retry checks the same lift; details stay locked to prevent duplicates.")
-                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    }
-                    WatchPrimaryAction(title: saveTitle) {
-                        Task { await capture.save(connection: connection) }
-                    }
-                    .disabled(!capture.draft.canSubmit || !capture.storageAvailable || !connection.reachable || model.voiceID != nil)
-                    JarvisWatchAction(title: "Voice", kind: .voice, action: voice)
-                        .disabled(!connection.reachable || capture.draft.phase == .submitting || capture.draft.phase == .uncertain)
-                    if capture.draft.phase == .submitting {
-                        HStack { JarvisProgressIndicator(); Text("Saving…").font(.caption) }
-                    }
-                    if model.voiceID != nil {
-                        Text("End voice before saving a typed lift.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    }
+                    entry
                 }
-                if let error = capture.error {
-                    Text(error).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                }
-                if !connection.reachable {
-                    Text("Open Jarvis on your iPhone to connect. Nothing is sent offline.")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                if let error = capture.error { WatchNote(text: error, kind: .critical) }
+                if !connection.reachable && !connection.isSignedOut {
+                    WatchNote(text: "Open Jarvis on your iPhone to connect. Nothing is sent offline.", kind: .caution)
                 }
             }
-        }.navigationTitle("Log lift")
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle("Log lift")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder private var entry: some View {
+        WatchTextInput(title: "Lift details", text: Binding(
+            get: { capture.draft.text },
+            set: { capture.updateText($0) }
+        ), multiline: true)
+        .disabled(!capture.draft.canEdit || !capture.storageAvailable)
+        if capture.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            WatchNote(text: "Enter exercise, weight and reps. Sets are optional.")
+        } else if capture.draft.text.utf16.count > JarvisLiftCaptureRequest.maximumTextUTF16Count ||
+                    capture.draft.text.utf8.count > JarvisLiftCaptureRequest.maximumTextBytes {
+            WatchNote(text: "Use up to 2,000 characters.", kind: .caution)
+        } else if JarvisLiftCaptureRequest.containsUnsupportedCharacters(in: capture.draft.text) {
+            WatchNote(text: "Remove unsupported invisible characters.", kind: .caution)
+        }
+        if case .needsDetails(let question) = capture.draft.result {
+            WatchNote(text: question, kind: .caution)
+        }
+        if capture.draft.phase == .uncertain {
+            WatchNote(text: "Save not confirmed. Retry checks the same lift; details stay locked to prevent duplicates.",
+                      kind: .caution)
+        }
+        WatchPill(title: capture.draft.phase == .submitting ? "Saving…" : saveTitle, kind: .go,
+                  isEnabled: !(!capture.draft.canSubmit || !capture.storageAvailable || !connection.reachable
+                               || model.voiceID != nil)) {
+            Task { await capture.save(connection: connection) }
+        }
+        WatchPill(title: "Voice", icon: .micFill,
+                  isEnabled: !(!connection.reachable || capture.draft.phase == .submitting
+                               || capture.draft.phase == .uncertain),
+                  action: voice)
+        if model.voiceID != nil {
+            WatchNote(text: "End voice before saving a typed lift.", kind: .caution)
+        }
     }
 
     private var saveTitle: String {
         capture.draft.phase == .uncertain ? "Retry save" : "Save"
     }
 }
-
 struct WatchLogLiftShortcut: View {
     var body: some View {
         NavigationLink(value: WatchRoute.logLift) {

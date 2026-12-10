@@ -71,6 +71,12 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
     case stopFill = "stop.fill"
     case noteText = "note.text"
     case lock
+    case sunrise
+    case figureRun = "figure.run"
+    case forkKnife = "fork.knife"
+    case chartLineUptrendXyaxis = "chart.line.uptrend.xyaxis"
+    case heart
+    case plusCircle = "plus.circle"
 
     /// Use when an API explicitly requires an `Image` value instead of a view builder.
     public var image: Image { Image(systemName: rawValue) }
