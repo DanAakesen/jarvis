@@ -69,6 +69,25 @@ public struct JarvisFilamentOrb: View {
     }
 }
 
+/// One deterministic frame of the filament orb, for offscreen surfaces such as CarPlay that render frames to images
+/// instead of running a live SwiftUI timeline.
+public struct JarvisFilamentOrbSnapshot: View {
+    let frame: JarvisFilamentOrbFrame
+    let colors: JarvisFilamentOrbColors
+
+    public init(frame: JarvisFilamentOrbFrame, colors: JarvisFilamentOrbColors) {
+        self.frame = frame
+        self.colors = colors
+    }
+
+    public var body: some View {
+        Canvas { context, size in
+            JarvisFilamentOrbPainter(frame: frame, colors: colors, size: size).paint(&context)
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
 public extension JarvisFilamentOrbColors {
     /// The Orange theme's orb colours for a colour scheme.
     static func orange(_ scheme: ColorScheme) -> Self {

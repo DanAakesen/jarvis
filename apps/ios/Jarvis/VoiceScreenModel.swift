@@ -894,9 +894,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let notifications = NotificationCenter.default
             audioRouteObserver = notifications.publisher(for: AVAudioSession.routeChangeNotification)
                 .merge(with: notifications.publisher(for: .AVAudioEngineConfigurationChange))
+                .merge(with: notifications.publisher(for: AVAudioSession.interruptionNotification))
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] notification in
                     guard let self, self.captureTask != nil else { return }
+                    if notification.name == AVAudioSession.interruptionNotification {
+                        self.handleAudioInterruption(notification)
+                        return
+                    }
                     self.isOnSpeaker = Self.usesSpeaker
                     if let engine = notification.object as? AVAudioEngine {
                         do { try self.audio.resumeAfterConfigurationChange(engine) }
@@ -957,6 +962,32 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private var appLanguage: JarvisAppLanguage {
         .default
+    }
+
+    private func handleAudioInterruption(_ notification: Notification) {
+        guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+        switch type {
+        case .began:
+            audio.pauseForInterruption()
+            updateSpeechPresentation()
+        case .ended:
+            let options = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
+                .map(AVAudioSession.InterruptionOptions.init(rawValue:)) ?? []
+            if options.contains(.shouldResume) {
+                do {
+                    try audio.resumeAfterInterruption()
+                    isOnSpeaker = Self.usesSpeaker
+                } catch {
+                    failAudioCapture()
+                }
+            } else {
+                audio.endInterruptionWithoutResume()
+                failAudioCapture()
+            }
+        @unknown default:
+            break
+        }
     }
 
     private func failAudioCapture() {

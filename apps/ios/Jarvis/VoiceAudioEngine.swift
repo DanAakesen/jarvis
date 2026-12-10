@@ -74,6 +74,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
     private var playbackLevelValue: Float = 0
     private var hasPlaybackGraph = false
     private var ownsActiveSession = false
+    private var isInterrupted = false
     private let controlLock = NSLock()
     private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchAudio")
     private var stats = CaptureStats()
@@ -136,6 +137,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
     ) throws -> AsyncStream<Data> {
         controlLock.lock()
         defer { controlLock.unlock() }
+        isInterrupted = false
         let token = generation.begin()
         let stream = AsyncStream<Data>(bufferingPolicy: tolerateDrops ? .bufferingNewest(16) : .bufferingOldest(16)) { continuation in
             lock.lock()
@@ -307,11 +309,42 @@ final class VoiceAudioEngine: @unchecked Sendable {
     func resumeAfterConfigurationChange(_ changedEngine: AVAudioEngine) throws {
         controlLock.lock()
         defer { controlLock.unlock() }
-        guard changedEngine === engine, ownsActiveSession, hasCaptureTap, !engine.isRunning else { return }
+        guard changedEngine === engine, ownsActiveSession, hasCaptureTap, !isInterrupted, !engine.isRunning else { return }
         stopCaptureGraph()
         drainPlayback()
         replaceGraph()
         try attachInput(mode: activeMode, configureAudioSession: false)
+    }
+
+    /// A system interruption (phone call, Siri, navigation prompt) suspends audio. Stop the graph while
+    /// keeping the capture stream alive so the session can resume cleanly when the interruption ends.
+    func pauseForInterruption() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard ownsActiveSession else { return }
+        isInterrupted = true
+        stopCaptureGraph()
+        drainPlayback()
+    }
+
+    /// Rebuilds the audio session and capture graph after an interruption ends with `.shouldResume`.
+    func resumeAfterInterruption() throws {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard isInterrupted else { return }
+        isInterrupted = false
+        guard ownsActiveSession else { return }
+        stopCaptureGraph()
+        drainPlayback()
+        replaceGraph()
+        try attachInput(mode: activeMode, configureAudioSession: true)
+    }
+
+    /// Clears interruption state when the system ends an interruption without permission to resume.
+    func endInterruptionWithoutResume() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        isInterrupted = false
     }
     #endif
 
@@ -484,6 +517,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
     func stop() {
         controlLock.lock()
         defer { controlLock.unlock() }
+        isInterrupted = false
         generation.end()
         stopCaptureGraph()
         if hasPlaybackGraph { player.stop() }

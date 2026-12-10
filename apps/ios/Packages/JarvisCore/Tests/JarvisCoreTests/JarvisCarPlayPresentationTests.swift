@@ -2,25 +2,106 @@ import XCTest
 @testable import JarvisCore
 
 final class JarvisCarPlayPresentationTests: XCTestCase {
-    private func indicator(_ state: VoiceSessionState, connection: VoiceConnectionPresentationState = .connected,
-                           starting: Bool = false, muted: Bool = false, audioReady: Bool = true) -> String {
-        JarvisCarPlayPresentation.indicator(state: state, connection: connection, starting: starting,
-            muted: muted, audioReady: audioReady, signInRequired: false, microphoneDenied: false)
+    private func outcome(
+        _ state: VoiceSessionState,
+        connection: VoiceConnectionPresentationState = .connected,
+        starting: Bool = false,
+        audioReady: Bool = true,
+        signInRequired: Bool = false,
+        microphoneDenied: Bool = false
+    ) -> JarvisCarPlayPresentation.VoiceOutcome {
+        JarvisCarPlayPresentation.voiceOutcome(
+            state: state,
+            connection: connection,
+            starting: starting,
+            audioReady: audioReady,
+            signInRequired: signInRequired,
+            microphoneDenied: microphoneDenied
+        )
     }
 
-    func testStartingAgainAfterEndAndExhaustedReconnect() {
-        XCTAssertEqual(indicator(.ended, starting: true), "Connecting")
-        XCTAssertEqual(indicator(.ended), "Ended")
-        XCTAssertEqual(indicator(.reconnecting(attempt: 3), connection: .lost), "Voice unavailable")
-        XCTAssertEqual(indicator(.connecting, connection: .retrying), "Reconnecting")
+    func testVoiceControlBudgetHasFiveStatesWithinAnimationBounds() {
+        let states = JarvisCarPlayPresentation.VoiceState.allCases
+        XCTAssertEqual(states.count, 5)
+        XCTAssertEqual(states, [.connecting, .listening, .thinking, .speaking, .reconnecting])
+        for state in states {
+            XCTAssertGreaterThanOrEqual(state.cycleDuration, 0.3)
+            XCTAssertLessThanOrEqual(state.cycleDuration, 5.0)
+            XCTAssertFalse(state.titleVariants.isEmpty)
+        }
+        // Listening keeps a steady audio level across loop frames so phase never whips.
+        XCTAssertEqual(
+            JarvisCarPlayPresentation.VoiceState.listening.sampleAudioLevel(progress: 0.1),
+            JarvisCarPlayPresentation.VoiceState.listening.sampleAudioLevel(progress: 0.7)
+        )
     }
 
-    func testLiveSessionReflectsCaptureAndPlayback() {
-        XCTAssertEqual(indicator(.listening, audioReady: false), "Connecting")
-        XCTAssertEqual(indicator(.listening), "Listening")
-        XCTAssertEqual(indicator(.thinking), "Thinking")
-        XCTAssertEqual(indicator(.speaking), "Speaking")
-        XCTAssertEqual(indicator(.listening, muted: true), "Muted")
+    func testVoiceOutcomeRoutesActiveStatesAndTerminalAlerts() {
+        XCTAssertEqual(outcome(.ended, starting: true), .active(.connecting))
+        XCTAssertEqual(outcome(.ended), .ended)
+        XCTAssertEqual(outcome(.listening, audioReady: false), .active(.connecting))
+        XCTAssertEqual(outcome(.listening), .active(.listening))
+        XCTAssertEqual(outcome(.thinking), .active(.thinking))
+        XCTAssertEqual(outcome(.speaking), .active(.speaking))
+        XCTAssertEqual(outcome(.connecting, connection: .retrying), .active(.reconnecting))
+        XCTAssertEqual(outcome(.reconnecting(attempt: 3), connection: .lost), .active(.reconnecting))
+        XCTAssertEqual(outcome(.failed, connection: .lost), .alert(.voiceUnavailable))
+        XCTAssertEqual(outcome(.failed), .alert(.voiceUnavailable))
+        XCTAssertEqual(outcome(.listening, signInRequired: true), .alert(.signInRequired))
+        XCTAssertEqual(outcome(.listening, microphoneDenied: true), .alert(.microphoneUnavailable))
+    }
+
+    func testMuteSwitchesActionButtonWithoutChangingVoiceState() {
+        XCTAssertEqual(JarvisCarPlayPresentation.VoiceState.connecting.actionKinds(isMuted: false), [.end])
+        XCTAssertEqual(JarvisCarPlayPresentation.VoiceState.listening.actionKinds(isMuted: false), [.mute, .end])
+        XCTAssertEqual(JarvisCarPlayPresentation.VoiceState.listening.actionKinds(isMuted: true), [.unmute, .end])
+        XCTAssertEqual(JarvisCarPlayPresentation.VoiceState.speaking.actionKinds(isMuted: true), [.unmute, .end])
+        XCTAssertEqual(JarvisCarPlayPresentation.VoiceState.reconnecting.actionKinds(isMuted: false), [.retry, .end])
+    }
+
+    func testClampSectionsEnforcesMaximumItemCountAcrossSections() {
+        let sections: [JarvisCarPlayPresentation.ListSection<Int>] = [
+            .init(header: "Schedule", items: [1, 2, 3]),
+            .init(header: "Tasks", items: [4, 5, 6]),
+        ]
+        let clamped = JarvisCarPlayPresentation.clampSections(sections, maximumItemCount: 4)
+        XCTAssertEqual(clamped.count, 2)
+        XCTAssertEqual(clamped[0].items, [1, 2, 3])
+        XCTAssertEqual(clamped[1].items, [4])
+
+        let tighter = JarvisCarPlayPresentation.clampSections(sections, maximumItemCount: 2)
+        XCTAssertEqual(tighter.count, 1)
+        XCTAssertEqual(tighter[0].items, [1, 2])
+        XCTAssertTrue(JarvisCarPlayPresentation.clampSections(sections, maximumItemCount: 0).isEmpty)
+    }
+
+    func testTodayHeaderSubtitleAndDetailRows() {
+        XCTAssertEqual(
+            JarvisCarPlayPresentation.todayHeaderSubtitle(
+                nextEventTitle: "Design sync",
+                nextEventTime: "14:00",
+                dueTaskCount: 2,
+                isLater: false
+            ),
+            "14:00 Design sync · 2 tasks due"
+        )
+        XCTAssertEqual(
+            JarvisCarPlayPresentation.todayHeaderSubtitle(
+                nextEventTitle: nil,
+                nextEventTime: nil,
+                dueTaskCount: 0,
+                isLater: false
+            ),
+            "All clear today"
+        )
+        let noteItems = JarvisCarPlayPresentation.noteDetailItems(
+            title: "Workshop",
+            location: "Projects",
+            excerptLines: Array(repeating: "Line", count: 15)
+        )
+        XCTAssertEqual(noteItems.count, 10)
+        XCTAssertEqual(noteItems.first?.title, "Workshop")
+        XCTAssertEqual(noteItems.first?.detail, "Projects")
     }
 
     func testDeadlineUsesVaultDateIncludingAcrossYearBoundary() {
