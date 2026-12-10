@@ -736,6 +736,7 @@ try {
     logger.info({ runId: null, durationMs: 0, reason: 'vault_push_planner_unconfigured' }, 'proactive.reminder_plan');
   };
   const notesPreferencesStore = database ? createNotesPreferencesStore(database.pool) : undefined;
+  const notesFolderOrderStore = database ? createNotesFolderOrderStore(database.pool) : undefined;
   const vaultModule = memoryStore && vaultIndexStore && vaultClient
     ? createVaultModule({
       client: vaultClient,
@@ -748,6 +749,11 @@ try {
       memoryStore,
       apiMemoryStore: memoryStore,
       ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
+      ...(notesFolderOrderStore ? {
+        onFolderChange: change => change.op === 'rename'
+          ? notesFolderOrderStore.moveFolder(config.auth.ownerObjectId, change.from, change.to, AbortSignal.timeout(30_000))
+          : notesFolderOrderStore.removeFolder(config.auth.ownerObjectId, change.path, AbortSignal.timeout(30_000)),
+      } : {}),
       ...(database ? { watchTaskSubmissions: createWatchTaskSubmissionStore(database.pool) } : {}),
       ...(approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage ? {
         watchTaskModel: createFoundryJsonCompletion({
@@ -1223,8 +1229,8 @@ try {
     ? createWorkspacesModule(workspaceItemsStore, workspaceHtmlArtifactStore, workspaceArtifacts)
     : undefined;
   const workspacePinsModule = workspacePinStore ? createWorkspacePinsModule(workspacePinStore) : undefined;
-  const notesFolderOrderModule = database
-    ? createNotesFolderOrderModule(createNotesFolderOrderStore(database.pool))
+  const notesFolderOrderModule = notesFolderOrderStore
+    ? createNotesFolderOrderModule(notesFolderOrderStore)
     : undefined;
   let visionWatch: VisionWatchService | undefined;
   let screenVision: ScreenVisionService | undefined;

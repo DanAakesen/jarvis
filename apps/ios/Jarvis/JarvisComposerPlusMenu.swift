@@ -3,7 +3,6 @@ import SwiftUI
 
 /// What a choice in the composer plus menu asks for. Chat performs it directly; Home hands it to Chat.
 enum JarvisComposerPlusAction: Equatable {
-    case testRuntime
     case shareScreen
     case video
     case files
@@ -11,11 +10,23 @@ enum JarvisComposerPlusAction: Equatable {
     case camera
 }
 
-/// The one composer plus menu, shared by Chat and Home so both open exactly the same choices:
-/// runtime tests, screen sharing, video, attach (files, photo library) and camera. The screens differ only in what they do with
-/// the chosen action and which entries are disabled. Identifiers are `identifier`, `identifier.screenShare`,
-/// `identifier.video`, `identifier.attach` and `identifier.camera`.
-/// HIG: Menus, Toolbars. API: Menu, Label.
+private enum JarvisPlusMenuMetrics {
+    static let width: CGFloat = 228
+    static let rowHeight: CGFloat = 44
+    static let leadingIcon: CGFloat = 20
+    static let trailingIcon: CGFloat = 14
+    static let rowGap: CGFloat = 12
+    static let rowInset: CGFloat = 10
+    static let inset: CGFloat = 6
+    static let font: CGFloat = 15
+    static let disabledOpacity = 0.4
+}
+
+/// The one composer plus menu, shared by Chat and Home so both open exactly the same choices (`ScreenPhoneChatExtras`):
+/// attach (files, photo library), camera, share screen and video, in a small popover from the plus button. The plus
+/// turns into a cross while it is open. The screens differ only in what they do with the chosen action and which
+/// entries are disabled. Identifiers are `identifier`, `identifier.attach`, `identifier.camera`,
+/// `identifier.screenShare` and `identifier.video`; the attach choices are `identifier.files` and `identifier.photos`.
 struct JarvisComposerPlusMenu: View {
     let title: String
     var hint = ""
@@ -30,44 +41,108 @@ struct JarvisComposerPlusMenu: View {
     var cameraDisabled = false
     let onAction: (JarvisComposerPlusAction) -> Void
 
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @State private var isOpen = false
+    @State private var showsAttachChoices = false
+
     var body: some View {
-        JarvisComposerMenuButton(
+        JarvisComposerIconButton(
             title: title,
-            systemImage: "plus",
+            systemImage: isOpen ? "xmark" : "plus",
             identifier: identifier,
             hint: hint,
             isDisabled: isDisabled
         ) {
-            Button(copy(.runtimeTest), systemImage: "flask") { onAction(.testRuntime) }
-                .accessibilityIdentifier("\(identifier).testRuntime")
-            Button(
-                isScreenSharing ? copy(.stopSharingScreen) : copy(.shareScreen),
-                systemImage: isScreenSharing ? "stop.circle" : "rectangle.on.rectangle"
-            ) {
-                onAction(.shareScreen)
-            }
-            .accessibilityIdentifier("\(identifier).screenShare")
-            .disabled(screenShareDisabled)
-            Button(
-                isVideoEnabled ? copy(.disableVideo) : copy(.enableVideo),
-                systemImage: isVideoEnabled ? "video.slash" : "video"
-            ) {
-                onAction(.video)
-            }
-            .accessibilityIdentifier("\(identifier).video")
-            .disabled(videoDisabled)
-            Menu {
-                Button(copy(.chooseFiles), systemImage: "doc") { onAction(.files) }
-                Button(copy(.photoLibrary), systemImage: "photo.on.rectangle") { onAction(.photos) }
-            } label: {
-                Label(copy(.attach), systemImage: "paperclip")
-            }
-            .accessibilityIdentifier("\(identifier).attach")
-            .disabled(attachDisabled)
-            Button(copy(.camera), systemImage: "camera") { onAction(.camera) }
-                .accessibilityIdentifier("\(identifier).camera")
-                .disabled(cameraDisabled)
+            showsAttachChoices = false
+            isOpen.toggle()
+        }
+        .popover(isPresented: $isOpen, attachmentAnchor: .point(.top), arrowEdge: .bottom) {
+            menu
+                .presentationCompactAdaptation(.popover)
+                .presentationBackground(design.palette.surfaceRaised) // design-guard: allow sheetChrome — the menu is a raised surface, not a sheet
         }
     }
 
+    private var menu: some View {
+        VStack(spacing: 0) {
+            if showsAttachChoices {
+                row(copy(.attach), systemImage: "chevron.left", identifier: identifier + ".attachBack") {
+                    showsAttachChoices = false
+                }
+                row(copy(.chooseFiles), systemImage: "doc", identifier: identifier + ".files", isDisabled: attachDisabled) {
+                    choose(.files)
+                }
+                row(copy(.photoLibrary), systemImage: "photo.on.rectangle", identifier: identifier + ".photos",
+                    isDisabled: attachDisabled) {
+                    choose(.photos)
+                }
+            } else {
+                row(copy(.attach), systemImage: "paperclip", identifier: identifier + ".attach", showsChevron: true,
+                    isDisabled: attachDisabled) {
+                    showsAttachChoices = true
+                }
+                row(copy(.camera), systemImage: "camera", identifier: identifier + ".camera", isDisabled: cameraDisabled) {
+                    choose(.camera)
+                }
+                row(isScreenSharing ? copy(.stopSharingScreen) : copy(.shareScreen),
+                    systemImage: isScreenSharing ? "stop.circle" : "rectangle.on.rectangle",
+                    identifier: identifier + ".screenShare", isDisabled: screenShareDisabled) {
+                    choose(.shareScreen)
+                }
+                row(isVideoEnabled ? copy(.disableVideo) : copy(.enableVideo),
+                    systemImage: isVideoEnabled ? "video.slash" : "video",
+                    identifier: identifier + ".video", isDisabled: videoDisabled) {
+                    choose(.video)
+                }
+            }
+        }
+        .padding(JarvisPlusMenuMetrics.inset)
+        .frame(width: JarvisPlusMenuMetrics.width)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func choose(_ action: JarvisComposerPlusAction) {
+        isOpen = false
+        showsAttachChoices = false
+        onAction(action)
+    }
+
+    private func row(
+        _ title: String,
+        systemImage: String,
+        identifier: String,
+        showsChevron: Bool = false,
+        isDisabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let palette = design.palette
+        return Button(action: action) {
+            HStack(spacing: JarvisPlusMenuMetrics.rowGap) {
+                JarvisIcon(systemName: systemImage)
+                    .font(JarvisFont.font(size: JarvisPlusMenuMetrics.font, weight: .regular))
+                    .foregroundStyle(palette.inkMuted)
+                    .frame(width: JarvisPlusMenuMetrics.leadingIcon)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(JarvisFont.font(size: JarvisPlusMenuMetrics.font))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if showsChevron {
+                    JarvisIcon(systemName: "chevron.right")
+                        .font(JarvisFont.font(size: JarvisPlusMenuMetrics.trailingIcon, weight: .medium))
+                        .foregroundStyle(palette.inkFaint)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, JarvisPlusMenuMetrics.rowInset)
+            .frame(maxWidth: .infinity, minHeight: JarvisPlusMenuMetrics.rowHeight, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .opacity(isDisabled ? JarvisPlusMenuMetrics.disabledOpacity : 1)
+        .disabled(isDisabled)
+        .accessibilityIdentifier(identifier)
+    }
 }

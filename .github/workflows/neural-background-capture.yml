@@ -254,6 +254,20 @@ jobs:
           done
           xcrun simctl ui "$PHONE_ID" appearance dark
           # --- End of the Voice screen block. ---
+          # --- iPhone Home, Chat, Needs you and Search (#2308): dark and light. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run --ui-test-navigation --ui-test-today; sleep 12
+            run --ui-test-navigation --ui-test-today; sleep 6; shot "home2308-$appearance"
+            run --screenshot-chat-fixture; sleep 6; shot "chat2308-$appearance"
+            run --screenshot-chat-fixture --screenshot-chat-keyboard; sleep 6; shot "chat2308-keyboard-$appearance"
+            run --screenshot-chat-fixture --screenshot-activity-state=active; sleep 6; shot "needsyou2308-$appearance"
+            run --screenshot-chat-fixture --screenshot-activity-state=empty; sleep 6; shot "needsyou2308-empty-$appearance"
+            run --ui-test-navigation --ui-test-today --screenshot-search=; sleep 6; shot "search2308-open-$appearance"
+            run --ui-test-navigation --ui-test-today --screenshot-search=re; sleep 8; shot "search2308-results-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of iPhone Home, Chat, Needs you and Search (#2308). ---
           # --- Notes Graph, the native sphere (#2318): made-up vault, dark and light, then a short rotation. ---
           for appearance in dark light; do
             xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true

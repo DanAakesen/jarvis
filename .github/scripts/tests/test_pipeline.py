@@ -84,6 +84,13 @@ class QualificationTests(unittest.TestCase):
         self.assertFalse(any(selection([".agents/skills/jarvis-design/SKILL.md"])[c] for c in CHECKS if c != "python"))
         self.assertEqual(deploy_parts(".github/scripts/pi_backend_configuration.py"), {"infra"})
 
+    def test_mirror_path_rule_also_runs_the_backend_drift_test(self):
+        engine = selection(["apps/vault-mirror/src/engine/normalize.ts"])
+        self.assertTrue(engine["vault-mirror"] and engine["backend"])
+        other = selection(["apps/vault-mirror/src/main.ts"])
+        self.assertTrue(other["vault-mirror"])
+        self.assertFalse(other["backend"])
+
     def test_missing_recipe_fails_closed(self):
         for source in ("nothing", "jobs:\n  smoke:\n    run: true"):
             with self.assertRaises(ValueError):
