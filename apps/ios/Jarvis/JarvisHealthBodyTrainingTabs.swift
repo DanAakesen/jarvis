@@ -82,21 +82,7 @@ struct JarvisHealthBodyTab: View {
         let lean = trend(.leanMass)
         let fat = trend(.fatPercent)
         return JarvisPanel(title: sinceTitle(weight)) {
-            if let weight, let first = weight.readings.first, let last = weight.latest, weight.readings.count > 1 {
-                let change = last.value - first.value
-                var facts = [JarvisHealthFact(label: "Weight", value: format.signed(change, fraction: 1), unit: last.unit)]
-                if let days = JarvisHealthDays.daysBetween(first.day, last.day), days >= 7 {
-                    facts.append(JarvisHealthFact(label: "Per week", value: format.signed(change / (Double(days) / 7), fraction: 2), unit: last.unit))
-                }
-                if let lean, let leanFirst = lean.readings.first, let leanLast = lean.latest, lean.readings.count > 1,
-                   leanFirst.unit == leanLast.unit, leanLast.unit == last.unit {
-                    let leanChange = leanLast.value - leanFirst.value
-                    facts.append(JarvisHealthFact(label: "Of which fat", value: format.signed(change - leanChange, fraction: 1), unit: last.unit))
-                    facts.append(JarvisHealthFact(label: "Of which lean mass", value: format.signed(leanChange, fraction: 1), unit: last.unit))
-                }
-                if let fat, let fatFirst = fat.readings.first, let fatLast = fat.latest, fat.readings.count > 1 {
-                    facts.append(JarvisHealthFact(label: "Body fat", value: format.signed(fatLast.value - fatFirst.value, fraction: 1), unit: fatLast.unit))
-                }
+            if let facts = sinceFacts(weight: weight, lean: lean, fat: fat) {
                 JarvisHealthFacts(facts: facts)
             } else if isLoading {
                 JarvisSkeletonLine(height: theme.size.skeletonLineHeight)
@@ -104,6 +90,25 @@ struct JarvisHealthBodyTab: View {
                 Text("Two weight readings are needed to show a change.").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
             }
         }
+    }
+
+    private func sinceFacts(weight: JarvisBodyTrend?, lean: JarvisBodyTrend?, fat: JarvisBodyTrend?) -> [JarvisHealthFact]? {
+        guard let weight, let first = weight.readings.first, let last = weight.latest, weight.readings.count > 1 else { return nil }
+        let change = last.value - first.value
+        var facts = [JarvisHealthFact(label: "Weight", value: format.signed(change, fraction: 1), unit: last.unit)]
+        if let days = JarvisHealthDays.daysBetween(first.day, last.day), days >= 7 {
+            facts.append(JarvisHealthFact(label: "Per week", value: format.signed(change / (Double(days) / 7), fraction: 2), unit: last.unit))
+        }
+        if let lean, let leanFirst = lean.readings.first, let leanLast = lean.latest, lean.readings.count > 1,
+           leanFirst.unit == leanLast.unit, leanLast.unit == last.unit {
+            let leanChange = leanLast.value - leanFirst.value
+            facts.append(JarvisHealthFact(label: "Of which fat", value: format.signed(change - leanChange, fraction: 1), unit: last.unit))
+            facts.append(JarvisHealthFact(label: "Of which lean mass", value: format.signed(leanChange, fraction: 1), unit: last.unit))
+        }
+        if let fat, let fatFirst = fat.readings.first, let fatLast = fat.latest, fat.readings.count > 1 {
+            facts.append(JarvisHealthFact(label: "Body fat", value: format.signed(fatLast.value - fatFirst.value, fraction: 1), unit: fatLast.unit))
+        }
+        return facts
     }
 
     private func sinceTitle(_ weight: JarvisBodyTrend?) -> String {
