@@ -99,7 +99,7 @@ struct JarvisHealthPage: View {
 
     private var bar: some View {
         JarvisFloatingBar(showsSearch: false) {
-            JarvisFloatingBarTabs(
+            JarvisHealthTabBar(
                 title: copy.text(.title),
                 items: JarvisHealthTab.allCases.map {
                     JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
@@ -126,6 +126,8 @@ struct JarvisHealthPage: View {
                     .accessibilityIdentifier("health.span.\(option.rawValue)")
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
         }
         .padding(.vertical, theme.spacing.small)
     }
