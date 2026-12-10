@@ -541,7 +541,7 @@ private struct WatchUpNextBar: View {
             if redactionReasons.contains(.privacy) {
                 Capsule().fill(palette.lineStrong).frame(height: 4)
             } else if event.start <= now, event.end > now {
-                ProgressView(timerInterval: event.start...event.end, countsDown: false) { EmptyView() } currentValueLabel: { EmptyView() }
+                ProgressView(timerInterval: event.start...event.end, countsDown: false) { EmptyView() } currentValueLabel: { EmptyView() } // design-guard: allow rawLoadingIndicator — a time-driven progress bar, not a loading indicator
                     .tint(palette.accent)
                     .widgetAccentable()
             } else {
