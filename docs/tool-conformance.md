@@ -46,7 +46,7 @@ and when this file no longer matches the registry.
 | 4 | `health_food_review` | 891 | 891 | 1188 |
 | 5 | `set_theme` | 633 | 633 | 687 |
 | 6 | `github_write` | 590 | 590 | 946 |
-| 7 | `apple_maps` | 536 | 536 | 907 |
+| 7 | `apple_maps` | 536 | 536 | 938 |
 | 8 | `health_show` | 498 | 498 | 1065 |
 | 9 | `health_saved_food` | 489 | 489 | 686 |
 | 10 | `health_nutrition_history` | 447 | 447 | 686 |
