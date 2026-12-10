@@ -136,17 +136,16 @@ struct JarvisTasksPage: View {
     private var isStale: Bool { shownError != nil && shownItems != nil }
 
     @ViewBuilder private var notices: some View {
+        let retryTitle: String? = retryUnavailable ? nil : copy.retry
+        let retry: (() -> Void)? = retryUnavailable ? nil : { onRetry() }
         if let message = shownError {
             if message == copy.offline {
                 JarvisStatusBanner(
                     systemImage: JarvisTaskMetrics.offline, title: message, message: staleText,
-                    actionTitle: retryUnavailable ? nil : copy.retry, action: retryUnavailable ? nil : onRetry
+                    actionTitle: retryTitle, action: retry
                 )
             } else {
-                JarvisFailureNotice(
-                    title: message, message: staleText,
-                    actionTitle: retryUnavailable ? nil : copy.retry, action: retryUnavailable ? nil : onRetry
-                )
+                JarvisFailureNotice(title: message, message: staleText, actionTitle: retryTitle, action: retry)
             }
         }
         if let text = controller.errorText {
@@ -383,32 +382,40 @@ struct JarvisTasksPage: View {
 
     // MARK: Floating layer
 
-    private var floating: some View {
+    @ViewBuilder private var floating: some View {
         VStack(alignment: .trailing, spacing: JarvisTaskMetrics.gap) {
             if let toast = controller.toast {
-                JarvisToast(
-                    text: toast.text, systemImage: JarvisTaskMetrics.trash,
-                    actionTitle: toast.canUndo ? copy.undo : nil, action: toast.canUndo ? controller.undoDelete : nil
-                )
-                .transition(.opacity)
+                toastView(toast)
             }
             if draft == nil {
-                Button(action: startDraft) {
-                    Image(systemName: JarvisTaskMetrics.plus)
-                        .font(JarvisFont.font(size: JarvisTaskMetrics.fabIcon, weight: .semibold))
-                        .foregroundStyle(design.palette.onAccent)
-                        .frame(width: JarvisTaskMetrics.fabSize, height: JarvisTaskMetrics.fabSize)
-                        .background(design.palette.accent, in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copy.newTask)
-                .accessibilityIdentifier("notes.tasks.add")
+                addButton
             }
         }
         .padding(.horizontal, JarvisTaskMetrics.pageGutter)
         .padding(.bottom, JarvisTaskMetrics.inset)
     }
+
+    private func toastView(_ toast: JarvisTasksController.Toast) -> some View {
+        let actionTitle: String? = toast.canUndo ? copy.undo : nil
+        let action: (() -> Void)? = toast.canUndo ? { controller.undoDelete() } : nil
+        return JarvisToast(text: toast.text, systemImage: JarvisTaskMetrics.trash, actionTitle: actionTitle, action: action)
+            .transition(.opacity)
+    }
+
+    private var addButton: some View {
+        Button(action: startDraft) {
+            Image(systemName: JarvisTaskMetrics.plus)
+                .font(JarvisFont.font(size: JarvisTaskMetrics.fabIcon, weight: .semibold))
+                .foregroundStyle(design.palette.onAccent)
+                .frame(width: JarvisTaskMetrics.fabSize, height: JarvisTaskMetrics.fabSize)
+                .background(design.palette.accent, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copy.newTask)
+        .accessibilityIdentifier("notes.tasks.add")
+    }
+
 
     // MARK: Screenshot fixture
 
