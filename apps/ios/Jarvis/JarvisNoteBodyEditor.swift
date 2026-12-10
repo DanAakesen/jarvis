@@ -65,6 +65,8 @@ final class JarvisNoteTextView: UITextView {
     var isFormatting = false
     var findMarks = JarvisNoteFindMarks()
     var lastFindMarks = JarvisNoteFindMarks()
+    /// The layout manager does not retain its text storage, so the view keeps it.
+    private var ownedStorage: NSTextStorage?
 
     /// A text view on TextKit 1 with the layout manager that draws the task boxes.
     static func make() -> JarvisNoteTextView {
@@ -74,7 +76,9 @@ final class JarvisNoteTextView: UITextView {
         let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         container.widthTracksTextView = true
         manager.addTextContainer(container)
-        return JarvisNoteTextView(frame: .zero, textContainer: container)
+        let view = JarvisNoteTextView(frame: .zero, textContainer: container)
+        view.ownedStorage = storage
+        return view
     }
 
     override func paste(_ sender: Any?) {
