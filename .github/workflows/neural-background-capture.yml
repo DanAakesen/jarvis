@@ -80,8 +80,10 @@ jobs:
           for mode in dark light; do
             xcrun simctl ui "$PHONE_ID" appearance "$mode"
             # The shell (ScreenPhoneApp): Home with the navigation, More open on Notes, a page from More. The first
-            # launch after the appearance changes is slow, so Home waits longer.
-            run --ui-test-navigation --ui-test-today; sleep 10; shot "shell-home-$mode"
+            # launch after the appearance changes can stay on the launch screen for a long time, so a warm-up launch
+            # comes first and Home is launched again for the capture.
+            run --ui-test-navigation --ui-test-today; sleep 12
+            run --ui-test-navigation --ui-test-today; sleep 6; shot "shell-home-$mode"
             run --ui-test-navigation --ui-test-today --screenshot-sidebar-open; sleep 4; shot "shell-more-$mode"
             for page in notes health factory status; do
               run --ui-test-navigation --screenshot-screen="$page"; sleep 4; shot "shell-$page-$mode"
