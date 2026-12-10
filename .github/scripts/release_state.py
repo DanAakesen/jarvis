@@ -254,6 +254,18 @@ def select() -> None:
         for part in PARTS:
             output.write(f"{part}={str(plan['selected'][part]).lower()}\n")
         output.write(f"superseded={str(plan['superseded']).lower()}\n")
+        output.write(f"mirror_wait={str(mirror_wait_needed(plan)).lower()}\n")
+
+
+def mirror_wait_needed(plan: dict) -> bool:
+    """The Vault Mirror's next run only needs waiting for after Bicep applied it.
+
+    A reused infrastructure version was already verified by an accepted release,
+    so a backend-only deploy skips the wait. If the previous release was not
+    accepted, its mirror check may be the part that failed, so check again.
+    """
+    previous = plan.get("previous") or {}
+    return bool(plan["selected"]["infra"]) or previous.get("accepted") is not True
 
 
 def record() -> int:
