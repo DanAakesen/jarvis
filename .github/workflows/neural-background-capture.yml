@@ -219,7 +219,7 @@ jobs:
           # that does not stop cannot run the step into its timeout.
           sleep 8; pkill -INT -f "simctl io .*recordVideo" 2>/dev/null; kill -INT "$RECORDING" 2>/dev/null || true
           for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
-          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null; kill -KILL "$RECORDING" 2>/dev/null || true
+          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null || true; kill -KILL "$RECORDING" 2>/dev/null || true
           wait "$RECORDING" 2>/dev/null || true
           # --- iPhone Home, Chat, Needs you and Search (#2308): dark and light. ---
           for appearance in dark light; do
