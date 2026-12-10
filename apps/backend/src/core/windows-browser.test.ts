@@ -67,11 +67,63 @@ describe('Windows pane operations', () => {
       await vi.advanceTimersByTimeAsync(10_000);
       await actAssertion;
 
-      // Explicit sharing-ended refusal stays ToolRefusal (not outcomeUnknown)
+      // Exact client shape { reason: 'sharing_ended' } stays ToolRefusal (not outcomeUnknown)
       const endedReq = channel.request('owner', sessionId, { kind: 'act', tabId, input: { action: 'click', snapshotId: 's1', index: 0 } }, signal, randomUUID());
-      expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, 'Sharing ended for this tab.')).toBe(true);
+      expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, { reason: 'sharing_ended' })).toBe(true);
       await expect(endedReq).rejects.toSatisfy((error: unknown) =>
         error instanceof ToolRefusal && /Sharing ended for this tab/u.test(error.message));
+
+      // Table-driven check of fixed client failure receipt reason codes on open and act
+      const notPerformedCases: Array<{ reason: string; errorClass: typeof ToolRefusal | typeof ToolFailure; pattern: RegExp }> = [
+        { reason: 'sharing_ended', errorClass: ToolRefusal, pattern: /Sharing ended for this tab/u },
+        { reason: 'widget_mode', errorClass: ToolRefusal, pattern: /widget has no internal browser pane/u },
+        { reason: 'tab_limit', errorClass: ToolRefusal, pattern: /tab limit/u },
+        { reason: 'pane_unavailable', errorClass: ToolFailure, pattern: /pane is currently unavailable/u },
+        { reason: 'tab_unavailable', errorClass: ToolRefusal, pattern: /tab is no longer available/u },
+        { reason: 'invalid_address', errorClass: ToolRefusal, pattern: /rejected that web address/u },
+        { reason: 'action_unavailable', errorClass: ToolRefusal, pattern: /action is not available/u },
+        { reason: 'tab_exists', errorClass: ToolRefusal, pattern: /tab already exists/u },
+        { reason: 'page_changed', errorClass: ToolFailure, pattern: /page changed/u },
+      ];
+      for (const testCase of notPerformedCases) {
+        const openCase = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org', create: false }, signal);
+        expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, { reason: testCase.reason })).toBe(true);
+        await expect(openCase).rejects.toSatisfy((error: unknown) =>
+          error instanceof testCase.errorClass
+          && !(error instanceof ToolFailure && error.outcomeUnknown)
+          && testCase.pattern.test(error.message));
+
+        const actCase = channel.request('owner', sessionId, { kind: 'act', tabId, input: { action: 'click', snapshotId: 's1', index: 0 } }, signal);
+        expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, { reason: testCase.reason })).toBe(true);
+        await expect(actCase).rejects.toSatisfy((error: unknown) =>
+          error instanceof testCase.errorClass
+          && !(error instanceof ToolFailure && error.outcomeUnknown)
+          && testCase.pattern.test(error.message));
+      }
+
+      const unknownOutcomeResults: unknown[] = [
+        { reason: 'expired' },
+        { reason: 'cancelled' },
+        { reason: 'superseded' },
+        { reason: 'load_failed' },
+        { reason: 'failed' },
+        { reason: 'unexpected_code' },
+        { reason: ' sharing_ended ' },
+        { reason: 'constructor' },
+        {},
+        undefined,
+      ];
+      for (const result of unknownOutcomeResults) {
+        const openCase = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org', create: false }, signal);
+        expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, result)).toBe(true);
+        await expect(openCase).rejects.toSatisfy((error: unknown) =>
+          error instanceof ToolFailure && error.outcomeUnknown === true && /may have loaded/u.test(error.message));
+
+        const actCase = channel.request('owner', sessionId, { kind: 'act', tabId, input: { action: 'click', snapshotId: 's1', index: 0 } }, signal);
+        expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, result)).toBe(true);
+        await expect(actCase).rejects.toSatisfy((error: unknown) =>
+          error instanceof ToolFailure && error.outcomeUnknown === true && /may already have taken effect/u.test(error.message));
+      }
 
       // Failed read-only inspect receipt -> plain ToolFailure without outcomeUnknown
       const inspectReq = channel.request('owner', sessionId, { kind: 'inspect', tabId }, signal);
@@ -812,7 +864,11 @@ describe('Windows pane operations', () => {
 
     await expect(windowsTurn.run(origin, () =>
       browserDo.execute({ goal: 'What is on this page?', mode: 'observe' }, request, new AbortController().signal)))
-      .rejects.toThrow(/not shared with this turn/u);
+      .rejects.toThrow(/not shared with this turn.*mode "act" and url/u);
+    await expect(windowsTurn.run({ ownerId: 'owner', clientId: randomUUID(), surface: 'desktop' as const }, () =>
+      browserDo.execute({ goal: 'What is on this page?', mode: 'observe' }, request, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /no originating internal browser tab to observe.*mode "act" and url/u.test(error.message));
     await expect(windowsTurn.run(origin, () =>
       browserDo.execute({ goal: 'Click the link' }, request, new AbortController().signal)))
       .rejects.toThrow(/not shared with this turn/u);
@@ -820,5 +876,134 @@ describe('Windows pane operations', () => {
       browserDoShared.execute({ goal: 'Can you see it?' }, request, new AbortController().signal)))
       .rejects.toThrow(/share an external browser \(Chrome\) tab or an internal browser tab/u);
     expect(observe).not.toHaveBeenCalled();
+  });
+
+  it('marks abort or run deadline during the first in-flight open or act as outcomeUnknown instead of ToolRefusal', async () => {
+    const tabId = 'web-' + randomUUID();
+    const grant = randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+
+    // 1. User abort while FIRST open is in flight through WindowsBrowserChannel (rethrows outcomeUnknown before abort branch).
+    const channel = new WindowsBrowserChannel();
+    const sessionId = randomUUID();
+    let openSent!: () => void;
+    const openSentPromise = new Promise<void>((resolve) => { openSent = resolve; });
+    channel.connect('owner', sessionId, (frame) => {
+      if (frame.kind === 'open') openSent();
+      return true;
+    });
+    const openAbort = new AbortController();
+    const openRequest = {
+      principal: { objectId: 'owner' },
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: {
+          execute: async () => undefined,
+          requestWindowsBrowser: (o: typeof origin, op: WindowsBrowserRequest, s: AbortSignal) =>
+            channel.request(o.ownerId, sessionId, op, s, o.grant),
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const openAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const openDo = createBrowserAgentModule(openAgent).tools.find((t) => t.name === 'browser_do')!;
+    const openRun = windowsTurn.run(origin, () =>
+      openDo.execute({ goal: 'Open checkout', url: 'https://example.org/checkout' }, openRequest, openAbort.signal));
+    await openSentPromise;
+    openAbort.abort(new Error('stopped'));
+    await expect(openRun).rejects.toSatisfy((error: unknown) =>
+      error instanceof ToolFailure && error.outcomeUnknown === true && /may have loaded/u.test(error.message));
+
+    // 2. Run deadline firing while FIRST act is in flight (even if executor throws AbortError) -> outcomeUnknown: true.
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    try {
+      let actStarted!: () => void;
+      const actStartedPromise = new Promise<void>((resolve) => { actStarted = resolve; });
+      const actRequest = {
+        principal: { objectId: 'owner' },
+        requireSharedScreenContext: true,
+        sharedScreenContext: { screenDescription: 'Checkout', windowsTab: { id: tabId, grant } },
+        server: {
+          ownerObjectId: 'owner',
+          workspaceCommands: {
+            execute: async () => undefined,
+            requestWindowsBrowser: vi.fn(async (_o: unknown, op: WindowsBrowserRequest, s: AbortSignal) => {
+              if (op.kind === 'inspect') {
+                return {
+                  tabId,
+                  snapshotId: randomUUID(),
+                  title: 'Checkout',
+                  url: 'https://example.org/checkout',
+                  elements: [{ index: 0, role: 'button', name: 'Pay', value: '' }],
+                };
+              }
+              actStarted();
+              return new Promise((_resolve, reject) => {
+                s.addEventListener('abort', () => reject(s.reason), { once: true });
+              });
+            }),
+          },
+          jarvisTools: { get: vi.fn() },
+          settingsStore: undefined,
+        },
+        log: { info: vi.fn(), warn: vi.fn() },
+      } as unknown as FastifyRequest;
+      const actAgent = createBrowserAgent(
+        { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+        { generateText: async () => null, verifyCompletion: async () => true },
+        { maxRunMs: 1_000 },
+      );
+      const actRun = windowsTurn.run(origin, () =>
+        actAgent.runSharedTask({ goal: 'Click Pay', screenDescription: 'Checkout' }, actRequest, new AbortController().signal));
+      const actAssertion = expect(actRun).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure && error.outcomeUnknown === true && /may already have taken effect/u.test(error.message));
+      await actStartedPromise;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await actAssertion;
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+
+    // 3. Control: aborting during read-only inspect before any open or act stays ToolRefusal.
+    let inspectStarted!: () => void;
+    const inspectStartedPromise = new Promise<void>((resolve) => { inspectStarted = resolve; });
+    const inspectAbort = new AbortController();
+    const inspectRequest = {
+      principal: { objectId: 'owner' },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'Checkout', windowsTab: { id: tabId, grant } },
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: {
+          execute: async () => undefined,
+          requestWindowsBrowser: vi.fn(async (_o: unknown, _op: WindowsBrowserRequest, s: AbortSignal) => {
+            inspectStarted();
+            return new Promise((_resolve, reject) => {
+              s.addEventListener('abort', () => reject(s.reason), { once: true });
+            });
+          }),
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const inspectRun = windowsTurn.run(origin, () =>
+      openAgent.runSharedTask({ goal: 'Click Pay', screenDescription: 'Checkout' }, inspectRequest, inspectAbort.signal));
+    await inspectStartedPromise;
+    inspectAbort.abort(new Error('stopped'));
+    await expect(inspectRun).rejects.toSatisfy((error: unknown) =>
+      error instanceof ToolRefusal && /stopped before completion/u.test(error.message));
   });
 });

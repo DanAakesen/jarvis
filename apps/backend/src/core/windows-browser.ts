@@ -17,13 +17,32 @@ type Pending = {
   settle: (success: boolean, value?: unknown) => void;
 };
 
-function isSharingEndedRefusal(value: unknown): boolean {
-  if (typeof value === 'string') return value.trim() === 'Sharing ended for this tab.';
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return record.code === 'sharing_ended'
-    || record.refused === 'sharing_ended'
-    || (typeof record.reason === 'string' && record.reason.trim() === 'Sharing ended for this tab.');
+function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const reason = (value as Record<string, unknown>).reason;
+  if (typeof reason !== 'string') return undefined;
+  switch (reason) {
+    case 'sharing_ended':
+      return new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
+    case 'widget_mode':
+      return new ToolRefusal('The compact Windows widget has no internal browser pane. Offer Chrome or desktop Chat instead.');
+    case 'tab_limit':
+      return new ToolRefusal('The internal browser has reached its tab limit. Ask Dan to close a tab or use the external browser (Chrome).');
+    case 'pane_unavailable':
+      return new ToolFailure('The internal browser pane is currently unavailable.');
+    case 'tab_unavailable':
+      return new ToolRefusal('That internal browser tab is no longer available.');
+    case 'invalid_address':
+      return new ToolRefusal('The internal browser rejected that web address.');
+    case 'action_unavailable':
+      return new ToolRefusal('That action is not available in this internal browser tab.');
+    case 'tab_exists':
+      return new ToolRefusal('That internal browser tab already exists.');
+    case 'page_changed':
+      return new ToolFailure('The page changed before the action could run.');
+    default:
+      return undefined;
+  }
 }
 
 /** DOM results stay in memory only for the authenticated call awaiting this receipt. */
@@ -67,20 +86,23 @@ export class WindowsBrowserChannel {
         signal.removeEventListener('abort', stop);
         if (success) resolve(value);
         else if (!sent) reject(new ToolFailure('The internal browser could not accept the requested operation.'));
-        else if (isSharingEndedRefusal(value)) {
-          reject(new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.'));
-        } else if (request.kind === 'open') {
-          reject(new ToolFailure(
-            'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
-            { outcomeUnknown: true },
-          ));
-        } else if (request.kind === 'act') {
-          reject(new ToolFailure(
-            'The internal browser did not confirm the page action; it may already have taken effect. Check the page before repeating it.',
-            { outcomeUnknown: true },
-          ));
-        } else {
-          reject(new ToolFailure('The internal browser did not return the page snapshot.'));
+        else {
+          const notPerformed = notPerformedReasonError(value);
+          if (notPerformed) {
+            reject(notPerformed);
+          } else if (request.kind === 'open') {
+            reject(new ToolFailure(
+              'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
+              { outcomeUnknown: true },
+            ));
+          } else if (request.kind === 'act') {
+            reject(new ToolFailure(
+              'The internal browser did not confirm the page action; it may already have taken effect. Check the page before repeating it.',
+              { outcomeUnknown: true },
+            ));
+          } else {
+            reject(new ToolFailure('The internal browser did not return the page snapshot.'));
+          }
         }
       };
       this.pending.set(id, { owner, session, tabId: request.tabId, kind: request.kind, settle });

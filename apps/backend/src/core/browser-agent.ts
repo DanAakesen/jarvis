@@ -956,6 +956,7 @@ type BrowserRunPhase = 'starting' | 'opening' | 'listing_tabs' | 'reading' | 'de
 interface BrowserRunProgress {
   navigatedUrl?: string;
   phase: BrowserRunPhase;
+  inFlight?: 'open' | 'act' | undefined;
 }
 
 function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress): BrowserExecutor {
@@ -1004,8 +1005,12 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
         if (input.url) {
           const url = safeUrl(input.url);
           if (!url) throw new ToolRefusal('Choose an HTTP or HTTPS address.');
-          if (progress) progress.phase = 'opening';
+          if (progress) {
+            progress.phase = 'opening';
+            if (!signal.aborted) progress.inFlight = 'open';
+          }
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal);
+          if (progress) progress.inFlight = undefined;
           if (!isRecord(opened) || opened.tabId !== tabId) {
             throw new ToolFailure(
               'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
@@ -1130,9 +1135,15 @@ async function chooseTab(
 ): Promise<BrowserTab> {
   if (executor.selectTab) return executor.selectTab(input, signal);
   if (input.url !== undefined) {
-    if (progress) progress.phase = 'opening';
+    if (progress) {
+      progress.phase = 'opening';
+      if (!signal.aborted) progress.inFlight = 'open';
+    }
     await executor.openUrl(input.url, signal);
-    if (progress) progress.navigatedUrl = safeUrl(input.url) ?? input.url;
+    if (progress) {
+      progress.inFlight = undefined;
+      progress.navigatedUrl = safeUrl(input.url) ?? input.url;
+    }
   }
   if (progress) progress.phase = 'listing_tabs';
   const tabs = await executor.listTabs(signal);
@@ -1564,9 +1575,15 @@ export function createBrowserAgent(
         }
       }
       if (!runtime) await reportClause(request, tab.id, step, actionLabel, targetLabel, 'Action selected.', signal);
-      if (runtime?.state) runtime.state.progress.phase = 'acting';
+      if (runtime?.state) {
+        runtime.state.progress.phase = 'acting';
+        if (!signal.aborted) runtime.state.progress.inFlight = 'act';
+      }
       await executor.act(action, signal);
-      if (runtime?.state) runtime.state.acted = true;
+      if (runtime?.state) {
+        runtime.state.progress.inFlight = undefined;
+        runtime.state.acted = true;
+      }
       if (signal.aborted) throw signal.reason;
       if (!recipe?.drifted) {
         recipe?.session?.record(decision.operation, recipeTarget, {
@@ -1673,8 +1690,11 @@ export function createBrowserAgent(
         let tabId: string;
         if (panelTask.getStore()) {
           const origin = windowsTurn.getStore();
-          if (!origin?.grant || !origin.tabId) {
-            throw new ToolRefusal('This internal browser tab is not shared with this turn. Ask Dan to share the tab first.');
+          if (!origin?.tabId) {
+            throw new ToolRefusal('This turn has no originating internal browser tab to observe. Call browser_do with mode "act" and url to open a page, or ask Dan to open and share a tab first.');
+          }
+          if (!origin.grant) {
+            throw new ToolRefusal('This internal browser tab is not shared with this turn. Ask Dan to share the tab first, or call browser_do with mode "act" and url to open a page.');
           }
           if (input.tabId && input.tabId !== origin.tabId) {
             throw new ToolRefusal('This turn’s share grant only covers the shared internal browser tab.');
@@ -1796,21 +1816,37 @@ export function createBrowserAgent(
       throw new ToolRefusal(`The browser task in ${target.phrase} stopped after ${stepLimit} steps without verified completion.`);
     } catch (error) {
       const partial = postSideEffectMessage(error);
+      const inFlightAbort = !partial
+        && !(error instanceof ToolFailure && error.outcomeUnknown)
+        && !(error instanceof ToolRefusal)
+        && progress.inFlight
+        && (signal.aborted || deadline.aborted)
+        ? cleanObservedText(
+          progress.inFlight === 'open'
+            ? `${signal.aborted ? 'Stopped by Dan' : `Reached the ${runLimitMs / 1_000}-second time limit`} while opening the page in ${target.phrase}; the page may have loaded. Check the tab before repeating.`
+            : `${signal.aborted ? 'Stopped by Dan' : `Reached the ${runLimitMs / 1_000}-second time limit`} while running a page action in ${target.phrase}; it may already have taken effect. Check the page before repeating.`,
+          490,
+        )
+        : undefined;
+      const failureMessage = partial ?? inFlightAbort;
       last = {
         ...last,
-        detail: partial ?? (signal.aborted
-          ? 'Stopped by Dan before completion.'
-          : deadline.aborted
-            ? `Stopped at the ${runLimitMs / 1_000}-second time limit.`
-            : error instanceof ToolRefusal || error instanceof ToolFailure
-              ? error.message
-              : 'Stopped before completion.'),
+        detail: failureMessage ?? (error instanceof ToolFailure && error.outcomeUnknown
+          ? error.message
+          : signal.aborted
+            ? 'Stopped by Dan before completion.'
+            : deadline.aborted
+              ? `Stopped at the ${runLimitMs / 1_000}-second time limit.`
+              : error instanceof ToolRefusal || error instanceof ToolFailure
+                ? error.message
+                : 'Stopped before completion.'),
       };
       if (created.value) {
         await publishProgress(request, viewId, { ...last, final: true }, AbortSignal.timeout(1_000), created)
           .catch(() => {});
       }
-      if (partial) throw new ToolFailure(partial, { outcomeUnknown: true });
+      if (failureMessage) throw new ToolFailure(failureMessage, { outcomeUnknown: true });
+      if (error instanceof ToolFailure && error.outcomeUnknown) throw error;
       if (signal.aborted) throw new ToolRefusal('Browser task stopped before completion.');
       if (deadline.aborted) {
         throw new ToolRefusal(`The browser task in ${target.phrase} reached its time limit without verified completion.`);
