@@ -1,18 +1,13 @@
 import JarvisCore
 import SwiftUI
 
-private enum JarvisFactoryTaskDetailMetrics {
-    static let separatorThickness: CGFloat = 1
-    /// Stage symbols stay fixed inside their 30 pt status dots.
-    static let stageSymbolSize: CGFloat = 12
-    static let stageDotSize: CGFloat = 30
-    static let stageRailThickness: CGFloat = 3
-}
-
+/// A task opened in place on the Floor: the body of the expanded card under the row. The row, its close button
+/// and the accent outline come from the area. Every action here starts only from an explicit tap.
 struct JarvisFactoryTaskDetailView: View {
     let client: JarvisFactoryClient
     let taskID: String
     let language: JarvisAppLanguage
+    var issueURL: URL?
     var liveUpdatesEnabled = true
     var showSteeringAtLaunch = false
 
@@ -22,6 +17,8 @@ struct JarvisFactoryTaskDetailView: View {
     @State private var delivery: FactoryDeliverySummary?
     @State private var deliveryFailed = false
     @State private var deliveryRequestActive = false
+    @State private var deliveryRequest = UUID()
+    @State private var pendingCancel = false
     @State private var selectedStageID: String?
     @State private var pullRequestSheet: FactoryPRDetailSheet?
     @State private var pullRequestText: String?
@@ -38,282 +35,714 @@ struct JarvisFactoryTaskDetailView: View {
     @State private var loadingMoreEvents = false
     @State private var historyFailed = false
     @State private var historyPresented = false
+    @State private var detailsPresented = false
     @State private var busyAction: FactoryTaskControl?
-    @State private var steeringPresented = false
+    @State private var steerText = ""
+    @State private var steerSending = false
     @State private var actionCompleted = false
     @State private var loadRequest = UUID()
     @State private var loadedTaskID: String?
+    @FocusState private var steerFocused: Bool
 
-    private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.openURL) private var openURL
+
+    private var palette: JarvisDesignPalette { design.palette }
+    private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
     private var streamIdentity: String { loadedTaskID == taskID ? "ready-\(taskID)" : "waiting-\(taskID)" }
     private var events: [FactoryTaskEvent] { history?.taskID == taskID ? history?.events ?? [] : [] }
     private var timeline: [FactoryTimelineEntry] {
         FactoryTaskTimeline.entries(events: events, taskID: taskID, language: language)
     }
+    private var deliveryLoading: Bool { deliveryRequestActive }
+
+    private static let stopAgentTitle = "Stop agent"
+
+    private var isTaskFinished: Bool { task?.state == .done || task?.state == .cancelled }
+
+    /// Merge needs the server's say-so and a task that is still in a state where merging makes sense. A cancelled or
+    /// paused task never shows it, even while a refreshed status is still on its way.
+    private var mergeAllowed: Bool {
+        guard delivery?.canMerge == true, let state = task?.state else { return false }
+        return ![.cancelled, .paused, .pauseRequested].contains(state)
+    }
 
     var body: some View {
         detailContent(loadedTaskID == taskID ? task : nil)
-        .jarvisPageBackground()
-        .navigationTitle(loadedTaskID == taskID ? task?.title ?? copy.text(.taskDetail) : copy.text(.taskDetail))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .environment(\.locale, language.locale)
-        .task(id: taskID) { await loadTask() }
-        .task(id: streamIdentity) { await listenForEvents() }
-        .sheet(isPresented: $steeringPresented) {
-            JarvisFactorySteerSheet(copy: copy) { message in
-                await sendSteering(message)
-            }
-            .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
-        }
-        .sheet(isPresented: $historyPresented) {
-            timelineHistory
-                .environment(\.locale, language.locale)
-        }
-        .sheet(item: $pullRequestSheet) { sheet in
-            FactoryPullRequestDetailSheet(
-                title: sheet.title,
-                text: pullRequestText,
-                isLoading: pullRequestLoading,
-                failed: pullRequestFailed,
-                retry: { Task { await loadPullRequestDetails(sheet) } }
-            )
             .environment(\.locale, language.locale)
-            .task(id: sheet.id) { await loadPullRequestDetails(sheet) }
-        }
-        .confirmationDialog(
-            pendingDeliveryAction?.confirmationTitle ?? "Confirm Factory action",
-            isPresented: Binding(
-                get: { pendingDeliveryAction != nil },
-                set: { if !$0 { pendingDeliveryAction = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let action = pendingDeliveryAction {
-                Button(action.confirmationTitle, role: action.kind == "merge" ? .destructive : nil) {
-                    Task { await performDeliveryAction(action) }
-                }
+            .task(id: taskID) { await loadTask() }
+            .task(id: streamIdentity) { await listenForEvents() }
+            .sheet(isPresented: $historyPresented) {
+                timelineHistory
+                    .environment(\.locale, language.locale)
             }
-            Button(copy.text(.cancel), role: .cancel) { pendingDeliveryAction = nil }
-        } message: {
-            Text("The action applies only to the current pull request head. Refresh status if it has changed.")
-        }
-        .accessibilityIdentifier("factory.taskDetail")
+            .sheet(isPresented: $detailsPresented) {
+                detailsSheet
+                    .environment(\.locale, language.locale)
+            }
+            .sheet(item: $pullRequestSheet) { sheet in
+                FactoryPullRequestDetailSheet(
+                    title: sheet.title,
+                    text: pullRequestText,
+                    isLoading: pullRequestLoading,
+                    failed: pullRequestFailed,
+                    closeTitle: copy.text(.showLess),
+                    retry: { Task { await loadPullRequestDetails(sheet) } },
+                    close: { pullRequestSheet = nil }
+                )
+                .environment(\.locale, language.locale)
+                .task(id: sheet.id) { await loadPullRequestDetails(sheet) }
+            }
+            .confirmationDialog(
+                pendingDeliveryAction?.confirmationTitle ?? "Confirm Factory action",
+                isPresented: Binding(
+                    get: { pendingDeliveryAction != nil },
+                    set: { if !$0 { pendingDeliveryAction = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let action = pendingDeliveryAction {
+                    Button(action.confirmationTitle, role: action.kind == "merge" ? .destructive : nil) {
+                        Task { await performDeliveryAction(action) }
+                    }
+                }
+                Button(copy.text(.cancel), role: .cancel) { pendingDeliveryAction = nil }
+            } message: {
+                Text("The action applies only to the current pull request head. Refresh status if it has changed.")
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("factory.taskDetail")
     }
 
-    private func factoryProgress(task: FactoryTaskRecord) -> some View {
+    // MARK: - Layout
+
+    @ViewBuilder
+    private func detailContent(_ task: FactoryTaskRecord?) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            if loadFailed {
+                JarvisFailureNotice(
+                    title: "Could not load this task",
+                    message: "Nothing is lost.",
+                    actionTitle: copy.text(.retry)
+                ) { Task { await loadTask() } }
+            }
+            if let task {
+                loaded(task)
+            } else if !loadFailed {
+                placeholder
+            }
+        }
+        .padding(.horizontal, theme.spacing.medium)
+        .padding(.top, theme.spacing.small)
+        .padding(.bottom, theme.spacing.medium)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var placeholder: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            JarvisSkeletonLine(height: JarvisFactoryLayout.factLabel)
+            JarvisSkeletonLine(height: JarvisFactoryLayout.factLabel)
+            JarvisSkeletonLine(width: JarvisFactoryLayout.noteWidth, height: JarvisFactoryLayout.factLabel)
+        }
+        .padding(.vertical, theme.spacing.small)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(copy.text(.loadingTasks))
+        .accessibilityIdentifier("factory.taskDetail.loading")
+    }
+
+    @ViewBuilder
+    private func loaded(_ task: FactoryTaskRecord) -> some View {
+        statusBlock(task)
+        progressBlock(task)
+        if let pull = delivery?.pullRequest {
+            pullRequestBlock(task, pull: pull)
+        }
+        FactoryFacts(items: factItems(task))
+        if let branch = task.branch, !branch.isEmpty {
+            HStack(spacing: theme.spacing.small) {
+                Text(copy.text(.branch)).jarvisType(.micro).foregroundStyle(palette.inkMuted)
+                Text(branch)
+                    .font(JarvisFont.font(size: 12, mono: true))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        doingNow(task)
+        timelineBlock(task)
+        if JarvisFactoryPresentation.availableControls(
+            state: task.state, latestSessionEndReason: task.latestSessionEndReason
+        ).contains(.steer) {
+            steerBlock(task)
+        }
+        controlsRow(task)
+        feedback
+    }
+
+    // MARK: - Status and progress
+
+    private func statusBlock(_ task: FactoryTaskRecord) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            HStack(alignment: .center, spacing: theme.spacing.small) {
+                if mergeAllowed, let pull = delivery?.pullRequest {
+                    JarvisStatusMark(kind: .positive, title: delivery?.headline ?? copy.state(task.state))
+                    Text("PR #\(pull.number) into \(delivery?.baseBranch ?? "the base branch")")
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkMuted)
+                        .lineLimit(1)
+                } else {
+                    Text(delivery?.headline ?? copy.state(task.state))
+                        .font(JarvisFont.font(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                JarvisIconButton(
+                    title: "Refresh Factory progress",
+                    systemImage: "arrow.clockwise",
+                    identifier: "factory.progress.refresh",
+                    isBusy: deliveryLoading,
+                    isDisabled: deliveryLoading,
+                    showsBackground: false
+                ) { Task { await refreshDeliveryStatus(taskID: task.id, task: task) } }
+            }
+            if let explanation = delivery?.explanation, !explanation.isEmpty {
+                Text(explanation)
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(palette.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if deliveryLoading {
+                noteLine("Checking pull request status…", glyph: "clock", tint: palette.inkMuted)
+            } else if deliveryFailed {
+                HStack(spacing: theme.spacing.small) {
+                    noteLine("Live delivery status is unavailable. Showing task progress.",
+                             glyph: "exclamationmark.circle", tint: palette.critical)
+                    Spacer(minLength: 0)
+                    JarvisLabelledButton(title: "Retry", isCompact: true) {
+                        Task { await refreshDeliveryStatus(taskID: task.id, task: task) }
+                    }
+                }
+            }
+            if liveUpdatesEnabled && taskConnection != .connected {
+                noteLine(
+                    copy.text(taskConnection == .offline ? .offline :
+                        taskConnection == .catchingUp ? .eventCatchingUp : .eventReconnecting),
+                    glyph: taskConnection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath",
+                    tint: palette.inkMuted
+                )
+            }
+        }
+    }
+
+    private func noteLine(_ text: String, glyph: String, tint: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: theme.spacing.compact) {
+            Image(systemName: glyph)
+                .font(JarvisFont.font(size: 12, weight: .medium))
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(palette.inkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func progressBlock(_ task: FactoryTaskRecord) -> some View {
         let stages = progressStages(for: task)
         let selected = stages.first(where: { $0.id == selectedStageID }) ??
             stages.first(where: { $0.state == "current" || $0.state == "blocked" }) ??
             stages.last(where: { $0.state == "complete" }) ?? stages.first
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(delivery?.headline ?? copy.state(task.state))
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                Button {
-                    Task { await refreshDeliveryStatus(taskID: task.id, task: task) }
-                } label: {
-                    if deliveryLoading {
-                        JarvisProgressIndicator(controlSize: .small)
-                    } else {
-                        JarvisIcon(.arrowClockwise)
-                            .font(.system(size: theme.typography.small, weight: .semibold))
-                    }
-                }
-                .buttonStyle(.plain)
-                .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
-                .accessibilityLabel("Refresh Factory progress")
-                .disabled(deliveryLoading)
-            }
-            if let explanation = delivery?.explanation, !explanation.isEmpty {
-                Text(explanation)
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            GeometryReader { geometry in
-                let count = max(stages.count, 1)
-                let usesLargerLabels = dynamicTypeSize >= .xxxLarge
-                let touchTarget = theme.size.touchTarget
-                let itemWidth = usesLargerLabels ? 64 : max(touchTarget, geometry.size.width / CGFloat(count))
-                let labelHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 78 : 30
-                let layoutHeight = touchTarget + labelHeight + theme.spacing.xSmall
-                let railThickness = JarvisFactoryTaskDetailMetrics.stageRailThickness
-                ScrollView(.horizontal, showsIndicators: false) {
-                    ZStack(alignment: .top) {
-                        HStack(spacing: 0) {
-                            ForEach(0..<max(stages.count - 1, 0), id: \.self) { index in
-                                Capsule()
-                                    .fill(stages[index + 1].state == "pending"
-                                        ? Color.secondary.opacity(0.24)
-                                        : JarvisPalette.shared.secondaryColor.opacity(0.75))
-                                    .frame(height: railThickness).frame(maxWidth: .infinity)
-                            }
-                        }
-                        .padding(.horizontal, itemWidth / 2)
-                        .padding(.top, ((touchTarget - railThickness) / 2).rounded())
-                        HStack(spacing: 0) {
-                            ForEach(stages) { stage in
-                                VStack(spacing: 3) {
-                                    Button {
-                                        selectedStageID = stage.id
-                                    } label: {
-                                        ZStack {
-                                            Circle().fill(stageFill(stage.state))
-                                                .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
-                                            Circle().strokeBorder(stageColor(stage.state).opacity(0.7), lineWidth: 1)
-                                                .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
-                                            Image(systemName: stageSymbol(stage.state))
-                                                .font(.system(size: JarvisFactoryTaskDetailMetrics.stageSymbolSize, weight: .bold))
-                                                .foregroundStyle(stageColor(stage.state))
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                    .frame(width: touchTarget, height: touchTarget)
-                                    .accessibilityLabel("\(stage.label), \(stage.state)")
-                                    .accessibilityAddTraits(selected?.id == stage.id ? .isSelected : [])
-                                    Text(stage.label)
-                                        .font(.caption2.weight(stage.state == "current" ? .semibold : .regular))
-                                        .foregroundStyle(stage.state == "current" ? JarvisPalette.shared.primaryColor : Color.secondary)
-                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2)
-                                        .multilineTextAlignment(.center)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .frame(width: itemWidth, height: labelHeight, alignment: .top)
-                                }
-                                .frame(width: itemWidth)
-                            }
-                        }
-                    }
-                    .frame(width: itemWidth * CGFloat(count), height: layoutHeight)
-                }
-                .scrollDisabled(itemWidth * CGFloat(count) <= geometry.size.width)
-            }
-            .frame(height: theme.size.touchTarget + (dynamicTypeSize.isAccessibilitySize ? 78 : 30) + theme.spacing.xSmall)
+        return VStack(alignment: .leading, spacing: theme.spacing.small) {
+            FactoryStageLine(stages: stages, selectedID: selected?.id) { selectedStageID = $0 }
             if let selected {
-                factoryProgressDetail(selected)
-            }
-            if deliveryLoading {
-                Text("Checking pull request status…")
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-            } else if deliveryFailed {
-                HStack(spacing: 8) {
-                    Text("Live delivery status is unavailable. Showing task progress.")
-                        .font(.caption)
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                    Button("Retry") { Task { await refreshDeliveryStatus(taskID: task.id, task: task) } }
-                        .font(.caption.weight(.semibold))
-                }
-            }
-            if deliveryActionFailed {
-                Label("Action failed. Refresh status before retrying.", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(JarvisStatusRole.failure.color)
-            } else if deliveryActionCompleted {
-                Label("Action completed. Refreshing status.", systemImage: "checkmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
+                stageDetail(selected)
             }
         }
-        .padding(theme.spacing.medium + theme.spacing.xxSmall)
-        .jarvisDashboardSurface()
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("factory.progressRail")
     }
 
     @ViewBuilder
-    private func factoryProgressDetail(_ stage: FactoryFlowStage) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(stage.label)
-                .font(.subheadline.weight(.semibold))
-            if let detail = stage.detail, !detail.isEmpty {
-                Text(detail).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-            }
-            if stage.id != "pull_request", let url = stage.url, let githubURL = safeGitHubURL(url) {
-                Link("Open related GitHub item", destination: githubURL)
-                    .font(.caption.weight(.semibold))
-            }
-            if stage.id == "pull_request", let pull = delivery?.pullRequest {
-                if let baseBranch = delivery?.baseBranch {
-                    LabeledContent("Base branch", value: baseBranch)
-                        .font(.caption)
+    private func stageDetail(_ stage: FactoryFlowStage) -> some View {
+        let detail = stage.detail ?? ""
+        let related = stage.id == "pull_request" ? nil : copy.safeGitHubURL(stage.url)
+        if !detail.isEmpty || related != nil {
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                Text(stage.label)
+                    .font(JarvisFont.font(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: 8) {
-                    if let url = safeGitHubURL(pull.url) {
-                        Link(destination: url) {
-                            Label("#\(pull.number) · \(copy.text(.openPullRequest))", systemImage: "arrow.up.right.square")
-                        }
-                        .font(.callout.weight(.semibold))
-                        .frame(minHeight: theme.size.touchTarget)
-                    }
-                    JarvisLabelledButton(title: "Changes", systemImage: "doc.text.magnifyingglass") {
-                        openPullRequestDetails(FactoryPRDetailSheet(view: "diff", title: "Pull request changes"))
-                    }
-                    JarvisLabelledButton(title: "Reviews", systemImage: "text.bubble") {
-                        openPullRequestDetails(FactoryPRDetailSheet(view: "reviews", title: "Pull request reviews"))
-                    }
-                }
-            }
-            if stage.id == "checks", let runs = delivery?.pullRequest?.checkRuns, !runs.isEmpty {
-                ForEach(Array(runs.prefix(8).enumerated()), id: \.offset) { _, check in
-                    HStack(spacing: 7) {
-                        JarvisIcon(check.state == "passed" ? .checkmarkCircleFill : check.state == "failed" ? .xmarkOctagonFill : .clock)
-                            .foregroundStyle(check.state == "failed" ? JarvisStatusRole.failure.color : check.state == "passed" ? JarvisPalette.shared.secondaryColor : .secondary)
-                        Text(check.name).font(.caption).lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(check.conclusion ?? check.state).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
-                        if check.state == "failed", let runId = check.runId {
-                            Button("Log") {
-                                openPullRequestDetails(FactoryPRDetailSheet(view: "log", runId: runId, title: "CI log · \(check.name)"))
-                            }
-                            .font(.caption.weight(.semibold))
-                            .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
+                if let related {
+                    Button { openURL(related) } label: {
+                        Text("Open related GitHub item")
+                            .font(JarvisFont.font(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.accentInk)
+                            .frame(minHeight: theme.size.touchTarget, alignment: .leading)
                             .contentShape(Rectangle())
-                            .disabled(pullRequestLoading)
-                        }
-                        if check.state == "failed", delivery?.canRerun == true, let runId = check.runId,
-                           let sha = delivery?.pullRequest?.headSha {
-                            Button("Rerun") { pendingDeliveryAction = FactoryDeliveryAction(kind: "rerun", headSha: sha, runId: runId) }
-                                .font(.caption.weight(.semibold))
-                                .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
-                                .contentShape(Rectangle())
-                                .disabled(deliveryActionBusy)
-                        }
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            if ["pull_request", "review", "merge_queue"].contains(stage.id), delivery?.canMerge == true,
-               let sha = delivery?.pullRequest?.headSha {
-                JarvisLabelledButton(
-                    title: "Merge pull request",
-                    systemImage: "arrow.triangle.merge",
-                    isBusy: deliveryActionBusy,
-                    isDisabled: deliveryActionBusy
-                ) {
-                    pendingDeliveryAction = FactoryDeliveryAction(kind: "merge", headSha: sha)
-                }
-            }
-            if delivery?.rulesVerified == true {
-                Label("Repository rules verified", systemImage: "checkmark.shield")
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-            } else if delivery?.rulesVerified == false {
-                Label("Repository rules could not be verified", systemImage: "exclamationmark.shield")
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("factory.progressDetail.\(stage.id)")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisPadding(.top, .listRowVertical)
-        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: JarvisFactoryTaskDetailMetrics.separatorThickness) }
-        .accessibilityIdentifier("factory.progressDetail.\(stage.id)")
     }
 
-    private var deliveryLoading: Bool { deliveryRequestActive }
+    // MARK: - Pull request (a task that needs the owner)
+
+    @ViewBuilder
+    private func pullRequestBlock(_ task: FactoryTaskRecord, pull: FactoryDeliverySummary.PullRequest) -> some View {
+        let runs = Array(pull.checkRuns.prefix(8))
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            FactorySectionTitle(
+                title: "Changes",
+                trailing: "All changes",
+                trailingAction: { openPullRequestDetails(FactoryPRDetailSheet(view: "diff", title: "Pull request changes")) },
+                trailingIdentifier: "factory.pullRequest.changes"
+            )
+            if !runs.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    FactorySectionTitle(
+                        title: copy.text(.checks),
+                        count: pull.checkRuns.count,
+                        trailing: checksNote
+                    )
+                    ForEach(Array(runs.enumerated()), id: \.offset) { _, check in
+                        checkRow(check)
+                    }
+                }
+            }
+            actionRow(pull: pull)
+            if mergeAllowed, let sha = pull.headSha {
+                Text("Merge applies to the head you see here, \(String(sha.prefix(7))). If the branch has moved, it stops and nothing is merged.")
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(palette.inkFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var checksNote: String {
+        var parts: [String] = []
+        if let checkedAt = delivery?.checkedAt { parts.append("GitHub \(JarvisFactoryTime.clock(checkedAt, language: language))") }
+        if delivery?.rulesVerified == true {
+            parts.append("rules verified")
+        } else if delivery?.rulesVerified == false {
+            parts.append("rules not verified")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func checkRow(_ check: FactoryDeliverySummary.Check) -> some View {
+        let glyph = check.state == "passed" ? "checkmark.circle.fill" : check.state == "failed" ? "xmark.octagon.fill" : "clock"
+        let tint = check.state == "failed" ? palette.critical : check.state == "passed" ? palette.positive : palette.inkMuted
+        return HStack(spacing: theme.spacing.small) {
+            Image(systemName: glyph)
+                .font(JarvisFont.font(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(check.name)
+                .font(JarvisFont.font(size: 13))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+            Spacer(minLength: theme.spacing.xSmall)
+            Text(check.conclusion ?? check.state)
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(tint)
+            if check.state == "failed", let runId = check.runId {
+                textButton("Log", disabled: pullRequestLoading, identifier: "factory.check.log.\(runId)") {
+                    openPullRequestDetails(FactoryPRDetailSheet(view: "log", runId: runId, title: "CI log · \(check.name)"))
+                }
+            }
+            if check.state == "failed", delivery?.canRerun == true, let runId = check.runId,
+               let sha = delivery?.pullRequest?.headSha {
+                textButton("Run again", disabled: deliveryActionBusy, identifier: "factory.check.rerun.\(runId)") {
+                    pendingDeliveryAction = FactoryDeliveryAction(kind: "rerun", headSha: sha, runId: runId)
+                }
+            }
+        }
+        .frame(minHeight: theme.size.touchTarget)
+        .overlay(alignment: .bottom) { JarvisDivider() }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func textButton(_ title: String, disabled: Bool, identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(JarvisFont.font(size: 12, weight: .semibold))
+                .foregroundStyle(disabled ? palette.inkFaint : palette.accentInk)
+                .padding(.horizontal, theme.spacing.xSmall)
+                .frame(minHeight: theme.size.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder
+    private func actionRow(pull: FactoryDeliverySummary.PullRequest) -> some View {
+        HStack(spacing: theme.spacing.small) {
+            if mergeAllowed, let sha = pull.headSha {
+                JarvisLabelledButton(
+                    title: "Merge",
+                    systemImage: "arrow.triangle.merge",
+                    identifier: "factory.merge",
+                    isBusy: deliveryActionBusy,
+                    isDisabled: deliveryActionBusy,
+                    isEmphasised: true
+                ) { pendingDeliveryAction = FactoryDeliveryAction(kind: "merge", headSha: sha) }
+            }
+            JarvisLabelledButton(title: "Reviews", systemImage: "text.bubble", identifier: "factory.pullRequest.reviews") {
+                openPullRequestDetails(FactoryPRDetailSheet(view: "reviews", title: "Pull request reviews"))
+            }
+            if let url = copy.safeGitHubURL(pull.url) {
+                JarvisLabelledButton(
+                    title: copy.text(.openPullRequest),
+                    systemImage: "arrow.up.right",
+                    identifier: "factory.pullRequest.open"
+                ) { openURL(url) }
+            }
+        }
+    }
+
+    // MARK: - Facts, doing now, timeline
+
+    private func factItems(_ task: FactoryTaskRecord) -> [(label: String, value: String)] {
+        let cost = task.usageSummary?.costDkk.map {
+            $0.formatted(.currency(code: "DKK").locale(language.locale))
+        } ?? "—"
+        if let pull = delivery?.pullRequest {
+            let runs = pull.checkRuns
+            let passed = runs.filter { $0.state == "passed" }.count
+            let checks = runs.isEmpty
+                ? checkLabel(pull.checks ?? task.checkConclusion ?? task.checks ?? "none")
+                : "\(passed) of \(runs.count)"
+            return [
+                (copy.text(.pullRequest), "#\(pull.number)"),
+                (copy.text(.checks), checks),
+                ("Open threads", "—"),
+                ("Cost", cost),
+            ]
+        }
+        let tokens = task.usageSummary.map { summary -> String in
+            let total = (summary.inputTokens ?? 0) + (summary.outputTokens ?? 0)
+            return total == 0 ? "—" : total.formatted(.number.notation(.compactName).locale(language.locale))
+        } ?? "—"
+        return [
+            (copy.text(.agentLabel), copy.agent(task.agent)),
+            ("Running", task.state == .running ? JarvisFactoryTime.elapsed(since: task.startedAt) ?? "—" : copy.state(task.state)),
+            ("Tokens", tokens),
+            ("Cost", cost),
+        ]
+    }
+
+    @ViewBuilder
+    private func doingNow(_ task: FactoryTaskRecord) -> some View {
+        if task.state == .running, let activity = task.activity, !activity.isEmpty {
+            VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                Text("Doing now").jarvisType(.micro).foregroundStyle(palette.inkMuted)
+                Text(activity)
+                    .font(JarvisFont.font(size: 13, weight: .medium))
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .jarvisShimmer(isActive: liveUpdatesEnabled)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func timelineBlock(_ task: FactoryTaskRecord) -> some View {
+        let entries = timeline
+        return VStack(alignment: .leading, spacing: 0) {
+            FactorySectionTitle(
+                title: copy.text(.timeline),
+                trailing: !events.isEmpty || history?.canLoadMore == true ? "All \(entries.count)" : nil,
+                trailingAction: { historyPresented = true },
+                trailingIdentifier: "factory.timeline.history"
+            )
+            if history?.hasMore == true {
+                incompleteHistoryNotice
+            }
+            if events.isEmpty {
+                Text(copy.text(.noEvents))
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(palette.inkFaint)
+                    .padding(.vertical, theme.spacing.small)
+            } else {
+                if entries.contains(where: \.needsAttention) {
+                    noteLine(
+                        String(
+                            format: copy.text(.timelineAttentionCount), locale: language.locale,
+                            entries.filter(\.needsAttention).reduce(0) { $0 + $1.events.count }
+                        ),
+                        glyph: "exclamationmark.triangle",
+                        tint: palette.caution
+                    )
+                    .accessibilityIdentifier("factory.timeline.attention")
+                }
+                ForEach(FactoryTaskTimeline.preview(entries)) { entry in
+                    FactoryTimelineRow(entry: entry, copy: copy, language: language)
+                }
+            }
+        }
+    }
+
+    private var incompleteHistoryNotice: some View {
+        noteLine(copy.text(.historyIncomplete), glyph: "clock.badge.exclamationmark", tint: palette.caution)
+            .padding(.vertical, theme.spacing.xSmall)
+            .accessibilityIdentifier("factory.timeline.incomplete")
+    }
+
+    // MARK: - Steering and controls
+
+    private func steerBlock(_ task: FactoryTaskRecord) -> some View {
+        let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
+        let isEmpty = steerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(alignment: .bottom, spacing: theme.spacing.small) {
+            TextField(copy.text(.steeringMessage), text: $steerText, axis: .vertical)
+                .lineLimit(1...JarvisFactoryMetrics.multilineMaximumLines)
+                .font(JarvisFont.font(size: 14))
+                .foregroundStyle(palette.ink)
+                .focused($steerFocused)
+                .padding(.horizontal, theme.spacing.medium)
+                .padding(.vertical, theme.spacing.small)
+                .frame(minHeight: JarvisFactoryLayout.fieldMinHeight)
+                .background(palette.fillField, in: shape)
+                .overlay { shape.strokeBorder(steerFocused ? palette.focus : palette.line, lineWidth: JarvisFactoryLayout.hairline) }
+                .accessibilityLabel(copy.text(.steeringMessage))
+                .accessibilityIdentifier("factory.steer.field")
+            JarvisIconButton(
+                title: copy.text(.sendSteering),
+                systemImage: JarvisFactoryGlyph.send,
+                identifier: "factory.steer.send",
+                isBusy: steerSending,
+                isDisabled: isEmpty || busyAction != nil,
+                isPrimary: true
+            ) { Task { await sendSteer() } }
+        }
+    }
+
+    private func controlsRow(_ task: FactoryTaskRecord) -> some View {
+        let controls = JarvisFactoryPresentation.availableControls(
+            state: task.state, latestSessionEndReason: task.latestSessionEndReason
+        )
+        let menuControls = controls.filter { $0 == .resume || $0 == .recover }
+        return HStack(spacing: theme.spacing.small) {
+            if controls.contains(.pause) {
+                JarvisLabelledButton(
+                    title: copy.text(.pause),
+                    systemImage: "pause",
+                    identifier: "factory.pause",
+                    isBusy: busyAction == .pause,
+                    isDisabled: busyAction != nil
+                ) { Task { await perform(FactoryTaskControlRequest(taskId: task.id, action: .pause)) } }
+            }
+            if controls.contains(.cancel) {
+                JarvisLabelledButton(
+                    title: Self.stopAgentTitle,
+                    systemImage: "xmark.circle",
+                    identifier: "factory.stop",
+                    isBusy: busyAction == .cancel,
+                    isDisabled: busyAction != nil,
+                    isDestructive: true
+                ) { pendingCancel = true }
+                .confirmationDialog(
+                    Self.stopAgentTitle,
+                    isPresented: $pendingCancel,
+                    titleVisibility: .visible
+                ) {
+                    Button(Self.stopAgentTitle, role: .destructive) {
+                        Task { await perform(FactoryTaskControlRequest(taskId: task.id, action: .cancel)) }
+                    }
+                    Button(copy.text(.cancel), role: .cancel) { pendingCancel = false }
+                } message: {
+                    Text(task.state == .running
+                        ? "The agent stops now and the paid run ends. The GitHub issue, pull request and branch are left as they are."
+                        : "The GitHub issue, pull request and branch are left as they are.")
+                }
+            }
+            if let issueURL {
+                JarvisLabelledButton(title: "Issue", systemImage: "arrow.up.right", identifier: "factory.issue") {
+                    openURL(issueURL)
+                }
+            }
+            Spacer(minLength: 0)
+            JarvisMenuButton(
+                title: "More",
+                systemImage: JarvisFactoryGlyph.more,
+                identifier: "factory.more",
+                showsBackground: false
+            ) {
+                ForEach(menuControls, id: \.rawValue) { action in
+                    Button {
+                        Task { await perform(FactoryTaskControlRequest(taskId: task.id, action: action)) }
+                    } label: {
+                        Label(actionTitle(action), systemImage: actionSymbol(action))
+                    }
+                    .disabled(busyAction != nil)
+                }
+                Button { detailsPresented = true } label: {
+                    Label("Details", systemImage: "info.circle")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var feedback: some View {
+        if actionFailed {
+            JarvisFailureNotice(title: copy.text(.actionFailed), message: "Nothing was changed on the task you sent.")
+        } else if actionCompleted {
+            noteLine(copy.text(.actionCompleted), glyph: "checkmark.circle", tint: palette.positive)
+        }
+        if deliveryActionFailed {
+            JarvisFailureNotice(title: "Action failed", message: "Refresh status before retrying.")
+        } else if deliveryActionCompleted {
+            noteLine("Action completed. Refreshing status.", glyph: "checkmark.circle", tint: palette.positive)
+        }
+    }
+
+    // MARK: - Sheets
+
+    private var timelineHistory: some View {
+        let timeline = self.timeline
+        return VStack(spacing: 0) {
+            FactorySheetHeader(
+                title: copy.text(.timeline),
+                note: String(format: copy.text(.timelineCount), locale: language.locale, events.count, timeline.count),
+                closeTitle: copy.text(.showLess)
+            ) { historyPresented = false }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if history?.hasMore == true {
+                        incompleteHistoryNotice
+                    }
+                    ForEach(timeline) { entry in
+                        FactoryTimelineRow(entry: entry, copy: copy, language: language)
+                    }
+                    if historyFailed {
+                        JarvisFailureNotice(title: copy.text(.historyLoadFailed))
+                    }
+                    if history?.canLoadMore == true {
+                        JarvisLabelledButton(
+                            title: copy.text(historyFailed ? .retry : .loadMore),
+                            identifier: "factory.timeline.loadMore",
+                            isBusy: loadingMoreEvents,
+                            isFullWidth: true
+                        ) { Task { await loadMoreEvents() } }
+                        .padding(.vertical, theme.spacing.medium)
+                    } else if history?.hasMore == true {
+                        Text(copy.text(.historyTruncated))
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
+                .padding(.horizontal, theme.spacing.large)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .jarvisAmbientBackground()
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
+        .accessibilityIdentifier("factory.timeline.detail")
+    }
+
+    private var detailsSheet: some View {
+        VStack(spacing: 0) {
+            FactorySheetHeader(
+                title: copy.text(.taskDetail),
+                note: task.map { "#\($0.issueNumber.map(String.init) ?? $0.id)" },
+                closeTitle: copy.text(.showLess)
+            ) { detailsPresented = false }
+            ScrollView {
+                VStack(alignment: .leading, spacing: theme.spacing.large) {
+                    if let task {
+                        VStack(alignment: .leading, spacing: theme.spacing.small) {
+                            FactorySectionTitle(title: copy.text(.request))
+                            JarvisFactoryRequestView(request: task.request, copy: copy)
+                                .id(task.id)
+                        }
+                        VStack(alignment: .leading, spacing: 0) {
+                            FactorySectionTitle(title: copy.text(.metadata))
+                            ForEach(Array(metadataRows(task).enumerated()), id: \.offset) { _, row in
+                                metaRow(row.label, row.value)
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        FactorySectionTitle(title: copy.text(.usage))
+                        if usage.isEmpty {
+                            Text(copy.text(.noUsage))
+                                .font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+                                .padding(.vertical, theme.spacing.small)
+                        } else {
+                            ForEach(usage, id: \.stableID) { item in
+                                FactoryUsageRow(item: item, copy: copy, language: language)
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        FactorySectionTitle(title: copy.text(.artifacts))
+                        if artifactEvents.isEmpty {
+                            Text(copy.text(.noArtifacts))
+                                .font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+                                .padding(.vertical, theme.spacing.small)
+                        } else {
+                            ForEach(artifactEvents) { event in
+                                metaRow(copy.text(.artifacts), event.summary ?? copy.text(.artifacts))
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, theme.spacing.large)
+                .padding(.bottom, theme.spacing.large)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .jarvisAmbientBackground()
+        .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+        .accessibilityIdentifier("factory.taskDetail.details")
+    }
+
+    private func metadataRows(_ task: FactoryTaskRecord) -> [(label: String, value: String)] {
+        var rows: [(label: String, value: String)] = [
+            (copy.text(.projectLabel), task.projectId),
+            (copy.text(.agentLabel), copy.agent(task.agent)),
+            (copy.text(.state), copy.state(task.state)),
+        ]
+        if let model = task.modelOverride, !model.isEmpty { rows.append((copy.text(.model), model)) }
+        if let reasoning = task.reasoningOverride, !reasoning.isEmpty { rows.append((copy.text(.reasoning), reasoning)) }
+        rows.append((copy.text(.created), JarvisFactoryLocalization.formattedDate(task.createdAt, language: language)))
+        if let startedAt = task.startedAt {
+            rows.append((copy.text(.started), JarvisFactoryLocalization.formattedDate(startedAt, language: language)))
+        }
+        rows.append((copy.text(.attempts), task.attemptCount.formatted(.number.locale(language.locale))))
+        return rows
+    }
+
+    private func metaRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+            Text(label).font(JarvisFont.font(size: 13)).foregroundStyle(palette.inkMuted)
+            Spacer(minLength: theme.spacing.small)
+            Text(value)
+                .font(JarvisFont.font(size: 13, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.vertical, theme.spacing.small)
+        .overlay(alignment: .bottom) { JarvisDivider() }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Stages
 
     private func progressStages(for task: FactoryTaskRecord) -> [FactoryFlowStage] {
         if let stages = delivery?.flowStages, !stages.isEmpty { return stages }
@@ -364,41 +793,21 @@ struct JarvisFactoryTaskDetailView: View {
         }
     }
 
-    private func stageColor(_ state: String) -> Color {
-        switch state {
-        case "complete": JarvisPalette.shared.secondaryColor
-        case "current": JarvisPalette.shared.primaryColor
-        case "blocked": .red
-        default: Color.secondary
-        }
-    }
+    // MARK: - Loading and actions
 
-    private func stageFill(_ state: String) -> Color {
-        switch state {
-        case "complete": JarvisPalette.shared.secondaryColor.opacity(0.16)
-        case "current": JarvisPalette.shared.primaryColor.opacity(0.17)
-        case "blocked": .red.opacity(0.17)
-        default: Color.secondary.opacity(0.12)
-        }
-    }
-
-    private func stageSymbol(_ state: String) -> String {
-        switch state {
-        case "complete": "checkmark"
-        case "blocked": "exclamationmark"
-        case "current": "circle.fill"
-        default: "circle"
-        }
-    }
-
-    private func refreshDeliveryStatus(taskID requestedID: String, task: FactoryTaskRecord) async {
-        guard requestedID == taskID, loadedTaskID == requestedID, !deliveryRequestActive else { return }
+    private func refreshDeliveryStatus(
+        taskID requestedID: String, task: FactoryTaskRecord, force: Bool = false
+    ) async {
+        guard requestedID == taskID, loadedTaskID == requestedID, force || !deliveryRequestActive else { return }
+        let token = UUID()
+        deliveryRequest = token
         deliveryRequestActive = true
         deliveryActionFailed = false
-        defer { deliveryRequestActive = false }
+        defer { if deliveryRequest == token { deliveryRequestActive = false } }
         do {
             let status = try await client.deliveryStatus(taskId: requestedID)
-            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID else { return }
+            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID,
+                  deliveryRequest == token else { return }
             if let pending = pendingDeliveryAction {
                 let headChanged = status.pullRequest?.headSha != pending.headSha
                 let failedRunStillMatches = pending.runId.map { runID in
@@ -426,7 +835,8 @@ struct JarvisFactoryTaskDetailView: View {
                 language: language
             )
         } catch {
-            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID else { return }
+            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID,
+                  deliveryRequest == token else { return }
             deliveryFailed = true
             await JarvisFactoryLiveActivityController.update(task: task, language: language)
         }
@@ -465,7 +875,7 @@ struct JarvisFactoryTaskDetailView: View {
             status.canRerun && status.pullRequest?.checkRuns.contains {
                 $0.runId == runID && $0.state == "failed"
             } == true
-        } ?? status.canMerge
+        } ?? mergeAllowed
         guard targetStillMatches else {
             deliveryActionFailed = true
             pendingDeliveryAction = nil
@@ -490,279 +900,6 @@ struct JarvisFactoryTaskDetailView: View {
         }
     }
 
-    @ViewBuilder
-    private func detailContent(_ task: FactoryTaskRecord?) -> some View {
-        let events = self.events
-        let timeline = FactoryTaskTimeline.entries(events: events, taskID: taskID, language: language)
-        JarvisList {
-            JarvisTaskActivityNotice(language: language)
-            if loadFailed {
-                FactoryStateMessage(
-                    title: copy.text(.actionFailed),
-                    actionTitle: copy.text(.retry),
-                    action: { Task { await loadTask() } }
-                )
-            }
-            Section(copy.text(.actions)) {
-                if let task {
-                if JarvisFactoryPresentation.availableControls(
-                    state: task.state,
-                    latestSessionEndReason: task.latestSessionEndReason
-                ).isEmpty {
-                    if task.state == .pauseRequested {
-                        Text(copy.state(task.state))
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                    } else {
-                        Text(copy.state(task.state))
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                    }
-                } else {
-                    ForEach(
-                        JarvisFactoryPresentation.availableControls(
-                            state: task.state,
-                            latestSessionEndReason: task.latestSessionEndReason
-                        ),
-                        id: \.rawValue
-                    ) { action in
-                        actionButton(action, task: task)
-                    }
-                }
-                if let pullRequestURL = safeGitHubURL(task.pullRequest?.url) {
-                    Link(destination: pullRequestURL) {
-                        Label(copy.text(.openPullRequest), systemImage: "arrow.up.right.square")
-                    }
-                }
-                if actionFailed {
-                    Label(copy.text(.actionFailed), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(JarvisStatusRole.failure.color)
-                }
-                if actionCompleted {
-                    Label(copy.text(.actionCompleted), systemImage: "checkmark.circle")
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                }
-                if liveUpdatesEnabled && taskConnection != .connected {
-                    Label(
-                        copy.text(taskConnection == .offline ? .offline :
-                            taskConnection == .catchingUp ? .eventCatchingUp : .eventReconnecting),
-                        systemImage: taskConnection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath"
-                    )
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-                }
-                } else {
-                    detailPlaceholder
-                }
-            }
-
-            if let task {
-                Section("Factory Progress") {
-                    factoryProgress(task: task)
-                }
-            }
-
-            Section(copy.text(.metadata)) {
-                if let task {
-                LabeledContent(copy.text(.projectLabel), value: task.projectId)
-                LabeledContent(copy.text(.agentLabel), value: copy.agent(task.agent))
-                LabeledContent(copy.text(.state), value: copy.state(task.state))
-                if let issueNumber = task.issueNumber {
-                    Text(String(format: copy.text(.issueNumber), issueNumber))
-                }
-                if let branch = task.branch, !branch.isEmpty {
-                    LabeledContent(copy.text(.branch), value: branch)
-                }
-                if let pullRequest = task.pullRequest {
-                    LabeledContent(copy.text(.pullRequest), value: "#\(pullRequest.number)")
-                }
-                if let checkConclusion = task.checkConclusion ?? task.checks {
-                    LabeledContent(copy.text(.checks), value: checkLabel(checkConclusion))
-                }
-                if let model = task.modelOverride, !model.isEmpty {
-                    LabeledContent(copy.text(.model), value: model)
-                }
-                if let reasoning = task.reasoningOverride, !reasoning.isEmpty {
-                    LabeledContent(copy.text(.reasoning), value: reasoning)
-                }
-                LabeledContent(
-                    copy.text(.created),
-                    value: JarvisFactoryLocalization.formattedDate(task.createdAt, language: language)
-                )
-                if let startedAt = task.startedAt {
-                    LabeledContent(
-                        copy.text(.started),
-                        value: JarvisFactoryLocalization.formattedDate(startedAt, language: language)
-                    )
-                }
-                LabeledContent(copy.text(.attempts), value: task.attemptCount.formatted(.number.locale(language.locale)))
-                } else {
-                    ForEach([JarvisFactoryLocalizationKey.projectLabel, .agentLabel, .state, .created, .attempts], id: \.self) { key in
-                        LabeledContent(copy.text(key), value: "—")
-                    }
-                }
-            }
-
-            Section(copy.text(.request)) {
-                if let task {
-                    JarvisFactoryRequestView(request: task.request, copy: copy)
-                        .id(task.id)
-                } else {
-                    detailPlaceholder
-                }
-            }
-
-            Section(copy.text(.timeline)) {
-                if task != nil, history?.hasMore == true {
-                    incompleteHistoryNotice
-                }
-                if task == nil {
-                    detailPlaceholder
-                } else if events.isEmpty {
-                    Text(copy.text(.noEvents))
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                } else {
-                    Text(String(format: copy.text(.timelineCount), locale: language.locale, events.count, timeline.count))
-                        .font(.caption)
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                    if timeline.contains(where: \.needsAttention) {
-                        Label(
-                            String(
-                                format: copy.text(.timelineAttentionCount), locale: language.locale,
-                                timeline.filter(\.needsAttention).reduce(0) { $0 + $1.events.count }
-                            ),
-                            systemImage: "exclamationmark.triangle"
-                        )
-                        .accessibilityIdentifier("factory.timeline.attention")
-                    }
-                    ForEach(FactoryTaskTimeline.preview(timeline)) { entry in
-                        FactoryTimelineRow(entry: entry, copy: copy)
-                    }
-                }
-                if task != nil, !events.isEmpty || history?.canLoadMore == true {
-                    JarvisLabelledButton(
-                        title: copy.text(.timelineHistory),
-                        identifier: "factory.timeline.history",
-                        isFullWidth: true
-                    ) { historyPresented = true }
-                }
-            }
-
-            Section(copy.text(.usage)) {
-                if task == nil {
-                    detailPlaceholder
-                } else if usage.isEmpty {
-                    Text(copy.text(.noUsage))
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                } else {
-                    ForEach(usage, id: \.stableID) { item in
-                        FactoryUsageRow(item: item, copy: copy, language: language)
-                    }
-                }
-            }
-
-            Section(copy.text(.artifacts)) {
-                if task == nil {
-                    detailPlaceholder
-                } else if artifactEvents.isEmpty {
-                    Text(copy.text(.noArtifacts))
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                } else {
-                    ForEach(artifactEvents) { event in
-                        Label(event.summary ?? copy.text(.artifacts), systemImage: "doc")
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .refreshable { await loadTask() }
-    }
-
-    @ViewBuilder
-    private var detailPlaceholder: some View {
-        if loadFailed {
-            Text(copy.text(.actionFailed)).foregroundStyle(JarvisTextTone.secondary.style)
-        } else {
-            JarvisLoadingView(title: copy.text(.loadingTasks), size: .inline)
-        }
-    }
-
-    private var incompleteHistoryNotice: some View {
-        Label(copy.text(.historyIncomplete), systemImage: "clock.badge.exclamationmark")
-            .font(.callout)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("factory.timeline.incomplete")
-    }
-
-    private var timelineHistory: some View {
-        let timeline = self.timeline
-        return JarvisPageScaffold(
-            title: copy.text(.timeline),
-            language: language,
-            actions: {
-                JarvisSheetCloseButton(title: copy.text(.showLess)) { historyPresented = false }
-            },
-            headline: { EmptyView() },
-            hero: { EmptyView() }
-        ) {
-            LazyVStack(alignment: .leading, spacing: theme.spacing.small) {
-                if history?.hasMore == true {
-                    incompleteHistoryNotice
-                }
-                ForEach(timeline) { entry in
-                    FactoryTimelineRow(entry: entry, copy: copy)
-                    Divider()
-                }
-                if historyFailed {
-                    Label(copy.text(.historyLoadFailed), systemImage: "exclamationmark.triangle")
-                }
-                if history?.canLoadMore == true {
-                    JarvisLabelledButton(
-                        title: copy.text(historyFailed ? .retry : .loadMore),
-                        identifier: "factory.timeline.loadMore",
-                        isBusy: loadingMoreEvents,
-                        isFullWidth: true
-                    ) { Task { await loadMoreEvents() } }
-                } else if history?.hasMore == true {
-                    Text(copy.text(.historyTruncated)).foregroundStyle(JarvisTextTone.secondary.style)
-                }
-            }
-        }
-        .accessibilityIdentifier("factory.timeline.detail")
-    }
-
-    @ViewBuilder
-    private func actionButton(_ action: FactoryTaskControl, task: FactoryTaskRecord) -> some View {
-        if action == .cancel {
-            JarvisLabelledButton(
-                title: copy.text(.cancelTask),
-                systemImage: "xmark.circle",
-                isDisabled: busyAction != nil,
-                isFullWidth: true,
-                isLeading: true,
-                isDestructive: true
-            ) { Task { await perform(FactoryTaskControlRequest(taskId: task.id, action: .cancel)) } }
-        } else if action == .steer {
-            JarvisLabelledButton(
-                title: copy.text(.steer),
-                systemImage: "text.bubble",
-                isDisabled: busyAction != nil,
-                isFullWidth: true,
-                isLeading: true
-            ) { steeringPresented = true }
-        } else {
-            JarvisLabelledButton(
-                title: actionTitle(action),
-                systemImage: actionSymbol(action),
-                isBusy: busyAction == action,
-                isDisabled: busyAction != nil,
-                isFullWidth: true,
-                isLeading: true
-            ) {
-                Task {
-                    await perform(FactoryTaskControlRequest(taskId: task.id, action: action))
-                }
-            }
-        }
-    }
-
     private func loadTask() async {
         let requestedTaskID = taskID
         let request = UUID()
@@ -781,7 +918,8 @@ struct JarvisFactoryTaskDetailView: View {
             usage = []
             historyFailed = false
             historyPresented = false
-            steeringPresented = false
+            detailsPresented = false
+            steerText = ""
             actionFailed = false
             actionCompleted = false
             taskConnection = .catchingUp
@@ -798,7 +936,7 @@ struct JarvisFactoryTaskDetailView: View {
             usage = detail.usage
             await refreshDeliveryStatus(taskID: requestedTaskID, task: detail.task)
             if firstLoad && showSteeringAtLaunch {
-                steeringPresented = true
+                steerFocused = true
             }
         } catch {
             guard !Task.isCancelled, loadRequest == request, taskID == requestedTaskID else { return }
@@ -827,7 +965,7 @@ struct JarvisFactoryTaskDetailView: View {
         guard liveUpdatesEnabled, task != nil, loadedTaskID == taskID else { return }
         let requestedTaskID = taskID
         var retrySeconds = 1
-        while !Task.isCancelled {
+        while !Task.isCancelled, !isTaskFinished {
             do {
                 try await client.listenForTaskEventBatches(
                     taskId: requestedTaskID,
@@ -869,12 +1007,16 @@ struct JarvisFactoryTaskDetailView: View {
                     }
                 }
                 guard !Task.isCancelled, taskID == requestedTaskID, loadedTaskID == requestedTaskID else { return }
+                if isTaskFinished { taskConnection = .connected; return }
                 eventRetryCount += 1
                 taskConnection = .reconnecting
             } catch {
                 guard !Task.isCancelled, taskID == requestedTaskID, loadedTaskID == requestedTaskID else { return }
+                if isTaskFinished { return }
                 eventRetryCount += 1
-                taskConnection = eventRetryCount >= 3 ? .offline : .reconnecting
+                taskConnection = JarvisFactoryConnectionPolicy.isNetworkFailure(error) && eventRetryCount >= 3
+                    ? .offline
+                    : .reconnecting
             }
             do {
                 try await Task.sleep(for: .seconds(retrySeconds))
@@ -922,6 +1064,7 @@ struct JarvisFactoryTaskDetailView: View {
             loadRequest = UUID()
             task = result
             actionCompleted = true
+            await refreshDeliveryStatus(taskID: request.taskId, task: result, force: true)
         } catch {
             guard !Task.isCancelled, taskID == request.taskId, loadedTaskID == request.taskId else { return }
             actionFailed = true
@@ -934,6 +1077,15 @@ struct JarvisFactoryTaskDetailView: View {
         return !actionFailed
     }
 
+    /// Sends the typed message once. The text stays in the field when the send fails.
+    private func sendSteer() async {
+        let message = steerText
+        guard !steerSending, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        steerSending = true
+        defer { steerSending = false }
+        if await sendSteering(message) { steerText = "" }
+    }
+
     private var artifactEvents: [FactoryTaskEvent] {
         events.filter { $0.type.localizedCaseInsensitiveContains("artifact") }
     }
@@ -943,7 +1095,7 @@ struct JarvisFactoryTaskDetailView: View {
         case .steer: copy.text(.steer)
         case .pause: copy.text(.pause)
         case .resume: copy.text(.resume)
-        case .cancel: copy.text(.cancelTask)
+        case .cancel: Self.stopAgentTitle
         case .recover:
             task?.latestSessionEndReason == .idleExpired
                 ? copy.text(.continueTask)
@@ -962,20 +1114,12 @@ struct JarvisFactoryTaskDetailView: View {
     }
 
     private func checkLabel(_ value: String) -> String {
-        switch value.lowercased() {
-        case "success", "successful", "passed", "passing", "completed": copy.text(.checksPassed)
-        case "failure", "failed", "failing", "error": copy.text(.checksFailed)
-        case "none": copy.text(.checksNone)
-        default: copy.text(.checksPending)
+        switch FactoryChecksOutcome(value) {
+        case .passed: copy.text(.checksPassed)
+        case .failed: copy.text(.checksFailed)
+        case .none: copy.text(.checksNone)
+        case .pending: copy.text(.checksPending)
         }
-    }
-
-    private func safeGitHubURL(_ value: String?) -> URL? {
-        guard let value,
-              let url = URL(string: value),
-              url.scheme == "https",
-              url.host == "github.com" else { return nil }
-        return url
     }
 }
 
@@ -986,63 +1130,69 @@ private enum FactoryTaskConnection: Equatable {
     case offline
 }
 
+/// One timeline entry: the time, the text and, opened, the events behind it.
 private struct FactoryTimelineRow: View {
     let entry: FactoryTimelineEntry
     let copy: JarvisFactoryCopy
+    let language: JarvisAppLanguage
     @State private var expanded = false
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            DisclosureGroup(isExpanded: $expanded) {
-                Text(verbatim: entry.text)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                DisclosureGroup(copy.text(.eventDiagnostics)) {
+        let palette = design.palette
+        let glyph = entry.needsAttention ? "exclamationmark.triangle" : "text.bubble"
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            Button { expanded.toggle() } label: {
+                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                    Text(JarvisFactoryTime.clock(entry.events.first?.at ?? "", language: language))
+                        .font(JarvisFont.font(size: 11, mono: true))
+                        .foregroundStyle(palette.inkFaint)
+                        .frame(width: JarvisFactoryLayout.timeColumn, alignment: .leading)
+                    Image(systemName: glyph)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(entry.needsAttention ? palette.caution : palette.inkFaint)
+                        .accessibilityHidden(true)
+                    Text(verbatim: entry.text)
+                        .font(JarvisFont.font(size: 13))
+                        .foregroundStyle(palette.ink)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(expanded ? nil : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, theme.spacing.small)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(copy.text(expanded ? .collapsed : .expanded))
+            .accessibilityIdentifier("factory.timeline.entry.\(entry.id)")
+            if expanded {
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    Text(copy.text(.eventDiagnostics))
+                        .font(JarvisFont.font(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.inkMuted)
                     ForEach(entry.events) { event in
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
                             Text(verbatim: "#\(event.id) · \(event.type) · \(event.source.rawValue)")
-                                .font(.caption.monospaced())
+                                .font(JarvisFont.font(size: 11, mono: true))
+                                .foregroundStyle(palette.inkMuted)
                                 .textSelection(.enabled)
-                            Text(timestamp(event.at))
-                                .font(.caption)
+                            Text(JarvisFactoryTime.stamp(event.at, language: language))
+                                .font(JarvisFont.font(size: 11))
+                                .foregroundStyle(palette.inkFaint)
                             if FactoryTaskTimeline.payloadUnavailable(event) {
-                                Text(copy.text(.eventPayloadTruncated)).font(.caption)
+                                Text(copy.text(.eventPayloadTruncated))
+                                    .font(JarvisFont.font(size: 11))
+                                    .foregroundStyle(palette.inkFaint)
                             }
                         }
                     }
                 }
-            } label: {
-                Label {
-                    Text(verbatim: entry.text)
-                        .lineLimit(3)
-                } icon: {
-                    JarvisIcon(entry.needsAttention ? .exclamationmarkTriangle : .textBubble)
-                }
-                .font(.body)
-            }
-            .accessibilityIdentifier("factory.timeline.entry.\(entry.id)")
-            Text(timestamp(entry.events.first?.at ?? ""))
-                .font(.caption)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-            if let last = entry.events.last, last.at != entry.events.first?.at {
-                Text("– \(timestamp(last.at))")
-                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-            }
-            if entry.events.count > 1 {
-                Text(String(format: copy.text(.eventCount), locale: copy.language.locale, entry.events.count))
-                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                .padding(.leading, JarvisFactoryLayout.timeColumn + theme.spacing.small)
+                .padding(.bottom, theme.spacing.small)
             }
         }
-        .jarvisPadding(.vertical, .small)
-    }
-
-    private func timestamp(_ value: String) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions.insert(.withFractionalSeconds)
-        let date = formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-        return date?.formatted(
-            .dateTime.year().month(.abbreviated).day().hour().minute().second().locale(copy.language.locale)
-        ) ?? value
+        .overlay(alignment: .bottom) { JarvisDivider() }
     }
 }
 
@@ -1050,13 +1200,18 @@ private struct FactoryUsageRow: View {
     let item: FactoryTaskUsage
     let copy: JarvisFactoryCopy
     let language: JarvisAppLanguage
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+        let palette = design.palette
+        VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
             HStack {
-                Text(sourceName)
+                Text(sourceName).font(JarvisFont.font(size: 13, weight: .medium)).foregroundStyle(palette.ink)
                 Spacer()
                 Text(item.quantity.formatted(.number.precision(.fractionLength(0...2)).locale(language.locale)))
+                    .font(JarvisFont.font(size: 13, mono: true))
+                    .foregroundStyle(palette.ink)
             }
             HStack {
                 Text(metricName)
@@ -1065,15 +1220,15 @@ private struct FactoryUsageRow: View {
                     Text(cost.formatted(.currency(code: "DKK").locale(language.locale)))
                 }
             }
-            .font(.caption)
-            .foregroundStyle(JarvisTextTone.secondary.style)
+            .font(JarvisFont.font(size: 12))
+            .foregroundStyle(palette.inkMuted)
             if item.estimated {
-                Text(copy.text(.estimated))
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
+                Text(copy.text(.estimated)).font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
         }
-        .jarvisPadding(.vertical, .small)
+        .padding(.vertical, theme.spacing.small)
+        .overlay(alignment: .bottom) { JarvisDivider() }
+        .accessibilityElement(children: .combine)
     }
 
     private var sourceName: String {
@@ -1115,115 +1270,50 @@ private struct FactoryDeliveryAction {
     }
 }
 
+/// The text of a pull request's changes, reviews or a CI log, as plain text.
 private struct FactoryPullRequestDetailSheet: View {
     let title: String
     let text: String?
     let isLoading: Bool
     let failed: Bool
+    let closeTitle: String
     let retry: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
+    let close: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            FactorySheetHeader(title: title, closeTitle: closeTitle, onClose: close)
             Group {
-                if isLoading {
-                    JarvisStateView(
-                        title: "Loading pull request details…",
-                        isLoading: true,
-                        loadingSize: .inline,
-                        loadingTitleInside: true,
-                        fillsAvailableHeight: true,
-                        identifier: "factory.pullRequest.loading"
-                    )
-                } else if failed {
-                    JarvisStateView(
+                if failed {
+                    JarvisFailureNotice(
                         title: "Details unavailable",
-                        detail: "Check the connection and try again.",
-                        systemImage: "exclamationmark.triangle",
-                        identifier: "factory.pullRequest.error",
-                        action: AnyView(Button("Retry", action: retry).buttonStyle(.borderedProminent))
+                        message: "Check the connection and try again.",
+                        actionTitle: "Retry",
+                        action: retry
                     )
-                } else if let text {
+                    .padding(.horizontal, theme.spacing.large)
+                    .accessibilityIdentifier("factory.pullRequest.error")
+                } else if !isLoading, let text {
                     ScrollView {
                         Text(verbatim: text)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(JarvisFont.font(size: 12, mono: true))
+                            .foregroundStyle(design.palette.ink)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
+                            .padding(.horizontal, theme.spacing.large)
+                            .padding(.bottom, theme.spacing.large)
                     }
+                    .scrollIndicators(.hidden)
                 } else {
-                    JarvisStateView(
-                        title: "Loading pull request details…",
-                        isLoading: true,
-                        loadingSize: .inline,
-                        loadingTitleInside: true,
-                        fillsAvailableHeight: true,
-                        identifier: "factory.pullRequest.loading"
-                    )
+                    JarvisLoadingView(title: "Loading pull request details…", size: .area)
+                        .accessibilityIdentifier("factory.pullRequest.loading")
                 }
             }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
+        .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
-    }
-}
-
-private struct JarvisFactorySteerSheet: View {
-    let copy: JarvisFactoryCopy
-    let onSend: (String) async -> Bool
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var message = ""
-    @State private var sending = false
-    @State private var failed = false
-
-    var body: some View {
-        NavigationStack {
-            JarvisForm {
-                Section {
-                    TextField(copy.text(.steeringMessage), text: $message, axis: .vertical)
-                        .lineLimit(JarvisFactoryMetrics.multilineMinimumLines...JarvisFactoryMetrics.multilineMaximumLines)
-                        .accessibilityLabel(copy.text(.steeringMessage))
-                }
-                if failed {
-                    Text(copy.text(.actionFailed))
-                        .foregroundStyle(JarvisStatusRole.failure.color)
-                }
-            }
-            .navigationTitle(copy.text(.steer))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                JarvisSheetToolbar(
-                    confirmTitle: copy.text(.sendSteering),
-                    closeTitle: copy.text(.cancel),
-                    isWorking: sending,
-                    isConfirmDisabled: message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                    onConfirm: { Task { await send() } },
-                    onClose: { dismiss() }
-                )
-            }
-            .environment(\.locale, copy.language.locale)
-        }
-        .interactiveDismissDisabled(sending)
-    }
-
-    private func send() async {
-        guard !sending else { return }
-        sending = true
-        failed = false
-        let succeeded = await onSend(message)
-        sending = false
-        if succeeded {
-            dismiss()
-        } else {
-            failed = true
-        }
     }
 }
