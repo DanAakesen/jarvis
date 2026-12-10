@@ -1433,7 +1433,7 @@ try {
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
         }),
       } : {}),
-      ...(vaultClient ? { gymVault: { vault: vaultClient, logger } } : {}),
+      ...(vaultClient ? { gymVault: { vault: vaultClient } } : {}),
     }),
     proactive: proactiveToolsModule,
   });

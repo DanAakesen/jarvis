@@ -122,7 +122,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `github_read` | factory | chat and voice | unclassified | ok | "show issue 12 on github" (en, #1) | ok (17 calls) | 337 |  |
 | `github_write` | factory | chat and voice | action | ok | "merge pull requesten" (da, #2) | ok (13 calls) | 590 |  |
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
-| `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 188 |  |
+| `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
 | `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 1 typed refusals or failures proven) | 340 |  |
 | `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 891 |  |
@@ -140,7 +140,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `inbox_trail` | pi | background wake | action | ok | "Add one dated line to an inbox item's trail, for example that I nudge…" (derived, #1) | ok | 49 |  |
 | `issue_comment` | factory | chat and voice | action | ok | "Post a comment directly to a GitHub issue" (derived, #1) | ok | 200 |  |
 | `list_capabilities` | factory | chat and voice | unclassified | ok | "what can you do" (en, #2) | ok (2 calls) | 47 |  |
-| `list_jobs` | core | chat and voice | unclassified | ok | "what jobs are running in the background" (en, #2) | ok | 16 |  |
+| `list_jobs` | core | chat and voice | unclassified | ok | "what jobs are running in the background" (en, #1) | ok | 16 |  |
 | `list_projects` | factory | chat and voice | unclassified | ok | "list my projects" (en, #1) | ok | 16 |  |
 | `list_releases` | factory | chat and voice | unclassified | ok | "List the recorded releases for an active Software Factory project" (derived, #1) | ok (2 calls) | 41 |  |
 | `list_tasks` | factory | chat and voice | unclassified | ok | "which tasks are running" (en, #2) | ok (3 calls) | 145 |  |

@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import { isWorkoutMuscleGroup, type WorkoutMuscleGroup } from '@jarvis/contracts';
 import { AuthenticationDenied } from '../../auth/verify.js';
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
 import { parseWorkoutCreate, parseWorkoutPatch } from '../gym/workouts.js';
@@ -41,13 +42,24 @@ export function workoutRoutes(access: WorkoutEntriesAccess): FastifyPluginAsync 
 
     app.get('/health/workouts', { onRequest: guard }, async (request, reply) => {
       const query = request.query as Record<string, unknown>;
-      if (Object.keys(query).some(key => key !== 'days' && key !== 'limit')) return reply.code(400).send({ error: 'Invalid workout request' });
+      if (Object.keys(query).some(key => key !== 'days' && key !== 'limit' && key !== 'muscleGroup')) {
+        return reply.code(400).send({ error: 'Invalid workout request' });
+      }
       const days = query.days === undefined ? undefined : integerParameter(query.days);
       const limit = query.limit === undefined ? 50 : integerParameter(query.limit);
+      let muscleGroup: WorkoutMuscleGroup | undefined;
+      if (query.muscleGroup !== undefined) {
+        if (!isWorkoutMuscleGroup(query.muscleGroup)) return reply.code(400).send({ error: 'Invalid workout request' });
+        muscleGroup = query.muscleGroup;
+      }
       if (days === null || days !== undefined && ![7, 14, 30].includes(days) || limit === null || limit < 1 || limit > 100) {
         return reply.code(400).send({ error: 'Invalid workout request' });
       }
-      return bounded(request, reply, signal => access(request).history({ limit, ...(days === undefined ? {} : { days }) }, signal));
+      return bounded(request, reply, signal => access(request).history({
+        limit,
+        ...(days === undefined ? {} : { days }),
+        ...(muscleGroup ? { muscleGroup } : {}),
+      }, signal));
     });
 
     app.post('/health/workouts', { bodyLimit: 2048, onRequest: noQuery }, async (request, reply) => {

@@ -23,6 +23,7 @@ import { manualMealRoutes } from './routes/manual-meals.js';
 import { mealLogRoutes } from './routes/meal-log.js';
 import { liftRoutes } from './routes/lifts.js';
 import { workoutRoutes } from './routes/workouts.js';
+import { trainingImportRoutes } from './routes/training-import.js';
 import { deviceSyncRoutes } from './routes/sync.js';
 
 /** Trusted server composition flag. Not a request parameter or a production rollout. */
@@ -68,21 +69,8 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
         if (internalNutrition) await app.register(manualMealRoutes(internalNutrition));
         if (data.lifts) await app.register(liftRoutes(data.lifts, data.healthTextModel));
         if (data.workouts) await app.register(workoutRoutes(data.workouts));
+        if (data.importGymNotes) await app.register(trainingImportRoutes(data.importGymNotes));
         if (data.deviceSync) await app.register(deviceSyncRoutes(data.deviceSync));
-        if (data.retryGymVault) {
-          const retry = data.retryGymVault;
-          const lifetime = new AbortController();
-          let timer: NodeJS.Timeout | undefined;
-          let running = false;
-          const tick = () => {
-            if (running) return;
-            running = true;
-            void retry(AbortSignal.any([lifetime.signal, AbortSignal.timeout(60_000)])).catch(() => undefined)
-              .finally(() => { running = false; });
-          };
-          app.addHook('onReady', async () => { timer = setInterval(tick, 5 * 60_000); timer.unref(); setTimeout(tick, 30_000).unref(); });
-          app.addHook('onClose', async () => { clearInterval(timer); lifetime.abort(); });
-        }
         if (connector) await app.register(healthMcpRoutes(data.query, connector));
         const unsubscribe = data.changes.subscribe(change => {
           if (change.owner.toLowerCase() === app.ownerObjectId.toLowerCase()) app.nowEventHub.publish({ type: 'refresh' });
