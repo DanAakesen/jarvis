@@ -393,6 +393,12 @@ describe('real SQL Server migration contract', () => {
       await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
+
+      const linkSource = 'Work/Links.md';
+      await store.replaceFile(linkSource, sha, 'Links', [], ['Work/Beta/a.md', 'Work/Betamax/a.md', 'Work/Beta/b.md'], signal);
+      await store.renameLinkTargets!([{ from: 'Work/Beta/a.md', to: 'Work/Gamma/a.md' }, { from: 'Work/Beta/b.md', to: 'Work/Gamma/b.md' }], signal);
+      const linkRows = await pool.request().query<{ target_path: string }>('SELECT target_path FROM dbo.vault_links ORDER BY target_path');
+      expect(linkRows.recordset.map((row) => row.target_path)).toEqual(['Work/Betamax/a.md', 'Work/Gamma/a.md', 'Work/Gamma/b.md']);
     } finally {
       await pool.request().batch('DROP TABLE IF EXISTS dbo.vault_notes, dbo.vault_links, dbo.vault_chunks;');
     }
@@ -1997,6 +2003,38 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(down);
       }
       expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.notes_folder_order', N'U') AS id")).recordset).toEqual([{ id: null }]);
+    });
+
+    it('moves and removes a folder with its subfolders and never touches a prefix sibling', async () => {
+      const schema = await readFile(new URL('../../../../db/migrations/0089_notes_folder_order.sql', import.meta.url), 'utf8');
+      const down = await readFile(new URL('../../../../db/migrations/down/0089_notes_folder_order.sql', import.meta.url), 'utf8');
+      await pool.request().batch(schema);
+      const store = createNotesFolderOrderStore(pool);
+      const owner = randomUUID();
+      const other = randomUUID();
+      const signal = new AbortController().signal;
+      const folders = async (id: string, parent: string) => (await store.read(id, signal)).find((row) => row.parent === parent)?.folders;
+      try {
+        await store.replace(owner, 'Work', ['Work/Beta', 'Work/Betamax'], signal);
+        await store.replace(owner, 'Work/Beta', ['Work/Beta/Two', 'Work/Beta/One'], signal);
+        await store.replace(owner, 'Work/Betamax', ['Work/Betamax/Keep'], signal);
+        await store.replace(other, 'Work', ['Work/Beta'], signal);
+
+        await store.moveFolder(owner, 'Work/Beta', 'Work/Gamma', signal);
+        expect(await folders(owner, 'Work')).toEqual(['Work/Gamma', 'Work/Betamax']);
+        expect(await folders(owner, 'Work/Gamma')).toEqual(['Work/Gamma/Two', 'Work/Gamma/One']);
+        expect(await folders(owner, 'Work/Beta')).toBeUndefined();
+        expect(await folders(owner, 'Work/Betamax')).toEqual(['Work/Betamax/Keep']);
+        expect(await folders(other, 'Work')).toEqual(['Work/Beta']);
+
+        await store.removeFolder(owner, 'Work/Gamma', signal);
+        expect(await folders(owner, 'Work')).toEqual(['Work/Betamax']);
+        expect(await folders(owner, 'Work/Gamma')).toBeUndefined();
+        expect(await folders(owner, 'Work/Betamax')).toEqual(['Work/Betamax/Keep']);
+        expect(await folders(other, 'Work')).toEqual(['Work/Beta']);
+      } finally {
+        await pool.request().batch(down);
+      }
     });
   });
   describe('inbox capture credentials', () => {
