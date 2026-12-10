@@ -384,7 +384,7 @@ extension JarvisNotePageView {
         let query = Binding(get: { find?.query ?? "" }, set: { find = JarvisNoteFind(query: $0, index: 0) })
         return HStack(spacing: 4) {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
+                Image(systemName: JarvisNoteGlyph.search)
                     .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
                     .accessibilityHidden(true)
                 TextField(copy.findInNote, text: query, prompt: Text(copy.findInNote).foregroundColor(palette.inkFaint))
@@ -402,14 +402,14 @@ extension JarvisNotePageView {
                 findStepButton("chevron.up", title: "Previous match", total: total) { stepFind(-1) }
                 findStepButton("chevron.down", title: "Next match", total: total) { stepFind(1) }
             }
-            .padding(.leading, 14)
-            .frame(height: 40)
+            .padding(.leading, NoteSpace.s4)
+            .frame(height: NoteSize.touch)
             .background {
                 Capsule().fill(palette.fillField)
                     .overlay { Capsule().strokeBorder(palette.accent, lineWidth: 1.5) }
             }
             Button(action: endFind) {
-                Image(systemName: "xmark")
+                Image(systemName: JarvisNoteGlyph.close)
                     .font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.accentInk)
                     .frame(minWidth: JarvisShellMetrics.touch, minHeight: JarvisShellMetrics.touch)
                     .contentShape(Rectangle())
@@ -418,11 +418,11 @@ extension JarvisNotePageView {
             .accessibilityLabel(copy.cancel)
             .accessibilityIdentifier("note.find.close")
         }
-        .padding(.leading, 4).padding(.trailing, 8)
-        .frame(height: JarvisShellMetrics.floatingBarHeight + 6)
+        .padding(.leading, NoteSpace.s1).padding(.trailing, NoteSpace.s2)
+        .frame(height: JarvisShellMetrics.floatingBarHeight + NoteSpace.s2)
         .background { JarvisFloatingBarChrome() }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 6)
+        .padding(.horizontal, NoteSpace.s3)
+        .padding(.bottom, NoteSpace.s2)
     }
 
     private func findStepButton(_ systemImage: String, title: String, total: Int, action: @escaping () -> Void) -> some View {
@@ -430,7 +430,7 @@ extension JarvisNotePageView {
             Image(systemName: systemImage)
                 .font(JarvisFont.font(size: 13, weight: .semibold))
                 .foregroundStyle(total > 1 ? design.palette.inkMuted : design.palette.inkFaint)
-                .frame(minWidth: 32, minHeight: JarvisShellMetrics.touch)
+                .frame(minWidth: NoteSize.control, minHeight: JarvisShellMetrics.touch)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

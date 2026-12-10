@@ -64,7 +64,7 @@ extension JarvisNotesArea {
                 }
             }
             .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, 80)
+            .padding(.bottom, NoteSpace.s8 + NoteSpace.s7)
         }
         .refreshable { await loadSelectedTab(force: true) }
         .accessibilityIdentifier("notes.scroll")
@@ -88,7 +88,7 @@ extension JarvisNotesArea {
                     }
                 }
             }
-            .padding(.horizontal, 1)
+            .padding(.horizontal, NoteSpace.half)
         }
         .scrollIndicators(.hidden)
     }
@@ -118,13 +118,13 @@ extension JarvisNotesArea {
                             .font(JarvisFont.font(size: 14, weight: .semibold))
                             .foregroundStyle(palette.ink).lineLimit(1)
                         if isPinned {
-                            Image(systemName: "pin.fill").font(JarvisFont.font(size: 10, weight: .medium))
+                            Image(systemName: JarvisNoteGlyph.pin).font(JarvisFont.font(size: 10, weight: .medium))
                                 .foregroundStyle(palette.accentInk).accessibilityHidden(true)
                         }
                     }
                     Text(meta).font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
                 }
-                .padding(.top, 9).padding(.bottom, 10).padding(.horizontal, 12)
+                .padding(.top, NoteSpace.s2).padding(.bottom, NoteSpace.s3).padding(.horizontal, NoteSpace.s3)
             }
             .accessibilityLabel(note.title)
             .accessibilityValue(meta)
@@ -143,7 +143,7 @@ extension JarvisNotesArea {
                     JarvisSkeletonLine(width: 180, height: 13)
                     JarvisSkeletonLine(width: 110, height: 10)
                 }
-                .padding(.horizontal, 12).padding(.vertical, 12)
+                .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
             }
         }
         .accessibilityLabel(copy.loading)
@@ -190,10 +190,10 @@ extension JarvisNotesArea {
     private var newNoteButton: some View {
         let palette = design.palette
         return Button { startNewNote() } label: {
-            Image(systemName: "plus")
+            Image(systemName: JarvisNoteGlyph.add)
                 .font(JarvisFont.font(size: 20, weight: .semibold))
                 .foregroundStyle(palette.onAccent)
-                .frame(width: 48, height: 48)
+                .frame(width: NoteSpace.s8, height: NoteSpace.s8)
                 .background(palette.accent, in: Circle())
                 .shadow(color: palette.shadowFloat, radius: 12, y: 6)
                 .frame(width: JarvisShellMetrics.touch + 4, height: JarvisShellMetrics.touch + 4)
@@ -201,8 +201,8 @@ extension JarvisNotesArea {
         }
         .buttonStyle(.plain)
         .disabled(client == nil || signInUnavailable)
-        .padding(.trailing, 14)
-        .padding(.bottom, 8)
+        .padding(.trailing, NoteSpace.s4)
+        .padding(.bottom, NoteSpace.s2)
         .accessibilityLabel(copy.newNote)
         .accessibilityIdentifier("notes.plus")
     }
@@ -238,7 +238,7 @@ extension JarvisNotesArea {
                 { self.toast = nil; action() }
             })
             .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, 8)
+            .padding(.bottom, NoteSpace.s2)
             .transition(.opacity)
             .task(id: toast.id) {
                 try? await Task.sleep(for: .seconds(6))

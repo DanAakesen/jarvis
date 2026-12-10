@@ -49,19 +49,19 @@ struct JarvisNoteMoveSheet: View {
                     }
                     JarvisRowButton(identifier: "note.move.new", action: { creating = true }) {
                         HStack(spacing: 10) {
-                            Image(systemName: "folder.badge.plus")
+                            Image(systemName: JarvisNoteGlyph.newFolder)
                                 .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.accentInk)
                                 .accessibilityHidden(true)
                             Text(copy.newFolderRow)
                                 .font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.accentInk)
                             Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 12)
+                        .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
                     }
                 }
             }
         }
-        .padding(16)
+        .padding(NoteSpace.s4)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("note.move.sheet")
@@ -80,19 +80,19 @@ struct JarvisNoteMoveSheet: View {
         let palette = design.palette
         return JarvisRowButton(identifier: "note.move." + folder.name, action: { onMove(folder.name) }) {
             HStack(spacing: 10) {
-                Image(systemName: "folder")
+                Image(systemName: JarvisNoteGlyph.folder)
                     .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
                     .accessibilityHidden(true)
                 Text(folder.name).font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.ink)
                 Spacer(minLength: 8)
                 Text("\(folder.count)").font(JarvisFont.font(size: 12.5)).foregroundStyle(palette.inkFaint)
                 if isCurrent {
-                    Image(systemName: "checkmark")
+                    Image(systemName: JarvisNoteGlyph.selected)
                         .font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(palette.accentInk)
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 12)
+            .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
         }
         .accessibilityValue(isCurrent ? "Current folder" : "")
     }
@@ -139,7 +139,7 @@ struct JarvisNotePropertiesSheet: View {
                 }
             }
         }
-        .padding(16)
+        .padding(NoteSpace.s4)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("note.properties.sheet")
@@ -159,7 +159,7 @@ struct JarvisNotePropertiesSheet: View {
                 .font(JarvisFont.font(size: 13.5)).foregroundStyle(value == nil ? palette.inkFaint : palette.ink)
                 .multilineTextAlignment(.trailing)
         }
-        .padding(.horizontal, 12).padding(.vertical, 11)
+        .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
         .accessibilityElement(children: .combine)
     }
 }
@@ -187,7 +187,7 @@ struct JarvisNoteAttachSheet: View {
                         Text(option.title).font(JarvisFont.font(size: 14)).foregroundStyle(palette.inkFaint)
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 12)
+                    .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
                     .accessibilityElement(children: .combine)
                     .accessibilityHint(copy.notUnavailable)
                     if index < options.count - 1 { JarvisDivider() }
@@ -195,7 +195,7 @@ struct JarvisNoteAttachSheet: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(16)
+        .padding(NoteSpace.s4)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium], dragIndicator: .visible)
         .accessibilityIdentifier("note.attach.sheet")
@@ -235,14 +235,14 @@ struct JarvisNoteLinkPickerSheet: View {
                 closeTitle: copy.cancel, onClose: onClose
             )
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(JarvisFont.font(size: 15, weight: .regular))
+                Image(systemName: JarvisNoteGlyph.search).font(JarvisFont.font(size: 15, weight: .regular))
                     .foregroundStyle(palette.inkMuted).accessibilityHidden(true)
                 TextField(copy.search, text: $query, prompt: Text(copy.search).foregroundColor(palette.inkFaint))
                     .font(JarvisFont.font(size: 15)).foregroundStyle(palette.ink).tint(palette.accent)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .accessibilityIdentifier("note.link.search")
             }
-            .padding(.horizontal, 14).frame(height: 40)
+            .padding(.horizontal, NoteSpace.s4).frame(height: NoteSize.touch)
             .background {
                 Capsule().fill(palette.fillField).overlay { Capsule().strokeBorder(palette.line, lineWidth: 1) }
             }
@@ -261,7 +261,7 @@ struct JarvisNoteLinkPickerSheet: View {
                                     Text(node.folder.isEmpty ? copy.vaultRoot : node.folder)
                                         .font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
                                 }
-                                .padding(.horizontal, 12).padding(.vertical, 9)
+                                .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s2)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             if index < nodes.count - 1 { JarvisDivider() }
@@ -271,7 +271,7 @@ struct JarvisNoteLinkPickerSheet: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(16)
+        .padding(NoteSpace.s4)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("note.link.sheet")

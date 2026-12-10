@@ -140,7 +140,7 @@ struct JarvisNotesArea: View {
                     }
                 }
                 .overlay(alignment: .bottom) { toastOverlay }
-                .animation(.easeOut(duration: 0.2), value: toast?.id)
+                .jarvisMotion(.base, value: toast?.id)
             },
             decorate: { page in
                 page

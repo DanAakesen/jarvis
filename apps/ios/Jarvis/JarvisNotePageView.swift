@@ -250,7 +250,7 @@ struct JarvisNotePageView: View {
                         }
                     }
                 }
-                .padding(.bottom, 24)
+                .padding(.bottom, NoteSpace.s6)
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: find) { _, _ in
@@ -343,11 +343,11 @@ struct JarvisNotePageView: View {
             }
             .disabled(baseline == nil)
         } label: {
-            Image(systemName: "ellipsis")
+            Image(systemName: JarvisNoteGlyph.more)
                 .font(JarvisFont.font(size: 15, weight: .regular))
                 .foregroundStyle(palette.inkMuted)
-                .padding(.horizontal, 11)
-                .frame(minWidth: 40, minHeight: 36)
+                .padding(.horizontal, NoteSpace.s3)
+                .frame(minWidth: NoteSize.touch, minHeight: NoteSize.control)
                 .frame(minHeight: JarvisShellMetrics.touch)
                 .contentShape(Rectangle())
         }
@@ -363,7 +363,7 @@ struct JarvisNotePageView: View {
                 { self.toast = nil; action() }
             })
             .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, 8)
+            .padding(.bottom, NoteSpace.s2)
             .transition(.opacity)
             .task(id: toast.id) {
                 try? await Task.sleep(for: .seconds(6))

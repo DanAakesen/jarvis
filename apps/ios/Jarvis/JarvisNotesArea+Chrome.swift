@@ -79,7 +79,7 @@ extension JarvisNotesArea {
                 searchText = ""
                 isSearchOpen = false
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, NoteSpace.s3)
             .padding(.bottom, theme.spacing.small)
         } else if !keyboard.isVisible {
             JarvisFloatingBar(isHug: true, showsSearch: false) {

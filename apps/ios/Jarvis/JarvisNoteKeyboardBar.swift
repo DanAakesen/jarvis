@@ -74,14 +74,14 @@ struct JarvisNoteKeyboardBar: View {
                     }
                     barButton(title: "Customise tools", systemImage: "wrench.adjustable", isLit: false, identifier: "note.tools.customise", action: onCustomise)
                 }
-                .padding(.horizontal, 5)
+                .padding(.horizontal, NoteSpace.s1)
             }
             .scrollIndicators(.hidden)
             .frame(height: JarvisShellMetrics.floatingBarHeight)
             .background { JarvisFloatingBarChrome() }
             .clipShape(Capsule())
             Button(action: onHide) {
-                Image(systemName: "keyboard.chevron.compact.down")
+                Image(systemName: JarvisNoteGlyph.hideKeyboard)
                     .font(JarvisFont.font(size: 15, weight: .regular))
                     .foregroundStyle(design.palette.inkMuted)
                     .frame(width: JarvisShellMetrics.floatingBarHeight, height: JarvisShellMetrics.floatingBarHeight)
@@ -91,8 +91,8 @@ struct JarvisNoteKeyboardBar: View {
             .accessibilityLabel("Hide keyboard")
             .accessibilityIdentifier("note.keyboard.hide")
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 6)
+        .padding(.horizontal, NoteSpace.s3)
+        .padding(.bottom, NoteSpace.s2)
     }
 
     private func toolButton(_ tool: JarvisNoteTool) -> some View {
@@ -106,7 +106,7 @@ struct JarvisNoteKeyboardBar: View {
             Image(systemName: systemImage)
                 .font(JarvisFont.font(size: 15, weight: .regular))
                 .foregroundStyle(isLit ? palette.accentInk : palette.inkMuted)
-                .frame(minWidth: 40, minHeight: 36)
+                .frame(minWidth: NoteSize.touch, minHeight: NoteSize.control)
                 .background(isLit ? palette.accentSoft : Color.clear, in: Capsule())
                 .frame(minHeight: JarvisShellMetrics.touch)
                 .contentShape(Rectangle())
@@ -148,11 +148,11 @@ struct JarvisNoteToolListSheet: View {
                 Spacer()
                 JarvisSheetCloseButton(title: "Done", action: onClose)
             }
-            .padding(.horizontal, 16).padding(.top, 14)
+            .padding(.horizontal, NoteSpace.s4).padding(.top, NoteSpace.s4)
             Text(copy.toolsInBar(layout.bar.count, of: JarvisNoteTool.allCases.count))
                 .font(JarvisFont.font(size: 12.5)).foregroundStyle(palette.inkMuted)
-                .padding(.horizontal, 16)
-            List {
+                .padding(.horizontal, NoteSpace.s4)
+            List { // design-guard: allow nativeListForm — drag handles for reordering come from the native List
                 Section {
                     ForEach(layout.bar) { tool in
                         row(tool, isIn: true)
@@ -179,7 +179,7 @@ struct JarvisNoteToolListSheet: View {
             }
             .buttonStyle(JarvisDesignButtonStyle(.ghost))
             .disabled(layout.isDefault)
-            .padding(.horizontal, 16).padding(.bottom, 10)
+            .padding(.horizontal, NoteSpace.s4).padding(.bottom, NoteSpace.s3)
         }
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
@@ -193,7 +193,7 @@ struct JarvisNoteToolListSheet: View {
                 if isIn { layout.remove(tool) } else { layout.add(tool) }
                 JarvisNoteToolStore.save(layout)
             } label: {
-                Image(systemName: isIn ? "minus.circle.fill" : "plus.circle.fill")
+                Image(systemName: isIn ? JarvisNoteGlyph.toolRemove : JarvisNoteGlyph.toolAdd)
                     .font(JarvisFont.font(size: 18, weight: .regular))
                     .foregroundStyle(isIn ? palette.critical : palette.positive)
                     .frame(minWidth: JarvisShellMetrics.touch, minHeight: JarvisShellMetrics.touch)
@@ -202,7 +202,7 @@ struct JarvisNoteToolListSheet: View {
             .buttonStyle(.plain)
             .accessibilityLabel((isIn ? "Remove " : "Add ") + tool.title)
             Image(systemName: tool.systemImage).font(JarvisFont.font(size: 15, weight: .regular))
-                .foregroundStyle(palette.inkMuted).frame(width: 24).accessibilityHidden(true)
+                .foregroundStyle(palette.inkMuted).frame(width: NoteSpace.s6).accessibilityHidden(true)
             Text(tool.title).font(JarvisFont.font(size: 14)).foregroundStyle(palette.ink)
         }
         .listRowBackground(palette.surface)
