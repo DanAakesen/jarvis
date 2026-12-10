@@ -48,6 +48,7 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
         let path: String
         var content: String
         var sha = String(repeating: "a", count: 40)
+        var updatedAt = "2026-11-05T09:00:00Z"
         var title: String { JarvisNoteTitle.title(content: content, path: path) }
         var directory: String { path.split(separator: "/").dropLast().joined(separator: "/") }
         var folder: String { directory.split(separator: "/").first.map(String.init) ?? "" }
@@ -77,6 +78,37 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
             visit.openedAt = timestamp
             preferences.apply(visit)
         }
+        if ProcessInfo.processInfo.arguments.contains("--screenshot-notes-fixture") {
+            // Made-up notes in several folders with ages from minutes to months, for the Notes screen captures.
+            func stamp(hoursAgo: Double) -> String {
+                ISO8601DateFormatter().string(from: Date().addingTimeInterval(-hoursAgo * 3600))
+            }
+            let agenda = "# Planning agenda\n\nFor Monday 13:00. Linked from [[Q1 goals]] and [[Budget 2027]].\n\n## Goals\n\n- Agree the three goals for the quarter\n- Decide the budget ceiling\n\n## Before the meeting\n\n- [x] Read last quarter's review\n- [ ] Review factory PR #412\n- [ ] Send the agenda to [[Team notes]]\n\n## Open questions\n\n- Who owns the release in January?\n- Is the hiring plan part of this meeting?\n\n%%Check the numbers before Monday%%\n\n## Notes from last time\n\nThe budget was left open. Two of the three goals carried over.\n\n![[Q1 goals]]\n"
+            let fixture: [(String, String, Double)] = [
+                ("Work/Planning agenda.md", agenda, 0.3),
+                ("Work/Q1 goals.md", "# Q1 goals\n\nThree goals for the quarter.\n", 1.5),
+                ("Work/Budget 2027.md", "# Budget 2027\n\nCeiling still open.\n", 30),
+                ("Work/Team notes.md", "# Team notes\n\nWho owns what.\n", 52),
+                ("Health/Training log.md", "# Training log\n\nEasy run, 5 km.\n", 4),
+                ("Health/Sleep notes.md", "# Sleep notes\n\nBed before 23:00.\n", 120),
+                ("Home/Shopping list.md", "# Shopping list\n\n- Oats\n- Coffee\n", 26),
+                ("Home/Garden plan.md", "# Garden plan\n\nSpring beds.\n", 400),
+                ("Journal/Weekend.md", "# Weekend\n\nLong walk and pancakes.\n", 20),
+                ("Journal/Book ideas.md", "# Book ideas\n\nA short list.\n", 900),
+            ]
+            notes += fixture.map { path, content, hours in
+                var note = Note(path: path, content: content)
+                note.updatedAt = stamp(hoursAgo: hours)
+                return note
+            }
+            inventory += ["Health", "Home", "Journal"]
+            if ProcessInfo.processInfo.arguments.contains("--screenshot-notes-pinned") {
+                var pin = NotePreferenceChange(.pinNote, path: "Work/Planning agenda.md")
+                pin.openedAt = timestamp
+                preferences.apply(pin)
+                preferences.apply(NotePreferenceChange(.pinNote, path: "Work/Q1 goals.md"))
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("--ui-test-large-notes") {
             // Synthetic inventory: exercise a real, growing library without owner data or network writes.
             notes += (0..<1_000).map { index in
@@ -90,7 +122,7 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
         // Synthetic long titles and mixed metadata exercise the owner's task-list finding.
         let samples: [(String, String?, String?, String, String, String?)] = [
             ("Investigate the sample service catalog and prepare a recommendation for the project review", "2026-10-27", nil, "medium", "Personal", nil),
-            ("**4. Review the sample agreement** · synthetic deadline", "2026-10-28", "10:00", "high", "Work", "Project kickoff"),
+            ("**4. Review the sample agreement** · synthetic deadline", "2026-11-04", "10:00", "high", "Work", "Project kickoff"),
             ("Review roadmap draft", "2026-11-05", "14:30", "medium", "Work", "Roadmap draft"),
             ("Call the sample supplier", "2026-11-05", "16:00", "normal", "Work", "Supplier"),
             ("Water the plants", "2026-11-05", nil, "normal", "Personal", "Garden plan"),
@@ -274,7 +306,7 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
 
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse { throw JarvisNotesClientError.invalidRequest }
     private func summary(_ note: Note) -> [String: Any] {
-        ["path": note.path, "title": note.title, "folder": note.folder, "directory": note.directory, "updatedAt": timestamp]
+        ["path": note.path, "title": note.title, "folder": note.folder, "directory": note.directory, "updatedAt": note.updatedAt]
     }
     private func nodeID(_ index: Int) -> String { String(format: "%064x", index + 1) }
     private func noteURL(_ path: String) -> String { "https://github.com/fixture/notes/blob/main/" + path }

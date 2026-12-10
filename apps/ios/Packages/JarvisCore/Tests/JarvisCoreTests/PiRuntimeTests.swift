@@ -71,6 +71,29 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertFalse(draft.isDirty)
     }
 
+    func testMemorySettingsAreCheckedBeforeTheyAreSent() {
+        let valid: [(String, JarvisSettingsValue)] = [
+            ("automaticCapture", .boolean(false)), ("searchTopK", .integer(8)), ("similarityThreshold", .number(0.62))
+        ]
+        for (key, value) in valid {
+            XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(
+                JarvisSettingsPatch(area: "memory", key: key, value: value)))
+        }
+        let invalid: [(String, JarvisSettingsValue)] = [
+            ("searchTopK", .integer(9)), ("searchTopK", .number(2.5)), ("similarityThreshold", .number(1.2)),
+            ("captureHealthAndFinance", .string("yes"))
+        ]
+        for (key, value) in invalid {
+            XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(
+                JarvisSettingsPatch(area: "memory", key: key, value: value)))
+        }
+    }
+
+    func testFaceIDLocksAfterThirtyMinutesInTheBackground() {
+        let policy = JarvisGatePolicy()
+        XCTAssertEqual(policy.lockInterval, 1_800)
+    }
+
     func testDeviceLocationPatchKeepsPermissionAndObservationFreshness() throws {
         let observed = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-19T05:00:00Z"))
         let patch = try XCTUnwrap(DeviceLocationSettings.patch(
