@@ -69,7 +69,7 @@ jobs:
           xcrun simctl bootstatus "$PHONE_ID" -b
           xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
           bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
-          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
           run() {
             bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@"               || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@"               || echo "::warning::launch $* failed"
           }
