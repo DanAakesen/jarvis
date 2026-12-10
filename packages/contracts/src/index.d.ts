@@ -144,6 +144,11 @@ export const workoutSessionTypes: readonly [
   'chest_triceps_core', 'back_biceps_core', 'arms_shoulders', 'legs_core', 'cardio', 'other',
 ];
 export type WorkoutSessionType = typeof workoutSessionTypes[number];
+export const workoutHistoryDays: readonly [7, 14, 30, 90, 182, 365];
+export type WorkoutHistoryDays = typeof workoutHistoryDays[number];
+export function isWorkoutHistoryDays(value: unknown): value is WorkoutHistoryDays;
+export const workoutHistoryDefaultLimit: 50;
+export const workoutHistoryMaxLimit: 500;
 export interface TrainingWorkoutEntry {
   readonly id: string;
   readonly sessionType: WorkoutSessionType;
@@ -156,6 +161,10 @@ export interface TrainingWorkoutEntry {
   readonly updatedAt: string;
   readonly revision: number;
   readonly vault: 'synced' | 'pending';
+}
+export interface TrainingWorkoutsResponse {
+  readonly items: readonly TrainingWorkoutEntry[];
+  readonly hasMore: boolean;
 }
 export interface MaxLiftEntry {
   readonly id: string;
