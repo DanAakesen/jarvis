@@ -414,7 +414,7 @@ public final class JarvisSettingsSaveModel {
 
     // MARK: Validation
 
-    public static func patch(_ path: String, _ value: JarvisSettingsValue) -> JarvisSettingsPatch? {
+    public nonisolated static func patch(_ path: String, _ value: JarvisSettingsValue) -> JarvisSettingsPatch? {
         let parts = path.split(separator: ".").map(String.init)
         switch parts.count {
         case 2:
@@ -428,7 +428,7 @@ public final class JarvisSettingsSaveModel {
         }
     }
 
-    public static func isValid(_ path: String, _ value: JarvisSettingsValue) -> Bool {
+    public nonisolated static func isValid(_ path: String, _ value: JarvisSettingsValue) -> Bool {
         guard let patch = patch(path, value) else { return false }
         return (try? JarvisSettingsLogic.validateSettingsPatch(patch)) != nil
     }

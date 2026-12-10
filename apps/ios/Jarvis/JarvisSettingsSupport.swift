@@ -64,11 +64,6 @@ func jarvisSettingsOptionTitle(_ value: String, language: JarvisAppLanguage) -> 
 }
 
 extension JarvisSettingsValue {
-    var arrayValues: [String] {
-        guard case .array(let values) = self else { return [] }
-        return values.compactMap(\.stringValue)
-    }
-
     var objectValues: [String: JarvisSettingsValue] {
         guard case .object(let values) = self else { return [:] }
         return values
