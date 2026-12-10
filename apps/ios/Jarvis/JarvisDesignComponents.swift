@@ -1292,3 +1292,273 @@ struct JarvisAppearanceRow<Control: View>: View {
         .accessibilityElement(children: .contain)
     }
 }
+
+// MARK: - First run and the gate (ScreenPhoneFirstRun, ScreenPhoneFirstRunPermissions)
+
+/// The still logo of the gate and the opening (`.jv-pflogo`): 190 pt on the opening, 104 pt (`isSmall`) on the
+/// other gate screens.
+struct JarvisBrandMark: View {
+    var isSmall = false
+
+    var body: some View {
+        Image("JarvisMark")
+            .resizable()
+            .scaledToFit()
+            .frame(width: isSmall ? 104 : 190, height: isSmall ? 104 : 190)
+            .accessibilityHidden(true)
+    }
+}
+
+enum JarvisGateTextRole {
+    /// The page title: 30 pt semibold.
+    case title
+    /// A step heading: 19 pt semibold.
+    case heading
+    /// Body text: 14 pt, muted.
+    case body
+    /// The small print under the buttons: 12 pt, faint.
+    case small
+}
+
+/// Centred text of the gate and first-run pages (`.jv-pf h1`, `h2`, `p`, `small`).
+struct JarvisGateText: View {
+    let text: String
+    var role: JarvisGateTextRole = .body
+    @Environment(\.jarvisDesign) private var design
+
+    init(_ text: String, _ role: JarvisGateTextRole = .body) {
+        self.text = text
+        self.role = role
+    }
+
+    var body: some View {
+        let palette = design.palette
+        Text(text)
+            .font(JarvisFont.font(size: size, weight: role == .title || role == .heading ? .semibold : .regular))
+            .tracking(role == .title ? -0.6 : 0)
+            .lineSpacing(role == .small ? 2 : 3)
+            .foregroundStyle(role == .body ? palette.inkMuted : role == .small ? palette.inkFaint : palette.ink)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(role == .title || role == .heading ? .isHeader : [])
+    }
+
+    private var size: CGFloat {
+        switch role {
+        case .title: 30
+        case .heading: 19
+        case .body: 14
+        case .small: 12
+        }
+    }
+}
+
+enum JarvisLargeButtonRole {
+    /// Accent fill, on-accent text.
+    case primary
+    /// Control fill, ink text.
+    case plain
+    /// No background, accent text: the skip.
+    case text
+}
+
+/// The full-width button of the gate and first run (`.jv-pfbtn`): 48 pt tall with a 14 pt radius, low on the page.
+/// `.text` is the borderless skip under it. `isBusy` shows the progress mark and ignores presses.
+struct JarvisLargeButton: View {
+    let title: String
+    var role: JarvisLargeButtonRole = .primary
+    var leading: AnyView?
+    var isBusy = false
+    var identifier = ""
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            if !isBusy { action() }
+        } label: {
+            HStack(spacing: 9) {
+                if isBusy {
+                    JarvisProgressIndicator(controlSize: .small)
+                } else if let leading {
+                    leading.accessibilityHidden(true)
+                }
+                Text(title).lineLimit(1).minimumScaleFactor(0.8)
+            }
+        }
+        .buttonStyle(JarvisLargeButtonStyle(role: role))
+        .accessibilityIdentifier(identifier)
+        .accessibilityValue(isBusy ? title : "")
+    }
+}
+
+struct JarvisLargeButtonStyle: ButtonStyle {
+    let role: JarvisLargeButtonRole
+
+    func makeBody(configuration: Configuration) -> some View {
+        JarvisLargeButtonBody(configuration: configuration, role: role)
+    }
+}
+
+private struct JarvisLargeButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let role: JarvisLargeButtonRole
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        configuration.label
+            .font(JarvisFont.font(size: role == .text ? 14.5 : 15.5, weight: role == .text ? .medium : .semibold))
+            .foregroundStyle(ink)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: role == .text ? JarvisSwiftUITheme.baseline.size.touchTarget : 48)
+            .background {
+                switch role {
+                case .primary:
+                    shape.fill(palette.accent.mix(with: .white, by: configuration.isPressed ? 0.14 : 0))
+                case .plain:
+                    shape.fill(configuration.isPressed ? palette.fillSelected : palette.fillControl)
+                case .text:
+                    Color.clear
+                }
+            }
+            .opacity(isEnabled ? (role == .text && configuration.isPressed ? 0.6 : 1) : 0.45)
+            .contentShape(Rectangle())
+    }
+
+    private var ink: Color {
+        switch role {
+        case .primary: design.palette.onAccent
+        case .plain: design.palette.ink
+        case .text: design.palette.accentInk
+        }
+    }
+}
+
+/// A note on a gate or first-run page (`.jv-pfnote`): a bold line and a sentence. `isCritical` is the failed variant
+/// (critical ring and icon); without it the note is quiet information. It says what went wrong in words; the button
+/// under it says what to do.
+struct JarvisNote: View {
+    let title: String
+    var message: String?
+    var isCritical = false
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        HStack(alignment: .top, spacing: 10) {
+            if isCritical {
+                Image(systemName: "exclamationmark.circle")
+                    .font(JarvisFont.font(size: 17, weight: .medium))
+                    .foregroundStyle(palette.critical)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(palette.ink)
+                if let message {
+                    Text(message).font(JarvisFont.font(size: 13)).foregroundStyle(palette.inkMuted)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            shape.fill(isCritical ? palette.critical.opacity(0.12) : palette.surfaceRaised)
+                .overlay { shape.strokeBorder(isCritical ? palette.critical.opacity(0.45) : palette.line, lineWidth: 1) }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The Face ID tile of the lock screen (`.jv-pfface`): 76 pt, a 2 pt accent ring and the Face ID glyph.
+struct JarvisFaceTile: View {
+    var label: String
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        JarvisIcon(.faceID)
+            .font(JarvisFont.font(size: 40))
+            .foregroundStyle(palette.accentInk)
+            .frame(width: 76, height: 76)
+            .background { shape.strokeBorder(palette.accent, lineWidth: 2) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+    }
+}
+
+/// One line of a first-run list: an icon, a name and what it is for.
+struct JarvisPermissionItem: Identifiable {
+    let id: String
+    let icon: JarvisIconName
+    let title: String
+    let note: String
+}
+
+/// The list of a first-run step (`.jv-pflist`): rows of an icon, a name and a short description in one raised card.
+struct JarvisPermissionList: View {
+    let items: [JarvisPermissionItem]
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 { JarvisDivider() }
+                HStack(spacing: 11) {
+                    JarvisIcon(item.icon)
+                        .font(JarvisFont.font(size: 18))
+                        .foregroundStyle(palette.inkMuted)
+                        .frame(width: 24)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.title).font(JarvisFont.font(size: 14, weight: .semibold)).foregroundStyle(palette.ink)
+                        Text(item.note).font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: 52)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .background {
+            shape.fill(palette.surfaceRaised).overlay { shape.strokeBorder(palette.line, lineWidth: 1) }
+        }
+        .clipShape(shape)
+    }
+}
+
+/// The page of the gate and first run (`.jv-pf`): the flat page with its dot grid, a centred column of content and
+/// the buttons low on the screen, where a thumb rests. Nothing to press sits at the top.
+struct JarvisGatePage<Content: View, Actions: View>: View {
+    let content: Content
+    let actions: Actions
+
+    init(@ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
+        self.content = content()
+        self.actions = actions()
+    }
+
+    var body: some View {
+        ZStack {
+            JarvisScreenBackground()
+            VStack(spacing: 0) {
+                content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                actions
+            }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 34)
+            .ignoresSafeArea(edges: .bottom)
+        }
+    }
+}

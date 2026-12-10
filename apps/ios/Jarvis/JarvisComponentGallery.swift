@@ -57,7 +57,7 @@ struct JarvisComponentGallery: View {
         ProcessInfo.processInfo.arguments.contains("--gallery-accessibility-size") ? .accessibility2 : nil
     }
 
-    /// `--gallery-page=controls|selection|data|charts|messages|composer|states-empty|states-offline|states-failed` shows one page of the
+    /// `--gallery-page=controls|selection|data|charts|messages|composer|gate|states-empty|states-offline|states-failed` shows one page of the
     /// approved design's components instead of the legacy kit, for the screenshot comparison with the cards.
     private static var launchDesignPage: JarvisDesignGallery.Page? {
         ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--gallery-page=") })
@@ -399,7 +399,7 @@ struct JarvisComponentGallery: View {
 /// comparison with the design cards; no screen ships it.
 struct JarvisDesignGallery: View {
     enum Page: String {
-        case controls, selection, data, charts, messages, composer
+        case controls, selection, data, charts, messages, composer, gate
         case statesEmpty = "states-empty"
         case statesOffline = "states-offline"
         case statesFailed = "states-failed"
@@ -433,6 +433,7 @@ struct JarvisDesignGallery: View {
                     case .charts: charts
                     case .messages: messages
                     case .composer: composerStates
+                    case .gate: gateComponents
                     case .statesEmpty: statesEmpty
                     case .statesOffline: statesOffline
                     case .statesFailed: statesFailed
@@ -463,6 +464,7 @@ struct JarvisDesignGallery: View {
         case .charts: "Charts"
         case .messages: "Messages"
         case .composer: "Composer"
+        case .gate: "Gate"
         case .statesEmpty, .statesOffline, .statesFailed: "Notes"
         }
     }
@@ -486,7 +488,7 @@ struct JarvisDesignGallery: View {
                 .padding(.horizontal, Self.pagePad)
                 JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, onNavigate: { _ in }, onMore: {})
             }
-        case .controls, .selection, .data, .charts, .composer:
+        case .controls, .selection, .data, .charts, .composer, .gate:
             EmptyView()
         }
     }
@@ -723,6 +725,42 @@ struct JarvisDesignGallery: View {
             .environment(\.jarvisComposerFocused, isFocused)
             .environment(\.jarvisComposerAnimated, false)
         }
+    }
+
+    // MARK: Gate and first run (ScreenPhoneFirstRun)
+
+    @ViewBuilder private var gateComponents: some View {
+        JarvisPanel(title: "Page text and logo") {
+            JarvisThemeVStack(spacing: .small) {
+                JarvisBrandMark(isSmall: true)
+                JarvisGateText("Jarvis", .title)
+                JarvisGateText("What should Jarvis tell you about?", .heading)
+                JarvisGateText("You can change this later in Settings.", .body)
+                JarvisGateText("Locks again after 30 minutes away.", .small)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        JarvisPanel(title: "Large buttons") {
+            JarvisLargeButton(title: "Continue") {}
+            JarvisLargeButton(title: "Use passcode", role: .plain) {}
+            JarvisLargeButton(title: "Not now", role: .text) {}
+            JarvisLargeButton(title: "Signing in", isBusy: true) {}
+        }
+        JarvisPanel(title: "Notes") {
+            JarvisNote(title: "Sign-in failed", message: "Jarvis could not sign you in.", isCritical: true)
+            JarvisNote(title: "You are signed out", message: "Sign in again to continue.")
+        }
+        JarvisPanel(title: "Face ID tile") {
+            JarvisFaceTile(label: "Face ID").frame(maxWidth: .infinity)
+        }
+        JarvisPermissionList(items: JarvisFirstRunCopy.kinds)
+        JarvisGatePage {
+            JarvisGateText("Jarvis is locked", .heading)
+        } actions: {
+            JarvisLargeButton(title: "Use passcode", role: .plain) {}
+        }
+        .aspectRatio(0.7, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.card, style: .continuous))
     }
 
     // MARK: States (ScreenPhoneStates)

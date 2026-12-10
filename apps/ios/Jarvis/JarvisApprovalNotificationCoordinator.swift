@@ -21,6 +21,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     private static let approveActionID = "jarvis.approval.approve"
     private static let declineActionID = "jarvis.approval.decline"
     static let requestTimeout: Duration = .seconds(8)
+    /// What the Lock Screen shows for an approval when iPhone hides previews.
+    private static let hiddenPreviewText = "Jarvis needs an answer"
 
     private let center = UNUserNotificationCenter.current()
     private var approvalsClient: JarvisApprovalsClient?
@@ -60,12 +62,14 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
                     ),
                 ],
                 intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewText,
                 options: []
             ),
             UNNotificationCategory(
                 identifier: Self.privateCategoryID,
                 actions: [],
                 intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewText,
                 options: []
             ),
         ])
@@ -123,6 +127,13 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.removeDeliveredNotifications(withIdentifiers: staleIDs)
     }
 
+    /// What iPhone has decided; asks nothing.
+    func notificationAccess() async -> JarvisNotificationAccess {
+        let status = (await center.notificationSettings()).authorizationStatus
+        if status == .notDetermined { return .undecided }
+        return Self.notificationsAllowed(status) ? .allowed : .denied
+    }
+
     func requestAuthorizationIfNeeded() async -> Bool {
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .notDetermined else {
@@ -169,19 +180,29 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.content.categoryIdentifier == Self.categoryID ||
-            notification.request.content.categoryIdentifier == Self.privateCategoryID {
+        let content = notification.request.content
+        let presentation = JarvisForegroundNotificationPolicy.presentation(
+            category: content.categoryIdentifier,
+            startedByJarvis: content.userInfo["proactive"] as? Bool == true,
+            chatIsOpen: isChatOpen,
+            toastHostAvailable: JarvisInAppNoticeCenter.shared.isHostAvailable,
+            preferences: JarvisInAppNoticePreferences()
+        )
+        switch presentation {
+        case .none:
             completionHandler([])
-            return
+        case .system:
+            completionHandler([.banner, .list, .sound])
+        case .toast:
+            // The toast stands in for the banner; the list keeps the notification until it is read.
+            let text = content.body.isEmpty ? content.title : content.body
+            if let kind = JarvisNotificationKind(category: content.categoryIdentifier), !text.isEmpty {
+                JarvisInAppNoticeCenter.shared.post(text: text, kind: kind)
+                completionHandler([.list, .sound])
+            } else {
+                completionHandler([.banner, .list, .sound])
+            }
         }
-        // A reply to the owner's own message is shown live in Chat. A message Jarvis started (a PI change, a check-in) gets its
-        // banner while the app is open on any other screen, since nothing there shows it.
-        if notification.request.content.categoryIdentifier == Self.replyCategoryID {
-            let startedByJarvis = notification.request.content.userInfo["proactive"] as? Bool == true
-            completionHandler(startedByJarvis && !isChatOpen ? [.banner, .list, .sound] : [])
-            return
-        }
-        completionHandler([.banner, .list, .sound])
     }
 
     func userNotificationCenter(

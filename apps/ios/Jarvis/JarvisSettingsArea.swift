@@ -283,7 +283,7 @@ struct JarvisSettingsArea: View {
                 .init(id: "appearance", title: JarvisSettingsCopy.appearance, note: JarvisSettingsCopy.appearanceNote,
                       action: .page(.appearance), needsSettings: true),
                 .init(id: "notifications", title: JarvisSettingsCopy.notifications, note: JarvisSettingsCopy.notificationsNote,
-                      value: JarvisSettingsCopy.unavailable, action: .unavailable),
+                      action: .page(.notifications)),
                 .init(id: "location", title: JarvisSettingsCopy.location, note: JarvisSettingsCopy.locationNote,
                       action: .page(.location)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
@@ -491,6 +491,8 @@ struct JarvisSettingsArea: View {
             ) { allDevices in Task { await signOut(allDevices: allDevices) } }
         case .location:
             JarvisSettingsLocationPage(proactiveClient: proactiveClient, language: language)
+        case .notifications:
+            JarvisSettingsNotificationsPage()
         case .savedMemories:
             JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
                 .toolbar(.visible, for: .navigationBar)

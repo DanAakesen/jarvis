@@ -28,6 +28,9 @@ VISIBLE_COMPONENTS = (
     "JarvisTaskRow", "JarvisMessageBubble", "JarvisReply", "JarvisComposer", "JarvisThemePicker",
     "JarvisAppearanceRow", "JarvisFloatingBar", "JarvisFloatingBarTabs", "JarvisSearchBar",
     "JarvisBottomNavigation",
+    # First run and the gate (JarvisDesignComponents).
+    "JarvisBrandMark", "JarvisGateText", "JarvisLargeButton", "JarvisNote", "JarvisFaceTile", "JarvisPermissionList",
+    "JarvisGatePage",
 )
 
 
