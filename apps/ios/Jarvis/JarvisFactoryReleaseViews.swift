@@ -44,7 +44,6 @@ struct FactoryReleasesView: View {
             FactoryChipRow(
                 options: FactoryReleaseTab.allCases.map { FactoryChipRow.Option(id: $0.rawValue, title: title($0)) },
                 selectedID: tab.rawValue,
-                trailing: project.name,
                 identifierPrefix: "factory.releaseTab"
             ) { tab = FactoryReleaseTab(rawValue: $0) ?? .releases }
             switch tab {
