@@ -311,6 +311,8 @@ struct JarvisComposerLights: View {
         (1, 0.12), (0.8, 0.16), (0.6, 0.22), (0.42, 0.32), (0.26, 0.5), (0.1, 1),
     ]
     private static let core: [(extra: Double, opacity: Double)] = [(2, 0.3), (1, 0.6), (0, 1)]
+    /// Room around the composer for the glow's blur, so it is not cut off square at the corners.
+    private static let glowRoom: CGFloat = 10
 
     var body: some View {
         let _ = restCheck
@@ -324,6 +326,7 @@ struct JarvisComposerLights: View {
             if let preview {
                 let frame = driver.frozen(preview, mode: mode)
                 Canvas { context, size in draw(frame.0, ripples: frame.1, time: 0, in: &context, size: size) }
+                    .padding(-Self.glowRoom)
             } else {
                 TimelineView(.animation(minimumInterval: nil, paused: !runs)) { timeline in
                     let time = timeline.date.timeIntervalSinceReferenceDate
@@ -333,6 +336,7 @@ struct JarvisComposerLights: View {
                     Canvas { context, size in
                         draw(lights, ripples: ripples, time: time, in: &context, size: size)
                     }
+                    .padding(-Self.glowRoom)
                 }
             }
         }
@@ -358,10 +362,13 @@ struct JarvisComposerLights: View {
         driver.ripplesAllowed = !isStill
     }
 
+    /// Draws on a canvas `glowRoom` larger than the composer on every side; everything is placed on the composer.
     private func draw(_ d: ComposerLights.Drawn, ripples: [ComposerRipple], time: TimeInterval,
-                      in context: inout GraphicsContext, size: CGSize) {
+                      in context: inout GraphicsContext, size canvas: CGSize) {
         let geo = driver.geo
         guard geo.length > 0 else { return }
+        context.translateBy(x: Self.glowRoom, y: Self.glowRoom)
+        let size = CGSize(width: canvas.width - 2 * Self.glowRoom, height: canvas.height - 2 * Self.glowRoom)
         let palette = design.palette
         let edge = Self.edgePath(size: size, radius: CGFloat(geo.radius))
         func trace(_ layer: inout GraphicsContext, width: CGFloat) {
