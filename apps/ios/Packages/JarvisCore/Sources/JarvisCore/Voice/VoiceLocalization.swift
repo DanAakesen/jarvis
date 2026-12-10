@@ -11,6 +11,8 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case preview
     case screenShareUnavailable
     case sentPhoto, sentVideo, sentScreen
+    case openingMicrophone, connectingJarvis, reconnectingTry, microphoneMuted
+    case connectionDropped, voiceStopped, startVoiceAgain, disableVideo, acting
 }
 
 public enum JarvisVoiceLocalization {

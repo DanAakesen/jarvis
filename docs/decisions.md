@@ -26,6 +26,9 @@ The Notes list, the open note, Find, Insert, embeds and the empty, offline and f
 - **Not in the backend yet ([#2299](https://github.com/DanAakesen/jarvis/issues/2299)).** Attachments, tags, the created date and a rename that rewrites links are drawn as controls with an honest "not available" state; nothing is faked. Rename edits the title only.
 - **Design gaps, built as the nearest drawn pattern.** No first-line preview in list rows (the backend list has none), no full-swipe delete, one search field instead of a scope picker, an embedded note is a styled token rather than a box.
 - **Written without a compiler.** The Swift was written on Windows and is checked by CI and the simulator captures only.
+### 2026-12-09 · iPhone Voice is rebuilt on the native orb ([#2309](https://github.com/DanAakesen/jarvis/issues/2309))
+
+The iPhone Voice screen follows `ScreenVoicePhone`, `ScreenVoicePhoneStates` and `ScreenPhoneChatToVoice` and draws `JarvisFilamentOrb`; the old lattice orb is gone from this screen. The Voice state maps to the orb state in `VoiceOrbPresentation` (JarvisCore, tested): connecting, listening, thinking, speaking, reconnecting and failed map to the same-named orb state, a running tool to `acting`, ended or a covered screen to `off`. The microphone level feeds the orb while listening and the playback level while speaking; mute stops the orb following the microphone. The Voice socket sends no tool signal yet, so Acting shows only in fixtures. The orb is 320 pt with captions on, 340 pt with captions off and no window, and 216 pt with captions off behind a window (dimmed and blurred behind a window with captions on). It grows out of the Voice button in Chat and holds still while covered.
 
 ### 2026-12-09 · The iPhone app moves to the approved design
 
