@@ -3,10 +3,26 @@ import Foundation
 public enum JarvisCalendarSourceError: Error, Equatable, Sendable {
     case conflict
     case failed
+    /// The calendar is read only (the backend answered 403).
+    case readOnly
+    /// The event was deleted elsewhere.
+    case notFound
+    /// The backend refused the change and said why (a series with guests, or a later moved occurrence).
+    case refused(String)
 }
 
-/// Reads Dan's calendar through the backend (`GET /calendar/events`), which reads the primary Google calendar.
+/// How a save treats the event's link to a Jarvis note.
+public enum JarvisCalendarNoteLink: Equatable, Sendable {
+    case unchanged
+    case set(String)
+    case remove
+}
+
+/// Reads and edits Dan's calendars through the backend (`/calendar/calendars`, `/calendar/events`). Without a
+/// calendar id everything works on the main calendar.
 public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
+    /// The most calendars one read may name.
+    public static let maximumCalendarIds = 20
     private let client: JarvisClient
 
     public init(client: JarvisClient) {
@@ -18,17 +34,49 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
     }
 
     public func page(from: Date, to: Date) async throws -> (entries: [JarvisTodayCalendarEntry], truncated: Bool) {
-        let formatter = ISO8601DateFormatter()
+        let result = try await fetch(from: from, to: to)
+        return (result.entries, result.truncated)
+    }
+
+    /// The calendars Dan can see and which of them are shown. `needs_consent` is a normal answer, not a failure.
+    public func calendars() async throws -> JarvisCalendarList {
         let response: HTTPResponse
         do {
             response = try await client.performAuthenticatedRequest(
-                method: .get,
-                path: ["calendar", "events"],
-                queryItems: [
-                    URLQueryItem(name: "from", value: formatter.string(from: from)),
-                    URLQueryItem(name: "to", value: formatter.string(from: to)),
-                ],
-                idempotent: true
+                method: .get, path: ["calendar", "calendars"], idempotent: true
+            )
+        } catch let error as JarvisClientError {
+            if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
+            throw JarvisTodayDataError.failed
+        }
+        guard response.statusCode == 200, response.body.count <= 256 * 1024,
+              let payload = try? JSONDecoder().decode(CalendarsPayload.self, from: response.body),
+              payload.calendars.count <= 500 else {
+            throw JarvisTodayDataError.failed
+        }
+        return JarvisCalendarList(needsConsent: payload.status == "needs_consent", calendars: payload.calendars)
+    }
+
+    /// Events in a window. `query` searches titles and places (the backend allows up to 366 days with it);
+    /// `calendarIds` limits the read to those calendars (at most 20). A calendar that fails is listed, not fatal.
+    public func fetch(from: Date, to: Date, query: String? = nil,
+                      calendarIds: [String] = []) async throws -> JarvisCalendarEventsPage {
+        let formatter = ISO8601DateFormatter()
+        var items = [
+            URLQueryItem(name: "from", value: formatter.string(from: from)),
+            URLQueryItem(name: "to", value: formatter.string(from: to)),
+        ]
+        if let query = query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
+        }
+        if !calendarIds.isEmpty {
+            items.append(URLQueryItem(name: "calendarIds",
+                                      value: calendarIds.prefix(Self.maximumCalendarIds).joined(separator: ",")))
+        }
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .get, path: ["calendar", "events"], queryItems: items, idempotent: true
             )
         } catch let error as JarvisClientError {
             if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
@@ -40,14 +88,19 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
               payload.events.count <= 200 else {
             throw JarvisTodayDataError.failed
         }
-        return (payload.events.compactMap { $0.entry(timeZone: payload.timeZone) }, payload.truncated == true)
+        return JarvisCalendarEventsPage(
+            entries: payload.events.compactMap { $0.entry(timeZone: payload.timeZone) },
+            truncated: payload.truncated == true,
+            failedCalendarIds: payload.failedCalendarIds ?? []
+        )
     }
 
-    public func event(id: String) async throws -> JarvisTodayCalendarEntry {
+    public func event(id: String, calendarId: String? = nil) async throws -> JarvisTodayCalendarEntry {
         let response: HTTPResponse
         do {
             response = try await client.performAuthenticatedRequest(
-                method: .get, path: ["calendar", "events", id], idempotent: true
+                method: .get, path: ["calendar", "events", id],
+                queryItems: Self.calendarQuery(calendarId), idempotent: true
             )
         } catch let error as JarvisClientError {
             if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
@@ -62,10 +115,21 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         return entry
     }
 
+    fileprivate static func calendarQuery(_ calendarId: String?) -> [URLQueryItem] {
+        guard let calendarId, !calendarId.isEmpty else { return [] }
+        return [URLQueryItem(name: "calendarId", value: calendarId)]
+    }
+
+    private struct CalendarsPayload: Decodable {
+        let status: String
+        let calendars: [JarvisCalendarInfo]
+    }
+
     private struct Payload: Decodable {
         let truncated: Bool?
         let timeZone: String?
         let events: [Event]
+        let failedCalendarIds: [String]?
     }
 
     private struct EventResponse: Decodable {
@@ -84,6 +148,11 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         let description: String?
         let recurrence: [String]?
         let recurringEventId: String?
+        let calendarId: String?
+        let readOnly: Bool?
+        let transparency: String?
+        let reminders: JarvisCalendarReminders?
+        let noteId: String?
 
         func entry(timeZone: String?) -> JarvisTodayCalendarEntry? {
             let range: (Date, Date)?
@@ -107,7 +176,12 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
                 recurringEventId: recurringEventId,
                 timeZone: timeZone,
                 allDay: allDay,
-                etag: etag
+                etag: etag,
+                calendarId: calendarId,
+                readOnly: readOnly,
+                transparency: transparency,
+                reminders: reminders,
+                noteId: noteId
             )
         }
 
@@ -127,9 +201,14 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
 }
 
 extension JarvisBackendCalendarSource {
+    /// Creates (no `version`) or changes an event. The event's `calendarId` goes in the body on every call.
+    /// `following` changes "this and later" of a series and returns the new series id.
+    @discardableResult
     public func save(id: String, title: String, start: Date, end: Date, allDay: Bool,
                      calendar: Calendar, version: String?, location: String, description: String,
-                     recurrence: [String]?) async throws {
+                     recurrence: [String]?, calendarId: String? = nil, reminders: JarvisCalendarReminders? = nil,
+                     transparency: String? = nil, noteLink: JarvisCalendarNoteLink = .unchanged,
+                     following: Bool = false) async throws -> String? {
         struct Fields: Encodable {
             let id: String?
             let subject, start, end: String
@@ -137,8 +216,18 @@ extension JarvisBackendCalendarSource {
             let location: String
             let description: String
             let recurrence: [String]?
+            let calendarId: String?
+            let reminders: JarvisCalendarReminders?
+            let transparency: String?
+            let noteLink: JarvisCalendarNoteLink
+            let scope: String?
 
-            enum CodingKeys: String, CodingKey { case id, subject, start, end, allDay, location, description, recurrence }
+            enum CodingKeys: String, CodingKey {
+                case id, subject, start, end, allDay, location, description, recurrence
+                case calendarId, reminders, transparency, noteId, scope
+            }
+
+            enum ReminderKeys: String, CodingKey { case useDefault, minutes }
 
             func encode(to encoder: Encoder) throws {
                 var container = encoder.container(keyedBy: CodingKeys.self)
@@ -150,6 +239,22 @@ extension JarvisBackendCalendarSource {
                 try container.encode(location, forKey: .location)
                 try container.encode(description, forKey: .description)
                 try container.encodeIfPresent(recurrence, forKey: .recurrence)
+                try container.encodeIfPresent(calendarId, forKey: .calendarId)
+                try container.encodeIfPresent(transparency, forKey: .transparency)
+                try container.encodeIfPresent(scope, forKey: .scope)
+                if let reminders {
+                    var nested = container.nestedContainer(keyedBy: ReminderKeys.self, forKey: .reminders)
+                    if reminders.useDefault {
+                        try nested.encode(true, forKey: .useDefault)
+                    } else {
+                        try nested.encode(reminders.normalised.minutes, forKey: .minutes)
+                    }
+                }
+                switch noteLink {
+                case .unchanged: break
+                case .set(let value): try container.encode(value, forKey: .noteId)
+                case .remove: try container.encodeNil(forKey: .noteId)
+                }
             }
         }
         let formatter = DateFormatter()
@@ -160,22 +265,58 @@ extension JarvisBackendCalendarSource {
         let fields = Fields(id: version == nil ? id : nil, subject: title,
                             start: allDay ? formatter.string(from: start) : start.ISO8601Format(),
                             end: allDay ? formatter.string(from: end) : end.ISO8601Format(), allDay: allDay,
-                            location: location, description: description, recurrence: recurrence)
-        let response = try await client.performAuthenticatedRequest(
-            method: version == nil ? .post : .patch,
-            path: version == nil ? ["calendar", "events"] : ["calendar", "events", id],
-            headers: version.map { ["If-Match": $0] } ?? [:], body: try JSONEncoder().encode(fields),
-            idempotent: false,
-            additionalSuccessStatuses: version == nil ? [] : [409, 412]
-        )
-        if response.statusCode == 409 || response.statusCode == 412 { throw JarvisCalendarSourceError.conflict }
-        guard (200..<300).contains(response.statusCode) else { throw JarvisCalendarSourceError.failed }
+                            location: location, description: description, recurrence: recurrence,
+                            calendarId: calendarId?.isEmpty == false ? calendarId : nil,
+                            reminders: reminders, transparency: transparency, noteLink: noteLink,
+                            scope: following && version != nil ? "following" : nil)
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: version == nil ? .post : .patch,
+                path: version == nil ? ["calendar", "events"] : ["calendar", "events", id],
+                headers: version.map { ["If-Match": $0] } ?? [:], body: try JSONEncoder().encode(fields),
+                idempotent: false,
+                additionalSuccessStatuses: version == nil ? [400, 404] : [400, 404, 409, 412]
+            )
+        } catch JarvisClientError.notOwner {
+            throw JarvisCalendarSourceError.readOnly
+        }
+        try Self.check(response)
+        guard following, response.statusCode == 200 else { return nil }
+        struct Created: Decodable { let id: String }
+        return (try? JSONDecoder().decode(Created.self, from: response.body))?.id
     }
 
-    public func delete(id: String, version: String) async throws {
-        let response = try await client.performAuthenticatedRequest(method: .delete, path: ["calendar", "events", id],
-            headers: ["If-Match": version], idempotent: false, additionalSuccessStatuses: [409, 412])
-        if response.statusCode == 409 || response.statusCode == 412 { throw JarvisCalendarSourceError.conflict }
-        guard (200..<300).contains(response.statusCode) else { throw JarvisCalendarSourceError.failed }
+    /// Deletes an event, or with `following` this occurrence and every later one.
+    public func delete(id: String, version: String, calendarId: String? = nil, following: Bool = false) async throws {
+        var items = Self.calendarQuery(calendarId)
+        if following { items.append(URLQueryItem(name: "scope", value: "following")) }
+        let response: HTTPResponse
+        do {
+            response = try await client.performAuthenticatedRequest(
+                method: .delete, path: ["calendar", "events", id], queryItems: items,
+                headers: ["If-Match": version], idempotent: false, additionalSuccessStatuses: [400, 404, 409, 412]
+            )
+        } catch JarvisClientError.notOwner {
+            throw JarvisCalendarSourceError.readOnly
+        }
+        try Self.check(response)
+    }
+
+    private static func check(_ response: HTTPResponse) throws {
+        switch response.statusCode {
+        case 200..<300: return
+        case 409, 412: throw JarvisCalendarSourceError.conflict
+        case 404: throw JarvisCalendarSourceError.notFound
+        case 400:
+            struct Reason: Decodable { let error: String }
+            if let reason = try? JSONDecoder().decode(Reason.self, from: response.body).error
+                .trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                throw JarvisCalendarSourceError.refused(String(reason.prefix(300)))
+            }
+            throw JarvisCalendarSourceError.failed
+        default: throw JarvisCalendarSourceError.failed
+        }
     }
 }
+

@@ -1,0 +1,506 @@
+import JarvisCore
+import SwiftUI
+
+/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in Week
+/// and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
+struct JarvisCalendarEditorBox: View {
+    let session: JarvisCalendarEditSession
+    let model: JarvisCalendarModel
+    var isShort = false
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @State private var showsMore = false
+    @State private var showsCalendarPicker = false
+    @State private var confirmsDelete = false
+
+    private static let reminderPresets = [0, 5, 10, 30, 60, 1_440, 10_080]
+    private static let weekdays: [(number: Int, letter: String, name: String)] = [
+        (2, "M", "Monday"), (3, "T", "Tuesday"), (4, "W", "Wednesday"), (5, "T", "Thursday"),
+        (6, "F", "Friday"), (7, "S", "Saturday"), (1, "S", "Sunday"),
+    ]
+
+    private var palette: JarvisDesignPalette { design.palette }
+    private var format: JarvisCalendarFormat { model.format }
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            if session.phase == .loading {
+                HStack { Spacer(); JarvisLoadingView(size: .inline); Spacer() }
+            } else if session.readOnly {
+                readOnlyBody
+            } else {
+                editBody
+            }
+        }
+        .padding(theme.spacing.medium)
+        .background(palette.surfaceRaised, in: shape)
+        .overlay(shape.strokeBorder(palette.lineStrong, lineWidth: 1))
+        .environment(\.calendar, session.calendar)
+        .environment(\.timeZone, session.calendar.timeZone)
+        .accessibilityIdentifier("calendar.editor")
+        .task(id: session.occurrence.id) { await session.load() }
+        .sheet(isPresented: $showsCalendarPicker) {
+            JarvisCalendarPickerSheet(model: model, selectedId: session.active.calendarId) { info in
+                session.update { $0.calendarId = info.id }
+                model.setNewEventCalendar(info)
+            }
+        }
+        .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
+            Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var deleteTitle: String {
+        switch session.scope {
+        case .event: "Delete this event"
+        case .following: "Delete this and later events"
+        case .all: "Delete the whole series"
+        }
+    }
+
+    // MARK: Read only
+
+    private var readOnlyBody: some View {
+        let draft = session.occurrence
+        return VStack(alignment: .leading, spacing: theme.spacing.small) {
+            Text(draft.title)
+                .font(JarvisFont.font(size: 15, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .accessibilityIdentifier("calendar.editor.title")
+            Text(whenText(draft))
+                .font(JarvisFont.font(size: 13))
+                .foregroundStyle(palette.inkMuted)
+            if !draft.location.isEmpty { plainLine("mappin.and.ellipse", draft.location) }
+            if let name = session.calendarName { plainLine("calendar", name) }
+            if !draft.description.isEmpty {
+                Text(draft.description)
+                    .font(JarvisFont.font(size: 13))
+                    .foregroundStyle(palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            JarvisStatusBanner(systemImage: "lock", title: "This calendar is read only.",
+                               message: "Change the event where it was made.")
+            HStack {
+                Spacer()
+                JarvisLabelledButton(title: "Done", isCompact: true, role: .primary) {
+                    Task { await model.closeEditor() }
+                }
+            }
+        }
+    }
+
+    private func plainLine(_ icon: String, _ text: String) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: icon).foregroundStyle(palette.inkFaint)
+            Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(palette.inkMuted)
+        }
+    }
+
+    private func whenText(_ draft: CalendarEventDraft) -> String {
+        if draft.allDay { return "\(format.fullDay(draft.start)) · All day" }
+        return "\(format.fullDay(draft.start)) · \(format.time(draft.start)) to \(format.time(draft.end))"
+    }
+
+    // MARK: Editing
+
+    private var editBody: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            JarvisField(label: "", text: text(\.title), placeholder: "Title", identifier: "calendar.editor.title")
+            if session.isInstance { applyTo }
+            whenRows
+            if session.showsRepeat { repeatRows }
+            reminderRow
+            calendarRow
+            if !isShort || showsMore {
+                placeField
+                busyRow
+                notesField
+                noteLink
+            } else {
+                JarvisTextButton(title: "Place, notes and more", identifier: "calendar.editor.more") { showsMore = true }
+            }
+            notices
+            footer
+        }
+    }
+
+    private func fieldRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: theme.spacing.small) {
+            Text(label)
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(palette.inkMuted)
+                .frame(width: JarvisCalendarMetrics.fieldLabelWidth, alignment: .leading)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func text(_ keyPath: WritableKeyPath<CalendarEventDraft, String>) -> Binding<String> {
+        Binding(get: { session.active[keyPath: keyPath] }, set: { value in session.update { $0[keyPath: keyPath] = value } })
+    }
+
+    private var applyTo: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            Text("Apply to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkMuted)
+            JarvisSegmentedBar(
+                title: "Apply to", identifierPrefix: "calendar.editor.scope",
+                items: JarvisCalendarApplyScope.allCases.map {
+                    JarvisTabItem(tag: $0, title: $0.title, identifier: "calendar.editor.scope.\($0.rawValue)")
+                },
+                selection: Binding(get: { session.scope }, set: { session.choose($0) })
+            )
+        }
+    }
+
+    // MARK: When
+
+    private var whenRows: some View {
+        let draft = session.active
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            fieldRow("When") {
+                DatePicker("Date", selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
+                           displayedComponents: .date)
+                    .labelsHidden()
+                    .accessibilityIdentifier("calendar.editor.date")
+                JarvisChip(title: "All day", isOn: draft.allDay, isLarge: false, identifier: "calendar.editor.allDay") {
+                    session.setAllDay(!draft.allDay)
+                }
+            }
+            if draft.allDay {
+                fieldRow("Until") {
+                    DatePicker("Last day", selection: Binding(
+                        get: { format.addDays(-1, to: draft.end) },
+                        set: { session.setEnd(format.addDays(1, to: $0)) }
+                    ), in: format.startOfDay(draft.start)..., displayedComponents: .date)
+                        .labelsHidden()
+                }
+            } else {
+                fieldRow("Time") {
+                    DatePicker("Start", selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
+                               displayedComponents: .hourAndMinute)
+                        .labelsHidden()
+                        .accessibilityIdentifier("calendar.editor.start")
+                    Text("to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+                    let endComponents: DatePickerComponents = format.isSameDay(draft.start, draft.end)
+                        ? .hourAndMinute : [.date, .hourAndMinute]
+                    DatePicker("End", selection: Binding(get: { draft.end }, set: { session.setEnd($0) }),
+                               in: draft.start..., displayedComponents: endComponents)
+                        .labelsHidden()
+                        .accessibilityIdentifier("calendar.editor.end")
+                }
+            }
+        }
+    }
+
+    // MARK: Repeat
+
+    private var isCustomRepeat: Bool {
+        let rule = session.repeatRule
+        guard rule.choice != .never else { return false }
+        return rule.choice == .other || session.customRepeatOpen || rule.interval != 1 || rule.end != .never
+            || (rule.choice == .weekly && rule.weekdays.count > 1)
+    }
+
+    private var repeatRows: some View {
+        let rule = session.repeatRule
+        let custom = isCustomRepeat
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            fieldRow("Repeat") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: theme.spacing.xSmall) {
+                        repeatChip("Never", .never, on: rule.choice == .never)
+                        repeatChip("Daily", .daily, on: rule.choice == .daily && !custom)
+                        repeatChip("Weekly", .weekly, on: rule.choice == .weekly && !custom)
+                        repeatChip("Monthly", .monthly, on: rule.choice == .monthly && !custom)
+                        repeatChip("Yearly", .yearly, on: rule.choice == .yearly && !custom)
+                        JarvisChip(title: "Custom", isOn: custom, isLarge: false, identifier: "calendar.editor.repeat.custom") {
+                            if rule.choice == .never {
+                                session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
+                            }
+                            session.customRepeatOpen = true
+                        }
+                    }
+                }
+            }
+            if custom { repeatBox }
+        }
+    }
+
+    private func repeatChip(_ title: String, _ choice: JarvisCalendarRecurrenceDraft.Choice, on: Bool) -> some View {
+        JarvisChip(title: title, isOn: on, isLarge: false, identifier: "calendar.editor.repeat.\(choice.rawValue)") {
+            session.customRepeatOpen = false
+            session.updateRepeat { rule, start, calendar in rule.choose(choice, anchor: start, calendar: calendar) }
+        }
+    }
+
+    @ViewBuilder private var repeatBox: some View {
+        let rule = session.repeatRule
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            if rule.choice == .other {
+                Text("This repeat stays as it is. Choose one above to replace it.")
+                    .font(JarvisFont.font(size: 12))
+                    .foregroundStyle(palette.inkMuted)
+            } else {
+                Stepper(value: Binding(get: { rule.interval }, set: { value in
+                    session.updateRepeat { rule, _, _ in rule.setInterval(value) }
+                }), in: 1...99) {
+                    Text(rule.interval == 1 ? "Every \(rule.unitName)" : "Every \(rule.interval) \(rule.unitNamePlural)")
+                        .font(JarvisFont.font(size: 13))
+                        .foregroundStyle(palette.ink)
+                }
+                if rule.choice == .weekly { weekdayCircles(rule) }
+                HStack(spacing: theme.spacing.xSmall) {
+                    Text("Ends").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkMuted)
+                    endChip("Never", .never, rule)
+                    endChip("On date", .onDate, rule)
+                    endChip("After", .afterCount, rule)
+                }
+                if rule.end == .onDate {
+                    DatePicker("Last date", selection: Binding(
+                        get: { rule.until ?? session.active.start },
+                        set: { value in session.updateRepeat { rule, _, calendar in rule.setUntil(value, calendar: calendar) } }
+                    ), displayedComponents: .date)
+                        .environment(\.calendar, session.repeatCalendar)
+                        .environment(\.timeZone, session.repeatCalendar.timeZone)
+                } else if rule.end == .afterCount {
+                    Stepper(value: Binding(get: { rule.count }, set: { value in
+                        session.updateRepeat { rule, _, _ in rule.setCount(value) }
+                    }), in: 1...999) {
+                        Text("\(rule.count) times").font(JarvisFont.font(size: 13)).foregroundStyle(palette.ink)
+                    }
+                }
+                if rule.hasCustomWeekdayClauses && !rule.weekdaysEdited {
+                    Text("The weekday pattern of this series is custom and stays unless you pick days.")
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkMuted)
+                }
+                nextDates(rule)
+            }
+        }
+        .padding(theme.spacing.small)
+        .background(palette.fillField, in: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
+    }
+
+    private func endChip(_ title: String, _ end: JarvisCalendarRecurrenceDraft.End, _ rule: JarvisCalendarRecurrenceDraft) -> some View {
+        JarvisChip(title: title, isOn: rule.end == end, isLarge: false, identifier: "calendar.editor.ends.\(end.rawValue)") {
+            session.updateRepeat { rule, start, calendar in rule.setEnd(end, anchor: start, calendar: calendar) }
+        }
+    }
+
+    private func weekdayCircles(_ rule: JarvisCalendarRecurrenceDraft) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            ForEach(Self.weekdays, id: \.number) { day in
+                let on = rule.weekdays.contains(day.number)
+                Button {
+                    var days = rule.weekdays
+                    if on {
+                        guard days.count > 1 else { return }
+                        days.removeAll { $0 == day.number }
+                    } else {
+                        days.append(day.number)
+                    }
+                    session.updateRepeat { rule, _, _ in rule.setWeekdays(days) }
+                } label: {
+                    Text(day.letter)
+                        .font(JarvisFont.font(size: 12, weight: .medium))
+                        .foregroundStyle(on ? palette.onAccent : palette.ink)
+                        .frame(width: JarvisCalendarMetrics.weekdayCircle, height: JarvisCalendarMetrics.weekdayCircle)
+                        .background(on ? palette.accent : palette.fillControl, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(day.name)
+                .accessibilityAddTraits(on ? .isSelected : [])
+                .accessibilityIdentifier("calendar.editor.weekday.\(day.number)")
+            }
+        }
+    }
+
+    @ViewBuilder private func nextDates(_ rule: JarvisCalendarRecurrenceDraft) -> some View {
+        let dates = rule.nextDates(after: session.active.start, count: 3, calendar: session.repeatCalendar)
+        if !dates.isEmpty {
+            Text("Next: " + dates.map { format.dayMonthYear($0) }.joined(separator: ", "))
+                .font(JarvisFont.font(size: 12))
+                .foregroundStyle(palette.inkMuted)
+        }
+    }
+
+    // MARK: Reminders, calendar, busy
+
+    private func reminderTitle(_ minutes: Int) -> String {
+        switch minutes {
+        case 0: return "At the start"
+        case 1..<60: return "\(minutes) min before"
+        case 60..<1_440: return minutes % 60 == 0 ? "\(minutes / 60) h before" : "\(minutes) min before"
+        case 1_440..<10_080 where minutes % 1_440 == 0: return minutes / 1_440 == 1 ? "1 day before" : "\(minutes / 1_440) days before"
+        default:
+            let weeks = minutes / 10_080
+            return minutes % 10_080 == 0 ? (weeks == 1 ? "1 week before" : "\(weeks) weeks before") : "\(minutes / 60) h before"
+        }
+    }
+
+    private var reminderRow: some View {
+        let reminders = session.active.reminders
+        return fieldRow("Remind") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: theme.spacing.xSmall) {
+                    if reminders.useDefault {
+                        JarvisChip(title: "Calendar default", isOn: true, isLarge: false, identifier: "calendar.editor.remind.default") {
+                            session.update { $0.reminders = JarvisCalendarReminders(useDefault: false, minutes: []) }
+                        }
+                    } else if reminders.minutes.isEmpty {
+                        JarvisChip(title: "No reminder", isOn: false, isLarge: false, identifier: "calendar.editor.remind.none") {
+                            session.update { $0.reminders = JarvisCalendarReminders() }
+                        }
+                    }
+                    ForEach(reminders.minutes.sorted(), id: \.self) { minutes in
+                        JarvisChip(title: reminderTitle(minutes), systemImage: JarvisIconName.xmark.rawValue, isOn: true,
+                                   isLarge: false, identifier: "calendar.editor.remind.\(minutes)") {
+                            session.update { draft in
+                                draft.reminders = JarvisCalendarReminders(
+                                    useDefault: false, minutes: draft.reminders.minutes.filter { $0 != minutes })
+                            }
+                        }
+                    }
+                    if reminders.minutes.count < JarvisCalendarReminders.maximumCount {
+                        JarvisMenuButton(title: "Add a reminder", systemImage: "plus",
+                                         identifier: "calendar.editor.remind.add", showsBackground: false) {
+                            ForEach(Self.reminderPresets.filter { !reminders.minutes.contains($0) }, id: \.self) { minutes in
+                                Button(reminderTitle(minutes)) {
+                                    session.update { draft in
+                                        draft.reminders = JarvisCalendarReminders(
+                                            useDefault: false, minutes: draft.reminders.minutes + [minutes])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var calendarRow: some View {
+        let writable = model.writableCalendars
+        if session.isNew && writable.count > 1 {
+            fieldRow("Calendar") {
+                if writable.count <= 3 {
+                    ForEach(writable) { info in
+                        JarvisChip(title: info.name, isOn: session.active.calendarId == info.id, isLarge: false,
+                                   identifier: "calendar.editor.calendar.\(info.id)") {
+                            session.update { $0.calendarId = info.id }
+                            model.setNewEventCalendar(info)
+                        }
+                    }
+                } else {
+                    JarvisChip(title: writable.first { $0.id == session.active.calendarId }?.name ?? "Choose",
+                               systemImage: "chevron.up.chevron.down", isOn: true, isLarge: false,
+                               identifier: "calendar.editor.calendar.pick") { showsCalendarPicker = true }
+                }
+            }
+        } else if let name = session.calendarName {
+            fieldRow("Calendar") {
+                HStack(spacing: theme.spacing.xSmall) {
+                    Circle()
+                        .fill(JarvisCalendarPalette.colour(slot: model.colourSlot(calendarId: session.active.calendarId), palette: palette))
+                        .frame(width: JarvisCalendarMetrics.calendarDot, height: JarvisCalendarMetrics.calendarDot)
+                    Text(name).font(JarvisFont.font(size: 13)).foregroundStyle(palette.ink)
+                }
+            }
+        }
+    }
+
+    private var busyRow: some View {
+        fieldRow("Show as") {
+            JarvisChip(title: "Busy", isOn: session.active.busy, isLarge: false, identifier: "calendar.editor.busy") {
+                session.update { $0.busy = true }
+            }
+            JarvisChip(title: "Free", isOn: !session.active.busy, isLarge: false, identifier: "calendar.editor.free") {
+                session.update { $0.busy = false }
+            }
+        }
+    }
+
+    private var placeField: some View {
+        JarvisField(label: "", text: text(\.location), placeholder: "Place", identifier: "calendar.editor.location")
+    }
+
+    private var notesField: some View {
+        TextField("Notes", text: text(\.description), axis: .vertical)
+            .font(JarvisFont.font(size: 13))
+            .foregroundStyle(palette.ink)
+            .lineLimit(3...8)
+            .padding(theme.spacing.small)
+            .frame(minHeight: JarvisCalendarMetrics.editorNotesMinHeight, alignment: .topLeading)
+            .background(palette.fillField, in: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
+            .accessibilityIdentifier("calendar.editor.description")
+    }
+
+    @ViewBuilder private var noteLink: some View {
+        if session.active.noteId != nil {
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisIcon(systemName: "doc.text").foregroundStyle(palette.inkMuted)
+                Text("Linked Jarvis note").font(JarvisFont.font(size: 13)).foregroundStyle(palette.ink)
+                Spacer()
+                JarvisTextButton(title: "Remove link", identifier: "calendar.editor.note.remove") {
+                    session.update { $0.noteId = nil }
+                }
+            }
+        }
+    }
+
+    // MARK: Notices and footer
+
+    @ViewBuilder private var notices: some View {
+        if let refusal = session.refusal {
+            JarvisFailureNotice(title: "This change was refused", message: refusal)
+        }
+        if let failure = session.failure {
+            JarvisFailureNotice(
+                title: failure, message: session.phase == .failed ? nil : "The change is kept here until it is sent.",
+                actionTitle: "Retry"
+            ) { Task { if session.phase == .failed { await session.load() } else { await session.save() } } }
+        }
+        if let latest = session.conflict {
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                JarvisStatusBanner(systemImage: "arrow.triangle.2.circlepath", title: "The calendar changed",
+                                   message: "Latest: \(latest.title) · \(format.time(latest.start))")
+                HStack(spacing: theme.spacing.small) {
+                    JarvisLabelledButton(title: "Use calendar version", identifier: "calendar.editor.useLatest",
+                                         isCompact: true) { session.useLatest() }
+                    JarvisLabelledButton(title: "Keep my changes", identifier: "calendar.editor.keepChanges",
+                                         isCompact: true) { session.keepMyChanges() }
+                }
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: theme.spacing.small) {
+            if !session.isNew {
+                JarvisLabelledButton(title: "Delete", systemImage: "trash", identifier: "calendar.editor.delete",
+                                     isBusy: false, isDisabled: session.isSaving || !session.occurrence.hasVersion,
+                                     isDestructive: true, isCompact: true) {
+                    if session.isRepeating { confirmsDelete = true } else { Task { await session.delete() } }
+                }
+            }
+            if session.isSaving {
+                Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+            }
+            Spacer()
+            if session.failure != nil || session.refusal != nil {
+                JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
+                    model.discardEditor()
+                }
+            }
+            JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isBusy: session.isSaving,
+                                 isCompact: true, role: .primary) {
+                Task { await model.closeEditor() }
+            }
+        }
+    }
+}

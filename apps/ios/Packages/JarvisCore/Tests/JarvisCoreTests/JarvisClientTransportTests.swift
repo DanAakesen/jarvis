@@ -265,6 +265,74 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testCalendarReadDecodesCalendarFieldsAndWritesCarryTheCalendarId() async throws {
+        let event: [String: Any] = [
+            "id": "e1", "subject": "Planning", "start": "2026-12-07T09:00:00.000Z", "end": "2026-12-07T10:00:00.000Z",
+            "allDay": false, "etag": "\"1\"", "calendarId": "team#group@example.invalid", "readOnly": true,
+            "transparency": "free", "reminders": ["useDefault": false, "minutes": [10, 1440]], "noteId": "note-1",
+        ]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: [
+                "status": "ok", "calendars": [["id": "primary", "name": "Personal", "colour": "#3366cc",
+                                              "accessRole": "owner", "primary": true, "selected": true]],
+            ] as [String: Any])),
+            .response(jsonResponse(status: 200, body: [
+                "timeZone": "UTC", "truncated": false, "events": [event], "failedCalendarIds": ["gone@example.invalid"],
+            ] as [String: Any])),
+            .response(jsonResponse(status: 200, body: ["id": "series-2"])),
+            .response(jsonResponse(status: 400, body: ["error": "This series has guests."])),
+            .response(HTTPResponse(statusCode: 204)),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        let list = try await source.calendars()
+        XCTAssertFalse(list.needsConsent)
+        XCTAssertEqual(list.defaultWritable?.id, "primary")
+
+        let page = try await source.fetch(
+            from: Date(timeIntervalSince1970: 0), to: Date(timeIntervalSince1970: 86_400), query: "plan",
+            calendarIds: ["primary", "team#group@example.invalid"]
+        )
+        let entry = try XCTUnwrap(page.entries.first)
+        XCTAssertEqual(page.failedCalendarIds, ["gone@example.invalid"])
+        XCTAssertEqual(entry.calendarId, "team#group@example.invalid")
+        XCTAssertEqual(entry.readOnly, true)
+        XCTAssertEqual(entry.transparency, "free")
+        XCTAssertEqual(entry.reminders, JarvisCalendarReminders(useDefault: false, minutes: [10, 1440]))
+        XCTAssertEqual(entry.noteId, "note-1")
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let newSeries = try await source.save(
+            id: "e1", title: "Planning", start: entry.start, end: entry.end, allDay: false, calendar: calendar,
+            version: "\"1\"", location: "", description: "", recurrence: nil, calendarId: "team#group@example.invalid",
+            reminders: JarvisCalendarReminders(useDefault: false, minutes: []), noteLink: .remove, following: true
+        )
+        XCTAssertEqual(newSeries, "series-2")
+        do {
+            try await source.delete(id: "e1", version: "\"1\"", calendarId: "team#group@example.invalid", following: true)
+            XCTFail("Expected the server's reason")
+        } catch {
+            XCTAssertEqual(error as? JarvisCalendarSourceError, .refused("This series has guests."))
+        }
+        try await source.delete(id: "e1", version: "\"1\"", calendarId: "team#group@example.invalid")
+
+        let requests = await transport.recordedRequests()
+        let query = try XCTUnwrap(URLComponents(url: requests[1].url, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        XCTAssertTrue(query.contains("calendarIds=primary,team%23group@example.invalid"))
+        XCTAssertTrue(query.contains("q=plan"))
+        let body = try XCTUnwrap(requests[2].body)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["calendarId"] as? String, "team#group@example.invalid")
+        XCTAssertEqual(object["scope"] as? String, "following")
+        XCTAssertTrue(object["noteId"] is NSNull)
+        XCTAssertEqual((object["reminders"] as? [String: Any])?["minutes"] as? [Int], [])
+        let following = try XCTUnwrap(URLComponents(url: requests[3].url, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        XCTAssertTrue(following.contains("calendarId=team%23group@example.invalid"))
+        XCTAssertTrue(following.contains("scope=following"))
+        let plain = try XCTUnwrap(URLComponents(url: requests[4].url, resolvingAgainstBaseURL: false)?.percentEncodedQuery)
+        XCTAssertFalse(plain.contains("scope"))
+    }
+
     func testNoteDeletionUsesExactVersionAndDoesNotRetryUnknownOutcome() async throws {
         let transport = FakeHTTPTransport([
             .response(HTTPResponse(statusCode: 204)),

@@ -1,14 +1,21 @@
 import JarvisCore
 import SwiftUI
 
-private enum CalendarEditScope: String, CaseIterable, Identifiable {
-    case event
-    case series
+/// Which events a change to a repeating event reaches.
+enum JarvisCalendarApplyScope: String, CaseIterable, Identifiable {
+    case event, following, all
 
     var id: String { rawValue }
-    var title: String { self == .event ? "This event" : "Entire series" }
+    var title: String {
+        switch self {
+        case .event: "This event"
+        case .following: "This and later"
+        case .all: "All"
+        }
+    }
 }
 
+/// The fields of one event while it is being edited.
 struct CalendarEventDraft: Identifiable, Equatable {
     var id: String
     var version: String?
@@ -22,6 +29,10 @@ struct CalendarEventDraft: Identifiable, Equatable {
     var allDay: Bool
     var location: String
     var description: String
+    var calendarId: String?
+    var busy: Bool
+    var reminders: JarvisCalendarReminders
+    var noteId: String?
     var hasVersion: Bool { version?.isEmpty == false }
 
     init(_ event: JarvisTodayCalendarEntry) {
@@ -37,10 +48,14 @@ struct CalendarEventDraft: Identifiable, Equatable {
         allDay = event.allDay == true
         location = event.location ?? ""
         description = event.description ?? ""
+        calendarId = event.calendarId
+        busy = event.transparency != "free"
+        reminders = event.reminders ?? JarvisCalendarReminders()
+        noteId = event.noteId
     }
 
     init(start: Date) {
-        id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        id = Self.newIdentifier()
         version = nil
         isNew = true
         recurringEventId = nil
@@ -48,10 +63,18 @@ struct CalendarEventDraft: Identifiable, Equatable {
         timeZone = nil
         title = ""
         self.start = start
-        end = start.addingTimeInterval(3600)
+        end = start.addingTimeInterval(TimeInterval(JarvisCalendarMetrics.defaultEventMinutes * 60))
         allDay = false
         location = ""
         description = ""
+        calendarId = nil
+        busy = true
+        reminders = JarvisCalendarReminders()
+        noteId = nil
+    }
+
+    static func newIdentifier() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
     func valid(calendar: Calendar, repeatRule: JarvisCalendarRecurrenceDraft?) -> Bool {
@@ -61,530 +84,360 @@ struct CalendarEventDraft: Identifiable, Equatable {
     }
 }
 
-struct CalendarEventEditor: View {
-    @Environment(\.dismiss) private var dismiss
+/// One open event. Changes to an existing event are saved a moment after they are made; a new event is created as
+/// soon as it has a title. Nothing is dropped when a save fails: the draft stays and the notice offers Retry.
+@MainActor @Observable final class JarvisCalendarEditSession {
+    enum Phase { case loading, ready, failed }
+
     let source: JarvisBackendCalendarSource?
     let calendar: Calendar
-    let onSaved: () async -> Void
+    let readOnly: Bool
+    let calendarName: String?
 
-    @State private var occurrence: CalendarEventDraft
-    @State private var series = CalendarEventDraft(start: .now)
-    @State private var scope: CalendarEditScope
-    @State private var occurrenceBaseline: CalendarEventDraft?
-    @State private var seriesBaseline: CalendarEventDraft?
-    @State private var repeatRule = JarvisCalendarRecurrenceDraft()
-    @State private var isLoading = false
-    @State private var isLoadingSeries = false
-    @State private var isSaving = false
-    @State private var detailsLoaded = false
-    @State private var seriesLoaded = false
-    @State private var error: String?
-    @State private var retryLoadAvailable = false
-    @State private var conflict: CalendarEventDraft?
-    @State private var conflictNeedsReload = false
-    @State private var hasStaleVersion = false
-    @State private var confirmsDelete = false
+    var occurrence: CalendarEventDraft
+    var series = CalendarEventDraft(start: Date())
+    var scope = JarvisCalendarApplyScope.event
+    var phase: Phase
+    var repeatRule = JarvisCalendarRecurrenceDraft()
+    var customRepeatOpen = false
+    var isSaving = false
+    var isLoadingSeries = false
+    var seriesLoaded = false
+    var failure: String?
+    var refusal: String?
+    var conflict: CalendarEventDraft?
+    var isDeleted = false
 
-    init(initial: CalendarEventDraft, source: JarvisBackendCalendarSource?, calendar: Calendar,
-         initialScope: String? = nil, onSaved: @escaping () async -> Void) {
+    private var occurrenceBase: CalendarEventDraft?
+    private var seriesBase: CalendarEventDraft?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private let onSaved: () async -> Void
+    @ObservationIgnored private let onDeleted: ((() async -> Void)?) async -> Void
+
+    init(draft: CalendarEventDraft, source: JarvisBackendCalendarSource?, calendar: Calendar, readOnly: Bool,
+         calendarName: String?, onSaved: @escaping () async -> Void,
+         onDeleted: @escaping ((() async -> Void)?) async -> Void) {
         self.source = source
         self.calendar = calendar
+        self.readOnly = readOnly
+        self.calendarName = calendarName
         self.onSaved = onSaved
-        _occurrence = State(initialValue: initial)
-        _scope = State(initialValue: initialScope == "series" && initial.recurringEventId != nil ? .series : .event)
-        _isLoading = State(initialValue: !initial.isNew)
-        _detailsLoaded = State(initialValue: initial.isNew)
-        _occurrenceBaseline = State(initialValue: initial.isNew ? initial : nil)
+        self.onDeleted = onDeleted
+        occurrence = draft
+        phase = draft.isNew ? .ready : .loading
+        occurrenceBase = draft.isNew ? nil : draft
     }
 
-    private var active: CalendarEventDraft { scope == .series ? series : occurrence }
-    private var baseline: CalendarEventDraft? { scope == .series ? seriesBaseline : occurrenceBaseline }
-    private var createsEvent: Bool { scope == .event && occurrence.isNew }
-    private var canChooseSeries: Bool { occurrence.recurringEventId != nil }
-    private var seriesId: String? { occurrence.recurringEventId }
-    private var isMasterSeries: Bool { active.recurringEventId == nil && active.recurrence?.isEmpty == false }
-    private var editsSeries: Bool { scope == .series || active.recurringEventId == nil }
-    private var repeatCalendar: Calendar {
-        calendar(in: active.timeZone)
-    }
+    // MARK: Derived state
 
-    private func calendar(in timeZoneIdentifier: String?) -> Calendar {
+    var active: CalendarEventDraft { scope == .event ? occurrence : series }
+    private var baseline: CalendarEventDraft? { scope == .event ? occurrenceBase : seriesBase }
+    var isNew: Bool { occurrence.isNew }
+    var isInstance: Bool { occurrence.recurringEventId != nil }
+    var isRepeating: Bool { isInstance || occurrence.recurrence?.isEmpty == false }
+    var showsRepeat: Bool { !isInstance || (scope != .event && seriesLoaded) }
+    var repeatCalendar: Calendar {
         var value = calendar
-        if let timeZoneIdentifier, let timeZone = TimeZone(identifier: timeZoneIdentifier) { value.timeZone = timeZone }
+        if let identifier = active.timeZone, let zone = TimeZone(identifier: identifier) { value.timeZone = zone }
         return value
     }
-    private var activeRepeatRule: JarvisCalendarRecurrenceDraft? {
-        editsSeries ? repeatRule : nil
-    }
+
     private var hasChanges: Bool {
-        if createsEvent { return true }
-        return active != baseline || (editsSeries && repeatRule.wasEdited)
-    }
-    private var canSave: Bool {
-        hasSource && detailsReady && conflict == nil && !hasStaleVersion && !isLoading && !isLoadingSeries && !isSaving &&
-            active.valid(calendar: repeatCalendar, repeatRule: activeRepeatRule) && hasChanges
-    }
-    private var hasSource: Bool { if case .some = source { true } else { false } }
-
-    var body: some View {
-        NavigationStack {
-            JarvisForm {
-                Section {
-                    TextField("Title", text: binding(\.title))
-                        .textInputAutocapitalization(.sentences)
-                        .accessibilityIdentifier("calendar.editor.title")
-                    Toggle("All day", isOn: allDayBinding)
-                    DatePicker("Starts", selection: dateBinding(\.start), displayedComponents: active.allDay ? [.date] : [.date, .hourAndMinute])
-                    DatePicker(active.allDay ? "Ends before" : "Ends", selection: dateBinding(\.end), displayedComponents: active.allDay ? [.date] : [.date, .hourAndMinute])
-                } header: {
-                    Text("Event")
-                }
-                .disabled(isSaving || isLoading || isLoadingSeries || !detailsReady)
-
-                if canChooseSeries {
-                    Section {
-                        Picker("Apply changes to", selection: $scope) {
-                            Text(CalendarEditScope.event.title).tag(CalendarEditScope.event)
-                            Text(CalendarEditScope.series.title).tag(CalendarEditScope.series)
-                        }
-                        .disabled(isSaving || isLoading || isLoadingSeries || conflict != nil || hasStaleVersion)
-                        .accessibilityIdentifier("calendar.editor.scope")
-                        .onChange(of: scope) { _, selected in
-                            if selected == .series { Task { await loadSeries() } }
-                        }
-                        if isLoadingSeries { JarvisProgressIndicator() }
-                    }
-                }
-
-                Section("Details") {
-                    TextField("Location", text: binding(\.location))
-                        .accessibilityIdentifier("calendar.editor.location")
-                    TextField("Notes", text: binding(\.description), axis: .vertical)
-                        .lineLimit(3...8)
-                        .textInputAutocapitalization(.sentences)
-                        .accessibilityIdentifier("calendar.editor.description")
-                }
-                .disabled(isSaving || isLoading || isLoadingSeries || !detailsReady)
-
-                if editsSeries && (scope == .event || seriesLoaded) {
-                    Section("Repeat") {
-                        Picker("Repeat", selection: repeatChoiceBinding) {
-                            Text("Never").tag(JarvisCalendarRecurrenceDraft.Choice.never)
-                            Text("Daily").tag(JarvisCalendarRecurrenceDraft.Choice.daily)
-                            Text("Weekly").tag(JarvisCalendarRecurrenceDraft.Choice.weekly)
-                            Text("Monthly").tag(JarvisCalendarRecurrenceDraft.Choice.monthly)
-                            Text("Yearly").tag(JarvisCalendarRecurrenceDraft.Choice.yearly)
-                            if repeatRule.choice == .other { Text("Other schedule (preserved)").tag(JarvisCalendarRecurrenceDraft.Choice.other) }
-                        }
-                        if repeatRule.choice != .never && repeatRule.choice != .other {
-                            Stepper(value: repeatIntervalBinding, in: 1...99) {
-                                Text(repeatRule.interval == 1 ? "Every \(repeatRule.unitName)" : "Every \(repeatRule.interval) \(repeatRule.unitNamePlural)")
-                            }
-                            if repeatRule.choice == .weekly {
-                                Text("Choose one or more days; keep at least one selected.")
-                                    .font(.footnote)
-                                    .foregroundStyle(JarvisTextTone.secondary.style)
-                                CalendarWeekdaySelector(selection: repeatWeekdaysBinding)
-                                if repeatRule.hasCustomWeekdayClauses && !repeatRule.weekdaysEdited {
-                                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                                        Text("The current Google weekday pattern is custom and will stay unchanged unless you replace it.")
-                                            .font(.footnote)
-                                            .foregroundStyle(JarvisTextTone.secondary.style)
-                                        JarvisLabelledButton(title: "Use selected days", isCompact: true) {
-                                            repeatRule.replaceCustomWeekdays()
-                                        }
-                                    }
-                                }
-                            }
-                            Picker("Ends", selection: repeatEndBinding) {
-                                Text("Never").tag(JarvisCalendarRecurrenceDraft.End.never)
-                                Text("On date").tag(JarvisCalendarRecurrenceDraft.End.onDate)
-                                Text("After occurrences").tag(JarvisCalendarRecurrenceDraft.End.afterCount)
-                                if repeatRule.end == .other { Text("Other end (preserved)").tag(JarvisCalendarRecurrenceDraft.End.other) }
-                            }
-                            if repeatRule.end == .onDate {
-                                DatePicker("Last date", selection: repeatUntilBinding, displayedComponents: .date)
-                                    .environment(\.calendar, repeatCalendar)
-                                    .environment(\.timeZone, repeatCalendar.timeZone)
-                            } else if repeatRule.end == .afterCount {
-                                Stepper(value: repeatCountBinding, in: 1...999) {
-                                    Text("\(repeatRule.count) occurrences")
-                                }
-                            }
-                        }
-                        if repeatRule.choice == .other {
-                            Text("This Google schedule will stay unchanged unless you choose a new repeat pattern.")
-                                .font(.footnote)
-                                .foregroundStyle(JarvisTextTone.secondary.style)
-                        }
-                    }
-                    .disabled(isSaving || isLoading || isLoadingSeries || !detailsReady)
-                }
-
-                if isLoading || isLoadingSeries {
-                    Section { JarvisProgressIndicator() }
-                }
-
-                if case nil = source {
-                    Section { Text("Calendar is unavailable. Reconnect before saving changes.").font(.footnote) }
-                }
-                if let error {
-                    Section {
-                        Text(error).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
-                        if retryLoadAvailable {
-                            JarvisLabelledButton(title: "Retry loading event", systemImage: "arrow.clockwise", isDisabled: isLoading || isLoadingSeries || isSaving) {
-                                Task {
-                                    await loadDetails()
-                                    if scope == .series { await loadSeries() }
-                                }
-                            }
-                        }
-                        if conflictNeedsReload {
-                            JarvisLabelledButton(title: "Reload latest version", systemImage: "arrow.clockwise", isDisabled: isSaving) {
-                                Task { await loadLatestAfterConflict() }
-                            }
-                        }
-                    }
-                }
-                if let conflict {
-                    Section("Google Calendar changed") {
-                        Text("Latest: \(conflict.title) · \(conflict.start.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.footnote)
-                        JarvisLabelledButton(title: "Use calendar version", identifier: "calendar.editor.useLatest") {
-                            useLatest(conflict)
-                        }
-                        JarvisLabelledButton(title: "Keep my changes", identifier: "calendar.editor.keepChanges") {
-                            keepMyChanges(using: conflict)
-                        }
-                    }
-                }
-                if !createsEvent, payloadLoaded, !active.hasVersion {
-                    Section {
-                        Text("Google Calendar did not return a current version for this event. Reload before editing or deleting.")
-                            .font(.footnote)
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                        JarvisLabelledButton(title: "Reload event", systemImage: "arrow.clockwise", isDisabled: isLoading || isLoadingSeries || isSaving) {
-                            Task {
-                                if scope == .series { seriesLoaded = false; await loadSeries() }
-                                else { await loadDetails() }
-                            }
-                        }
-                    }
-                }
-
-                if !createsEvent, payloadLoaded {
-                    Section {
-                        JarvisLabelledButton(
-                            title: deletesSeries ? "Delete entire series" : "Delete this event",
-                            systemImage: "trash",
-                            identifier: "calendar.editor.delete",
-                            isDisabled: !detailsReady || hasStaleVersion || isSaving,
-                            isDestructive: true
-                        ) { confirmsDelete = true }
-                    }
-                }
-            }
-            .navigationTitle(createsEvent ? "New event" : "Edit event")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    JarvisSheetCloseButton(title: "Cancel", isDisabled: isSaving) { dismiss() }
-                }.sharedBackgroundVisibility(.hidden)
-                ToolbarItem(placement: .confirmationAction) {
-                    JarvisSheetConfirmButton(title: "Save", isWorking: isSaving, isDisabled: !canSave) {
-                        Task { await save() }
-                    }
-                }.sharedBackgroundVisibility(.hidden)
-            }
-            .confirmationDialog(deletesSeries ? "Delete the entire series?" : "Delete this event?",
-                                isPresented: $confirmsDelete, titleVisibility: .visible) {
-                Button(deletesSeries ? "Delete series" : "Delete event", role: .destructive) {
-                    Task { await delete() }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(deletesSeries ? "Every event in this Google Calendar series will be removed." : "This calendar event will be removed.")
-            }
-        }
-        .interactiveDismissDisabled(isSaving)
-        .environment(\.calendar, calendar)
-        .environment(\.timeZone, calendar.timeZone)
-        .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-        .task(id: occurrence.id) {
-            if !occurrence.isNew { await loadDetails() }
-            if scope == .series { await loadSeries() }
-        }
+        if isNew && scope == .event { return true }
+        return active != baseline || (showsRepeat && repeatRule.wasEdited)
     }
 
-    private var payloadLoaded: Bool { scope == .series ? seriesLoaded : detailsLoaded }
-    private var detailsReady: Bool {
-        if scope == .series {
-            return seriesLoaded && !series.isNew && series.hasVersion && series.id == seriesId
-        }
-        return detailsLoaded && (createsEvent || occurrence.hasVersion)
-    }
-    private var deletesSeries: Bool { scope == .series || isMasterSeries }
-
-    private func binding(_ keyPath: WritableKeyPath<CalendarEventDraft, String>) -> Binding<String> {
-        Binding(get: { active[keyPath: keyPath] }, set: { value in
-            updateActive { $0[keyPath: keyPath] = value }
-        })
+    var canSave: Bool {
+        source != nil && phase == .ready && !readOnly && !isSaving && conflict == nil && !isLoadingSeries
+            && active.valid(calendar: repeatCalendar, repeatRule: showsRepeat ? repeatRule : nil)
+            && (isNew || active.hasVersion) && hasChanges
     }
 
-    private func dateBinding(_ keyPath: WritableKeyPath<CalendarEventDraft, Date>) -> Binding<Date> {
-        Binding(get: { active[keyPath: keyPath] }, set: { value in
-            updateActive { draft in
-                draft[keyPath: keyPath] = draft.allDay ? calendar.startOfDay(for: value) : value
-            }
-        })
-    }
+    /// An existing event whose latest version could not be read cannot be changed safely.
+    var needsReload: Bool { phase == .failed || (!isNew && phase == .ready && !active.hasVersion) }
 
-    private var allDayBinding: Binding<Bool> {
-        Binding(get: { active.allDay }, set: { enabled in
-            updateActive { draft in
-                guard draft.allDay != enabled else { return }
-                draft.allDay = enabled
-                if enabled {
-                    draft.start = calendar.startOfDay(for: draft.start)
-                    draft.end = calendar.startOfDay(for: draft.end)
-                    if draft.end <= draft.start {
-                        draft.end = calendar.date(byAdding: .day, value: 1, to: draft.start) ?? draft.start.addingTimeInterval(86400)
-                    }
-                } else if draft.end <= draft.start {
-                    draft.end = draft.start.addingTimeInterval(3600)
-                }
-            }
-        })
-    }
+    // MARK: Loading
 
-    private var repeatChoiceBinding: Binding<JarvisCalendarRecurrenceDraft.Choice> {
-        Binding(get: { repeatRule.choice }, set: { repeatRule.choose($0, anchor: active.start, calendar: repeatCalendar) })
-    }
-    private var repeatIntervalBinding: Binding<Int> {
-        Binding(get: { repeatRule.interval }, set: { repeatRule.setInterval($0) })
-    }
-    private var repeatEndBinding: Binding<JarvisCalendarRecurrenceDraft.End> {
-        Binding(get: { repeatRule.end }, set: { repeatRule.setEnd($0, anchor: active.start, calendar: repeatCalendar) })
-    }
-    private var repeatUntilBinding: Binding<Date> {
-        Binding(get: { repeatRule.until ?? active.start }, set: { repeatRule.setUntil($0, calendar: repeatCalendar) })
-    }
-    private var repeatCountBinding: Binding<Int> {
-        Binding(get: { repeatRule.count }, set: { repeatRule.setCount($0) })
-    }
-    private var repeatWeekdaysBinding: Binding<[Int]> {
-        Binding(get: { repeatRule.weekdays }, set: { repeatRule.setWeekdays($0) })
-    }
-
-    private func updateActive(_ change: (inout CalendarEventDraft) -> Void) {
-        if scope == .series { change(&series) } else { change(&occurrence) }
-    }
-
-    @MainActor private func loadDetails() async {
-        guard let source else { error = "Calendar is unavailable."; return }
-        isLoading = true
-        error = nil
-        defer { isLoading = false }
-        do {
-            let event = try await source.event(id: occurrence.id)
-            var updated = CalendarEventDraft(event)
-            updated.recurringEventId = event.recurringEventId ?? occurrence.recurringEventId
-            occurrence = updated
-            occurrenceBaseline = updated
-            if updated.recurringEventId == nil, let rules = event.recurrence {
-                repeatRule = JarvisCalendarRecurrenceDraft(rules: rules, anchor: event.start, calendar: repeatCalendar)
-            }
-            detailsLoaded = true
-            retryLoadAvailable = false
-            hasStaleVersion = false
-        } catch {
-            self.error = "Event details could not load. Retry before editing or deleting."
-            detailsLoaded = false
-            retryLoadAvailable = true
-        }
-    }
-
-    @MainActor private func loadSeries() async {
-        guard !seriesLoaded, !isLoadingSeries, let source, let seriesId else { return }
-        isLoadingSeries = true
-        error = nil
-        defer { isLoadingSeries = false }
-        do {
-            let master = try await source.event(id: seriesId)
-            guard master.id == seriesId else { throw JarvisTodayDataError.failed }
-            series = CalendarEventDraft(master)
-            seriesBaseline = series
-            repeatRule = JarvisCalendarRecurrenceDraft(rules: master.recurrence ?? [], anchor: master.start, calendar: repeatCalendar)
-            seriesLoaded = true
-            retryLoadAvailable = false
-            hasStaleVersion = false
-        } catch {
-            self.error = "The full series could not load. Retry before editing or deleting it."
-            seriesLoaded = false
-            retryLoadAvailable = true
-        }
-    }
-
-    @MainActor private func save() async {
-        guard canSave, let source else { return }
-        isSaving = true
-        defer { isSaving = false }
-        let recurrence: [String]?
-        if editsSeries {
-            recurrence = repeatRule.payload(
-                allDay: active.allDay, calendar: repeatCalendar,
-                convertingDateKind: baseline.map { $0.allDay != active.allDay } ?? false
-            )
-        } else {
-            recurrence = nil
-        }
-        do {
-            try await source.save(
-                id: active.id, title: active.title, start: active.start, end: active.end,
-                allDay: active.allDay, calendar: calendar, version: active.version,
-                location: active.location, description: active.description, recurrence: recurrence
-            )
-            dismiss()
-            await onSaved()
-        } catch JarvisCalendarSourceError.conflict {
-            await loadLatestAfterConflict()
-        } catch {
-            self.error = "The event could not be saved. Refresh the Calendar before trying again."
-            retryLoadAvailable = false
-        }
-    }
-
-    @MainActor private func delete() async {
-        guard !createsEvent, detailsReady, !hasStaleVersion, let version = active.version, !version.isEmpty, let source else { return }
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            try await source.delete(id: active.id, version: version)
-            dismiss()
-            await onSaved()
-        } catch JarvisCalendarSourceError.conflict {
-            await loadLatestAfterConflict()
-        } catch {
-            self.error = "The event could not be deleted. Refresh the Calendar before trying again."
-            retryLoadAvailable = false
-        }
-    }
-
-    @MainActor private func loadLatestAfterConflict() async {
-        hasStaleVersion = true
-        conflictNeedsReload = true
+    func load() async {
+        guard !occurrence.isNew else { return }
         guard let source else {
-            error = "Calendar is unavailable. Your draft is still here."
+            phase = .failed
+            failure = "Calendar is unavailable."
             return
         }
+        phase = .loading
         do {
-            let latest = try await source.event(id: active.id)
-            conflict = CalendarEventDraft(latest)
-            error = nil
-            retryLoadAvailable = false
-            conflictNeedsReload = false
-        } catch {
-            self.error = "Google Calendar changed, but its latest version could not load. Your draft is still here."
-            retryLoadAvailable = false
-        }
-    }
-
-    private func useLatest(_ latest: CalendarEventDraft) {
-        if scope == .series {
-            series = latest
-            seriesBaseline = latest
-            repeatRule = JarvisCalendarRecurrenceDraft(rules: latest.recurrence ?? [], anchor: latest.start, calendar: repeatCalendar)
-        } else {
+            let event = try await source.event(id: occurrence.id, calendarId: occurrence.calendarId)
+            var latest = CalendarEventDraft(event)
+            latest.recurringEventId = event.recurringEventId ?? occurrence.recurringEventId
+            if latest.calendarId == nil { latest.calendarId = occurrence.calendarId }
             occurrence = latest
-            occurrenceBaseline = latest
-            if editsSeries {
-                repeatRule = JarvisCalendarRecurrenceDraft(rules: latest.recurrence ?? [], anchor: latest.start, calendar: repeatCalendar)
+            occurrenceBase = latest
+            if latest.recurringEventId == nil {
+                repeatRule = JarvisCalendarRecurrenceDraft(rules: event.recurrence ?? [], anchor: event.start,
+                                                           calendar: repeatCalendar)
             }
+            failure = nil
+            phase = .ready
+        } catch {
+            failure = "The event could not load."
+            phase = .failed
         }
-        conflict = nil
-        conflictNeedsReload = false
-        hasStaleVersion = false
-        error = nil
     }
 
-    private func keepMyChanges(using latest: CalendarEventDraft) {
-        guard let baseline else { useLatest(latest); return }
-        let previousCalendar = repeatCalendar
-        let previousUntil = repeatRule.until
-        let preserveEditedEndDate = repeatRule.endEdited
-        let edited = active
-        var current = latest
-        if edited.title != baseline.title { current.title = edited.title }
-        if edited.location != baseline.location { current.location = edited.location }
-        if edited.description != baseline.description { current.description = edited.description }
-        if edited.start != baseline.start || edited.end != baseline.end || edited.allDay != baseline.allDay {
-            current.start = edited.start
-            current.end = edited.end
-            current.allDay = edited.allDay
+    func choose(_ next: JarvisCalendarApplyScope) {
+        guard next != scope else { return }
+        scope = next
+        if next != .event { Task { await loadSeries() } }
+    }
+
+    private func loadSeries() async {
+        guard !seriesLoaded, !isLoadingSeries, let source, let seriesId = occurrence.recurringEventId else { return }
+        isLoadingSeries = true
+        defer { isLoadingSeries = false }
+        do {
+            let master = try await source.event(id: seriesId, calendarId: occurrence.calendarId)
+            var draft = CalendarEventDraft(master)
+            if draft.calendarId == nil { draft.calendarId = occurrence.calendarId }
+            series = draft
+            seriesBase = draft
+            repeatRule = JarvisCalendarRecurrenceDraft(rules: master.recurrence ?? [], anchor: master.start,
+                                                       calendar: repeatCalendar)
+            seriesLoaded = true
+            failure = nil
+        } catch {
+            failure = "The whole series could not load."
+            scope = .event
         }
-        if scope == .series {
-            series = current
-            seriesBaseline = latest
+    }
+
+    // MARK: Editing
+
+    func update(_ change: (inout CalendarEventDraft) -> Void) {
+        guard !readOnly else { return }
+        if scope == .event { change(&occurrence) } else { change(&series) }
+        touch()
+    }
+
+    func updateRepeat(_ change: (inout JarvisCalendarRecurrenceDraft, Date, Calendar) -> Void) {
+        guard !readOnly else { return }
+        change(&repeatRule, active.start, repeatCalendar)
+        touch()
+    }
+
+    func setAllDay(_ enabled: Bool) {
+        update { draft in
+            guard draft.allDay != enabled else { return }
+            draft.allDay = enabled
+            if enabled {
+                draft.start = calendar.startOfDay(for: draft.start)
+                draft.end = calendar.startOfDay(for: draft.end)
+                if draft.end <= draft.start {
+                    draft.end = calendar.date(byAdding: .day, value: 1, to: draft.start) ?? draft.start.addingTimeInterval(86_400)
+                }
+            } else if draft.end <= draft.start {
+                draft.end = draft.start.addingTimeInterval(TimeInterval(JarvisCalendarMetrics.defaultEventMinutes * 60))
+            }
+        }
+    }
+
+    /// Changing the start keeps the length of the event.
+    func setStart(_ value: Date) {
+        update { draft in
+            let length = draft.end.timeIntervalSince(draft.start)
+            let next = draft.allDay ? calendar.startOfDay(for: value) : value
+            draft.start = next
+            draft.end = next.addingTimeInterval(max(length, draft.allDay ? 86_400 : 60))
+        }
+    }
+
+    func setEnd(_ value: Date) {
+        update { $0.end = $0.allDay ? calendar.startOfDay(for: value) : value }
+    }
+
+    private func touch() {
+        failure = nil
+        refusal = nil
+        guard scope != .following else { return }
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            await self?.save()
+        }
+    }
+
+    // MARK: Saving
+
+    /// Flushes what is pending. False means the editor should stay open because the change could not be saved.
+    func finish() async -> Bool {
+        saveTask?.cancel()
+        if isDeleted || readOnly { return true }
+        if isNew, occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        if !hasChanges { return true }
+        if conflict != nil || phase != .ready { return false }
+        return await save()
+    }
+
+    @discardableResult
+    func save() async -> Bool {
+        guard canSave, let source else { return !hasChanges }
+        isSaving = true
+        failure = nil
+        refusal = nil
+        defer { isSaving = false }
+        let draft = active
+        let base = baseline
+        let sentRule = repeatRule
+        let usesRule = showsRepeat
+        let recurrence = usesRule
+            ? repeatRule.payload(allDay: draft.allDay, calendar: repeatCalendar,
+                                 convertingDateKind: base.map { $0.allDay != draft.allDay } ?? false)
+            : nil
+        let link: JarvisCalendarNoteLink = base?.noteId != nil && draft.noteId == nil ? .remove : .unchanged
+        do {
+            try await source.save(
+                id: draft.id, title: draft.title, start: draft.start, end: draft.end, allDay: draft.allDay,
+                calendar: calendar, version: draft.isNew ? nil : draft.version, location: draft.location,
+                description: draft.description, recurrence: recurrence, calendarId: draft.calendarId,
+                reminders: draft.reminders, transparency: draft.busy ? "busy" : "free", noteLink: link,
+                following: scope == .following
+            )
+            if scope == .following {
+                await onSaved()
+                return true
+            }
+            await adopt(sent: draft, rule: sentRule, usesRule: usesRule, source: source)
+            await onSaved()
+            if active != baseline { touch() }
+            return true
+        } catch JarvisCalendarSourceError.conflict {
+            await loadLatestAfterConflict()
+        } catch JarvisCalendarSourceError.refused(let reason) {
+            refusal = reason
+        } catch JarvisCalendarSourceError.readOnly {
+            failure = "This calendar is read only."
+        } catch {
+            failure = "Could not save. Kept on this phone."
+        }
+        return false
+    }
+
+    /// After a save the event is read again for its new version, so the next change does not conflict with itself.
+    private func adopt(sent: CalendarEventDraft, rule: JarvisCalendarRecurrenceDraft, usesRule: Bool,
+                       source: JarvisBackendCalendarSource) async {
+        var saved = sent
+        saved.isNew = false
+        if let latest = try? await source.event(id: sent.id, calendarId: sent.calendarId) {
+            saved.version = latest.etag
+            if usesRule, repeatRule == rule {
+                repeatRule = JarvisCalendarRecurrenceDraft(rules: latest.recurrence ?? [], anchor: latest.start,
+                                                           calendar: repeatCalendar)
+            }
+        }
+        if scope == .event {
+            occurrenceBase = saved
+            occurrence.version = saved.version
+            occurrence.isNew = false
         } else {
-            occurrence = current
-            occurrenceBaseline = latest
+            seriesBase = saved
+            series.version = saved.version
+            series.isNew = false
         }
-        if editsSeries {
-            let latestCalendar = repeatCalendar
-            repeatRule.rebase(rules: latest.recurrence ?? [], anchor: latest.start, calendar: latestCalendar)
-            if preserveEditedEndDate, repeatRule.end == .onDate, let previousUntil {
-                let date = previousCalendar.dateComponents([.year, .month, .day], from: previousUntil)
-                if let rebasedUntil = latestCalendar.date(from: date) {
-                    repeatRule.setUntil(rebasedUntil, calendar: latestCalendar)
-                }
-            }
+    }
+
+    // MARK: Conflict
+
+    private func loadLatestAfterConflict() async {
+        guard let source else { return }
+        do {
+            let latest = try await source.event(id: active.id, calendarId: active.calendarId)
+            conflict = CalendarEventDraft(latest)
+        } catch {
+            failure = "The event changed in the calendar and its latest version could not load."
+        }
+    }
+
+    func useLatest() {
+        guard let latest = conflict else { return }
+        if scope == .event {
+            occurrence = latest
+            occurrenceBase = latest
+        } else {
+            series = latest
+            seriesBase = latest
+        }
+        repeatRule = JarvisCalendarRecurrenceDraft(rules: latest.recurrence ?? [], anchor: latest.start,
+                                                   calendar: repeatCalendar)
+        conflict = nil
+    }
+
+    func keepMyChanges() {
+        guard let latest = conflict, let base = baseline else { useLatest(); return }
+        let mine = active
+        var merged = latest
+        if mine.title != base.title { merged.title = mine.title }
+        if mine.location != base.location { merged.location = mine.location }
+        if mine.description != base.description { merged.description = mine.description }
+        if mine.start != base.start || mine.end != base.end || mine.allDay != base.allDay {
+            merged.start = mine.start
+            merged.end = mine.end
+            merged.allDay = mine.allDay
+        }
+        if mine.busy != base.busy { merged.busy = mine.busy }
+        if mine.reminders != base.reminders { merged.reminders = mine.reminders }
+        if scope == .event {
+            occurrence = merged
+            occurrenceBase = latest
+        } else {
+            series = merged
+            seriesBase = latest
+        }
+        if showsRepeat {
+            repeatRule.rebase(rules: latest.recurrence ?? [], anchor: latest.start, calendar: repeatCalendar)
         }
         conflict = nil
-        conflictNeedsReload = false
-        hasStaleVersion = false
-        error = nil
-    }
-}
-
-private struct CalendarWeekdaySelector: View {
-    private struct Day: Identifiable {
-        let weekday: Int
-        let shortName: String
-        let fullName: String
-        var id: Int { weekday }
+        touch()
     }
 
-    @Binding var selection: [Int]
-    private static let days = [
-        Day(weekday: 2, shortName: "Mo", fullName: "Monday"),
-        Day(weekday: 3, shortName: "Tu", fullName: "Tuesday"),
-        Day(weekday: 4, shortName: "We", fullName: "Wednesday"),
-        Day(weekday: 5, shortName: "Th", fullName: "Thursday"),
-        Day(weekday: 6, shortName: "Fr", fullName: "Friday"),
-        Day(weekday: 7, shortName: "Sa", fullName: "Saturday"),
-        Day(weekday: 1, shortName: "Su", fullName: "Sunday"),
-    ]
+    // MARK: Delete
 
-    var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-            ForEach(Self.days) { day in
-                JarvisLabelledButton(
-                    title: day.shortName,
-                    identifier: "calendar.editor.weekday.\(day.weekday)",
-                    isSelected: selection.contains(day.weekday),
-                    isCompact: true
-                ) {
-                    if selection.contains(day.weekday) {
-                        guard selection.count > 1 else { return }
-                        selection.removeAll { $0 == day.weekday }
-                    } else {
-                        selection.append(day.weekday)
-                    }
+    /// Deletes what the scope names. Only a single event that does not repeat can be brought back.
+    func delete() async {
+        saveTask?.cancel()
+        guard !isNew, !readOnly, let source, let version = active.version, !version.isEmpty else { return }
+        isSaving = true
+        defer { isSaving = false }
+        let draft = active
+        let wasRepeating = isRepeating
+        do {
+            try await source.delete(id: draft.id, version: version, calendarId: draft.calendarId,
+                                    following: scope == .following)
+            isDeleted = true
+            var undo: (() async -> Void)?
+            if !wasRepeating {
+                let calendar = self.calendar
+                undo = {
+                    var back = draft
+                    back.id = CalendarEventDraft.newIdentifier()
+                    try? await source.save(
+                        id: back.id, title: back.title, start: back.start, end: back.end, allDay: back.allDay,
+                        calendar: calendar, version: nil, location: back.location, description: back.description,
+                        recurrence: draft.recurrence, calendarId: back.calendarId, reminders: back.reminders,
+                        transparency: back.busy ? "busy" : "free",
+                        noteLink: back.noteId.map { JarvisCalendarNoteLink.set($0) } ?? .unchanged
+                    )
                 }
-                .frame(maxWidth: .infinity)
-                .accessibilityLabel(day.fullName)
             }
+            await onDeleted(undo)
+        } catch JarvisCalendarSourceError.conflict {
+            await loadLatestAfterConflict()
+        } catch JarvisCalendarSourceError.refused(let reason) {
+            refusal = reason
+        } catch JarvisCalendarSourceError.readOnly {
+            failure = "This calendar is read only."
+        } catch {
+            failure = "Could not delete the event."
         }
-        .accessibilityElement(children: .contain)
     }
 }
