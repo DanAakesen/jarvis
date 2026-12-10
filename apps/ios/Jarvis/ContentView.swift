@@ -314,6 +314,8 @@ struct ContentView: View {
                 .background { JarvisScreenBackground() }
                 .accessibilityElement(children: .contain)
                 .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented)
+                .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
+                    || workspaceSheet.wrappedValue != nil)
 
                 // Home and Chat show the minimised call in their composer's place; other pages above the navigation.
                 if ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized {
@@ -326,6 +328,15 @@ struct ContentView: View {
                     .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
                         + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
                     .accessibilityHidden(navigation.isSidebarOpen)
+                }
+                // A call that stopped while minimised leaves its notice in the bar's place.
+                if ![.chat, .today, .voice].contains(navigation.currentDestination) && voiceModel.stoppedWhileMinimized {
+                    VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
+                        .jarvisPadding(.horizontal, .large)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
+                            + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
+                        .accessibilityHidden(navigation.isSidebarOpen)
                 }
 
                 if shell.isSearchPresented {

@@ -302,9 +302,12 @@ struct JarvisComposerLights: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.jarvisComposerCovered) private var isCovered
     @State private var isVisible = false
     @State private var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var restCheck = 0
+    /// The calm idle lap needs no more than 30 frames a second; typing, work and the send burst run at full rate.
+    private static let idleFrameInterval = 1.0 / 30
 
     /// One light is six stacked dashes, long and faint to short and solid, so it fades out along the edge.
     private static let dashes: [(length: Double, opacity: Double)] = [
@@ -319,7 +322,9 @@ struct JarvisComposerLights: View {
         let isStill = reduceMotion || !isAnimated || theme.motion.scale <= 0
         let idleStill = mode == .idle && isLowPower
         let atRest = mode == .caret && jarvisLightsNow > driver.awakeUntil
-        let runs = !isStill && !idleStill && !atRest && isVisible && scenePhase == .active
+        // A sheet or the app's own overlays (sidebar, search) cover the composer without an onDisappear.
+        let runs = !isStill && !idleStill && !atRest && isVisible && !isCovered && scenePhase == .active
+        let calmIdle = mode == .idle && jarvisLightsNow > driver.awakeUntil
         let _ = configure(isStill: isStill)
         GeometryReader { proxy in
             let _ = driver.layout(size: proxy.size, radius: theme.radius.card, originX: proxy.frame(in: .global).minX)
@@ -328,7 +333,7 @@ struct JarvisComposerLights: View {
                 Canvas { context, size in draw(frame.0, ripples: frame.1, time: 0, in: &context, size: size) }
                     .padding(-Self.glowRoom)
             } else {
-                TimelineView(.animation(minimumInterval: nil, paused: !runs)) { timeline in
+                TimelineView(.animation(minimumInterval: calmIdle ? Self.idleFrameInterval : nil, paused: !runs)) { timeline in
                     let time = timeline.date.timeIntervalSinceReferenceDate
                     let lights = runs ? driver.frame(at: time, mode: mode)
                         : (isStill || idleStill) ? driver.still(mode: mode) : driver.hold()
@@ -455,6 +460,7 @@ extension View {
 private struct JarvisComposerSendsKey: EnvironmentKey { static let defaultValue = 0 }
 private struct JarvisComposerFocusKey: EnvironmentKey { static let defaultValue = false }
 private struct JarvisComposerAnimatedKey: EnvironmentKey { static let defaultValue = true }
+private struct JarvisComposerCoveredKey: EnvironmentKey { static let defaultValue = false }
 
 extension EnvironmentValues {
     /// Set by the composer for its trailing button: how many sends (each pulses the ring), whether the field has
@@ -470,6 +476,19 @@ extension EnvironmentValues {
     var jarvisComposerAnimated: Bool {
         get { self[JarvisComposerAnimatedKey.self] }
         set { self[JarvisComposerAnimatedKey.self] = newValue }
+    }
+    /// True while something covers the composer and SwiftUI sends no onDisappear: a sheet or full-screen cover over
+    /// its screen, the sidebar or the search overlay. The border lights and the Voice bars stop their frame loops.
+    var jarvisComposerCovered: Bool {
+        get { self[JarvisComposerCoveredKey.self] }
+        set { self[JarvisComposerCoveredKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// Marks the composer below as covered when `covered`, keeping a cover set further up the hierarchy.
+    func jarvisComposerCovered(_ covered: Bool) -> some View {
+        transformEnvironment(\.jarvisComposerCovered) { $0 = $0 || covered }
     }
 }
 
@@ -494,6 +513,7 @@ struct JarvisComposerTrailingButton: View {
     @Environment(\.jarvisComposerSends) private var sends
     @Environment(\.jarvisComposerFocused) private var isFocused
     @Environment(\.jarvisComposerAnimated) private var isAnimated
+    @Environment(\.jarvisComposerCovered) private var isCovered
     @State private var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var isVisible = false
 
@@ -557,7 +577,7 @@ struct JarvisComposerTrailingButton: View {
 
     private func icons(moves: Bool) -> some View {
         let palette = design.palette
-        let breathes = slot == .voice && moves && !isLowPower && isVisible && scenePhase == .active
+        let breathes = slot == .voice && moves && !isLowPower && isVisible && !isCovered && scenePhase == .active
         return ZStack {
             cell(.voice) {
                 Image(systemName: "waveform")

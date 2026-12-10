@@ -250,6 +250,8 @@ struct JarvisChatScreen: View {
             ) { EmptyView() }
         }
         .jarvisAmbientBackground(transparentNavigationBar: true)
+        .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
+            || fileImporterPresented || photosPickerPresented)
         .onAppear {
             model.warmPiIfNeeded()
         }
@@ -680,6 +682,7 @@ struct JarvisChatScreen: View {
                     voice: voiceModel,
                     announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
                     onRestoreVoice: { onNavigate(.voice) },
+                    sends: sendRevision,
                     onSubmit: sendMessage,
                     header: { composerAttachments },
                     leading: { plusMenu },
@@ -767,31 +770,30 @@ struct JarvisChatScreen: View {
         }
     }
 
-    /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers.
-    @ViewBuilder
+    /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
+    /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
     private var trailingButton: some View {
-        if model.isSending && !model.canSend {
-            JarvisComposerTrailingButton(
-                slot: .stop,
-                title: model.isCancelling ? "Cancelling turn" : "Stop response",
-                identifier: "chat.stop",
-                hint: model.fixtureMode ? "Cancellation is disabled with fixture data." : "",
-                isDisabled: model.fixtureMode || model.isCancelling || !model.canCancel,
-                isBusy: model.isCancelling,
-                action: { Task { await model.cancel() } }
-            )
-        } else {
-            JarvisComposerTrailingButton(
-                slot: model.canSend ? .send : .voice,
-                title: copy(model.canSend ? .sendMessage : .voiceMode),
-                identifier: model.canSend ? "chat.send" : "chat.mode",
-                hint: model.canSend ? sendHint : "",
-                action: {
+        let stops = model.isSending && !model.canSend
+        let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
+        return JarvisComposerTrailingButton(
+            slot: slot,
+            title: stops ? (model.isCancelling ? "Cancelling turn" : "Stop response")
+                : copy(model.canSend ? .sendMessage : .voiceMode),
+            identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
+            hint: stops ? (model.fixtureMode ? "Cancellation is disabled with fixture data." : "")
+                : (model.canSend ? sendHint : ""),
+            isDisabled: stops && (model.fixtureMode || model.isCancelling || !model.canCancel),
+            isBusy: stops && model.isCancelling,
+            action: {
+                // Read the state at the tap, as the two buttons did before.
+                if model.isSending && !model.canSend {
+                    Task { await model.cancel() }
+                } else {
                     dictation.stop()
                     if model.canSend { sendMessage() } else { onNavigate(.voice) }
                 }
-            )
-        }
+            }
+        )
     }
 
     private var plusMenu: some View {

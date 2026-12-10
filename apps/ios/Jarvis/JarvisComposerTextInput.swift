@@ -109,6 +109,13 @@ struct JarvisComposerTextInput: UIViewRepresentable {
                 view.selectedRange = NSRange(location: start, length: min(selection.length, length - start))
             }
             view.refreshPlaceholderAndSize()
+            // The selection callbacks above were muted, so the lights still point at the old
+            // caret: a send, dictation or a restored draft reports the new one exactly once,
+            // after layout and outside the SwiftUI view update.
+            Task { @MainActor [weak self, weak view] in
+                guard let self, let view, !self.isDetached else { return }
+                self.reportCaret(in: view, typed: false)
+            }
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {

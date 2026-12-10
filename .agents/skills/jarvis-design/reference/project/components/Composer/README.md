@@ -52,7 +52,9 @@ The Working wrench in the tool line is not a live icon and stays as it is. With 
 
 ## During a voice call
 
-A minimised voice call replaces the composer: the voice bar stands where the composer was, and the composer comes back when the call ends. There is no typing during a call. See `ScreenPhoneChatExtras`.
+A minimised voice call replaces the composer: the voice bar stands where the composer was, and the composer comes back when the call ends. There is no typing during a call. A call that ends or fails by itself while minimised brings the composer back with a "Voice stopped" notice above it. See `ScreenPhoneChatExtras`.
+
+The lights' frame loop stops while the composer is covered (a sheet, the sidebar, search), and the calm idle lap runs at no more than 30 frames a second; typing, work and the send burst run at full rate. Only a real send gives the send burst: handing the draft to Chat from Home's plus menu does not.
 
 ## Per platform
 

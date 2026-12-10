@@ -75,6 +75,8 @@ struct JarvisTodayScreen: View {
     @State private var dictationFailed = false
     @State private var flyingText: String?
     @State private var flightRisen = false
+    /// Counts sends from Home, for the composer's send moment.
+    @State private var sendCount = 0
     @State private var successConfirmation: JarvisSuccessConfirmation?
     @State private var pendingTaskIDs = Set<String>()
     @State private var taskCompletionFailed = false
@@ -176,6 +178,7 @@ struct JarvisTodayScreen: View {
                 await model.refresh()
             }
         }
+        .jarvisComposerCovered(sheet != nil)
         .sheet(item: $sheet) { presented in
             sheetContent(presented)
         }
@@ -561,6 +564,7 @@ struct JarvisTodayScreen: View {
         guard canSend else { return }
         dictation.stop()
         let text = composerDraft.consume()
+        sendCount += 1
         composerFocused = false
         guard !reduceMotion else {
             onChat(JarvisChatHandoff(text: text))
@@ -648,6 +652,7 @@ struct JarvisTodayScreen: View {
                 voice: voiceModel,
                 announcesVoiceStatus: sheet == nil,
                 onRestoreVoice: onRestoreVoice,
+                sends: sendCount,
                 onSubmit: sendDraft,
                 header: { EmptyView() },
                 leading: {

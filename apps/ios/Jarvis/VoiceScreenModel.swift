@@ -11,7 +11,17 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     static let shared = VoiceScreenModel()
 
     // StateObject owns the lifetime; views observe individual fields, not objectWillChange.
-    private(set) var voiceState: VoiceSessionState = .idle
+    private(set) var voiceState: VoiceSessionState = .idle {
+        didSet {
+            // A minimised call that ends or fails by itself gives the composer back at once, and says so.
+            guard isMinimized, !isSessionActive else { return }
+            isMinimized = false
+            stoppedWhileMinimized = true
+        }
+    }
+    /// The call ended or failed while minimised, not by the owner's End: Home and Chat show a notice above the
+    /// composer until the owner opens voice or starts a new call.
+    private(set) var stoppedWhileMinimized = false
     private(set) var connectionPresentationState: VoiceConnectionPresentationState = .connected
     private(set) var microphoneDenied = false
     private(set) var signInRequired = false
@@ -296,6 +306,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         VoiceLiveActivityActions.session = self
         sessionStartedAt = Date()
         errorMessage = nil
+        stoppedWhileMinimized = false
         visualInputUnavailable = false
         microphoneDenied = false
         signInRequired = false
@@ -511,6 +522,19 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     func restore() {
         isMinimized = false
+        stoppedWhileMinimized = false
+    }
+
+    /// The owner saw the notice of a call that stopped while minimised.
+    func acknowledgeStop() {
+        stoppedWhileMinimized = false
+    }
+
+    /// The notice for a call that stopped while minimised: why, when known.
+    var stoppedNotice: String {
+        let stopped = JarvisVoiceLocalization.string(.voiceStopped)
+        guard voiceState == .failed, let errorMessage, !errorMessage.isEmpty else { return stopped }
+        return "\(stopped). \(errorMessage)"
     }
 
     func consumeReturnToChatRequest() -> Bool {
@@ -540,6 +564,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isStarting = false
         let endingClient = sessionClient
         isMinimized = false
+        stoppedWhileMinimized = false
         sessionStartedAt = nil
         screenShareBridge.requestStop()
         stopScreenShareMonitoring()

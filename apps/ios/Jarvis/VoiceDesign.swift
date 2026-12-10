@@ -58,7 +58,18 @@ enum VoiceDesign {
     static let endGap: CGFloat = 7
 
     // Minimised call bar (`.jv-pq-vbar`): it takes the composer's place on Home and Chat
+    /// The bar's least height; larger text makes it taller instead of clipping it.
     static let miniHeight: CGFloat = 50
+    static let miniPaddingVertical: CGFloat = 3
+    /// Mute and End draw 36 pt but answer touches in a 44 pt cell; their cells overlap the gap between them.
+    static let miniHitTarget: CGFloat = 44
+    static let miniControlGap: CGFloat = 0
+    /// The cells reach 4 pt past the drawn buttons on each side, so the bar keeps its drawn spacing.
+    static let miniHitOverhang: CGFloat = (miniButton - miniHitTarget) / 2
+    static let miniCameraGap: CGFloat = 4
+    static let miniCameraIcon: CGFloat = 12
+    static let miniNoteGap: CGFloat = 7
+    static let miniNoteDivider: CGFloat = 11
     static let miniRadius: CGFloat = 16
     static let miniPaddingLeading: CGFloat = 8
     static let miniPaddingTrailing: CGFloat = 7

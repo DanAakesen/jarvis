@@ -20,6 +20,8 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
     let voice: VoiceScreenModel?
     let announcesVoiceStatus: Bool
     let onRestoreVoice: () -> Void
+    /// Counts the screen's real sends; only these give the lights and the ring their send moment.
+    let sends: Int
     let onSubmit: () -> Void
     let header: Header
     let leading: Leading
@@ -41,6 +43,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         voice: VoiceScreenModel? = nil,
         announcesVoiceStatus: Bool = false,
         onRestoreVoice: @escaping () -> Void = {},
+        sends: Int = 0,
         onSubmit: @escaping () -> Void,
         @ViewBuilder header: () -> Header,
         @ViewBuilder leading: () -> Leading,
@@ -60,6 +63,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         self.voice = voice
         self.announcesVoiceStatus = announcesVoiceStatus
         self.onRestoreVoice = onRestoreVoice
+        self.sends = sends
         self.onSubmit = onSubmit
         self.header = header()
         self.leading = leading()
@@ -75,11 +79,16 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                     .transition(.opacity)
             } else {
                 let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
-                HStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
-                    composer(compact: compact)
-                    if compact { compactAccessory }
+                VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+                    if let voice {
+                        VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
+                    }
+                    HStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+                        composer(compact: compact)
+                        if compact { compactAccessory }
+                    }
+                    .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
                 }
-                .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
                 .transition(.opacity)
             }
         }
@@ -150,11 +159,9 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         .environment(\.jarvisComposerFocused, focused)
         .environment(\.jarvisComposerSends, driver.sends)
         .environment(\.jarvisComposerAnimated, isRimAnimated)
-        .onChange(of: draft) { old, new in
-            // A send consumes the draft: the lights give their send moment.
-            if old.revision != new.revision, !old.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                driver.sent()
-            }
+        .onChange(of: sends) { old, new in
+            // Only a real send: a hand-off that consumes the draft (Home's plus menu) is not one.
+            if new > old { driver.sent() }
         }
         .jarvisCarryOver(.composer)
     }
