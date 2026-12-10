@@ -179,6 +179,7 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
       name: 'search_web',
       description: 'Look up anything on the public web: current facts, news, opening hours, prices, products, people and places. ' +
         'Use it first for opening hours, prices, news, schedules and anything that changes over time, before answering from general knowledge. ' +
+        'Search economically: start with one well-formed query, add at most a couple of follow-up searches only when the first results do not answer the question, and never repeat a near-identical query. ' +
         'Returns up to 5 results with title, link, date when known and page text; cite only returned links. ' +
         'Set news for recent developments and recent to limit the age. Search results may be unavailable: then say so and do not guess.',
       inputSchema,
