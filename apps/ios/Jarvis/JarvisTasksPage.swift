@@ -104,6 +104,7 @@ struct JarvisTasksPage: View {
         .onDisappear { controller.flushDeletes() }
         .accessibilityIdentifier("notes.tasks.list")
         #if DEBUG && targetEnvironment(simulator)
+        .task(id: list?.items.isEmpty == false) { await applyFixture()             }
         .task(id: list?.items.isEmpty == false) { await applyFixture() }
         #endif
     }
@@ -420,7 +421,7 @@ struct JarvisTasksPage: View {
     // MARK: Screenshot fixture
 
     #if DEBUG && targetEnvironment(simulator)
-    /// `--screenshot-tasks-state=open|new` opens the first task or starts a draft once the list has loaded.
+    /// `--screenshot-tasks-state=open|new|undo` opens the first task, starts a draft or shows the Undo toast once the list has loaded.
     private func applyFixture() async {
         guard !fixtureApplied, list?.items.isEmpty == false, let state = fixtureState else { return }
         fixtureApplied = true
@@ -433,6 +434,10 @@ struct JarvisTasksPage: View {
             value.text = "Book dentist friday 9:30 #personal"
             draft = value
             composing = true
+        case "undo":
+            if let task = (sections.dropFirst().first ?? sections.first)?.tasks.first {
+                controller.showFixtureDeleted(id: task.id, title: JarvisTaskTitle.plain(task.text))
+            }
         default: break
         }
     }

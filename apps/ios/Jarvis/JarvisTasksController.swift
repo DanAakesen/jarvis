@@ -192,6 +192,14 @@ final class JarvisTasksController: ObservableObject {
         toastTimer?.cancel()
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    /// Screenshot fixture: the Undo toast of a deleted task, held in place instead of timing out.
+    func showFixtureDeleted(id: String, title: String) {
+        hidden.insert(id)
+        toast = Toast(text: "“\(title)” deleted", canUndo: true)
+    }
+    #endif
+
     private func describe(_ error: Error, fallback: String, copy: JarvisNotesCopy) -> String {
         if let issue = error as? JarvisNotesClientError {
             switch issue {

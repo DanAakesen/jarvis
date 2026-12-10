@@ -147,7 +147,7 @@ jobs:
           for mode in dark light; do
             xcrun simctl ui "$PHONE_ID" appearance "$mode"
             run --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board --screenshot-notes-state=tasks; sleep 12
-            for state in list open new loading empty offline failed; do
+            for state in list open new undo loading empty offline failed; do
               ARG=(); if [[ "$state" != list ]]; then ARG=(--screenshot-tasks-state="$state"); fi
               run --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board --screenshot-notes-state=tasks ${ARG[@]+"${ARG[@]}"}; sleep 8; shot "tasks-$state-$mode"
             done
