@@ -359,7 +359,7 @@ Workout entry shape:
 }
 ```
 
-- `GET /health/workouts?days=7|14|30&limit=1..100&muscleGroup=<group>` — returns `200 { "items": TrainingWorkoutEntry[] }` newest first (default `limit` 50). `muscleGroup` filters by stored muscle groups and matches legacy rows via the mapping above.
+- `GET /health/workouts?days=7|14|30|90|182|365&limit=1..500&muscleGroup=<group>` — returns `200 { "items": TrainingWorkoutEntry[], "hasMore": boolean }` newest first (default `limit` 50; omitting `days` reads across all time). `hasMore` is `true` when more matching rows exist than returned and `false` otherwise; older clients can ignore it. `muscleGroup` filters by stored muscle groups and matches legacy rows via the mapping above across any supported window.
 - `POST /health/workouts` (max 2 KB) — body `{ "idempotencyKey": "<uuid>", "muscleGroups"?: WorkoutMuscleGroup[], "sessionType"?: WorkoutSessionType, "title"?: string | null, "startedAt"?: "<ISO-8601>", "durationMinutes"?: 1..1440 | null, "note"?: string | null }`. Requires `muscleGroups` or legacy `sessionType`; `title` (1–80 chars) is allowed only when `sessionType` is `"other"`; `note` is one line up to 500 chars. Returns `201 { "entry", "replayed": false }` on creation or `200 { "entry", "replayed": true }` on matching `idempotencyKey`.
 - `PATCH /health/workouts/:id` (max 2 KB) — body with one or more of `muscleGroups`, `sessionType`, `title`, `durationMinutes`, `note`. Returns `200 { "entry" }` or `404`.
 - `DELETE /health/workouts/:id` — soft-deletes the workout and returns `200 { "entry" }` or `404`.
