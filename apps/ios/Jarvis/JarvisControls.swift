@@ -558,7 +558,7 @@ struct JarvisComposerTrailingButton: View {
                     .symbolEffect(.variableColor.iterative.reversing, options: .repeating.speed(0.4), isActive: breathes)
             }
             cell(.send) {
-                Image(systemName: "arrow.up").font(JarvisFont.font(size: 15, weight: .bold))
+                Image(systemName: "arrow.up").font(JarvisFont.font(size: 15, weight: .semibold))
             }
             cell(.stop) {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(palette.ink)
