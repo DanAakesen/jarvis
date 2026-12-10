@@ -20,7 +20,7 @@ export interface HealthCompositionOptions {
   readonly pool: sql.ConnectionPool | undefined;
   /** The configured owner; every Health accessor also re-resolves the caller per request and fails closed. */
   readonly ownerObjectId: string;
-  /** The vault client for Gym log copies and iPhone notes. Without it SQL saves still succeed with the copy pending. */
+  /** Read-only vault access for reading legacy iPhone Gym log notes and running the one-time import. Never writes. */
   readonly gymVault?: HealthGymVault;
   readonly healthTextModel?: ApprovalModelPort;
 }
