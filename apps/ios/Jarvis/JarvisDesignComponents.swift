@@ -1474,7 +1474,7 @@ struct JarvisOpsOpenCard<Content: View>: View {
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: theme.radius.medium, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
