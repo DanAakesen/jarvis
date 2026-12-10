@@ -213,25 +213,25 @@ jobs:
           xcrun simctl io "$PHONE_ID" recordVideo --codec=h264 "$OUT/voice-thinking.mp4" & RECORDING=$!
           # The interrupt must reach simctl itself (xcrun does not pass it on), and the wait is bounded so a recording
           # that does not stop cannot run the step into its timeout.
-          sleep 8; pkill -INT -f "simctl io .*recordVideo" 2>/dev/null; kill -INT "$RECORDING" 2>/dev/null || true
+          sleep 8; pkill -INT -f "simctl io .*recordVideo" 2>/dev/null || true; kill -INT "$RECORDING" 2>/dev/null || true
           for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
-          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null; kill -KILL "$RECORDING" 2>/dev/null || true
+          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null || true; kill -KILL "$RECORDING" 2>/dev/null || true
           wait "$RECORDING" 2>/dev/null || true
           # --- Notes Graph, the native sphere (#2318): made-up vault, dark and light, then a short rotation. ---
           for appearance in dark light; do
-            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
             for graph in rest search selected zoomed; do
               run --graph-preview --graph-state="$graph"
               sleep 6; shot "graph-$graph-$appearance"
             done
           done
-          xcrun simctl ui "$PHONE_ID" appearance dark
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
           run --graph-preview --graph-state=rest
           sleep 3
           GRAPH_SIMCTL="$(xcrun -f simctl)"
           perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$GRAPH_SIMCTL" io "$PHONE_ID" recordVideo --codec=h264 --force "$OUT/graph-rotation.mp4" & GRAPH_REC=$!
           sleep 8
-          kill -INT "$GRAPH_REC" 2>/dev/null
+          kill -INT "$GRAPH_REC" 2>/dev/null || true
           for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
           kill -KILL "$GRAPH_REC" 2>/dev/null || true
           # --- End of the Notes Graph. ---
