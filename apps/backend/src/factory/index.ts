@@ -23,12 +23,17 @@ import { factoryTools } from './tools.js';
 import { steeringRestartsTask, taskRestartReason } from './work-status.js';
 import { repositoryTools } from './repository-tools.js';
 import { pullRequestTools } from './pull-request-tools.js';
-import { readFactoryDelivery } from './delivery-summary.js';
+import {
+  findNewerNonTerminalIssueTask,
+  isTaskStoppedForGitHubActions,
+  readFactoryDelivery,
+} from './delivery-summary.js';
 import type { FactoryGitHubActionKind } from '@jarvis/contracts';
 import {
   executeFactoryDeliveryAction,
   executeFactoryTaskGitHubAction,
   GitHubPermissionError,
+  GitHubRateLimitError,
   githubAppTools,
   type FactoryTaskGitHubAction,
 } from './github-app-tools.js';
@@ -468,6 +473,7 @@ export const factoryModule: BackendModule = {
         try {
           await executeFactoryDeliveryAction(app.githubAppTokenIssuer, repository, action, AbortSignal.timeout(15_000));
         } catch (error) {
+          if (error instanceof GitHubRateLimitError) return reply.code(429).send({ error: error.message });
           if (error instanceof GitHubPermissionError) return reply.code(403).send({ error: error.message });
           if (error instanceof ToolRefusal) return reply.code(409).send({ error: error.message });
           return reply.code(502).send({ error: 'GitHub could not confirm the action. Refresh before trying again.' });
@@ -509,6 +515,69 @@ export const factoryModule: BackendModule = {
         const project = (await app.projectStore.list()).find((item) => item.id === task.projectId && item.active);
         if (!project) return reply.code(409).send({ error: 'Task project is inactive or unavailable.' });
         const { kind } = request.body;
+
+        const requiresStoppedTask = kind === 'delete_branch' ||
+          kind === 'close_issue_done' ||
+          kind === 'close_issue_not_planned' ||
+          kind === 'close_pull_request';
+        if (requiresStoppedTask) {
+          let hasOpenPullRequest = false;
+          let hasMergedPullRequest = false;
+          if (task.state === 'Running' && task.latestSessionEndReason === 'idle_expired') {
+            if (task.pullRequest) {
+              if (app.factoryBoardReader.readPullRequest) {
+                try {
+                  const readToken = await app.githubAppTokenIssuer.issueForRepositoryRead(project.repo);
+                  const livePull = await app.factoryBoardReader.readPullRequest(
+                    project.repo,
+                    readToken,
+                    task.pullRequest.number,
+                  );
+                  if (!livePull) {
+                    return reply.code(503).send({ error: 'Could not verify whether this task is still active.' });
+                  }
+                  hasOpenPullRequest = livePull.state === 'open';
+                  hasMergedPullRequest = livePull.state === 'merged';
+                } catch {
+                  return reply.code(503).send({ error: 'Could not verify whether this task is still active.' });
+                }
+              } else {
+                hasOpenPullRequest = task.pullRequest.state === 'open';
+                hasMergedPullRequest = task.pullRequest.state === 'merged';
+              }
+            } else if (app.releaseViewStore) {
+              try {
+                const release = await app.releaseViewStore.read(project.id);
+                const linkedPr = release.pullRequests.find((pr) => pr.taskId === task.id);
+                hasOpenPullRequest = linkedPr?.state === 'open';
+                hasMergedPullRequest = linkedPr?.state === 'merged';
+              } catch {
+                return reply.code(503).send({ error: 'Could not verify whether this task is still active.' });
+              }
+            }
+          }
+          if (!isTaskStoppedForGitHubActions(task, { hasOpenPullRequest, hasMergedPullRequest })) {
+            const errorMessage = kind === 'delete_branch'
+              ? 'Cannot delete the branch while the task is active. Cancel the task first.'
+              : kind === 'close_pull_request'
+                ? 'Cannot close the pull request while the task is active. Cancel the task first.'
+                : 'Cannot close the issue while the task is active. Cancel the task first.';
+            return reply.code(409).send({ error: errorMessage });
+          }
+        }
+
+        const blocksWhenSuperseded = kind === 'close_issue_done' ||
+          kind === 'close_issue_not_planned' ||
+          kind === 'delete_branch';
+        if (blocksWhenSuperseded && typeof task.issueNumber === 'number' && typeof app.taskStore.list === 'function') {
+          const projectTasks = await app.taskStore.list({ projectId: task.projectId, limit: 1000, offset: 0 });
+          if (findNewerNonTerminalIssueTask(task, projectTasks) !== null) {
+            return reply.code(409).send({
+              error: 'A newer active task owns this issue, so this clean-up action is blocked.',
+            });
+          }
+        }
+
         let action: FactoryTaskGitHubAction;
         if (kind === 'close_issue_done' || kind === 'close_issue_not_planned' || kind === 'reopen_issue') {
           if (typeof task.issueNumber !== 'number') {
@@ -541,6 +610,7 @@ export const factoryModule: BackendModule = {
           }
           return reply.header('Cache-Control', 'no-store').send(result);
         } catch (error) {
+          if (error instanceof GitHubRateLimitError) return reply.code(429).send({ error: error.message });
           if (error instanceof GitHubPermissionError) return reply.code(403).send({ error: error.message });
           if (error instanceof ToolRefusal) return reply.code(409).send({ error: error.message });
           return reply.code(502).send({ error: 'GitHub could not confirm the action. Refresh before trying again.' });
@@ -619,6 +689,32 @@ export const factoryModule: BackendModule = {
         }
         if (reason === 'pull_request_merged') {
           return reply.code(409).send({ error: 'Tasks with a merged pull request cannot be started again', reason });
+        }
+        if (app.factoryBoardReader.readBranch) {
+          const project = app.projectStore
+            ? (await app.projectStore.list()).find((item) => item.id === task.projectId && item.active)
+            : null;
+          if (!project || !app.githubAppTokenIssuer) {
+            return reply.code(503).send({
+              error: 'Task restart safety could not be verified',
+              reason: 'work_status_unverified',
+            });
+          }
+          try {
+            const readToken = await app.githubAppTokenIssuer.issueForRepositoryRead(project.repo);
+            const liveBranch = await app.factoryBoardReader.readBranch(project.repo, readToken, task.branch);
+            if (!liveBranch.exists) {
+              return reply.code(409).send({
+                error: "This task's branch no longer exists on GitHub, so it cannot be started again.",
+                reason: 'branch_deleted',
+              });
+            }
+          } catch {
+            return reply.code(503).send({
+              error: 'Task restart safety could not be verified',
+              reason: 'work_status_unverified',
+            });
+          }
         }
         if (request.body.confirm !== true) {
           return reply.code(409).send({

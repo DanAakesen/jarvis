@@ -5,6 +5,7 @@ import {
   executeFactoryDeliveryAction,
   executeFactoryTaskGitHubAction,
   GitHubPermissionError,
+  GitHubRateLimitError,
 } from './github-app-tools.js';
 
 const headSha = 'a'.repeat(40);
@@ -215,5 +216,52 @@ describe('Factory owner GitHub actions', () => {
     }));
     await expect(executeFactoryTaskGitHubAction(makeIssuer(), 'acme/app', 'main', { kind: 'delete_branch', branch: 'jarvis/task-25' }, signal))
       .rejects.toThrow('The GitHub App lacks permission contents: write.');
+  });
+
+  it('distinguishes branch protection rulesets, rate limits, and ambiguous 403 responses', async () => {
+    const setupDeleteFetch = (deleteResponse: () => Response) => {
+      vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        const url = String(input);
+        if (method === 'GET' && url.endsWith('/repos/acme/app')) return jsonResponse({ default_branch: 'main' });
+        if (method === 'GET' && url.includes('/pulls?state=open&head=')) return jsonResponse([]);
+        if (method === 'GET' && url.endsWith('/git/ref/heads/jarvis/task-25')) return jsonResponse({ ref: 'refs/heads/jarvis/task-25' });
+        if (method === 'DELETE') return deleteResponse();
+        throw new Error(`Unexpected ${method} ${url}`);
+      }));
+    };
+
+    // 1. Repository ruleset / branch protection on delete -> ToolRefusal
+    setupDeleteFetch(() => jsonResponse({ message: 'Repository rule violations found: Cannot delete branch.' }, 403));
+    await expect(executeFactoryTaskGitHubAction(makeIssuer(), 'acme/app', 'main', { kind: 'delete_branch', branch: 'jarvis/task-25' }, signal))
+      .rejects.toThrow(new ToolRefusal('GitHub blocked deleting this branch because of branch protection or repository rules.'));
+
+    // 2. Secondary rate limit on delete -> GitHubRateLimitError
+    setupDeleteFetch(() => new Response(JSON.stringify({ message: 'You have exceeded a secondary rate limit.' }), {
+      status: 403,
+      headers: { 'content-type': 'application/json', 'retry-after': '60' },
+    }));
+    await expect(executeFactoryTaskGitHubAction(makeIssuer(), 'acme/app', 'main', { kind: 'delete_branch', branch: 'jarvis/task-25' }, signal))
+      .rejects.toBeInstanceOf(GitHubRateLimitError);
+
+    // 3. Ambiguous 403 does not claim missing permission as certain
+    setupDeleteFetch(() => jsonResponse({ message: 'Forbidden' }, 403));
+    await expect(executeFactoryTaskGitHubAction(makeIssuer(), 'acme/app', 'main', { kind: 'delete_branch', branch: 'jarvis/task-25' }, signal))
+      .rejects.toThrow(/may lack permission contents: write, or repository rules or access limits may block it/iu);
+
+    // 4. Branch protection on merge -> ToolRefusal (not permission error)
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const url = String(input);
+      if (method === 'GET' && url.endsWith('/repos/acme/app')) {
+        return jsonResponse({ allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false });
+      }
+      if (method === 'PUT' && url.endsWith('/pulls/9/merge')) {
+        return jsonResponse({ message: 'Required status check "CI" is expected.' }, 403);
+      }
+      throw new Error(`Unexpected ${method} ${url}`);
+    }));
+    await expect(executeFactoryDeliveryAction(makeIssuer(), 'acme/app', { kind: 'merge', number: 9, headSha: 'a'.repeat(40) }, signal))
+      .rejects.toThrow(new ToolRefusal('GitHub blocked merging this pull request because of branch protection or repository rules.'));
   });
 });

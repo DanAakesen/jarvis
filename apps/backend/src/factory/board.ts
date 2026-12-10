@@ -121,6 +121,7 @@ export interface WorkPullRequest {
   linkedIssues: number[];
   checksIncomplete?: boolean;
   headSha?: string;
+  headBranch?: string;
   mergeableState?: string;
   checkRuns?: FactoryDeliveryCheck[];
   requiredChecks?: string[];
@@ -733,6 +734,7 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
         headSha: head,
+        ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
         ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
           ? { openedAt: raw.created_at } : {}),
         ...(typeof raw.mergeable_state === 'string' ? { mergeableState: raw.mergeable_state } : {}),
@@ -870,6 +872,7 @@ interface CachedFactoryBoard {
   expiresAt: number;
   invalidated: boolean;
   board: FactoryBoard;
+  source?: CachedFactoryBoardSourceSummary;
 }
 
 interface FactoryBoardCacheSnapshot {
@@ -896,13 +899,19 @@ export class FactoryBoardCache {
     const openIssueNumbers = new Set(
       source.issues.filter((issue) => issue.state === 'open').map((issue) => issue.number),
     );
+    const summary: CachedFactoryBoardSourceSummary = {
+      openIssueNumbers,
+      openPullRequests: source.pullRequests,
+    };
     const entry: CachedFactoryBoardSourceEntry = {
       expiresAt: now + this.ttlMs,
       invalidated: false,
-      summary: { openIssueNumbers, openPullRequests: source.pullRequests },
+      summary,
     };
     this.sources.delete(projectId);
     this.sources.set(projectId, entry);
+    const cachedBoard = this.entries.get(projectId);
+    if (cachedBoard) cachedBoard.source = summary;
     if (this.sources.size > 32) {
       const [oldest, evicted] = this.sources.entries().next().value!;
       evicted.invalidated = true;
@@ -915,11 +924,18 @@ export class FactoryBoardCache {
     projectId: string,
     options?: { allowStale?: boolean },
   ): (CachedFactoryBoardSourceSummary & { stale: boolean }) | null {
+    const now = this.now();
     const cached = this.sources.get(projectId);
-    if (!cached) return null;
-    const stale = cached.invalidated || cached.expiresAt <= this.now();
-    if (stale && !options?.allowStale) return null;
-    return { ...cached.summary, stale };
+    if (cached) {
+      const stale = cached.invalidated || cached.expiresAt <= now;
+      if (!stale || options?.allowStale) return { ...cached.summary, stale };
+    }
+    const boardEntry = this.entries.get(projectId);
+    if (boardEntry?.source) {
+      const stale = boardEntry.invalidated || boardEntry.expiresAt <= now;
+      if (!stale || options?.allowStale) return { ...boardEntry.source, stale };
+    }
+    return null;
   }
 
   async getBranches(
@@ -1009,7 +1025,7 @@ export class FactoryBoardCache {
     load: () => Promise<FactoryBoard>,
     onCachePath?: (path: FactoryBoardCachePath) => void,
   ): Promise<{
-    board: FactoryBoard; stale: boolean; failure?: unknown;
+    board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   }> {
     const key = projectId;
     const cached = this.entries.get(key);
@@ -1017,7 +1033,7 @@ export class FactoryBoardCache {
       onCachePath?.('cache_hit');
       this.entries.delete(key);
       this.entries.set(key, cached);
-      return { board: cached.board, stale: false };
+      return { board: cached.board, stale: false, ...(cached.source ? { source: cached.source } : {}) };
     }
     const pending = this.pending.get(key);
     if (pending) {
@@ -1045,19 +1061,26 @@ export class FactoryBoardCache {
   }
 
   private result({ entry, ...diagnostic }: FactoryBoardCacheSnapshot): {
-    board: FactoryBoard; stale: boolean; failure?: unknown;
+    board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   } {
     // Publication can invalidate an entry after loading but before a waiter settles.
     return {
       board: entry.board,
       stale: entry.invalidated || entry.expiresAt <= this.now(),
+      ...(entry.source ? { source: entry.source } : {}),
       ...diagnostic,
     };
   }
 
   private remember(projectId: string, board: FactoryBoard, invalidated: boolean): CachedFactoryBoard {
     const now = this.now();
-    const entry = { board, invalidated, expiresAt: invalidated ? now : now + this.ttlMs };
+    const recordedSource = this.sources.get(projectId)?.summary;
+    const entry: CachedFactoryBoard = {
+      board,
+      invalidated,
+      expiresAt: invalidated ? now : now + this.ttlMs,
+      ...(recordedSource ? { source: recordedSource } : {}),
+    };
     this.entries.delete(projectId);
     this.entries.set(projectId, entry);
     if (this.entries.size > 32) {
@@ -1150,16 +1173,17 @@ export function desiredFactoryBoardStatus(
   return 'Ready';
 }
 
-function taskOverlay(task: TaskRecord, hasClosedUnmergedPr = false): FactoryBoardTask {
-  const stoppedWithoutPr = task.state === 'NeedsAttention' && !task.pullRequest &&
-    (task.workerFinished === true || task.latestSessionEndReason === 'done');
-  const activity = hasClosedUnmergedPr
+function taskOverlay(
+  task: TaskRecord,
+  overlay: { hasClosedUnmergedPr: boolean; sessionExpired: boolean; stoppedWithoutPr: boolean },
+): FactoryBoardTask {
+  const activity = overlay.hasClosedUnmergedPr
     ? 'Pull request closed without merging'
     : task.state === 'Cancelled'
       ? 'Cancelled'
-      : task.state === 'Running' && task.latestSessionEndReason === 'idle_expired'
+      : overlay.sessionExpired
         ? 'Session expired'
-        : stoppedWithoutPr
+        : overlay.stoppedWithoutPr
           ? 'Agent stopped without a pull request'
           : task.activity;
   return {
@@ -1172,6 +1196,32 @@ function taskOverlay(task: TaskRecord, hasClosedUnmergedPr = false): FactoryBoar
     startedAt: task.startedAt,
     latestSessionEndReason: task.latestSessionEndReason ?? null,
   };
+}
+
+function preferNewestTask(records: readonly TaskRecord[]): TaskRecord | undefined {
+  let best: TaskRecord | undefined;
+  for (const record of records) {
+    if (!best) {
+      best = record;
+      continue;
+    }
+    const recordLive = record.state !== 'Done' && record.state !== 'Cancelled';
+    const bestLive = best.state !== 'Done' && best.state !== 'Cancelled';
+    if (recordLive !== bestLive) {
+      if (recordLive) best = record;
+      continue;
+    }
+    const recordTime = Date.parse(record.createdAt);
+    const bestTime = Date.parse(best.createdAt);
+    if (Number.isFinite(recordTime) && Number.isFinite(bestTime) && recordTime !== bestTime) {
+      if (recordTime > bestTime) best = record;
+      continue;
+    }
+    if (/^\d+$/u.test(record.id) && /^\d+$/u.test(best.id)) {
+      if (BigInt(record.id) > BigInt(best.id)) best = record;
+    }
+  }
+  return best;
 }
 
 export function createFactoryBoard(
@@ -1206,15 +1256,37 @@ export function createFactoryBoard(
     }));
     const linkedTask = linkedPullRequests.find(({ record }) => record?.taskId && tasks.has(record.taskId));
     const task = (linkedTask?.record?.taskId ? tasks.get(linkedTask.record.taskId) : undefined) ??
-      taskRecords.find((record) => record.projectId === projectId && record.issueNumber === issue.number);
-    const hasClosedUnmergedPr = Boolean(task && linked.length === 0 && (
+      preferNewestTask(taskRecords.filter((record) => record.projectId === projectId && record.issueNumber === issue.number));
+    const hasMergedPr = Boolean(task && (
+      task.pullRequest?.state === 'merged' ||
+      pullRequestRecords.some((record) =>
+        record.state === 'merged' &&
+        (record.taskId === task.id || (task.pullRequest != null && record.number === task.pullRequest.number)))
+    ));
+    const hasClosedUnmergedPr = Boolean(task && linked.length === 0 && !hasMergedPr && (
       task.pullRequest?.state === 'closed' ||
       pullRequestRecords.some((record) =>
         record.state === 'closed' &&
         (record.taskId === task.id || (task.pullRequest != null && record.number === task.pullRequest.number)))
     ));
-    const sessionExpired = Boolean(task && task.state === 'Running' && task.latestSessionEndReason === 'idle_expired');
-    const needsOwnerFromTask = Boolean(task && linked.length === 0 && (
+    const sessionExpired = Boolean(
+      task &&
+      issue.state === 'open' &&
+      linked.length === 0 &&
+      !hasMergedPr &&
+      task.state === 'Running' &&
+      task.latestSessionEndReason === 'idle_expired',
+    );
+    const stoppedWithoutPr = Boolean(
+      task &&
+      issue.state === 'open' &&
+      linked.length === 0 &&
+      !hasMergedPr &&
+      task.state === 'NeedsAttention' &&
+      !task.pullRequest &&
+      (task.workerFinished === true || task.latestSessionEndReason === 'done'),
+    );
+    const needsOwnerFromTask = Boolean(task && linked.length === 0 && !hasMergedPr && (
       hasClosedUnmergedPr ||
       sessionExpired ||
       task.state === 'NeedsAttention' ||
@@ -1246,7 +1318,7 @@ export function createFactoryBoard(
         draft: primaryPullRequest.draft,
         checks: checks === 'passed' ? 'passing' : checks === 'failed' ? 'failing' : checks === 'pending' ? 'pending' : 'none',
       } : null,
-      task: task ? taskOverlay(task, hasClosedUnmergedPr) : null,
+      task: task ? taskOverlay(task, { hasClosedUnmergedPr, sessionExpired, stoppedWithoutPr }) : null,
     };
     columns.find(({ id }) => id === status)!.cards.push(card);
   }

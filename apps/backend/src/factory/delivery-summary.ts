@@ -95,6 +95,61 @@ function isStoppedWithoutPullRequest(
     (task.workerFinished === true || task.latestSessionEndReason === 'done');
 }
 
+const terminalTaskStates = new Set<TaskRecord['state']>(['Done', 'Cancelled']);
+
+export function isNonTerminalTaskState(state: TaskRecord['state']): boolean {
+  return !terminalTaskStates.has(state);
+}
+
+export function isNewerTask(
+  candidate: Pick<TaskRecord, 'id' | 'createdAt'>,
+  than: Pick<TaskRecord, 'id' | 'createdAt'>,
+): boolean {
+  if (candidate.id === than.id) return false;
+  const candidateTime = Date.parse(candidate.createdAt);
+  const thanTime = Date.parse(than.createdAt);
+  if (Number.isFinite(candidateTime) && Number.isFinite(thanTime) && candidateTime !== thanTime) {
+    return candidateTime > thanTime;
+  }
+  if (/^\d+$/u.test(candidate.id) && /^\d+$/u.test(than.id)) {
+    return BigInt(candidate.id) > BigInt(than.id);
+  }
+  return candidate.id > than.id;
+}
+
+export function findNewerNonTerminalIssueTask(
+  task: Pick<TaskRecord, 'id' | 'projectId' | 'issueNumber' | 'createdAt'>,
+  projectTasks: readonly Pick<TaskRecord, 'id' | 'projectId' | 'issueNumber' | 'state' | 'branch' | 'createdAt'>[],
+): Pick<TaskRecord, 'id' | 'projectId' | 'issueNumber' | 'state' | 'branch' | 'createdAt'> | null {
+  if (task.issueNumber == null) return null;
+  for (const candidate of projectTasks) {
+    if (candidate.projectId !== task.projectId || candidate.issueNumber !== task.issueNumber) continue;
+    if (!isNonTerminalTaskState(candidate.state)) continue;
+    if (isNewerTask(candidate, task)) return candidate;
+  }
+  return null;
+}
+
+export function isTrulyExpiredSession(
+  task: Pick<TaskRecord, 'state' | 'latestSessionEndReason'>,
+  context: { hasOpenPullRequest: boolean; hasMergedPullRequest: boolean },
+): boolean {
+  return task.state === 'Running' &&
+    task.latestSessionEndReason === 'idle_expired' &&
+    !context.hasOpenPullRequest &&
+    !context.hasMergedPullRequest;
+}
+
+export function isTaskStoppedForGitHubActions(
+  task: Pick<TaskRecord, 'state' | 'latestSessionEndReason'>,
+  context: { hasOpenPullRequest: boolean; hasMergedPullRequest: boolean },
+): boolean {
+  if (task.state === 'Cancelled' || task.state === 'NeedsAttention' || task.state === 'Done') {
+    return true;
+  }
+  return isTrulyExpiredSession(task, context);
+}
+
 function prePullRequestStages(
   task: Pick<TaskRecord, 'state' | 'latestSessionEndReason' | 'startedAt' | 'workerFinished' | 'pullRequest'>,
   flowStep: FactoryFlowStep,
@@ -137,24 +192,39 @@ export async function readFactoryDelivery(
   let livePull: WorkPullRequest | null = null;
   let liveIssue: WorkIssue | null = null;
   let liveBranch: WorkBranch | null = null;
+  let livePullHeadBranch: WorkBranch | null = null;
   const canReadPull = Boolean(savedPull && app.factoryBoardReader.readPullRequest);
   const canReadIssue = Boolean(issueNumber !== null && app.factoryBoardReader.readIssue);
   const canReadBranch = Boolean(branchName && app.factoryBoardReader.readBranch);
   if (project && issuer && (canReadPull || canReadIssue || canReadBranch)) {
     try {
-      const token = await issuer.issueForRepositoryRead(project.repo);
+      const readToken = await issuer.issueForRepositoryRead(project.repo);
       [livePull, liveIssue, liveBranch] = await Promise.all([
         canReadPull
-          ? app.factoryBoardReader.readPullRequest!(project.repo, token, savedPull!.number).catch(() => null)
+          ? app.factoryBoardReader.readPullRequest!(project.repo, readToken, savedPull!.number).catch(() => null)
           : Promise.resolve(null),
         canReadIssue
-          ? app.factoryBoardReader.readIssue!(project.repo, token, issueNumber!).catch(() => null)
+          ? app.factoryBoardReader.readIssue!(project.repo, readToken, issueNumber!).catch(() => null)
           : Promise.resolve(null),
         canReadBranch
-          ? app.factoryBoardReader.readBranch!(project.repo, token, branchName!).catch(() => null)
+          ? app.factoryBoardReader.readBranch!(project.repo, readToken, branchName!).catch(() => null)
           : Promise.resolve(null),
       ]);
+      if (livePull?.state === 'closed' && livePull.headBranch && livePull.headBranch !== branchName &&
+          app.factoryBoardReader.readBranch) {
+        livePullHeadBranch = await app.factoryBoardReader.readBranch(project.repo, readToken, livePull.headBranch)
+          .catch(() => null);
+      }
     } catch { /* The saved task details remain available while GitHub recovers. */ }
+  }
+
+  let newerLiveIssueTask = false;
+  if (issueNumber !== null && typeof app.taskStore?.list === 'function') {
+    const projectTasks = await app.taskStore.list({ projectId: task.projectId, limit: 1000, offset: 0 })
+      .catch(() => null);
+    if (projectTasks) {
+      newerLiveIssueTask = findNewerNonTerminalIssueTask(task, projectTasks) !== null;
+    }
   }
 
   let deployment: FactoryDeliverySummary['deployment'] = null;
@@ -182,15 +252,22 @@ export async function readFactoryDelivery(
   const canRerun = runnable && project && issuer?.readInstallationPermissions
     ? (await issuer.readInstallationPermissions(project.repo).catch(() => null))?.actions === 'write'
     : false;
+  const pullIsOpen = livePull ? livePull.state === 'open' : savedPull ? savedPull.state === 'open' : false;
+  const pullIsMerged = livePull ? livePull.state === 'merged' : savedPull ? savedPull.state === 'merged' : false;
+  const sessionExpired = isTrulyExpiredSession(task, {
+    hasOpenPullRequest: pullIsOpen,
+    hasMergedPullRequest: pullIsMerged,
+  });
   const active = project?.active === true && task.state !== 'Cancelled';
   const stoppedWithoutPr = isStoppedWithoutPullRequest(task);
   const workerFinished = task.state !== 'Cancelled' && !stoppedWithoutPr &&
-    (task.workerFinished || task.latestSessionEndReason === 'done' || task.state === 'Done');
+    (task.workerFinished || task.latestSessionEndReason === 'done' || task.state === 'Done' ||
+      (task.latestSessionEndReason === 'idle_expired' && (pullIsOpen || pullIsMerged)));
   const workerState = task.state === 'Cancelled' ? 'Cancelled' :
     stoppedWithoutPr ? 'Needs attention' :
     workerFinished ? 'Finished' :
     task.latestSessionEndReason === 'crashed' ? 'Crashed' :
-    task.latestSessionEndReason === 'idle_expired' ? 'Session expired' :
+    sessionExpired ? 'Session expired' :
     task.state === 'NeedsAttention' ? 'Needs attention' :
     task.state === 'PauseRequested' ? 'Pausing' : task.state;
 
@@ -239,28 +316,46 @@ export async function readFactoryDelivery(
     savedPull ? 'pull_request' :
     task.state === 'Ready' || !task.startedAt ? 'queued' : 'working';
 
-  const pullIsOpen = livePull ? livePull.state === 'open' : savedPull ? savedPull.state === 'open' : false;
   const isDefaultBranch = Boolean(branchName && project?.default_branch && branchName === project.default_branch);
+  const taskStoppedForGitHubActions = isTaskStoppedForGitHubActions(task, {
+    hasOpenPullRequest: pullIsOpen,
+    hasMergedPullRequest: pullIsMerged,
+  });
+  const pullHeadBranch = livePull?.headBranch && livePull.headBranch !== branchName
+    ? livePullHeadBranch
+    : liveBranch;
+  const pullHeadBranchExists = app.factoryBoardReader.readBranch
+    ? pullHeadBranch?.exists === true
+    : pullHeadBranch?.exists !== false;
   const githubActions: FactoryGitHubActionKind[] = [];
   if (project?.active === true) {
     if (liveIssue?.state === 'open') {
-      githubActions.push('close_issue_done', 'close_issue_not_planned');
+      if (taskStoppedForGitHubActions && !newerLiveIssueTask) {
+        githubActions.push('close_issue_done', 'close_issue_not_planned');
+      }
     } else if (liveIssue?.state === 'closed') {
       githubActions.push('reopen_issue');
     }
     if (livePull?.state === 'open') {
-      githubActions.push('close_pull_request');
-    } else if (livePull?.state === 'closed') {
+      if (taskStoppedForGitHubActions) {
+        githubActions.push('close_pull_request');
+      }
+    } else if (livePull?.state === 'closed' && pullHeadBranchExists) {
       githubActions.push('reopen_pull_request');
     }
-    if (branchName && liveBranch?.exists === true && !isDefaultBranch && !pullIsOpen) {
+    if (branchName && liveBranch?.exists === true && !isDefaultBranch && !pullIsOpen &&
+        taskStoppedForGitHubActions && !newerLiveIssueTask) {
       githubActions.push('delete_branch');
     }
   }
+  const branchAvailableForRestart = canReadBranch
+    ? liveBranch?.exists === true
+    : liveBranch?.exists !== false;
   const canStartAgain = Boolean(
     project?.active === true &&
     stoppedWithoutPr &&
     branchName &&
+    branchAvailableForRestart &&
     liveIssue?.state !== 'closed',
   );
 

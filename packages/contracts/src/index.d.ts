@@ -1207,9 +1207,18 @@ export interface FactoryCleanupItem {
   githubActions: FactoryGitHubActionKind[];
 }
 
+export interface FactoryCleanupProjectError {
+  projectId: string;
+  projectName: string;
+  repo: string;
+  reason: string;
+}
+
 export interface FactoryCleanupResponse {
   fetchedAt: string;
   stale: boolean;
+  partial: boolean;
+  incompleteProjects: FactoryCleanupProjectError[];
   items: FactoryCleanupItem[];
 }
 

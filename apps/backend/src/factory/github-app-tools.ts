@@ -69,16 +69,66 @@ interface RequestedGitHubAction {
   execute(action: () => Promise<unknown>, signal?: AbortSignal): Promise<unknown>;
 }
 
+interface GitHubErrorDetails {
+  readonly message: string | null;
+  readonly retryAfter: string | null;
+  readonly rateLimitRemaining: string | null;
+}
+
 class GitHubRequestError extends Error {
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly details: GitHubErrorDetails = { message: null, retryAfter: null, rateLimitRemaining: null },
+  ) {
     super('GitHub request failed');
   }
 }
 
 export class GitHubPermissionError extends Error {
-  constructor(readonly permission: string) {
-    super(`The GitHub App lacks permission ${permission}.`);
+  constructor(readonly permission: string, message?: string) {
+    super(message ?? `The GitHub App lacks permission ${permission}.`);
   }
+}
+
+export class GitHubRateLimitError extends Error {
+  constructor(message = 'GitHub rate-limited this request. Wait a moment and try again.') {
+    super(message);
+  }
+}
+
+function classifyGitHubForbidden(
+  error: GitHubRequestError,
+  permission: string,
+  action: 'merge' | 'delete_branch' | 'write' | 'read',
+): never {
+  const message = error.details.message ?? '';
+  if (
+    error.details.rateLimitRemaining === '0' ||
+    error.details.retryAfter !== null ||
+    /\b(?:secondary\s+)?rate\s+limit\b|\babuse\s+detection\b/iu.test(message)
+  ) {
+    throw new GitHubRateLimitError();
+  }
+  if (
+    /\brepository\s+rule|\bruleset\b|\bprotected\s+branch\b|\bbranch\s+protection\b|\brequired\s+status\s+check|\breview\s+is\s+required\b|\bchanges\s+must\s+be\s+made\s+through\s+a\s+pull\s+request\b|\bcannot\s+delete\b.*\bbranch\b|\bprotected\s+hook\b/iu.test(message)
+  ) {
+    if (action === 'delete_branch') {
+      throw new ToolRefusal('GitHub blocked deleting this branch because of branch protection or repository rules.');
+    }
+    if (action === 'merge') {
+      throw new ToolRefusal('GitHub blocked merging this pull request because of branch protection or repository rules.');
+    }
+    throw new ToolRefusal('GitHub blocked this action because of branch protection or repository rules.');
+  }
+  if (
+    /\bresource\s+not\s+accessible\s+by\s+integration\b|\bnot\s+accessible\s+by\s+personal\s+access\s+token\b|\bmust\s+have\s+admin\s+rights\b|\bdoes\s+not\s+have\b.*\bpermission\b/iu.test(message)
+  ) {
+    throw new GitHubPermissionError(permission);
+  }
+  throw new GitHubPermissionError(
+    permission,
+    `GitHub rejected this action (403). The GitHub App may lack permission ${permission}, or repository rules or access limits may block it.`,
+  );
 }
 
 declare module 'fastify' {
@@ -224,6 +274,48 @@ async function withGitHubAccess<T>(
   }
 }
 
+async function readBoundedErrorMessage(response: Response): Promise<string | null> {
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const maxErrorBytes = 8 * 1024;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = maxErrorBytes - size;
+      if (remaining <= 0) {
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        size += remaining;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      size += value.byteLength;
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+  if (size === 0) return null;
+  const rawText = new TextDecoder('utf-8', { fatal: false })
+    .decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
+  try {
+    const parsed = object(JSON.parse(rawText) as unknown);
+    if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+      return truncateUtf8(parsed.message.trim(), 500);
+    }
+  } catch { /* Non-JSON upstream error body; fall back to bounded text snippet. */ }
+  const trimmed = rawText.trim();
+  return trimmed ? truncateUtf8(trimmed, 500) : null;
+}
+
 async function githubJson(
   path: string,
   token: string,
@@ -243,7 +335,14 @@ async function githubJson(
     signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     redirect: 'error',
   });
-  if (!response.ok) throw new GitHubRequestError(response.status);
+  if (!response.ok) {
+    const message = await readBoundedErrorMessage(response);
+    throw new GitHubRequestError(response.status, {
+      message,
+      retryAfter: response.headers.get('retry-after'),
+      rateLimitRemaining: response.headers.get('x-ratelimit-remaining'),
+    });
+  }
   const length = response.headers.get('content-length');
   if (length !== null && Number(length) > responseLimit) throw new Error('GitHub response is too large');
   if (response.status === 204) return null;
@@ -1229,7 +1328,7 @@ export async function executeFactoryDeliveryAction(
       }));
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('pull requests: write');
+        classifyGitHubForbidden(error, 'pull requests: write', 'merge');
       }
       throw error;
     }
@@ -1242,7 +1341,7 @@ export async function executeFactoryDeliveryAction(
       run = object(await githubJson(path, token, signal));
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('actions: write');
+        classifyGitHubForbidden(error, 'actions: write', 'read');
       }
       throw error;
     }
@@ -1254,7 +1353,7 @@ export async function executeFactoryDeliveryAction(
       await githubJson(`${path}/rerun-failed-jobs`, token, signal, 'POST', {});
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('actions: write');
+        classifyGitHubForbidden(error, 'actions: write', 'write');
       }
       throw error;
     }
@@ -1305,7 +1404,7 @@ export async function executeFactoryTaskGitHubAction(
       issue = object(await githubJson(`${base}/issues/${action.issueNumber}`, token, signal));
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('issues: write');
+        classifyGitHubForbidden(error, 'issues: write', 'read');
       }
       if (error instanceof GitHubRequestError && error.status === 404) {
         throw new ToolRefusal('GitHub issue not found in this repository.');
@@ -1325,7 +1424,7 @@ export async function executeFactoryTaskGitHubAction(
         }));
       } catch (error) {
         if (error instanceof GitHubRequestError && error.status === 403) {
-          throw new GitHubPermissionError('issues: write');
+          classifyGitHubForbidden(error, 'issues: write', 'write');
         }
         throw error;
       }
@@ -1342,7 +1441,7 @@ export async function executeFactoryTaskGitHubAction(
       }));
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('issues: write');
+        classifyGitHubForbidden(error, 'issues: write', 'write');
       }
       throw error;
     }
@@ -1360,7 +1459,7 @@ export async function executeFactoryTaskGitHubAction(
       pull = object(await githubJson(`${base}/pulls/${action.pullRequestNumber}`, token, signal));
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('pull requests: write');
+        classifyGitHubForbidden(error, 'pull requests: write', 'read');
       }
       if (error instanceof GitHubRequestError && error.status === 404) {
         throw new ToolRefusal('Pull request not found in this repository.');
@@ -1384,7 +1483,7 @@ export async function executeFactoryTaskGitHubAction(
         }));
       } catch (error) {
         if (error instanceof GitHubRequestError && error.status === 403) {
-          throw new GitHubPermissionError('pull requests: write');
+          classifyGitHubForbidden(error, 'pull requests: write', 'write');
         }
         throw error;
       }
@@ -1399,7 +1498,7 @@ export async function executeFactoryTaskGitHubAction(
       }));
     } catch (error) {
       if (error instanceof GitHubRequestError && error.status === 403) {
-        throw new GitHubPermissionError('pull requests: write');
+        classifyGitHubForbidden(error, 'pull requests: write', 'write');
       }
       if (error instanceof GitHubRequestError && error.status === 422) {
         throw new ToolRefusal('This pull request cannot be reopened because its branch is no longer available or changed on GitHub.');
@@ -1431,7 +1530,7 @@ export async function executeFactoryTaskGitHubAction(
     repo = object(await githubJson(base, readToken, signal));
   } catch (error) {
     if (error instanceof GitHubRequestError && error.status === 403) {
-      throw new GitHubPermissionError('contents: read');
+      classifyGitHubForbidden(error, 'contents: read', 'read');
     }
     throw error;
   }
@@ -1450,7 +1549,7 @@ export async function executeFactoryTaskGitHubAction(
     );
   } catch (error) {
     if (error instanceof GitHubRequestError && error.status === 403) {
-      throw new GitHubPermissionError('pull requests: read');
+      classifyGitHubForbidden(error, 'pull requests: read', 'read');
     }
     throw error;
   }
@@ -1470,7 +1569,7 @@ export async function executeFactoryTaskGitHubAction(
     if (error instanceof GitHubRequestError && error.status === 404) {
       branchExists = false;
     } else if (error instanceof GitHubRequestError && error.status === 403) {
-      throw new GitHubPermissionError('contents: read');
+      classifyGitHubForbidden(error, 'contents: read', 'read');
     } else {
       throw error;
     }
@@ -1483,7 +1582,7 @@ export async function executeFactoryTaskGitHubAction(
     await githubJson(`${base}/git/refs/heads/${encodedBranch}`, writeToken, signal, 'DELETE');
   } catch (error) {
     if (error instanceof GitHubRequestError && error.status === 403) {
-      throw new GitHubPermissionError('contents: write');
+      classifyGitHubForbidden(error, 'contents: write', 'delete_branch');
     }
     if (error instanceof GitHubRequestError && (error.status === 404 || error.status === 422)) {
       // Re-verify whether the ref was deleted concurrently.

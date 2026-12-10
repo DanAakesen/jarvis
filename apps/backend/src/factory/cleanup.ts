@@ -1,6 +1,7 @@
 import type {
   FactoryBoard,
   FactoryCleanupItem,
+  FactoryCleanupProjectError,
   FactoryCleanupResponse,
   FactoryGitHubActionKind,
 } from '@jarvis/contracts';
@@ -9,6 +10,12 @@ import type { FastifyInstance } from 'fastify';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { CachedFactoryBoardSourceSummary, FactoryBoardPullRequestSource } from './board.js';
 import { createFactoryBoard } from './board.js';
+import { FactoryBoardReadError } from './board-errors.js';
+import {
+  findNewerNonTerminalIssueTask,
+  isTaskStoppedForGitHubActions,
+  isTrulyExpiredSession,
+} from './delivery-summary.js';
 import type { Project } from './projects.js';
 import type { PullRequestRecord } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
@@ -19,7 +26,7 @@ function isSqlBigInt(value: string): boolean {
   return /^[1-9][0-9]{0,18}$/u.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
 }
 
-function sourceSummaryFromBoard(board: FactoryBoard): CachedFactoryBoardSourceSummary {
+export function sourceSummaryFromBoard(board: FactoryBoard): CachedFactoryBoardSourceSummary {
   const openIssueNumbers = new Set<number>();
   const openPullRequests: FactoryBoardPullRequestSource[] = [];
   const seenPrs = new Set<number>();
@@ -28,11 +35,13 @@ function sourceSummaryFromBoard(board: FactoryBoard): CachedFactoryBoardSourceSu
       if (card.issue.state === 'open') openIssueNumbers.add(card.issue.number);
       if (card.pr && !seenPrs.has(card.pr.number)) {
         seenPrs.add(card.pr.number);
+        const headBranch = card.task?.branch ?? null;
         openPullRequests.push({
           number: card.pr.number,
           url: card.pr.url,
           draft: card.pr.draft,
           body: null,
+          ...(headBranch ? { headBranch } : {}),
         });
       }
     }
@@ -48,20 +57,26 @@ function hasPotentialLeftovers(task: TaskRecord, defaultBranch: string): boolean
 function isCleanupCandidate(
   task: TaskRecord,
   defaultBranch: string,
+  allProjectTasks: readonly TaskRecord[],
   releasePrByNumber: ReadonlyMap<number, PullRequestRecord>,
   releasePrByTaskId: ReadonlyMap<string, PullRequestRecord>,
 ): boolean {
   if (!hasPotentialLeftovers(task, defaultBranch)) return false;
-  if (task.state === 'Ready') return false;
+  if (task.state === 'Ready' || task.state === 'Done') return false;
+  if (findNewerNonTerminalIssueTask(task, allProjectTasks) !== null) return false;
+  const releasePr = (task.pullRequest ? releasePrByNumber.get(task.pullRequest.number) : undefined) ??
+    releasePrByTaskId.get(task.id);
+  if (task.pullRequest?.state === 'merged' || releasePr?.state === 'merged') return false;
   if (task.state === 'Cancelled') return true;
-  if (task.latestSessionEndReason === 'idle_expired') return true;
+  if (task.pullRequest?.state === 'closed' || releasePr?.state === 'closed') return true;
   if (task.state === 'NeedsAttention' && !task.pullRequest &&
       (task.workerFinished === true || task.latestSessionEndReason === 'done')) {
     return true;
   }
-  const releasePr = (task.pullRequest ? releasePrByNumber.get(task.pullRequest.number) : undefined) ??
-    releasePrByTaskId.get(task.id);
-  return task.pullRequest?.state === 'closed' || releasePr?.state === 'closed';
+  const hasRememberedOpenPr = task.pullRequest?.state === 'open' || releasePr?.state === 'open';
+  return (task.state === 'Running' || task.state === 'NeedsAttention') &&
+    task.latestSessionEndReason === 'idle_expired' &&
+    !hasRememberedOpenPr;
 }
 
 export function buildProjectCleanupItems(
@@ -70,6 +85,7 @@ export function buildProjectCleanupItems(
   releasePullRequests: readonly PullRequestRecord[],
   source: CachedFactoryBoardSourceSummary,
   existingBranches: ReadonlySet<string>,
+  allProjectTasks: readonly TaskRecord[] = taskRecords,
 ): FactoryCleanupItem[] {
   const openPullsByNumber = new Map<number, FactoryBoardPullRequestSource>();
   const openPullsByHeadBranch = new Map<string, FactoryBoardPullRequestSource>();
@@ -90,7 +106,8 @@ export function buildProjectCleanupItems(
 
   const items: FactoryCleanupItem[] = [];
   for (const task of taskRecords) {
-    if (task.state === 'Ready') continue;
+    if (task.state === 'Ready' || task.state === 'Done') continue;
+    if (findNewerNonTerminalIssueTask(task, allProjectTasks) !== null) continue;
 
     const issueNumber = task.issueNumber ?? null;
     const issueOpen = issueNumber !== null && source.openIssueNumbers.has(issueNumber);
@@ -120,6 +137,8 @@ export function buildProjectCleanupItems(
         : taskPr?.state === 'closed' || releasePr?.state === 'closed'
           ? 'closed'
           : null;
+    if (prState === 'merged') continue;
+
     const pullRequest = liveOpenPr
       ? { number: liveOpenPr.number, url: liveOpenPr.url, state: 'open' as const }
       : taskPr
@@ -131,31 +150,45 @@ export function buildProjectCleanupItems(
     const hasClosedUnmergedPr = !pullRequestOpen && prState === 'closed';
     const stoppedWithoutPr = task.state === 'NeedsAttention' && !taskPr && !pullRequestOpen &&
       (task.workerFinished === true || task.latestSessionEndReason === 'done');
+    const sessionExpired = !pullRequestOpen && (
+      isTrulyExpiredSession(task, { hasOpenPullRequest: false, hasMergedPullRequest: false }) ||
+      (task.state === 'NeedsAttention' && task.latestSessionEndReason === 'idle_expired')
+    );
 
     const stoppedReason = task.state === 'Cancelled'
       ? 'Cancelled'
-      : task.latestSessionEndReason === 'idle_expired'
-        ? 'Session expired'
-        : hasClosedUnmergedPr
-          ? 'Pull request closed without merging'
-          : stoppedWithoutPr
-            ? 'Agent stopped without a pull request'
+      : hasClosedUnmergedPr
+        ? 'Pull request closed without merging'
+        : stoppedWithoutPr
+          ? 'Agent stopped without a pull request'
+          : sessionExpired
+            ? 'Session expired'
             : null;
     if (!stoppedReason) continue;
 
     const branchExists = Boolean(task.branch && !isDefaultBranch && existingBranches.has(task.branch));
     if (!issueOpen && !pullRequestOpen && !branchExists) continue;
 
+    const taskStoppedForGitHubActions = isTaskStoppedForGitHubActions(task, {
+      hasOpenPullRequest: pullRequestOpen,
+      hasMergedPullRequest: false,
+    });
     const githubActions: FactoryGitHubActionKind[] = [];
     if (issueNumber !== null) {
-      if (issueOpen) githubActions.push('close_issue_done', 'close_issue_not_planned');
-      else githubActions.push('reopen_issue');
+      if (issueOpen) {
+        if (taskStoppedForGitHubActions) githubActions.push('close_issue_done', 'close_issue_not_planned');
+      } else {
+        githubActions.push('reopen_issue');
+      }
     }
     if (taskPr !== null) {
-      if (liveOpenPrByNumber) githubActions.push('close_pull_request');
-      else if (prState === 'closed') githubActions.push('reopen_pull_request');
+      if (liveOpenPrByNumber) {
+        if (taskStoppedForGitHubActions) githubActions.push('close_pull_request');
+      } else if (prState === 'closed' && branchExists) {
+        githubActions.push('reopen_pull_request');
+      }
     }
-    if (branchExists && !pullRequestOpen) {
+    if (branchExists && !pullRequestOpen && taskStoppedForGitHubActions) {
       githubActions.push('delete_branch');
     }
 
@@ -219,9 +252,12 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
     }
 
     const items: FactoryCleanupItem[] = [];
+    const incompleteProjects: FactoryCleanupProjectError[] = [];
     let stale = false;
-    try {
-      for (const project of selectedProjects) {
+    let partial = false;
+
+    for (const project of selectedProjects) {
+      try {
         const [taskRecords, releaseRecords] = await Promise.all([
           tasks.list({ projectId: project.id, limit: 1000, offset: 0 }),
           releases.read(project.id),
@@ -235,7 +271,7 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
           }
         }
         const candidates = taskRecords.filter((task) =>
-          isCleanupCandidate(task, project.default_branch, releasePrByNumber, releasePrByTaskId));
+          isCleanupCandidate(task, project.default_branch, taskRecords, releasePrByNumber, releasePrByTaskId));
         if (candidates.length === 0) continue;
 
         let tokenPromise: Promise<string> | null = null;
@@ -264,7 +300,9 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
             return board;
           });
           stale = stale || cachedBoard.stale;
-          const refreshedSource = app.factoryBoardCache.getCachedSource(project.id, { allowStale: true });
+          const refreshedSource = cachedBoard.source
+            ? { ...cachedBoard.source, stale: cachedBoard.stale }
+            : app.factoryBoardCache.getCachedSource(project.id, { allowStale: true });
           sourceSummary = refreshedSource
             ? { ...refreshedSource, stale: refreshedSource.stale || cachedBoard.stale }
             : { ...sourceSummaryFromBoard(cachedBoard.board), stale: cachedBoard.stale };
@@ -274,12 +312,29 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
         let existingBranches: ReadonlySet<string> = new Set();
         const needsBranchCheck = candidates.some((task) => task.branch && task.branch !== project.default_branch);
         if (needsBranchCheck && app.factoryBoardReader.listBranches) {
-          const branchSnapshot = await app.factoryBoardCache.getBranches(
-            project.id,
-            async () => app.factoryBoardReader.listBranches!(project.repo, await getToken()),
-          );
-          stale = stale || branchSnapshot.stale;
-          existingBranches = branchSnapshot.branches;
+          try {
+            const branchSnapshot = await app.factoryBoardCache.getBranches(
+              project.id,
+              async () => app.factoryBoardReader.listBranches!(project.repo, await getToken()),
+            );
+            stale = stale || branchSnapshot.stale;
+            existingBranches = branchSnapshot.branches;
+          } catch (branchError) {
+            partial = true;
+            const branchReason = branchError instanceof FactoryBoardReadError && branchError.reason === 'result_limit'
+              ? 'Repository has more than 1,000 branches; branch clean-up could not be verified.'
+              : 'GitHub branch list is unavailable; branch clean-up could not be verified.';
+            request.log.warn(
+              { reqId: request.id, projectId: project.id, err: branchError },
+              'factory.cleanup_branches_failed',
+            );
+            incompleteProjects.push({
+              projectId: project.id,
+              projectName: project.name,
+              repo: project.repo,
+              reason: branchReason,
+            });
+          }
         }
 
         items.push(...buildProjectCleanupItems(
@@ -288,11 +343,21 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
           releaseRecords.pullRequests,
           sourceSummary,
           existingBranches,
+          taskRecords,
         ));
+      } catch (error) {
+        partial = true;
+        request.log.warn(
+          { reqId: request.id, projectId: project.id, err: error },
+          'factory.cleanup_project_failed',
+        );
+        incompleteProjects.push({
+          projectId: project.id,
+          projectName: project.name,
+          repo: project.repo,
+          reason: 'Could not refresh GitHub state for this project.',
+        });
       }
-    } catch (error) {
-      request.log.warn({ reqId: request.id, err: error }, 'factory.cleanup_read_failed');
-      return reply.code(502).send({ error: 'Factory cleanup unavailable' });
     }
 
     items.sort((left, right) =>
@@ -300,6 +365,8 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
     const response: FactoryCleanupResponse = {
       fetchedAt: new Date().toISOString(),
       stale,
+      partial,
+      incompleteProjects,
       items,
     };
     return reply.header('Cache-Control', 'no-store').send(response);

@@ -145,28 +145,44 @@ it('keeps closed-unmerged PR, expired session, stopped-without-PR, and cancelled
         mkIssue(12, 'open', ['Jarvis']),
         mkIssue(13, 'open', []),
         mkIssue(14, 'closed', []),
+        mkIssue(15, 'open', ['Jarvis']),
       ],
-      pullRequests: [],
+      pullRequests: [
+        { number: 75, body: 'Closes #15', url: 'https://github.com/acme/app/pull/75', draft: false, headBranch: 'jarvis/task-105' },
+      ],
     },
     [
-      mkTask({ id: '100', issueNumber: 10, state: 'Done', pullRequest: { number: 70, url: 'https://github.com/acme/app/pull/70', state: 'closed' } }),
+      mkTask({ id: '100', issueNumber: 10, state: 'NeedsAttention', pullRequest: { number: 70, url: 'https://github.com/acme/app/pull/70', state: 'closed' } }),
       mkTask({ id: '101', issueNumber: 11, state: 'Running', latestSessionEndReason: 'idle_expired' }),
       mkTask({ id: '102', issueNumber: 12, state: 'NeedsAttention', workerFinished: true, latestSessionEndReason: 'done' }),
       mkTask({ id: '103', issueNumber: 13, state: 'Cancelled' }),
       mkTask({ id: '104', issueNumber: 14, state: 'Cancelled' }),
+      mkTask({
+        id: '105',
+        issueNumber: 15,
+        state: 'Running',
+        activity: 'Waiting for checks',
+        latestSessionEndReason: 'idle_expired',
+        pullRequest: { number: 75, url: 'https://github.com/acme/app/pull/75', state: 'open' },
+      }),
     ],
-    [{ number: 70, checks: 'passed', taskId: '100', state: 'closed' }],
+    [
+      { number: 70, checks: 'passed', taskId: '100', state: 'closed' },
+      { number: 75, checks: 'pending', taskId: '105', state: 'open' },
+    ],
     Date.parse('2026-01-02T00:00:00Z'),
   );
 
   expect(isFactoryBoard(board)).toBe(true);
   const needsDan = board.columns.find((column) => column.id === 'needs_dan')!.cards;
+  const inReview = board.columns.find((column) => column.id === 'in_review')!.cards;
   const done = board.columns.find((column) => column.id === 'done')!.cards;
   expect(needsDan.map((card) => card.issue.number).sort((a, b) => a - b)).toEqual([10, 11, 12, 13]);
   expect(needsDan.find((card) => card.issue.number === 10)?.task?.activity).toBe('Pull request closed without merging');
   expect(needsDan.find((card) => card.issue.number === 11)?.task?.activity).toBe('Session expired');
   expect(needsDan.find((card) => card.issue.number === 12)?.task?.activity).toBe('Agent stopped without a pull request');
   expect(needsDan.find((card) => card.issue.number === 13)?.task?.activity).toBe('Cancelled');
+  expect(inReview.find((card) => card.issue.number === 15)?.task?.activity).toBe('Waiting for checks');
   expect(done.map((card) => card.issue.number)).toEqual([14]);
 });
 
