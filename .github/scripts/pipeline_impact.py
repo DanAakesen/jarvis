@@ -94,7 +94,7 @@ def pi_agent_inputs_changed(base: str, head: str) -> bool:
 def checks_for(path: str) -> set[str]:
     if path.startswith("apps/ios/"):
         return {"ios"}
-    if path in {"docs/features.md", "agents/pi/skills/jarvis-brain/SKILL.md"}:
+    if path == "docs/features.md" or path.startswith("agents/pi/"):
         return {"backend"}
     if is_documentation(path):
         return set()
@@ -111,8 +111,6 @@ def checks_for(path: str) -> set[str]:
         return NODE_CHECKS | {"jarvis-agent"}
     if path.startswith("agents/jarvis/"):
         return {"jarvis-agent", "python", "backend", "foundry"}
-    if path.startswith("agents/pi/"):
-        return {"backend"}
     if path.startswith("runner/"):
         return {"runner", "python", "backend", "database"}
     if path.startswith("pc-bridge/"):
