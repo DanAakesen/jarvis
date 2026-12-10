@@ -686,7 +686,7 @@ export interface UsageCostTotal {
 }
 
 export interface UsageToolCallCount {
-  tool: 'research' | 'web_research' | 'image_generation';
+  tool: 'research' | 'web_research' | 'search_web' | 'image_generation';
   count: string;
   costStatus: 'unverified';
 }
