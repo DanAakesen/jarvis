@@ -260,7 +260,7 @@ public enum JarvisLiftStrength {
 
     /// The best estimate for one lift among entries dated `before` or earlier (all entries when nil).
     public static func bestEstimate(for exercise: String, in entries: [JarvisLiftEntry], onOrBefore day: String? = nil) -> Double? {
-        entries.filter { key($0.exercise) == key(exercise) && (day.map { $0.day <= $0 } ?? true) }
+        entries.filter { entry in key(entry.exercise) == key(exercise) && (day.map { entry.day <= $0 } ?? true) }
             .map { estimate(weightKg: $0.weightKg, reps: $0.reps) }.max()
     }
 
