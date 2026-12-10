@@ -36,12 +36,10 @@ enum JarvisNotesSheet: Identifiable {
 }
 
 enum JarvisNotesPendingDeletion: Identifiable {
-    case note(VaultNote, title: String)
     case task(VaultTask)
 
     var id: String {
         switch self {
-        case let .note(note, _): "note-\(note.path)"
         case let .task(task): "task-\(task.id)"
         }
     }
@@ -267,19 +265,12 @@ struct JarvisNotesArea: View {
 
     // MARK: Deletion
 
-    private var deletionTitle: String {
-        if case .task = pendingDeletion { return copy[.deleteTaskTitle] }
-        return copy[.deleteNoteTitle]
-    }
+    private var deletionTitle: String { copy[.deleteTaskTitle] }
 
-    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String {
-        if case .task = item { return copy[.deleteTask] }
-        return copy[.deleteNote]
-    }
+    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String { copy[.deleteTask] }
 
     private func deletionMessage(_ item: JarvisNotesPendingDeletion) -> String {
         switch item {
-        case let .note(_, title): "\(title)\n\(copy[.deleteNoteMessage])"
         case let .task(task): "\(JarvisTaskTitle.plain(task.text))\n\(copy[.deleteTaskMessage])"
         }
     }
@@ -672,41 +663,10 @@ struct JarvisNotesArea: View {
         refreshVersion += 1
     }
 
-    /// Delete reads the note's current version first, then waits for the owner's confirmation.
-    func requestDeleteNote(path: String, title: String) async {
-        guard let client, !openingNotePaths.contains(path) else { return }
-        openingNotePaths.insert(path)
-        defer { _ = openingNotePaths.remove(path) }
-        do {
-            let note = try await client.readNote(path: path)
-            pendingDeletion = .note(note, title: title)
-        } catch {
-            guard !Task.isCancelled else { return }
-            notice = message(for: error)
-            noticePresented = true
-        }
-    }
-
     @MainActor
     func confirmDeletion(_ item: JarvisNotesPendingDeletion) async {
         guard let client else { return }
         switch item {
-        case let .note(note, _):
-            guard openingNotePaths.insert(note.path).inserted else { return }
-            defer { _ = openingNotePaths.remove(note.path) }
-            do {
-                try await client.deleteNote(path: note.path, sha: note.sha)
-                successConfirmation = JarvisSuccessConfirmation(message: copy[.noteDeleted])
-                await noteDeleted(note.path)
-            } catch JarvisNotesClientError.noteConflict {
-                notice = copy[.deleteChanged]
-                noticePresented = true
-                refreshVersion += 1
-            } catch {
-                notice = copy.message(for: error)
-                noticePresented = true
-                refreshVersion += 1
-            }
         case let .task(task):
             guard pendingTaskIDs.insert(task.id).inserted else { return }
             defer { _ = pendingTaskIDs.remove(task.id) }

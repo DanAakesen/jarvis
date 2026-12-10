@@ -242,4 +242,37 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(sections.first?.kind, .pinned)
         XCTAssertEqual(sections.first?.tasks.map(\.text), ["Pay rent"])
     }
+
+    func testSavePolicyNeverWritesAnUnchangedNoteAndNamesAnUntitledOne() throws {
+        let withTable = "# Plan\nSome text\n| a | b |\n|---|---|\n| 1 | 2 |\nMore text\n"
+        let normalised = JarvisNoteSavePolicy.editorForm(of: withTable)
+        XCTAssertEqual(JarvisNoteSavePolicy.editorForm(of: normalised), normalised)
+        XCTAssertFalse(JarvisNoteSavePolicy.isOwnerEdit(draft: normalised, baseline: withTable))
+        XCTAssertFalse(JarvisNoteSavePolicy.isOwnerEdit(draft: withTable, baseline: withTable))
+        XCTAssertTrue(JarvisNoteSavePolicy.isOwnerEdit(draft: withTable + "x", baseline: withTable))
+
+        let stamp = "20260311-120000"
+        func naming(_ title: String, _ body: String, leaving: Bool) -> JarvisNoteSavePolicy.Naming? {
+            JarvisNoteSavePolicy.naming(folder: "Work", typedTitle: title, body: body, leaving: leaving, stamp: stamp)
+        }
+        XCTAssertNil(naming("", "- [ ] Call back\n", leaving: false))
+        XCTAssertEqual(naming("Plan", "x", leaving: false)?.title, "Plan")
+        XCTAssertEqual(naming("", "- [ ] **Call** back\n", leaving: true)?.title, "Call back")
+        XCTAssertEqual(naming("", "", leaving: true)?.title, "Untitled")
+        XCTAssertTrue(try XCTUnwrap(naming("", "text", leaving: true)).path.hasPrefix("Work/"))
+    }
+
+    func testMoveTargetsIncludeSubfoldersAndTheirAncestorsIndented() {
+        func summary(_ path: String) -> VaultNoteSummary {
+            let directory = path.split(separator: "/").dropLast().joined(separator: "/")
+            return VaultNoteSummary(path: path, title: path, folder: directory.split(separator: "/").first.map(String.init) ?? "",
+                                    directory: directory, updatedAt: "2026-03-11T09:00:00Z")
+        }
+        let targets = JarvisNotesGrouping.moveTargets(
+            notes: [summary("Work/a.md"), summary("Work/Projects/b.md"), summary("Home/c.md")], directories: ["Work/Archive"]
+        )
+        XCTAssertEqual(targets.map(\.path), ["Work", "Work/Projects", "Work/Archive", "Home"])
+        XCTAssertEqual(targets.map(\.depth), [0, 1, 1, 0])
+        XCTAssertEqual(targets.first?.count, 2)
+    }
 }

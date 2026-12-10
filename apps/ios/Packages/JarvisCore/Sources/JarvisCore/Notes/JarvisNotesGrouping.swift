@@ -16,6 +16,22 @@ public struct JarvisNoteGroup: Equatable, Sendable, Identifiable {
     }
 }
 
+/// A folder in the Move sheet: its full path, its own name, how deep it sits and how many notes it holds.
+public struct JarvisNoteFolderTarget: Identifiable, Equatable, Sendable {
+    public let path: String
+    public let name: String
+    public let depth: Int
+    public let count: Int
+    public var id: String { path }
+
+    public init(path: String, name: String, depth: Int, count: Int) {
+        self.path = path
+        self.name = name
+        self.depth = depth
+        self.count = count
+    }
+}
+
 /// Pure list logic for the Notes screen: which folders the chips show, how notes are grouped by when they were
 /// last changed, and the "Today 09:12" stamp under each title. Only what the backend sends is used.
 public enum JarvisNotesGrouping {
@@ -34,10 +50,55 @@ public enum JarvisNotesGrouping {
         }
     }
 
+    /// Where a note sits, as passive text on its row: the whole folder path, so a note in a subfolder of the chosen
+    /// folder says which one. Nil for a note at the vault root.
+    public static func location(_ note: VaultNoteSummary) -> String? {
+        let path = note.directory.isEmpty ? note.folder : note.directory
+        return path.isEmpty ? nil : path.split(separator: "/").joined(separator: " / ")
+    }
+
+    /// Every folder a note can be moved into, subfolders included, in tree order. A folder's count covers the notes
+    /// in it and in the folders below it.
+    public static func moveTargets(notes: [VaultNoteSummary], directories: [String]) -> [JarvisNoteFolderTarget] {
+        var all = Set<String>()
+        for path in directories + notes.map(\.directory) where !path.isEmpty {
+            var current = ""
+            for part in path.split(separator: "/") {
+                current = current.isEmpty ? String(part) : current + "/" + String(part)
+                all.insert(current)
+            }
+        }
+        func count(_ path: String) -> Int {
+            notes.filter { $0.directory == path || $0.directory.hasPrefix(path + "/") }.count
+        }
+        func children(of parent: String) -> [String] {
+            all.filter { path in
+                guard parent.isEmpty || path.hasPrefix(parent + "/") else { return false }
+                return !path.dropFirst(parent.isEmpty ? 0 : parent.count + 1).contains("/")
+            }
+        }
+        var result: [JarvisNoteFolderTarget] = []
+        func walk(_ parent: String, depth: Int) {
+            let ranked = children(of: parent).map { (path: $0, count: count($0)) }.sorted {
+                $0.count != $1.count ? $0.count > $1.count : $0.path.localizedStandardCompare($1.path) == .orderedAscending
+            }
+            for child in ranked {
+                result.append(JarvisNoteFolderTarget(
+                    path: child.path, name: child.path.split(separator: "/").last.map(String.init) ?? child.path,
+                    depth: depth, count: child.count
+                ))
+                walk(child.path, depth: depth + 1)
+            }
+        }
+        walk("", depth: 0)
+        return result
+    }
+
     /// Pinned notes first in the owner's pin order, then the rest by last change: today, the last seven days, earlier.
-    /// A folder limits the list to the notes whose top-level folder it is; an empty folder shows every note.
+    /// A folder limits the list to the notes whose top-level folder it is, so its subfolders' notes are in it too; an
+    /// empty folder shows every note. Within a day group the stored sort applies: by last change, or by title.
     public static func groups(
-        notes: [VaultNoteSummary], pinned: [String], folder: String,
+        notes: [VaultNoteSummary], pinned: [String], folder: String, sort: JarvisNoteSort = .updated,
         now: Date = Date(), calendar: Calendar = .current
     ) -> [JarvisNoteGroup] {
         let scoped = folder.isEmpty ? notes : notes.filter { $0.folder == folder }
@@ -67,11 +128,14 @@ public enum JarvisNotesGrouping {
                 earlier.append(note)
             }
         }
+        func ordered(_ group: [VaultNoteSummary]) -> [VaultNoteSummary] {
+            sort == .updated ? group : group.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
         return [
             JarvisNoteGroup(kind: .pinned, notes: pinnedNotes),
-            JarvisNoteGroup(kind: .today, notes: today),
-            JarvisNoteGroup(kind: .week, notes: week),
-            JarvisNoteGroup(kind: .earlier, notes: earlier),
+            JarvisNoteGroup(kind: .today, notes: ordered(today)),
+            JarvisNoteGroup(kind: .week, notes: ordered(week)),
+            JarvisNoteGroup(kind: .earlier, notes: ordered(earlier)),
         ].filter { !$0.notes.isEmpty }
     }
 

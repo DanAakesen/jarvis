@@ -7,27 +7,31 @@ import UIKit
 extension JarvisNotePageView {
     // MARK: Saving
 
-    /// Writes the draft: creates the note once it has a title, then saves it against the version it was read at.
-    /// A failed write keeps the text on the page and says so; a conflict opens the comparison.
+    /// Writes the draft: creates the note once it has a name, then saves it against the version it was read at.
+    /// A failed write keeps the text on the page and says so; a conflict opens the comparison. While typing, a new note
+    /// without a title waits; when the owner is leaving it is saved under a title from its first line.
     @MainActor
-    func save() async {
+    func save(leaving: Bool = false) async {
         guard !saving, !deleted, isDirty else { return }
-        guard blockedReason == nil, let path = notePath else {
-            if draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { saveState = .needsTitle }
+        guard let target = pendingWrite(leaving: leaving) else {
+            saveState = .needsTitle
+            return
+        }
+        guard JarvisNotesLogic.validNoteText(target.content) else {
+            saveState = .failed
             return
         }
         saving = true
         saveState = .saving
-        let submitted = draftContent
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
-        await write(path: path, submitted: submitted, title: titleAtSubmit, body: bodyAtSubmit)
+        await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: leaving)
         saving = false
         if isDirty, case .saved = saveState { autosaveTick += 1 }
     }
 
     @MainActor
-    private func write(path: String, submitted: String, title: String, body: String) async {
+    private func write(path: String, submitted: String, title: String, body: String, explicit: Bool) async {
         do {
             if let baseline {
                 _ = try await client.saveNote(path: baseline.path, content: submitted, sha: baseline.sha)
@@ -36,7 +40,7 @@ extension JarvisNotePageView {
             }
             await rebase(path: path, title: title, body: body)
         } catch {
-            await handle(error, path: path, submitted: submitted)
+            await handle(error, path: path, submitted: submitted, explicit: explicit)
         }
     }
 
@@ -47,8 +51,14 @@ extension JarvisNotePageView {
         await JarvisAppCache.invalidateAll(.tasks)
         do {
             let fresh = try await client.readNote(path: path)
-            if draftTitle == title, bodyText == body { parts = JarvisNoteParts(fresh.content) }
+            if draftTitle == title, bodyText == body {
+                parts = JarvisNoteParts(fresh.content)
+                if draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    draftTitle = parts.displayedTitle(path: path)
+                }
+            }
             baseline = fresh
+            heldConflictSha = nil
             saveState = .saved(Date())
         } catch {
             saveState = .failed
@@ -57,11 +67,11 @@ extension JarvisNotePageView {
     }
 
     @MainActor
-    private func handle(_ error: Error, path: String, submitted: String) async {
+    private func handle(_ error: Error, path: String, submitted: String, explicit: Bool) async {
         let exists = (error as? JarvisNotesClientError) == .destinationExists
         switch JarvisNoteSaveFailure.classify(error) {
         case .conflict where baseline != nil && !exists:
-            await presentConflict(error, path: path, submitted: submitted)
+            await presentConflict(error, path: path, submitted: submitted, explicit: explicit)
         case .conflict:
             await adoptExisting(path: path, submitted: submitted)
         case .other where exists:
@@ -91,9 +101,11 @@ extension JarvisNotePageView {
         }
     }
 
-    /// A conflict keeps the draft. If the latest version already holds exactly this draft, the save did land.
+    /// A conflict keeps the draft. If the latest version already holds exactly this draft, the save did land. A conflict
+    /// the owner already chose to keep editing against is not raised again while the server version is the same; the
+    /// text stays unsaved ("Not saved") until the owner saves or leaves.
     @MainActor
-    private func presentConflict(_ error: Error, path: String, submitted: String) async {
+    private func presentConflict(_ error: Error, path: String, submitted: String, explicit: Bool) async {
         do {
             let latest: VaultNote
             if case let JarvisNotesClientError.noteConflict(sha?, content?) = error, let url = baseline?.url {
@@ -104,6 +116,8 @@ extension JarvisNotePageView {
             if latest.content == submitted {
                 baseline = latest
                 saveState = .saved(Date())
+            } else if !explicit, heldConflictSha == latest.sha {
+                saveState = .failed
             } else {
                 saveState = .failed
                 conflict = latest
@@ -121,13 +135,14 @@ extension JarvisNotePageView {
         draftTitle = parts.displayedTitle(path: latest.path)
         folder = latest.path.split(separator: "/").dropLast().joined(separator: "/")
         baseline = latest
+        heldConflictSha = nil
         conflict = nil
         saveState = .saved(Date())
     }
 
     // MARK: Move, duplicate, delete
 
-    /// Saves what is typed, then moves the note into a top-level folder. Undo moves it back.
+    /// Saves what is typed, then moves the note into a folder (a full path, subfolders included). Undo moves it back.
     @MainActor
     func move(to target: String) async {
         guard baseline != nil, !busy else { return }
@@ -183,16 +198,22 @@ extension JarvisNotePageView {
         showToast(copy[.noteExists])
     }
 
+    /// The owner confirmed. The draft is saved first, so Undo brings back the text as it is on the page; when that
+    /// fails the note stays.
     @MainActor
     func deleteNote() async {
         guard let current = baseline, !busy else { return }
         busy = true
         defer { busy = false }
+        guard await settle(leaving: false) else {
+            showToast(copy.saveFailed(noteTitle))
+            return
+        }
         do {
             let latest = try await client.readNote(path: current.path)
             try await client.deleteNote(path: latest.path, sha: latest.sha)
             deleted = true
-            onDeleted(latest.path, latest.content)
+            onDeleted(latest.path, latest.content, isPinned)
             dismiss()
         } catch {
             showToast(copy.message(for: error))
@@ -289,9 +310,7 @@ extension JarvisNotePageView {
         case .redo: JarvisNoteUndo.manager()?.redo()
         case .linkNote: sheet = .linkPicker(embed: false)
         case .embedNote: sheet = .linkPicker(embed: true)
-        case .tag:
-            insertAtCursor("#")
-            showToast(copy.tagSuggestionsUnavailable)
+        case .tag: showToast(copy.tagSuggestionsUnavailable)
         case .attach: sheet = .attach
         case .heading: prefixLine("## ")
         case .bold: wrap("**")

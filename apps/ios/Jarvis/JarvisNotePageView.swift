@@ -43,9 +43,9 @@ struct JarvisNotePageView: View {
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
     let graph: KnowledgeGraph?
-    let folders: [JarvisNoteFolderCount]
+    let folders: [JarvisNoteFolderTarget]
     let onChanged: () -> Void
-    let onDeleted: (_ path: String, _ content: String) -> Void
+    let onDeleted: (_ path: String, _ content: String, _ wasPinned: Bool) -> Void
     let onOpen: (String) -> Void
 
     @Environment(\.dismiss) var dismiss
@@ -65,19 +65,23 @@ struct JarvisNotePageView: View {
     @State var saving = false
     @State var autosaveTick = 0
     @State var conflict: VaultNote?
+    /// The server version the owner chose to keep editing against: the same conflict is not raised again for it.
+    @State var heldConflictSha: String?
     @State var toast: JarvisNotesToast?
     @State var tools = JarvisNoteToolStore.load()
     @State var sheet: PageSheet?
     @State var find: JarvisNoteFind?
     @State var leaveWarned = false
+    @State var closing = false
+    @State var confirmingDelete = false
     @State var busy = false
     @State var deleted = false
     @State var forcesKeyboardBar = false
 
     init(
         client: JarvisNotesClient, copy: JarvisNotesCopy, initial: VaultNote?, startFolder: String,
-        graph: KnowledgeGraph?, folders: [JarvisNoteFolderCount], onChanged: @escaping () -> Void,
-        onDeleted: @escaping (String, String) -> Void, onOpen: @escaping (String) -> Void
+        graph: KnowledgeGraph?, folders: [JarvisNoteFolderTarget], onChanged: @escaping () -> Void,
+        onDeleted: @escaping (String, String, Bool) -> Void, onOpen: @escaping (String) -> Void
     ) {
         self.client = client
         self.copy = copy
@@ -113,23 +117,29 @@ struct JarvisNotePageView: View {
         return JarvisNoteParts(newTitle: draftTitle, body: parts.body).content
     }
 
+    /// Only the owner's own change counts: a note that merely differs from the file because the editor writes a table
+    /// next to text with a blank line between them is not dirty, so opening and viewing a note never writes.
     var isDirty: Bool {
         guard let baseline else {
             return !draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
-        return draftContent != baseline.content
+        return JarvisNoteSavePolicy.isOwnerEdit(draft: draftContent, baseline: baseline.content)
     }
 
-    var notePath: String? {
-        guard let baseline else { return JarvisNotesLogic.notePath(folder: folder, title: draftTitle) }
-        return baseline.path
+    /// The file and text the next write would use. A new note needs a name: the typed title, or, when the owner is
+    /// leaving, one taken from its first line, so text is never dropped for lack of a title.
+    func pendingWrite(leaving: Bool) -> (path: String, content: String)? {
+        if let baseline { return (baseline.path, draftContent) }
+        guard let naming = JarvisNoteSavePolicy.naming(
+            folder: folder, typedTitle: draftTitle, body: bodyText, leaving: leaving, stamp: JarvisNoteSavePolicy.stamp()
+        ) else { return nil }
+        return (naming.path, JarvisNoteParts(newTitle: naming.title, body: bodyText).content)
     }
 
-    var blockedReason: String? {
-        if draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return copy[.saveNeedsTitle] }
-        if baseline == nil, notePath == nil { return copy[.saveNeedsTitle] }
-        return JarvisNotesLogic.validNoteText(draftContent) ? nil : copy.unavailable
+    func blockedReason(leaving: Bool) -> String? {
+        guard let write = pendingWrite(leaving: leaving) else { return copy[.saveNeedsTitle] }
+        return JarvisNotesLogic.validNoteText(write.content) ? nil : copy.unavailable
     }
 
     var noteTitle: String { draftTitle.isEmpty ? copy.untitled : draftTitle }
@@ -172,8 +182,9 @@ struct JarvisNotePageView: View {
             if case let .body(id) = next { activeBlock = id }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { Task { await save() } }
+            if phase != .active { Task { await save(leaving: true) } }
         }
+        .onChange(of: draftContent) { _, _ in leaveWarned = false }
         .task(id: AutosaveKey(hash: draftContent.hashValue, tick: autosaveTick)) {
             guard isDirty else { return }
             try? await Task.sleep(for: .milliseconds(900))
@@ -191,15 +202,28 @@ struct JarvisNotePageView: View {
             await applyScreenshotState()
             #endif
         }
-        .onDisappear { onChanged() }
+        .onDisappear {
+            // Any way out (tab switch, deep link, swipe back) keeps the text.
+            Task {
+                _ = await settle(leaving: true)
+                onChanged()
+            }
+        }
         .sheet(item: $sheet) { presented in sheetContent(presented) }
+        .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text("\(noteTitle)\n\(copy[.deleteNoteMessage])")
+        }
         .sheet(item: $conflict) { latest in
             JarvisNoteConflictSheet(
                 copy: copy, draft: draftContent, latest: latest,
-                onKeepEditing: { conflict = nil },
+                onKeepEditing: { heldConflictSha = latest.sha; conflict = nil },
                 onUseLatest: { applyLatest(latest) },
                 onSaveOverLatest: {
                     baseline = latest
+                    heldConflictSha = nil
                     conflict = nil
                     autosaveTick += 1
                 }
@@ -338,7 +362,7 @@ struct JarvisNotePageView: View {
                 .disabled(baseline == nil)
             Button { sheet = .properties } label: { Label(copy.properties, systemImage: "info.circle") }
             Divider()
-            Button(role: .destructive) { Task { await deleteNote() } } label: {
+            Button(role: .destructive) { confirmingDelete = true } label: {
                 Label(copy.deleteAction, systemImage: "trash")
             }
             .disabled(baseline == nil)
@@ -378,20 +402,40 @@ struct JarvisNotePageView: View {
 
     // MARK: Leaving
 
-    /// Every way out saves first. If the text cannot be saved it stays on the page, and a second tap leaves anyway.
+    /// Every way out saves first, after any write already under way has finished. If the text cannot be saved it stays
+    /// on the page with the reason, and a second tap leaves anyway.
     func close() async {
+        guard !closing else { return }
+        closing = true
+        defer { closing = false }
         focus = nil
-        if isDirty, blockedReason == nil { await save() }
-        if isDirty {
-            if leaveWarned || bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                dismiss()
-            } else {
-                leaveWarned = true
-                showToast(blockedReason ?? copy.saveFailed(noteTitle))
-            }
-            return
+        if await settle(leaving: true) {
+            dismiss()
+        } else if leaveWarned {
+            dismiss()
+        } else {
+            leaveWarned = true
+            showToast(blockedReason(leaving: true) ?? copy.saveFailed(noteTitle))
         }
-        dismiss()
+    }
+
+    /// Waits for a running save, then saves what is still unsaved, until nothing is left or a save fails.
+    @MainActor
+    func settle(leaving: Bool) async -> Bool {
+        for _ in 0..<4 {
+            while saving {
+                guard !Task.isCancelled else { return false }
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            if deleted || !isDirty { return true }
+            guard blockedReason(leaving: leaving) == nil else { return false }
+            await save(leaving: leaving)
+            switch saveState {
+            case .failed, .needsTitle: return false
+            default: break
+            }
+        }
+        return deleted || !isDirty
     }
 
     func togglePin() {
@@ -407,7 +451,7 @@ struct JarvisNotePageView: View {
             JarvisNoteToolListSheet(copy: copy, layout: $tools) { sheet = nil }
         case .move:
             JarvisNoteMoveSheet(
-                copy: copy, folders: folders, current: folder.split(separator: "/").first.map(String.init) ?? "",
+                copy: copy, folders: folders, current: folder,
                 onMove: { target in sheet = nil; Task { await move(to: target) } },
                 onClose: { sheet = nil }
             )

@@ -2,12 +2,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-struct JarvisNoteFolderCount: Identifiable, Equatable {
-    let name: String
-    let count: Int
-    var id: String { name }
-}
-
 /// A sheet's title row: the heading and the close button.
 private struct JarvisNoteSheetHeader: View {
     let title: String
@@ -25,11 +19,11 @@ private struct JarvisNoteSheetHeader: View {
     }
 }
 
-/// Move to folder (ScreenPhoneNoteOpen): the top-level folders with how many notes each holds, the current one
-/// ticked, and New folder. Choosing one moves the note at once.
+/// Move to folder (ScreenPhoneNoteOpen): every folder, subfolders indented, with how many notes each holds, the
+/// current one ticked, and New folder. Choosing one moves the note at once; choosing the current one does nothing.
 struct JarvisNoteMoveSheet: View {
     let copy: JarvisNotesCopy
-    let folders: [JarvisNoteFolderCount]
+    let folders: [JarvisNoteFolderTarget]
     let current: String
     let onMove: (String) -> Void
     let onClose: () -> Void
@@ -44,7 +38,7 @@ struct JarvisNoteMoveSheet: View {
             ScrollView {
                 JarvisPanel(isFlush: true) {
                     ForEach(folders) { folder in
-                        row(folder, isCurrent: folder.name == current)
+                        row(folder, isCurrent: folder.path == current)
                         JarvisDivider()
                     }
                     JarvisRowButton(identifier: "note.move.new", action: { creating = true }) {
@@ -76,9 +70,9 @@ struct JarvisNoteMoveSheet: View {
         }
     }
 
-    private func row(_ folder: JarvisNoteFolderCount, isCurrent: Bool) -> some View {
+    private func row(_ folder: JarvisNoteFolderTarget, isCurrent: Bool) -> some View {
         let palette = design.palette
-        return JarvisRowButton(identifier: "note.move." + folder.name, action: { onMove(folder.name) }) {
+        return JarvisRowButton(identifier: "note.move." + folder.path, action: { onMove(folder.path) }) {
             HStack(spacing: 10) {
                 Image(systemName: JarvisNoteGlyph.folder)
                     .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkMuted)
@@ -92,6 +86,7 @@ struct JarvisNoteMoveSheet: View {
                         .accessibilityHidden(true)
                 }
             }
+            .padding(.leading, NoteSpace.s4 * CGFloat(folder.depth))
             .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
         }
         .accessibilityValue(isCurrent ? "Current folder" : "")

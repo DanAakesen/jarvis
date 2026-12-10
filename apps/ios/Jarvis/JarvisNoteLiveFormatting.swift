@@ -8,6 +8,7 @@ import UIKit
 extension JarvisNoteTextView: NSLayoutManagerDelegate {
     private static let displayedGlyph = NSAttributedString.Key("JarvisNoteDisplayedGlyph")
     private static let blankLineSize: CGFloat = 8
+    private static let checkboxGap: CGFloat = 6
 
     func formatDocument() {
         guard markedTextRange == nil, !isFormatting else { return }
@@ -24,6 +25,7 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
         lastSelectedLines = selectedLines
         lastSizeCategory = sizeCategory
         lastFindMarks = findMarks
+        checkboxes = []
 
         let palette = JarvisDesignPalette.current
         let baseFont = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
@@ -93,6 +95,7 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
         layoutManager.invalidateGlyphs(forCharacterRange: whole, changeInLength: 0, actualCharacterRange: nil)
         typingAttributes = base
         invalidateIntrinsicContentSize()
+        setNeedsLayout()
     }
 
     private func formatPrefix(_ block: JarvisNoteDocument.Block, range: NSRange) {
@@ -101,25 +104,53 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
             // Keep indentation and the final space. Use the marker's glyph slot for the visual bullet.
             let leading = block.prefix.prefix(while: { $0.isWhitespace }).utf16.count
             let marker = range.location + leading
-            // An empty box has no glyph in some fonts, so the first look-alike the font cascade can draw is used.
-            let candidates: [UInt16] = block.isChecklist ? (block.isChecked ? [0x2611] : [0x2610, 0x25A2, 0x25A1, 0x25FB, 0x25CB]) : [0x2022]
             let markerRange = NSRange(location: marker, length: 1)
             let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
-            var chosen: (symbol: UInt16, font: CTFont) = (candidates[0], font as CTFont)
-            for symbol in candidates {
-                let character = String(decoding: [symbol], as: UTF16.self)
-                let candidateFont = CTFontCreateForString(font as CTFont, character as CFString, CFRange(location: 0, length: 1))
-                var unit = UniChar(symbol)
+            if block.isChecklist {
+                // A box is drawn over the marker's slot (JarvisNoteCheckboxView), so the slot is a space made as wide as
+                // the box; no font has to carry a box glyph.
+                let space = (" " as NSString).size(withAttributes: [.font: font]).width
+                textStorage.addAttributes([Self.displayedGlyph: 0x20,
+                                           .kern: max(0, JarvisNoteCheckboxView.side + Self.checkboxGap - space)], range: markerRange)
+                checkboxes.append(JarvisNoteCheckbox(range: markerRange, isChecked: block.isChecked))
+            } else {
+                var chosen = font as CTFont
+                var unit = UniChar(0x2022)
                 var glyph: CGGlyph = 0
-                if CTFontGetGlyphsForCharacters(candidateFont, &unit, &glyph, 1) {
-                    chosen = (symbol, candidateFont)
-                    break
+                if !CTFontGetGlyphsForCharacters(chosen, &unit, &glyph, 1) {
+                    chosen = CTFontCreateForString(font as CTFont, "\u{2022}" as CFString, CFRange(location: 0, length: 1))
                 }
+                textStorage.addAttributes([.font: chosen as UIFont, Self.displayedGlyph: 0x2022], range: markerRange)
             }
-            textStorage.addAttributes([.font: chosen.font as UIFont, Self.displayedGlyph: Int(chosen.symbol)], range: markerRange)
             hide(NSRange(location: marker + 1, length: max(0, NSMaxRange(range) - marker - 2)))
         } else if !block.isBullet {
             hide(range)
+        }
+    }
+
+    /// Puts each box over the space left for it. Called after every layout, so the boxes follow the text.
+    func placeCheckboxes() {
+        while checkboxViews.count > checkboxes.count { checkboxViews.removeLast().removeFromSuperview() }
+        while checkboxViews.count < checkboxes.count {
+            let view = JarvisNoteCheckboxView()
+            addSubview(view)
+            checkboxViews.append(view)
+        }
+        for (index, box) in checkboxes.enumerated() {
+            let view = checkboxViews[index]
+            guard NSMaxRange(box.range) <= textStorage.length else { view.isHidden = true; continue }
+            let glyphs = layoutManager.glyphRange(forCharacterRange: box.range, actualCharacterRange: nil)
+            guard glyphs.length > 0 else { view.isHidden = true; continue }
+            let slot = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+            let line = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            let side = JarvisNoteCheckboxView.side
+            view.frame = CGRect(
+                x: slot.minX + textContainerInset.left,
+                y: line.midY - side / 2 + textContainerInset.top,
+                width: side, height: side
+            )
+            view.isChecked = box.isChecked
+            view.isHidden = false
         }
     }
 

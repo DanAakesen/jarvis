@@ -40,7 +40,7 @@ extension JarvisNotesArea {
 
     var notesListPage: some View {
         let notes = listNotes
-        let groups = JarvisNotesGrouping.groups(notes: notes, pinned: pinnedPaths, folder: selectedFolder)
+        let groups = JarvisNotesGrouping.groups(notes: notes, pinned: pinnedPaths, folder: selectedFolder, sort: noteSort)
         let isLoading = graph == nil && directoryNotes.isEmpty && loadError == nil
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
@@ -67,6 +67,7 @@ extension JarvisNotesArea {
             .padding(.bottom, NoteSpace.s8 + NoteSpace.s7)
         }
         .refreshable { await loadSelectedTab(force: true) }
+        .task(id: "\(selectedFolder)|\(graph == nil && failedReads.contains(.graph))") { await loadFallbackDirectories() }
         .accessibilityIdentifier("notes.scroll")
         .overlay(alignment: .bottomTrailing) {
             if !keyboard.isVisible { newNoteButton }
@@ -97,7 +98,7 @@ extension JarvisNotesArea {
 
     private func listRow(_ note: VaultNoteSummary, isPinned: Bool, isLast: Bool) -> some View {
         let palette = design.palette
-        let meta = [note.folder.isEmpty ? nil : note.folder, JarvisNotesGrouping.stamp(note.updatedAt)]
+        let meta = [JarvisNotesGrouping.location(note), JarvisNotesGrouping.stamp(note.updatedAt)]
             .compactMap { $0 }.joined(separator: " \u{00B7} ")
         let busy = openingNotePaths.contains(note.path)
         let actions = [
@@ -214,17 +215,30 @@ extension JarvisNotesArea {
         newNotePresented = true
     }
 
+    /// The list normally comes from the graph. When that read failed, the notes of every folder under the chosen chip
+    /// are read one by one so subfolder notes still show up.
+    func loadFallbackDirectories() async {
+        guard graph == nil, failedReads.contains(.graph) else { return }
+        let wanted = (tree?.directories ?? []).filter {
+            selectedFolder.isEmpty || $0 == selectedFolder || $0.hasPrefix(selectedFolder + "/")
+        }
+        for directory in wanted where directoryNotes[directory] == nil {
+            guard !Task.isCancelled else { return }
+            await loadDirectory(directory, offset: 0)
+        }
+    }
+
     /// The open note, for an existing note or a new one. Delete leaves the page, then offers Undo here on the list.
     func notePage(client: JarvisNotesClient, initial: VaultNote?, startFolder: String?) -> some View {
         JarvisNotePageView(
             client: client, copy: copy, initial: initial, startFolder: startFolder ?? "", graph: graph,
-            folders: JarvisNotesGrouping.folderCounts(listNotes).map { JarvisNoteFolderCount(name: $0.name, count: $0.count) },
+            folders: JarvisNotesGrouping.moveTargets(notes: listNotes, directories: tree?.directories ?? []),
             onChanged: { refreshVersion += 1 },
-            onDeleted: { path, content in
+            onDeleted: { path, content, wasPinned in
                 Task {
                     await noteDeleted(path)
                     showToast(copy.deletedToast, actionTitle: copy.undo) {
-                        Task { await restoreNote(path: path, content: content) }
+                        Task { await restoreNote(path: path, content: content, wasPinned: wasPinned) }
                     }
                 }
             },
@@ -258,10 +272,11 @@ extension JarvisNotesArea {
         defer { _ = openingNotePaths.remove(path) }
         do {
             let note = try await client.readNote(path: path)
+            let wasPinned = pinnedPaths.contains(note.path)
             try await client.deleteNote(path: note.path, sha: note.sha)
             await noteDeleted(note.path)
             showToast(copy.deletedToast, actionTitle: copy.undo) {
-                Task { await restoreNote(path: note.path, content: note.content) }
+                Task { await restoreNote(path: note.path, content: note.content, wasPinned: wasPinned) }
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -271,11 +286,13 @@ extension JarvisNotesArea {
         }
     }
 
-    func restoreNote(path: String, content: String) async {
+    /// Undo writes the same text back and puts the pin back where the note had one.
+    func restoreNote(path: String, content: String, wasPinned: Bool) async {
         guard let client else { return }
         do {
             _ = try await client.createNote(path: path, content: content)
             await JarvisAppCache.invalidateAll(.notes)
+            if wasPinned { await setPinned(path, pinned: true) }
             refreshVersion += 1
         } catch {
             notice = message(for: error)

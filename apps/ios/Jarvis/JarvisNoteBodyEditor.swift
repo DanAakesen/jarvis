@@ -8,6 +8,66 @@ struct JarvisNoteFindMarks: Equatable {
     var current: NSRange?
 }
 
+/// A task's box, drawn as in ScreenPhoneNoteOpen: an outlined rounded square, or the accent square with a check.
+final class JarvisNoteCheckboxView: UIView {
+    static let side: CGFloat = 18
+    private static let radius: CGFloat = 5
+    private static let stroke: CGFloat = 1.5
+    private static let checkStroke: CGFloat = 2
+
+    var isChecked = false {
+        didSet { if isChecked != oldValue { setNeedsDisplay() } }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        setNeedsDisplay()
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        let palette = JarvisDesignPalette.current
+        let inset = Self.stroke / 2
+        let box = UIBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), cornerRadius: Self.radius)
+        if isChecked {
+            UIColor(palette.accent).setFill()
+            box.fill()
+            let check = UIBezierPath()
+            let size = bounds.width
+            check.move(to: CGPoint(x: size * 0.26, y: size * 0.52))
+            check.addLine(to: CGPoint(x: size * 0.43, y: size * 0.69))
+            check.addLine(to: CGPoint(x: size * 0.75, y: size * 0.33))
+            check.lineWidth = Self.checkStroke
+            check.lineCapStyle = .round
+            check.lineJoinStyle = .round
+            UIColor(palette.onAccent).setStroke()
+            check.stroke()
+        } else {
+            box.lineWidth = Self.stroke
+            UIColor(palette.inkMuted).setStroke()
+            box.stroke()
+        }
+    }
+}
+
+struct JarvisNoteCheckbox: Equatable {
+    var range: NSRange
+    var isChecked: Bool
+}
+
 /// Handles Return at the keyboard boundary to leave pasted Markdown and toolbar edits intact.
 final class JarvisNoteTextView: UITextView {
     private var pasting = false
@@ -17,6 +77,13 @@ final class JarvisNoteTextView: UITextView {
     var isFormatting = false
     var findMarks = JarvisNoteFindMarks()
     var lastFindMarks = JarvisNoteFindMarks()
+    var checkboxes: [JarvisNoteCheckbox] = []
+    var checkboxViews: [JarvisNoteCheckboxView] = []
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        placeCheckboxes()
+    }
 
     override func paste(_ sender: Any?) {
         pasting = true
