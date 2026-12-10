@@ -28,14 +28,16 @@ targets:
         excludes:
           - "Broadcast/**"
       - path: Shared
-      # The simulator gallery renders the extension's actual layouts, not copies.
+      # The simulator gallery and the debug previews render the extension's actual layouts, not copies.
       - path: Widgets/JarvisWidgetComponents.swift
       - path: Widgets/JarvisHomeWidgetViews.swift
-      - path: Widgets/JarvisWidgetOrb.swift
+      - path: Widgets/JarvisAgendaWidgetViews.swift
+      - path: Widgets/JarvisLockWidgetViews.swift
       - path: Widgets/JarvisGymWidgetViews.swift
       - path: Widgets/JarvisFactoryWidgetViews.swift
       - path: Widgets/JarvisNotesWidgetViews.swift
       - path: Widgets/JarvisWidgetSamples.swift
+      - path: WidgetPreviews
     dependencies:
       - package: JarvisCore
         product: JarvisCore
@@ -136,6 +138,7 @@ targets:
     sources:
       - path: VoiceActivity
       - path: Shared
+      - path: Jarvis/Fonts
       - path: Jarvis/JarvisDesignSystem.swift
       - path: Jarvis/JarvisSurfacePalette.swift
       - path: Jarvis/JarvisControls.swift
@@ -162,7 +165,9 @@ targets:
       - path: Jarvis/JarvisTaskTitle.swift
       - path: Shared/FactoryTaskActivityAttributes.swift
       - path: Shared/FactoryTaskActivitySurface.swift
+      - path: Shared/JarvisWidgetDesign.swift
       - path: Shared/FactoryWidgetIntents.swift
+      - path: Jarvis/Fonts
     dependencies:
       - package: JarvisCore
         product: JarvisCore

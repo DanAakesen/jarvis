@@ -18,6 +18,10 @@ struct JarvisApp: App {
                 JarvisNotesGraphPreviewScreen()
                     .jarvisDesignRoot()
                     .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+            } else if ProcessInfo.processInfo.arguments.contains("--widgets-preview") {
+                JarvisWidgetsPreviewScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
+                JarvisActivitiesPreviewScreen()
             } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
                 JarvisHealthCardPreviewScreen()
                     .jarvisDesignRoot()
