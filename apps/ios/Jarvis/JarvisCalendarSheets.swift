@@ -44,12 +44,14 @@ struct JarvisCalendarsSheet: View {
                         icloudGroup
                     }
                     addAccountRow
-                    newEventsRow
                 }
                 .padding(.horizontal, theme.spacing.large)
-                .padding(.bottom, theme.spacing.xxLarge)
+                .padding(.bottom, theme.spacing.large)
             }
             .scrollIndicators(.hidden)
+            newEventsRow
+                .padding(.horizontal, theme.spacing.large)
+                .padding(.bottom, theme.spacing.small)
         }
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
@@ -74,40 +76,41 @@ struct JarvisCalendarsSheet: View {
 
     @ViewBuilder private var googleGroup: some View {
         if !model.calendars.isEmpty {
-            VStack(alignment: .leading, spacing: theme.spacing.small) {
-                JarvisGroupHeading(title: "Google", count: model.calendars.count)
-                JarvisPanel(isFlush: true) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(model.calendars.enumerated()), id: \.element.id) { index, info in
-                            calendarRow(info, isLast: index == model.calendars.count - 1)
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 0) {
+                groupTitle("Google")
+                ForEach(Array(model.calendars.enumerated()), id: \.element.id) { _, info in
+                    calendarRow(info)
                 }
             }
         }
     }
 
+    private func groupTitle(_ title: String) -> some View {
+        Text(title)
+            .font(JarvisFont.font(size: 12, weight: .medium))
+            .foregroundStyle(palette.inkMuted)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, theme.spacing.xSmall)
+    }
+
     /// iCloud has no connection in the backend yet, so the group says so instead of showing calendars.
     private var icloudGroup: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.small) {
-            JarvisGroupHeading(title: "iCloud")
-            JarvisPanel(isFlush: true) {
-                Text("Not connected. iCloud calendars cannot be added yet.")
-                    .font(JarvisFont.font(size: 13))
-                    .foregroundStyle(palette.inkMuted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(theme.spacing.large)
-            }
+        VStack(alignment: .leading, spacing: 0) {
+            groupTitle("iCloud")
+            Text("Not connected. iCloud calendars cannot be added yet.")
+                .font(JarvisFont.font(size: 13))
+                .foregroundStyle(palette.inkFaint)
         }
         .accessibilityIdentifier("calendar.calendars.icloud")
     }
 
-    private func calendarRow(_ info: JarvisCalendarInfo, isLast: Bool) -> some View {
+    private func calendarRow(_ info: JarvisCalendarInfo) -> some View {
         let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: info), palette: palette)
         let binding = Binding(get: { model.isShown(info) }, set: { model.setShown(info, $0) })
         let label = info.isReadOnly ? "read only" : (info.isShared ? "shared" : nil)
         return HStack(spacing: theme.spacing.small) {
-            Circle().fill(colour)
+            RoundedRectangle(cornerRadius: JarvisCalendarMetrics.calendarSwatchRadius, style: .continuous)
+                .fill(colour)
                 .frame(width: JarvisCalendarMetrics.calendarDot, height: JarvisCalendarMetrics.calendarDot)
                 .accessibilityHidden(true)
             Text(info.name)
@@ -118,48 +121,63 @@ struct JarvisCalendarsSheet: View {
                 Text(label).font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             Spacer(minLength: 0)
-            Toggle(info.name, isOn: binding)
-                .labelsHidden()
+            Toggle(isOn: binding) { EmptyView() }
                 .toggleStyle(JarvisToggleStyle())
+                .fixedSize()
+                .accessibilityLabel(info.name)
                 .accessibilityIdentifier("calendar.calendars.toggle")
         }
-        .padding(.horizontal, theme.spacing.large)
         .frame(minHeight: theme.size.touchTarget)
-        .overlay(alignment: .bottom) { if !isLast { JarvisDivider() } }
         .accessibilityElement(children: .contain)
     }
 
     private var addAccountRow: some View {
-        JarvisLabelledButton(
-            title: "Add an account",
-            systemImage: "plus",
-            identifier: "calendar.calendars.add",
-            isFullWidth: true,
-            isLeading: true
-        ) { showsAddAccount = true }
+        Button { showsAddAccount = true } label: {
+            HStack(spacing: theme.spacing.xSmall) {
+                JarvisIcon(systemName: "plus")
+                Text("Add an account").font(JarvisFont.font(size: 14, weight: .medium))
+            }
+            .foregroundStyle(palette.accentInk)
+            .frame(minHeight: theme.size.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("calendar.calendars.add")
     }
 
     @ViewBuilder private var newEventsRow: some View {
         if let target = model.newEventCalendar {
-            HStack(spacing: theme.spacing.small) {
-                Text("New events go to")
-                    .font(JarvisFont.font(size: 13))
-                    .foregroundStyle(palette.inkMuted)
-                Spacer(minLength: 0)
-                if model.writableCalendars.count > 1 {
-                    JarvisMenuButton(
-                        title: "Calendar for new events",
-                        systemImage: "chevron.down",
-                        identifier: "calendar.calendars.target",
-                        text: target.name
-                    ) {
-                        ForEach(model.writableCalendars) { info in
-                            Button(info.name) { model.setNewEventCalendar(info) }
+            VStack(spacing: 0) {
+                JarvisDivider()
+                HStack(spacing: theme.spacing.small) {
+                    Text("New events go to")
+                        .font(JarvisFont.font(size: 13))
+                        .foregroundStyle(palette.inkMuted)
+                    Spacer(minLength: 0)
+                    if model.writableCalendars.count > 1 {
+                        Menu {
+                            ForEach(model.writableCalendars) { info in
+                                Button(info.name) { model.setNewEventCalendar(info) }
+                            }
+                        } label: {
+                            HStack(spacing: theme.spacing.xSmall) {
+                                Text(target.name).lineLimit(1)
+                                JarvisIcon(systemName: "chevron.down")
+                            }
+                            .font(JarvisFont.font(size: 13, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, theme.spacing.small)
+                            .frame(height: theme.size.touchTarget)
+                            .contentShape(Rectangle())
                         }
+                        .accessibilityLabel("Calendar for new events")
+                        .accessibilityValue(target.name)
+                        .accessibilityIdentifier("calendar.calendars.target")
+                    } else {
+                        Text(target.name).font(JarvisFont.font(size: 13, weight: .medium)).foregroundStyle(palette.ink)
                     }
-                } else {
-                    Text(target.name).font(JarvisFont.font(size: 13, weight: .medium)).foregroundStyle(palette.ink)
                 }
+                .frame(minHeight: theme.size.touchTarget)
             }
             .accessibilityElement(children: .contain)
         }
@@ -289,13 +307,15 @@ struct JarvisCalendarSheetHeader: View {
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        HStack(alignment: .center, spacing: theme.spacing.small) {
-            Text(title)
-                .jarvisType(.title)
-                .foregroundStyle(design.palette.ink)
-                .accessibilityAddTraits(.isHeader)
-            if let note {
-                Text(note).font(JarvisFont.font(size: 12)).foregroundStyle(design.palette.inkFaint)
+        HStack(alignment: .top, spacing: theme.spacing.small) {
+            VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                Text(title)
+                    .jarvisType(.title)
+                    .foregroundStyle(design.palette.ink)
+                    .accessibilityAddTraits(.isHeader)
+                if let note {
+                    Text(note).font(JarvisFont.font(size: 12)).foregroundStyle(design.palette.inkFaint)
+                }
             }
             Spacer(minLength: 0)
             JarvisSheetCloseButton(title: closeTitle, action: onClose)

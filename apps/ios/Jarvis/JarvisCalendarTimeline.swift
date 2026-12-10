@@ -257,8 +257,8 @@ struct JarvisCalendarWeek: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(entry.title)
                     .font(JarvisFont.font(size: 9.5, weight: .medium))
-                    .lineLimit(height > hour ? 3 : 1)
-                if height > hour * 0.9 {
+                    .lineLimit(slot.lanes > 1 ? 1 : (height > hour ? 3 : 1))
+                if height > hour * 0.9, slot.lanes == 1 {
                     Text(format.time(entry.start))
                         .font(JarvisFont.font(size: 9))
                         .monospacedDigit()

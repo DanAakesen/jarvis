@@ -198,12 +198,14 @@ private struct JarvisCalendarHeader: View {
                         items: JarvisCalendarMode.allCases.map {
                             JarvisTabItem(tag: $0, title: $0.title, identifier: "calendar.mode.\($0.rawValue)")
                         },
-                        selection: Bindable(model).mode, isHug: true
+                        selection: Bindable(model).mode
                     )
                     JarvisFloatingBarSeparator()
                     JarvisFloatingBarButton(title: "Today", systemImage: nil, identifier: "calendar.today") {
                         model.goToToday()
                     }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     JarvisFloatingBarButton(
                         title: "Calendars", systemImage: "square.3.layers.3d", identifier: "calendar.layers"
                     ) { model.isCalendarsPresented = true }
@@ -280,8 +282,8 @@ private struct JarvisCalendarSearchResults: View {
         } label: {
             HStack(spacing: theme.spacing.small) {
                 VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                    Text(format.weekdayShort(entry.start))
-                        .font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkMuted)
+                    Text(format.weekdayShort(entry.start) + " " + format.text(entry.start, .dateTime.month(.abbreviated)))
+                        .font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkMuted).lineLimit(1)
                     Text(format.dayNumber(entry.start))
                         .font(JarvisFont.font(size: 16, weight: .semibold)).foregroundStyle(palette.ink)
                 }

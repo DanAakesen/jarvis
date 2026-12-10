@@ -165,7 +165,7 @@ extension JarvisCalendarModel {
     }
 
     func applyLaunchActions(_ arguments: [String]) async {
-        guard !launchApplied else { return }
+        guard !launchApplied, !Task.isCancelled, state == .loaded else { return }
         launchApplied = true
         if arguments.contains("--screenshot-calendar-sheet=calendars")
             || arguments.contains("--screenshot-calendar-sheet=accounts") {

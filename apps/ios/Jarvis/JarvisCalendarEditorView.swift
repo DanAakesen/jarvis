@@ -109,8 +109,9 @@ struct JarvisCalendarEditorBox: View {
     // MARK: Editing
 
     private var editBody: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            JarvisField(label: "", text: text(\.title), placeholder: "Title", identifier: "calendar.editor.title")
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            titleField
+            JarvisDivider()
             if session.isInstance { applyTo }
             whenRows
             if session.showsRepeat { repeatRows }
@@ -125,8 +126,23 @@ struct JarvisCalendarEditorBox: View {
                 JarvisTextButton(title: "Place, notes and more", identifier: "calendar.editor.more") { showsMore = true }
             }
             notices
+            JarvisDivider()
             footer
         }
+    }
+
+    private var titleField: some View {
+        HStack(spacing: theme.spacing.small) {
+            Capsule()
+                .fill(JarvisCalendarPalette.colour(slot: model.colourSlot(calendarId: session.active.calendarId), palette: palette))
+                .frame(width: JarvisCalendarMetrics.colourBar, height: JarvisCalendarMetrics.rowBarHeight / 2)
+            TextField("Title", text: text(\.title), prompt: Text("Title").foregroundStyle(palette.inkFaint))
+                .font(JarvisFont.font(size: 15, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .tint(palette.accent)
+                .accessibilityIdentifier("calendar.editor.title")
+        }
+        .frame(minHeight: theme.size.touchTarget)
     }
 
     private func fieldRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
@@ -161,37 +177,49 @@ struct JarvisCalendarEditorBox: View {
 
     private var whenRows: some View {
         let draft = session.active
+        let dateChip = JarvisCalendarDateChip(
+            title: "Date", text: format.dayMonthYear(draft.start),
+            selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
+            components: .date, identifier: "calendar.editor.date"
+        )
+        let allDayChip = JarvisChip(title: "All day", isOn: draft.allDay, isLarge: false, identifier: "calendar.editor.allDay") {
+            session.setAllDay(!draft.allDay)
+        }
+        let sameDay = format.isSameDay(draft.start, draft.end)
+        let timed = Group {
+            JarvisCalendarDateChip(
+                title: "Start", text: format.time(draft.start),
+                selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
+                components: .hourAndMinute, identifier: "calendar.editor.start"
+            )
+            Text("to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+            JarvisCalendarDateChip(
+                title: "End", text: sameDay ? format.time(draft.end) : format.dayMonthYear(draft.end) + " " + format.time(draft.end),
+                selection: Binding(get: { draft.end }, set: { session.setEnd($0) }), minimum: draft.start,
+                components: sameDay ? .hourAndMinute : [.date, .hourAndMinute], identifier: "calendar.editor.end"
+            )
+        }
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            fieldRow("When") {
-                DatePicker("Date", selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
-                           displayedComponents: .date)
-                    .labelsHidden()
-                    .accessibilityIdentifier("calendar.editor.date")
-                JarvisChip(title: "All day", isOn: draft.allDay, isLarge: false, identifier: "calendar.editor.allDay") {
-                    session.setAllDay(!draft.allDay)
-                }
-            }
             if draft.allDay {
-                fieldRow("Until") {
-                    DatePicker("Last day", selection: Binding(
-                        get: { format.addDays(-1, to: draft.end) },
-                        set: { session.setEnd(format.addDays(1, to: $0)) }
-                    ), in: format.startOfDay(draft.start)..., displayedComponents: .date)
-                        .labelsHidden()
+                fieldRow("When") {
+                    dateChip
+                    Text("to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
+                    JarvisCalendarDateChip(
+                        title: "Last day", text: format.dayMonthYear(format.addDays(-1, to: draft.end)),
+                        selection: Binding(
+                            get: { format.addDays(-1, to: draft.end) },
+                            set: { session.setEnd(format.addDays(1, to: $0)) }
+                        ), minimum: format.startOfDay(draft.start), components: .date, identifier: "calendar.editor.lastDay"
+                    )
+                    allDayChip
                 }
             } else {
-                fieldRow("Time") {
-                    DatePicker("Start", selection: Binding(get: { draft.start }, set: { session.setStart($0) }),
-                               displayedComponents: .hourAndMinute)
-                        .labelsHidden()
-                        .accessibilityIdentifier("calendar.editor.start")
-                    Text("to").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
-                    let endComponents: DatePickerComponents = format.isSameDay(draft.start, draft.end)
-                        ? .hourAndMinute : [.date, .hourAndMinute]
-                    DatePicker("End", selection: Binding(get: { draft.end }, set: { session.setEnd($0) }),
-                               in: draft.start..., displayedComponents: endComponents)
-                        .labelsHidden()
-                        .accessibilityIdentifier("calendar.editor.end")
+                ViewThatFits(in: .horizontal) {
+                    fieldRow("When") { dateChip; timed; allDayChip }
+                    VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                        fieldRow("When") { dateChip; allDayChip }
+                        fieldRow("Time") { timed }
+                    }
                 }
             }
         }
@@ -211,19 +239,17 @@ struct JarvisCalendarEditorBox: View {
         let custom = isCustomRepeat
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             fieldRow("Repeat") {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: theme.spacing.xSmall) {
-                        repeatChip("Never", .never, on: rule.choice == .never)
-                        repeatChip("Daily", .daily, on: rule.choice == .daily && !custom)
-                        repeatChip("Weekly", .weekly, on: rule.choice == .weekly && !custom)
-                        repeatChip("Monthly", .monthly, on: rule.choice == .monthly && !custom)
-                        repeatChip("Yearly", .yearly, on: rule.choice == .yearly && !custom)
-                        JarvisChip(title: "Custom", isOn: custom, isLarge: false, identifier: "calendar.editor.repeat.custom") {
-                            if rule.choice == .never {
-                                session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
-                            }
-                            session.customRepeatOpen = true
+                JarvisCalendarFlow(spacing: theme.spacing.xSmall) {
+                    repeatChip("Never", .never, on: rule.choice == .never)
+                    repeatChip("Daily", .daily, on: rule.choice == .daily && !custom)
+                    repeatChip("Weekly", .weekly, on: rule.choice == .weekly && !custom)
+                    repeatChip("Monthly", .monthly, on: rule.choice == .monthly && !custom)
+                    repeatChip("Yearly", .yearly, on: rule.choice == .yearly && !custom)
+                    JarvisChip(title: "Custom", isOn: custom, isLarge: false, identifier: "calendar.editor.repeat.custom") {
+                        if rule.choice == .never {
+                            session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
                         }
+                        session.customRepeatOpen = true
                     }
                 }
             }
@@ -426,18 +452,27 @@ struct JarvisCalendarEditorBox: View {
     }
 
     private var placeField: some View {
-        JarvisField(label: "", text: text(\.location), placeholder: "Place", identifier: "calendar.editor.location")
+        fieldRow("Place") {
+            TextField("Place", text: text(\.location), prompt: Text("Add a place").foregroundStyle(palette.inkFaint))
+                .font(JarvisFont.font(size: 13))
+                .foregroundStyle(palette.ink)
+                .tint(palette.accent)
+                .accessibilityIdentifier("calendar.editor.location")
+        }
+        .frame(minHeight: theme.size.touchTarget)
     }
 
     private var notesField: some View {
-        TextField("Notes", text: text(\.description), axis: .vertical)
-            .font(JarvisFont.font(size: 13))
-            .foregroundStyle(palette.ink)
-            .lineLimit(3...8)
-            .padding(theme.spacing.small)
-            .frame(minHeight: JarvisCalendarMetrics.editorNotesMinHeight, alignment: .topLeading)
-            .background(palette.fillField, in: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
-            .accessibilityIdentifier("calendar.editor.description")
+        fieldRow("Notes") {
+            TextField("Notes", text: text(\.description), prompt: Text("Add notes").foregroundStyle(palette.inkFaint),
+                      axis: .vertical)
+                .font(JarvisFont.font(size: 13))
+                .foregroundStyle(palette.ink)
+                .tint(palette.accent)
+                .lineLimit(1...8)
+                .accessibilityIdentifier("calendar.editor.description")
+        }
+        .frame(minHeight: theme.size.touchTarget)
     }
 
     @ViewBuilder private var noteLink: some View {
