@@ -122,7 +122,7 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
         // Synthetic long titles and mixed metadata exercise the owner's task-list finding.
         let samples: [(String, String?, String?, String, String, String?)] = [
             ("Investigate the sample service catalog and prepare a recommendation for the project review", "2026-10-27", nil, "medium", "Personal", nil),
-            ("**4. Review the sample agreement** · synthetic deadline", "2026-10-28", "10:00", "high", "Work", "Project kickoff"),
+            ("**4. Review the sample agreement** · synthetic deadline", "2026-11-04", "10:00", "high", "Work", "Project kickoff"),
             ("Review roadmap draft", "2026-11-05", "14:30", "medium", "Work", "Roadmap draft"),
             ("Call the sample supplier", "2026-11-05", "16:00", "normal", "Work", "Supplier"),
             ("Water the plants", "2026-11-05", nil, "normal", "Personal", "Garden plan"),
