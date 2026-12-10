@@ -27,6 +27,7 @@ struct ContentView: View {
     private let settingsClient: JarvisSettingsClient?
     @State private var notesClient: JarvisNotesClient?
     @State private var notesSelectedTab: JarvisNotesTab = .notes
+    @State private var pendingSettingsPage: JarvisSettingsPageID?
     @State private var healthClient: JarvisHealthClient?
     @State private var usageClient: JarvisUsageClient?
     @State private var statusClient: JarvisStatusClient?
@@ -514,8 +515,14 @@ struct ContentView: View {
         } else if destination == .usage {
             JarvisUsageArea(
                 client: usageClient,
+                proactiveClient: proactiveClient,
                 language: language,
-                onRetryConfiguration: { remakeInsightsClients() }
+                onRetryConfiguration: { remakeInsightsClients() },
+                onOpenProactiveSettings: {
+                    pendingSettingsPage = .proactive
+                    navigate(to: .settings)
+                },
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
             )
         } else if destination == .status {
             JarvisStatusArea(
@@ -532,6 +539,11 @@ struct ContentView: View {
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
                 addTask: { item in try await addProactiveTask(item) },
+                onOpenChat: { navigate(to: .chat) },
+                onOpenSettings: {
+                    pendingSettingsPage = .proactive
+                    navigate(to: .settings)
+                },
                 liveUpdates: !navigationFixtureMode,
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
             )
@@ -552,6 +564,7 @@ struct ContentView: View {
             JarvisSettingsArea(
                 client: settingsClient,
                 proactiveClient: proactiveClient,
+                initialPage: $pendingSettingsPage,
                 onSignedOut: {
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }

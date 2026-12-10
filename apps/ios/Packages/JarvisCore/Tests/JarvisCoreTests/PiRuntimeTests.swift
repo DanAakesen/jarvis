@@ -820,6 +820,46 @@ final class PiRuntimeTests: XCTestCase {
         XCTAssertTrue(page.hasMore)
     }
 
+    func testProactiveDayGroupsFilteringAndWrongFeedback() async throws {
+        let now = try XCTUnwrap(JarvisInsightsDates.parse("2026-11-16T12:00:00Z"))
+        let todayOpen = JarvisProactiveItem(
+            id: "i1", kind: .finding, title: "Open today", body: "Body", category: .followup,
+            urgency: .normal, evidence: [], state: .new, createdAt: "2026-11-16T09:15:00Z"
+        )
+        let yesterdaySnoozed = JarvisProactiveItem(
+            id: "i2", kind: .finding, title: "Snoozed yesterday", body: "Body", category: .reminder,
+            urgency: .fyi, evidence: [], state: .snoozed, createdAt: "2026-11-15T18:00:00Z"
+        )
+        let olderDismissed = JarvisProactiveItem(
+            id: "i3", kind: .finding, title: "Dismissed older", body: "Body", category: .suggestion,
+            urgency: .fyi, evidence: [], state: .dismissed, createdAt: "2026-11-10T10:00:00Z"
+        )
+        let items = [olderDismissed, todayOpen, yesterdaySnoozed]
+        XCTAssertEqual(JarvisProactiveLogic.todayCount(items, now: now), 1)
+        XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .open).map(\.id), ["i1"])
+        XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .snoozed).map(\.id), ["i2"])
+        XCTAssertEqual(JarvisProactiveLogic.filter(items, by: .dismissed).map(\.id), ["i3"])
+
+        let groups = JarvisProactiveLogic.dayGroups(items, now: now, language: .en)
+        XCTAssertEqual(groups.map(\.title), ["Today", "Yesterday", "Tue 10 Nov"])
+        XCTAssertEqual(groups.map { $0.items.map(\.id) }, [["i1"], ["i2"], ["i3"]])
+
+        let twoHours = try XCTUnwrap(JarvisInsightsDates.parse(JarvisProactiveSnoozeOption.twoHours.timestamp(after: now)))
+        XCTAssertEqual(twoHours.timeIntervalSince(now), 7_200, accuracy: 1)
+
+        let updatedJSON = #"""
+        {"id":"i1","kind":"finding","title":"Open today","body":"Body","category":"followup",
+         "urgency":"normal","evidence":[],"state":"new","feedback":"wrong","createdAt":"2026-11-16T09:15:00Z"}
+        """#
+        let transport = RecordingTransport([HTTPResponse(statusCode: 200, body: Data(updatedJSON.utf8))])
+        let client = JarvisProactiveClient(client: try makeClient(transport: transport))
+        let updated = try await client.apply(.wrong, to: "i1")
+        XCTAssertEqual(updated.feedback, "wrong")
+        let requests = await transport.recordedRequests()
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests.first?.body)) as? [String: String])
+        XCTAssertEqual(body["action"], "wrong")
+    }
+
     private func makeClient(
         transport: RecordingTransport,
         retryPolicy: RetryPolicy = RetryPolicy()

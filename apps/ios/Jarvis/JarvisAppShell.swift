@@ -578,6 +578,7 @@ struct JarvisFloatingBarButton: View {
     let systemImage: String?
     var showsTitle = false
     var isExpanded = false
+    var isDisabled = false
     var identifier = ""
     let action: () -> Void
     @Environment(\.jarvisDesign) private var design
@@ -600,6 +601,47 @@ struct JarvisFloatingBarButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.4 : 1)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// A menu button in the floating bar (`.jv-pfl__x`), used for thumb-reachable filters and period pickers.
+struct JarvisFloatingBarMenu<MenuContent: View>: View {
+    let title: String
+    let systemImage: String?
+    var showsTitle = false
+    var isActive = false
+    var identifier = ""
+    @ViewBuilder let content: () -> MenuContent
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(isActive ? palette.accentInk : palette.inkMuted)
+                }
+                if showsTitle || systemImage == nil {
+                    Text(title)
+                        .font(JarvisFont.font(size: 12.5, weight: .semibold))
+                        .foregroundStyle(isActive ? palette.accentInk : palette.ink)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(minWidth: 40, minHeight: 36)
+            .background(isActive ? palette.accentSoft : Color.clear, in: Capsule())
+            .frame(minHeight: JarvisShellMetrics.touch)
+            .contentShape(Rectangle())
+        }
         .accessibilityLabel(title)
         .accessibilityIdentifier(identifier)
     }

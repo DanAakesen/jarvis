@@ -415,3 +415,122 @@ struct JarvisHeatmap: View {
         }
     }
 }
+
+// MARK: - Stacked bar chart
+
+struct JarvisStackedBarSegment: Identifiable, Equatable {
+    let id: String
+    let value: Double
+    let color: Color
+}
+
+struct JarvisStackedBarBucket: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let segments: [JarvisStackedBarSegment]
+
+    var total: Double { segments.reduce(0) { $0 + max(0, $1.value) } }
+}
+
+/// Stacked vertical bar chart (ScreenPhoneUsage): flat columns built from `palette.data1..data4`, subtle gridlines,
+/// tabular Y-axis top/bottom ticks and start/end X-axis labels. Optional tap selection dims non-selected bars.
+struct JarvisStackedBarChart: View {
+    let buckets: [JarvisStackedBarBucket]
+    var height: CGFloat = 104
+    var selectedID: String?
+    var topAxisLabel: String?
+    var bottomAxisLabel = "0"
+    var onSelect: ((String?) -> Void)?
+    @Environment(\.jarvisDesign) private var design
+
+    private var peak: Double { max(buckets.map(\.total).max() ?? 0, 0.0001) }
+
+    var body: some View {
+        let palette = design.palette
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    gridLine(palette: palette)
+                    Spacer(minLength: 0)
+                    gridLine(palette: palette)
+                    Spacer(minLength: 0)
+                    Rectangle().fill(palette.lineStrong).frame(height: 1)
+                }
+                HStack(alignment: .bottom, spacing: buckets.count > 20 ? 2 : 4) {
+                    ForEach(buckets) { bucket in
+                        barColumn(bucket: bucket)
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .frame(height: height)
+            .overlay(alignment: .topTrailing) {
+                if let topAxisLabel {
+                    Text(topAxisLabel)
+                        .font(JarvisFont.font(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkFaint)
+                        .allowsHitTesting(false)
+                }
+            }
+            HStack {
+                if let first = buckets.first {
+                    Text(first.label).font(JarvisFont.font(size: 10.5)).monospacedDigit().foregroundStyle(palette.inkFaint)
+                }
+                Spacer(minLength: 0)
+                if buckets.count > 2 {
+                    Text(buckets[buckets.count / 2].label)
+                        .font(JarvisFont.font(size: 10.5)).monospacedDigit().foregroundStyle(palette.inkFaint)
+                    Spacer(minLength: 0)
+                }
+                if let last = buckets.last, buckets.count > 1 {
+                    Text(last.label).font(JarvisFont.font(size: 10.5)).monospacedDigit().foregroundStyle(palette.inkFaint)
+                }
+            }
+        }
+    }
+
+    private func gridLine(palette: JarvisDesignPalette) -> some View {
+        Rectangle().fill(palette.line).frame(height: 1)
+    }
+
+    @ViewBuilder
+    private func barColumn(bucket: JarvisStackedBarBucket) -> some View {
+        let isDimmed = selectedID != nil && selectedID != bucket.id
+        let column = GeometryReader { proxy in
+            let maxBarHeight = max(0, proxy.size.height - 2)
+            let visibleSegments = bucket.segments.filter { $0.value > 0 }
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if visibleSegments.isEmpty {
+                    Rectangle().fill(Color.clear).frame(height: 1)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(visibleSegments.reversed()) { segment in
+                            let h = max(1, CGFloat(segment.value / peak) * maxBarHeight)
+                            Rectangle().fill(segment.color).frame(height: h)
+                        }
+                    }
+                    .clipShape(UnevenRoundedRectangle(
+                        topLeadingRadius: 2, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 2
+                    ))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .opacity(isDimmed ? 0.35 : 1)
+
+        if let onSelect {
+            Button {
+                onSelect(selectedID == bucket.id ? nil : bucket.id)
+            } label: {
+                column.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(bucket.label)
+            .accessibilityAddTraits(selectedID == bucket.id ? .isSelected : [])
+        } else {
+            column
+        }
+    }
+}

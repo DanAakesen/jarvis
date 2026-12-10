@@ -25,7 +25,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     private var revision = 1
     private var paused = false
     private var budget = 50
-    private var backgroundEnabled = false
+    private var backgroundEnabled = true
     private var backgroundTurns = 12
     private var scope = "all"
     private var feeds: [String] = []
@@ -39,7 +39,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         "news": false, "weather": true, "status": true, "suggestion": true,
     ]
     private var fewerIDs: Set<String> = []
-    private var usefulIDs: Set<String> = []
+    private var feedbackByID: [String: String] = [:]
     private var itemStates: [String: String] = [:]
     private var extraRuns: [[String: Any]] = []
 
@@ -152,25 +152,40 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             for day in 0..<days {
                 let at = Self.iso(calendar.date(byAdding: .day, value: -day, to: end)!)
                 let project: (String, String) = day % 3 == 0 ? ("p-ios", "Jarvis iOS") : ("p-web", "Jarvis web")
+                let sandboxDkk = 1.5 + Double(day % 4) * 0.5
                 entries.append([
                     "taskId": "task-\(day % 4)", "taskTitle": "Task \(day % 4 + 1)",
                     "projectId": project.0, "projectName": project.1,
                     "agent": "codex", "source": "sandbox", "metric": "minutes",
-                    "quantity": Double(10 + day % 5), "costDkk": 1.5 + Double(day % 4) * 0.5,
+                    "quantity": Double(10 + day % 5),
+                    "costUsd": (sandboxDkk / 7.0 * 100).rounded() / 100,
+                    "costDkk": sandboxDkk,
+                    "role": "chat", "model": "gpt-5-mini",
                     "at": at, "estimated": false,
                 ])
                 if day % 2 == 0 {
                     entries.append([
                         "taskId": NSNull(), "taskTitle": NSNull(), "projectId": NSNull(), "projectName": NSNull(),
                         "agent": "jarvis", "source": "jarvis_model", "metric": "input_tokens",
-                        "quantity": 20_000.0, "costDkk": 0.8, "at": at, "estimated": true,
+                        "quantity": 20_000.0, "costUsd": 0.11, "costDkk": 0.8,
+                        "role": "chat", "model": "gpt-5",
+                        "at": at, "estimated": true,
+                    ])
+                    entries.append([
+                        "taskId": NSNull(), "taskTitle": NSNull(), "projectId": NSNull(), "projectName": NSNull(),
+                        "agent": "jarvis", "source": "jarvis_model", "metric": "output_tokens",
+                        "quantity": 4_200.0, "costUsd": 0.06, "costDkk": 0.42,
+                        "role": "chat", "model": "gpt-5",
+                        "at": at, "estimated": false,
                     ])
                 }
                 if day % 3 == 1 {
                     entries.append([
                         "taskId": "task-1", "taskTitle": "Task 2", "projectId": "p-ios", "projectName": "Jarvis iOS",
                         "agent": "copilot", "source": "copilot", "metric": "premium_requests",
-                        "quantity": 4.0, "costDkk": 1.2, "at": at, "estimated": false,
+                        "quantity": 4.0, "costUsd": 0.17, "costDkk": 1.2,
+                        "role": "research", "model": "gpt-5-mini",
+                        "at": at, "estimated": false,
                     ])
                 }
             }
@@ -204,16 +219,20 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         return [
             "checkedAt": ago(minutes: 2),
             "entries": [
-                entry("database", "ok"),
-                entry("foundry.chat", "ok"),
-                entry("foundry.voice", "degraded", ["catalogue": "fallback"]),
-                entry("foundry.embeddings", "ok"),
-                entry("vault_index", "ok"),
+                entry("database", "ok", ["region": "swedencentral"]),
+                entry("foundry.chat", "ok", ["deployment": "gpt-5", "evidence": "runtime-turn"]),
+                entry("foundry.voice", "degraded", ["catalogue": "fallback", "deployment": "gpt-realtime"]),
+                entry("foundry.embeddings", "ok", ["deployment": "text-embedding-3-large"]),
+                entry("vault_index", "ok", [
+                    "notes": 248, "chunks": 1_840, "embeddedChunks": 1_840,
+                    "embeddingCoveragePercent": 100, "syncOutcome": "ok",
+                    "lastSuccessfulSyncAt": ago(minutes: 9),
+                ]),
                 entry("github_app", "ok"),
                 entry("google", "down", ["reason": "token_expired"]),
                 entry("pc_bridge", "unknown", ["configured": false]),
-                entry("runner", "ok"),
-                entry("deployed_commit", "ok"),
+                entry("runner", "ok", ["healthProbe": "ok"]),
+                entry("deployed_commit", "ok", ["commit": "a1b2c3d"]),
                 entry("last_error", "ok"),
             ],
             "smoke": [
@@ -266,7 +285,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "evidence": [["source": "calendar", "label": "Calendar event", "observedAt": Self.ago(minutes: 20)]],
             "state": state,
             "snoozedUntil": (state == "snoozed" ? "2026-11-02T06:00:00Z" : nil).map { $0 as Any } ?? NSNull(),
-            "fewerLikeThis": fewerIDs.contains(id), "feedback": usefulIDs.contains(id) ? "useful" as Any : NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
+            "fewerLikeThis": fewerIDs.contains(id), "feedback": feedbackByID[id].map { $0 as Any } ?? NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
             "createdAt": Self.ago(hours: Double(index) + 2),
         ]
     }
@@ -398,6 +417,12 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                 "at": Self.ago(minutes: 20), "totalMs": 4100, "inputTokens": 12_000,
                 "cachedTokens": 9_000, "outputTokens": 300, "costDkk": 0.17, "outcome": "ok",
             ],
+            "lastDigest": [
+                "at": Self.ago(hours: 2), "outcome": "held", "reason": "nothing_urgent",
+            ],
+            "lastReflection": [
+                "at": Self.ago(hours: 14), "messages": 18, "profileChanged": true, "memoriesSaved": 2,
+            ],
             "logPending": 0,
             "slots": [
                 "used": 2, "allowed": backgroundTurns, "remaining": max(0, backgroundTurns - 2),
@@ -428,7 +453,8 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         }
         switch action {
         case "fewer": fewerIDs.insert(parts[2])
-        case "useful": usefulIDs.insert(parts[2])
+        case "useful": feedbackByID[parts[2]] = "useful"
+        case "wrong": feedbackByID[parts[2]] = "wrong"
         case "undo_fewer": fewerIDs.remove(parts[2])
         case "seen": itemStates[parts[2]] = "seen"
         case "dismiss": itemStates[parts[2]] = "dismissed"

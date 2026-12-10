@@ -95,4 +95,70 @@ final class UsageCostChartTests: XCTestCase {
         XCTAssertEqual(summary.buckets.last?.value, 9)
         XCTAssertEqual(summary.buckets.reduce(0) { $0 + $1.value }, summary.totalValue)
     }
+
+    func testUsdTokensModelsAndFeatureBreakdownStayTruthful() {
+        let entries = [
+            JarvisUsageEntry(
+                projectId: "p1", projectName: "Core", agent: "jarvis", source: "jarvis_model",
+                metric: "input_tokens", quantity: 12_000, costUsd: 0.12, costDkk: 0.84,
+                role: "chat", model: "gpt-5.4", at: "2026-11-29T10:00:00Z"
+            ),
+            JarvisUsageEntry(
+                projectId: "p1", projectName: "Core", agent: "jarvis", source: "jarvis_model",
+                metric: "output_tokens", quantity: 3_000, costUsd: 0.08, costDkk: 0.56,
+                role: "chat", model: "gpt-5.4", at: "2026-11-29T10:01:00Z"
+            ),
+            JarvisUsageEntry(
+                agent: "jarvis", source: "voice", metric: "voice_turns", quantity: 4,
+                costUsd: 0.25, costDkk: 1.75, role: "voice", model: "gpt-realtime-1.5",
+                at: "2026-11-30T09:00:00Z"
+            ),
+            JarvisUsageEntry(
+                agent: "copilot", source: "copilot", metric: "premium_requests", quantity: 3,
+                costUsd: nil, costDkk: nil, at: "2026-11-30T11:00:00Z"
+            ),
+        ]
+        let report = JarvisUsageReport(
+            period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
+            entries: entries, totalEntries: "4", healthCostTotals: [
+                .init(period: "2026-11-29", dkk: 1.40, estimatedEntries: 0),
+                .init(period: "2026-11-30", dkk: 1.75, estimatedEntries: 0),
+            ]
+        )
+        XCTAssertTrue(report.isValid)
+        let summary = JarvisUsageSummary(report: report, period: .sevenDays)
+
+        XCTAssertTrue(summary.hasUsdCosts)
+        XCTAssertEqual(summary.totalCost(in: .dkk) ?? -1, 3.15, accuracy: 0.001)
+        XCTAssertEqual(summary.totalCost(in: .usd) ?? -1, 0.45, accuracy: 0.001)
+        XCTAssertEqual(summary.copilotPremiumRequests, 3)
+
+        let tokens = summary.tokenTotals()
+        XCTAssertEqual(tokens.inputTokens, 12_000)
+        XCTAssertEqual(tokens.outputTokens, 3_000)
+        XCTAssertEqual(tokens.totalTokens, 15_000)
+
+        let models = summary.modelRows()
+        XCTAssertEqual(models.map(\.model), ["gpt-realtime-1.5", "gpt-5.4"])
+        XCTAssertEqual(models[1].inputTokens, 12_000)
+        XCTAssertEqual(models[1].outputTokens, 3_000)
+        XCTAssertEqual(models[1].cost(in: .usd) ?? -1, 0.20, accuracy: 0.001)
+
+        let features = summary.breakdownSlices(tab: .feature, currency: .usd)
+        XCTAssertEqual(features.map(\.name), ["Voice", "Chat"])
+        XCTAssertEqual(features.first?.value ?? -1, 0.25, accuracy: 0.001)
+    }
+
+    func testUsdReturnsNilWhenReportCarriesNoUsdCosts() {
+        let report = JarvisUsageReport(
+            period: "7d", from: "2026-01-24T00:00:00Z", to: "2026-01-31T23:59:00Z",
+            entries: [latest], totalEntries: "1", healthCostTotals: [
+                .init(period: "2026-01-31", dkk: 9, estimatedEntries: 0),
+            ]
+        )
+        let summary = JarvisUsageSummary(report: report, period: .sevenDays)
+        XCTAssertFalse(summary.hasUsdCosts)
+        XCTAssertNil(summary.totalCost(in: .usd))
+        XCTAssertEqual(summary.totalCost(in: .dkk), 9)
+    }
 }

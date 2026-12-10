@@ -367,6 +367,28 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var brainInstructions: String?
     public let expectedRevision: String
 
+    public init(
+        paused: Bool? = nil,
+        monthlyBudgetDkk: Int? = nil,
+        backgroundTurnsPerDay: Int? = nil,
+        sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]? = nil,
+        categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
+        suggestionScope: JarvisProactiveScope? = nil,
+        newsFeeds: [String]? = nil,
+        brainInstructions: String? = nil,
+        expectedRevision: String
+    ) {
+        self.paused = paused
+        self.monthlyBudgetDkk = monthlyBudgetDkk
+        self.backgroundTurnsPerDay = backgroundTurnsPerDay
+        self.sources = sources
+        self.categories = categories
+        self.suggestionScope = suggestionScope
+        self.newsFeeds = newsFeeds
+        self.brainInstructions = brainInstructions
+        self.expectedRevision = expectedRevision
+    }
+
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
             && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && brainInstructions == nil
@@ -625,6 +647,124 @@ public enum JarvisProactiveLogic {
         let openIDs = Set(open.map(\.id))
         return all.filter { !openIDs.contains($0.id) }
     }
+
+    public static func filter(_ items: [JarvisProactiveItem], by filter: JarvisProactiveFilter) -> [JarvisProactiveItem] {
+        switch filter {
+        case .all:
+            return items
+        case .open:
+            return items.filter { $0.state == .new || $0.state == .seen }
+        case .snoozed:
+            return items.filter { $0.state == .snoozed }
+        case .dismissed:
+            return items.filter { $0.state == .dismissed }
+        }
+    }
+
+    public static func todayCount(_ items: [JarvisProactiveItem], now: Date) -> Int {
+        let todayKey = JarvisInsightsDates.dayKey(now)
+        return items.filter { item in
+            guard let date = JarvisInsightsDates.parse(item.createdAt) else { return false }
+            return JarvisInsightsDates.dayKey(date) == todayKey
+        }.count
+    }
+
+    /// Groups items by Danish calendar day (newest day first, newest item first within each day).
+    public static func dayGroups(
+        _ items: [JarvisProactiveItem],
+        now: Date,
+        language: JarvisAppLanguage
+    ) -> [JarvisProactiveDayGroup] {
+        let calendar = JarvisInsightsDates.calendar
+        let todayKey = JarvisInsightsDates.dayKey(now)
+        let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+        let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate)
+        let sorted = items.sorted { left, right in
+            let lDate = JarvisInsightsDates.parse(left.createdAt) ?? .distantPast
+            let rDate = JarvisInsightsDates.parse(right.createdAt) ?? .distantPast
+            return lDate != rDate ? lDate > rDate : left.id > right.id
+        }
+        var grouped: [(key: String, date: Date?, items: [JarvisProactiveItem])] = []
+        var indices: [String: Int] = [:]
+        for item in sorted {
+            let date = JarvisInsightsDates.parse(item.createdAt)
+            let key = date.map(JarvisInsightsDates.dayKey) ?? "unknown"
+            if let existing = indices[key] {
+                grouped[existing].items.append(item)
+            } else {
+                indices[key] = grouped.count
+                grouped.append((key: key, date: date, items: [item]))
+            }
+        }
+        return grouped.map { entry in
+            let title: String
+            if entry.key == todayKey {
+                title = "Today"
+            } else if entry.key == yesterdayKey {
+                title = "Yesterday"
+            } else if let date = entry.date {
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
+            } else {
+                title = entry.key
+            }
+            return JarvisProactiveDayGroup(id: entry.key, title: title, items: entry.items)
+        }
+    }
+}
+
+public enum JarvisProactiveFilter: String, CaseIterable, Identifiable, Sendable {
+    case all, open, snoozed, dismissed
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .all: "All"
+        case .open: "Open"
+        case .snoozed: "Snoozed"
+        case .dismissed: "Dismissed"
+        }
+    }
+}
+
+public enum JarvisProactiveSnoozeOption: String, CaseIterable, Identifiable, Sendable {
+    case twoHours
+    case tomorrowMorning
+    case nextWeek
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .twoHours: "In 2 hours"
+        case .tomorrowMorning: "Tomorrow 07:00"
+        case .nextWeek: "Next week"
+        }
+    }
+
+    public func timestamp(after now: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let calendar = JarvisInsightsDates.calendar
+        let target: Date
+        switch self {
+        case .twoHours:
+            target = now.addingTimeInterval(2 * 3_600)
+        case .tomorrowMorning:
+            target = JarvisProactiveLogic.tomorrowAtSeven(after: now)
+        case .nextWeek:
+            let today = calendar.startOfDay(for: now)
+            let next = calendar.date(byAdding: .day, value: 7, to: today) ?? today.addingTimeInterval(7 * 86_400)
+            target = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: next) ?? next
+        }
+        return formatter.string(from: target)
+    }
+}
+
+public struct JarvisProactiveDayGroup: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let items: [JarvisProactiveItem]
 }
 
 public enum JarvisProactiveItemAction: Sendable {
@@ -633,6 +773,7 @@ public enum JarvisProactiveItemAction: Sendable {
     case snooze(until: String)
     case fewer(Bool)
     case useful
+    case wrong
 }
 
 public final class JarvisProactiveClient: Sendable {
@@ -677,9 +818,17 @@ public final class JarvisProactiveClient: Sendable {
     }
 
     public func fetchItems(validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
+        try await fetchItems(state: "open", validator: validator)
+    }
+
+    public func fetchAllItems(validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
+        try await fetchItems(state: "all", validator: validator)
+    }
+
+    private func fetchItems(state: String, validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
         try await client.conditionalGet(
             path: ["proactive", "items"],
-            queryItems: [URLQueryItem(name: "state", value: "open")],
+            queryItems: [URLQueryItem(name: "state", value: state)],
             validator: validator
         ) {
             let envelope: ItemsEnvelope = try self.decode($0)
@@ -795,6 +944,7 @@ public final class JarvisProactiveClient: Sendable {
         case .seen: body = ["action": "seen"]
         case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
         case .useful: body = ["action": "useful"]
+        case .wrong: body = ["action": "wrong"]
         case .dismiss: body = ["action": "dismiss"]
         case .snooze(let until): body = ["action": "snooze", "snoozeUntil": until]
         }
