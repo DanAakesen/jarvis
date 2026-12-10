@@ -27,6 +27,12 @@ on:
       - 'apps/ios/Jarvis/JarvisGateRootView.swift'
       - 'apps/ios/Jarvis/JarvisOpeningView.swift'
       - '.github/workflows/neural-background-capture.yml'
+      - 'apps/ios/Jarvis/JarvisToday*.swift'
+      - 'apps/ios/Jarvis/JarvisHome*.swift'
+      - 'apps/ios/Jarvis/JarvisChat*.swift'
+      - 'apps/ios/Jarvis/JarvisComposer*.swift'
+      - 'apps/ios/Jarvis/JarvisActivitySheet.swift'
+      - 'apps/ios/Jarvis/JarvisSearchResults.swift'
 permissions:
   contents: read
 concurrency:
@@ -210,6 +216,20 @@ jobs:
           for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
           pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null; kill -KILL "$RECORDING" 2>/dev/null || true
           wait "$RECORDING" 2>/dev/null || true
+          # --- iPhone Home, Chat, Needs you and Search (#2308): dark and light. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run --ui-test-navigation --ui-test-today; sleep 12
+            run --ui-test-navigation --ui-test-today; sleep 6; shot "home2308-$appearance"
+            run --screenshot-chat-fixture; sleep 6; shot "chat2308-$appearance"
+            run --screenshot-chat-fixture --screenshot-chat-keyboard; sleep 6; shot "chat2308-keyboard-$appearance"
+            run --screenshot-chat-fixture --screenshot-activity-state=active; sleep 6; shot "needsyou2308-$appearance"
+            run --screenshot-chat-fixture --screenshot-activity-state=empty; sleep 6; shot "needsyou2308-empty-$appearance"
+            run --ui-test-navigation --ui-test-today --screenshot-search=; sleep 6; shot "search2308-open-$appearance"
+            run --ui-test-navigation --ui-test-today --screenshot-search=re; sleep 8; shot "search2308-results-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of iPhone Home, Chat, Needs you and Search (#2308). ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures

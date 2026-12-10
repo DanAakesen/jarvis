@@ -18,6 +18,13 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-10 · iPhone Home, Chat and Search follow the cards, with only real data ([#2308](https://github.com/DanAakesen/jarvis/issues/2308))
+
+- **Home** keeps its data and routes and drops Up Next, the Today/Later tabs, the later-days agenda and the gym and step drill-downs, which the card does not draw. A value the backend does not give reads "Not available".
+- **Chat** puts the Needs you bell next to the search button in its header, as the card draws it, so Chat has two controls at the top. The **+** popover keeps Attach, Camera, Share screen and Enable video; Test a reply and the capture shortcuts are no longer in it.
+- **Needs you** shows pending approvals with Decline and Approve only. The card's Change, answers and Undo have no backend support and are not drawn.
+- **Search results** use the notes graph search and the vault task search. Events, chat and health have no search route and are named as not searched. Recent searches are stored on the device only. Open in Notes goes to the page, not the item.
+
 ### 2026-12-09 · The iPhone app moves to the approved design
 
 The iPhone shared layer follows the `jarvis-design` skill ([#2287](https://github.com/DanAakesen/jarvis/issues/2287), part of [#2286](https://github.com/DanAakesen/jarvis/issues/2286)).
