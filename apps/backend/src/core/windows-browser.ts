@@ -9,7 +9,22 @@ export type WindowsBrowserRequest =
   | { kind: 'act'; tabId: string; input: BrowserActionInput };
 export type WindowsBrowserFrame = WindowsBrowserRequest & { id: string; expiresAt: number; grant?: string };
 type Sender = (frame: WindowsBrowserFrame | { id: string; kind: 'cancel' }) => boolean;
-type Pending = { owner: string; session: string; tabId: string; settle: (success: boolean, value?: unknown) => void };
+type Pending = {
+  owner: string;
+  session: string;
+  tabId: string;
+  kind: WindowsBrowserRequest['kind'];
+  settle: (success: boolean, value?: unknown) => void;
+};
+
+function isSharingEndedRefusal(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim() === 'Sharing ended for this tab.';
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return record.code === 'sharing_ended'
+    || record.refused === 'sharing_ended'
+    || (typeof record.reason === 'string' && record.reason.trim() === 'Sharing ended for this tab.');
+}
 
 /** DOM results stay in memory only for the authenticated call awaiting this receipt. */
 export class WindowsBrowserChannel {
@@ -29,6 +44,13 @@ export class WindowsBrowserChannel {
     const connection = this.connections.get(session);
     if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
     if (this.pending.size >= 16) throw new ToolRefusal('The internal browser is busy.');
+    for (const existing of this.pending.values()) {
+      if (existing.session === session && existing.tabId === request.tabId) {
+        throw new ToolRefusal(existing.kind === 'open'
+          ? 'This internal browser tab is still loading. Wait for navigation to finish before starting another action.'
+          : 'This internal browser tab is busy with another operation. Wait for it to finish and try again.');
+      }
+    }
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
     return new Promise((resolve, reject) => {
@@ -45,7 +67,9 @@ export class WindowsBrowserChannel {
         signal.removeEventListener('abort', stop);
         if (success) resolve(value);
         else if (!sent) reject(new ToolFailure('The internal browser could not accept the requested operation.'));
-        else if (request.kind === 'open') {
+        else if (isSharingEndedRefusal(value)) {
+          reject(new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.'));
+        } else if (request.kind === 'open') {
           reject(new ToolFailure(
             'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
             { outcomeUnknown: true },
@@ -59,7 +83,7 @@ export class WindowsBrowserChannel {
           reject(new ToolFailure('The internal browser did not return the page snapshot.'));
         }
       };
-      this.pending.set(id, { owner, session, tabId: request.tabId, settle });
+      this.pending.set(id, { owner, session, tabId: request.tabId, kind: request.kind, settle });
       signal.addEventListener('abort', stop, { once: true });
       try {
         sent = connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) });

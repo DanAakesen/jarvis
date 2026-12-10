@@ -53,12 +53,25 @@ describe('Windows pane operations', () => {
       await expect(openReq).rejects.toSatisfy((error: unknown) =>
         error instanceof ToolFailure && error.outcomeUnknown === true && /may have loaded/u.test(error.message));
 
-      // Timed-out act receipt -> outcomeUnknown: true
+      // Timed-out open (no receipt) -> outcomeUnknown: true
+      const openTimeoutReq = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org', create: false }, signal);
+      const openTimeoutAssertion = expect(openTimeoutReq).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure && error.outcomeUnknown === true && /may have loaded/u.test(error.message));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await openTimeoutAssertion;
+
+      // Timed-out act (no receipt) -> outcomeUnknown: true
       const actReq = channel.request('owner', sessionId, { kind: 'act', tabId, input: { action: 'click', snapshotId: 's1', index: 0 } }, signal);
       const actAssertion = expect(actReq).rejects.toSatisfy((error: unknown) =>
         error instanceof ToolFailure && error.outcomeUnknown === true && /may already have taken effect/u.test(error.message));
       await vi.advanceTimersByTimeAsync(10_000);
       await actAssertion;
+
+      // Explicit sharing-ended refusal stays ToolRefusal (not outcomeUnknown)
+      const endedReq = channel.request('owner', sessionId, { kind: 'act', tabId, input: { action: 'click', snapshotId: 's1', index: 0 } }, signal, randomUUID());
+      expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, 'Sharing ended for this tab.')).toBe(true);
+      await expect(endedReq).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /Sharing ended for this tab/u.test(error.message));
 
       // Failed read-only inspect receipt -> plain ToolFailure without outcomeUnknown
       const inspectReq = channel.request('owner', sessionId, { kind: 'inspect', tabId }, signal);
@@ -68,6 +81,103 @@ describe('Windows pane operations', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('awaits the open receipt before sending inspect and refuses concurrent operations on the same tab while loading', async () => {
+    const channel = new WindowsBrowserChannel();
+    const sessionId = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const otherTabId = 'web-' + randomUUID();
+    const sent: WindowsBrowserFrame[] = [];
+    const waiters: Array<() => void> = [];
+    const waitForSent = (count: number): Promise<void> => sent.length >= count
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+        const check = (): void => {
+          if (sent.length >= count) resolve();
+          else waiters.push(check);
+        };
+        waiters.push(check);
+      });
+    channel.connect('owner', sessionId, (command) => {
+      if (command.kind !== 'cancel') {
+        sent.push(command);
+        const pending = waiters.splice(0);
+        for (const fn of pending) fn();
+      }
+      return true;
+    });
+    const signal = new AbortController().signal;
+
+    // Start an open on tabId without resolving its receipt yet.
+    const firstOpen = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org/a', create: false }, signal);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ kind: 'open', tabId });
+
+    // A second open or an inspect to the SAME tabId while loading is refused immediately without sending any frame.
+    await expect(channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org/b', create: false }, signal))
+      .rejects.toSatisfy((error: unknown) => error instanceof ToolRefusal && /still loading/u.test(error.message));
+    await expect(channel.request('owner', sessionId, { kind: 'inspect', tabId }, signal))
+      .rejects.toSatisfy((error: unknown) => error instanceof ToolRefusal && /still loading/u.test(error.message));
+    expect(sent).toHaveLength(1);
+
+    // Another tabId on the same session is NOT blocked.
+    const otherOpen = channel.request('owner', sessionId, { kind: 'open', tabId: otherTabId, url: 'https://example.org/c', create: true }, signal);
+    expect(sent).toHaveLength(2);
+    expect(channel.receipt('owner', sessionId, sent[1]!.id, otherTabId, true, { tabId: otherTabId })).toBe(true);
+    await expect(otherOpen).resolves.toEqual({ tabId: otherTabId });
+
+    // Once the first open receipt arrives, the next inspect succeeds.
+    expect(channel.receipt('owner', sessionId, sent[0]!.id, tabId, true, { tabId })).toBe(true);
+    await expect(firstOpen).resolves.toEqual({ tabId });
+    const inspectAfter = channel.request('owner', sessionId, { kind: 'inspect', tabId }, signal);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toMatchObject({ kind: 'inspect', tabId });
+    expect(channel.receipt('owner', sessionId, sent[2]!.id, tabId, true, { tabId })).toBe(true);
+    await expect(inspectAfter).resolves.toEqual({ tabId });
+
+    // End-to-end through browser_do: inspect is NEVER sent until the open receipt resolves.
+    sent.length = 0;
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const request = {
+      principal: { objectId: 'owner' },
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: {
+          requestWindowsBrowser: (o: typeof origin, op: WindowsBrowserRequest, s: AbortSignal) =>
+            channel.request(o.ownerId, sessionId, op, s, o.grant),
+          execute: async () => undefined,
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
+
+    const runPromise = windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open example', url: 'https://example.org/' }, request, signal));
+    // Wait for open to be sent, then flush microtasks and verify inspect is NOT sent while open is pending.
+    await waitForSent(1);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(sent.map((f) => f.kind)).toEqual(['open']);
+
+    // Acknowledge open -> now inspect is sent (selectTab, runClause, done verification) -> completes.
+    expect(channel.receipt('owner', sessionId, sent[0]!.id, tabId, true, { tabId })).toBe(true);
+    await waitForSent(2);
+    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
+    const snap = { tabId, snapshotId: randomUUID(), title: 'Example', url: 'https://example.org/', elements: [] };
+    expect(channel.receipt('owner', sessionId, sent[1]!.id, tabId, true, snap)).toBe(true);
+    await waitForSent(3);
+    expect(channel.receipt('owner', sessionId, sent[2]!.id, tabId, true, snap)).toBe(true);
+    await waitForSent(4);
+    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect', 'inspect']);
+    expect(channel.receipt('owner', sessionId, sent[3]!.id, tabId, true, snap)).toBe(true);
+    await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId });
   });
 
   it('runs the same Decision and verification loop on the original tab and never consults PC Chrome', async () => {
@@ -636,6 +746,49 @@ describe('Windows pane operations', () => {
       .rejects.toSatisfy((error: unknown) =>
         error instanceof ToolRefusal && /Typing and selecting in the internal browser only work in a shared tab/u.test(error.message));
     expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
+
+    // Clicking a non-link button on an unshared internal browser tab stays ToolRefusal and never sends act.
+    panel.mockClear();
+    const buttonAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const buttonDo = createBrowserAgentModule(buttonAgent).tools.find((t) => t.name === 'browser_do')!;
+    await expect(windowsTurn.run(origin, () =>
+      buttonDo.execute({ goal: 'Click Continue', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /only click links/u.test(error.message));
+    expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
+
+    // Sharing-ended ToolRefusal mid-task (after an action already ran) stays ToolRefusal, never converted to outcomeUnknown.
+    let callsAfterAct = 0;
+    const endedRequest = {
+      ...sharedRequest,
+      server: {
+        ...sharedRequest.server,
+        workspaceCommands: {
+          execute: async () => undefined,
+          requestWindowsBrowser: vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+            if (op.kind === 'inspect') {
+              if (callsAfterAct > 0) throw new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
+              return {
+                tabId,
+                snapshotId: randomUUID(),
+                title: 'Checkout',
+                url: 'https://example.org/checkout',
+                elements: [{ index: 0, role: 'button', name: 'Continue', value: '' }],
+              };
+            }
+            callsAfterAct += 1;
+            return { acted: true, action: op.input.action };
+          }),
+        },
+      },
+    } as unknown as FastifyRequest;
+    await expect(windowsTurn.run(origin, () =>
+      postClickAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'Checkout tab' }, endedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /Sharing ended for this tab/u.test(error.message));
   });
 
   it('refuses reading an unshared internal browser tab when no share grant is bound to the turn', async () => {

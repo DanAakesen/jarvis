@@ -93,7 +93,10 @@ describe('Windows turn routing', () => {
     expect(shared).toContain('external browser (Chrome');
     expect(shared).toContain('explicitly shared with this turn');
     expect(shared).toContain('pass url to navigate this shared tab');
-    expect(shared).toContain('keyboard shortcuts (keys) and focused typing (type_focused) are unavailable');
+    expect(shared).toContain('click links/buttons/checkboxes/radios');
+    expect(shared).toContain('no Enter key');
+    expect(shared).toContain('password, payment and code fields are never listed');
+    expect(shared).toContain('Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere');
     expect(shared).toContain('make ONE call with mode "observe"');
     expect(shared).toContain('ONLY when Dan explicitly asks for it');
     expect(shared).toContain('ask whether to use the external browser (Chrome) instead of switching silently');
@@ -101,8 +104,9 @@ describe('Windows turn routing', () => {
     const unshared = windowsPresentation('browser', false);
     expect(unshared).toContain('internal browser');
     expect(unshared).toContain('external browser (Chrome');
-    expect(unshared).toContain('typing into fields and selecting options work only in an explicitly shared tab');
-    expect(unshared).toContain('keyboard shortcuts (keys) and focused typing (type_focused) are unavailable');
+    expect(unshared).toContain('only navigate, read, click links, scroll and wait');
+    expect(unshared).toContain('form controls are listed only on shared tabs');
+    expect(unshared).toContain('Keyboard shortcuts (keys) and focused typing (type_focused) are unavailable everywhere');
     expect(unshared).toContain('By default, web navigation');
     expect(unshared).toContain('ONLY when Dan explicitly asks for it');
     expect(windowsPresentation('desktop', true)).toContain('By default, web navigation');
