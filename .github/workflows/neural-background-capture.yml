@@ -286,8 +286,25 @@ jobs:
             done
           done
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          # A crash report of the app, if any, so a launch that ends on the Home Screen can be explained.
+          for report in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/Jarvis*.ips 2>/dev/null | head -3); do
+            cp "$report" "$OUT/" || true
+            python3 - "$report" <<'PY' || true
+          import json, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          body = json.loads(text.split("\n", 1)[1])
+          print("::group::crash", sys.argv[1])
+          print(json.dumps(body.get("exception")), json.dumps(body.get("termination")), body.get("asi"))
+          threads = body.get("threads", [])
+          index = body.get("faultingThread", 0)
+          images = body.get("usedImages", [])
+          for frame in (threads[index]["frames"][:25] if index < len(threads) else []):
+              image = images[frame["imageIndex"]]["name"] if frame.get("imageIndex", -1) >= 0 else "?"
+              print(image, frame.get("symbol", "?"), frame.get("sourceFile", ""), frame.get("sourceLine", ""))
+          print("::endgroup::")
+          PY
+          done
           ls -l "$OUT"
-      # --- End of Notes on iPhone. ---
       - name: Upload captures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

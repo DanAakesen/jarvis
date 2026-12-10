@@ -8,64 +8,52 @@ struct JarvisNoteFindMarks: Equatable {
     var current: NSRange?
 }
 
-/// A task's box, drawn as in ScreenPhoneNoteOpen: an outlined rounded square, or the accent square with a check.
-final class JarvisNoteCheckboxView: UIView {
+/// Draws a task's box over the slot the formatter left for it, as in ScreenPhoneNoteOpen: an outlined rounded square,
+/// or the accent square with a check. The stored Markdown is not touched.
+final class JarvisNoteLayoutManager: NSLayoutManager {
+    static let checkbox = NSAttributedString.Key("JarvisNoteCheckbox")
     static let side: CGFloat = 18
     private static let radius: CGFloat = 5
     private static let stroke: CGFloat = 1.5
     private static let checkStroke: CGFloat = 2
 
-    var isChecked = false {
-        didSet { if isChecked != oldValue { setNeedsDisplay() } }
+    override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
+        super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
+        guard let storage = textStorage, let container = textContainers.first else { return }
+        let characters = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        guard NSMaxRange(characters) <= storage.length else { return }
+        storage.enumerateAttribute(Self.checkbox, in: characters) { value, range, _ in
+            guard let checked = value as? Bool, range.length > 0 else { return }
+            let glyphs = glyphRange(forCharacterRange: NSRange(location: range.location, length: 1), actualCharacterRange: nil)
+            guard glyphs.length > 0 else { return }
+            let slot = boundingRect(forGlyphRange: glyphs, in: container)
+            let line = lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            let frame = CGRect(x: origin.x + slot.minX, y: origin.y + line.midY - Self.side / 2, width: Self.side, height: Self.side)
+            Self.drawBox(in: frame, checked: checked)
+        }
     }
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-        isAccessibilityElement = false
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        setNeedsDisplay()
-    }
-
-    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
-        super.traitCollectionDidChange(previous)
-        setNeedsDisplay()
-    }
-
-    override func draw(_ rect: CGRect) {
+    private static func drawBox(in frame: CGRect, checked: Bool) {
         let palette = JarvisDesignPalette.current
-        let inset = Self.stroke / 2
-        let box = UIBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), cornerRadius: Self.radius)
-        if isChecked {
+        let box = UIBezierPath(roundedRect: frame.insetBy(dx: stroke / 2, dy: stroke / 2), cornerRadius: radius)
+        if checked {
             UIColor(palette.accent).setFill()
             box.fill()
             let check = UIBezierPath()
-            let size = bounds.width
-            check.move(to: CGPoint(x: size * 0.26, y: size * 0.52))
-            check.addLine(to: CGPoint(x: size * 0.43, y: size * 0.69))
-            check.addLine(to: CGPoint(x: size * 0.75, y: size * 0.33))
-            check.lineWidth = Self.checkStroke
+            check.move(to: CGPoint(x: frame.minX + frame.width * 0.26, y: frame.minY + frame.height * 0.52))
+            check.addLine(to: CGPoint(x: frame.minX + frame.width * 0.43, y: frame.minY + frame.height * 0.69))
+            check.addLine(to: CGPoint(x: frame.minX + frame.width * 0.75, y: frame.minY + frame.height * 0.33))
+            check.lineWidth = checkStroke
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
             UIColor(palette.onAccent).setStroke()
             check.stroke()
         } else {
-            box.lineWidth = Self.stroke
+            box.lineWidth = stroke
             UIColor(palette.inkMuted).setStroke()
             box.stroke()
         }
     }
-}
-
-struct JarvisNoteCheckbox: Equatable {
-    var range: NSRange
-    var isChecked: Bool
 }
 
 /// Handles Return at the keyboard boundary to leave pasted Markdown and toolbar edits intact.
@@ -77,12 +65,16 @@ final class JarvisNoteTextView: UITextView {
     var isFormatting = false
     var findMarks = JarvisNoteFindMarks()
     var lastFindMarks = JarvisNoteFindMarks()
-    var checkboxes: [JarvisNoteCheckbox] = []
-    var checkboxViews: [JarvisNoteCheckboxView] = []
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        placeCheckboxes()
+    /// A text view on TextKit 1 with the layout manager that draws the task boxes.
+    static func make() -> JarvisNoteTextView {
+        let storage = NSTextStorage()
+        let manager = JarvisNoteLayoutManager()
+        storage.addLayoutManager(manager)
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        manager.addTextContainer(container)
+        return JarvisNoteTextView(frame: .zero, textContainer: container)
     }
 
     override func paste(_ sender: Any?) {
@@ -117,7 +109,7 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> JarvisNoteTextView {
-        let view = JarvisNoteTextView(usingTextLayoutManager: false)
+        let view = JarvisNoteTextView.make()
         view.layoutManager.delegate = view
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
