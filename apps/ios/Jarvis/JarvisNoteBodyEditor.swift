@@ -57,7 +57,7 @@ final class JarvisNoteLayoutManager: NSLayoutManager {
 }
 
 /// Handles Return at the keyboard boundary to leave pasted Markdown and toolbar edits intact.
-final class JarvisNoteTextView: UITextView {
+final class JarvisNoteTextView: UITextView, UIGestureRecognizerDelegate {
     private var pasting = false
     var lastSource: String?
     var lastSelectedLines: NSRange?
@@ -65,6 +65,8 @@ final class JarvisNoteTextView: UITextView {
     var isFormatting = false
     var findMarks = JarvisNoteFindMarks()
     var lastFindMarks = JarvisNoteFindMarks()
+    /// Called with the character index of a task's marker when its drawn box is tapped.
+    var onCheckboxTap: ((Int) -> Void)?
     /// The layout manager does not retain its text storage, so the view keeps it.
     private var ownedStorage: NSTextStorage?
 
@@ -78,7 +80,33 @@ final class JarvisNoteTextView: UITextView {
         manager.addTextContainer(container)
         let view = JarvisNoteTextView(frame: .zero, textContainer: container)
         view.ownedStorage = storage
+        let tap = UITapGestureRecognizer(target: view, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = view
+        view.addGestureRecognizer(tap)
         return view
+    }
+
+    @objc private func handleTap(_ tap: UITapGestureRecognizer) {
+        guard tap.state == .ended, isEditable, let index = checkboxMarker(at: tap.location(in: self)) else { return }
+        onCheckboxTap?(index)
+    }
+
+    func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    /// The marker character of the task whose drawn box (with a little room around it) holds the point.
+    private func checkboxMarker(at point: CGPoint) -> Int? {
+        let local = CGPoint(x: point.x - textContainerInset.left, y: point.y - textContainerInset.top)
+        let index = layoutManager.characterIndex(for: local, in: textContainer, fractionOfDistanceBetweenInsertionPoints: nil)
+        guard index < textStorage.length,
+              textStorage.attribute(JarvisNoteLayoutManager.checkbox, at: index, effectiveRange: nil) is Bool else { return nil }
+        let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: index, length: 1), actualCharacterRange: nil)
+        let slot = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+        let line = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let target = CGRect(x: slot.minX - 12, y: line.minY - 6, width: JarvisNoteLayoutManager.side + 24, height: line.height + 12)
+        return target.contains(local) ? index : nil
     }
 
     override func paste(_ sender: Any?) {
@@ -121,6 +149,9 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
         view.isScrollEnabled = false
         view.accessibilityIdentifier = "editor.body"
         view.delegate = context.coordinator
+        view.onCheckboxTap = { [weak view, weak coordinator = context.coordinator] index in
+            coordinator?.toggleCheckbox(in: view, at: index)
+        }
         return view
     }
 
@@ -158,6 +189,17 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
         var updating = false
 
         init(_ parent: JarvisNoteBodyEditor) { self.parent = parent }
+
+        /// A tap on a drawn box flips exactly its `[ ]`/`[x]` character; the page saves it like any other edit.
+        func toggleCheckbox(in view: JarvisNoteTextView?, at index: Int) {
+            guard let view, let edit = JarvisMarkdownList.checkboxToggle(in: view.text, at: index) else { return }
+            let selection = view.selectedRange
+            view.text = (view.text as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+            view.selectedRange = selection
+            parent.text = view.text
+            view.formatDocument()
+            view.invalidateIntrinsicContentSize()
+        }
 
         func textViewDidChange(_ view: UITextView) {
             guard !updating, (view as? JarvisNoteTextView)?.isFormatting != true else { return }

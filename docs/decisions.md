@@ -18,14 +18,6 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
-### 2026-12-09 · iPhone Notes replaces Apple's Notes in the new design ([#2310](https://github.com/DanAakesen/jarvis/issues/2310))
-
-The Notes list, the open note, Find, Insert, embeds and the empty, offline and failed states follow the `jarvis-design` cards `ScreenPhoneNotes`, `ScreenPhoneNoteOpen`, `ScreenPhoneNoteFind`, `ScreenPhoneNoteInsert`, `ScreenPhoneNoteEmbed` and `ScreenPhoneStates`.
-
-- **Open note.** A pushed page with no edit mode: the body is always editable and saves itself after a pause, against the version it was read at. A conflict, an unknown outcome or a failed write keeps the text on the page and says so in a toast with Retry or the comparison sheet. Delete shows a toast with Undo that writes the note back.
-- **Not in the backend yet ([#2299](https://github.com/DanAakesen/jarvis/issues/2299)).** Attachments, tags, the created date and a rename that rewrites links are drawn as controls with an honest "not available" state; nothing is faked. Rename edits the title only.
-- **Design gaps, built as the nearest drawn pattern.** No first-line preview in list rows (the backend list has none), no full-swipe delete, one search field instead of a scope picker, an embedded note is a styled token rather than a box.
-- **Written without a compiler.** The Swift was written on Windows and is checked by CI and the simulator captures only.
 ### 2026-12-09 · The iPhone Calendar follows the approved design, honest about what the backend cannot do ([#2312](https://github.com/DanAakesen/jarvis/issues/2312))
 
 - **Views and editing.** Agenda, Week (Monday to Sunday, ISO week numbers) and Month; no separate Day view, because the design draws none and the Agenda day strip covers it. An event opens in a short editor in place that saves on Done or when it is left; the plus opens the same editor for a new event.
