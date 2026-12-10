@@ -119,7 +119,7 @@ struct JarvisSettingsArea: View {
         self.client = client
         self.proactiveClient = proactiveClient
         self.onSignedOut = onSignedOut
-        _model = State(initialValue: JarvisSettingsSaveModel(client: client))
+        _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
     }
 
     private var language: JarvisAppLanguage {
@@ -522,6 +522,8 @@ struct JarvisSettingsArea: View {
             return
         }
         loading = true
+        // A read that started before a save finished is thrown away by the model.
+        let ticket = model.beginRead()
         let repository: JarvisRepository<JarvisSettingsResponse> = await JarvisAppCache.repository(.settings) {
             try await client.fetchSettings(validator: $0)
         }
@@ -530,11 +532,11 @@ struct JarvisSettingsArea: View {
             guard !Task.isCancelled, loadGeneration == generation else { return }
             switch update {
             case .cached(let fresh, _):
-                model.receive(fresh)
+                model.receive(fresh, since: ticket)
                 loadError = nil
                 model.clearReadOnly()
             case .fresh(let fresh):
-                model.receive(fresh)
+                model.receive(fresh, since: ticket)
                 loadError = nil
                 model.clearReadOnly()
                 syncedAt = Date()

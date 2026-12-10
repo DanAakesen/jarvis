@@ -70,10 +70,15 @@ struct JarvisSettingsFields {
         let current = model.string(path) ?? ""
         JarvisSettingsTextRow(
             title: title, text: current, placeholder: placeholder, limit: limit, multiline: multiline,
-            error: model.isInvalid(path) ? "Too long. The limit is \(limit.formatted()) characters." : nil,
+            error: JarvisSettingsInput.problem(path: path, value: .string(current)).map { JarvisSettingsCopy.message($0) },
             isUnsaved: model.isUnsaved(path), isDisabled: !model.canEdit, showsDivider: divider,
-            identifier: "settings.\(path)"
-        ) { model.set(path, .string($0), delay: true) }
+            identifier: "settings.\(path)",
+            awaitsEmptyConfirmation: model.isAwaitingEmpty(path),
+            onChange: { model.set(path, .string($0), timing: .staged) },
+            onCommit: { model.commit(path) },
+            onConfirmEmpty: { model.confirmEmpty(path) },
+            onKeep: { model.discard(path) }
+        )
     }
 
     @ViewBuilder func stepper(
@@ -84,7 +89,7 @@ struct JarvisSettingsFields {
                 title: title, note: note, value: current, range: range,
                 isUnsaved: model.isUnsaved(path), isDisabled: !model.canEdit, showsDivider: divider,
                 identifier: "settings.\(path)"
-            ) { model.set(path, .integer($0), delay: true) }
+            ) { model.set(path, .integer($0), timing: .afterPause) }
         }
     }
 
@@ -97,7 +102,7 @@ struct JarvisSettingsFields {
                 title: title, note: note, value: current, range: range, step: step, fractionDigits: digits,
                 isUnsaved: model.isUnsaved(path), isDisabled: !model.canEdit, showsDivider: divider,
                 identifier: "settings.\(path)"
-            ) { model.set(path, .number((($0 / step).rounded() * step * 1000).rounded() / 1000), delay: true) }
+            ) { model.set(path, .number((($0 / step).rounded() * step * 1000).rounded() / 1000), timing: .now) }
         }
     }
 
@@ -109,8 +114,11 @@ struct JarvisSettingsFields {
             JarvisSettingsNumberRow(
                 title: title, note: note, value: current, range: range, isInteger: integer,
                 isUnsaved: model.isUnsaved(path), isDisabled: !model.canEdit, showsDivider: divider,
-                identifier: "settings.\(path)"
-            ) { model.set(path, $0, delay: true) }
+                identifier: "settings.\(path)",
+                onChange: { model.set(path, $0, timing: .staged) },
+                onCommit: { model.commit(path) },
+                onInvalid: { model.discard(path) }
+            )
         }
     }
 }

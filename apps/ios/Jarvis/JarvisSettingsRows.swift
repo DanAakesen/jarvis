@@ -368,7 +368,8 @@ struct JarvisSettingsStepperRow: View {
     }
 }
 
-/// A slider row: the title, a slider and its value.
+/// A slider row: the title, a slider and its value. The value is shown live while the thumb is dragged, and
+/// `onChange` is called once, on release, so a drag is one change.
 struct JarvisSettingsSliderRow: View {
     @Environment(\.jarvisDesign) private var design
     let title: String
@@ -383,19 +384,26 @@ struct JarvisSettingsSliderRow: View {
     var identifier = ""
     let onChange: (Double) -> Void
 
+    @State private var live: Double?
+
     var body: some View {
+        let shown = live ?? value
         JarvisSettingsRow(title: title, note: note, isUnsaved: isUnsaved, trailingFills: true, showsDivider: showsDivider) {
             HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
                 JarvisSlider(
                     title: title,
-                    value: Binding(get: { value }, set: { onChange($0) }),
+                    value: Binding(get: { live ?? value }, set: { live = $0 }),
                     range: range,
                     step: step,
-                    identifier: identifier
+                    identifier: identifier,
+                    onEnded: { final in
+                        live = nil
+                        onChange(final)
+                    }
                 )
                 .frame(minWidth: JarvisSettingsLayout.sliderMinimum)
                 .disabled(isDisabled)
-                Text(value, format: .number.precision(.fractionLength(fractionDigits)))
+                Text(shown, format: .number.precision(.fractionLength(fractionDigits)))
                     .font(JarvisFont.font(size: 13, weight: .semibold, mono: true))
                     .monospacedDigit()
                     .foregroundStyle(design.palette.ink)
@@ -406,7 +414,55 @@ struct JarvisSettingsSliderRow: View {
     }
 }
 
-/// A text row: the title with a count of the limit, and the field under it.
+/// A text entry in the style of `JarvisField` that exposes its focus, so a row can save when the field is left.
+struct JarvisSettingsEntry: View {
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Binding var text: String
+    var placeholder = ""
+    var hasError = false
+    var identifier = ""
+    var focus: FocusState<Bool>.Binding
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
+        TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(palette.inkFaint))
+            .font(JarvisFont.font(size: 14))
+            .foregroundStyle(palette.ink)
+            .focused(focus)
+            .submitLabel(.done)
+            .padding(.horizontal, theme.spacing.small)
+            .frame(minHeight: CGFloat(JarvisDesignTokens.Size.control))
+            .background {
+                shape.fill(palette.fillField)
+                    .overlay {
+                        shape.strokeBorder(hasError ? palette.critical : focus.wrappedValue ? palette.focus : palette.line,
+                                           lineWidth: focus.wrappedValue ? 1.5 : 1)
+                    }
+            }
+            .frame(minHeight: theme.size.touchTarget)
+            .accessibilityIdentifier(identifier)
+    }
+}
+
+private extension View {
+    /// A Done button above the keyboard while `focused` is true: the way out of a field with no Return key.
+    func settingsKeyboardDone(_ focused: FocusState<Bool>.Binding) -> some View {
+        toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if focused.wrappedValue {
+                    Spacer()
+                    Button(JarvisSettingsCopy.done) { focused.wrappedValue = false }
+                }
+            }
+        }
+    }
+}
+
+/// A text row: the title with a count of the limit, and the field under it. What is typed stays on screen, marked
+/// as not saved, and is handed to `onCommit` when the field is left or Done is pressed, never on a timer. A text
+/// that was emptied (`awaitsEmptyConfirmation`) asks before it is saved empty.
 struct JarvisSettingsTextRow: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -420,7 +476,15 @@ struct JarvisSettingsTextRow: View {
     var isDisabled = false
     var showsDivider = true
     var identifier = ""
+    var awaitsEmptyConfirmation = false
     let onChange: (String) -> Void
+    var onCommit: () -> Void = {}
+    var onConfirmEmpty: () -> Void = {}
+    var onKeep: () -> Void = {}
+    var onFocusChange: (Bool) -> Void = { _ in }
+
+    @FocusState private var focused: Bool
+    @State private var askingEmpty = false
 
     var body: some View {
         let palette = design.palette
@@ -443,17 +507,22 @@ struct JarvisSettingsTextRow: View {
                     .font(JarvisFont.font(size: 14))
                     .foregroundStyle(palette.ink)
                     .scrollContentBackground(.hidden)
+                    .focused($focused)
                     .padding(theme.spacing.xSmall)
                     .frame(minHeight: JarvisSettingsLayout.editorMinimum)
                     .background {
                         shape.fill(palette.fillField)
-                            .overlay { shape.strokeBorder(error != nil ? palette.critical : palette.line, lineWidth: 1) }
+                            .overlay {
+                                shape.strokeBorder(error != nil ? palette.critical : focused ? palette.focus : palette.line,
+                                                   lineWidth: focused ? 1.5 : 1)
+                            }
                     }
                     .disabled(isDisabled)
                     .accessibilityLabel(title)
                     .accessibilityIdentifier(identifier)
             } else {
-                JarvisField(label: "", text: binding, placeholder: placeholder, error: nil, identifier: identifier)
+                JarvisSettingsEntry(text: binding, placeholder: placeholder, hasError: error != nil,
+                                    identifier: identifier, focus: $focused)
                     .disabled(isDisabled)
                     .accessibilityLabel(title)
             }
@@ -465,11 +534,23 @@ struct JarvisSettingsTextRow: View {
         .padding(.vertical, theme.spacing.small)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .top) { if showsDivider { JarvisDivider() } }
+        .settingsKeyboardDone($focused)
+        .onSubmit { focused = false }
+        .onChange(of: focused) { _, isFocused in
+            onFocusChange(isFocused)
+            guard !isFocused else { return }
+            if awaitsEmptyConfirmation { askingEmpty = true } else { onCommit() }
+        }
+        .confirmationDialog(JarvisSettingsCopy.emptyTitle(title), isPresented: $askingEmpty, titleVisibility: .visible) {
+            Button(JarvisSettingsCopy.saveEmpty, role: .destructive) { onConfirmEmpty() }
+            Button(JarvisSettingsCopy.keepText, role: .cancel) { onKeep() }
+        }
     }
 }
 
-/// A number row typed in a field: the text stays as typed until it is a valid number, and an invalid entry is
-/// flagged and never sent.
+/// A number row typed in a field. The text stays as typed; a comma or a dot is accepted as the decimal separator.
+/// A valid number is handed to `onChange` while typing (held as not saved) and to `onCommit` when the field is
+/// left; an invalid entry is flagged, calls `onInvalid` and is never sent.
 struct JarvisSettingsNumberRow: View {
     let title: String
     var note: String?
@@ -481,47 +562,64 @@ struct JarvisSettingsNumberRow: View {
     var showsDivider = true
     var identifier = ""
     let onChange: (JarvisSettingsValue) -> Void
+    var onCommit: () -> Void = {}
+    var onInvalid: () -> Void = {}
 
     @State private var text = ""
     @State private var didLoad = false
     @State private var typingError: String?
+    @FocusState private var focused: Bool
 
     private func format(_ value: JarvisSettingsValue?) -> String {
         guard let number = value?.numberValue else { return "" }
         if let whole = value?.integerValue { return String(whole) }
-        return number.formatted(.number.precision(.fractionLength(0...2)).grouping(.never))
+        return JarvisSettingsInput.display(number)
     }
 
     var body: some View {
         JarvisSettingsRow(title: title, note: note, isUnsaved: isUnsaved, error: typingError, trailingFills: false,
                           showsDivider: showsDivider) {
-            JarvisField(label: "", text: $text, placeholder: "", identifier: identifier)
+            JarvisSettingsEntry(text: $text, hasError: typingError != nil, identifier: identifier, focus: $focused)
                 .frame(maxWidth: JarvisSettingsLayout.hexWidth)
                 .keyboardType(isInteger ? .numberPad : .decimalPad)
                 .disabled(isDisabled)
                 .accessibilityLabel(title)
         }
+        .settingsKeyboardDone($focused)
         .onAppear {
             guard !didLoad else { return }
             didLoad = true
             text = format(value)
         }
         .onChange(of: value) { _, new in
-            if Double(text) != new?.numberValue { text = format(new) }
+            // "2,5" and 2.5 are the same number: only a different number replaces what is typed.
+            guard !focused, JarvisSettingsInput.number(from: text) != new?.numberValue else { return }
+            text = format(new)
         }
         .onChange(of: text) { _, new in
-            guard didLoad else { return }
+            guard didLoad, focused else { return }
             let trimmed = new.trimmingCharacters(in: .whitespaces)
-            guard let number = Double(trimmed), number.isFinite else {
-                typingError = trimmed.isEmpty ? "Enter a number." : "Not a number."
+            guard let number = JarvisSettingsInput.number(from: trimmed) else {
+                typingError = trimmed.isEmpty ? JarvisSettingsCopy.enterNumber : JarvisSettingsCopy.notANumber
+                onInvalid()
                 return
             }
             guard range.contains(number), !isInteger || number.rounded() == number else {
                 typingError = "Use \(isInteger ? "a whole number" : "a number") from \(range.lowerBound.formatted()) to \(range.upperBound.formatted())."
+                onInvalid()
                 return
             }
             typingError = nil
             if isInteger, let whole = Int(exactly: number) { onChange(.integer(whole)) } else { onChange(.number(number)) }
+        }
+        .onChange(of: focused) { _, isFocused in
+            guard !isFocused else { return }
+            if typingError == nil {
+                onCommit()
+            } else {
+                typingError = nil
+            }
+            text = format(value)
         }
     }
 }
@@ -552,8 +650,8 @@ struct JarvisSettingsStatusLine: View {
                 JarvisStatusMark(kind: .caution, title: JarvisSettingsCopy.offlineNotSaved)
                 Button(JarvisSettingsCopy.retry) { model.retry() }
                     .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
-            case .failed(let message):
-                JarvisStatusMark(kind: .critical, title: message)
+            case .failed(let failure):
+                JarvisStatusMark(kind: .critical, title: JarvisSettingsCopy.message(failure))
             case .saved, .idle:
                 if let savedText { Text(savedText).foregroundStyle(palette.inkMuted) }
             }
@@ -576,6 +674,13 @@ struct JarvisSettingsHueStrip: View {
     var isDisabled = false
     let onChange: (String) -> Void
 
+    @GestureState private var isDragging = false
+    @State private var live: Double?
+    @State private var latestHex: String?
+    @State private var intent = DragIntent.undecided
+
+    private enum DragIntent { case undecided, slide, scroll }
+
     private static let stops: [Color] = stride(from: 0.0, through: 1.0, by: 1.0 / 6.0).map {
         Color(hue: $0, saturation: 0.85, brightness: 1)
     }
@@ -597,6 +702,8 @@ struct JarvisSettingsHueStrip: View {
     var body: some View {
         let palette = design.palette
         let current = hsb
+        let shownHue = live ?? current.h
+        let shownHex = live.map { Self.hex(hue: $0, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6)) } ?? hex
         GeometryReader { proxy in
             let width = max(1, proxy.size.width - JarvisSettingsLayout.hueThumb)
             ZStack(alignment: .leading) {
@@ -604,19 +711,37 @@ struct JarvisSettingsHueStrip: View {
                     .fill(LinearGradient(colors: Self.stops, startPoint: .leading, endPoint: .trailing))
                     .frame(height: JarvisSettingsLayout.hueHeight)
                 Circle()
-                    .fill(JarvisRGBA(hex: hex)?.color ?? palette.accent)
+                    .fill(JarvisRGBA(hex: shownHex)?.color ?? palette.accent)
                     .overlay { Circle().strokeBorder(palette.ink, lineWidth: JarvisSettingsLayout.insetOutline) }
                     .frame(width: JarvisSettingsLayout.hueThumb, height: JarvisSettingsLayout.hueThumb)
-                    .offset(x: width * current.h)
+                    .offset(x: width * shownHue)
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
-                let fraction = min(1, max(0, (drag.location.x - JarvisSettingsLayout.hueThumb / 2) / width))
-                onChange(Self.hex(hue: fraction, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6)))
-            })
+            // A touch while scrolling changes nothing: it takes a real horizontal drag, and the colour is
+            // committed on release.
+            .gesture(
+                DragGesture(minimumDistance: 8)
+                    .updating($isDragging) { _, state, _ in state = true }
+                    .onChanged { drag in
+                        if intent == .undecided {
+                            intent = abs(drag.translation.width) > abs(drag.translation.height) ? .slide : .scroll
+                        }
+                        guard intent == .slide else { return }
+                        let fraction = min(1, max(0, (drag.location.x - JarvisSettingsLayout.hueThumb / 2) / width))
+                        live = fraction
+                        latestHex = Self.hex(hue: fraction, saturation: max(current.s, 0.35), brightness: max(current.b, 0.6))
+                    }
+            )
         }
         .frame(height: theme.size.touchTarget)
+        .onChange(of: isDragging) { _, dragging in
+            guard !dragging else { return }
+            if intent == .slide, let latestHex { onChange(latestHex) }
+            intent = .undecided
+            live = nil
+            latestHex = nil
+        }
         .disabled(isDisabled)
         .accessibilityElement()
         .accessibilityLabel(title)

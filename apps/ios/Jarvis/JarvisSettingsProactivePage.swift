@@ -25,6 +25,7 @@ struct JarvisSettingsProactivePage: View {
     @State private var debounce: Task<Void, Never>?
     @State private var committing = false
     @State private var newFeed = ""
+    @State private var textFocused = false
 
     private func text(_ key: JarvisInsightsLocalizationKey) -> String { jarvisInsightsText(key, language) }
 
@@ -296,8 +297,11 @@ struct JarvisSettingsProactivePage: View {
                     error: draft?.issues.contains(.invalidBrainInstructions) == true
                         ? text(JarvisProactiveIssue.invalidBrainInstructions.localizationKey) : nil,
                     isUnsaved: isUnsaved(\.brainInstructions), isDisabled: !canEdit, showsDivider: false,
-                    identifier: "settings.proactive.brainInstructions"
-                ) { editor?.draft.brainInstructions = $0 }
+                    identifier: "settings.proactive.brainInstructions",
+                    onChange: { editor?.draft.brainInstructions = $0 },
+                    onCommit: { commit() },
+                    onFocusChange: { textFocused = $0 }
+                )
             }
         }
     }
@@ -358,7 +362,8 @@ struct JarvisSettingsProactivePage: View {
 
     private func scheduleCommit() {
         debounce?.cancel()
-        guard editor?.canConfirm == true else { return }
+        // Typed text is saved when the field is left, not on a pause in the middle of a word.
+        guard editor?.canConfirm == true, !textFocused else { return }
         debounce = Task {
             try? await Task.sleep(for: .milliseconds(800))
             if !Task.isCancelled { commit() }

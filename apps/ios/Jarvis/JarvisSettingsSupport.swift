@@ -91,6 +91,33 @@ enum JarvisSettingsCopy {
     static let offlineNotSaved = "Offline. The change is kept here and not saved yet."
     static let saveFailedRestored = "Not saved. The earlier value is back."
     static let readOnly = "Read only. Only the owner can change settings."
+    static let done = "Done"
+    static let keepText = "Keep the text"
+    static let saveEmpty = "Save empty"
+    static let enterNumber = "Enter a number."
+    static let notANumber = "Not a number."
+
+    static func emptyTitle(_ field: String) -> String { "Save \(field) empty?" }
+    static func message(_ failure: JarvisSettingsSaveModel.Failure) -> String {
+        switch failure {
+        case .readOnly: readOnly
+        case .restored: saveFailedRestored
+        }
+    }
+
+    /// One message per kind of invalid text, so a wrong branch name is never reported as too long.
+    static func message(_ problem: JarvisSettingsInput.Problem) -> String {
+        switch problem {
+        case .tooLong(let limit): "Too long. The limit is \(limit.formatted()) characters."
+        case .empty: "This cannot be empty."
+        case .controlCharacters: "Remove the control characters."
+        case .outerSpaces: "Remove the spaces at the start and the end."
+        case .owner: "Use a GitHub user or organisation name: letters, numbers and single hyphens, up to 39 characters."
+        case .repository: "Use owner/repository, for example jarvis-org/templates."
+        case .branch: "Not a valid branch name. Use no spaces and none of ~ ^ : ? * [ \\, and do not end with a slash or a dot."
+        case .rejected: "Jarvis cannot accept this value."
+        }
+    }
     static let loading = "Loading settings"
     static let loadFailed = "Settings did not load."
     static let offline = "Offline. Showing the last settings."

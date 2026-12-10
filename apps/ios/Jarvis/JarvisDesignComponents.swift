@@ -257,13 +257,20 @@ private struct JarvisToggleBody: View {
 }
 
 /// A slider (`.jv-range`): a 4 pt track with the accent filled up to a 14 pt ink thumb with a surface ring.
+/// It only moves for a real horizontal drag, so a touch while scrolling never changes the value. `onEnded` is
+/// called once, with the final value, when such a drag is released (or after a VoiceOver adjustment).
 struct JarvisSlider: View {
     let title: String
     @Binding var value: Double
     var range: ClosedRange<Double> = 0...1
     var step: Double?
     var identifier = ""
+    var onEnded: ((Double) -> Void)?
     @Environment(\.jarvisDesign) private var design
+    @GestureState private var isDragging = false
+    @State private var intent = DragIntent.undecided
+
+    private enum DragIntent { case undecided, slide, scroll }
 
     private var fraction: Double {
         guard range.upperBound > range.lowerBound else { return 0 }
@@ -285,30 +292,45 @@ struct JarvisSlider: View {
             }
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
-                guard width > 0 else { return }
-                set(range.lowerBound + Double(min(1, max(0, drag.location.x / width))) * (range.upperBound - range.lowerBound))
-            })
+            .gesture(
+                DragGesture(minimumDistance: 8)
+                    .updating($isDragging) { _, state, _ in state = true }
+                    .onChanged { drag in
+                        if intent == .undecided {
+                            intent = abs(drag.translation.width) > abs(drag.translation.height) ? .slide : .scroll
+                        }
+                        guard intent == .slide, width > 0 else { return }
+                        set(range.lowerBound + Double(min(1, max(0, drag.location.x / width))) * (range.upperBound - range.lowerBound))
+                    }
+            )
         }
         .frame(height: JarvisSwiftUITheme.baseline.size.touchTarget)
+        // The state resets when the touch ends or is taken over by scrolling, so a release always lands here.
+        .onChange(of: isDragging) { _, dragging in
+            guard !dragging else { return }
+            if intent == .slide { onEnded?(value) }
+            intent = .undecided
+        }
         .accessibilityElement()
         .accessibilityLabel(title)
         .accessibilityValue(Text(fraction, format: .percent.precision(.fractionLength(0))))
         .accessibilityAdjustableAction { direction in
             let delta = step ?? (range.upperBound - range.lowerBound) / 20
             switch direction {
-            case .increment: set(value + delta)
-            case .decrement: set(value - delta)
+            case .increment: onEnded?(set(value + delta))
+            case .decrement: onEnded?(set(value - delta))
             @unknown default: break
             }
         }
         .accessibilityIdentifier(identifier)
     }
 
-    private func set(_ next: Double) {
+    @discardableResult
+    private func set(_ next: Double) -> Double {
         var clamped = min(range.upperBound, max(range.lowerBound, next))
         if let step, step > 0 { clamped = (clamped / step).rounded() * step }
         value = clamped
+        return clamped
     }
 }
 
