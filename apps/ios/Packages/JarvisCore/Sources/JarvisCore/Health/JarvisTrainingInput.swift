@@ -35,7 +35,7 @@ public enum JarvisTrainingLimits {
 }
 
 /// Why a typed number was refused.
-public enum JarvisNumberProblem: Equatable, Sendable {
+public enum JarvisNumberProblem: Error, Equatable, Sendable {
     case empty
     case notANumber
     /// More decimals than allowed. "1,000" and "1.000" land here: they are never read as a thousand or as one.

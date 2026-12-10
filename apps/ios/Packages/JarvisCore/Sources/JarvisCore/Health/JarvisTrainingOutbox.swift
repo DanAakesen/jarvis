@@ -51,8 +51,8 @@ public protocol JarvisTrainingOutboxStorage: Sendable {
 /// exercise list for offline write-in. Jarvis has one owner, so these belong to the signed-in owner: they survive a
 /// lapsed session and are removed on explicit sign-out, so no later sign-in can send them.
 public enum JarvisTrainingLocalData {
-    static let outboxKey = "jarvis.training.outbox"
-    static let exercisesKey = "jarvis.training.exercises"
+    public static let outboxKey = "jarvis.training.outbox"
+    public static let exercisesKey = "jarvis.training.exercises"
 
     public static func clear(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: outboxKey)
