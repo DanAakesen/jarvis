@@ -91,6 +91,21 @@ class QualificationTests(unittest.TestCase):
         self.assertTrue(other["vault-mirror"])
         self.assertFalse(other["backend"])
 
+    def test_iphone_build_runs_only_for_files_the_app_is_built_from(self):
+        for changed in (["apps/ios/Jarvis/App.swift"], ["apps/ios/project.yml", "apps/backend/src/x.ts"],
+                        [".github/workflows/ios-ci.yml"], [".github/workflows/ci.yml"],
+                        [".github/scripts/pipeline_impact.py"], ["some-new-root-file.txt"]):
+            self.assertTrue(selection(changed)["ios"], changed)
+        self.assertEqual({c for c, on in selection(None).items() if on}, set(CHECKS))
+        for changed in (["apps/backend/src/x.ts", "db/migrations/1.sql"], ["infra/main.bicep"],
+                        ["apps/windows/src/main.ts"], ["agents/jarvis/app.py"], ["agents/pi/instructions.md"],
+                        ["docs/ios/integration-contract.md", "docs/architecture.md", "README.md"],
+                        ["docs/features.md"], ["packages/contracts/src/x.ts"]):
+            self.assertFalse(selection(changed)["ios"], changed)
+        self.assertTrue(selection(["apps/backend/src/x.ts"])["backend"])
+        self.assertTrue(selection(["infra/main.bicep"])["infra"])
+        self.assertEqual({c for c, on in selection(["docs/ios/integration-contract.md"]).items() if on}, {"python"})
+
     def test_missing_recipe_fails_closed(self):
         for source in ("nothing", "jobs:\n  smoke:\n    run: true"):
             with self.assertRaises(ValueError):

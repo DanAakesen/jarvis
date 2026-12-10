@@ -2,11 +2,12 @@ name: Neural background capture
 # Builds the iPhone app for the simulator and captures the shared design layer: the approved design's shell (bottom
 # navigation, More, the floating bar), the component gallery pages and the empty, offline and failed states in dark
 # and light, then the background and orb in every state they have: voice, chat, a calm screen, the Face ID failure
-# gate and the opening. Screenshots are on request: they run for a ready PR that carries the `screenshots` label (on
-# every push while the label is on) and by hand with workflow_dispatch for a PR number or a branch, never for a draft.
+# gate and the opening. Screenshots are on request: they run when the `screenshots` label is added to a ready PR (a
+# later push does not start a new capture; remove and re-add the label for one) and by hand with workflow_dispatch for
+# a PR number or a branch, never for a draft.
 on:
   pull_request:
-    types: [opened, reopened, synchronize, labeled, ready_for_review]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       target:
@@ -17,13 +18,13 @@ permissions:
   contents: read
 jobs:
   capture:
-    # Without the label every other event skips this job, so no Mac runner starts. The concurrency group sits on the
-    # job, not the workflow, because a skipped push must not cancel a capture that is already running.
+    # Only the `screenshots` label being added starts a Mac runner; adding any other label skips this job. The
+    # concurrency group sits on the job, not the workflow, so a skipped run never cancels a capture that is already
+    # running, and a newer capture for the same PR replaces an older one.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (!github.event.pull_request.draft &&
-      contains(github.event.pull_request.labels.*.name, 'screenshots') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'screenshots'))
+      github.event.action == 'labeled' && github.event.label.name == 'screenshots')
     concurrency:
       group: neural-capture-${{ github.event.pull_request.number || inputs.target }}
       cancel-in-progress: true
