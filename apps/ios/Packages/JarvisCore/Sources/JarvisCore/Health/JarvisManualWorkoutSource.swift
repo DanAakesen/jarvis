@@ -1,9 +1,9 @@
 import Foundation
 
 /// One page of `GET /health/workouts`.
-public struct JarvisWorkoutPage: Equatable, Sendable {
+public struct JarvisWorkoutPage: Equatable, Sendable, Decodable {
     public let items: [JarvisWorkoutEntry]
-    /// nil when the server does not say, as an older one.
+    /// True when more matching rows exist than were returned. nil from a server that does not say.
     public let hasMore: Bool?
 }
 
@@ -59,7 +59,7 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
                 manualWorkoutID: entry.id, manualDurationMinutes: entry.durationMinutes
             )
         }
-        // A server that does not say `hasMore` has a full page when it returned as many rows as asked for.
+        // Only a server that does not say `hasMore` (older) is judged by a full page.
         let truncated = page.hasMore ?? (all.count >= limit)
         let oldest = all.map(\.performedAt).min()
         let cuts = [

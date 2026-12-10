@@ -478,11 +478,11 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         )
         if response.statusCode == 400 { throw JarvisClientError.httpStatus(400) }
         guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
-        let result: WorkoutListEnvelope = try decode(response.body)
+        let result: JarvisWorkoutPage = try decode(response.body)
         guard result.items.count <= limit, result.items.allSatisfy(\.isValid) else {
             throw JarvisHealthClientError.invalidResponse
         }
-        return JarvisWorkoutPage(items: result.items, hasMore: result.hasMore)
+        return result
     }
 
     public func updateWorkout(id: String, edit: JarvisWorkoutEdit) async throws {
@@ -520,10 +520,6 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
     }
 
     private struct WorkoutEnvelope: Decodable { let entry: JarvisWorkoutEntry }
-    private struct WorkoutListEnvelope: Decodable {
-        let items: [JarvisWorkoutEntry]
-        let hasMore: Bool?
-    }
 
     public func query(_ query: JarvisHealthQuery) async throws -> JarvisHealthQueryResult {
         let body: Data

@@ -127,6 +127,11 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(try JarvisManualWorkoutSource.saved(
             from: JarvisWorkoutPage(items: items, hasMore: nil), since: since, coverStart: before, limit: 2).completeFrom, oldest)
 
+        // The server's own words: hasMore present, and absent from an older server.
+        let body = #"{"items":[{"id":"w1","sessionType":"other","muscleGroups":["Core"],"title":null,"startedAt":"2026-03-05T10:00:00.000Z","durationMinutes":20,"note":null,"vault":"synced"}]"#
+        XCTAssertEqual(try JSONDecoder().decode(JarvisWorkoutPage.self, from: Data((body + #","hasMore":true}"#).utf8)).hasMore, true)
+        XCTAssertNil(try JSONDecoder().decode(JarvisWorkoutPage.self, from: Data((body + "}").utf8)).hasMore)
+
         // The 30-day fallback reaches back less far than the window, whatever its page holds.
         let cut = since.addingTimeInterval(20 * 86_400)
         XCTAssertEqual(try JarvisManualWorkoutSource.saved(
