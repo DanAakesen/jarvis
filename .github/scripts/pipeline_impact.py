@@ -101,8 +101,8 @@ def checks_for(path: str) -> set[str]:
     if path.startswith("apps/web/"):
         return {"web", "backend"} if path.endswith("/package.json") else {"web"}
     if path.startswith("apps/vault-mirror/"):
-        return {"vault-mirror"}
-    if path.startswith(("apps/backend/", "db/")):
+        # The backend's folder rename guard keeps a copy of the mirror's path rule and tests it against this folder.
+        return {"vault-mirror", "backend"} if path.startswith("apps/vault-mirror/src/engine/") else {"vault-mirror"}
         return {"backend", "database", "foundry", "web", "jarvis-agent", "runner", "python"}
     if path.startswith("packages/contracts/") or path in {
         "package.json", "package-lock.json", "tsconfig.base.json", ".nvmrc", ".dockerignore",

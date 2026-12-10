@@ -517,6 +517,8 @@ export function createNotesFolderOrderFake(): NotesFolderOrderStore {
   return {
     async read() { return structuredClone([...orders.values()]); },
     async replace(_owner, parent, folders) { orders.set(parent, { parent, folders: [...folders] }); },
+    async moveFolder() {},
+    async removeFolder() {},
   };
 }
 
