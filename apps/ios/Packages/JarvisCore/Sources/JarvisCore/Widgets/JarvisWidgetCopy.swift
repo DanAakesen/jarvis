@@ -14,7 +14,9 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case taskTodayOne, taskTodayMany, noTasksTodayAccent, noTasksTodayRest, latestNote, latestNotes, edited, emptyNotes
     case approvalOne, approvalMany, runOne, runMany, allQuiet
     case workoutsOfTarget, goalReached, toGo
-
+    case upNext, today, nothingPlanned, nothingMoreToday, now, talk, chat
+    case inMinutes, inHoursMinutes, inHours, tomorrow, moreThisWeek, needsYou, openApp
+    case minutesShort, hoursShort, hoursMinutesShort, factoryCounts, tasksCaption, late, needsYouCount, then, healthPeriod, healthAt
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -32,7 +34,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .factory: "Factory",
         .softwareFactory: "Software Factory",
         .running: "Running",
-        .awaiting: "Awaiting Dan",
+        .awaiting: "Needs you",
         .review: "In review",
         .failed: "Failed",
         .done: "done",
@@ -80,6 +82,30 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .workoutsOfTarget: "Workouts %@ of %@",
         .goalReached: "Goal reached",
         .toGo: "%@ to go",
+        .upNext: "Up next",
+        .today: "Today",
+        .nothingPlanned: "Nothing planned",
+        .nothingMoreToday: "Nothing more today",
+        .now: "Now",
+        .talk: "Talk",
+        .chat: "Chat",
+        .inMinutes: "in %@ min",
+        .inHoursMinutes: "in %@ h %@ min",
+        .inHours: "in %@ h",
+        .tomorrow: "Tomorrow",
+        .moreThisWeek: "%@ more this week",
+        .needsYou: "Needs you",
+        .openApp: "Open Jarvis",
+        .minutesShort: "%@ min",
+        .hoursShort: "%@ h",
+        .hoursMinutesShort: "%@ h %@ min",
+        .factoryCounts: "%d running \u{00b7} %d review \u{00b7} %d failed",
+        .tasksCaption: "tasks",
+        .late: "Late",
+        .needsYouCount: "%@ needs you",
+        .then: "Then %@ %@",
+        .healthPeriod: "Health \u{00b7} 30 days",
+        .healthAt: "Apple Health %@",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {
@@ -173,6 +199,47 @@ public enum JarvisWidgetPhrase {
             ? JarvisWidgetCopy.goalReached.text(language: language)
             : JarvisWidgetCopy.toGo.formatted(String(target - done), language: language)
         return (JarvisWidgetCopy.workoutsOfTarget.formatted(String(done), String(target), language: language), detail)
+    }
+
+    /// "14:00" in the 24-hour clock the widgets use everywhere.
+    public static func time(_ date: Date, language: JarvisAppLanguage, calendar: Calendar = .current) -> String {
+        clock(date, language: language, calendar: calendar)
+    }
+
+    /// "in 25 min", "in 2 h", "in 1 h 5 min"; an event that has started reads "Now".
+    public static func countdown(from now: Date, to date: Date, language: JarvisAppLanguage) -> String {
+        let minutes = Int((date.timeIntervalSince(now) / 60).rounded(.up))
+        guard minutes > 0 else { return JarvisWidgetCopy.now.text(language: language) }
+        guard minutes >= 60 else { return JarvisWidgetCopy.inMinutes.formatted(String(minutes), language: language) }
+        let hours = String(minutes / 60)
+        let rest = minutes % 60
+        return rest == 0
+            ? JarvisWidgetCopy.inHours.formatted(hours, language: language)
+            : JarvisWidgetCopy.inHoursMinutes.formatted(hours, String(rest), language: language)
+    }
+
+    /// "30 min", "1 h", "1 h 15 min".
+    public static func duration(from start: Date, to end: Date, language: JarvisAppLanguage) -> String {
+        let minutes = max(Int((end.timeIntervalSince(start) / 60).rounded()), 0)
+        guard minutes >= 60 else { return JarvisWidgetCopy.minutesShort.formatted(String(minutes), language: language) }
+        let rest = minutes % 60
+        return rest == 0
+            ? JarvisWidgetCopy.hoursShort.formatted(String(minutes / 60), language: language)
+            : JarvisWidgetCopy.hoursMinutesShort.formatted(String(minutes / 60), String(rest), language: language)
+    }
+
+    /// "2 running · 1 review · 0 failed".
+    public static func factoryCounts(_ data: JarvisFactoryWidgetData, language: JarvisAppLanguage) -> String {
+        String(
+            format: JarvisWidgetCopy.factoryCounts.text(language: language),
+            data.count(.running), data.count(.review), data.count(.failed)
+        )
+    }
+
+    /// The inline Lock Screen line: "Planning 13:00".
+    public static func inlineUpNext(_ event: JarvisAgendaWidgetData.Event, language: JarvisAppLanguage,
+                                    calendar: Calendar = .current) -> String {
+        "\(event.title) \(time(event.start, language: language, calendar: calendar))"
     }
 
     /// A task's time of day, or its date when it has none.
