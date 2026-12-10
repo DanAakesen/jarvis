@@ -29,7 +29,7 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 1. Use your environment's subagent/delegation capability to spawn one fresh **Developer** session per independent issue, each in its own **isolated local Git worktree** branched from current `origin/main`. Create every worktree under one dedicated worktree root outside the root checkout, and never write a machine-specific absolute path into repository documents.
 2. Keep execution strictly local; never create paid cloud sandboxes or billable remote runs without explicit user approval.
-3. Apply the `CopilotLocal` worker label to the issue when you delegate it; the Developer treats that label as its own claim, not as "taken". Do not apply `Copilot` by hand: it is the cloud agent's label, and [worker_label.py](../../../.github/scripts/worker_label.py) removes it unless an open Copilot PR links the issue, or the `Copilot` user is assigned and no Copilot PR for the issue was closed unmerged. Do not assign the `Copilot` user either: that starts a billed cloud session and needs the owner's explicit approval.
+3. Apply the `CopilotLocal` worker label to the issue when you delegate it; the Developer treats that label as its own claim, not as "taken". Do not apply `Copilot` by hand: it is the cloud agent's label and no workflow manages it. Do not assign the `Copilot` user either: that starts a billed cloud session and needs the owner's explicit approval.
 4. Start every delegated Developer prompt with an explicit role contract:
 
 ```text
