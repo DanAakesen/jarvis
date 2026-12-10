@@ -16,6 +16,7 @@ struct JarvisHomeDayTimeline: View {
     let blocks: [JarvisHomeDayBlock]
     let now: Date
     let calendar: Calendar
+    var onSelect: (JarvisHomeDayBlock) -> Void = { _ in }
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -52,6 +53,48 @@ struct JarvisHomeDayTimeline: View {
         }
     }
 
+    /// Where a block sits on the line and whether its label fits, as on the card: a label may run past a short block
+    /// into free space, and a block with no room for it stays bare.
+    private struct PlacedFrame {
+        let item: Placed
+        let left: CGFloat
+        let width: CGFloat
+        let showsLabel: Bool
+    }
+
+    private func layout(_ items: [Placed], span: (start: Int, end: Int), width: CGFloat) -> [PlacedFrame] {
+        let range = Double(max(1, span.end - span.start))
+        let x: (Date) -> CGFloat = { date in
+            CGFloat(min(max((hours(date) - Double(span.start)) / range, 0), 1)) * width
+        }
+        let frames: [(item: Placed, left: CGFloat, width: CGFloat)] = items.map { item in
+            let left = x(item.block.start)
+            let blockWidth = max(JarvisHomeMetrics.dayMinBlockWidth, x(item.block.end) - left - JarvisHomeMetrics.dayBlockGap)
+            let fitted = min(blockWidth, max(width - left, JarvisHomeMetrics.dayMinBlockWidth))
+            return (item, min(left, max(0, width - blockWidth)), fitted)
+        }
+        return frames.map { frame in
+            let nextLeft = frames
+                .filter { $0.item.lane == frame.item.lane && $0.left > frame.left }
+                .map(\.left).min() ?? width
+            let room = nextLeft - frame.left - JarvisHomeMetrics.dayBlockGap
+            let needed = Self.textWidth(frame.item.block.title) + theme.spacing.xSmall * 2
+            return PlacedFrame(item: frame.item, left: frame.left, width: frame.width, showsLabel: needed <= room)
+        }
+    }
+
+    private static func textWidth(_ text: String) -> CGFloat {
+        let font = UIFont(name: JarvisFont.name(.medium), size: JarvisHomeMetrics.dayLabelSize)
+            ?? UIFont.systemFont(ofSize: JarvisHomeMetrics.dayLabelSize, weight: .medium)
+        return ceil((text as NSString).size(withAttributes: [.font: font]).width * JarvisHomeMetrics.dayLabelSafety)
+    }
+
+    private var copyDayLine: String { JarvisTodayLocalization.string(.dayLine, language: .en) }
+
+    private func accessibilityText(_ block: JarvisHomeDayBlock) -> String {
+        JarvisTodayGreeting.timeText(block.start, language: .en, calendar: calendar) + " " + block.title
+    }
+
     var body: some View {
         let span = window
         let items = placed
@@ -61,32 +104,33 @@ struct JarvisHomeDayTimeline: View {
             GeometryReader { proxy in
                 let width = proxy.size.width
                 let range = Double(max(1, span.end - span.start))
-                let x: (Date) -> CGFloat = { date in
-                    CGFloat(min(max((hours(date) - Double(span.start)) / range, 0), 1)) * width
-                }
                 ZStack(alignment: .topLeading) {
                     ForEach(hourMarks(span), id: \.self) { hour in
                         Rectangle().fill(design.palette.grid)
                             .frame(width: JarvisControlMetrics.hairline)
                             .offset(x: CGFloat(Double(hour - span.start) / range) * width)
                     }
-                    ForEach(items) { item in
-                        let left = x(item.block.start)
-                        let blockWidth = max(JarvisHomeMetrics.dayMinBlockWidth, x(item.block.end) - left)
-                        blockView(item.block, width: min(blockWidth, max(width - left, JarvisHomeMetrics.dayMinBlockWidth)))
-                            .offset(x: min(left, max(0, width - blockWidth)),
-                                    y: CGFloat(item.lane) * JarvisHomeMetrics.dayLanePitch + JarvisHomeMetrics.dayEventInset)
+                    ForEach(layout(items, span: span, width: width), id: \.item.id) { placedBlock in
+                        Button { onSelect(placedBlock.item.block) } label: {
+                            blockView(placedBlock.item.block, width: placedBlock.width, showsLabel: placedBlock.showsLabel)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(accessibilityText(placedBlock.item.block))
+                        .accessibilityIdentifier("today.timeline." + placedBlock.item.block.id)
+                        .offset(x: placedBlock.left,
+                                y: CGFloat(placedBlock.item.lane) * JarvisHomeMetrics.dayLanePitch + JarvisHomeMetrics.dayEventInset)
                     }
                     if hours(now) >= Double(span.start), hours(now) <= Double(span.end) {
-                        nowLine(height: gridHeight).offset(x: x(now) - JarvisHomeMetrics.dayNowDot / 2)
+                        let nowX = CGFloat((hours(now) - Double(span.start)) / range) * width
+                        nowLine(height: gridHeight).offset(x: nowX - JarvisHomeMetrics.dayNowDot / 2)
                     }
                 }
             }
             .frame(height: gridHeight)
             hourLabels(span)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilitySummary)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(copyDayLine)
         .accessibilityIdentifier("today.timeline")
     }
 
@@ -112,21 +156,25 @@ struct JarvisHomeDayTimeline: View {
         .accessibilityHidden(true)
     }
 
-    private func blockView(_ block: JarvisHomeDayBlock, width: CGFloat) -> some View {
+    private func blockView(_ block: JarvisHomeDayBlock, width: CGFloat, showsLabel: Bool) -> some View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous)
         let isPast = block.end <= now
-        return Text(block.title)
-            .font(JarvisFont.font(size: 11, weight: .medium))
-            .foregroundStyle(block.isTask ? palette.inkMuted : palette.accentInk)
-            .lineLimit(1)
-            .padding(.horizontal, theme.spacing.xSmall)
-            .frame(width: width, height: JarvisHomeMetrics.dayLaneHeight, alignment: .leading)
-            .background(block.isTask ? palette.fillSelected : palette.accentSoft, in: shape)
-            .overlay {
-                shape.strokeBorder(block.isTask ? palette.inkMuted : palette.accent.opacity(0.45), lineWidth: JarvisControlMetrics.hairline)
+        return ZStack(alignment: .leading) {
+            shape.fill(block.isTask ? palette.fillSelected : palette.accentSoft)
+            shape.strokeBorder(block.isTask ? palette.inkMuted : palette.accent.opacity(0.45), lineWidth: JarvisControlMetrics.hairline)
+            if showsLabel {
+                Text(block.title)
+                    .font(JarvisFont.font(size: JarvisHomeMetrics.dayLabelSize, weight: .medium))
+                    .foregroundStyle(block.isTask ? palette.inkMuted : palette.accentInk)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, theme.spacing.xSmall)
             }
-            .opacity(isPast ? 0.5 : 1)
+        }
+        .frame(width: width, height: JarvisHomeMetrics.dayLaneHeight, alignment: .leading)
+        .opacity(isPast ? 0.5 : 1)
+        .contentShape(Rectangle())
     }
 
     private func nowLine(height: CGFloat) -> some View {
@@ -138,12 +186,5 @@ struct JarvisHomeDayTimeline: View {
         }
         .frame(width: JarvisHomeMetrics.dayNowDot)
         .accessibilityHidden(true)
-    }
-
-    private var accessibilitySummary: String {
-        let list = blocks.sorted { $0.start < $1.start }.map { block in
-            JarvisTodayGreeting.timeText(block.start, language: .en, calendar: calendar) + " " + block.title
-        }
-        return "Day line. " + (list.isEmpty ? "Nothing scheduled." : list.joined(separator: ", "))
     }
 }

@@ -37,14 +37,12 @@ struct JarvisHomeHeader: View {
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Sheet: Identifiable {
-        case taskDetail(VaultTask), pinnedNote(VaultNote), workout, lift
+        case taskDetail(VaultTask), pinnedNote(VaultNote)
 
         var id: String {
             switch self {
             case .taskDetail(let task): "task.detail.\(task.id)"
             case .pinnedNote(let note): "note." + note.path
-            case .workout: "workout"
-            case .lift: "lift"
             }
         }
     }
@@ -163,13 +161,6 @@ struct JarvisTodayScreen: View {
         }
         .task {
             await model.refresh()
-#if targetEnvironment(simulator)
-            let arguments = ProcessInfo.processInfo.arguments
-            if fixtureMode, sheet == nil {
-                if arguments.contains("--screenshot-today-sheet=workout") { sheet = .workout }
-                if arguments.contains("--screenshot-today-sheet=lift") { sheet = .lift }
-            }
-#endif
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await model.refresh() } }
@@ -282,11 +273,11 @@ struct JarvisTodayScreen: View {
     private var eventsSubtitle: String? {
         let count = todaysEntries.count
         guard calendarSection.value != nil, count > 0 else { return nil }
-        return count == 1 ? "1 event" : "\(count) events"
+        return count == 1 ? copy(.eventsOne) : String(format: copy(.eventsMany), count)
     }
 
     private var todayPanel: some View {
-        JarvisPanel(title: "Today", subtitle: eventsSubtitle) {
+        JarvisPanel(title: copy(.panelToday), subtitle: eventsSubtitle) {
             panelFreshness
         } content: {
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
@@ -307,16 +298,56 @@ struct JarvisTodayScreen: View {
         if calendarSection.value != nil, calendarSection.failure != nil {
             JarvisFreshness(state: .stale, text: calendarSection.failure == .offline ? copy(.offline) : copy(.loadFailed))
         } else if let briefTime {
-            JarvisFreshness(state: .partial, text: "Brief " + briefTime)
+            JarvisFreshness(state: .partial, text: String(format: copy(.briefAt), briefTime))
+        }
+    }
+
+    private var allDayEntries: [JarvisTodayCalendarEntry] { todaysEntries.filter { $0.allDay == true } }
+
+    private func allDayRow(_ entry: JarvisTodayCalendarEntry) -> some View {
+        Button(action: onCalendar) {
+            HStack(spacing: theme.spacing.small) {
+                Text(copy(.allDay))
+                    .font(JarvisFont.font(size: JarvisHomeMetrics.dayLabelSize, weight: .medium))
+                    .foregroundStyle(design.palette.accentInk)
+                    .padding(.horizontal, theme.spacing.xSmall)
+                    .frame(minHeight: JarvisHomeMetrics.dayLaneHeight)
+                    .background(design.palette.accentSoft, in: RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous))
+                Text(entry.title)
+                    .font(JarvisFont.font(size: JarvisHomeMetrics.allDayTitleSize))
+                    .foregroundStyle(design.palette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: theme.size.touchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copy(.allDay) + ", " + entry.title)
+        .accessibilityHint(copy(.openCalendar))
+        .accessibilityIdentifier("today.allday." + entry.id)
+    }
+
+    private func selectBlock(_ block: JarvisHomeDayBlock) {
+        if block.isTask {
+            let id = String(block.id.dropFirst("task.".count))
+            if let task = dueTasks.first(where: { $0.id == id }) { present(.taskDetail(task)) }
+        } else {
+            onCalendar()
         }
     }
 
     @ViewBuilder private var dayContent: some View {
-        if let entries = calendarSection.value {
-            if dayBlocks.isEmpty && entries.isEmpty {
-                JarvisEmptyState(title: copy(.nothingToday), message: "Events with a time appear on the day line.")
-            } else if !dayBlocks.isEmpty {
-                JarvisHomeDayTimeline(blocks: dayBlocks, now: model.now, calendar: calendar)
+        if calendarSection.value != nil {
+            if dayBlocks.isEmpty && allDayEntries.isEmpty {
+                JarvisEmptyState(title: copy(.nothingToday), message: copy(.nothingTodayMessage))
+            } else {
+                VStack(alignment: .leading, spacing: theme.spacing.small) {
+                    ForEach(allDayEntries, id: \.id) { allDayRow($0) }
+                    if !dayBlocks.isEmpty {
+                        JarvisHomeDayTimeline(blocks: dayBlocks, now: model.now, calendar: calendar, onSelect: selectBlock)
+                    }
+                }
             }
         } else if calendarSection.isLoading {
             VStack(alignment: .leading, spacing: theme.spacing.small) {
@@ -327,7 +358,7 @@ struct JarvisTodayScreen: View {
         } else if calendarSection.failure == .unavailable {
             JarvisEmptyState(title: copy(.calendarUnavailable))
         } else {
-            JarvisFailureNotice(title: copy(.loadFailed), message: "Calendar events could not be loaded.",
+            JarvisFailureNotice(title: copy(.loadFailed), message: copy(.calendarFailed),
                                 actionTitle: copy(.retry)) { Task { await model.refresh(force: true) } }
         }
     }
@@ -340,13 +371,13 @@ struct JarvisTodayScreen: View {
         let tasks = dueTasks
         let expansion = JarvisTodayExpansion(total: tasks.count, isExpanded: listExpanded)
         let section = model.taskData
-        return JarvisPanel(title: "Due by today", isFlush: true) {
+        return JarvisPanel(title: copy(.panelDue), isFlush: true) {
             if section.value != nil { JarvisCount(tasks.count) }
         } content: {
             VStack(spacing: 0) {
                 if section.value != nil {
                     if tasks.isEmpty {
-                        JarvisEmptyState(title: copy(.nothingDue), message: "Tasks with a due date show up here.")
+                        JarvisEmptyState(title: copy(.nothingDue), message: copy(.nothingDueMessage))
                             .padding(theme.spacing.large)
                     }
                     ForEach(Array(tasks.prefix(expansion.visible).enumerated()), id: \.element.id) { index, task in
@@ -365,7 +396,7 @@ struct JarvisTodayScreen: View {
                 } else if section.failure == .unavailable {
                     JarvisEmptyState(title: copy(.tasksUnavailable)).padding(theme.spacing.large)
                 } else {
-                    JarvisFailureNotice(title: copy(.loadFailed), message: "Tasks could not be loaded.",
+                    JarvisFailureNotice(title: copy(.loadFailed), message: copy(.tasksFailed),
                                         actionTitle: copy(.retry)) { Task { await model.refreshTasks() } }
                         .padding(theme.spacing.large)
                 }
@@ -400,7 +431,7 @@ struct JarvisTodayScreen: View {
         if day < todayKey {
             let yesterday = calendar.date(byAdding: .day, value: -1, to: model.now)
                 .map { JarvisTodayTaskLists.dayKey($0, calendar: calendar) }
-            if day == yesterday { return ("Yesterday", true) }
+            if day == yesterday { return (copy(.dueYesterday), true) }
             return (Self.shortDay(day), true)
         }
         if let time = task.dueTime {
@@ -685,10 +716,6 @@ struct JarvisTodayScreen: View {
                     Task { await model.refreshPinnedNotes(force: true) }
                 }
             }
-        case .workout, .lift:
-            JarvisTodayGymSheet(
-                model: model, language: language, kind: presented.id == "lift" ? .lift : .workout
-            )
         }
     }
 }

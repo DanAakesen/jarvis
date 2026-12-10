@@ -67,17 +67,18 @@ struct JarvisTodayFixture {
         }
         let now = date(2, 14, 30)
         let entries = [
+            JarvisTodayCalendarEntry(id: "e0", title: "Standup", start: date(2, 9), end: date(2, 9, 30)),
             JarvisTodayCalendarEntry(id: "e1", title: "Design review", start: date(2, 15), end: date(2, 16)),
-            JarvisTodayCalendarEntry(id: "e2", title: "Dentist", start: date(2, 16, 30), end: date(2, 17)),
-            JarvisTodayCalendarEntry(id: "e3", title: "Plan the week", start: date(2, 18), end: date(2, 18, 30)),
-            JarvisTodayCalendarEntry(id: "e4", title: "Run club", start: date(2, 19), end: date(2, 20)),
+            JarvisTodayCalendarEntry(id: "e2", title: "Dentist", start: date(2, 18, 30), end: date(2, 19)),
+            JarvisTodayCalendarEntry(id: "e3", title: "Run club", start: date(2, 19, 30), end: date(2, 20, 30)),
+            JarvisTodayCalendarEntry(id: "e4", title: "Lisbon trip", start: date(2, 0), end: date(3, 0), allDay: true),
         ]
         let taskJSON = """
         {"items":[
-          {"id":"t1","text":"Send the invoice","done":false,"dueDate":"2026-11-02","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":1,"heading":null,"version":"v1"},
+          {"id":"t1","text":"Send the invoice","done":false,"dueDate":"2026-11-02","dueTime":null,"dueAt":null,"priority":"medium","path":"Personal/Tasks.md","line":1,"heading":null,"version":"v1"},
           {"id":"t2","text":"Book the flights","done":false,"dueDate":"2026-11-02","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":2,"heading":null,"version":"v1"},
           {"id":"t3","text":"Renew the passport","done":false,"dueDate":"2026-11-05","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":3,"heading":null,"version":"v1"},
-          {"id":"t4","text":"Return the library book","done":false,"dueDate":"2026-11-01","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":4,"heading":null,"version":"v1"},
+          {"id":"t4","text":"Return the library book","done":false,"dueDate":"2026-11-01","dueTime":null,"dueAt":null,"priority":"high","path":"Personal/Tasks.md","line":4,"heading":null,"version":"v1"},
           {"id":"t5","text":"Completed task","done":true,"dueDate":"2026-11-01","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":5,"heading":null,"version":"v1"},
           {"id":"t6","text":"Undated task","done":false,"dueDate":null,"dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":6,"heading":null,"version":"v1"}
         ],"readAt":"2026-11-02T14:30:00.000Z","today":"2026-11-02","total":6,"truncated":false}

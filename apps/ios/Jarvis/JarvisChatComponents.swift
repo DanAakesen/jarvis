@@ -32,6 +32,7 @@ struct JarvisChatHeader: View {
             }
             .padding(.horizontal, theme.spacing.large)
             .padding(.vertical, theme.spacing.small)
+            .background(design.palette.page, ignoresSafeAreaEdges: .top)
         }
     }
 }

@@ -635,6 +635,7 @@ struct JarvisChatScreen: View {
                     .accessibilityIdentifier("chat.message.user")
             } else {
                 content
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
                     .accessibilityElement(children: .contain)
             }
         }
@@ -1165,6 +1166,7 @@ struct JarvisChatScreen: View {
             presentedSheet = .activity(.activity)
             Task { await model.refreshActivity() }
         }
+        .background { Capsule().fill(design.palette.surface) }
         .jarvisPadding(.horizontal, .large)
     }
 

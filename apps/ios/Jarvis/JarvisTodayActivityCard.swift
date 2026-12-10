@@ -9,6 +9,10 @@ struct JarvisTodayActivityCard: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
+    private func copy(_ key: JarvisTodayLocalizationKey) -> String {
+        JarvisTodayLocalization.string(key, language: language)
+    }
+
     var body: some View {
         JarvisPanel(isFlush: true) {
             VStack(spacing: 0) {
@@ -48,14 +52,14 @@ struct JarvisTodayActivityCard: View {
         let snapshot = section.value
         let today = snapshot.map { JarvisTodayActivity.todaySteps($0, now: model.now, calendar: JarvisHealthSyncWindow.calendar) }
         return JarvisKpiTile(
-            label: "Steps", systemImage: "figure.walk",
+            label: copy(.steps), systemImage: "figure.walk",
             value: today.map { $0.formatted(.number) } ?? "—",
             unit: today == nil ? nil : "/ " + JarvisTodayActivity.stepGoal.formatted(.number)
         ) {
             if let snapshot {
-                JarvisHomeSparkBars(values: hourlyBars(snapshot)).frame(maxWidth: .infinity)
+                JarvisHomeSparkBars(values: hourlyBars(snapshot))
             } else {
-                Text(missing(section.isLoading, section.failure, "steps"))
+                missingFoot(section.isLoading, section.failure, copy(.steps))
             }
         }
         .jarvisStale(snapshot != nil && section.failure != nil)
@@ -65,7 +69,7 @@ struct JarvisTodayActivityCard: View {
     /// One bar per hour of the day window; hours that have not happened yet stay empty.
     private func hourlyBars(_ steps: JarvisStepsSnapshot) -> [Double?] {
         let currentHour = JarvisHealthSyncWindow.calendar.component(.hour, from: model.now)
-        return (JarvisTodayActivity.firstHour...JarvisTodayActivity.lastHour).map { hour in
+        return (0..<JarvisHomeMetrics.sparkHours).map { hour in
             guard hour <= currentHour, steps.hourly.indices.contains(hour) else { return nil }
             return Double(steps.hourly[hour])
         }
@@ -77,7 +81,7 @@ struct JarvisTodayActivityCard: View {
         let section = model.sleep
         let sleep = section.value
         return JarvisKpiTile(
-            label: "Sleep", systemImage: "moon",
+            label: copy(.vitalSleep), systemImage: "moon",
             value: sleep?.last.total.map(JarvisHomeSleep.text(hours:)) ?? "—"
         ) {
             if let sleep {
@@ -89,7 +93,7 @@ struct JarvisTodayActivityCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text(missing(section.isLoading, section.failure, "sleep"))
+                missingFoot(section.isLoading, section.failure, copy(.vitalSleep))
             }
         }
         .jarvisStale(sleep != nil && section.failure != nil)
@@ -99,7 +103,7 @@ struct JarvisTodayActivityCard: View {
     @ViewBuilder private func sleepStages(_ sleep: JarvisHomeSleep) -> some View {
         let stages = sleep.stageHours
         if stages.isEmpty {
-            Text("No stages recorded")
+            Text(copy(.noStages))
         } else {
             JarvisSplitBar(parts: stages.map { (value: $0.hours, color: stageColor($0.stage)) })
         }
@@ -126,12 +130,12 @@ struct JarvisTodayActivityCard: View {
             progress = eaten / allowance
         }
         return JarvisKpiTile(
-            label: "Energy left", systemImage: "fork.knife",
+            label: copy(.vitalEnergy), systemImage: "fork.knife",
             value: remaining.map { Int($0.rounded()).formatted(.number) } ?? "—",
             unit: remaining == nil ? nil : "kcal",
             progress: progress
         ) {
-            if remaining == nil { Text(missing(section.isLoading, section.failure, "energy")) }
+            if remaining == nil { missingFoot(section.isLoading, section.failure, copy(.vitalEnergy)) }
         }
         .jarvisStale(remaining != nil && section.failure != nil)
         .accessibilityIdentifier("today.kpi.energy")
@@ -146,14 +150,14 @@ struct JarvisTodayActivityCard: View {
             JarvisTodayActivity.entriesInRange($0, range: .week, now: model.now, calendar: JarvisHealthSyncWindow.calendar)
         }
         return JarvisKpiTile(
-            label: "Training", systemImage: "dumbbell",
+            label: copy(.vitalTraining), systemImage: "dumbbell",
             value: week.map { String($0.count) } ?? "—",
-            unit: week == nil ? nil : "this week"
+            unit: week == nil ? nil : copy(.thisWeek)
         ) {
             if let entries {
-                JarvisHomeSparkBars(values: weekBars(entries)).frame(maxWidth: .infinity)
+                JarvisHomeSparkBars(values: weekBars(entries), height: JarvisHomeMetrics.sparkTrainingHeight)
             } else {
-                Text(missing(section.isLoading, section.failure, "workouts"))
+                missingFoot(section.isLoading, section.failure, copy(.vitalTraining))
             }
         }
         .jarvisStale(entries != nil && section.failure != nil)
@@ -172,13 +176,30 @@ struct JarvisTodayActivityCard: View {
 
     // MARK: Missing data
 
-    /// What a tile says when it has nothing to show: still loading, offline or failed.
+    private func copy(_ key: JarvisTodayLocalizationKey) -> String {
+        JarvisTodayLocalization.string(key, language: language)
+    }
+
+    /// What a tile says when it has nothing to show: still loading, offline or failed. A failed or offline source
+    /// offers a retry; a source that is not available does not.
+    private func missingFoot(_ isLoading: Bool, _ failure: JarvisTodayFailure?, _ name: String) -> some View {
+        let canRetry = !isLoading && (failure == .failed || failure == .offline)
+        return HStack(spacing: theme.spacing.xSmall) {
+            Text(missing(isLoading, failure, name))
+            if canRetry {
+                JarvisIconButton(title: copy(.retry), systemImage: "arrow.clockwise", identifier: "today.activity.retry") {
+                    Task { await model.refresh(force: true) }
+                }
+            }
+        }
+    }
+
     private func missing(_ isLoading: Bool, _ failure: JarvisTodayFailure?, _ name: String) -> String {
-        if isLoading { return "Loading" }
+        if isLoading { return copy(.loading) }
         switch failure {
-        case .offline: return "Offline"
-        case .failed: return "Could not load " + name
-        case .unavailable, nil: return "Not available"
+        case .offline: return copy(.tileOffline)
+        case .failed: return String(format: copy(.couldNotLoadNamed), name.lowercased())
+        case .unavailable, nil: return copy(.notAvailable)
         }
     }
 }

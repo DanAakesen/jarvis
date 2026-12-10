@@ -68,18 +68,17 @@ struct JarvisActivitySheet: View {
     }
     private var confirmations: [PendingConfirmation] { model.nowFeed?.confirmations ?? [] }
 
-    private var needsYouCount: Int {
-        confirmations.count + model.backgroundPresentation.actionable.count + needsYouItems.count
-    }
+    private var needsYouCount: Int { model.needsYouCount }
     private var runningCount: Int {
         (model.nowFeed?.running.count ?? 0) + model.backgroundPresentation.running.count
     }
     private var updatesCount: Int { updateItems.count + model.backgroundPresentation.quiet.count }
 
-    /// The sheet title and its two actions: Clear all (updates only) and the accent Done.
+    /// The sheet title and its actions: Clear all (Updates tab only, update items only) and the accent Done. Items
+    /// that need you, and pending approvals, are never cleared in bulk.
     private var header: some View {
         let palette = design.palette
-        let items = model.nowFeed?.items ?? []
+        let items = updateItems
         return HStack(spacing: theme.spacing.small) {
             Text(copy(.activityNeedsYou))
                 .font(JarvisFont.font(size: JarvisActivitySheetMetrics.titleSize, weight: .semibold))
@@ -87,15 +86,14 @@ struct JarvisActivitySheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("page.title")
-            JarvisIconButton(
-                title: copy(.clearAll),
-                systemImage: "trash",
-                identifier: "activity.clearAll",
-                isDisabled: items.isEmpty || !model.dismissingActivityIDs.isEmpty
-            ) { Task { await model.dismissActivities(items) } }
-            .accessibilityHint(model.nowFeed == nil
-                ? copy(model.activityError == nil ? .activityLoading : .activityUnavailable)
-                : (items.isEmpty ? copy(.activityEmpty) : ""))
+            if tab == .updates {
+                JarvisIconButton(
+                    title: copy(.clearAll),
+                    systemImage: "trash",
+                    identifier: "activity.clearAll",
+                    isDisabled: items.isEmpty || !model.dismissingActivityIDs.isEmpty
+                ) { Task { await model.dismissActivities(items) } }
+            }
             Button { dismiss() } label: {
                 Text(copy(.done)).foregroundStyle(palette.accentInk)
             }
@@ -213,7 +211,7 @@ struct JarvisActivitySheet: View {
         return JarvisPanel(
             title: approvalKindTitle(confirmation.actionKind),
             subtitle: String(format: JarvisApprovalLocalization.string(.expires, language: appLanguage),
-                             locale: appLanguage.locale, arguments: [timeString(confirmation.expiresAt)])
+                             locale: appLanguage.locale, arguments: [timeOnlyString(confirmation.expiresAt)])
         ) {
             Text(confirmation.summary)
                 .font(JarvisFont.font(size: JarvisActivitySheetMetrics.bodySize, weight: .medium))
@@ -486,6 +484,16 @@ struct JarvisActivitySheet: View {
         case .credential: copy(.activityCredential)
         case .alert: copy(.activityAlert)
         }
+    }
+
+    private func timeOnlyString(_ value: String) -> String {
+        var parser = ISO8601DateFormatter()
+        let date = parser.date(from: value) ?? {
+            parser.formatOptions.insert(.withFractionalSeconds)
+            return parser.date(from: value)
+        }()
+        guard let date else { return value }
+        return DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
     }
 
     private func timeString(_ value: String) -> String {
