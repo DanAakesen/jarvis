@@ -18,6 +18,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The iPhone Calendar follows the approved design, honest about what the backend cannot do ([#2312](https://github.com/DanAakesen/jarvis/issues/2312))
+
+- **Views and editing.** Agenda, Week (Monday to Sunday, ISO week numbers) and Month; no separate Day view, because the design draws none and the Agenda day strip covers it. An event opens in a short editor in place that saves on Done or when it is left; the plus opens the same editor for a new event.
+- **Calendars.** Every call sends the event's `calendarId`. A calendar's colour comes from its account; purple and cyan map to the blue slot and an unknown colour to neutral grey, so the hard "no purple, no cyan" rule holds. Everything is grouped under Google (the backend gives no account field); iCloud and a second Google account say "Not available yet" and nothing is faked. `needs_consent` shows "Only your main calendar is connected".
+- **Limits kept visible.** Read-only events and calendars say so and cannot be edited. A series refused for guests or a moved or edited later occurrence shows the server's reason. Undo exists for moves and for deleting a single event; the app has no write queue, so offline it says changes cannot be saved. Calendar ids go into the query as `URLComponents` writes them, so a literal `+` is not percent-encoded.
+
 ### 2026-12-09 · The iPhone app moves to the approved design
 
 The iPhone shared layer follows the `jarvis-design` skill ([#2287](https://github.com/DanAakesen/jarvis/issues/2287), part of [#2286](https://github.com/DanAakesen/jarvis/issues/2286)).
