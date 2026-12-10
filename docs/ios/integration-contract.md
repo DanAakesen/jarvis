@@ -332,11 +332,13 @@ The SQL database (`daily.workout_entries`, `daily.workout_entry_muscle_groups`, 
 
 ### Workouts (`/health/workouts`)
 
-Fixed `muscleGroups` vocabulary (12 values, canonical order): `Chest`, `Back`, `Shoulders`, `Biceps`, `Triceps`, `Forearms`, `Core`, `Glutes`, `Quads`, `Hamstrings`, `Calves`, `Cardio`. When supplied, `muscleGroups` must contain at least one valid group with no duplicates.
+Fixed `muscleGroups` vocabulary (12 values, canonical order): `Chest`, `Back`, `Shoulders`, `Biceps`, `Triceps`, `Forearms`, `Core`, `Glutes`, `Quads`, `Hamstrings`, `Calves`, `Cardio`. Every request that sends `muscleGroups` must include at least one valid group with no duplicates.
 
 Legacy `sessionType` compatibility:
-- Old rows with no `daily.workout_entry_muscle_groups` rows map on read: `chest_triceps_core` → `["Chest"]`, `back_biceps_core` → `["Back"]`, `arms_shoulders` → `["Biceps", "Triceps"]`, `legs_core` → `["Glutes", "Quads", "Hamstrings", "Calves"]`, `cardio` → `["Cardio"]`, `other` → `[]`.
-- New writes that supply `muscleGroups` without `sessionType` derive `sessionType` for older clients: only `["Cardio"]` → `cardio`; contains `Chest` → `chest_triceps_core`; else contains `Back` → `back_biceps_core`; else contains any of `Glutes`/`Quads`/`Hamstrings`/`Calves` → `legs_core`; else contains any of `Shoulders`/`Biceps`/`Triceps`/`Forearms` → `arms_shoulders`; otherwise (e.g. `Core` alone) → `other`.
+- Old rows with no `daily.workout_entry_muscle_groups` rows map on read (keeping every part of the legacy name): `chest_triceps_core` → `["Chest", "Triceps", "Core"]`, `back_biceps_core` → `["Back", "Biceps", "Core"]`, `arms_shoulders` → `["Shoulders", "Biceps", "Triceps"]`, `legs_core` → `["Core", "Glutes", "Quads", "Hamstrings", "Calves"]`, `cardio` → `["Cardio"]`, `other` → `[]`.
+- Legacy `other` rows (created via `sessionType: "other"` without `muscleGroups`) and imported `strength`/`other` notes legitimately carry `muscleGroups: []`. Because they have no muscle groups, those rows never match any `muscleGroup` filter.
+- New writes that supply `muscleGroups` without `sessionType` derive `sessionType` for older clients by priority: only `["Cardio"]` → `cardio`; contains `Chest` → `chest_triceps_core`; else contains `Back` → `back_biceps_core`; else contains any of `Glutes`/`Quads`/`Hamstrings`/`Calves` → `legs_core`; else contains any of `Shoulders`/`Biceps`/`Triceps`/`Forearms` → `arms_shoulders`; otherwise (e.g. `Core` alone) → `other`.
+- On `PATCH /health/workouts/:id`, when `muscleGroups` is omitted and `sessionType` is sent with the same value already stored, existing muscle groups are preserved; groups are rewritten from the legacy mapping only when `sessionType` actually changes.
 - `vault` is always `"synced"` on returned entries to preserve installed client decoding.
 
 Workout entry shape:
@@ -383,7 +385,7 @@ Max lift read item (`GET /health/max-lifts`, `GET /health/lifts`, and `POST /hea
 ```
 `isBest` is computed on the server across all non-deleted entries for that owner's normalized `exercise_key`: highest `weightKg` wins, ties broken by highest `reps` (entries tied on both kg and reps all get `isBest: true`).
 
-Max lift write item (`POST`, `PATCH`, `DELETE`): same fields as above except `vault: "synced"` instead of `isBest` (preserving installed client decoding).
+Max lift write item (`POST`, `PATCH`, `DELETE`, and `/capture`): same fields as above, carrying both `isBest` (false on `DELETE`) and `vault: "synced"` (preserving installed client decoding).
 
 - `GET /health/max-lifts` (alias `GET /health/lifts`) — query params `limit` (1–100, default 50), `lastPerExercise` (`"true"` | `"false"`), `cursorPerformedAt` + `cursorId` (must be paired). Returns `200 { "items": MaxLiftEntry[], "next": { "performedAt": string, "id": string } | null }`.
 - `POST /health/query` with `{ "source": "daily.health.lifts", "limit"?, "cursor"?, "lastPerExercise"? }` (advertised by capability version 6) — returns the standard Daily envelope with `MaxLiftEntry` items (including `isBest`), `units: { weightKg: "kg", reps: "reps", sets: "sets" }`, `freshness`, `coverage`, and `revision`.
@@ -415,12 +417,12 @@ Max lift write item (`POST`, `PATCH`, `DELETE`): same fields as above except `va
 Owner-only endpoint (max 1 KB) to import legacy iPhone notes matching `Personal/Health/Gym log/<yyyy-MM-dd>-<HHmm>-<session>.md` into SQL workouts (with muscle groups) and linked max lifts. Read-only against the Vault: never modifies or deletes notes. Idempotent across repeated runs via deterministic SHA-256 UUID idempotency keys.
 
 - Dry run: `POST /health/training/import-gym-notes` with `{}` or `{ "mode": "dry-run" }` → `200` with counts only:
-  `{ "mode": "dry-run", "notesRead": number, "workoutsToCreate": number, "liftsToCreate": number, "unparsedLines": number, "duplicatesSkipped": number }`.
+  `{ "mode": "dry-run", "notesRead": number, "workoutsToCreate": number, "workoutsWithoutMuscleGroups": number, "liftsToCreate": number, "unparsedLines": number, "duplicatesSkipped": number }`.
 - Apply: `POST /health/training/import-gym-notes` with `{ "mode": "apply", "confirm": true }` (omitting `confirm: true` returns `400`) → `200`:
   `{ "mode": "apply", "notesRead": number, "workoutsCreated": number, "liftsCreated": number, "unparsedLines": number, "duplicatesSkipped": number }`.
 - Returns `400` on invalid body or missing confirmation, `403` for non-owner/agent/connector callers, and `503` if Vault or SQL is unavailable.
 
-The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`, `gym_lifts`) operate on the same SQL tables and still read legacy Vault notes read-only for visibility until the import has run.
+The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`, `gym_lifts`) operate on the same SQL tables. `gym_lifts` still reads unimported legacy Vault notes read-only in `phoneLogs` and suppresses any note whose deterministic import key already exists in SQL so imported lifts are never double-counted.
 
 ## 14. Usage, Status and Proactive
 

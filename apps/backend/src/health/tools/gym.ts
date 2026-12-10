@@ -6,6 +6,7 @@ import { ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import type { HealthData } from '../query.js';
 import { resolveHealthConversationOwner } from '../owner.js';
 import { parseLiftCreate, parseLiftPatch } from '../lifts/lifts.js';
+import { gymImportKey } from '../gym/gym-import.js';
 import { parseWorkoutCreate, parseWorkoutPatch, workoutSessionTypes } from '../gym/workouts.js';
 import { currentHealthMessage } from './context.js';
 
@@ -19,17 +20,42 @@ const phoneLogPath = /^Personal\/Health\/Gym log\/(\d{4}-\d{2}-\d{2})-([01]\d|2[
 const phoneLiftLine = /^- Lift: (.+) · (\d+(?:\.\d+)?) kg × (\d+) × (\d+)$/mu;
 const phoneNoteLimit = 12;
 
+interface ImportedKeyCheck {
+  readonly existingLiftKeys?: (keys: readonly string[], signal: AbortSignal) => Promise<Set<string>>;
+  readonly existingWorkoutKeys?: (keys: readonly string[], signal: AbortSignal) => Promise<Set<string>>;
+}
+
 /** Read-only fallback for legacy iPhone Gym log notes written by older builds before import. */
-async function listPhoneLifts(vault: GymAccess['phoneNotes'], signal: AbortSignal) {
+async function listPhoneLifts(
+  vault: GymAccess['phoneNotes'],
+  owner: string,
+  check: ImportedKeyCheck,
+  signal: AbortSignal,
+) {
   if (!vault) return { status: 'unavailable', items: [], partial: true } as const;
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
   const paths = await vault.tree(bounded).catch(() => null);
   signal.throwIfAborted();
   if (paths === null) return { status: 'unavailable', items: [], partial: true } as const;
-  const notes = paths.flatMap(({ path }) => {
+  const allNotes = paths.flatMap(({ path }) => {
     const parts = phoneLogPath.exec(path);
     return parts ? [{ path, localDateTime: `${parts[1]}T${parts[2]}:${parts[3]}` }] : [];
   }).sort((left, right) => right.path.localeCompare(left.path));
+  let notes = allNotes;
+  if (allNotes.length > 0 && (check.existingLiftKeys || check.existingWorkoutKeys)) {
+    const liftKeys = allNotes.map(note => gymImportKey(owner, note.path, 'lift', 0));
+    const workoutKeys = allNotes.map(note => gymImportKey(owner, note.path, 'workout'));
+    const [importedLifts, importedWorkouts] = await Promise.all([
+      check.existingLiftKeys ? check.existingLiftKeys(liftKeys, bounded).catch(() => null) : Promise.resolve(new Set<string>()),
+      check.existingWorkoutKeys ? check.existingWorkoutKeys(workoutKeys, bounded).catch(() => null) : Promise.resolve(new Set<string>()),
+    ]);
+    signal.throwIfAborted();
+    if (importedLifts === null || importedWorkouts === null) {
+      return { status: 'unavailable', items: [], partial: true } as const;
+    }
+    notes = allNotes.filter((_, index) =>
+      !importedLifts.has(liftKeys[index]!) && !importedWorkouts.has(workoutKeys[index]!));
+  }
   const rows = await Promise.all(notes.slice(0, phoneNoteLimit).map(async note => {
     const file = await vault.read(note.path, bounded).catch(() => null);
     if (!file) return undefined;
@@ -153,9 +179,21 @@ function gymTool(kind: Kind, access: GymAccess): JarvisTool {
       signal.throwIfAborted();
       if (input.operation === 'list') {
         if (kind === 'lifts') {
-          const history = access.lifts(request).history({ limit: input.limit, ...(input.cursor ? { cursor: input.cursor } : {}) }, signal);
+          const liftsStore = access.lifts(request);
+          const workoutsStore = access.workouts(request);
+          const history = liftsStore.history({ limit: input.limit, ...(input.cursor ? { cursor: input.cursor } : {}) }, signal);
           if (input.cursor) return history;
-          const [page, phoneLogs] = await Promise.all([history, listPhoneLifts(access.phoneNotes, signal)]);
+          const [page, phoneLogs] = await Promise.all([
+            history,
+            listPhoneLifts(access.phoneNotes, owner, {
+              ...(liftsStore.existingIdempotencyKeys
+                ? { existingLiftKeys: (keys, s) => liftsStore.existingIdempotencyKeys!(keys, s) }
+                : {}),
+              ...(workoutsStore.existingIdempotencyKeys
+                ? { existingWorkoutKeys: (keys, s) => workoutsStore.existingIdempotencyKeys!(keys, s) }
+                : {}),
+            }, signal),
+          ]);
           return { ...page, phoneLogs };
         }
         const result = await access.workouts(request).history({

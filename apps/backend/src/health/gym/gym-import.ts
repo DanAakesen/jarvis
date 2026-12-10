@@ -3,7 +3,7 @@ import type { GymNoteImportApplyResult, GymNoteImportDryRunResult, GymNoteImport
 import { ToolFailure, ToolRefusal } from '../../core/tool-registry.js';
 import { parseLiftCreate, type LiftCreate } from '../lifts/lifts.js';
 import type { LiftEntriesStore } from '../lifts/lifts-store.js';
-import { parseWorkoutCreate, type WorkoutCreate } from './workouts.js';
+import { muscleGroupsFromLegacySessionType, parseWorkoutCreate, type WorkoutCreate } from './workouts.js';
 import type { WorkoutEntriesStore } from './workouts-store.js';
 
 export const gymLogFolder = 'Personal/Health/Gym log';
@@ -25,11 +25,11 @@ interface NoteSessionMapping {
 }
 
 const sessionSlugMap: Record<NoteSessionSlug, NoteSessionMapping> = {
-  chest: { sessionType: 'chest_triceps_core', muscleGroups: ['Chest'], defaultTitle: null },
-  back: { sessionType: 'back_biceps_core', muscleGroups: ['Back'], defaultTitle: null },
-  arms: { sessionType: 'arms_shoulders', muscleGroups: ['Biceps', 'Triceps'], defaultTitle: null },
-  legs: { sessionType: 'legs_core', muscleGroups: ['Glutes', 'Quads', 'Hamstrings', 'Calves'], defaultTitle: null },
-  cardio: { sessionType: 'cardio', muscleGroups: ['Cardio'], defaultTitle: null },
+  chest: { sessionType: 'chest_triceps_core', muscleGroups: muscleGroupsFromLegacySessionType('chest_triceps_core'), defaultTitle: null },
+  back: { sessionType: 'back_biceps_core', muscleGroups: muscleGroupsFromLegacySessionType('back_biceps_core'), defaultTitle: null },
+  arms: { sessionType: 'arms_shoulders', muscleGroups: muscleGroupsFromLegacySessionType('arms_shoulders'), defaultTitle: null },
+  legs: { sessionType: 'legs_core', muscleGroups: muscleGroupsFromLegacySessionType('legs_core'), defaultTitle: null },
+  cardio: { sessionType: 'cardio', muscleGroups: muscleGroupsFromLegacySessionType('cardio'), defaultTitle: null },
   strength: { sessionType: 'other', muscleGroups: [], defaultTitle: 'Strength' },
   other: { sessionType: 'other', muscleGroups: [], defaultTitle: null },
 };
@@ -311,11 +311,16 @@ export async function runGymNoteImport(
     }
 
     let workoutsToCreate = 0;
+    let workoutsWithoutMuscleGroups = 0;
     let liftsToCreate = 0;
     let duplicatesSkipped = 0;
     for (const note of parsedNotes) {
-      if (existingWorkouts.has(note.workout.idempotencyKey)) duplicatesSkipped += 1;
-      else workoutsToCreate += 1;
+      if (existingWorkouts.has(note.workout.idempotencyKey)) {
+        duplicatesSkipped += 1;
+      } else {
+        workoutsToCreate += 1;
+        if (note.workout.muscleGroups.length === 0) workoutsWithoutMuscleGroups += 1;
+      }
       for (const lift of note.lifts) {
         if (existingLifts.has(lift.idempotencyKey)) duplicatesSkipped += 1;
         else liftsToCreate += 1;
@@ -326,6 +331,7 @@ export async function runGymNoteImport(
       mode: 'dry-run',
       notesRead,
       workoutsToCreate,
+      workoutsWithoutMuscleGroups,
       liftsToCreate,
       unparsedLines,
       duplicatesSkipped,

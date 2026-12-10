@@ -62,10 +62,10 @@ const muscleGroupOrder = new Map<WorkoutMuscleGroup, number>(
 );
 
 const legacySessionMuscleGroups: Readonly<Record<WorkoutSessionType, readonly WorkoutMuscleGroup[]>> = {
-  chest_triceps_core: ['Chest'],
-  back_biceps_core: ['Back'],
-  arms_shoulders: ['Biceps', 'Triceps'],
-  legs_core: ['Glutes', 'Quads', 'Hamstrings', 'Calves'],
+  chest_triceps_core: ['Chest', 'Triceps', 'Core'],
+  back_biceps_core: ['Back', 'Biceps', 'Core'],
+  arms_shoulders: ['Shoulders', 'Biceps', 'Triceps'],
+  legs_core: ['Core', 'Glutes', 'Quads', 'Hamstrings', 'Calves'],
   cardio: ['Cardio'],
   other: [],
 };
@@ -81,6 +81,18 @@ export function canonicalizeMuscleGroups(groups: readonly WorkoutMuscleGroup[]):
 /** Map a legacy session_type value to its muscle groups when a row has no stored muscle group rows. */
 export function muscleGroupsFromLegacySessionType(sessionType: WorkoutSessionType): WorkoutMuscleGroup[] {
   return [...legacySessionMuscleGroups[sessionType]];
+}
+
+/** Return replacement muscle groups for a PATCH, or undefined to preserve stored groups. */
+export function patchedMuscleGroups(
+  patch: WorkoutPatch,
+  previousSessionType: WorkoutSessionType,
+): WorkoutMuscleGroup[] | undefined {
+  if (patch.muscleGroups !== undefined) return canonicalizeMuscleGroups(patch.muscleGroups);
+  if (patch.sessionType !== undefined && patch.sessionType !== previousSessionType) {
+    return muscleGroupsFromLegacySessionType(patch.sessionType);
+  }
+  return undefined;
 }
 
 /** Return legacy session_type values that imply the given muscle group on older rows without muscle group rows. */

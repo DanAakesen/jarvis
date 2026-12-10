@@ -181,6 +181,7 @@ export interface MaxLiftWriteEntry {
   readonly updatedAt: string;
   readonly revision: number;
   readonly workoutId: string | null;
+  readonly isBest: boolean;
   readonly vault: 'synced' | 'pending';
 }
 export interface ExerciseSummary {
@@ -195,6 +196,7 @@ export interface GymNoteImportDryRunResult {
   readonly mode: 'dry-run';
   readonly notesRead: number;
   readonly workoutsToCreate: number;
+  readonly workoutsWithoutMuscleGroups: number;
   readonly liftsToCreate: number;
   readonly unparsedLines: number;
   readonly duplicatesSkipped: number;

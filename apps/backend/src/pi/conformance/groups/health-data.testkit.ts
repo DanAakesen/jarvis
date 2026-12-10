@@ -3,8 +3,8 @@ import { ToolRefusal } from '../../../core/tool-registry.js';
 import { dayKey, localDateTimeInstant } from '../../../proactive/time.js';
 import type { HealthCoachStore } from '../../../health/coach-store.js';
 import type { WorkoutMuscleGroup } from '@jarvis/contracts';
-import { deriveSessionTypeFromMuscleGroups, muscleGroupsFromLegacySessionType, parseWorkoutPatch, presentWorkoutEntry, type WorkoutCreate, type WorkoutEntry, type WorkoutSessionType } from '../../../health/gym/workouts.js';
-import { isBestLift, parseLiftPatch, presentLiftEntry, presentLiftWrite, type LiftCreate, type LiftEntry, type LiftPatch } from '../../../health/lifts/lifts.js';
+import { deriveSessionTypeFromMuscleGroups, muscleGroupsFromLegacySessionType, parseWorkoutPatch, patchedMuscleGroups, presentWorkoutEntry, type WorkoutCreate, type WorkoutEntry, type WorkoutSessionType } from '../../../health/gym/workouts.js';
+import { parseLiftPatch, presentLiftEntry, presentLiftWrite, type LiftCreate, type LiftEntry, type LiftPatch } from '../../../health/lifts/lifts.js';
 import type { LiftHistoryOptions } from '../../../health/lifts/lifts-store.js';
 import { copenhagenDate, date as checkedDate } from '../../../health/nutrition/model.js';
 import { emptyTrainingTargets, parseTrainingTargetsPatch, trainingTargetFields, type StoredTrainingTargets, type TrainingTargetsPatch } from '../../../health/training/targets.js';
@@ -287,6 +287,17 @@ type Changes = { publish(change: { owner: string; sources: never[] }): void };
 /** The Gym log copy in the vault, healthy: every saved entry is marked as copied. */
 const syncedNow = <T extends { revision: number }>(entry: T) => ({ ...entry, vaultSyncedRevision: entry.revision });
 
+function computeIsBest(
+  candidate: Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps' | 'deletedAt'>,
+  entries: readonly Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps' | 'deletedAt'>[],
+): boolean {
+  if (candidate.deletedAt !== null) return false;
+  return !entries.some(other =>
+    other.deletedAt === null &&
+    other.exerciseKey === candidate.exerciseKey &&
+    (other.weightKg > candidate.weightKg || (other.weightKg === candidate.weightKg && other.reps > candidate.reps)));
+}
+
 export class FakeLifts {
   private entries: LiftEntry[] = [];
   private keys = new Map<string, string>();
@@ -312,7 +323,7 @@ export class FakeLifts {
     const items = rows.slice(0, options.limit);
     const last = items.at(-1);
     return {
-      items: items.map(item => presentLiftEntry({ ...item, isBest: isBestLift(item, live) })),
+      items: items.map(item => presentLiftEntry({ ...item, isBest: computeIsBest(item, live) })),
       next: rows.length > options.limit && last ? { performedAt: last.performedAt, id: last.id } : null,
     };
   }
@@ -322,7 +333,10 @@ export class FakeLifts {
     signal.throwIfAborted();
     const key = value.idempotencyKey;
     const known = this.keys.get(key);
-    if (known) return { entry: presentLiftWrite(this.entries.find((entry) => entry.id === known)!), replayed: true };
+    if (known) {
+      const existing = this.entries.find((entry) => entry.id === known)!;
+      return { entry: presentLiftWrite({ ...existing, isBest: computeIsBest(existing, this.entries) }), replayed: true };
+    }
     if (value.workoutId && !this.workouts.exists(value.workoutId)) throw new ToolRefusal('Workout entry not found.');
     const at = new Date().toISOString();
     const entry: LiftEntry = syncedNow({
@@ -332,7 +346,7 @@ export class FakeLifts {
     this.entries.push(entry);
     this.keys.set(key, entry.id);
     this.changes.publish({ owner: this.context.owner, sources: [] });
-    return { entry: presentLiftWrite(entry), replayed: false };
+    return { entry: presentLiftWrite({ ...entry, isBest: computeIsBest(entry, this.entries) }), replayed: false };
   }
 
   async update(id: string, patch: LiftPatch, signal: AbortSignal) {
@@ -346,7 +360,7 @@ export class FakeLifts {
       updatedAt: new Date().toISOString(), revision: current.revision + 1,
     });
     this.entries[index] = updated;
-    return presentLiftWrite(updated);
+    return presentLiftWrite({ ...updated, isBest: computeIsBest(updated, this.entries) });
   }
 
   async delete(id: string, signal: AbortSignal) {
@@ -356,7 +370,7 @@ export class FakeLifts {
     const at = new Date().toISOString();
     const deleted: LiftEntry = syncedNow({ ...this.entries[index]!, deletedAt: at, updatedAt: at, revision: this.entries[index]!.revision + 1 });
     this.entries[index] = deleted;
-    return presentLiftWrite(deleted);
+    return presentLiftWrite({ ...deleted, isBest: false });
   }
 
   async exercises(options: { readonly limit?: number } = {}, signal: AbortSignal) {
@@ -446,7 +460,7 @@ export class FakeWorkouts {
     if (index < 0) return null;
     const current = this.entries[index]!;
     const { sessionType, muscleGroups, title, durationMinutes, note } = checked.patch;
-    const nextMuscleGroups = muscleGroups ?? (sessionType !== undefined ? muscleGroupsFromLegacySessionType(sessionType) : current.muscleGroups);
+    const nextMuscleGroups = patchedMuscleGroups(checked.patch, current.sessionType) ?? current.muscleGroups;
     const type = sessionType ?? (muscleGroups !== undefined ? deriveSessionTypeFromMuscleGroups(nextMuscleGroups) : current.sessionType);
     const updated: WorkoutEntry = syncedNow({
       ...current, sessionType: type, muscleGroups: nextMuscleGroups, title: type === 'other' ? (title !== undefined ? title : current.title) : null,

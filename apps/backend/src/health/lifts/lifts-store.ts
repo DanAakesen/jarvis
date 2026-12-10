@@ -61,6 +61,22 @@ const deleteEntry = `UPDATE daily.lift_entries
   SET deleted_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(), revision = revision + 1
   OUTPUT ${insertedFields}
   WHERE owner_object_id = @owner AND id = @id AND deleted_at IS NULL;`;
+const selectIsBest = `SELECT CASE WHEN NOT EXISTS (
+    SELECT 1 FROM daily.lift_entries
+    WHERE owner_object_id = @owner AND deleted_at IS NULL AND exercise_key = @key
+      AND (weight_kg > @weight OR (weight_kg = @weight AND reps > @reps))
+  ) THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS is_best;`;
+const selectByIdempotencyKey = `SELECT ${rowFields},
+    CASE WHEN deleted_at IS NULL AND NOT EXISTS (
+      SELECT 1 FROM daily.lift_entries AS other
+      WHERE other.owner_object_id = daily.lift_entries.owner_object_id
+        AND other.deleted_at IS NULL
+        AND other.exercise_key = daily.lift_entries.exercise_key
+        AND (other.weight_kg > daily.lift_entries.weight_kg
+          OR (other.weight_kg = daily.lift_entries.weight_kg AND other.reps > daily.lift_entries.reps))
+    ) THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS is_best
+  FROM daily.lift_entries
+  WHERE owner_object_id = @owner AND idempotency_key = @idempotencyKey;`;
 
 function stamp(value: Date | string | null): string | null {
   if (value === null) return null;
@@ -142,6 +158,24 @@ async function run<Row = StoredRow>(request: sql.Request, command: string, signa
     signal.throwIfAborted();
     return await request.query<Row>(command);
   } finally { signal.removeEventListener('abort', cancel); }
+}
+
+async function queryIsBest(
+  request: sql.Request,
+  owner: string,
+  entry: Pick<LiftEntry, 'exerciseKey' | 'weightKg' | 'reps' | 'deletedAt'>,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (entry.deletedAt !== null) return false;
+  const row = (await run<{ is_best: boolean | number }>(
+    bindOwner(request, owner)
+      .input('key', sql.NVarChar(80), entry.exerciseKey)
+      .input('weight', sql.Decimal(6, 2), entry.weightKg)
+      .input('reps', sql.Int, entry.reps),
+    selectIsBest,
+    signal,
+  )).recordset[0];
+  return row?.is_best === true || row?.is_best === 1;
 }
 
 export class LiftEntriesStore {
@@ -260,6 +294,8 @@ export class LiftEntriesStore {
         entry = decode(inserted);
         created = true;
       }
+      const isBest = await queryIsBest(transaction.request(), this.owner, entry, signal);
+      entry = { ...entry, isBest };
       signal.throwIfAborted();
       await transaction.commit();
     } catch (error) {
@@ -277,8 +313,7 @@ export class LiftEntriesStore {
     let entry: LiftEntry | null;
     try {
       const row = (await run(bindOwner(databaseReadRequest(this.pool), this.owner)
-        .input('idempotencyKey', sql.UniqueIdentifier, key),
-      `SELECT ${rowFields} FROM daily.lift_entries WHERE owner_object_id = @owner AND idempotency_key = @idempotencyKey;`, signal)).recordset[0];
+        .input('idempotencyKey', sql.UniqueIdentifier, key), selectByIdempotencyKey, signal)).recordset[0];
       entry = row ? decode(row) : null;
     } catch {
       if (signal.aborted) throw signal.reason;
@@ -293,34 +328,43 @@ export class LiftEntriesStore {
     if (!checked.ok || !uuidPattern.test(id)) {
       throw new TypeError('A max lift update must include a valid entry and patch');
     }
-    const changes: string[] = [];
-    const request = bindOwner(databaseReadRequest(this.pool), this.owner).input('id', sql.UniqueIdentifier, id);
-    if (checked.patch.exerciseName !== undefined) {
-      changes.push('exercise_name = @name', 'exercise_key = @key');
-      request.input('name', sql.NVarChar(80), checked.patch.exerciseName)
-        .input('key', sql.NVarChar(80), checked.patch.exerciseName.toLowerCase());
-    }
-    if (checked.patch.weightKg !== undefined) {
-      changes.push('weight_kg = @weight');
-      request.input('weight', sql.Decimal(6, 2), checked.patch.weightKg);
-    }
-    if (checked.patch.reps !== undefined) {
-      changes.push('reps = @reps');
-      request.input('reps', sql.Int, checked.patch.reps);
-    }
-    if (checked.patch.sets !== undefined) {
-      changes.push('sets = @sets');
-      request.input('sets', sql.Int, checked.patch.sets);
-    }
-    changes.push('updated_at = SYSUTCDATETIME()', 'revision = revision + 1');
-    const command = `${updateBase} ${changes.join(', ')}
-      OUTPUT ${insertedFields}
-      WHERE owner_object_id = @owner AND id = @id AND deleted_at IS NULL;`;
-    let entry: LiftEntry | null;
+    const transaction = new sql.Transaction(this.pool);
+    let entry: LiftEntry | null = null;
     try {
+      await transaction.begin();
+      const changes: string[] = [];
+      const request = bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, id);
+      if (checked.patch.exerciseName !== undefined) {
+        changes.push('exercise_name = @name', 'exercise_key = @key');
+        request.input('name', sql.NVarChar(80), checked.patch.exerciseName)
+          .input('key', sql.NVarChar(80), checked.patch.exerciseName.toLowerCase());
+      }
+      if (checked.patch.weightKg !== undefined) {
+        changes.push('weight_kg = @weight');
+        request.input('weight', sql.Decimal(6, 2), checked.patch.weightKg);
+      }
+      if (checked.patch.reps !== undefined) {
+        changes.push('reps = @reps');
+        request.input('reps', sql.Int, checked.patch.reps);
+      }
+      if (checked.patch.sets !== undefined) {
+        changes.push('sets = @sets');
+        request.input('sets', sql.Int, checked.patch.sets);
+      }
+      changes.push('updated_at = SYSUTCDATETIME()', 'revision = revision + 1');
+      const command = `${updateBase} ${changes.join(', ')}
+        OUTPUT ${insertedFields}
+        WHERE owner_object_id = @owner AND id = @id AND deleted_at IS NULL;`;
       const row = (await run(request, command, signal)).recordset[0];
-      entry = row ? decode(row) : null;
+      if (row) {
+        const decoded = decode(row);
+        const isBest = await queryIsBest(transaction.request(), this.owner, decoded, signal);
+        entry = { ...decoded, isBest };
+      }
+      signal.throwIfAborted();
+      await transaction.commit();
     } catch {
+      try { await transaction.rollback(); } catch { /* Preserve the sanitized failure. */ }
       if (signal.aborted) throw signal.reason;
       throw new ToolFailure('Max lift could not be updated.');
     }
@@ -336,7 +380,7 @@ export class LiftEntriesStore {
     try {
       const row = (await run(bindOwner(databaseReadRequest(this.pool), this.owner)
         .input('id', sql.UniqueIdentifier, id), deleteEntry, signal)).recordset[0];
-      entry = row ? decode(row) : null;
+      entry = row ? { ...decode(row), isBest: false } : null;
     } catch {
       if (signal.aborted) throw signal.reason;
       throw new ToolFailure('Max lift could not be deleted.');

@@ -8,7 +8,7 @@ import { resolveHealthBrowserOwner, resolveHealthConversationOwner } from '../ow
 import type { HealthChanges } from '../revisions.js';
 import {
   canonicalizeMuscleGroups, isSessionType, isWorkoutMuscleGroup, legacySessionTypesForMuscleGroup,
-  muscleGroupsFromLegacySessionType, parseWorkoutPatch, presentWorkoutEntry,
+  muscleGroupsFromLegacySessionType, parseWorkoutPatch, patchedMuscleGroups, presentWorkoutEntry,
   type WorkoutCreate, type WorkoutEntry, type WorkoutMuscleGroup, type WorkoutPatch,
 } from './workouts.js';
 
@@ -207,7 +207,7 @@ export class WorkoutEntriesStore {
       await transaction.begin();
       const changes: string[] = [];
       const request = bindOwner(transaction.request(), this.owner).input('id', sql.UniqueIdentifier, id);
-      const { sessionType, muscleGroups, title, durationMinutes, note } = checked.patch;
+      const { sessionType, title, durationMinutes, note } = checked.patch;
       if (sessionType !== undefined) {
         changes.push('session_type = @type');
         request.input('type', sql.VarChar(24), sessionType);
@@ -227,16 +227,16 @@ export class WorkoutEntriesStore {
       }
       changes.push('updated_at = SYSUTCDATETIME()', 'revision = revision + 1');
       const command = `UPDATE daily.workout_entries SET ${changes.join(', ')}
-        OUTPUT ${insertedFields}
+        OUTPUT ${insertedFields}, DELETED.session_type AS previous_session_type
         WHERE owner_object_id = @owner AND id = @id AND deleted_at IS NULL;`;
-      const row = (await run(request, command, signal)).recordset[0];
+      const row = (await run<StoredRow & { previous_session_type?: string }>(request, command, signal)).recordset[0];
       if (row) {
-        const nextGroups = muscleGroups ?? (sessionType !== undefined ? muscleGroupsFromLegacySessionType(sessionType) : undefined);
+        if (!isSessionType(row.previous_session_type)) throw new Error('Stored workout entry is invalid');
+        const nextGroups = patchedMuscleGroups(checked.patch, row.previous_session_type);
         if (nextGroups !== undefined) {
-          const groups = canonicalizeMuscleGroups(nextGroups);
           await run(transaction.request().input('workoutId', sql.UniqueIdentifier, row.id), deleteMuscleGroups, signal);
-          await writeMuscleGroups(transaction, row.id, groups, signal);
-          entry = decode(row, groups);
+          await writeMuscleGroups(transaction, row.id, nextGroups, signal);
+          entry = decode(row, nextGroups);
         } else {
           const groupRows = (await run<{ muscle_group: string }>(
             transaction.request().input('workoutId', sql.UniqueIdentifier, row.id), selectMuscleGroups, signal,
