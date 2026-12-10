@@ -25,7 +25,8 @@ public enum JarvisGateDecision: Equatable, Sendable {
 }
 
 public struct JarvisGatePolicy: Sendable {
-    public static let defaultLockInterval: TimeInterval = 60
+    /// Thirty minutes in the background before Face ID is asked again (the Settings design).
+    public static let defaultLockInterval: TimeInterval = 1_800
 
     public let lockInterval: TimeInterval
 

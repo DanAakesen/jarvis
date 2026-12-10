@@ -272,6 +272,16 @@ jobs:
           for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
           kill -KILL "$GRAPH_REC" 2>/dev/null || true
           # --- End of the Notes Graph. ---
+          # --- iPhone Settings in the new design (#2332): the list, pages and Account, dark and light, made-up data. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for state in list memory instructions models proactive appearance appearance-custom account signout-confirm; do
+              run --screenshot-settings-fixture --screenshot-settings-state="$state"
+              sleep 5; shot "settings-new-$state-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # --- End of the Settings block. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures

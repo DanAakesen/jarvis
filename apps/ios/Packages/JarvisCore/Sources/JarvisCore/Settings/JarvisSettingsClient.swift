@@ -893,6 +893,12 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value, options: ["unknown", "not_determined", "granted", "denied", "restricted"])
                 case ("location", "observedAt"):
                     valid = value == .null || value.stringValue.map { $0.utf8.count <= 40 && validISO8601Date($0) } == true
+                case ("memory", "automaticCapture"), ("memory", "captureHealthAndFinance"):
+                    if case .boolean = value { valid = true } else { valid = false }
+                case ("memory", "searchTopK"):
+                    valid = validSettingsFieldValue(value, numericBounds: 1...8, integerOnly: true)
+                case ("memory", "similarityThreshold"), ("memory", "graphTextSimilarityThreshold"):
+                    valid = validSettingsFieldValue(value, numericBounds: 0...1)
                 case ("research", "depth"):
                     valid = validSettingsFieldValue(value, options: ["quick", "standard", "deep"])
                 case ("homeBrief", "maxVisibleLines"), ("research", "maxSources"),
@@ -1026,6 +1032,8 @@ public enum JarvisSettingsLogic {
         case ("global", "visionDailyBudgetUsd"): 0...100
         case ("global", "conversationSummaryDailyLimit"): 0...48
         case ("newProjects", "maxParallelTasks"): 1...100
+        case ("memory", "searchTopK"): 1...8
+        case ("memory", "similarityThreshold"), ("memory", "graphTextSimilarityThreshold"): 0...1
         default: nil
         }
     }
