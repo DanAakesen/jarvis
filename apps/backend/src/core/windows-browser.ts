@@ -32,6 +32,7 @@ export class WindowsBrowserChannel {
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
     return new Promise((resolve, reject) => {
+      let sent = false;
       const stop = () => {
         if (!this.pending.has(id)) return;
         settle(false);
@@ -43,12 +44,26 @@ export class WindowsBrowserChannel {
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
         if (success) resolve(value);
-        else reject(new ToolFailure('The internal browser did not confirm the requested operation.'));
+        else if (!sent) reject(new ToolFailure('The internal browser could not accept the requested operation.'));
+        else if (request.kind === 'open') {
+          reject(new ToolFailure(
+            'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
+            { outcomeUnknown: true },
+          ));
+        } else if (request.kind === 'act') {
+          reject(new ToolFailure(
+            'The internal browser did not confirm the page action; it may already have taken effect. Check the page before repeating it.',
+            { outcomeUnknown: true },
+          ));
+        } else {
+          reject(new ToolFailure('The internal browser did not return the page snapshot.'));
+        }
       };
       this.pending.set(id, { owner, session, tabId: request.tabId, settle });
       signal.addEventListener('abort', stop, { once: true });
       try {
-        if (!connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) })) stop();
+        sent = connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) });
+        if (!sent) stop();
       } catch { stop(); }
     });
   }

@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createBrowserAgent, createBrowserAgentModule } from './browser-agent.js';
 import { confirmToolCall } from './tool-calls.js';
-import { ToolFailure } from './tool-registry.js';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
 import { windowsTurn } from './windows-origin.js';
 
@@ -32,6 +32,42 @@ describe('Windows pane operations', () => {
     abort.abort();
     await expect(next).rejects.toThrow();
     expect(cancellations).toEqual([frame!.id]);
+  });
+
+  it('marks failed and timed-out internal open and act receipts as outcomeUnknown while keeping inspect failures plain', async () => {
+    vi.useFakeTimers();
+    try {
+      const channel = new WindowsBrowserChannel();
+      const sessionId = randomUUID();
+      const tabId = 'web-' + randomUUID();
+      let frame: WindowsBrowserFrame | undefined;
+      channel.connect('owner', sessionId, command => {
+        if (command.kind !== 'cancel') frame = command;
+        return true;
+      });
+      const signal = new AbortController().signal;
+
+      // Failed open receipt -> outcomeUnknown: true
+      const openReq = channel.request('owner', sessionId, { kind: 'open', tabId, url: 'https://example.org', create: false }, signal);
+      expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, undefined)).toBe(true);
+      await expect(openReq).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure && error.outcomeUnknown === true && /may have loaded/u.test(error.message));
+
+      // Timed-out act receipt -> outcomeUnknown: true
+      const actReq = channel.request('owner', sessionId, { kind: 'act', tabId, input: { action: 'click', snapshotId: 's1', index: 0 } }, signal);
+      const actAssertion = expect(actReq).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure && error.outcomeUnknown === true && /may already have taken effect/u.test(error.message));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await actAssertion;
+
+      // Failed read-only inspect receipt -> plain ToolFailure without outcomeUnknown
+      const inspectReq = channel.request('owner', sessionId, { kind: 'inspect', tabId }, signal);
+      expect(channel.receipt('owner', sessionId, frame!.id, tabId, false, undefined)).toBe(true);
+      await expect(inspectReq).rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure && !error.outcomeUnknown);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('runs the same Decision and verification loop on the original tab and never consults PC Chrome', async () => {
@@ -64,7 +100,7 @@ describe('Windows pane operations', () => {
     await expect(windowsTurn.run(origin,()=>agent.runSharedTask(task,request,new AbortController().signal))).rejects.toThrow(/share/i);
   });
 
-  it('defaults Windows turns to the internal browser, honours explicit surface "chrome", and keeps non-Windows turns on Chrome', async () => {
+  it('defaults desktop turns to the internal browser, refuses widget internal-browser calls immediately, honours explicit surface "chrome", and keeps non-Windows turns on Chrome', async () => {
     const desktopOrigin = { ownerId:'owner', clientId:randomUUID(), surface:'desktop' as const };
     const widgetOrigin = { ownerId:'owner', clientId:randomUUID(), surface:'widget' as const };
     const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
@@ -78,22 +114,32 @@ describe('Windows pane operations', () => {
     const agent = createBrowserAgent({decide:async()=>({operation:'done',confidence:1})},{generateText:async()=>null,verifyCompletion:async()=>true});
     const browserDo = createBrowserAgentModule(agent).tools.find(tool=>tool.name==='browser_do')!;
 
-    // Default on desktop and widget turns goes to the internal browser (opens a new pane tab, create: true) without calling Chrome.
+    // Default on desktop turns goes to the internal browser (opens a new pane tab, create: true) without calling Chrome.
     const fromDesktop = await windowsTurn.run(desktopOrigin, () =>
       browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal));
     expect(fromDesktop).toMatchObject({ status: 'completed', browser: 'internal browser' });
     expect(panel.mock.calls[0]?.[1]).toMatchObject({ kind: 'open', url: 'https://example.org/article', create: true });
     expect(chrome).not.toHaveBeenCalled();
 
+    // Widget has no internal browser pane: omitted surface and surface:"panel" refuse immediately without calling panel or Chrome.
     panel.mockClear();
-    const fromWidget = await windowsTurn.run(widgetOrigin, () =>
-      browserDo.execute({ goal: 'Open the article', url: 'https://example.org/article' }, request, new AbortController().signal));
-    expect(fromWidget).toMatchObject({ status: 'completed', browser: 'internal browser' });
-    expect(panel.mock.calls[0]?.[1]).toMatchObject({ kind: 'open', url: 'https://example.org/article', create: true });
+    for (const surface of [undefined, 'panel'] as const) {
+      await expect(windowsTurn.run(widgetOrigin, () =>
+        browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/', ...(surface ? { surface } : {}) }, request, new AbortController().signal)))
+        .rejects.toSatisfy((error: unknown) =>
+          error instanceof ToolRefusal && /compact Windows widget has no internal browser pane/u.test(error.message));
+    }
+    expect(panel).not.toHaveBeenCalled();
     expect(chrome).not.toHaveBeenCalled();
 
-    // Explicit surface:"chrome" routes to the external browser (Chrome).
-    panel.mockClear();
+    // Explicit surface:"chrome" from widget or desktop routes to the external browser (Chrome).
+    await expect(windowsTurn.run(widgetOrigin, () =>
+      browserDo.execute({ goal: 'Go to YouTube in Chrome', url: 'https://www.youtube.com/', surface: 'chrome' }, request, new AbortController().signal)))
+      .rejects.toThrow('chrome');
+    expect(chrome.mock.calls[0]?.[0]).toEqual({ target: 'url', value: 'https://www.youtube.com/' });
+    expect(panel).not.toHaveBeenCalled();
+
+    chrome.mockClear();
     await expect(windowsTurn.run(desktopOrigin, () =>
       browserDo.execute({ goal: 'Go to google in Chrome', url: 'https://www.google.com/', surface: 'chrome' }, request, new AbortController().signal)))
       .rejects.toThrow('chrome');
@@ -105,6 +151,29 @@ describe('Windows pane operations', () => {
     await expect(browserDo.execute({ goal: 'Go to google', url: 'https://www.google.com/' }, request, new AbortController().signal)).rejects.toThrow('chrome');
     expect(chrome).toHaveBeenCalledTimes(1);
     await expect(browserDo.execute({ goal: 'Show the article', surface: 'panel' }, request, new AbortController().signal)).rejects.toThrow(/only available from the Jarvis app/u);
+  });
+
+  it('refuses a PI-supplied tabId on desktop turns that have no origin tab', async () => {
+    const desktopOrigin = { ownerId: 'owner', clientId: randomUUID(), surface: 'desktop' as const };
+    const panel = vi.fn();
+    const request = {
+      principal: { objectId: 'owner' },
+      server: { ownerObjectId: 'owner', workspaceCommands: { requestWindowsBrowser: panel, execute: async () => undefined }, jarvisTools: { get: vi.fn() }, settingsStore: undefined },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => true });
+    const browserDo = createBrowserAgentModule(agent).tools.find((tool) => tool.name === 'browser_do')!;
+
+    for (const input of [
+      { goal: 'Open YouTube in that tab', url: 'https://www.youtube.com/', tabId: 'web-' + randomUUID() },
+      { goal: 'Read that tab', mode: 'observe' as const, tabId: 'web-' + randomUUID() },
+    ]) {
+      await expect(windowsTurn.run(desktopOrigin, () =>
+        browserDo.execute(input, request, new AbortController().signal)))
+        .rejects.toSatisfy((error: unknown) =>
+          error instanceof ToolRefusal && /cannot target an existing tab/u.test(error.message));
+    }
+    expect(panel).not.toHaveBeenCalled();
   });
 
   it('observes a shared internal browser tab in one call, returns observed on zero-action act, and redacts sensitive fields without false positives', async () => {
@@ -274,7 +343,7 @@ describe('Windows pane operations', () => {
     expect(noActResult.result).toContain('was NOT performed and could not be completed');
     expect(noActResult.result).not.toContain('call again with mode "act"');
 
-    // When an action WAS taken, hitting the step limit still throws the refusal.
+    // When an action WAS taken, hitting the step limit throws an outcomeUnknown failure saying actions already ran.
     const actedAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
       { generateText: async () => null, verifyCompletion: async () => false },
@@ -282,7 +351,10 @@ describe('Windows pane operations', () => {
     );
     await expect(windowsTurn.run(origin, () =>
       actedAgent.runSharedTask({ goal: 'Click the link', screenDescription: 'The status tab' }, request, new AbortController().signal)))
-      .rejects.toThrow(/stopped after 2 steps without verified completion/u);
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === true
+        && /Already ran page actions.*did not reach verified completion within 2 steps/u.test(error.message));
   });
 
   it('navigates a shared internal browser tab under the same validated grant, honours explicit Chrome on Chat and Windows Voice, and refuses ungranted navigation', async () => {
@@ -343,13 +415,18 @@ describe('Windows pane operations', () => {
       browserDo.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, wrongGrantRequest, new AbortController().signal)))
       .rejects.toThrow(/Share the originating internal browser tab/u);
 
-    // Refuses url on a shared Chrome screen (no windowsTab grant).
+    // Refuses url on a shared Chrome screen (no windowsTab grant) without giving a futile Chrome retry instruction.
     const sharedChromeRequest = {
       ...sharedRequest,
       sharedScreenContext: { screenDescription: 'A Chrome window' },
     } as unknown as FastifyRequest;
-    await expect(browserDoShared.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, sharedChromeRequest, new AbortController().signal))
-      .rejects.toThrow(/cannot navigate to a new URL/u);
+    for (const tool of [browserDo, browserDoShared]) {
+      await expect(tool.execute({ goal: 'Go to YouTube', url: 'https://www.youtube.com/' }, sharedChromeRequest, new AbortController().signal))
+        .rejects.toSatisfy((error: unknown) =>
+          error instanceof ToolRefusal
+          && /cannot navigate to a new URL/u.test(error.message)
+          && !/Call browser_do with surface/u.test(error.message));
+    }
 
     // Explicit surface:"chrome" routes to Chrome on both typed Chat and Windows Voice shared-tab turns.
     await expect(windowsTurn.run(typedOrigin, () =>
@@ -407,7 +484,7 @@ describe('Windows pane operations', () => {
     expect(caught).toBeInstanceOf(ToolFailure);
     expect((caught as ToolFailure).outcomeUnknown).toBe(true);
     expect((caught as ToolFailure).message).toBe(
-      'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
+      'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command. Check the page before repeating.',
     );
     expect(confirmToolCall('browser_do', 'error', {
       error: (caught as ToolFailure).message,
@@ -425,7 +502,7 @@ describe('Windows pane operations', () => {
     expect(listCaught).toBeInstanceOf(ToolFailure);
     expect((listCaught as ToolFailure).outcomeUnknown).toBe(true);
     expect((listCaught as ToolFailure).message).toBe(
-      'Opened https://www.youtube.com/ in the external browser (Chrome), but finding the opened tab failed: The PC could not complete that command.',
+      'Opened https://www.youtube.com/ in the external browser (Chrome), but finding the opened tab failed: The PC could not complete that command. Check the page before repeating.',
     );
 
     // Internal browser opened the page, then inspect failed -> truthful post-navigation failure.
@@ -439,7 +516,7 @@ describe('Windows pane operations', () => {
           execute: async () => undefined,
           requestWindowsBrowser: vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
             if (op.kind === 'open') return { tabId };
-            throw new ToolFailure('The internal browser did not confirm the requested operation.');
+            throw new ToolFailure('The internal browser did not return the page snapshot.');
           }),
         },
       },
@@ -454,8 +531,111 @@ describe('Windows pane operations', () => {
     expect(panelCaught).toBeInstanceOf(ToolFailure);
     expect((panelCaught as ToolFailure).outcomeUnknown).toBe(true);
     expect((panelCaught as ToolFailure).message).toBe(
-      'Opened https://www.youtube.com/ in the internal browser, but reading the page failed: The internal browser did not confirm the requested operation.',
+      'Opened https://www.youtube.com/ in the internal browser, but reading the page failed: The internal browser did not return the page snapshot. Check the page before repeating.',
     );
+  });
+
+  it('tracks acted without navigation as outcomeUnknown, reports deciding/verifying phases accurately, and preserves policy ToolRefusals', async () => {
+    const tabId = 'web-' + randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    const grant = randomUUID();
+    let failInspectAfterAct = false;
+    let acted = false;
+    const panel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') return { tabId };
+      if (op.kind === 'inspect') {
+        if (failInspectAfterAct && acted) throw new ToolFailure('The internal browser did not return the page snapshot.');
+        return {
+          tabId,
+          snapshotId: randomUUID(),
+          title: 'Checkout',
+          url: 'https://example.org/checkout',
+          elements: [
+            { index: 0, role: 'button', name: 'Continue', value: '' },
+            { index: 1, role: 'textbox', name: 'Search', value: '' },
+          ],
+        };
+      }
+      acted = true;
+      return { acted: true, action: op.input.action };
+    });
+    const sharedRequest = {
+      principal: { objectId: 'owner' },
+      server: { ownerObjectId: 'owner', workspaceCommands: { requestWindowsBrowser: panel, execute: async () => undefined }, jarvisTools: { get: vi.fn() }, settingsStore: undefined },
+      requireSharedScreenContext: true,
+      sharedScreenContext: { screenDescription: 'Checkout tab', windowsTab: { id: tabId, grant } },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+
+    // 1. Click succeeded (no navigation), then next snapshot fails -> outcomeUnknown: true, never plain failure.
+    failInspectAfterAct = true;
+    const postClickAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    await expect(windowsTurn.run(origin, () =>
+      postClickAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'Checkout tab' }, sharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === true
+        && /^Already ran page actions in the shared internal browser tab, but reading the page failed:/u.test(error.message));
+
+    // 2. Planner failure reports "choosing the next step failed"; verifier failure reports "verifying completion failed".
+    failInspectAfterAct = false;
+    acted = false;
+    const plannerFailAgent = createBrowserAgent(
+      { decide: async () => { throw new ToolFailure('Decision timed out.'); } },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const unsharedRequest = {
+      ...sharedRequest,
+      requireSharedScreenContext: false,
+      sharedScreenContext: undefined,
+    } as unknown as FastifyRequest;
+    const plannerDo = createBrowserAgentModule(plannerFailAgent).tools.find((t) => t.name === 'browser_do')!;
+    await expect(windowsTurn.run(origin, () =>
+      plannerDo.execute({ goal: 'Open checkout', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === true
+        && /choosing the next step failed: Decision timed out\./u.test(error.message));
+
+    const verifierFailAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => { throw new ToolFailure('Verifier unavailable.'); } },
+    );
+    const verifierDo = createBrowserAgentModule(verifierFailAgent).tools.find((t) => t.name === 'browser_do')!;
+    await expect(windowsTurn.run(origin, () =>
+      verifierDo.execute({ goal: 'Open checkout', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === true
+        && /verifying completion failed: Verifier unavailable\./u.test(error.message));
+
+    // 3. Policy ToolRefusals (unsupported keys, ungranted type) stay ToolRefusal even after navigation and never send act.
+    panel.mockClear();
+    const keysAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'keys', keys: ['Control+l'], confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const keysDo = createBrowserAgentModule(keysAgent).tools.find((t) => t.name === 'browser_do')!;
+    await expect(windowsTurn.run(origin, () =>
+      keysDo.execute({ goal: 'Focus address bar', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /Keyboard shortcuts and focused typing are unavailable in the internal browser/u.test(error.message));
+    expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
+
+    panel.mockClear();
+    const typeAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'type', targetIndex: 1, textPurpose: 'search query', confidence: 1 }) },
+      { generateText: async () => 'headphones', verifyCompletion: async () => true },
+    );
+    const typeDo = createBrowserAgentModule(typeAgent).tools.find((t) => t.name === 'browser_do')!;
+    await expect(windowsTurn.run(origin, () =>
+      typeDo.execute({ goal: 'Search for "headphones"', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /Typing and selecting in the internal browser only work in a shared tab/u.test(error.message));
+    expect(panel.mock.calls.filter(([, op]) => op.kind === 'act')).toHaveLength(0);
   });
 
   it('refuses reading an unshared internal browser tab when no share grant is bound to the turn', async () => {

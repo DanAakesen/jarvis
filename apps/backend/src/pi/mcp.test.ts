@@ -1,16 +1,18 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ConversationStore } from '../core/conversation-store.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { about, type ToolReceipt } from '../core/tool-receipt.js';
+import { bindWindowsTurn, releaseWindowsTurn } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
 import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
@@ -1218,6 +1220,87 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(first.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
     expect(replay.body).toEqual({ ...first.body, duplicate: true });
     expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replay browser_do after an unconfirmed internal-browser open or post-action snapshot failure', async () => {
+    const owner = config.auth.ownerObjectId;
+    const clientId = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const tabGrant = randomUUID();
+    let mode: 'open_fail' | 'post_click_fail' = 'open_fail';
+    const openCalls: string[] = [];
+    const actCalls: string[] = [];
+
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
+    const { app, registry, tool } = setup([], { tools: [browserDo] });
+
+    const broker = app.workspaceCommands;
+    const conn = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        queueMicrotask(() => broker.acknowledge(owner, conn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, clientId);
+    const disconnectBrowser = broker.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      queueMicrotask(() => {
+        if (frame.kind === 'open') {
+          openCalls.push(frame.url);
+          broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, false, undefined);
+        } else if (frame.kind === 'inspect') {
+          if (mode === 'post_click_fail' && actCalls.length > 0) {
+            broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, false, undefined);
+          } else {
+            broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, true, {
+              tabId: frame.tabId,
+              snapshotId: randomUUID(),
+              title: 'Checkout',
+              url: 'https://example.org/checkout',
+              elements: [{ index: 0, role: 'button', name: 'Submit', value: '' }],
+            });
+          }
+        } else if (frame.kind === 'act') {
+          actCalls.push(frame.tabId);
+          broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, true, { acted: true, action: 'click' });
+        }
+      });
+      return true;
+    });
+    broker.updateSnapshot(owner, conn.sessionId, {
+      device: { kind: 'desktop' },
+      contextPanelOpen: true,
+      windows: [{ viewId: tabId, title: 'Checkout' }],
+    }, clientId);
+
+    const turnGrant = open(registry);
+    turnGrant.discovered.add('browser_do');
+    bindWindowsTurn('42', { ownerId: owner, clientId, surface: 'browser', tabId, grant: tabGrant });
+    try {
+      // Case 1: unconfirmed internal open receipt -> outcomeUnknown: true, replay does NOT reopen.
+      const openArgs = { goal: 'Open YouTube', url: 'https://www.youtube.com/' };
+      const firstOpen = await tool('call_tool', call(turnGrant.turn, 'browser_do', openArgs), as('browser-open-1'));
+      const replayOpen = await tool('call_tool', call(turnGrant.turn, 'browser_do', openArgs), as('browser-open-1'));
+      expect(firstOpen.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect(replayOpen.body).toEqual({ ...firstOpen.body, duplicate: true });
+      expect(openCalls).toHaveLength(1);
+
+      // Case 2: click succeeded, then verification snapshot failed -> outcomeUnknown: true, replay does NOT double-click.
+      mode = 'post_click_fail';
+      const clickArgs = { goal: 'Click Submit' };
+      const firstClick = await tool('call_tool', call(turnGrant.turn, 'browser_do', clickArgs), as('browser-click-1'));
+      const replayClick = await tool('call_tool', call(turnGrant.turn, 'browser_do', clickArgs), as('browser-click-1'));
+      expect(firstClick.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect(replayClick.body).toEqual({ ...firstClick.body, duplicate: true });
+      expect(actCalls).toHaveLength(1);
+    } finally {
+      releaseWindowsTurn('42');
+      disconnectBrowser();
+      conn.close();
+    }
   });
 
   it('says an action may have gone through when the route fails after the tool could have run, and not when it was rejected before', async () => {

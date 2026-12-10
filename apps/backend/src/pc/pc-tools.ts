@@ -398,7 +398,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
     tools: ([
       {
         name: 'pc_open',
-        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website in the external browser (Chrome, with Dan’s sign-ins, never Edge) with target url (full https address), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. On Windows app turns, default web navigation ("go to", "open") uses browser_do in the internal browser; use pc_open target url only when Dan asks for the external browser (Chrome), or from iPhone/web. Use browser_do for work on a website.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website in the external browser (Chrome, with Dan’s sign-ins, never Edge) with target url (full https address), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. On Windows desktop Chat turns, default web navigation ("go to", "open") uses browser_do in the internal browser; use pc_open target url only when Dan asks for the external browser (Chrome), or from iPhone/web. Use browser_do for work on a website.',
         inputSchema: {
           type: 'object',
           properties: {
