@@ -36,12 +36,10 @@ enum JarvisNotesSheet: Identifiable {
 }
 
 enum JarvisNotesPendingDeletion: Identifiable {
-    case note(VaultNote, title: String)
     case task(VaultTask)
 
     var id: String {
         switch self {
-        case let .note(note, _): "note-\(note.path)"
         case let .task(task): "task-\(task.id)"
         }
     }
@@ -56,8 +54,10 @@ enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
 /// State lives here; the page views, header and dock are in the `JarvisNotesArea+…` extensions.
 struct JarvisNotesArea: View {
     @Environment(\.jarvisTheme) var theme
+    @Environment(\.jarvisDesign) var design
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
+    @StateObject var keyboard = JarvisKeyboardObserver()
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -100,6 +100,10 @@ struct JarvisNotesArea: View {
     @State var sheet: JarvisNotesSheet?
     @State var reader: VaultNote?
     @State var readerPresented = false
+    @State var isSearchOpen = false
+    @State var toast: JarvisNotesToast?
+    @State var newNotePresented = false
+    @State var newNoteFolder = ""
     @State var openingNotePaths = Set<String>()
     @State var pendingTaskIDs = Set<String>()
     @State var pendingDeletion: JarvisNotesPendingDeletion?
@@ -133,10 +137,11 @@ struct JarvisNotesArea: View {
                             .background { JarvisScreenBackground() }
                     }
                 }
+                .overlay(alignment: .bottom) { toastOverlay }
+                .jarvisMotion(.base, value: toast?.id)
             },
             decorate: { page in
                 page
-                    .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
                     .jarvisSuccessFeedback($successConfirmation)
                     .environment(\.locale, language.locale)
             },
@@ -167,12 +172,13 @@ struct JarvisNotesArea: View {
         }
         .navigationDestination(isPresented: $readerPresented) {
             if let current = reader, let client {
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(current), graph: graph) { refreshed in
-                    applyReadTitle(refreshed)
-                    reader = refreshed
-                    refreshVersion += 1
-                }
-                .id(current.path)
+                notePage(client: client, initial: current, startFolder: nil)
+                    .id(current.path)
+            }
+        }
+        .navigationDestination(isPresented: $newNotePresented) {
+            if let client {
+                notePage(client: client, initial: nil, startFolder: newNoteFolder)
             }
         }
         .confirmationDialog(
@@ -259,19 +265,12 @@ struct JarvisNotesArea: View {
 
     // MARK: Deletion
 
-    private var deletionTitle: String {
-        if case .task = pendingDeletion { return copy[.deleteTaskTitle] }
-        return copy[.deleteNoteTitle]
-    }
+    private var deletionTitle: String { copy[.deleteTaskTitle] }
 
-    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String {
-        if case .task = item { return copy[.deleteTask] }
-        return copy[.deleteNote]
-    }
+    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String { copy[.deleteTask] }
 
     private func deletionMessage(_ item: JarvisNotesPendingDeletion) -> String {
         switch item {
-        case let .note(_, title): "\(title)\n\(copy[.deleteNoteMessage])"
         case let .task(task): "\(JarvisTaskTitle.plain(task.text))\n\(copy[.deleteTaskMessage])"
         }
     }
@@ -664,41 +663,10 @@ struct JarvisNotesArea: View {
         refreshVersion += 1
     }
 
-    /// Delete reads the note's current version first, then waits for the owner's confirmation.
-    func requestDeleteNote(path: String, title: String) async {
-        guard let client, !openingNotePaths.contains(path) else { return }
-        openingNotePaths.insert(path)
-        defer { _ = openingNotePaths.remove(path) }
-        do {
-            let note = try await client.readNote(path: path)
-            pendingDeletion = .note(note, title: title)
-        } catch {
-            guard !Task.isCancelled else { return }
-            notice = message(for: error)
-            noticePresented = true
-        }
-    }
-
     @MainActor
     func confirmDeletion(_ item: JarvisNotesPendingDeletion) async {
         guard let client else { return }
         switch item {
-        case let .note(note, _):
-            guard openingNotePaths.insert(note.path).inserted else { return }
-            defer { _ = openingNotePaths.remove(note.path) }
-            do {
-                try await client.deleteNote(path: note.path, sha: note.sha)
-                successConfirmation = JarvisSuccessConfirmation(message: copy[.noteDeleted])
-                await noteDeleted(note.path)
-            } catch JarvisNotesClientError.noteConflict {
-                notice = copy[.deleteChanged]
-                noticePresented = true
-                refreshVersion += 1
-            } catch {
-                notice = copy.message(for: error)
-                noticePresented = true
-                refreshVersion += 1
-            }
         case let .task(task):
             guard pendingTaskIDs.insert(task.id).inserted else { return }
             defer { _ = pendingTaskIDs.remove(task.id) }

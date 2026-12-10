@@ -14,7 +14,6 @@ struct JarvisNotesGraphPreviewScreen: View {
     private let query: String
     private let graph = JarvisNotesGraphFixture.graph
     @State private var tab = "Graph"
-    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
@@ -34,7 +33,6 @@ struct JarvisNotesGraphPreviewScreen: View {
     }
 
     var body: some View {
-        let palette = design.palette
         ZStack(alignment: .bottom) {
             JarvisScreenBackground().ignoresSafeArea()
             VStack(spacing: theme.spacing.medium) {
@@ -51,12 +49,8 @@ struct JarvisNotesGraphPreviewScreen: View {
             }
             Group {
                 if isSearching {
-                    JarvisSearchBar(text: .constant(query), placeholder: "Search", focusesOnAppear: false) {}
-                        .overlay(alignment: .trailing) {
-                            Text(verbatim: "\(matches.count) matches").jarvisType(.caption).foregroundStyle(palette.inkFaint)
-                                // Clear of the bar's clear button and its touch target.
-                                .padding(.trailing, theme.size.touchTarget + theme.spacing.xxxLarge)
-                        }
+                    JarvisSearchBar(text: .constant(query), placeholder: "Search", focusesOnAppear: false,
+                                    trailingLabel: "\(matches.count) matches") {}
                         .padding(.horizontal, theme.spacing.medium)
                 } else {
                     JarvisFloatingBar(isHug: true, showsSearch: false) {
