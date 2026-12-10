@@ -195,7 +195,6 @@ export interface PcModuleOptions {
   readonly onStatusError?: (error: unknown) => void;
   readonly pcActPlanner?: PcActPlanner;
   readonly pcActVisionModel?: PcActVisionModel;
-  readonly recipes?: PcActOptions['recipes'];
   readonly onPcActStep?: PcActOptions['onStep'];
   readonly runRequested?: <T>(
     summary: string,
@@ -641,7 +640,6 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             planner: options.pcActPlanner!,
             ...(options.pcActVisionModel ? { visionModel: options.pcActVisionModel } : {}),
             visionDeployment: settings.roles.vision.model,
-            ...(options.recipes ? { recipes: options.recipes } : {}),
             ...(options.runRequested ? { runRequested: options.runRequested } : {}),
             ...(options.onPcActStep ? { onStep: options.onPcActStep } : {}),
           });

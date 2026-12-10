@@ -180,7 +180,6 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'system', en: 'why did you fail yesterday', da: 'hvorfor fejlede du i går', tools: ['read_backend_logs'] },
   { intent: 'system', en: 'why did that request fail', da: 'hvorfor fejlede den anmodning', tools: ['read_backend_logs'] },
   { intent: 'workspace', en: 'tidy up my windows', da: 'ryd op i mine vinduer', tools: ['workspace_command'] },
-  { intent: 'workspace', en: 'delete my routine', da: 'slet min rutine', tools: ['task_routines', 'task_recipes'] },
   { intent: 'workspace', en: 'what do I have pinned', da: 'hvad har jeg fastgjort', tools: ['pins_list'] },
   { intent: 'workspace', en: 'bring back my pinned spending window', da: 'gendan det fastgjorte vindue', tools: ['pin_restore'] },
   { intent: 'workspace', en: 'pin that report', da: 'fastgør rapporten', tools: ['workspaces_manage', 'folio_manage'] },
@@ -265,7 +264,6 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'tasks', en: 'put this with my loose ends', da: 'læg det her i mine løse ender', tools: ['vault_task_create'] },
   { intent: 'proactive', en: 'that finding was not useful', da: 'den observation var ikke nyttig', tools: ['proactive_item_feedback', 'proactive_recent_items', 'proactive_preferences'] },
   { intent: 'proactive', en: 'Find the company on X and follow their product launches', da: 'Find virksomheden på X og følg deres produktlanceringer', tools: ['proactive_x_watch'] },
-  { intent: 'workspace', en: 'rename the browser routine', da: 'omdøb browserrutinen', tools: ['task_routines', 'task_recipes'] },
 ];
 
 /**

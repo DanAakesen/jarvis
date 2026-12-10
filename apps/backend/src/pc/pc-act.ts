@@ -2,7 +2,6 @@ import { refuseGmailComputerAccess } from '../core/gmail-access-policy.js';
 import type { FastifyRequest } from 'fastify';
 import { defaultSettings } from '../core/settings.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
-import { createRecipeSession, type RecipeRuntime, type RecipeSession } from '../core/task-recipes.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -143,7 +142,6 @@ export interface PcActOptions {
   readonly visionModel?: PcActVisionModel;
   readonly visionDeployment?: string;
   readonly confirmOverwrites?: boolean;
-  readonly recipes?: RecipeRuntime;
   readonly runRequested?: <T>(
     summary: string,
     action: () => Promise<T>,
@@ -653,13 +651,9 @@ export async function runPcAct(
   checkPcActGoal(input, request);
   const runRequested: NonNullable<PcActOptions['runRequested']> = options.runRequested ??
     (async (_summary, action, actionSignal) => { actionSignal.throwIfAborted(); return action(); });
-  const runStartedAt = performance.now();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(maxRunMs)]);
   const goal = input.goal.trim();
   const previousActions: string[] = [];
-  let recipe: RecipeSession | undefined;
-  let recipeKey: string | undefined;
-  let recipeDrifted = false;
   for (let step = 1; step <= maxSteps; step += 1) {
     if (deadline.aborted) break;
     let operation: PcActOperation = 'blocked';
@@ -710,32 +704,8 @@ export async function runPcAct(
           visual: { width: capture.width, height: capture.height },
         };
       }
-      if (recipeKey === undefined) {
-        recipeKey = snapshot.application;
-        recipe = await withAbort(createRecipeSession(
-          options.recipes, 'pc', recipeKey, goal, request, deadline,
-        ), deadline);
-      } else if (recipeKey !== snapshot.application) {
-        recipeDrifted = true;
-      }
-      if (snapshot.visual) recipeDrifted = true;
-      const proposal = snapshot.visual ? undefined : await withAbort(
-        recipe!.propose(snapshot.application, snapshot.elements, deadline, { previousActions }), deadline,
-      );
       const jevStartedAt = performance.now();
-      let result: PcActDecision | JevFailure | null | typeof proposal = proposal;
-      if (!proposal) {
-        try {
-          result = await options.planner.decide({ goal, step, previousActions, snapshot }, deadline);
-        } finally {
-          if (options.recipes) {
-            request.log.info({
-              phase: 'recipe_plan',
-              durationMs: Math.min(600_000, Math.max(0, performance.now() - jevStartedAt)),
-            }, 'chat.latency');
-          }
-        }
-      }
+      const result = await options.planner.decide({ goal, step, previousActions, snapshot }, deadline);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
         throw new ToolRefusal('The decision provider could not return a valid PC decision. Please try again.');
@@ -753,17 +723,7 @@ export async function runPcAct(
         throw new ToolRefusal('The decision provider declined the PC action because it is unsafe or unclear.');
       }
       if (operation === 'done') {
-        if (!recipeDrifted) {
-          recipe!.record('done');
-          await withAbort(recipe!.complete(deadline), deadline);
-        }
         logStep(options.onStep, step, operation, 'completed');
-        if (options.recipes) {
-          request.log.info({
-            phase: 'recipe_run',
-            durationMs: Math.min(600_000, Math.max(0, performance.now() - runStartedAt)),
-          }, 'chat.latency');
-        }
         return {
           status: 'completed',
           steps: step,
@@ -772,7 +732,6 @@ export async function runPcAct(
       }
       if (operation === 'wait') {
         await wait(250, deadline);
-        if (!recipeDrifted) recipe!.record(operation);
         logStep(options.onStep, step, operation, 'completed');
         previousActions.push('waited briefly for the application');
         continue;
@@ -879,12 +838,6 @@ export async function runPcAct(
         await runRequested(error.summary, () => action(true), deadline);
       }
 
-      if (!recipeDrifted) {
-        recipe!.record(operation, target, {
-          ...(decision.text === undefined ? {} : { text: decision.text }),
-          ...(decision.keys === undefined ? {} : { keys: decision.keys }),
-        });
-      }
       logStep(options.onStep, step, operation, 'completed');
       previousActions.push(operation === 'type' || operation === 'type_focused'
         ? 'entered the user-provided text'
