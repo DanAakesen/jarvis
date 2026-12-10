@@ -169,7 +169,7 @@ private final class JarvisGateModel: ObservableObject {
     private var openingCap: Task<Void, Never>?
 
     private static var isNavigationFixture: Bool {
-#if targetEnvironment(simulator)
+#if DEBUG && targetEnvironment(simulator)
         ProcessInfo.processInfo.arguments.contains("--ui-test-navigation")
 #else
         false
@@ -177,7 +177,7 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private static var launchesFixture: Bool {
-#if targetEnvironment(simulator)
+#if DEBUG && targetEnvironment(simulator)
         ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--screenshot-") || $0.hasPrefix("--ui-test") }
 #else
         false
@@ -318,6 +318,8 @@ private final class JarvisGateModel: ObservableObject {
             if presentation != .loading { return }
         }
 #endif
+#if DEBUG && targetEnvironment(simulator)
+        // Debug simulator fixtures only: these skip the lock, so no Release or device build may read them.
         if ProcessInfo.processInfo.arguments.contains("--screenshot-chat-fixture") ||
             ProcessInfo.processInfo.arguments.contains("--screenshot-health-fixture") ||
             ProcessInfo.processInfo.arguments.contains("--screenshot-settings-fixture") ||
@@ -331,6 +333,7 @@ private final class JarvisGateModel: ObservableObject {
             isPrivacyCoverVisible = false
             return
         }
+#endif
         guard let tokenStore else {
             JarvisWidgetSnapshotPublisher.shared.invalidate()
             presentation = .signIn(.failed)
@@ -634,7 +637,7 @@ private final class JarvisGateModel: ObservableObject {
         let allowed = await coordinator.requestAuthorizationIfNeeded()
         isAskingForNotifications = false
         firstRunStep = nil
-        guard allowed else { return }
+        guard allowed, presentation == .unlocked else { return }
         await coordinator.registerForRemoteNotificationsIfAuthorized()
         await coordinator.refresh(language: .current)
     }
@@ -646,6 +649,15 @@ private final class JarvisGateModel: ObservableObject {
 }
 
 struct JarvisGateRootView: View {
+    /// The lock-screen preview replaces the app: Debug simulator captures only.
+    private static var showsLockScreenTaskFixture: Bool {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments.contains("--screenshot-lockscreen-task-fixture")
+#else
+        false
+#endif
+    }
+
     /// Plain page colour over the first frames; see the overlay in `body`.
     @ViewBuilder
     private var openingColourCover: some View {
@@ -676,7 +688,7 @@ struct JarvisGateRootView: View {
     var body: some View {
         ZStack {
             Group {
-                if ProcessInfo.processInfo.arguments.contains("--screenshot-lockscreen-task-fixture") {
+                if Self.showsLockScreenTaskFixture {
                     JarvisLockScreenTasksPreview(
                         language: .default
                     )
