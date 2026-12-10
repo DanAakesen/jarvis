@@ -3,7 +3,7 @@ import JarvisCore
 import SwiftUI
 
 /// Chart sizes the Health cards draw with. Spacing, radius and text always come from the theme.
-enum JarvisHealthMetrics {
+enum JarvisHealthLayout {
     static let weekBarHeight: CGFloat = 96
     static let weekBarGap: CGFloat = 6
     static let miniBarHeight: CGFloat = 26

@@ -56,7 +56,7 @@ struct JarvisHealthBodyTab: View {
                 }
                 JarvisTimeSeries(
                     points: series.readings.map { JarvisChartPoint(id: $0.id, date: $0.date, value: $0.value) },
-                    unit: latest.unit, height: JarvisHealthMetrics.bodyChartHeight
+                    unit: latest.unit, height: JarvisHealthLayout.bodyChartHeight
                 )
                 Text("Latest reading \(format.day(latest.day))").jarvisType(.caption).foregroundStyle(palette.inkFaint)
             } else if isLoading {
@@ -200,11 +200,11 @@ struct JarvisHealthTrainingTab: View {
             } else {
                 VStack(spacing: 0) {
                     JarvisHealthTableRow {
-                        Text("Week of").frame(minWidth: JarvisHealthMetrics.rowLabelWidth, alignment: .leading)
+                        Text("Week of").frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
                         Spacer(minLength: 0)
-                        Text("Gym").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
-                        Text("Runs").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
-                        Text("Min").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                        Text("Gym").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                        Text("Runs").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                        Text("Min").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                     }
                     .jarvisType(.caption).foregroundStyle(palette.inkFaint)
                     JarvisDivider()
@@ -217,11 +217,11 @@ struct JarvisHealthTrainingTab: View {
                                     JarvisStatusMark(kind: .positive, title: "On target")
                                 }
                             }
-                            .frame(minWidth: JarvisHealthMetrics.rowLabelWidth, alignment: .leading)
+                            .frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
                             Spacer(minLength: 0)
-                            Text("\(week.gym)").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
-                            Text("\(week.runs)").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
-                            Text(format.number(week.minutes)).frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                            Text("\(week.gym)").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                            Text("\(week.runs)").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                            Text(format.number(week.minutes)).frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                         }
                         .jarvisType(.numSM).foregroundStyle(palette.ink)
                         .accessibilityElement(children: .combine)
@@ -288,9 +288,9 @@ struct JarvisHealthTrainingTab: View {
                 VStack(spacing: 0) {
                     JarvisHealthTableRow {
                         Spacer(minLength: 0)
-                        Text("Min").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
-                        Text("Avg bpm").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
-                        Text("Kcal").frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                        Text("Min").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                        Text("Avg bpm").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
+                        Text("Kcal").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                     }
                     .jarvisType(.caption).foregroundStyle(palette.inkFaint)
                     JarvisDivider()
@@ -325,11 +325,11 @@ struct JarvisHealthTrainingTab: View {
                     }
                     Spacer(minLength: 0)
                     Text(session.minutes.map { format.number($0) } ?? "–")
-                        .frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                        .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                     Text(session.averageHeartRate.map { format.number($0) } ?? "–")
-                        .frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                        .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                     Text(session.kcal.map { format.number($0) } ?? "–")
-                        .frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                        .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                 }
                 .jarvisType(.numSM).foregroundStyle(palette.ink)
             }

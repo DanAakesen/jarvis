@@ -55,7 +55,7 @@ struct JarvisHealthStepsTab: View {
                 ])
             } else {
                 JarvisHealthNote(text: "No daily step target is set, so there is nothing to catch up on. Set one in Settings.")
-                JarvisBarChart(points: weekPoints, height: JarvisHealthMetrics.weekBarHeight)
+                JarvisBarChart(points: weekPoints, height: JarvisHealthLayout.weekBarHeight)
             }
         }
     }
@@ -83,15 +83,15 @@ struct JarvisHealthStepsTab: View {
                         JarvisHealthTableRow {
                             Text("Week of \(format.day(week.weekStart))")
                                 .jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                                .frame(minWidth: JarvisHealthMetrics.rowLabelWidth, alignment: .leading)
+                                .frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
                             Spacer(minLength: 0)
                             JarvisWeekMiniBars(days: week.days, scale: scale, isReached: week.reached)
                             Text(format.number(week.total)).jarvisType(.numSM).foregroundStyle(palette.ink)
-                                .frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                                .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                             Text(format.signed(week.difference))
                                 .jarvisType(.numSM)
                                 .foregroundStyle(week.reached ? palette.positive : palette.inkMuted)
-                                .frame(minWidth: JarvisHealthMetrics.numberColumnWidth, alignment: .trailing)
+                                .frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                         }
                         .accessibilityElement(children: .combine)
                         JarvisDivider()
