@@ -1,56 +1,66 @@
 import JarvisCore
 import SwiftUI
 
-/// Active live voice: one orb, one real state, the latest transcript text and Mute and End. It replaces the
-/// Message composer while a session is live, so there is a single place to stop the microphone.
+/// Active live voice: the orb, one real state word, Mute and End. While Jarvis speaks the orb shrinks, the reply
+/// takes the screen and Mute and End become small pills. It replaces the composer while a session is live, so there
+/// is a single place to stop the microphone.
 struct WatchVoiceView: View {
     @EnvironmentObject private var model: WatchModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var recovery: String? {
         model.voiceRecoveryStatus ?? (model.voiceState == "Reconnecting" ? "Network connection lost. Reconnecting…" : nil)
     }
+    private var activity: JarvisOrbActivity {
+        JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: model.muted)
+    }
     private var label: String {
         recovery ?? (model.muted ? "Muted" : (model.voiceState.isEmpty ? "Connecting" : model.voiceState))
     }
-    private var transcript: String? {
+    private var isSpeaking: Bool { activity == .speaking }
+    private var reply: String? {
         guard let text = model.messages.last?.text, !text.isEmpty else { return nil }
         return text
     }
+    private var muteTitle: String { model.muted ? "Unmute" : "Mute" }
+    private var muteIcon: JarvisIconName { model.muted ? .micSlashFill : .micFill }
 
     var body: some View {
-        JarvisThemeVStack(spacing: .xSmall) {
-            WatchOrb(activity: JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: model.muted), isAnimated: !reduceMotion)
-                .frame(width: 44, height: 44)
-            Text(label).font(.system(.footnote, design: .rounded, weight: .semibold)).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
+        VStack(spacing: WatchDesignMetrics.gap) {
+            WatchFilamentOrb(activity: activity,
+                             size: isSpeaking ? WatchDesignMetrics.voiceOrbSpeaking : WatchDesignMetrics.voiceOrb)
+            Text(label)
+                .watchType(.state)
+                .foregroundStyle(WatchColor.accentInk)
                 .multilineTextAlignment(.center)
                 .accessibilityLabel("Voice")
                 .accessibilityValue(model.muted ? "Muted, \(recovery ?? model.voiceState)" : label)
-            ScrollView {
-                if let transcript {
-                    Text(transcript).font(.body).frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityLabel(transcript)
+            if isSpeaking {
+                ScrollView {
+                    if let reply {
+                        Text(reply)
+                            .watchType(.reply)
+                            .foregroundStyle(WatchColor.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-            }.defaultScrollAnchor(.top).frame(maxHeight: .infinity)
-            ViewThatFits(in: .horizontal) {
-                controls
-                controls.dynamicTypeSize(...DynamicTypeSize.large)
+                .defaultScrollAnchor(.top)
+                .frame(maxHeight: .infinity)
+                HStack(spacing: WatchDesignMetrics.gap) {
+                    WatchPill(title: muteTitle, icon: muteIcon, isSmall: true) { Task { await model.setMuted() } }
+                    WatchPill(title: "End", icon: .xmark, kind: .stop, isSmall: true) { Task { await model.endVoice() } }
+                }
+            } else {
+                Spacer(minLength: 0)
+                HStack(spacing: WatchDesignMetrics.voiceGap) {
+                    WatchRoundButton(icon: muteIcon, label: muteTitle) { Task { await model.setMuted() } }
+                    WatchRoundButton(icon: .xmark, label: "End", kind: .stop) { Task { await model.endVoice() } }
+                }
             }
         }
-        .jarvisPadding(.horizontal, .compact).jarvisPadding(.bottom, .xxSmall)
-        // The controls sit at the bottom edge and the transcript takes the space between, as in the approved view.
+        .padding(.horizontal, WatchDesignMetrics.pagePadding)
+        .watchMotion(.base, value: isSpeaking)
+        // The controls sit at the bottom edge, as in the approved view.
         .ignoresSafeArea(.container, edges: .bottom)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var controls: some View {
-        JarvisThemeHStack(spacing: .compact) {
-            WatchLabelledButton(title: model.muted ? "Unmute" : "Mute", systemName: model.muted ? "mic.slash.fill" : "mic.fill") {
-                Task { await model.setMuted() }
-            }
-            WatchLabelledButton(title: "End", systemName: "phone.down.fill", tint: JarvisStatusRole.destructive.color) {
-                Task { await model.endVoice() }
-            }
-        }
     }
 }
