@@ -1013,9 +1013,9 @@ struct JarvisReply: View {
 
 // MARK: - Composer
 
-/// The composer dock (`.jv-dock`): a plus menu, the 15 pt field and one trailing button that is Voice while the
-/// field is empty and Send once there is text (Stop while Jarvis works). The composer light runs along the bottom
-/// edge. Chat's full composer (attachments, dictation) builds on the same pieces in JarvisComposerBar.
+/// The composer dock (`.jv-dock`): a plus menu, the 15 pt field and one trailing ring button that is Voice while the
+/// field is empty, Send once there is text and Stop while Jarvis works. Two lights run on its edge
+/// (`JarvisComposerLights`). Home and Chat use the full composer, `JarvisComposerBar`, built on the same pieces.
 struct JarvisComposer<MenuContent: View>: View {
     let placeholder: String
     @Binding var text: String
@@ -1026,7 +1026,10 @@ struct JarvisComposer<MenuContent: View>: View {
     var onStop: (() -> Void)?
     let menu: MenuContent
     @FocusState private var isFocused: Bool
+    @State private var lights = JarvisComposerLightsDriver()
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(placeholder: String, text: Binding<String>, isBusy: Bool = false, isAnimated: Bool = true,
          onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil,
@@ -1045,6 +1048,8 @@ struct JarvisComposer<MenuContent: View>: View {
 
     var body: some View {
         let palette = design.palette
+        let state: JarvisRimState = isBusy ? .thinking : hasText ? .typing : .idle
+        let lightsStill = reduceMotion || !isAnimated || theme.motion.scale <= 0
         HStack(spacing: 4) {
             if MenuContent.self != EmptyView.self {
                 JarvisComposerMenuButton(title: "Add", systemImage: "plus", identifier: "composer.plus") { menu }
@@ -1061,18 +1066,26 @@ struct JarvisComposer<MenuContent: View>: View {
             trailing
         }
         .padding(6)
-        .jarvisComposerGlassSurface(isFocused: isFocused)
-        .jarvisRim(state: isBusy ? .thinking : isFocused || hasText ? .typing : .idle, isAnimated: isAnimated)
+        .jarvisComposerGlassSurface(isFocused: isFocused && lightsStill)
+        .overlay {
+            JarvisComposerLights(mode: state.lightsMode(isFocused: isFocused), isAnimated: isAnimated, driver: lights)
+        }
+        .environment(\.jarvisComposerFocused, isFocused)
+        .environment(\.jarvisComposerSends, lights.sends)
+        .environment(\.jarvisComposerAnimated, isAnimated)
+        .onChange(of: isBusy) { wasBusy, busy in
+            if busy && !wasBusy { lights.sent() }
+        }
     }
 
     @ViewBuilder private var trailing: some View {
         if isBusy, !hasText, let onStop {
-            JarvisComposerIconButton(title: "Stop", systemImage: "stop.fill", identifier: "composer.stop", action: onStop)
+            JarvisComposerTrailingButton(slot: .stop, title: "Stop", identifier: "composer.stop", action: onStop)
         } else if !hasText, let onVoice {
-            JarvisComposerIconButton(title: "Voice", systemImage: "waveform", identifier: "composer.voice", action: onVoice)
+            JarvisComposerTrailingButton(slot: .voice, title: "Voice", identifier: "composer.voice", action: onVoice)
         } else {
-            JarvisComposerIconButton(title: "Send", systemImage: "arrow.up", identifier: "composer.send",
-                                     isDisabled: !hasText, isPrimary: true, action: onSend)
+            JarvisComposerTrailingButton(slot: .send, title: "Send", identifier: "composer.send",
+                                         isDisabled: !hasText, action: onSend)
         }
     }
 }
@@ -1082,6 +1095,118 @@ extension JarvisComposer where MenuContent == EmptyView {
          onSend: @escaping () -> Void, onVoice: (() -> Void)? = nil, onStop: (() -> Void)? = nil) {
         self.init(placeholder: placeholder, text: text, isBusy: isBusy, isAnimated: isAnimated, onSend: onSend,
                   onVoice: onVoice, onStop: onStop, menu: { EmptyView() })
+    }
+}
+
+// MARK: - Looping status icons
+
+/// The icon of something in progress (`.jv-live`). Each loops in a way that says what is going on, instead of one
+/// icon fading in and out: Replying or Speaking is a five-bar level meter, Thinking a dot with two dots orbiting it,
+/// Listening rings going out from a dot, Connecting an arc that grows and shrinks as it turns. Tool calls keep their
+/// moving wrench. Durations follow Appearance > Motion; with Reduce Motion, motion 0, off screen or in the background
+/// each rests as a plain icon and no frame loop runs.
+struct JarvisLiveIcon: View {
+    enum Kind: Equatable {
+        case wave, think, listen, connect
+
+        /// The icon for a voice state, or nil where a plain dot says it better (muted, stopped, ended).
+        static func voice(_ state: VoiceSessionState, isAudioReady: Bool, isMuted: Bool) -> Kind? {
+            switch state {
+            case .idle, .connecting, .reconnecting: .connect
+            case .listening: isMuted ? nil : isAudioReady ? .listen : .connect
+            case .thinking: .think
+            case .speaking: .wave
+            case .failed, .ended: nil
+            }
+        }
+    }
+
+    let kind: Kind
+    var size: CGFloat = 16
+    var isAnimated = true
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isVisible = false
+
+    /// The level meter's bars: x, full height, seconds of one loop, delay. The paces differ, so it never repeats exactly.
+    private static let bars: [(x: Double, height: Double, period: Double, delay: Double)] = [
+        (1.2, 7, 1.15, -0.3), (4.1, 12, 0.95, -0.9), (7.2, 9, 1.3, -0.1), (10.3, 12, 1.05, -0.6), (13.2, 7, 1.2, -1.1),
+    ]
+
+    var body: some View {
+        let moves = isAnimated && !reduceMotion && theme.motion.scale > 0 && isVisible && scenePhase == .active
+        let color = design.palette.accent
+        let scale = max(0.05, theme.motion.scale)
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moves)) { timeline in
+            let time: Double? = moves ? timeline.date.timeIntervalSinceReferenceDate / scale : nil
+            Canvas { context, canvas in
+                context.scaleBy(x: canvas.width / 16, y: canvas.height / 16)
+                Self.draw(kind, at: time, color: color, in: &context)
+            }
+        }
+        .frame(width: size, height: size)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .accessibilityHidden(true)
+    }
+
+    private static func phase(_ time: Double, _ period: Double) -> Double {
+        let x = time.truncatingRemainder(dividingBy: period) / period
+        return x < 0 ? x + 1 : x
+    }
+
+    private static func dot(_ x: Double, _ y: Double, _ r: Double) -> Path {
+        Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+    }
+
+    /// One frame on a 16 × 16 grid; `time` nil draws the resting icon.
+    private static func draw(_ kind: Kind, at time: Double?, color: Color, in context: inout GraphicsContext) {
+        let fill = GraphicsContext.Shading.color(color)
+        switch kind {
+        case .wave:
+            for bar in bars {
+                let level = time.map { JarvisCurve.keyframes(phase($0 - bar.delay, bar.period),
+                                                             [(0, 0.38), (0.28, 1), (0.52, 0.55), (0.76, 0.9), (1, 0.38)]) } ?? 1
+                let height = bar.height * level
+                context.fill(Path(roundedRect: CGRect(x: bar.x, y: 8 - height / 2, width: 1.6, height: height),
+                                  cornerRadius: 0.8), with: fill)
+            }
+        case .think:
+            let core = time.map { JarvisCurve.keyframes(phase($0, 1.6), [(0, 1), (0.5, 0.6), (1, 1)]) } ?? 1
+            context.fill(dot(8, 8, 1.7 * core), with: fill)
+            let near = time.map { 2 * Double.pi * JarvisCurve.cubicBezier(phase($0, 1.6), 0.6, 0.1, 0.4, 0.9) } ?? 0
+            let far = time.map { -2 * Double.pi * phase($0, 2.6) } ?? 0
+            context.fill(dot(8 + 4.6 * sin(near), 8 - 4.6 * cos(near), 1.25), with: fill)
+            var faint = context
+            faint.opacity = 0.7
+            faint.fill(dot(8 - 6.3 * sin(far), 8 + 6.3 * cos(far), 0.95), with: fill)
+        case .listen:
+            context.fill(dot(8, 8, 1.7), with: fill)
+            var rings: [(scale: Double, opacity: Double)] = [(scale: 1, opacity: 0.45)]
+            if let time {
+                rings = [0, 0.9].map { offset -> (scale: Double, opacity: Double) in
+                    let p = JarvisCurve.cubicBezier(phase(time + offset, 1.8), 0, 0, 0.58, 1)
+                    return (scale: 0.28 + 0.72 * p, opacity: 0.95 * (1 - p))
+                }
+            }
+            for ring in rings {
+                var layer = context
+                layer.opacity = ring.opacity
+                layer.stroke(dot(8, 8, 6.5 * ring.scale), with: fill, lineWidth: 1.3 * ring.scale)
+            }
+        case .connect:
+            var track = context
+            track.opacity = 0.22
+            track.stroke(dot(8, 8, 5.6), with: fill, lineWidth: 1.6)
+            let turn = time.map { 2 * Double.pi * phase($0, 1.1) } ?? 0
+            let length = time.map { JarvisCurve.keyframes(phase($0, 1.7), [(0, 8), (0.5, 62), (1, 8)]) } ?? 22
+            var arc = Path()
+            arc.addArc(center: CGPoint(x: 8, y: 8), radius: 5.6, startAngle: .radians(turn),
+                       endAngle: .radians(turn + 2 * Double.pi * length / 100), clockwise: false)
+            context.stroke(arc, with: fill, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+        }
     }
 }
 

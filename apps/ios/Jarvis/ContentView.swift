@@ -317,16 +317,29 @@ struct ContentView: View {
                 .background { JarvisScreenBackground() }
                 .accessibilityElement(children: .contain)
                 .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented)
+                .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
+                    || workspaceSheet.wrappedValue != nil)
 
-                if navigation.currentDestination != .chat && voiceModel.isMinimized {
+                // Home and Chat show the minimised call in their composer's place; other pages above the navigation.
+                if ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized {
                     VoiceMiniBar(model: voiceModel) {
                         voiceModel.restore()
                         navigate(to: .voice)
                     }
+                    .jarvisPadding(.horizontal, .large)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
                         + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
                     .accessibilityHidden(navigation.isSidebarOpen)
+                }
+                // A call that stopped while minimised leaves its notice in the bar's place.
+                if ![.chat, .today, .voice].contains(navigation.currentDestination) && voiceModel.stoppedWhileMinimized {
+                    VoiceStoppedNotice(model: voiceModel, announces: true) { navigate(to: .voice) }
+                        .jarvisPadding(.horizontal, .large)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset
+                            + (showsNavigation ? JarvisShellMetrics.navHeight : 0))
+                        .accessibilityHidden(navigation.isSidebarOpen)
                 }
 
                 if shell.isSearchPresented {
@@ -456,6 +469,11 @@ struct ContentView: View {
                     navigate(to: .chat)
                 },
                 onVoice: { navigate(to: .voice) },
+                voiceModel: voiceModel,
+                onRestoreVoice: {
+                    voiceModel.restore()
+                    navigate(to: .voice)
+                },
                 onCalendar: { navigate(to: .calendar) },
                 onSyncAppleHealth: refreshAppleHealth
             )
@@ -721,7 +739,9 @@ struct ContentView: View {
             state.navigate(to: .health)
         }
 #if targetEnvironment(simulator)
-        if arguments.contains("--screenshot-voice-fixture") { state.navigate(to: .voice) }
+        if arguments.contains("--screenshot-voice-fixture"), !arguments.contains("--screenshot-voice-minimized") {
+            state.navigate(to: .voice)
+        }
         if navigationFixture, arguments.contains("--ui-test-workspaces") { state.navigate(to: .workspaces) }
 #endif
         return state

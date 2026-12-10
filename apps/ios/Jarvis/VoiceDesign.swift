@@ -10,6 +10,7 @@ enum VoiceDesign {
     // State line
     static let stateHeight: CGFloat = 20
     static let stateDot: CGFloat = 6
+    static let stateLiveIcon: CGFloat = 14
     static let stateGap: CGFloat = 7
     static let stateFontSize: CGFloat = 12.5
     static let stateDividerHeight: CGFloat = 12
@@ -55,6 +56,39 @@ enum VoiceDesign {
     static let endPaddingTrailing: CGFloat = 18
     static let endFontSize: CGFloat = 14
     static let endGap: CGFloat = 7
+
+    // Minimised call bar (`.jv-pq-vbar`): it takes the composer's place on Home and Chat
+    /// The bar's least height; larger text makes it taller instead of clipping it.
+    static let miniHeight: CGFloat = 50
+    static let miniPaddingVertical: CGFloat = 3
+    /// Mute and End draw 36 pt but answer touches in a 44 pt cell; their cells overlap the gap between them.
+    static let miniHitTarget: CGFloat = 44
+    static let miniControlGap: CGFloat = 0
+    /// The cells reach 4 pt past the drawn buttons on each side, so the bar keeps its drawn spacing.
+    static let miniHitOverhang: CGFloat = (miniButton - miniHitTarget) / 2
+    static let miniCameraGap: CGFloat = 4
+    static let miniCameraIcon: CGFloat = 12
+    static let miniNoteGap: CGFloat = 7
+    static let miniNoteDivider: CGFloat = 11
+    static let miniRadius: CGFloat = 16
+    static let miniPaddingLeading: CGFloat = 8
+    static let miniPaddingTrailing: CGFloat = 7
+    static let miniGap: CGFloat = 8
+    static let miniButton: CGFloat = 36
+    static let miniMarkIcon: CGFloat = 20
+    static let miniButtonIcon: CGFloat = 17
+    static let miniStateSize: CGFloat = 13.5
+    static let miniStateGap: CGFloat = 6
+    static let miniLiveIcon: CGFloat = 12
+    static let miniTimeSize: CGFloat = 12
+    static let miniCaptionSize: CGFloat = 11.5
+    static let miniEndLeading: CGFloat = 9
+    static let miniEndTrailing: CGFloat = 12
+    static let miniEndGap: CGFloat = 5
+    static let miniEndFontSize: CGFloat = 13
+    static let miniRing = 0.45
+    static let miniShadowRadius: CGFloat = 14
+    static let miniShadowY: CGFloat = 12
 
     // Plus sheet
     static let sheetSideInset: CGFloat = 8

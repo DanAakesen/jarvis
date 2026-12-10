@@ -96,6 +96,12 @@ public struct JarvisDesignPalette: Equatable, Sendable {
     public var caution: Color { color(\.caution) }
     public var critical: Color { color(\.critical) }
     public var focus: Color { color(\.focus) }
+    /// Where the composer's two lights overlap: a pale tint of the accent, never a blend of the two accents
+    /// (ink mixed 34% into the accent in dark, 26% in light).
+    public var composerMix: Color {
+        JarvisDesignPalette.adaptive(dark: dark.accent.mixed(with: dark.ink, amount: 0.34),
+                                     light: light.accent.mixed(with: light.ink, amount: 0.26))
+    }
     public var scrim: Color { color(\.scrim) }
 
     /// Chart series in the design's order: data-1, 2, 3, 5, 4, 6.
