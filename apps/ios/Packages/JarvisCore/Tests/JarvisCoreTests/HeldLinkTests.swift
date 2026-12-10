@@ -79,4 +79,19 @@ final class HeldLinkTests: XCTestCase {
         _ = held.receive(health, access: .authenticating, now: now)
         XCTAssertEqual(held.accessChanged(.open, now: now), .open(health))
     }
+
+    // A Watch complication tap lands before the Watch knows whether the iPhone is signed in.
+    func testWatchLinkWaitsForTheSignInCheckAndNeverActsSignedOut() {
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: true, isResolving: true), .signedOut)
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: false, isResolving: true), .authenticating)
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: false, isResolving: false), .open)
+
+        var held = JarvisHeldLink<WatchAppLink>()
+        XCTAssertEqual(held.receive(.dictate, access: WatchLinkGate.access(isSignedOut: false, isResolving: true), now: now), .held)
+        XCTAssertEqual(held.accessChanged(WatchLinkGate.access(isSignedOut: true, isResolving: false), now: now), .dropped(.dictate))
+
+        XCTAssertEqual(held.receive(.logLift, access: WatchLinkGate.access(isSignedOut: true, isResolving: false), now: now), .dropped(.logLift))
+        XCTAssertFalse(WatchLinkGate.needsGate(.endVoice))
+        XCTAssertTrue(WatchLinkGate.needsGate(.voice))
+    }
 }

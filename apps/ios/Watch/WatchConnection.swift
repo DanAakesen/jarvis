@@ -11,6 +11,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchConnection")
     @Published private(set) var reachable = false
     @Published private(set) var connecting = true
+    /// The iPhone has answered, or failed to answer, the dashboard read since this launch, so a signed-out iPhone
+    /// would show as the signed-out state by now. A widget link waits for this before it opens.
+    @Published private(set) var sessionChecked = false
     @Published private(set) var themeProfile = JarvisSharedThemeProfile.load()
     @Published private(set) var snapshot: WatchHealthSnapshot?
     @Published private(set) var dashboard: WatchDashboardSnapshot?
@@ -33,7 +36,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         super.init()
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
-            reachable = true
+            reachable = true; connecting = false; sessionChecked = true
             var sample = WatchHealthSnapshot()
             sample.steps = 6420; sample.stepGoal = 8000
             sample.hourlySteps = [0, 0, 0, 0, 0, 100, 500, 600, 300, 100, 200, 400, 700, 500, 400, 300, 600, 700, 420, 600]
@@ -202,7 +205,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     func refreshDashboard() async {
         guard !dashboardRefreshing else { return }
         dashboardRefreshing = true
-        defer { dashboardRefreshing = false }
+        defer { dashboardRefreshing = false; sessionChecked = true }
         let epoch = cacheGeneration
         do {
             var value: WatchDashboardSnapshot = try await load(.dashboard)

@@ -57,4 +57,26 @@ final class WatchHomeSummaryTests: XCTestCase {
         XCTAssertEqual(WatchHomeSummary.trainingMinutes(rows, now: now, calendar: calendar), 50)
         XCTAssertNil(WatchHomeSummary.trainingMinutes([rows[1], rows[2]], now: now, calendar: calendar))
     }
+
+    func testUpNextTimelineRaisesTheCardBeforeTheEventAndMovesOnAtItsEnd() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func event(_ id: String, start: TimeInterval, length: TimeInterval, allDay: Bool? = nil) -> JarvisTodayCalendarEntry {
+            .init(id: id, title: id, start: now.addingTimeInterval(start), end: now.addingTimeInterval(start + length), allDay: allDay)
+        }
+        let agenda = [event("holiday", start: 0, length: 86_400, allDay: true), event("past", start: -7200, length: 1800),
+                      event("first", start: 7200, length: 1800), event("second", start: 12_000, length: 600)]
+
+        let steps = WatchUpNext.steps(agenda, now: now)
+        XCTAssertEqual(steps.map { $0.date.timeIntervalSince(now) }, [0, 3600, 7200, 8400, 9000, 12_000, 12_600])
+        XCTAssertEqual(steps.map { $0.event?.id }, ["first", "first", "first", "first", "second", "second", nil])
+        XCTAssertEqual(steps.map(\.relevanceScore), [5, 60, 100, 100, 60, 100, 0])
+        XCTAssertEqual(steps[1].relevanceDuration, 3600)
+        XCTAssertEqual(steps[2].relevanceDuration, 1800)
+        XCTAssertTrue(WatchUpNext.steps(nil, now: now).allSatisfy { $0.event == nil })
+        XCTAssertEqual(WatchUpNext.steps(nil, now: now).count, 1)
+
+        XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("soon", start: 600, length: 1800)), 0.25, accuracy: 0.0001)
+        XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("far", start: 6000, length: 600)), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("running", start: -60, length: 600)), 0)
+    }
 }

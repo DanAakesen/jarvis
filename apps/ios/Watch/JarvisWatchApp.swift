@@ -31,6 +31,7 @@ struct WatchRoot: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [WatchRoute] = []
     @State private var pendingDictation = false
+    @State private var heldLink = JarvisHeldLink<WatchAppLink>()
     init() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
@@ -128,25 +129,21 @@ struct WatchRoot: View {
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "jarvis-watch" else { return }
             guard let link = WatchAppLink(url: url) else { path = [.menu]; return }
-            switch link {
-            case .dictate: path = [.chat]; pendingDictation = true
-            case .voice: path = [.chat]; Task { await model.startVoice() }
-            case .tasks: path = [.tasks]
-            case .health: path = [.health]
-            case .agenda: path = [.agenda]
-            case .bodyFat: path = [.bodyFat]
-            case .notes: path = [.notes]
-            case .home: path = [.home]
-            case .nutrition: path = [.nutrition]
-            case .dashboard: path = []
-            case .logLift: path = [.logLift]
-            case .chat: path = [.chat]
-            case .menu: path = [.menu]
-            case .endVoice: Task { await model.endVoice() }
-            }
             #if DEBUG
             WatchPreview.openedURL(url)
             #endif
+            guard WatchLinkGate.needsGate(link) else { open(link); return }
+            applyHeld(heldLink.receive(link, access: linkAccess, now: Date()))
+            if heldLink.link != nil {
+                Task {
+                    try? await Task.sleep(for: .seconds(JarvisHeldLink<WatchAppLink>.lifetime + 1))
+                    applyHeld(heldLink.expire(now: Date()))
+                }
+            }
+        }
+        .onChange(of: linkAccess) { _, access in applyHeld(heldLink.accessChanged(access, now: Date())) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { applyHeld(heldLink.movedToBackground()) }
         }
         .onAppear { openPendingReplyNotification() }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
@@ -195,6 +192,33 @@ struct WatchRoot: View {
             } else {
                 model.recoverVoiceConnection()
             }
+        }
+    }
+    /// A widget or complication link waits here until the Watch knows whether the iPhone is signed in. Signed out, it is
+    /// dropped: the screen already shows the signed-out state, and nothing starts.
+    private var linkAccess: JarvisLinkAccess {
+        WatchLinkGate.access(isSignedOut: model.isSignedOut,
+                             isResolving: (connection.connecting || connection.reachable) && !connection.sessionChecked)
+    }
+    private func applyHeld(_ outcome: JarvisHeldLinkOutcome<WatchAppLink>) {
+        if case .open(let link) = outcome { open(link) }
+    }
+    private func open(_ link: WatchAppLink) {
+        switch link {
+        case .dictate: path = [.chat]; pendingDictation = true
+        case .voice: path = [.chat]; Task { await model.startVoice() }
+        case .tasks: path = [.tasks]
+        case .health: path = [.health]
+        case .agenda: path = [.agenda]
+        case .bodyFat: path = [.bodyFat]
+        case .notes: path = [.notes]
+        case .home: path = [.home]
+        case .nutrition: path = [.nutrition]
+        case .dashboard: path = []
+        case .logLift: path = [.logLift]
+        case .chat: path = [.chat]
+        case .menu: path = [.menu]
+        case .endVoice: Task { await model.endVoice() }
         }
     }
     private var audioRouteChanges: some Publisher<Notification, Never> {
