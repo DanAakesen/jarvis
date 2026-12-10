@@ -112,6 +112,8 @@ struct JarvisFactoryArea: View {
     @State private var contentRequest = UUID()
     @State private var projectsRequest = UUID()
     @State private var connection: FactoryConnectionState = .connected
+    @State private var streamConnected = false
+    @State private var releasesLoadedAt: [String: Date] = [:]
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
@@ -148,12 +150,22 @@ struct JarvisFactoryArea: View {
         )
     }
 
+    /// Live only while the update stream is connected and the last refresh worked. Otherwise the mark says when the
+    /// data on screen is from. Releases have no stream, so they never say Live.
     private var freshness: (state: JarvisFreshnessState, text: String)? {
         if connection == .offline { return (.failed, copy.text(.offline)) }
         if connection == .reconnecting { return (.partial, copy.text(.reconnecting)) }
         if isReleases ? releaseView == nil : board == nil { return nil }
+        let asOf = dataTime.map { "As of \(JarvisFactoryTime.clock($0, language: language))" }
+        if contentError { return (.partial, asOf ?? copy.text(.cached)) }
         if board?.stale == true && !isReleases { return (.stale, copy.text(.cached)) }
-        return liveUpdatesEnabled || previewState != nil ? (.live, "Live") : nil
+        if !isReleases && streamConnected && previewState == nil { return (.live, "Live") }
+        return (.stale, asOf ?? copy.text(.cached))
+    }
+
+    private var dataTime: Date? {
+        if isReleases { return releasesLoadedAt[selectedProjectID] }
+        return board.flatMap { JarvisFactoryTime.date($0.fetchedAt) }
     }
 
     init(
@@ -300,11 +312,18 @@ struct JarvisFactoryArea: View {
                     }
                     .padding(.horizontal, theme.spacing.large)
                     .padding(.top, theme.spacing.small)
-                    .padding(.bottom, theme.spacing.large)
+                    .padding(.bottom, newTaskOpen
+                        ? JarvisShellMetrics.floatingBarHeight + theme.spacing.xxxLarge : theme.spacing.large)
                 }
                 .refreshable { await refresh() }
                 .jarvisStale(board.stale)
                 .accessibilityIdentifier("factory.page")
+                .onChange(of: draft.createFailed) { _, failed in
+                    if failed { scrollToNewTaskFailure(proxy) }
+                }
+                .onChange(of: draft.policySaveFailed) { _, failed in
+                    if failed { scrollToNewTaskFailure(proxy) }
+                }
                 .task(id: scrollTarget) {
                     guard let target = scrollTarget else { return }
                     await Task.yield()
@@ -324,6 +343,20 @@ struct JarvisFactoryArea: View {
         }
     }
 
+    private func scrollToNewTaskFailure(_ proxy: ScrollViewProxy) {
+        Task {
+            await Task.yield()
+            proxy.scrollTo(FactoryNewTaskCard.failureAnchor, anchor: .bottom)
+        }
+    }
+
+    private func clearFilters() {
+        selectedAgent = ""
+        selectedState = ""
+        searchText = ""
+        searching = false
+    }
+
     @ViewBuilder
     private func segmentBody(_ board: FactoryBoard, context: FactoryTaskContext, proxy: ScrollViewProxy) -> some View {
         switch segment {
@@ -335,7 +368,8 @@ struct JarvisFactoryArea: View {
                 selectedAgent: $selectedAgent,
                 context: context,
                 expandedTaskID: $expandedTaskID,
-                onNewTask: openNewTask
+                onNewTask: openNewTask,
+                onClearFilters: clearFilters
             )
         case .board:
             FactoryBoardView(
@@ -355,7 +389,8 @@ struct JarvisFactoryArea: View {
                 searchText: searchText,
                 selectedState: $selectedState,
                 context: context,
-                expandedTaskID: $expandedTaskID
+                expandedTaskID: $expandedTaskID,
+                onClearFilters: clearFilters
             )
         case .releases:
             EmptyView()
@@ -533,7 +568,10 @@ struct JarvisFactoryArea: View {
                 for await update in repository.updates(force: force || refreshVersion > 0) {
                     guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
                     switch update {
-                    case .cached(let result, _), .fresh(let result): releaseViews[projectID] = result
+                    case .cached(let result, _): releaseViews[projectID] = result
+                    case .fresh(let result):
+                        releaseViews[projectID] = result
+                        releasesLoadedAt[projectID] = Date()
                     case .failed(let error, _): throw error
                     case .refreshing: break
                     }
@@ -579,6 +617,7 @@ struct JarvisFactoryArea: View {
                         guard !Task.isCancelled else { return }
                         boardEventFailures = 0
                         boardRetrySeconds = 1
+                        streamConnected = true
                         connection = .connected
                     }
                 }) { update in
@@ -590,11 +629,13 @@ struct JarvisFactoryArea: View {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                streamConnected = false
                 boardEventFailures += 1
                 let failedOffline = JarvisFactoryConnectionPolicy.isNetworkFailure(error)
                     && boardEventFailures >= JarvisFactoryConnectionPolicy.offlineAfterFailures
                 connection = failedOffline ? .offline : .reconnecting
             }
+            streamConnected = false
             do {
                 try await Task.sleep(for: .seconds(boardRetrySeconds))
             } catch {
@@ -657,7 +698,8 @@ private struct FactoryHeader: View {
     private var bottom: some View {
         VStack(alignment: .trailing, spacing: theme.spacing.small) {
             if newTaskOpen {
-                FactoryNewTaskBar(draft: draft, copy: copy, onCancel: cancelNewTask, onCreate: createTask)
+                FactoryNewTaskBar(
+                    draft: draft, copy: copy, projects: projects, onCancel: cancelNewTask, onCreate: createTask)
             } else if searching {
                 JarvisSearchBar(
                     text: $searchText,
@@ -713,6 +755,7 @@ private struct FactoryHeader: View {
     }
 }
 
+#if DEBUG
 #Preview("Factory · Floor") {
     JarvisFactoryArea(
         client: try? JarvisFactoryFixtureScenario.makeClient(state: .floor),
@@ -767,3 +810,4 @@ private struct FactoryHeader: View {
     )
     .environmentObject(JarvisNavigationModel())
 }
+#endif

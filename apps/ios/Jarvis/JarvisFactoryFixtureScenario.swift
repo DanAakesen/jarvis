@@ -1,6 +1,7 @@
 import Foundation
 import JarvisCore
 
+#if DEBUG
 struct JarvisFactoryScreenshotConfiguration {
     let state: JarvisFactoryPreviewState
 
@@ -595,3 +596,19 @@ private struct FactoryScreenshotTokenProvider: AccessTokenProvider {
     func currentToken(for request: HTTPRequest) async throws -> String { "fixture.entra.token" }
     func requestSignIn() async {}
 }
+#else
+/// Fixture data and screenshot launch arguments exist only in Debug builds; a Release build has none of them.
+struct JarvisFactoryScreenshotConfiguration {
+    let state: JarvisFactoryPreviewState
+
+    static func parse(arguments: [String]) -> JarvisFactoryScreenshotConfiguration? { nil }
+}
+
+enum JarvisFactoryFixtureScenario {
+    static var taskDetailLiveUpdatesEnabled: Bool { false }
+
+    static func makeClient(state: JarvisFactoryPreviewState) throws -> JarvisFactoryClient {
+        throw URLError(.unsupportedURL)
+    }
+}
+#endif

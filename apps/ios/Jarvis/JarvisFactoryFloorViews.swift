@@ -12,7 +12,8 @@ struct FactoryTaskContext {
 }
 
 /// A panel of task rows. Tapping a row with a task opens it in place; tapping a row without one opens its issue.
-/// Opening a row only reads; nothing is started or changed by it.
+/// Opening a row only reads; nothing is started or changed by it. The open card stands on its own with its one
+/// outline; the rows around it share a panel.
 struct FactoryTaskRows: View {
     let rows: [FactoryFloorRow]
     let context: FactoryTaskContext
@@ -22,11 +23,48 @@ struct FactoryTaskRows: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
+    private enum Chunk: Identifiable {
+        case rows(id: Int, [FactoryFloorRow])
+        case open(FactoryFloorRow)
+
+        var id: Int {
+            switch self {
+            case .rows(let id, _): id
+            case .open(let row): row.id
+            }
+        }
+    }
+
+    private var chunks: [Chunk] {
+        var result: [Chunk] = []
+        var pending: [FactoryFloorRow] = []
+        for row in rows {
+            if let task = row.card.task, expandedTaskID == task.id {
+                if let first = pending.first { result.append(.rows(id: first.id, pending)) }
+                pending = []
+                result.append(.open(row))
+            } else {
+                pending.append(row)
+            }
+        }
+        if let first = pending.first { result.append(.rows(id: first.id, pending)) }
+        return result
+    }
+
     var body: some View {
-        JarvisPanel(isFlush: true) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                if index > 0 { JarvisDivider() }
-                cell(row).id(Self.anchor(row))
+        VStack(spacing: theme.spacing.small) {
+            ForEach(chunks) { chunk in
+                switch chunk {
+                case .rows(_, let group):
+                    JarvisPanel(isFlush: true) {
+                        ForEach(Array(group.enumerated()), id: \.element.id) { index, row in
+                            if index > 0 { JarvisDivider() }
+                            rowButton(row).id(Self.anchor(row))
+                        }
+                    }
+                case .open(let row):
+                    openCard(row).id(Self.anchor(row))
+                }
             }
         }
         .jarvisMotion(.fast, value: expandedTaskID)
@@ -37,8 +75,8 @@ struct FactoryTaskRows: View {
     }
 
     @ViewBuilder
-    private func cell(_ row: FactoryFloorRow) -> some View {
-        if let task = row.card.task, expandedTaskID == task.id {
+    private func openCard(_ row: FactoryFloorRow) -> some View {
+        if let task = row.card.task {
             FactoryExpandedCard(
                 header: AnyView(
                     FactoryRowLabel(row: row, copy: context.copy, showsNote: false, showsLabels: showsLabels)
@@ -57,9 +95,6 @@ struct FactoryTaskRows: View {
                     showSteeringAtLaunch: context.showsSteeringAtLaunch
                 )
             }
-            .padding(theme.spacing.small)
-        } else {
-            rowButton(row)
         }
     }
 
@@ -133,6 +168,28 @@ struct FactoryChipRow: View {
     }
 }
 
+/// Says that a filter or search is hiding tasks that need the owner, and clears the filter when tapped.
+struct FactoryHiddenNeedsLine: View {
+    let count: Int
+    let onClear: () -> Void
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        Button(action: onClear) {
+            Text(count == 1 ? "1 needs you, hidden by filter. Show all." : "\(count) need you, hidden by filter. Show all.")
+                .font(JarvisFont.font(size: 13, weight: .medium))
+                .foregroundStyle(design.palette.caution)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, theme.spacing.xSmall)
+                .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.closeTouch, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("factory.hiddenNeeds")
+    }
+}
+
 /// A line of quiet text in the place of a group that has nothing in it.
 struct FactoryQuietLine: View {
     let text: String
@@ -157,6 +214,7 @@ struct FactoryFloorView: View {
     let context: FactoryTaskContext
     @Binding var expandedTaskID: String?
     let onNewTask: () -> Void
+    let onClearFilters: () -> Void
     @Environment(\.jarvisTheme) private var theme
 
     private var copy: JarvisFactoryCopy { context.copy }
@@ -213,6 +271,8 @@ struct FactoryFloorView: View {
                     group(title: "Needs you", rows: shown.needsYou, emptyText: isFiltering ? nil : "Nothing is waiting on you.", isLate: true)
                     group(title: copy.text(.running), rows: shown.running, emptyText: isFiltering ? nil : "Nothing is running right now.")
                 }
+                let hidden = every.needsYou.count - shown.needsYou.count
+                if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
             }
         }
     }
@@ -242,6 +302,7 @@ struct FactoryTasksView: View {
     @Binding var selectedState: String
     let context: FactoryTaskContext
     @Binding var expandedTaskID: String?
+    let onClearFilters: () -> Void
     @Environment(\.jarvisTheme) private var theme
 
     private var copy: JarvisFactoryCopy { context.copy }
@@ -251,6 +312,7 @@ struct FactoryTasksView: View {
         let shown = FactoryFloor.taskRows(
             from: board, search: searchText, state: FactoryTaskState(rawValue: selectedState)
         )
+        let hidden = all.filter(\.needsYou).count - shown.filter(\.needsYou).count
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             if all.isEmpty {
                 JarvisEmptyState(
@@ -276,6 +338,7 @@ struct FactoryTasksView: View {
                     JarvisGroupHeading(title: "Tasks", count: shown.count)
                     FactoryTaskRows(rows: shown, context: context, expandedTaskID: $expandedTaskID)
                 }
+                if hidden > 0 { FactoryHiddenNeedsLine(count: hidden, onClear: onClearFilters) }
             }
         }
     }

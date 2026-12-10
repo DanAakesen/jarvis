@@ -22,6 +22,8 @@ public enum FactoryRowNote: Equatable, Sendable {
     case sessionCrashed
     case sessionExpired
     case noPullRequest
+    /// A pull request exists but reports no checks yet.
+    case pullRequestOpen
     /// The agent's own words from the task.
     case activity(String)
     case needsYou
@@ -77,15 +79,13 @@ public struct FactoryFloorRow: Identifiable, Equatable, Sendable {
             return .checksPending
         case .none:
             if let activity, !activity.isEmpty { return .activity(activity) }
-            return .noPullRequest
+            return .pullRequestOpen
         }
     }
 
-    /// Whether the agent is working on it right now.
-    public var isRunning: Bool {
-        guard let state = card.task?.state else { return false }
-        return state == .running || state == .pauseRequested
-    }
+    /// Whether the card is on the line: in progress or in review. The Floor's "On the line" figure and its
+    /// Running list both use this one rule.
+    public var isOnTheLine: Bool { column == .inProgress || column == .inReview }
 }
 
 /// The four figures on the Floor, derived from the board the app already has. Cost and token totals and the
@@ -96,6 +96,24 @@ public struct FactoryFloorSummary: Equatable, Sendable {
     public let needsYou: Int
     public let failing: Int
     public let mergedToday: Int
+}
+
+/// Which project a New task draft starts in when the card opens. A kept draft never silently stays on a project
+/// the owner has since left in the menu: it moves to the selected project and the card says so.
+public enum FactoryDraftProject {
+    public static func resolve(
+        draftProjectID: String,
+        selectedProjectID: String,
+        availableIDs: [String],
+        hasWords: Bool
+    ) -> (projectID: String, wasReset: Bool) {
+        let draftIsValid = availableIDs.contains(draftProjectID)
+        guard availableIDs.contains(selectedProjectID) else {
+            return (draftIsValid ? draftProjectID : availableIDs.first ?? "", false)
+        }
+        if draftProjectID == selectedProjectID { return (draftProjectID, false) }
+        return (selectedProjectID, draftIsValid && hasWords)
+    }
 }
 
 public enum FactoryFloor {
@@ -117,7 +135,7 @@ public enum FactoryFloor {
     ) -> (needsYou: [FactoryFloorRow], running: [FactoryFloorRow]) {
         let rows = filtered(board, search: search, agent: agent, state: state)
         let needs = rows.filter { $0.column == .needsDan }
-        let running = rows.filter { $0.column == .inProgress || $0.column == .inReview }
+        let running = rows.filter(\.isOnTheLine)
         return (needs, running.sorted(by: furtherAlong))
     }
 
@@ -138,11 +156,14 @@ public enum FactoryFloor {
         from board: FactoryBoard, now: Date = Date(), calendar: Calendar = .current
     ) -> FactoryFloorSummary {
         let rows = board.columns.flatMap { column in column.cards.map { FactoryFloorRow(column: column.id, card: $0) } }
-        let running = rows.filter(\.isRunning)
+        let running = rows.filter(\.isOnTheLine)
         let needs = rows.filter(\.needsYou)
         let failing = needs.filter { $0.checks == .failed || $0.card.task?.latestSessionEndReason == FactorySessionEndReason.crashed.rawValue }
+        // The board carries no merged flag, so a done card counts only when a pull request is linked to it and
+        // its task was not cancelled; an issue closed by hand does not.
         let merged = rows.filter {
-            $0.column == .done && closedToday($0.card.issue.closedAt, now: now, calendar: calendar)
+            $0.column == .done && $0.card.pr != nil && $0.card.task?.state != .cancelled
+                && closedToday($0.card.issue.closedAt, now: now, calendar: calendar)
         }
         return FactoryFloorSummary(
             running: running.count,

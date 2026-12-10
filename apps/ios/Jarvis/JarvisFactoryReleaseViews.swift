@@ -74,28 +74,66 @@ struct FactoryReleasesView: View {
             JarvisEmptyState(title: copy.text(query.isEmpty ? .emptyReleases : .noSearchResults))
         } else {
             JarvisGroupHeading(title: copy.text(.releases), count: releases.count)
-            JarvisPanel(isFlush: true) {
-                ForEach(Array(releases.enumerated()), id: \.element.id) { index, release in
-                    if index > 0 { JarvisDivider() }
-                    if expandedReleaseID == release.id {
-                        expandedRelease(release).padding(theme.spacing.small)
-                    } else {
-                        Button { expandedReleaseID = release.id } label: {
-                            releaseRow(release)
-                                .padding(.horizontal, theme.spacing.medium)
-                                .padding(.vertical, JarvisFactoryLayout.rowVertical)
-                                .frame(minHeight: JarvisFactoryLayout.stageHit, alignment: .leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+            VStack(spacing: theme.spacing.small) {
+                ForEach(releaseChunks) { chunk in
+                    switch chunk {
+                    case .rows(_, let group):
+                        JarvisPanel(isFlush: true) {
+                            ForEach(Array(group.enumerated()), id: \.element.id) { index, release in
+                                if index > 0 { JarvisDivider() }
+                                releaseButton(release)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("factory.release.\(release.id)")
+                    case .open(let release):
+                        expandedRelease(release)
                     }
                 }
             }
             .jarvisMotion(.fast, value: expandedReleaseID)
         }
+    }
+
+    private enum ReleaseChunk: Identifiable {
+        case rows(id: String, [FactoryRelease])
+        case open(FactoryRelease)
+
+        var id: String {
+            switch self {
+            case .rows(let id, _): id
+            case .open(let release): release.id
+            }
+        }
+    }
+
+    /// The open release stands on its own with its one outline; the rows around it share a panel.
+    private var releaseChunks: [ReleaseChunk] {
+        var result: [ReleaseChunk] = []
+        var pending: [FactoryRelease] = []
+        for release in releases {
+            if expandedReleaseID == release.id {
+                if let first = pending.first { result.append(.rows(id: first.id, pending)) }
+                pending = []
+                result.append(.open(release))
+            } else {
+                pending.append(release)
+            }
+        }
+        if let first = pending.first { result.append(.rows(id: first.id, pending)) }
+        return result
+    }
+
+    private func releaseButton(_ release: FactoryRelease) -> some View {
+        Button { expandedReleaseID = release.id } label: {
+            releaseRow(release)
+                .padding(.horizontal, theme.spacing.medium)
+                .padding(.vertical, JarvisFactoryLayout.rowVertical)
+                .frame(minHeight: JarvisFactoryLayout.stageHit, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("factory.release.\(release.id)")
     }
 
     private func statusKind(_ status: FactoryReleaseStatus) -> JarvisStatusKind {
@@ -160,7 +198,7 @@ struct FactoryReleasesView: View {
                     ForEach(runs) { run in runLine(run) }
                 }
                 if !commits.isEmpty || releaseView.graph?.truncated == true {
-                    section(copy.text(.commits), count: commits.count, empty: copy.text(.noCommits)) {
+                    section("Recent commits in the project", count: commits.count, empty: copy.text(.noCommits)) {
                         ForEach(commits.prefix(5)) { commit in commitLine(commit) }
                         if releaseView.graph?.truncated == true {
                             Text(copy.text(.historyTruncated))

@@ -78,6 +78,7 @@ extension JarvisFactoryCopy {
         case .sessionCrashed: "Session crashed"
         case .sessionExpired: "Session expired"
         case .noPullRequest: "No PR yet"
+        case .pullRequestOpen: "PR open"
         case .needsYou: "Needs you"
         case .activity(let text): text
         }
@@ -187,6 +188,7 @@ struct FactoryExpandedCard<Content: View>: View {
     let header: AnyView
     let closeTitle: String
     let identifier: String
+    var closeDisabled = false
     let onClose: () -> Void
     @ViewBuilder let content: () -> Content
     @Environment(\.jarvisDesign) private var design
@@ -206,6 +208,7 @@ struct FactoryExpandedCard<Content: View>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(closeDisabled)
                 .accessibilityLabel(closeTitle)
                 .accessibilityIdentifier("\(identifier).close")
             }
@@ -273,16 +276,17 @@ struct FactoryKpiStrip: View {
                         Text(cell.label)
                             .jarvisType(.micro)
                             .foregroundStyle(palette.inkMuted)
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .minimumScaleFactor(0.8)
                         Text(cell.value)
                             .jarvisType(.numMD)
                             .foregroundStyle(cell.isAlert ? palette.critical : palette.ink)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                         Text(cell.detail)
                             .jarvisType(.micro)
                             .foregroundStyle(palette.inkFaint)
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .minimumScaleFactor(0.8)
                     }
                     .padding(.horizontal, theme.spacing.small)

@@ -17,6 +17,8 @@ struct JarvisFactoryTaskDetailView: View {
     @State private var delivery: FactoryDeliverySummary?
     @State private var deliveryFailed = false
     @State private var deliveryRequestActive = false
+    @State private var deliveryRequest = UUID()
+    @State private var pendingCancel = false
     @State private var selectedStageID: String?
     @State private var pullRequestSheet: FactoryPRDetailSheet?
     @State private var pullRequestText: String?
@@ -54,6 +56,17 @@ struct JarvisFactoryTaskDetailView: View {
         FactoryTaskTimeline.entries(events: events, taskID: taskID, language: language)
     }
     private var deliveryLoading: Bool { deliveryRequestActive }
+
+    private static let stopAgentTitle = "Stop agent"
+
+    private var isTaskFinished: Bool { task?.state == .done || task?.state == .cancelled }
+
+    /// Merge needs the server's say-so and a task that is still in a state where merging makes sense. A cancelled or
+    /// paused task never shows it, even while a refreshed status is still on its way.
+    private var mergeAllowed: Bool {
+        guard delivery?.canMerge == true, let state = task?.state else { return false }
+        return ![.cancelled, .paused, .pauseRequested].contains(state)
+    }
 
     var body: some View {
         detailContent(loadedTaskID == taskID ? task : nil)
@@ -172,8 +185,8 @@ struct JarvisFactoryTaskDetailView: View {
     private func statusBlock(_ task: FactoryTaskRecord) -> some View {
         VStack(alignment: .leading, spacing: theme.spacing.small) {
             HStack(alignment: .center, spacing: theme.spacing.small) {
-                if delivery?.canMerge == true, let pull = delivery?.pullRequest {
-                    JarvisStatusMark(kind: .positive, title: "Ready to merge")
+                if mergeAllowed, let pull = delivery?.pullRequest {
+                    JarvisStatusMark(kind: .positive, title: delivery?.headline ?? copy.state(task.state))
                     Text("PR #\(pull.number) into \(delivery?.baseBranch ?? "the base branch")")
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(palette.inkMuted)
@@ -308,7 +321,7 @@ struct JarvisFactoryTaskDetailView: View {
                 }
             }
             actionRow(pull: pull)
-            if delivery?.canMerge == true, let sha = pull.headSha {
+            if mergeAllowed, let sha = pull.headSha {
                 Text("Merge applies to the head you see here, \(String(sha.prefix(7))). If the branch has moved, it stops and nothing is merged.")
                     .font(JarvisFont.font(size: 12))
                     .foregroundStyle(palette.inkFaint)
@@ -378,7 +391,7 @@ struct JarvisFactoryTaskDetailView: View {
     @ViewBuilder
     private func actionRow(pull: FactoryDeliverySummary.PullRequest) -> some View {
         HStack(spacing: theme.spacing.small) {
-            if delivery?.canMerge == true, let sha = pull.headSha {
+            if mergeAllowed, let sha = pull.headSha {
                 JarvisLabelledButton(
                     title: "Merge",
                     systemImage: "arrow.triangle.merge",
@@ -535,13 +548,27 @@ struct JarvisFactoryTaskDetailView: View {
             }
             if controls.contains(.cancel) {
                 JarvisLabelledButton(
-                    title: copy.text(.cancelTask),
+                    title: Self.stopAgentTitle,
                     systemImage: "xmark.circle",
                     identifier: "factory.stop",
                     isBusy: busyAction == .cancel,
                     isDisabled: busyAction != nil,
                     isDestructive: true
-                ) { Task { await perform(FactoryTaskControlRequest(taskId: task.id, action: .cancel)) } }
+                ) { pendingCancel = true }
+                .confirmationDialog(
+                    Self.stopAgentTitle,
+                    isPresented: $pendingCancel,
+                    titleVisibility: .visible
+                ) {
+                    Button(Self.stopAgentTitle, role: .destructive) {
+                        Task { await perform(FactoryTaskControlRequest(taskId: task.id, action: .cancel)) }
+                    }
+                    Button(copy.text(.cancel), role: .cancel) { pendingCancel = false }
+                } message: {
+                    Text(task.state == .running
+                        ? "The agent stops now and the paid run ends. The GitHub issue, pull request and branch are left as they are."
+                        : "The GitHub issue, pull request and branch are left as they are.")
+                }
             }
             if let issueURL {
                 JarvisLabelledButton(title: "Issue", systemImage: "arrow.up.right", identifier: "factory.issue") {
@@ -768,14 +795,19 @@ struct JarvisFactoryTaskDetailView: View {
 
     // MARK: - Loading and actions
 
-    private func refreshDeliveryStatus(taskID requestedID: String, task: FactoryTaskRecord) async {
-        guard requestedID == taskID, loadedTaskID == requestedID, !deliveryRequestActive else { return }
+    private func refreshDeliveryStatus(
+        taskID requestedID: String, task: FactoryTaskRecord, force: Bool = false
+    ) async {
+        guard requestedID == taskID, loadedTaskID == requestedID, force || !deliveryRequestActive else { return }
+        let token = UUID()
+        deliveryRequest = token
         deliveryRequestActive = true
         deliveryActionFailed = false
-        defer { deliveryRequestActive = false }
+        defer { if deliveryRequest == token { deliveryRequestActive = false } }
         do {
             let status = try await client.deliveryStatus(taskId: requestedID)
-            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID else { return }
+            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID,
+                  deliveryRequest == token else { return }
             if let pending = pendingDeliveryAction {
                 let headChanged = status.pullRequest?.headSha != pending.headSha
                 let failedRunStillMatches = pending.runId.map { runID in
@@ -803,7 +835,8 @@ struct JarvisFactoryTaskDetailView: View {
                 language: language
             )
         } catch {
-            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID else { return }
+            guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID,
+                  deliveryRequest == token else { return }
             deliveryFailed = true
             await JarvisFactoryLiveActivityController.update(task: task, language: language)
         }
@@ -842,7 +875,7 @@ struct JarvisFactoryTaskDetailView: View {
             status.canRerun && status.pullRequest?.checkRuns.contains {
                 $0.runId == runID && $0.state == "failed"
             } == true
-        } ?? status.canMerge
+        } ?? mergeAllowed
         guard targetStillMatches else {
             deliveryActionFailed = true
             pendingDeliveryAction = nil
@@ -932,7 +965,7 @@ struct JarvisFactoryTaskDetailView: View {
         guard liveUpdatesEnabled, task != nil, loadedTaskID == taskID else { return }
         let requestedTaskID = taskID
         var retrySeconds = 1
-        while !Task.isCancelled {
+        while !Task.isCancelled, !isTaskFinished {
             do {
                 try await client.listenForTaskEventBatches(
                     taskId: requestedTaskID,
@@ -974,12 +1007,16 @@ struct JarvisFactoryTaskDetailView: View {
                     }
                 }
                 guard !Task.isCancelled, taskID == requestedTaskID, loadedTaskID == requestedTaskID else { return }
+                if isTaskFinished { taskConnection = .connected; return }
                 eventRetryCount += 1
                 taskConnection = .reconnecting
             } catch {
                 guard !Task.isCancelled, taskID == requestedTaskID, loadedTaskID == requestedTaskID else { return }
+                if isTaskFinished { return }
                 eventRetryCount += 1
-                taskConnection = eventRetryCount >= 3 ? .offline : .reconnecting
+                taskConnection = JarvisFactoryConnectionPolicy.isNetworkFailure(error) && eventRetryCount >= 3
+                    ? .offline
+                    : .reconnecting
             }
             do {
                 try await Task.sleep(for: .seconds(retrySeconds))
@@ -1027,6 +1064,7 @@ struct JarvisFactoryTaskDetailView: View {
             loadRequest = UUID()
             task = result
             actionCompleted = true
+            await refreshDeliveryStatus(taskID: request.taskId, task: result, force: true)
         } catch {
             guard !Task.isCancelled, taskID == request.taskId, loadedTaskID == request.taskId else { return }
             actionFailed = true
@@ -1057,7 +1095,7 @@ struct JarvisFactoryTaskDetailView: View {
         case .steer: copy.text(.steer)
         case .pause: copy.text(.pause)
         case .resume: copy.text(.resume)
-        case .cancel: copy.text(.cancelTask)
+        case .cancel: Self.stopAgentTitle
         case .recover:
             task?.latestSessionEndReason == .idleExpired
                 ? copy.text(.continueTask)

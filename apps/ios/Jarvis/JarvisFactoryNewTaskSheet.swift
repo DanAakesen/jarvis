@@ -17,7 +17,9 @@ final class FactoryNewTaskModel: ObservableObject {
     @Published private(set) var savingPolicy = false
     @Published private(set) var createFailed = false
     @Published private(set) var policySaveFailed = false
+    @Published private(set) var projectResetFrom: String?
 
+    var isBusy: Bool { creating || savingPolicy }
     private var savedPolicies: [String: FactoryProjectPolicy] = [:]
     private var submissionsByDraft: [FactoryTaskDraft: FactoryTaskSubmission] = [:]
     private var loadingDeployments = false
@@ -53,14 +55,27 @@ final class FactoryNewTaskModel: ObservableObject {
         JarvisFactoryModelOptions.reasoningEfforts(deployments, selectedModel: model)
     }
 
-    /// Picks the project the owner is looking at, unless the draft already has a valid one.
+    /// Starts the card on the project the owner is looking at. A kept draft that belonged to another project moves
+    /// to the selected one and remembers the old name, so the card can say so before anything is created.
     func begin(projects: [FactoryProject], preferred: String) {
-        guard !projects.contains(where: { $0.id == projectID }) else { return }
-        selectProject(preferred, in: projects, force: true)
+        let hasWords = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let resolved = FactoryDraftProject.resolve(
+            draftProjectID: projectID,
+            selectedProjectID: preferred,
+            availableIDs: projects.map(\.id),
+            hasWords: hasWords
+        )
+        projectResetFrom = nil
+        guard resolved.projectID != projectID else { return }
+        let previousName = projects.first(where: { $0.id == projectID })?.name
+        selectProject(resolved.projectID, in: projects, force: true)
+        if resolved.wasReset { projectResetFrom = previousName }
     }
 
     func selectProject(_ id: String, in projects: [FactoryProject], force: Bool = false) {
         guard force || !savingPolicy, let project = projects.first(where: { $0.id == id }) else { return }
+        projectResetFrom = nil
         projectID = id
         agent = project.defaultAgent
         policy = savedPolicies[id] ?? project.policy
@@ -181,6 +196,9 @@ struct FactoryNewTaskCard: View {
 
     private enum Field { case title, request }
 
+    /// The area scrolls here when a save or a create fails, so a failed paid submit is never out of sight.
+    static let failureAnchor = "factory-newtask-failure"
+
     var body: some View {
         let palette = design.palette
         FactoryExpandedCard(
@@ -193,9 +211,18 @@ struct FactoryNewTaskCard: View {
             ),
             closeTitle: copy.text(.cancel),
             identifier: "factory.newTask",
+            closeDisabled: draft.isBusy,
             onClose: onClose
         ) {
             VStack(alignment: .leading, spacing: 0) {
+                if let from = draft.projectResetFrom, let to = projects.first(where: { $0.id == draft.projectID }) {
+                    Text("Project changed to \(to.name). This draft was for \(from).")
+                        .font(JarvisFont.font(size: 12, weight: .medium))
+                        .foregroundStyle(palette.caution)
+                        .padding(.horizontal, theme.spacing.medium)
+                        .padding(.bottom, theme.spacing.xSmall)
+                        .accessibilityIdentifier("factory.newTask.projectChanged")
+                }
                 VStack(alignment: .leading, spacing: theme.spacing.small) {
                     TextField(
                         copy.text(.titleField), text: $draft.title,
@@ -221,6 +248,7 @@ struct FactoryNewTaskCard: View {
                     .frame(maxWidth: .infinity, minHeight: JarvisFactoryLayout.fieldMinHeight, alignment: .topLeading)
                     .accessibilityIdentifier("factory.newTask.request")
                 }
+                .disabled(draft.creating)
                 .padding(.horizontal, theme.spacing.medium)
                 .padding(.vertical, theme.spacing.small)
                 JarvisDivider()
@@ -272,9 +300,11 @@ struct FactoryNewTaskCard: View {
                     ) {
                         Task { await draft.savePolicy(client: client, projects: projects, onUpdated: onPolicyUpdated) }
                     }
+                    .id(Self.failureAnchor)
                 }
                 if draft.createFailed {
                     JarvisFailureNotice(title: copy.text(.createFailed))
+                        .id(Self.failureAnchor)
                 }
             }
         }
@@ -314,6 +344,7 @@ struct FactoryNewTaskCard: View {
             .tint(palette.accent)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
+            .disabled(draft.creating)
             .frame(minHeight: JarvisFactoryLayout.fieldMinHeight)
             .accessibilityIdentifier(identifier)
     }
@@ -330,7 +361,8 @@ struct FactoryNewTaskCard: View {
             Text(label)
                 .font(JarvisFont.font(size: 12, weight: .medium))
                 .foregroundStyle(design.palette.inkMuted)
-                .frame(width: JarvisFactoryLayout.formLabel, alignment: .leading)
+                .frame(minWidth: JarvisFactoryLayout.formLabel, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
             ScrollView(.horizontal) {
                 HStack(spacing: theme.spacing.compact) {
                     ForEach(options, id: \.id) { option in
@@ -354,11 +386,27 @@ struct FactoryNewTaskCard: View {
 struct FactoryNewTaskBar: View {
     @ObservedObject var draft: FactoryNewTaskModel
     let copy: JarvisFactoryCopy
+    let projects: [FactoryProject]
     let onCancel: () -> Void
     let onCreate: () -> Void
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
 
     var body: some View {
+        VStack(alignment: .trailing, spacing: theme.spacing.xSmall) {
+            if let project = projects.first(where: { $0.id == draft.projectID }) {
+                Text("Starts in \(project.name)")
+                    .font(JarvisFont.font(size: 12, weight: .medium))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .lineLimit(1)
+                    .padding(.trailing, theme.spacing.large)
+                    .accessibilityIdentifier("factory.newTask.startsIn")
+            }
+            bar
+        }
+    }
+
+    private var bar: some View {
         JarvisFloatingBar(isHug: true, showsSearch: false) {
             JarvisIconButton(
                 title: "Dictate",

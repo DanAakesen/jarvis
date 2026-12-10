@@ -46,6 +46,8 @@ final class FactoryFloorTests: XCTestCase {
         XCTAssertEqual(rows.needsYou[0].note, .sessionCrashed)
         XCTAssertEqual(rows.running[0].note, .checksPassed)
         XCTAssertEqual(rows.running[2].note, .noPullRequest)
+        let quiet = try board(review: [card(4, task: "40", pr: "none")])
+        XCTAssertEqual(FactoryFloor.floorRows(from: quiet).running[0].note, .pullRequestOpen)
     }
 
     func testSummaryCountsOnlyWhatTheBoardCanSay() throws {
@@ -55,10 +57,36 @@ final class FactoryFloorTests: XCTestCase {
         let board = try board(
             needs: [card(5, task: "50", state: "NeedsAttention", pr: "failure"), card(6, task: "60", state: "NeedsAttention")],
             progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
-            done: [card(7, closedAt: "2026-03-10T08:00:00Z"), card(8, closedAt: "2026-03-09T08:00:00Z")]
+            review: [card(3, task: "30", state: "Paused", pr: "success")],
+            done: [
+                card(7, pr: "success", closedAt: "2026-03-10T08:00:00Z"),
+                card(8, pr: "success", closedAt: "2026-03-09T08:00:00Z"),
+                card(9, closedAt: "2026-03-10T09:00:00Z"),
+            ]
         )
         let summary = FactoryFloor.summary(from: board, now: now, calendar: calendar)
-        XCTAssertEqual(summary, FactoryFloorSummary(running: 2, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
+        XCTAssertEqual(summary, FactoryFloorSummary(running: 3, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
+        XCTAssertEqual(summary.running, FactoryFloor.floorRows(from: board).running.count)
+    }
+
+    func testKeptDraftMovesToTheSelectedProjectAndSaysSoOnlyWhenItHadWords() {
+        let ids = ["a", "b"]
+        let moved = FactoryDraftProject.resolve(
+            draftProjectID: "a", selectedProjectID: "b", availableIDs: ids, hasWords: true)
+        XCTAssertEqual(moved.projectID, "b")
+        XCTAssertTrue(moved.wasReset)
+        let empty = FactoryDraftProject.resolve(
+            draftProjectID: "a", selectedProjectID: "b", availableIDs: ids, hasWords: false)
+        XCTAssertEqual(empty.projectID, "b")
+        XCTAssertFalse(empty.wasReset)
+        let same = FactoryDraftProject.resolve(
+            draftProjectID: "b", selectedProjectID: "b", availableIDs: ids, hasWords: true)
+        XCTAssertEqual(same.projectID, "b")
+        XCTAssertFalse(same.wasReset)
+        let gone = FactoryDraftProject.resolve(
+            draftProjectID: "x", selectedProjectID: "b", availableIDs: ids, hasWords: true)
+        XCTAssertEqual(gone.projectID, "b")
+        XCTAssertFalse(gone.wasReset)
     }
 
     func testNavigationTargetKeepsOldLinksAndAddsTheNewTabs() {
