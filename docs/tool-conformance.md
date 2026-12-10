@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 177 |
-| Visible to chat and voice | 160 |
+| Registered tools | 175 |
+| Visible to chat and voice | 158 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
-| Static contract ok | 177 |
-| Discoverable, top 3 | 168 |
+| Static contract ok | 175 |
+| Discoverable, top 3 | 166 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 166 |
+| Callable: ok | 164 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -217,8 +217,6 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
-| `task_recipes` | core | chat and voice | unclassified | ok | "Routines contain no entered text" (derived, #2) | ok (3 calls) | 69 |  |
-| `task_routines` | core | chat and voice | unclassified | ok | "delete my routine" (en, #1) | ok (3 calls) | 69 |  |
 | `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
 | `update_profile` | core | chat and voice | action | ok | "Update Jarvis Soul and/or Dan About me during an interactive Dan turn" (derived, #1) | ok (2 calls) | 67 |  |
 | `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 270 |  |

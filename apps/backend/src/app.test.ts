@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type BuildAppOptions } from './app.js';
 import { loadConfig } from './config.js';
 import type { ConversationStore } from './core/conversation-store.js';
+import { createRecipeModule } from './core/recipe-management.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
 import { createSystemStatusReader } from './system-status.js';
@@ -387,5 +388,34 @@ describe('Fastify backend', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: 'Invalid request' });
     expect(records.join('')).not.toContain('body-secret');
+  });
+  it('serves empty compatibility responses on retired routines and recipes routes with no tools', async () => {
+    const recipeModule = createRecipeModule();
+    expect(recipeModule.tools).toEqual([]);
+    const { app } = fixture({ modules: [recipeModule] });
+    const headers = { authorization: 'Bearer a.b.c' };
+    const id = 'a'.repeat(64);
+
+    const routines = await app.inject({ method: 'GET', url: '/routines', headers });
+    expect(routines.statusCode).toBe(200);
+    expect(routines.headers['cache-control']).toBe('no-store');
+    expect(routines.json()).toEqual({ routines: [] });
+
+    const recipes = await app.inject({ method: 'GET', url: '/recipes', headers });
+    expect(recipes.statusCode).toBe(200);
+    expect(recipes.headers['cache-control']).toBe('no-store');
+    expect(recipes.json()).toEqual({ recipes: [] });
+
+    for (const url of [`/routines/${id}`, `/recipes/${id}`]) {
+      const patch = await app.inject({ method: 'PATCH', url, headers, payload: { name: 'Renamed' } });
+      expect(patch.statusCode).toBe(204);
+      expect(patch.headers['cache-control']).toBe('no-store');
+      const del = await app.inject({ method: 'DELETE', url, headers });
+      expect(del.statusCode).toBe(204);
+      expect(del.headers['cache-control']).toBe('no-store');
+    }
+
+    expect((await app.inject({ method: 'DELETE', url: '/recipes/not-a-valid-id', headers })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/routines' })).statusCode).toBe(401);
   });
 });
