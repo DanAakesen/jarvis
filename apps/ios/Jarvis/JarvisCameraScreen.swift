@@ -418,11 +418,11 @@ struct JarvisCameraScreen: View {
             )
         case .notAllowed:
             problemBackdrop(
-                systemImage: "camera.slash", title: voice(.cameraNotAllowed), message: voice(.cameraNotAllowedBody)
+                systemImage: "video.slash", title: voice(.cameraNotAllowed), message: voice(.cameraNotAllowedBody)
             )
         case .unavailable:
             problemBackdrop(
-                systemImage: "camera.slash", title: voice(.cameraUnavailableTitle), message: nil
+                systemImage: "video.slash", title: voice(.cameraUnavailableTitle), message: nil
             )
         }
     }
