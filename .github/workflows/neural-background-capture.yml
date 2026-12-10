@@ -2,11 +2,12 @@ name: Neural background capture
 # Builds the iPhone app for the simulator and captures the shared design layer: the approved design's shell (bottom
 # navigation, More, the floating bar), the component gallery pages and the empty, offline and failed states in dark
 # and light, then the background and orb in every state they have: voice, chat, a calm screen, the Face ID failure
-# gate and the opening. Screenshots are on request: they run for a ready PR that carries the `screenshots` label (on
-# every push while the label is on) and by hand with workflow_dispatch for a PR number or a branch, never for a draft.
+# gate and the opening. Screenshots are on request: they run when the `screenshots` label is added to a ready PR (a
+# later push does not start a new capture; remove and re-add the label for one) and by hand with workflow_dispatch for
+# a PR number or a branch, never for a draft.
 on:
   pull_request:
-    types: [opened, reopened, synchronize, labeled, ready_for_review]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       target:
@@ -17,13 +18,13 @@ permissions:
   contents: read
 jobs:
   capture:
-    # Without the label every other event skips this job, so no Mac runner starts. The concurrency group sits on the
-    # job, not the workflow, because a skipped push must not cancel a capture that is already running.
+    # Only the `screenshots` label being added starts a Mac runner; adding any other label skips this job. The
+    # concurrency group sits on the job, not the workflow, so a skipped run never cancels a capture that is already
+    # running, and a newer capture for the same PR replaces an older one.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (!github.event.pull_request.draft &&
-      contains(github.event.pull_request.labels.*.name, 'screenshots') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'screenshots'))
+      github.event.action == 'labeled' && github.event.label.name == 'screenshots')
     concurrency:
       group: neural-capture-${{ github.event.pull_request.number || inputs.target }}
       cancel-in-progress: true
@@ -299,6 +300,11 @@ jobs:
             done
           done
           xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # Large text: the match count must stay clear of the clear button.
+          xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
+          run --graph-preview --graph-state=search
+          sleep 6; shot "graph-search-largetext-dark"
+          xcrun simctl ui "$PHONE_ID" content_size large || true
           run --graph-preview --graph-state=rest
           sleep 3
           GRAPH_SIMCTL="$(xcrun -f simctl)"
@@ -352,6 +358,62 @@ jobs:
           xcrun simctl ui "$PHONE_ID" appearance dark || true
           # --- End of iPhone Health. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
+      # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
+      # Its own step: the voice recording above kills simctl by pattern and ends the step before anything after it runs.
+      - name: Capture Notes on iPhone
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/neural"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || echo "::warning::launch $* failed"
+          }
+          NOTES=(--ui-test-navigation --screenshot-screen=notes --screenshot-notes-fixture)
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run "${NOTES[@]}" --screenshot-notes-pinned; sleep 20; shot "notes-list-$appearance"
+            for state in open empty offline failed tasks tasks-search graph graph-search search; do
+              run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+            for state in note-open note-find note-insert note-attach note-link note-embed note-move note-properties note-tools; do
+              run "${NOTES[@]}" --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+          done
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          # A crash report of the app, if any, so a launch that ends on the Home Screen can be explained.
+          for report in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/Jarvis*.ips 2>/dev/null | head -3); do
+            cp "$report" "$OUT/" || true
+            python3 - "$report" <<'PY' || true
+          import json, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          body = json.loads(text.split("\n", 1)[1])
+          print("::group::crash", sys.argv[1])
+          print(json.dumps(body.get("exception")), json.dumps(body.get("termination")), body.get("asi"))
+          threads = body.get("threads", [])
+          index = body.get("faultingThread", 0)
+          images = body.get("usedImages", [])
+          for frame in (threads[index]["frames"][:25] if index < len(threads) else []):
+              image = images[frame["imageIndex"]]["name"] if frame.get("imageIndex", -1) >= 0 else "?"
+              print(image, frame.get("symbol", "?"), frame.get("sourceFile", ""), frame.get("sourceLine", ""))
+          print("::endgroup::")
+          PY
+          done
           ls -l "$OUT"
       - name: Upload captures
         if: always()

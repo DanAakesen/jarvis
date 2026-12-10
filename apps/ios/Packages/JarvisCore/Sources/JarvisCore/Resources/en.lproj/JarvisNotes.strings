@@ -240,7 +240,7 @@
 "notes.sortUpdated" = "Updated";
 "notes.sortTitle" = "Title";
 "notes.sortManual" = "Manual";
-"notes.sortDue" = "Due date";
+"notes.sortDue" = "By date";
 "notes.sortPriority" = "Priority";
 "notes.reorderPins" = "Reorder pins";
 "notes.reorderFolders" = "Reorder folders";
