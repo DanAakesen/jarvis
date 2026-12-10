@@ -80,6 +80,34 @@ final class HeldLinkTests: XCTestCase {
         XCTAssertEqual(held.accessChanged(.open, now: now), .open(health))
     }
 
+    // A Watch complication tap lands before the iPhone has confirmed the sign-in. Unknown (not checked, or the check
+    // failed) is never open: the link waits, then is dropped, and nothing opens or starts.
+    func testWatchLinkOpensOnlyOnAConfirmedSignIn() {
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: true, isSessionConfirmed: false), .signedOut)
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: true, isSessionConfirmed: true), .signedOut)
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: false, isSessionConfirmed: false), .authenticating)
+        XCTAssertEqual(WatchLinkGate.access(isSignedOut: false, isSessionConfirmed: true), .open)
+        let unknown = WatchLinkGate.access(isSignedOut: false, isSessionConfirmed: false)
+
+        var held = JarvisHeldLink<WatchAppLink>()
+        XCTAssertEqual(held.receive(.dictate, access: unknown, now: now), .held)
+        XCTAssertEqual(held.accessChanged(unknown, now: now.addingTimeInterval(20)), .nothing)
+        XCTAssertEqual(held.expire(now: now.addingTimeInterval(JarvisHeldLink<WatchAppLink>.lifetime + 1)), .dropped(.dictate))
+        XCTAssertEqual(held.accessChanged(.open, now: now.addingTimeInterval(70)), .nothing)
+
+        XCTAssertEqual(held.receive(.health, access: unknown, now: now), .held)
+        XCTAssertEqual(held.accessChanged(WatchLinkGate.access(isSignedOut: false, isSessionConfirmed: true), now: now), .open(.health))
+
+        XCTAssertEqual(held.receive(.voice, access: unknown, now: now), .held)
+        XCTAssertEqual(held.accessChanged(WatchLinkGate.access(isSignedOut: true, isSessionConfirmed: false), now: now), .dropped(.voice))
+        XCTAssertEqual(held.receive(.logLift, access: WatchLinkGate.access(isSignedOut: true, isSessionConfirmed: true), now: now), .dropped(.logLift))
+        XCTAssertEqual(held.receive(.menu, access: unknown, now: now), .held)
+        XCTAssertEqual(held.movedToBackground(), .dropped(.menu))
+        XCTAssertFalse(WatchLinkGate.needsGate(.endVoice))
+        XCTAssertTrue(WatchLinkGate.needsGate(.voice))
+        XCTAssertTrue(WatchLinkGate.needsGate(.menu))
+    }
+
     // MARK: Tapped notifications share the slot and the rules of links.
 
     private let itemID = "9a400b82-bb18-45a6-bb35-e6da757a3d27"

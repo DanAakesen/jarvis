@@ -40,6 +40,12 @@ function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | un
       return new ToolRefusal('That internal browser tab already exists.');
     case 'page_changed':
       return new ToolFailure('The page changed before the action could run.');
+    case 'confirmation_required':
+      return new ToolRefusal('That action needs Dan’s confirmation before it can run in the internal browser, so nothing was performed.');
+    case 'covered':
+      return new ToolRefusal('That control is covered by another element on the page, so it was not clicked.');
+    case 'blocked':
+      return new ToolRefusal('The internal browser blocked this action because it targets a password, payment-card, or verification-code field or value, or a restricted frame.');
     default:
       return undefined;
   }

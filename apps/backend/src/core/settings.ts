@@ -993,7 +993,7 @@ export async function buildAgentSettingsPayload(
     identity: settings.identity,
     aboutMe: settings.aboutMe,
     identityContractVersion: identityContract.version,
-    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality, presence),
+    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality),
     memory: settings.memory,
     research: { timeoutSeconds: settings.research.timeoutSeconds },
     capabilityInstructions: capabilityInstructions(

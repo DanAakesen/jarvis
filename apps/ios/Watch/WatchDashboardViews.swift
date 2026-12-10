@@ -27,26 +27,39 @@ struct WatchComplicationPreviewView: View {
     }
     var body: some View {
         let entry = WatchEntry(date: Date(), health: connection.snapshot, dashboard: connection.dashboard)
+        let upNext = WatchUpNextEntry(date: Date(), event: connection.dashboard?.agenda?.first, agendaKnown: connection.dashboard?.agenda != nil)
         GeometryReader { proxy in
             let width = min(193, proxy.size.width)
             let height = width * 82 / 193
             ScrollView {
                 JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     if kind == nil { Text("Synthetic data").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
-                    if kind == nil || kind == "nutrition" {
-                        WatchNutritionComplicationView(entry: entry).frame(width: width, height: height)
+                    if kind == nil || kind == "up-next" {
+                        WatchUpNextGlance(entry: upNext).frame(width: width, height: height)
                     }
-                    if kind == nil || kind == "protein-left" {
-                        WatchProteinLeftComplicationView(entry: entry).frame(width: 48, height: 48)
+                    if kind == nil || kind == "steps" {
+                        WatchStepsGlance(entry: entry).frame(width: width, height: height)
+                    }
+                    if kind == nil || kind == "nutrition" {
+                        WatchNutritionGlance(entry: entry).frame(width: width, height: height)
                     }
                     if kind == nil || kind == "home" {
-                        WatchHomeComplicationView(entry: entry).frame(width: width, height: height)
+                        WatchHomeGlance(entry: entry).frame(width: width, height: height)
                     }
                     if kind == nil || kind == "tasks" {
-                        WatchTasksComplicationView(entry: entry).frame(width: width, height: height)
+                        WatchTasksGlance(entry: entry).frame(width: width, height: height)
                     }
                     if kind == nil || kind == "body-fat" {
-                        WatchBodyFatComplicationView(entry: entry).frame(width: width, height: height)
+                        WatchBodyFatGlance(entry: entry).frame(width: width, height: height)
+                    }
+                    if kind == nil || kind == "round" {
+                        HStack(spacing: 8) {
+                            WatchTasksTodayGlance(entry: entry).frame(width: 52, height: 52)
+                            WatchActiveEnergyGlance(entry: entry).frame(width: 52, height: 52)
+                            WatchProteinLeftGlance(entry: entry).frame(width: 52, height: 52)
+                            WatchActionGlance(icon: .micFill, label: "Dictate a message").frame(width: 52, height: 52)
+                            WatchActionGlance(icon: .dumbbell, label: "Log a lift").frame(width: 52, height: 52)
+                        }
                     }
                 }
             }

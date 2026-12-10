@@ -11,6 +11,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchConnection")
     @Published private(set) var reachable = false
     @Published private(set) var connecting = true
+    /// The iPhone answered a request since the Watch came to the front, so it is signed in. A widget link opens only on
+    /// this. A failed dashboard read, a lost connection, a sign-out and the app going to the background reset it.
+    @Published private(set) var sessionConfirmed = false
     @Published private(set) var themeProfile = JarvisSharedThemeProfile.load()
     @Published private(set) var snapshot: WatchHealthSnapshot?
     @Published private(set) var dashboard: WatchDashboardSnapshot?
@@ -23,8 +26,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var signOutGeneration = 0
     /// True from `signOut()` until the iPhone next answers a request. Read this, never the error text.
     @Published private(set) var isSignedOut = false
-    /// True once the iPhone has answered at least one request since launch, so a gate can tell "not asked yet" from "signed out".
-    @Published private(set) var sessionConfirmed = false
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -41,7 +42,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         super.init()
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
-            reachable = true
+            reachable = true; connecting = false; sessionConfirmed = true
             var sample = WatchHealthSnapshot()
             sample.steps = 6420; sample.stepGoal = 8000
             sample.hourlySteps = [0, 0, 0, 0, 0, 100, 500, 600, 300, 100, 200, 400, 700, 500, 400, 300, 600, 700, 420, 600]
@@ -244,9 +245,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             saveDashboard(value)
             dashboardError = nil
         } catch {
+            sessionConfirmed = false
             guard epoch == cacheGeneration else { return }
-            // While signed out, only the iPhone's own answer can change that; a failed attempt tells nothing.
-            if isSignedOut, (error as? WatchFailure) != .signInRequired { return }
+            // signOut() already ran for a sign-in failure; any other failed attempt tells nothing while signed out.
+            if isSignedOut || (error as? WatchFailure) == .signInRequired { return }
             dashboardError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
@@ -254,6 +256,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     func recheckSession() async {
         await refreshDashboard()
     }
+    /// The Watch left the front: whether the iPhone is still signed in must be read again before a link may open.
+    func sessionNeedsRecheck() { sessionConfirmed = false }
     func refreshBrief(force: Bool = false) async {
         guard !briefRefreshing else { return }
         if !force, let cachedBrief, cachedBrief.isCurrent(at: Date()) { return }
@@ -269,6 +273,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             saveDashboard(current)
             briefError = nil
         } catch {
+            if (error as? WatchFailure) == .signInRequired { return }
             briefError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
@@ -384,6 +389,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     func signOut() {
         cacheGeneration = UUID()
         isSignedOut = true
+        sessionConfirmed = false
         dashboardError = WatchFailure.signInRequired.message
         healthError = nil
         briefError = nil
@@ -404,7 +410,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         if reachable != wasReachable {
             logger.info("Reachability changed: reachable=\(self.reachable) activation=\(WCSession.default.activationState.rawValue)")
         }
-        if reachable { connecting = false }
+        if reachable { connecting = false } else { sessionConfirmed = false }
         UserDefaults(suiteName: "group.com.danaakesen.jarvis")?.set(reachable, forKey: "watch.reachable")
         WidgetCenter.shared.reloadAllTimelines()
         if reachable {
