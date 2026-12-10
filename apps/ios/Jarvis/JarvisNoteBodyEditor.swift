@@ -67,6 +67,7 @@ final class JarvisNoteTextView: UITextView, UIGestureRecognizerDelegate {
     var lastFindMarks = JarvisNoteFindMarks()
     /// Called with the character index of a task's marker when its drawn box is tapped.
     var onCheckboxTap: ((Int) -> Void)?
+    var allowsCheckboxTap = true
     /// The layout manager does not retain its text storage, so the view keeps it.
     private var ownedStorage: NSTextStorage?
 
@@ -88,7 +89,7 @@ final class JarvisNoteTextView: UITextView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleTap(_ tap: UITapGestureRecognizer) {
-        guard tap.state == .ended, isEditable, let index = checkboxMarker(at: tap.location(in: self)) else { return }
+        guard tap.state == .ended, isEditable, allowsCheckboxTap, let index = checkboxMarker(at: tap.location(in: self)) else { return }
         onCheckboxTap?(index)
     }
 
@@ -96,7 +97,7 @@ final class JarvisNoteTextView: UITextView, UIGestureRecognizerDelegate {
         true
     }
 
-    /// The marker character of the task whose drawn box (with a little room around it) holds the point.
+    /// The marker character of the task whose drawn box holds the point, with at least a 44 pt target around it.
     private func checkboxMarker(at point: CGPoint) -> Int? {
         let local = CGPoint(x: point.x - textContainerInset.left, y: point.y - textContainerInset.top)
         let index = layoutManager.characterIndex(for: local, in: textContainer, fractionOfDistanceBetweenInsertionPoints: nil)
@@ -105,7 +106,8 @@ final class JarvisNoteTextView: UITextView, UIGestureRecognizerDelegate {
         let glyphs = layoutManager.glyphRange(forCharacterRange: NSRange(location: index, length: 1), actualCharacterRange: nil)
         let slot = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
         let line = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-        let target = CGRect(x: slot.minX - 12, y: line.minY - 6, width: JarvisNoteLayoutManager.side + 24, height: line.height + 12)
+        let width = max(44, JarvisNoteLayoutManager.side + 24), height = max(44, line.height + 12)
+        let target = CGRect(x: slot.midX - width / 2, y: line.midY - height / 2, width: width, height: height)
         return target.contains(local) ? index : nil
     }
 
@@ -136,6 +138,8 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
     @Binding var focused: Bool
     let label: String
     var findMarks = JarvisNoteFindMarks()
+    /// False while a save conflict is open: a tap on a box must not edit the note then.
+    var allowsCheckboxTap = true
     @Environment(\.isEnabled) private var isEnabled
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -162,6 +166,7 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
         defer { coordinator.updating = false }
         view.accessibilityLabel = label
         view.isEditable = isEnabled
+        view.allowsCheckboxTap = allowsCheckboxTap
         view.tintColor = UIColor(JarvisDesignPalette.current.accent)
         view.findMarks = findMarks
         if view.markedTextRange == nil {

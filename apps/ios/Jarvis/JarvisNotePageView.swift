@@ -270,7 +270,8 @@ struct JarvisNotePageView: View {
                                     if editing { focus = .body(block.id) }
                                     else if focus == .body(block.id) { focus = nil }
                                 }),
-                                label: copy.contentField, findMarks: marks(for: block.id)
+                                label: copy.contentField, findMarks: marks(for: block.id),
+                                allowsCheckboxTap: conflict == nil
                             )
                             .focused($focus, equals: .body(block.id))
                             .frame(minHeight: blocks.count == 1 ? 150 : 44, alignment: .top)
