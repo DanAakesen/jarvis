@@ -1,0 +1,72 @@
+import XCTest
+@testable import JarvisCore
+
+final class FactoryFloorTests: XCTestCase {
+    private func card(
+        _ number: Int, task: String? = nil, state: String = "Running", agent: String = "codex",
+        activity: String? = nil, ended: String? = nil, pr: String? = nil, closedAt: String? = nil
+    ) -> String {
+        let activityJSON = activity.map { "\"\($0)\"" } ?? "null"
+        let endedJSON = ended.map { "\"\($0)\"" } ?? "null"
+        let taskJSON = task.map {
+            """
+            {"id":"\($0)","state":"\(state)","agent":"\(agent)","activity":\(activityJSON),"attemptCount":1,\
+            "branch":null,"startedAt":null,"latestSessionEndReason":\(endedJSON)}
+            """
+        } ?? "null"
+        let prJSON = pr.map { "{\"number\":\(number + 100),\"url\":\"https://github.com/example/example/pull/1\",\"draft\":false,\"checks\":\"\($0)\"}" } ?? "null"
+        let closedJSON = closedAt.map { "\"\($0)\"" } ?? "null"
+        return """
+        {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)",\
+        "taskCode":null,"labels":[],"worker":null,"state":"open","updatedAt":"2026-01-01T00:00:00Z",\
+        "closedAt":\(closedJSON),"blockedBy":[]},"pr":\(prJSON),"task":\(taskJSON)}
+        """
+    }
+
+    private func board(needs: [String] = [], progress: [String] = [], review: [String] = [], done: [String] = []) throws -> FactoryBoard {
+        let json = """
+        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-01-01T00:00:00Z","stale":false,"columns":[\
+        {"id":"needs_dan","cards":[\(needs.joined(separator: ","))]},\
+        {"id":"in_progress","cards":[\(progress.joined(separator: ","))]},\
+        {"id":"in_review","cards":[\(review.joined(separator: ","))]},\
+        {"id":"done","cards":[\(done.joined(separator: ","))]}]}
+        """
+        return try JSONDecoder().decode(FactoryBoard.self, from: Data(json.utf8))
+    }
+
+    func testFloorSortsRunningFurthestAlongAndKeepsNeedsYouFirst() throws {
+        let board = try board(
+            needs: [card(5, task: "50", state: "NeedsAttention", ended: "crashed")],
+            progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
+            review: [card(3, task: "30", pr: "success")]
+        )
+        let rows = FactoryFloor.floorRows(from: board)
+        XCTAssertEqual(rows.needsYou.map(\.id), [5])
+        XCTAssertEqual(rows.running.map(\.id), [3, 2, 1])
+        XCTAssertEqual(rows.needsYou[0].note, .sessionCrashed)
+        XCTAssertEqual(rows.running[0].note, .checksPassed)
+        XCTAssertEqual(rows.running[2].note, .noPullRequest)
+    }
+
+    func testSummaryCountsOnlyWhatTheBoardCanSay() throws {
+        let now = ISO8601DateFormatter().date(from: "2026-03-10T12:00:00Z")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let board = try board(
+            needs: [card(5, task: "50", state: "NeedsAttention", pr: "failure"), card(6, task: "60", state: "NeedsAttention")],
+            progress: [card(1, task: "10"), card(2, task: "20", pr: "pending")],
+            done: [card(7, closedAt: "2026-03-10T08:00:00Z"), card(8, closedAt: "2026-03-09T08:00:00Z")]
+        )
+        let summary = FactoryFloor.summary(from: board, now: now, calendar: calendar)
+        XCTAssertEqual(summary, FactoryFloorSummary(running: 2, coding: 1, needsYou: 2, failing: 1, mergedToday: 1))
+    }
+
+    func testNavigationTargetKeepsOldLinksAndAddsTheNewTabs() {
+        XCTAssertEqual(FactoryNavigationTarget(legacySegment: "releases").segment, .releases)
+        XCTAssertEqual(FactoryNavigationTarget(legacySegment: "tasks").segment, .tasks)
+        XCTAssertEqual(FactoryNavigationTarget(legacySegment: "detail").segment, .floor)
+        let needs = FactoryNavigationTarget(legacySegment: "needs_dan")
+        XCTAssertEqual(needs.segment, .board)
+        XCTAssertEqual(needs.column, .needsDan)
+    }
+}

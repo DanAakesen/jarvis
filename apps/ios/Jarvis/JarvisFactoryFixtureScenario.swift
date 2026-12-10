@@ -40,7 +40,8 @@ enum JarvisFactoryFixtureScenario {
 #endif
         let transport = try TaskHistoryFixtureTransport(
             base: FixtureTransport(scenario: scenario),
-            history: history
+            history: history,
+            mergeable: state == .merge
         )
         let client = try JarvisClient(
             configuration: JarvisClientConfiguration(
@@ -140,8 +141,48 @@ enum JarvisFactoryFixtureScenario {
               "attemptCount":1,"branch":"factory/synthetic","startedAt":"2026-10-30T08:00:00Z",
               "latestSessionEndReason":null
             }
+          },{
+            "issue":{
+              "number":12,"url":"https://github.com/example/example/issues/12","title":"Synthetic layout task",
+              "taskCode":null,"labels":["factory"],"worker":"Codex","state":"open",
+              "updatedAt":"2026-10-30T08:10:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,
+            "task":{
+              "id":"23","state":"Running","agent":"codex","activity":"Editing a synthetic file",
+              "attemptCount":1,"branch":"factory/synthetic-layout","startedAt":"2026-10-30T08:10:00Z",
+              "latestSessionEndReason":null
+            }
           }],
-          "in_review":[],"ready":[],"backlog":[],
+          "in_review":[{
+            "issue":{
+              "number":13,"url":"https://github.com/example/example/issues/13","title":"Synthetic review example",
+              "taskCode":null,"labels":["factory"],"worker":"Codex","state":"open",
+              "updatedAt":"2026-10-30T08:20:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":{"number":20,"url":"https://github.com/example/example/pull/20","draft":false,"checks":"success"},
+            "task":{
+              "id":"24","state":"Running","agent":"codex","activity":null,
+              "attemptCount":1,"branch":"factory/synthetic-review","startedAt":"2026-10-30T08:20:00Z",
+              "latestSessionEndReason":null
+            }
+          }],
+          "ready":[{
+            "issue":{
+              "number":14,"url":"https://github.com/example/example/issues/14","title":"Synthetic ready issue",
+              "taskCode":null,"labels":["usage"],"worker":null,"state":"open",
+              "updatedAt":"2026-10-30T08:25:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,"task":null
+          }],
+          "backlog":[{
+            "issue":{
+              "number":15,"url":"https://github.com/example/example/issues/15","title":"Synthetic backlog issue",
+              "taskCode":null,"labels":[],"worker":null,"state":"open",
+              "updatedAt":"2026-10-30T08:26:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,"task":null
+          }],
           "needs_dan":[{
             "issue":{
               "number":10,"url":"https://github.com/example/example/issues/10","title":"Synthetic decision",
@@ -381,7 +422,7 @@ enum JarvisFactoryFixtureScenario {
 private struct TaskHistoryFixtureTransport: HTTPTransport {
     let base: FixtureTransport
     let history: Data
-
+    var mergeable = false
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         if request.method == .get, request.url.path == "/api/factory/tasks/21/status" {
             let scenario = Data(#"{"version":1,"interactions":[\#(deliveryStatusResponse)]}"#.utf8)
@@ -466,7 +507,7 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
               "headSha":"abcdef0123456789abcdef0123456789abcdef01","checks":"passed","checkRuns":[
                 {"name":"Synthetic iOS checks","state":"passed","conclusion":"success","url":null,"runId":52}
               ]},
-            "deployment":null,"canMerge":false,"canRerun":false
+            "deployment":null,"canMerge":\#(mergeable),"canRerun":false
           }}
         }
         """#
