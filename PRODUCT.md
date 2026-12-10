@@ -62,7 +62,7 @@ List Tasks by their current state, not by stale chat text. Dan can create, find,
 
 ### Calendar
 
-Browse and edit the primary Google Calendar used by Home, Chat and Voice. Tap a timed or all-day event on the Day or Week timeline, or an agenda row, to open the native editor. Edit its title, schedule, location, notes and repeat settings, or delete it. Recurring occurrences offer **This event** or **Entire series**. Schedule combines appointments with tasks and keeps their actions distinct.
+Browse and edit the owner's Google calendars used by Home, Chat and Voice, in Agenda, Week and Month views. Create, edit, move and delete events inline, with repeat settings, a reminder, the calendar, a place and notes. A repeating event offers **This event**, **This and later** and **Entire series**. Search finds events across the calendars. Switch calendars on or off and pick where new events go; read-only calendars and events say so. Before Google consent only the main calendar is connected and the app says so; iCloud calendars are not connected yet. Schedule combines appointments with tasks and keeps their actions distinct.
 
 ### Appearance
 
