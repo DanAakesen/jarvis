@@ -24,9 +24,8 @@ struct JarvisLiftEditorSheet: View {
     }
 
     private var edit: JarvisLiftEdit? {
-        guard let kg = Double(weight.replacingOccurrences(of: ",", with: ".")),
-              let r = Int(reps), let s = Int(sets) else { return nil }
-        if case .vault = lift.source, kg <= 0 { return nil }
+        guard let kg = JarvisNumberInput.decimal(weight),
+              let r = JarvisNumberInput.integer(reps), let s = JarvisNumberInput.integer(sets) else { return nil }
         let value = JarvisLiftEdit(exerciseName: name, weightKg: kg, reps: r, sets: s)
         return value.isValid ? value : nil
     }

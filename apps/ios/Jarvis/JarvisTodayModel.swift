@@ -7,6 +7,15 @@ enum JarvisTodayFailure: Equatable, Error {
     case failed
 }
 
+/// The outcome of saving a workout or max lift.
+enum JarvisTrainingLogResult: Equatable {
+    case saved
+    /// Kept on the iPhone; `rejected` is true when the server refused it.
+    case notSent(rejected: Bool)
+    /// There is no connection to the server in this build, so nothing was kept.
+    case unavailable
+}
+
 /// One block of Today: what was last loaded, whether a load is running and why the last one failed.
 struct JarvisTodaySection<Value: Equatable>: Equatable {
     var value: Value?
@@ -59,6 +68,9 @@ final class JarvisTodayModel: ObservableObject {
     var healthClient: JarvisHealthClient? { dependencies.healthClient }
     var notesClient: JarvisNotesClient? { dependencies.notes }
     var isFixture: Bool { dependencies.fixture != nil }
+    private lazy var trainingOutbox: JarvisTrainingOutbox? = dependencies.healthClient.map {
+        JarvisTrainingOutbox(sender: $0, storage: JarvisUserDefaultsTrainingStorage())
+    }
 
     @Published private(set) var pinnedNotePaths: [String] = []
     @Published private(set) var pinnedNoteTitles: [String: String] = [:]
@@ -227,23 +239,45 @@ final class JarvisTodayModel: ObservableObject {
         await loadTasks(force: true)
     }
 
-    /// Saves a gym log on `day`, at the current time of day, through the vault path.
-    func saveGymLog(session: JarvisGymSessionType, lift: JarvisGymLift?, on day: Date) async throws {
-        let calendar = Calendar.current
-        let time = calendar.dateComponents([.hour, .minute], from: dependencies.now())
-        var parts = calendar.dateComponents([.year, .month, .day], from: day)
-        parts.hour = time.hour
-        parts.minute = time.minute
-        let entry = JarvisGymLogEntry(
-            performedAt: calendar.date(from: parts) ?? day, session: session, lift: lift
-        )
-        try await dependencies.gym.save(entry)
+    /// Saves a workout or max lift through the on-device outbox: the entry is stored first, so it is never lost and
+    /// never counted as saved before the server has accepted it.
+    func logTraining(_ payload: JarvisPendingTraining.Payload) async -> JarvisTrainingLogResult {
         if isFixture {
-            workouts.value = (workouts.value ?? []) + [entry]
-        } else {
+            if case let .workout(groups, minutes, startedAt) = payload {
+                let entry = JarvisGymLogEntry(
+                    performedAt: startedAt, session: .strength, muscleGroups: groups, durationMinutes: Double(minutes ?? 0)
+                )
+                workouts.value = (workouts.value ?? []) + [entry]
+            }
+            return .saved
+        }
+        guard let outbox = trainingOutbox else { return .unavailable }
+        switch await outbox.submit(payload) {
+        case .saved:
             await loadWorkouts()
+            return .saved
+        case .notSent(let rejected):
+            return .notSent(rejected: rejected)
         }
     }
+
+    /// Sends what is waiting on this iPhone and reloads the workouts when something went through.
+    @discardableResult
+    func flushTrainingOutbox() async -> Int {
+        guard let outbox = trainingOutbox else { return 0 }
+        let saved = await outbox.flush()
+        if saved > 0 { await loadWorkouts() }
+        return saved
+    }
+
+    func pendingTraining() async -> [JarvisPendingTraining] { await trainingOutbox?.entries ?? [] }
+
+    func retryPendingTraining(_ id: UUID) async {
+        guard let outbox = trainingOutbox else { return }
+        if await outbox.retry(id) == .saved { await loadWorkouts() }
+    }
+
+    func discardPendingTraining(_ id: UUID) async { await trainingOutbox?.discard(id) }
 
     // MARK: Private
 
@@ -378,6 +412,7 @@ final class JarvisTodayModel: ObservableObject {
     }
 
     private func loadWorkouts() async {
+        await trainingOutbox?.flush()
         let today = timeCalendar.startOfDay(for: now)
         let since = timeCalendar.date(byAdding: .day, value: -29, to: today) ?? today
         let result = await fetch { try await self.dependencies.gym.entries(since: since) }

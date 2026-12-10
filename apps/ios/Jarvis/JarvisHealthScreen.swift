@@ -161,6 +161,12 @@ struct JarvisHealthPage: View {
             )
             .accessibilityIdentifier("health.lift.writeError")
         }
+        if snapshot.workoutWriteFailed {
+            JarvisFailureNotice(
+                title: "The workout change could not be confirmed. Refresh before trying again."
+            )
+            .accessibilityIdentifier("health.workout.writeError")
+        }
         if let failure = snapshot.primaryFailure {
             JarvisFailureNotice(
                 title: failure.title(language: snapshot.language),

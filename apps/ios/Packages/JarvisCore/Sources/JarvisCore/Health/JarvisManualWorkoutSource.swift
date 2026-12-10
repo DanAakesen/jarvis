@@ -1,15 +1,10 @@
 import Foundation
 
-/// Includes sessions saved by Jarvis in Home and Health even while the vault copy is pending.
-/// Legacy app logs remain a separate compatibility source; this adapter performs no writes.
+/// Includes workouts saved by Jarvis in Home and Health. This adapter performs no writes.
 public struct JarvisManualWorkoutSource: JarvisGymLogStore {
     private let client: JarvisHealthClient
 
     public init(client: JarvisHealthClient) { self.client = client }
-
-    public func save(_ entry: JarvisGymLogEntry) async throws {
-        throw JarvisGymLogError.unavailable
-    }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
         let entries = try await client.recentWorkouts(limit: 100)
@@ -24,7 +19,7 @@ public struct JarvisManualWorkoutSource: JarvisGymLogStore {
             case .cardio: .cardio
             case .other: .other
             }
-            return JarvisGymLogEntry(performedAt: date, session: session,
+            return JarvisGymLogEntry(performedAt: date, session: session, muscleGroups: entry.muscleGroups,
                 durationMinutes: Double(entry.durationMinutes ?? 0), manualWorkoutID: entry.id)
         }
     }
@@ -34,8 +29,6 @@ public struct JarvisSyncedWorkoutSource: JarvisGymLogStore {
     private let client: JarvisHealthClient
 
     public init(client: JarvisHealthClient) { self.client = client }
-
-    public func save(_ entry: JarvisGymLogEntry) async throws { throw JarvisGymLogError.unavailable }
 
     public func entries(since: Date) async throws -> [JarvisGymLogEntry] {
         let start = JarvisHealthPeriod.make(.today, now: since).startDate
