@@ -921,6 +921,7 @@ try {
     provider: config.webSearch.tavilyApiKey ? createTavilyProvider({ apiKey: config.webSearch.tavilyApiKey }) : undefined,
     store: database ? createWebSearchStore(database.pool) : createMemoryWebSearchStore(),
     monthlyCreditCap: config.webSearch.monthlyCreditCap,
+    dailyCreditCap: config.webSearch.dailyCreditCap,
   });
   const htmlResearchModule = htmlArtifactStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createHtmlResearchModule(

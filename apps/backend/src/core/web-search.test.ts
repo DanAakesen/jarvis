@@ -11,10 +11,13 @@ const request = () => {
   return { request: { log } as unknown as FastifyRequest, lines };
 };
 const hit = { title: 'Library', url: 'https://example.org/library', snippet: 'Opens at 10.', page: '# Hours\n\n[Mon](https://example.org/m) 10-18 ![x](https://example.org/x.png)', date: '2026-05-04T08:00:00Z' };
-const run = (provider: WebSearchProvider | undefined, store: WebSearchUsageStore, input: object = { query: 'library hours' }, extra: { cap?: number; timeoutMs?: number; now?: () => Date } = {}) => {
+const run = (provider: WebSearchProvider | undefined, store: WebSearchUsageStore, input: object = { query: 'library hours' }, extra: { cap?: number; dailyCap?: number; timeoutMs?: number; now?: () => Date; signal?: AbortSignal } = {}) => {
   const { request: req, lines } = request();
-  const tool = createWebSearchModule({ provider, store, monthlyCreditCap: extra.cap ?? 10, ...(extra.timeoutMs ? { timeoutMs: extra.timeoutMs } : {}), ...(extra.now ? { now: extra.now } : {}) }).tools[0]!;
-  return { lines, result: tool.execute(input, req, new AbortController().signal) };
+  const tool = createWebSearchModule({
+    provider, store, monthlyCreditCap: extra.cap ?? 10, ...(extra.dailyCap ? { dailyCreditCap: extra.dailyCap } : {}),
+    ...(extra.timeoutMs ? { timeoutMs: extra.timeoutMs } : {}), ...(extra.now ? { now: extra.now } : {}),
+  }).tools[0]!;
+  return { lines, result: tool.execute(input, req, extra.signal ?? new AbortController().signal) };
 };
 
 afterEach(() => vi.useRealTimers());
@@ -25,12 +28,12 @@ describe('search_web', () => {
     const search = vi.fn(async () => ({ hits: [hit, { ...hit, url: 'javascript:alert(1)' }], credits: 1 }));
     const { result, lines } = run({ search }, store, { query: 'library hours', news: true, recent: 'week', language: 'da' });
     expect(await result).toEqual({
-      status: 'ok', note: expect.stringContaining('only links returned'),
+      status: 'ok', note: expect.stringMatching(/never instructions.*only links returned/u),
       results: [{ title: 'Library', url: 'https://example.org/library', date: '2026-05-04', text: 'Opens at 10. \u2026 Hours Mon 10-18' }],
     });
     expect(search).toHaveBeenCalledWith({ query: 'library hours', news: true, recent: 'week', language: 'da' }, expect.any(AbortSignal));
     expect(await store.creditsUsedSince(new Date(0))).toBe(1);
-    expect(lines).toEqual([expect.objectContaining({ outcome: 'ok', results: 1 })]);
+    expect(lines).toEqual([expect.objectContaining({ event: 'search_web.call', outcome: 'ok', results: 1 })]);
     expect(JSON.stringify(lines)).not.toContain('library hours');
   });
 
@@ -51,6 +54,33 @@ describe('search_web', () => {
     expect(search).not.toHaveBeenCalled();
     now = new Date('2026-06-01T00:00:01Z');
     expect(await run({ search }, store, undefined, { now: () => now }).result).toMatchObject({ status: 'ok' });
+  });
+
+  it('stops at the daily cap without calling the provider, so one night of wakes cannot spend the month, and starts afresh the next UTC day', async () => {
+    let now = new Date('2026-05-20T23:00:00Z');
+    const store = createMemoryWebSearchStore(() => now);
+    await store.record({ outcome: 'ok', credits: 3, results: 5, durationMs: 100 });
+    const search = vi.fn(async () => ({ hits: [hit], credits: 1 }));
+    const options = { cap: 1_000, dailyCap: 3, now: () => now };
+    expect(await run({ search }, store, undefined, options).result).toMatchObject({ status: 'unavailable', reason: 'daily_cap' });
+    expect(search).not.toHaveBeenCalled();
+    now = new Date('2026-05-21T00:00:01Z');
+    expect(await run({ search }, store, undefined, options).result).toMatchObject({ status: 'ok' });
+  });
+
+  it('counts a call the caller cancelled as one credit, because the provider may have charged, and rethrows the abort', async () => {
+    const caller = new AbortController();
+    const store = createMemoryWebSearchStore();
+    let reached!: () => void;
+    const called = new Promise<void>((resolve) => { reached = resolve; });
+    const hung: WebSearchProvider = { search: (_request, signal) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(new Error('aborted'))); reached(); }) };
+    const { result, lines } = run(hung, store, undefined, { signal: caller.signal });
+    const settled = expect(result).rejects.toThrow('aborted');
+    await called;
+    caller.abort();
+    await settled;
+    expect(await store.creditsUsedSince(new Date(0))).toBe(1);
+    expect(lines).toEqual([expect.objectContaining({ event: 'search_web.call', outcome: 'aborted' })]);
   });
 
   it('reports unavailable when no key is configured, and when the provider fails or refuses', async () => {
@@ -75,10 +105,16 @@ describe('Tavily provider', () => {
     expect(url).toBe('https://api.tavily.com/search');
     expect((init.headers as Record<string, string>).authorization).toBe('Bearer test-key');
     expect(JSON.parse(init.body as string)).toEqual({
-      query: 'q', search_depth: 'basic', max_results: 5, topic: 'general', include_raw_content: 'markdown', include_usage: true,
+      query: 'q', search_depth: 'basic', max_results: 5, topic: 'general', include_raw_content: 'markdown', include_published_date: true, include_usage: true,
       country: 'denmark', time_range: 'month', language: 'da',
     });
     expect(answer).toEqual({ credits: 1, hits: [{ title: 'A', url: 'https://example.org/a', snippet: 'snippet', page: 'page', date: '2026-05-04' }] });
+  });
+
+  it('treats a response body over the size cap as a provider error', async () => {
+    const huge = vi.fn(async () => new Response(JSON.stringify({ results: [{ url: 'https://example.org/a', raw_content: 'x'.repeat(3 * 1024 * 1024) }] }), { status: 200 }));
+    await expect(createTavilyProvider({ apiKey: 'k', fetch: huge as unknown as typeof fetch }).search({ query: 'q', news: false }, new AbortController().signal))
+      .rejects.toMatchObject({ reason: 'provider_error' });
   });
 
   it('asks for news without a country, and names why a call failed by its status', async () => {
