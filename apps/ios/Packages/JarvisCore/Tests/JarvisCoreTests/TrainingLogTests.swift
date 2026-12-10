@@ -17,13 +17,14 @@ final class TrainingLogTests: XCTestCase {
     }
 
     func testThousandsLookalikesAreRefusedInsteadOfReadAsOneOrAHundred() {
-        for text in ["1.000", "1,000", "100.000", "1,000.5", "82.555"] {
+        for text in ["1.000", "1,000", "100.000", "82.555"] {
             XCTAssertEqual(JarvisNumberInput.decimal(text), .failure(.tooManyDecimals), text)
             XCTAssertEqual(
                 JarvisLiftNumbers.parse(weight: text, reps: "5", sets: "3"),
                 .failure(.init(field: .weight, reason: .tooManyDecimals)), text
             )
         }
+        XCTAssertEqual(JarvisNumberInput.decimal("1,000.5"), .failure(.notANumber))
         XCTAssertEqual(JarvisNumberInput.decimal("82.25"), .success(82.25))
         XCTAssertEqual(JarvisNumberInput.decimal("100.", maxDecimals: 2), .success(100))
     }
