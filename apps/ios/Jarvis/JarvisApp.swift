@@ -12,6 +12,8 @@ struct JarvisApp: App {
                 JarvisComponentGallery()
                     .jarvisDesignRoot()
                     .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+            } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
+                JarvisOrbPreviewScreen()
             } else {
                 #if targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
