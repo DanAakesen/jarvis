@@ -95,9 +95,12 @@ describe('Windows turn routing', () => {
     expect(shared).toContain('pass url to navigate this shared tab');
     expect(shared).toContain('click any listed control');
     expect(shared).toContain('replaces the field’s content');
-    expect(shared).toContain('Enter to submit');
-    expect(shared).toContain('Ctrl+A and Ctrl+Enter');
-    expect(shared).toContain('Password, payment-card and one-time/verification code fields and values are never available');
+    expect(shared).toContain('submit by clicking the page’s own button');
+    expect(shared).toContain('Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation');
+    expect(shared).not.toContain('Enter to submit');
+    expect(shared).not.toContain('empty text clears it');
+    expect(shared).not.toContain('empty clears it');
+    expect(shared).toContain('password, payment-card and one-time/verification code fields and values are never available');
     expect(shared).toContain('make ONE call with mode "observe"');
     expect(shared).toContain('ONLY when Dan explicitly asks for it');
     expect(shared).toContain('ask whether to use the external browser (Chrome) instead of switching silently');
@@ -107,7 +110,9 @@ describe('Windows turn routing', () => {
     expect(unshared).toContain('external browser (Chrome');
     expect(unshared).toContain('only navigate, read, click links, scroll and wait');
     expect(unshared).toContain('form controls, typing, selecting, keys and focused typing require a shared tab');
-    expect(unshared).toContain('Password, payment-card and one-time/verification code fields and values are never available');
+    expect(unshared).toContain('password, payment-card and one-time/verification code fields and values are never available');
+    expect(unshared).not.toContain('Enter to submit');
+    expect(unshared).not.toContain('empty clears it');
     expect(unshared).toContain('By default, web navigation');
     expect(unshared).toContain('ONLY when Dan explicitly asks for it');
     expect(windowsPresentation('desktop', true)).toContain('By default, web navigation');

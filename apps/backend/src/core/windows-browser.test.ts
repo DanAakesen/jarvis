@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createBrowserAgent, createBrowserAgentModule, createJevBrowserPlanner } from './browser-agent.js';
-import { isSafeInternalBrowserKeySequence, isSafeKeySequence } from './keyboard-actions.js';
+import {
+  isInternalBrowserConfirmationKeySequence,
+  isIrreversibleKeySequence,
+  isSafeInternalBrowserKeySequence,
+  isSafeKeySequence,
+} from './keyboard-actions.js';
 import { confirmToolCall } from './tool-calls.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { WindowsBrowserChannel, type WindowsBrowserFrame, type WindowsBrowserRequest } from './windows-browser.js';
@@ -934,7 +939,7 @@ describe('Windows pane operations', () => {
       { operation: 'click' as const, targetIndex: 0, confidence: 1 },
       { operation: 'type_focused' as const, text: 'nordic', confidence: 1 },
       { operation: 'click' as const, targetIndex: 1, confidence: 1 },
-      { operation: 'keys' as const, keys: ['Enter'] as const, confidence: 1 },
+      { operation: 'keys' as const, keys: ['Tab'] as const, confidence: 1 },
       { operation: 'done' as const, confidence: 1 },
     ];
     let decisionIndex = 0;
@@ -943,17 +948,94 @@ describe('Windows pane operations', () => {
       { generateText: async () => null, verifyCompletion: async () => true },
     );
     const result = await windowsTurn.run(origin, () =>
-      agent.runSharedTask({ goal: 'Search for "nordic" and press Enter', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal));
+      agent.runSharedTask({ goal: 'Search for "nordic" and move to the next field', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal));
     expect(result).toMatchObject({ status: 'completed', tabId });
     expect(JSON.stringify(result)).not.toContain(grant);
     expect(sentActs).toHaveLength(4);
     expect(sentActs[0]).toMatchObject({ action: 'click', elementIndex: 0, snapshotId: 'snap-0' });
     expect(sentActs[1]).toMatchObject({ action: 'type_focused', text: 'nordic', snapshotId: 'snap-1' });
     expect(sentActs[2]).toMatchObject({ action: 'click', elementIndex: 1, snapshotId: 'snap-2' });
-    expect(sentActs[3]).toMatchObject({ action: 'keys', keys: ['Enter'], snapshotId: 'snap-3', requiresConfirmation: false });
+    expect(sentActs[3]).toMatchObject({ action: 'keys', keys: ['Tab'], snapshotId: 'snap-3', requiresConfirmation: false });
     for (const act of sentActs) expect(act).not.toHaveProperty('confirmed');
     expect(sentActs[1]).not.toHaveProperty('elementIndex');
     expect(sentActs[3]).not.toHaveProperty('elementIndex');
+
+    // Internal browser keys with Enter or Space (alone, with Shift, or in a sequence) always carry requiresConfirmation: true.
+    for (const confirmKeys of [['Enter'], ['Shift+Enter'], ['Space'], ['Shift+Space'], ['Tab', 'Tab', 'Enter'], ['Delete'], ['Ctrl+Enter']] as const) {
+      expect(isInternalBrowserConfirmationKeySequence(confirmKeys), JSON.stringify(confirmKeys)).toBe(true);
+      sentActs.length = 0;
+      let sent = false;
+      const keyAgent = createBrowserAgent(
+        { decide: async () => sent ? { operation: 'done', confidence: 1 } : { operation: 'keys', keys: confirmKeys, confidence: 1 } },
+        { generateText: async () => null, verifyCompletion: async () => true },
+      );
+      await windowsTurn.run(origin, () =>
+        keyAgent.runSharedTask({ goal: 'Move focus', screenDescription: 'Form tab' }, {
+          ...sharedRequest,
+          server: {
+            ...sharedRequest.server,
+            workspaceCommands: {
+              execute: async () => undefined,
+              requestWindowsBrowser: vi.fn(async (_o: unknown, op: WindowsBrowserRequest) => {
+                if (op.kind === 'inspect') {
+                  return { tabId, snapshotId: randomUUID(), title: 'Form', url: 'https://example.org/form', elements: [] };
+                }
+                if (op.kind === 'act') {
+                  sent = true;
+                  sentActs.push(op.input as unknown as Record<string, unknown>);
+                  return { acted: true, action: op.input.action };
+                }
+                throw new Error('Unexpected op');
+              }),
+            },
+          },
+        } as unknown as FastifyRequest, new AbortController().signal));
+      expect(sentActs).toHaveLength(1);
+      expect(sentActs[0]).toMatchObject({ action: 'keys', keys: confirmKeys, requiresConfirmation: true });
+      expect(sentActs[0]).not.toHaveProperty('confirmed');
+    }
+    // Chrome's key irreversibility check is untouched for plain Enter/Space/Shift+Enter/Tab,Tab,Enter.
+    for (const chromeSafe of [['Enter'], ['Shift+Enter'], ['Space'], ['Tab', 'Tab', 'Enter']] as const) {
+      expect(isIrreversibleKeySequence(chromeSafe), JSON.stringify(chromeSafe)).toBe(false);
+    }
+
+    // Internal browser type requires the typed text to match an exact quoted value in the owner's goal.
+    sentActs.length = 0;
+    let typedOnce = false;
+    const quotedTypeAgent = createBrowserAgent(
+      { decide: async () => typedOnce ? { operation: 'done', confidence: 1 } : { operation: 'type', targetIndex: 0, confidence: 1 } },
+      { generateText: async () => { typedOnce = true; return 'nordic'; }, verifyCompletion: async () => true },
+    );
+    await expect(windowsTurn.run(origin, () =>
+      quotedTypeAgent.runSharedTask({ goal: 'Search for "nordic"', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal)))
+      .resolves.toMatchObject({ status: 'completed', tabId });
+    expect(sentActs).toHaveLength(1);
+    expect(sentActs[0]).toMatchObject({ action: 'type', elementIndex: 0, text: 'nordic' });
+
+    // Unquoted goal is refused before calling generateText or sending any act frame.
+    sentActs.length = 0;
+    const unquotedGenerate = vi.fn(async () => 'nordic');
+    const unquotedTypeAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1 }) },
+      { generateText: unquotedGenerate, verifyCompletion: async () => true },
+    );
+    await expect(windowsTurn.run(origin, () =>
+      unquotedTypeAgent.runSharedTask({ goal: 'Search for nordic', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /quoted in the goal/u.test(error.message));
+    expect(unquotedGenerate).not.toHaveBeenCalled();
+    expect(sentActs).toHaveLength(0);
+
+    // Mismatched model output (e.g. steered by page target data) is refused before sending any act frame.
+    const steeredTypeAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => 'page-steered text', verifyCompletion: async () => true },
+    );
+    await expect(windowsTurn.run(origin, () =>
+      steeredTypeAgent.runSharedTask({ goal: 'Search for "nordic"', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolRefusal && /quoted in the goal/u.test(error.message));
+    expect(sentActs).toHaveLength(0);
 
     // Irreversible click/keys never send confirmed: true; client confirmation_required surfaces cleanly as ToolRefusal.
     const confirmActs: Array<Record<string, unknown>> = [];
@@ -1074,10 +1156,11 @@ describe('Windows pane operations', () => {
       sharedPlannerAgent.runSharedTask({ goal: 'Press Ctrl+L then Enter', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal));
     const sharedKeyCriteria = ((sharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
     const sharedLabels = Object.entries(sharedKeyCriteria).filter(([k]) => k !== 'none').map(([, v]) => v);
-    expect(sharedLabels).toContain('Enter');
+    expect(sharedLabels).toContain('Tab');
     expect(sharedLabels).toContain('Ctrl+A');
-    expect(sharedLabels).toContain('Ctrl+Enter');
+    expect(sharedLabels).toContain('Enter');
     expect(sharedLabels.some((label) => /Ctrl\+L|Ctrl\+F|Ctrl\+P|Alt\+|Insert|F\d/iu.test(label))).toBe(false);
+    expect((sharedBody!.state as { commonShortcuts: string[] }).commonShortcuts).toEqual(['Ctrl+A selects all in the focused field']);
 
     const unsharedPanel = vi.fn(async (_origin: unknown, op: WindowsBrowserRequest) => {
       if (op.kind === 'open') return { tabId };

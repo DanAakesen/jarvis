@@ -16,10 +16,10 @@ const commonKeySequences: readonly KeySequence[] = [
 ];
 
 const internalBrowserCommonKeySequences: readonly KeySequence[] = [
-  ['Enter'], ['Tab'], ['Shift+Tab'], ['Escape'], ['Space'], ['Backspace'], ['Delete'],
+  ['Tab'], ['Shift+Tab'], ['Escape'], ['Backspace'],
   ['Home'], ['End'], ['PageUp'], ['PageDown'],
   ['ArrowUp'], ['ArrowDown'], ['ArrowLeft'], ['ArrowRight'],
-  ['Ctrl+A'], ['Ctrl+Enter'],
+  ['Ctrl+A'],
 ];
 
 const shortcutHints: Record<string, readonly string[]> = {
@@ -109,6 +109,16 @@ export function isIrreversibleKeySequence(sequence: KeySequence): boolean {
       parsed.key.toLowerCase() === 'delete' ||
       (parsed.key.toLowerCase() === 'enter' && parsed.modifiers.includes('Ctrl'))
     );
+  });
+}
+
+/** Internal browser keys that require owner confirmation (Enter, Space, Delete, alone or with Shift/Ctrl). */
+export function isInternalBrowserConfirmationKeySequence(sequence: KeySequence): boolean {
+  return sequence.some(chord => {
+    const parsed = parseChord(chord);
+    if (!parsed) return false;
+    const key = parsed.key.toLowerCase();
+    return key === 'enter' || key === 'space' || key === 'delete';
   });
 }
 
