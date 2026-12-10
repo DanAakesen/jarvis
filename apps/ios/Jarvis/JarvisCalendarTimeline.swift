@@ -47,10 +47,14 @@ struct JarvisCalendarWeek: View {
                     .scrollIndicators(.hidden)
                     .refreshable { await model.load() }
                     .task(id: model.editor?.occurrence.id) {
-                        if model.editor != nil {
-                            // The grid gains its room for the box in this update; scroll once it has.
+                        if let session = model.editor {
+                            // The grid gains its room for the box in this update; scroll once it has, and again
+                            // shortly after in case the first pass ran before the new height was laid out.
+                            let target = hourId(editorGeometry(session, viewport: viewport.size.height).hour)
                             await Task.yield()
-                            proxy.scrollTo(Self.editorMarker, anchor: .top)
+                            proxy.scrollTo(target, anchor: .top)
+                            try? await Task.sleep(for: .milliseconds(120))
+                            if !Task.isCancelled { proxy.scrollTo(target, anchor: .top) }
                         } else if !placed {
                             proxy.scrollTo(hourId(JarvisCalendarMetrics.initialHour), anchor: .top)
                         }
@@ -410,26 +414,19 @@ struct JarvisCalendarWeek: View {
                 .padding(.leading, gutter + theme.spacing.small)
                 .padding(.top, geometry.top)
                 .zIndex(4)
-            Color.clear
-                .frame(width: JarvisCalendarMetrics.eventRing, height: JarvisCalendarMetrics.eventRing)
-                .id(Self.editorMarker)
-                .padding(.top, geometry.marker)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
         }
     }
 
-    private static let editorMarker = "calendar.week.editor"
-
-    /// Where the box starts, where the grid scrolls to, and how tall the box may be from there.
+    /// Where the box starts, the hour the grid scrolls to, and how tall the box may be from there.
     private func editorGeometry(_ session: JarvisCalendarEditSession, viewport: CGFloat)
-        -> (top: CGFloat, marker: CGFloat, maxHeight: CGFloat) {
+        -> (top: CGFloat, hour: Int, maxHeight: CGFloat) {
         let startY = format.clock(session.occurrence.start) * hour
         let endY = max(startY + JarvisCalendarMetrics.minimumEventHeight, format.clock(session.occurrence.end) * hour)
         let top = endY + theme.spacing.xxSmall
-        let marker = max(0, max(startY - hour, top - viewport * JarvisCalendarMetrics.editorLeadShare))
-        let room = viewport - (top - marker) - theme.spacing.small
-        return (top, marker, max(JarvisCalendarMetrics.editorMinimumFields, room))
+        let wanted = max(startY - hour, top - viewport * JarvisCalendarMetrics.editorLeadShare)
+        let scrollHour = min(23, max(0, Int((wanted / hour).rounded(.down))))
+        let room = viewport - (top - CGFloat(scrollHour) * hour) - theme.spacing.small
+        return (top, scrollHour, max(JarvisCalendarMetrics.editorMinimumFields, room))
     }
 }
 
