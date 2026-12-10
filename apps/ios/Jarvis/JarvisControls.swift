@@ -1463,6 +1463,8 @@ private struct JarvisControlGlyph: View {
     var body: some View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
+        // A text label grows with its word instead of being cut to the icon width.
+        let growsWithText = text != nil && !isBusy
         Group {
             if isBusy {
                 JarvisLoadingView(size: .inline)
@@ -1470,6 +1472,8 @@ private struct JarvisControlGlyph: View {
                 Text(text)
                     .font(JarvisFont.font(size: 13, weight: .semibold))
                     .foregroundStyle(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             } else if let systemImage {
                 Image(systemName: systemImage)
                     .symbolVariant(badge > 0 ? .fill : .none)
@@ -1477,7 +1481,9 @@ private struct JarvisControlGlyph: View {
                     .foregroundStyle(color)
             }
         }
-        .frame(width: JarvisControlMetrics.iconButtonVisible, height: JarvisControlMetrics.iconButtonVisible)
+        .padding(.horizontal, growsWithText ? theme.spacing.small : 0)
+        .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonVisible, height: JarvisControlMetrics.iconButtonVisible)
+        .frame(minWidth: JarvisControlMetrics.iconButtonVisible)
         .background {
             if isPrimary {
                 shape.fill(palette.accent)
@@ -1501,7 +1507,8 @@ private struct JarvisControlGlyph: View {
                     .accessibilityHidden(true)
             }
         }
-        .frame(width: JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
+        .frame(width: growsWithText ? nil : JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
+        .frame(minWidth: JarvisControlMetrics.iconButtonDiameter)
         .contentShape(Rectangle())
     }
 }
