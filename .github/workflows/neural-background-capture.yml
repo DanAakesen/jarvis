@@ -227,10 +227,35 @@ jobs:
           xcrun simctl io "$PHONE_ID" recordVideo --codec=h264 "$OUT/voice-thinking.mp4" & RECORDING=$!
           # The interrupt must reach simctl itself (xcrun does not pass it on), and the wait is bounded so a recording
           # that does not stop cannot run the step into its timeout.
-          sleep 8; pkill -INT -f "simctl io .*recordVideo" 2>/dev/null; kill -INT "$RECORDING" 2>/dev/null || true
+          sleep 8; pkill -INT -f "simctl io .*recordVideo" 2>/dev/null || true; kill -INT "$RECORDING" 2>/dev/null || true
           for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
-          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null; kill -KILL "$RECORDING" 2>/dev/null || true
+          # pkill exits 1 when nothing is left to kill, which ends the step under GitHub's `bash -e`.
+          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null || true; kill -KILL "$RECORDING" 2>/dev/null || true
           wait "$RECORDING" 2>/dev/null || true
+          # --- Voice screen in the new design (#2309): every state, dark and light, captions on and off, windows and
+          # the plus sheet. Names start with voice-new-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            VOICE_FIXTURE=(--screenshot-chat-fixture --screenshot-voice-fixture)
+            for state in listening thinking acting speaking muted opening connecting reconnecting error; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=$state
+              sleep 4; shot "voice-new-$state-$appearance"
+            done
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=listening --screenshot-voice-captions
+            sleep 4; shot "voice-new-captions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=reconnecting --screenshot-voice-captions
+            sleep 4; shot "voice-new-reconnecting-captions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=speaking --screenshot-voice-panel
+            sleep 15; shot "voice-new-window-captions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=speaking --screenshot-voice-panel --screenshot-voice-captions-off
+            sleep 15; shot "voice-new-window-nocaptions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=listening --screenshot-voice-captions-off
+            sleep 4; shot "voice-new-nocaptions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=listening --screenshot-voice-captions --screenshot-voice-plus
+            sleep 4; shot "voice-new-plus-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the Voice screen block. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures
