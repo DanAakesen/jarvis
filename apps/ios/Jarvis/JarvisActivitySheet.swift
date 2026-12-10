@@ -99,7 +99,9 @@ struct JarvisActivitySheet: View {
             .scrollIndicators(.visible)
             .accessibilityIdentifier("activity.list")
             .refreshable { await model.refreshActivity() }
-            .jarvisPageHeader { header }
+            // Its own header keeps its actions at the top until the sheet is rebuilt; it is not drawn again in the
+            // bottom floating bar.
+            .jarvisPageHeader { JarvisHeaderInfo { header } }
             }
             .jarvisAmbientBackground()
             .toolbar(.hidden, for: .navigationBar)

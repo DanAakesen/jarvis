@@ -802,6 +802,11 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
         .accessibilityLabel(title)
     }
 
+    private static func hitSlop(_ layout: Layout) -> CGFloat {
+        layout == .scrolling ? 0
+            : max(0, (JarvisSwiftUITheme.baseline.size.touchTarget - (JarvisControlMetrics.controlSmallHeight - 6)) / 2)
+    }
+
     private var choices: some View {
         let palette = design.palette
         return HStack(spacing: layout == .scrolling ? 6 : 1) {
@@ -822,7 +827,10 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                         .modifier(JarvisSelectionLens(namespace: namespace, isSelected: isSelected,
                                                       isSeparate: layout == .scrolling))
                         .frame(minHeight: layout == .scrolling ? JarvisSwiftUITheme.baseline.size.touchTarget : nil)
+                        // Drawn compact inside the row, but each segment still takes taps across the row's 44 pt.
+                        .padding(.vertical, Self.hitSlop(layout))
                         .contentShape(Rectangle())
+                        .padding(.vertical, -Self.hitSlop(layout))
                 }
                 .buttonStyle(JarvisSelectionPressStyle())
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
