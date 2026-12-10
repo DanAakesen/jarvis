@@ -291,6 +291,10 @@ struct ContentView: View {
                     if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
                     }
+                    if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-search=") }) {
+                        shell.presentSearch()
+                        shell.query = String(argument.dropFirst("--screenshot-search=".count))
+                    }
 #endif
                     workspaceRuntime.mapVoice = voiceModel
                     await workspaceRuntime.run()
@@ -326,9 +330,19 @@ struct ContentView: View {
                 }
 
                 if shell.isSearchPresented {
-                    JarvisSearchOverlay(
+                    JarvisSearchResultsOverlay(
                         shell: shell,
-                        bottomInset: keyboard.isVisible ? 0 : safeAreaInsets.bottom + JarvisShellMetrics.navHeight
+                        bottomInset: keyboard.isVisible ? 0 : safeAreaInsets.bottom + JarvisShellMetrics.navHeight,
+                        notesClient: notesClient,
+                        onOpen: { destination in
+                            shell.dismissSearch()
+                            navigate(to: destination)
+                        },
+                        onAsk: { text in
+                            shell.dismissSearch()
+                            chatHandoff = JarvisChatHandoff(text: text)
+                            navigate(to: .chat)
+                        }
                     )
                     .transition(.opacity)
                 }
