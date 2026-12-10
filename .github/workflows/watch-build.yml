@@ -112,7 +112,20 @@ jobs:
           boot_and_install "$RUNNER_TEMP/WatchBuild/Build/Products/Debug-watchsimulator/JarvisWatch.app"
           snap() { local name="$1" wait="$2"; shift 2; launch com.danaakesen.jarvis.watchkitapp --watch-fixture "$@"; sleep "$wait"; shot "$name"; }
           snap home 3
+          snap home-lower 3 --watch-dashboard-section=pages
+          snap home-offline 2 --watch-home-state=offline
+          snap home-signedout 2 --watch-home-state=signedout
+          snap home-failed 2 --watch-home-state=failed
+          snap home-loading 2 --watch-home-state=loading
+          snap home-empty 2 --watch-home-state=empty
+          snap start-chat 2 --watch-screen=start-chat
           snap chat 2 --watch-screen=chat
+          snap chat-offline 2 --watch-screen=chat --watch-chat-state=offline
+          snap chat-signedout 2 --watch-screen=chat --watch-chat-state=signedout
+          snap chat-failed 2 --watch-screen=chat --watch-chat-state=failed
+          snap chat-loading 2 --watch-screen=chat --watch-chat-state=loading
+          snap chat-empty 2 --watch-screen=chat --watch-chat-state=empty
+          snap chat-notsent 2 --watch-screen=chat --watch-chat-state=notsent
           snap menu 2 --watch-screen=actions
           snap chat-ready 2 --watch-screen=chat --watch-chat-long
           snap chat-draft 2 --watch-screen=chat --watch-chat-draft
