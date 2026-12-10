@@ -94,7 +94,7 @@ export function createMemoryVault(): MemoryVault {
       ]);
       for (const change of changes) if (change.sha === null) files.delete(change.path);
       for (const change of changes) if (change.sha !== null) files.set(change.path, blobs.get(change.sha)!);
-      return { commit: changes.length === 0 ? 'f'.repeat(40) : commit(changes[0]!.path, message), result };
+      return { commit: commit(changes[0]!.path, message), result };
     },
   };
 }

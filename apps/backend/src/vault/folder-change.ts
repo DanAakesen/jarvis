@@ -45,9 +45,15 @@ export function isWindowsCompatiblePath(path: string): boolean {
     });
 }
 
-/** A path the mirror carries to the PC: Markdown, shown by Notes and valid on Windows. */
-export function isMirrorableMarkdown(path: string, rules: FolderRules): boolean {
-  return /\.md$/iu.test(path) && path.split('/').every(rules.visibleSegment) && isWindowsCompatiblePath(path);
+/** The mirror's own approval rule for a path (policy.ts): Markdown, no segment starting with a dot or named _agent-activity, valid on Windows. */
+export function isMirrorableMarkdown(path: string): boolean {
+  return /\.md$/iu.test(path) && !path.split('/').some((segment) => segment.startsWith('.') || segment.toLowerCase() === '_agent-activity') &&
+    isWindowsCompatiblePath(path);
+}
+
+/** A file the mirror may carry whatever its extension: no dot-prefixed or _agent-activity segment. */
+function isVisibleFile(path: string): boolean {
+  return !path.split('/').some((segment) => segment.startsWith('.') || segment.toLowerCase() === '_agent-activity');
 }
 
 /** Inbox and PI hold operational documents that Jarvis manages, whatever their depth or capitalisation. */
@@ -89,30 +95,25 @@ function checkCount(files: readonly VaultTreeEntry[], expected: number, rules: F
 }
 
 /** Refuses a folder the mirror could not carry over safely: more files than it moves in a few runs, or a large share of the vault. */
-function checkMirrorSize(files: readonly VaultTreeEntry[], entries: readonly VaultTreeEntry[], rules: FolderRules): void {
-  const mirrored = files.filter((file) => isMirrorableMarkdown(file.path, rules)).length;
-  const total = entries.filter((entry) => entry.type === 'blob' && isMirrorableMarkdown(entry.path, rules)).length;
-  const limit = Math.min(maxMirrorableFiles, Math.floor(total * maxMirrorableShare));
+function checkMirrorSize(files: readonly VaultTreeEntry[], entries: readonly VaultTreeEntry[]): void {
+  const visible = files.filter((file) => isVisibleFile(file.path)).length;
+  if (visible > maxMirrorableFiles) {
+    throw new FolderChangeError(
+      422,
+      `This folder is too large to rename or delete in one go: it holds ${visible} files (notes and attachments) and the limit is ${maxMirrorableFiles}. Change it in smaller folders.`,
+    );
+  }
+  const mirrored = files.filter((file) => isMirrorableMarkdown(file.path)).length;
+  const total = entries.filter((entry) => entry.type === 'blob' && isMirrorableMarkdown(entry.path) &&
+    !isReservedFolderPath(entry.path) && !isOperationalDocumentPath(entry.path)).length;
+  const limit = Math.floor(total * maxMirrorableShare);
   if (mirrored > limit) {
     throw new FolderChangeError(
       422,
       `This folder is too large to rename or delete in one go: it holds ${mirrored} synced ${mirrored === 1 ? 'note' : 'notes'} and the limit is ${limit} ` +
-      `(at most ${maxMirrorableFiles}, and at most ${Math.round(maxMirrorableShare * 100)}% of the ${total} notes in the vault). Change it in smaller folders.`,
+      `(${Math.round(maxMirrorableShare * 100)}% of the ${total} synced notes in the vault). Change it in smaller folders.`,
     );
   }
-}
-
-/** A repeated rename after the commit landed but its answer was lost: the source is gone and the destination holds what was expected. */
-function recoverRename(
-  entries: readonly VaultTreeEntry[], from: string, to: string, expectedNotes: number, rules: FolderRules,
-): VaultTreeRewrite<FolderChangeResult> | undefined {
-  if (entries.some((entry) => entry.path === from || entry.path.startsWith(`${from}/`))) return undefined;
-  const files = entries.filter((entry) => entry.type !== 'tree' && entry.path.startsWith(`${to}/`));
-  if (files.length === 0 || files.some((file) => file.type !== 'blob' || file.mode !== '100644')) return undefined;
-  const moves = files.map((file) => ({ from: `${from}${file.path.slice(to.length)}`, to: file.path }));
-  const notePaths = moves.filter((move) => rules.isNote(move.to)).map((move) => move.from);
-  if (notePaths.length !== expectedNotes) return undefined;
-  return { changes: [], result: { moves, notePaths, noteCount: notePaths.length, fileCount: files.length } };
 }
 
 /** Plans moving every file under `from` to `to` in one commit. Throws FolderChangeError and writes nothing when anything is off. */
@@ -137,11 +138,9 @@ export function planFolderRename(
   if (!isWindowsCompatiblePath(to)) {
     throw new FolderChangeError(422, 'That name cannot be used on the PC: it has a character Windows does not allow, ends in a dot or space, or is a reserved name.');
   }
-  const recovered = recoverRename(entries, from, to, expectedNotes, rules);
-  if (recovered) return recovered;
   const files = filesUnder(entries, from, rules);
   const notePaths = checkCount(files, expectedNotes, rules);
-  checkMirrorSize(files, entries, rules);
+  checkMirrorSize(files, entries);
   const foldedTo = fold(to);
   const occupied = entries.some((entry) => {
     const path = fold(entry.path);
@@ -180,7 +179,7 @@ export function planFolderDelete(
   if (files.length !== expectedFiles) {
     throw new FolderChangeError(409, `The folder changed since it was loaded: it now holds ${files.length} ${files.length === 1 ? 'file' : 'files'}, attachments included. Refresh before retrying.`);
   }
-  checkMirrorSize(files, entries, rules);
+  checkMirrorSize(files, entries);
   return {
     changes: files.map((file) => ({ path: file.path, sha: null })),
     result: { moves: [], notePaths, noteCount: notePaths.length, fileCount: files.length },

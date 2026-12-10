@@ -95,29 +95,19 @@ describe('owner folder rename', () => {
     expect(onFolderChange).not.toHaveBeenCalled();
   });
 
-  it('finishes the follow-up on a retry when the commit landed but its answer was lost', async () => {
-    const { vault, send, rewrite, realRewrite, onPreferenceChange, onFolderChange, snapshot } = await fixture();
+  it('does not guess after a lost answer: a repeated rename finds the source gone, answers 404 and changes nothing more', async () => {
+    const { send, rewrite, realRewrite, onPreferenceChange, onFolderChange, snapshot } = await fixture();
     rewrite.mockImplementationOnce(async (plan, message, abort) => {
       await realRewrite(plan, message, abort);
       throw new Error('connection lost');
     });
     const body = { path: 'Personal/Garden', destination: 'Personal/Allotment', noteCount: 2 };
     expect((await send('PATCH', body)).statusCode).toBe(503);
-    expect(onPreferenceChange).not.toHaveBeenCalled();
     const committed = snapshot();
-    const retry = await send('PATCH', body);
-    expect(retry.statusCode).toBe(200);
-    expect(retry.json()).toMatchObject({ path: 'Personal/Allotment', noteCount: 2, fileCount: 4 });
+    expect((await send('PATCH', body)).statusCode).toBe(404);
     expect(snapshot()).toBe(committed);
-    expect(vault.files.has('Personal/Allotment/Beds.md')).toBe(true);
-    expect(onPreferenceChange).toHaveBeenCalledWith({
-      op: 'renameNotes',
-      moves: [
-        { from: 'Personal/Garden/Beds.md', to: 'Personal/Allotment/Beds.md' },
-        { from: 'Personal/Garden/Tools/Shed.md', to: 'Personal/Allotment/Tools/Shed.md' },
-      ],
-    });
-    expect(onFolderChange).toHaveBeenCalledWith({ op: 'rename', from: 'Personal/Garden', to: 'Personal/Allotment' });
+    expect(onPreferenceChange).not.toHaveBeenCalled();
+    expect(onFolderChange).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -206,24 +196,37 @@ describe('owner folder deletion', () => {
 
 describe('mirror-safe size', () => {
   const rules = { isNote: (path: string) => path.endsWith('.md'), visibleSegment: (segment: string) => !segment.startsWith('.') };
-  const tree = (folderNotes: number, otherNotes: number): VaultTreeEntry[] => [
-    ...Array.from({ length: folderNotes }, (_, number) => `Work/Big/Note ${number}.md`),
-    'Work/Big/image.png',
+  const entryOf = (path: string): VaultTreeEntry => ({ path, type: 'blob', mode: '100644', sha: 'a'.repeat(40) });
+  const tree = (folderPaths: readonly string[], otherNotes: number, extra: readonly string[] = []): VaultTreeEntry[] => [
+    ...folderPaths.map((name) => `Work/Big/${name}`),
     ...Array.from({ length: otherNotes }, (_, number) => `Work/Rest/Note ${number}.md`),
-  ].map((path) => ({ path, type: 'blob', mode: '100644', sha: 'a'.repeat(40) }));
+    ...extra,
+  ].map(entryOf);
+  const notes = (count: number, name = 'Note') => Array.from({ length: count }, (_, number) => `${name} ${number}.md`);
+  const del = (entries: VaultTreeEntry[], noteCount: number, fileCount: number) => planFolderDelete(entries, 'Work/Big', noteCount, fileCount, rules);
 
-  it('refuses more than the file limit, however large the vault is', () => {
-    const entries = tree(maxMirrorableFiles + 1, 2_000);
-    expect(() => planFolderDelete(entries, 'Work/Big', maxMirrorableFiles + 1, maxMirrorableFiles + 2, rules)).toThrow(/too large .* 26 synced notes and the limit is 25/u);
-    expect(() => planFolderRename(entries, 'Work/Big', 'Work/Huge', maxMirrorableFiles + 1, rules)).toThrow(FolderChangeError);
-    expect(planFolderDelete(tree(maxMirrorableFiles, 2_000), 'Work/Big', maxMirrorableFiles, maxMirrorableFiles + 1, rules).changes).toHaveLength(maxMirrorableFiles + 1);
+  it('refuses more than 25 files, attachments included, however large the vault is', () => {
+    const files = [...notes(20), ...Array.from({ length: 6 }, (_, number) => `scan ${number}.pdf`)];
+    const entries = tree(files, 2_000);
+    expect(() => del(entries, 20, 26)).toThrow(/too large .* 26 files .* limit is 25/u);
+    expect(() => planFolderRename(entries, 'Work/Big', 'Work/Huge', 20, rules)).toThrow(FolderChangeError);
+    expect(del(tree(files.slice(0, maxMirrorableFiles), 2_000), 20, maxMirrorableFiles).changes).toHaveLength(maxMirrorableFiles);
   });
 
-  it('refuses more than 5% of the notes in the vault', () => {
-    const entries = tree(10, 90);
-    expect(() => planFolderDelete(entries, 'Work/Big', 10, 11, rules)).toThrow(/limit is 5 .*5% of the 100 notes/u);
-    expect(() => planFolderRename(entries, 'Work/Big', 'Work/Huge', 10, rules)).toThrow(FolderChangeError);
-    expect(planFolderDelete(tree(5, 95), 'Work/Big', 5, 6, rules).changes).toHaveLength(6);
+  it('refuses more than 5% of the synced notes in the vault', () => {
+    expect(() => del(tree(notes(10), 90), 10, 10)).toThrow(/limit is 5 \(5% of the 100 synced notes/u);
+    expect(() => planFolderRename(tree(notes(10), 90), 'Work/Big', 'Work/Huge', 10, rules)).toThrow(FolderChangeError);
+    expect(del(tree(notes(5), 95), 5, 5).changes).toHaveLength(5);
+  });
+
+  it('counts notes whose names hold characters the app hides but the mirror carries', () => {
+    expect(() => del(tree(notes(8, 'C# basics'), 92), 8, 8)).toThrow(/holds 8 synced notes and the limit is 5/u);
+    expect(() => del(tree(notes(8, '100% sure'), 92), 8, 8)).toThrow(/holds 8 synced notes/u);
+  });
+
+  it('leaves Inbox and PI out of the vault total, so the limit only gets stricter', () => {
+    const operational = [...notes(60).map((name) => `Inbox/${name}`), ...notes(60).map((name) => `PI/${name}`)];
+    expect(() => del(tree(notes(6), 94, operational), 6, 6)).toThrow(/limit is 5 \(5% of the 100 synced notes/u);
   });
 });
 
