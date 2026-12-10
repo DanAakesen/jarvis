@@ -387,7 +387,7 @@ struct JarvisTasksPage: View {
             if let toast = controller.toast {
                 toastView(toast)
             }
-            if draft == nil {
+            if draft == nil, openID == nil {
                 addButton
             }
         }
