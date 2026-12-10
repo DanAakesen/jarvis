@@ -20,23 +20,30 @@ struct JarvisFactoryStatusWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
-            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+            VStack(alignment: .leading, spacing: 6) {
+                JarvisWidgetHeader(title: JarvisWidgetCopy.factory.text(language: language))
                 ForEach(statusOrder, id: \.self) { status in
-                    JarvisThemeHStack(spacing: .compact) {
-                        Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 8, height: 8)
+                    HStack(spacing: 8) {
+                        Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 7, height: 7)
                             .accessibilityHidden(true)
                         Text(title(status).text(language: language))
-                            .font(.caption)
+                            .font(JarvisWidgetType.text(12))
+                            .foregroundStyle(JarvisWidgetTone.inkMuted)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 2)
-                        Text("\(data.count(status))").font(.caption.weight(.bold))
+                        Text("\(data.count(status))")
+                            .font(JarvisWidgetType.text(14, .semibold))
+                            .foregroundStyle(status == .failed && data.count(status) > 0 ? JarvisWidgetTone.critical : JarvisWidgetTone.ink)
                     }
                     .frame(maxHeight: .infinity)
                     .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("widget.factory.count.\(status.rawValue)")
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
@@ -48,89 +55,56 @@ struct JarvisFactoryDoneWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
-            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .xSmall) {
-                    Text("\(data.doneTotal)").font(.title.weight(.bold))
-                    Text(JarvisWidgetCopy.done.text(language: language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
-                }
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+            VStack(alignment: .leading, spacing: 6) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.factory.text(language: language),
+                    trailing: JarvisWidgetCopy.done.text(language: language)
+                )
+                Text("\(data.doneTotal)")
+                    .font(JarvisWidgetType.text(30, .semibold))
+                    .tracking(-0.6)
+                    .foregroundStyle(JarvisWidgetTone.ink)
                 JarvisWidgetBarChart(
                     values: data.doneLast7Days,
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
                     accessibilityText: "\(data.doneTotal) \(JarvisWidgetCopy.done.text(language: language)): \(data.doneLast7Days.map(String.init).joined(separator: ", "))"
                 )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
 }
 
-/// Four bordered count cells; the failed cell uses the red status colour.
-private struct JarvisFactoryCountCells: View {
-    let data: JarvisFactoryWidgetData
-    let language: JarvisAppLanguage
-    var compact = false
-
-    var body: some View {
-        JarvisThemeHStack(spacing: .compact) {
-            ForEach(statusOrder, id: \.self) { status in
-                let failed = status == .failed
-                Group {
-                    if compact {
-                        JarvisThemeHStack(spacing: .xSmall) {
-                            count(status, failed: failed).font(.subheadline.weight(.bold))
-                            label(status).lineLimit(2)
-                        }
-                    } else {
-                        VStack(spacing: 1) {
-                            count(status, failed: failed).font(.title3.weight(.bold))
-                            label(status).lineLimit(1)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: compact ? 22 : nil)
-                .padding(.horizontal, compact ? 4 : 0)
-                .padding(.vertical, compact ? 3 : 6)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(failed ? JarvisWidgetPalette.status(.failed) : Color.secondary.opacity(0.35), lineWidth: 1)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("widget.factory.count.\(status.rawValue)")
-            }
-        }
-    }
-
-    private func count(_ status: JarvisFactoryWidgetData.Status, failed: Bool) -> some View {
-        Text("\(data.count(status))")
-            .foregroundStyle(failed ? JarvisWidgetPalette.status(.failed) : .primary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-    }
-
-    private func label(_ status: JarvisFactoryWidgetData.Status) -> some View {
-        Text(title(status).text(language: language))
-            .font(.system(size: 9))
-            .foregroundStyle(JarvisWidgetPalette.secondaryText)
-            .minimumScaleFactor(0.8)
-    }
-}
-
-/// A task: title, one line of status text and, where the task allows it, one immediate action as a bare icon.
+/// A task: a status dot, the title, one line of status text and, where the task allows it, one immediate action.
 private struct JarvisFactoryTaskRow: View {
     let task: JarvisFactoryWidgetData.Task
     let language: JarvisAppLanguage
-    var compact = false
+
+    /// "Needs you · Expires at 17:47": a task that waits on the user says so before its own line.
+    private var stateLine: String {
+        let label = JarvisWidgetCopy.awaiting.text(language: language)
+        guard task.status == .awaiting, task.detail != label else { return task.detail }
+        return "\(label) \u{00b7} \(task.detail)"
+    }
 
     var body: some View {
-        JarvisThemeHStack(spacing: .small) {
+        HStack(spacing: 9) {
             Circle().fill(JarvisWidgetPalette.status(task.status)).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(task.title).font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold)).lineLimit(1)
-                Text(task.detail).font(compact ? .caption2 : .caption).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1)
+                Text(task.title)
+                    .font(JarvisWidgetType.text(12.5, .semibold))
+                    .foregroundStyle(JarvisWidgetTone.ink)
+                    .lineLimit(1)
+                Text(stateLine)
+                    .font(JarvisWidgetType.text(11))
+                    .foregroundStyle(JarvisWidgetTone.inkMuted)
+                    .lineLimit(1)
             }
+            .privacySensitive()
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("widget.factory.task.\(task.id)")
             Spacer(minLength: 4)
@@ -142,80 +116,92 @@ private struct JarvisFactoryTaskRow: View {
     private func actionButton(_ action: JarvisFactoryWidgetData.Action) -> some View {
         switch action {
         case .approve:
-            Button(intent: ApproveFactoryTaskIntent(targetID: task.id)) { icon("checkmark", .approve) }
+            Button(intent: ApproveFactoryTaskIntent(targetID: task.id)) { icon(.checkmark, .approve, isPrimary: true) }
                 .buttonStyle(.plain)
         case .pause:
-            Button(intent: PauseFactoryTaskIntent(targetID: task.id)) { icon("pause", .pause) }
+            Button(intent: PauseFactoryTaskIntent(targetID: task.id)) { icon(.pauseFill, .pause) }
                 .buttonStyle(.plain)
         case .resume:
-            Button(intent: ResumeFactoryTaskIntent(targetID: task.id)) { icon("play", .resume) }
+            Button(intent: ResumeFactoryTaskIntent(targetID: task.id)) { icon(.playFill, .resume) }
                 .buttonStyle(.plain)
         case .retry:
-            Button(intent: RetryFactoryTaskIntent(targetID: task.id)) { icon("arrow.clockwise", .retry) }
+            Button(intent: RetryFactoryTaskIntent(targetID: task.id)) { icon(.arrowClockwise, .retry) }
                 .buttonStyle(.plain)
         }
     }
 
-    private func icon(_ symbol: String, _ copy: JarvisWidgetCopy) -> some View {
-        Image(systemName: symbol)
-            .font(.body.weight(.semibold))
-            .foregroundStyle(JarvisPalette.shared.primaryColor)
-            .widgetAccentable()
-            .frame(width: 32, height: 32)
+    private func icon(_ name: JarvisIconName, _ copy: JarvisWidgetCopy, isPrimary: Bool = false) -> some View {
+        JarvisWidgetRoundIcon(icon: name, isPrimary: isPrimary)
             .accessibilityLabel("\(copy.text(language: language)), \(task.title)")
     }
 }
 
-/// Medium: count cells and as many two-line tasks as will fit.
+/// Medium: the counts in the header and as many tasks as will fit.
 struct JarvisFactoryMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
-            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
-                JarvisFactoryCountCells(data: data, language: language, compact: true)
-                if !data.tasks.isEmpty {
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+            VStack(alignment: .leading, spacing: 8) {
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.softwareFactory.text(language: language),
+                    trailing: JarvisWidgetPhrase.factoryCounts(data, language: language)
+                )
+                if data.tasks.isEmpty {
+                    Spacer(minLength: 0)
+                    Text(JarvisWidgetCopy.noTasks.text(language: language))
+                        .font(JarvisWidgetType.text(12))
+                        .foregroundStyle(JarvisWidgetTone.inkMuted)
+                } else {
                     ViewThatFits(in: .vertical) {
                         taskList(data, limit: 3).fixedSize(horizontal: false, vertical: true)
                         taskList(data, limit: 2).fixedSize(horizontal: false, vertical: true)
                         taskList(data, limit: 1)
                     }
-                } else {
-                    Text(JarvisWidgetCopy.noTasks.text(language: language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
                 }
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }
 
     private func taskList(_ data: JarvisFactoryWidgetData, limit: Int) -> some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
+        VStack(alignment: .leading, spacing: 8) {
             ForEach(data.tasks.prefix(limit)) { task in
-                JarvisFactoryTaskRow(task: task, language: entry.language, compact: true)
+                JarvisFactoryTaskRow(task: task, language: entry.language)
             }
         }
     }
 }
 
-/// Large: the count cells and up to five task rows.
+/// Large: the counts and up to five task rows.
 struct JarvisFactoryLargeWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
             VStack(alignment: .leading, spacing: 10) {
-                JarvisFactoryCountCells(data: data, language: language)
+                JarvisWidgetHeader(
+                    title: JarvisWidgetCopy.softwareFactory.text(language: language),
+                    trailing: JarvisWidgetPhrase.factoryCounts(data, language: language)
+                )
+                JarvisWidgetDivider()
                 ForEach(data.tasks.prefix(5)) { task in
                     JarvisFactoryTaskRow(task: task, language: language)
                         .frame(maxHeight: .infinity, alignment: .leading)
                 }
                 if data.tasks.isEmpty {
-                    Text(JarvisWidgetCopy.noTasks.text(language: language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
+                    Text(JarvisWidgetCopy.noTasks.text(language: language))
+                        .font(JarvisWidgetType.text(12))
+                        .foregroundStyle(JarvisWidgetTone.inkMuted)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .jarvisWidgetStaleAppearance(stale)
         }
         .jarvisWidgetSurface()
     }

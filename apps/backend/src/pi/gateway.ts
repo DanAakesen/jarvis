@@ -1250,9 +1250,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes = [personalContextNote];
     if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
-    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
-    if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
+    const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');
+    const typedTabShared = Boolean(input.windowsTabShared && input.windowsSurface === 'browser');
+    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface, typedTabShared));
+    if (voiceTabShared) {
       notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
+    } else if (typedTabShared) {
+      notes.push('[The owner shared the originating Windows browser tab for this turn. "The browser", "the browser window", "this page" and "what I’m looking at" mean that shared app tab. Use browser_do_shared for it: for questions that only need to see or read the page ("can you see it", "what is on this page", summarise, read), call with mode "observe"; use mode "act" (the default) only when something must be clicked, typed or changed; do not use pc_browser_tabs or Chrome for that page. A request to go to another site, or anything needing Dan’s sign-ins, still uses browser_do with surface "chrome" in Dan’s Chrome. If sharing ends, ask the owner to share again.]');
     }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
