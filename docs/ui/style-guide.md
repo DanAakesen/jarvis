@@ -269,8 +269,7 @@ node positions, not a screenshot.
   notes…"), not a canned spinner.
 - **Tool activity:** a running row traces the icon outline and shimmers the action label, without pulsing the icon.
   Reduce Motion leaves the status readable without animation. Groups reflect the worst child state.
-- **Notes graph:** label the folder clusters. Ring notes with open tasks and show the actual task count in the
-  selected-note preview.
+- **Notes graph:** the iPhone Graph follows the `jarvis-design` card `ScreenPhoneGraph` (see `DESIGN.md`).
 - **Watch Chat and Voice:** collapse Chat to Reply only when no draft, dictation or call would be interrupted. In
   focused Voice, replace the composer and start control with Mute and End for the same session.
 - **Status under the orb:** unframed white text with a soft shadow. Transient feedback is a bottom-right smoked-glass toast
