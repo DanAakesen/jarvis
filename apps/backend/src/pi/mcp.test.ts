@@ -1627,8 +1627,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
     expect(grant.receipts).toEqual([
       { confirmation: 'Saved the item.', action: true },
-      { confirmation: 'Not done. The target does not exist.', action: true },
-      { confirmation: 'Not done. The downstream service is unavailable.', action: true },
+      { confirmation: 'Not done. The target does not exist.', action: true, failed: true },
+      { confirmation: 'Not done. The downstream service is unavailable.', action: true, failed: true },
     ]);
   });
 });

@@ -135,7 +135,8 @@ function confirmFromSignals(tool: string, result: unknown): string | undefined {
     return 'Nothing was changed.';
   }
   if (record.replayed === true) return 'Already handled; nothing was changed.';
-  if (record.created === false || record.alreadyPosted === true || record.alreadyAdded === true || record.duplicate === true) {
+  if ((record.created === false && record.changed !== true) ||
+      record.alreadyPosted === true || record.alreadyAdded === true || record.duplicate === true) {
     return 'Already there; nothing was changed.';
   }
   if (record.needsDetails === true) return 'Awaiting details; nothing was changed.';
@@ -272,12 +273,20 @@ export function confirmToolCall(
           : `Completed the browser task in ${target}.`;
       }
     }
+    if (tool === 'show_in_chat' || tool === 'folio_open' || tool === 'workspaces_open' || tool === 'pin_restore') {
+      return safeDetail(confirmation) ?? 'Shown.';
+    }
     const effect = context?.effect ?? (readOnlyTools.has(tool) ? 'read' : undefined);
     if (effect === 'read') {
       const record = result !== null && typeof result === 'object' ? result as Record<string, unknown> : undefined;
-      if (record && normalizeResultStatus(record.status) === 'unavailable') {
-        const reason = resultReason(record);
+      const status = record ? normalizeResultStatus(record.status) : undefined;
+      if (status === 'unavailable') {
+        const reason = resultReason(record!);
         return reason ? `Not done. ${reason}` : 'Not done. That source is unavailable right now.';
+      }
+      if (status === 'failed' || status === 'failure' || status === 'timeout' || status === 'error') {
+        const reason = resultReason(record!);
+        return reason ? `Could not look it up. ${reason}` : 'Could not look it up.';
       }
       return 'Looked it up.';
     }

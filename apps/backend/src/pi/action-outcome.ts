@@ -59,7 +59,7 @@ const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'unknown
 /** Statuses that say the action or read definitely did not succeed. */
 const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
   'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
-  'failed', 'failure', 'error', 'not_attempted', 'not_found', 'not_completed', 'mismatch', 'down',
+  'failed', 'failure', 'timeout', 'error', 'not_attempted', 'not_found', 'not_completed', 'mismatch', 'down',
   'daily_limit', 'limit', 'invalid_range', 'session_missing', 'too_large', 'no_text', 'unreadable',
   'unsupported', 'not_configured', 'unsafe_content', 'label_failed',
 ]);
@@ -92,7 +92,8 @@ export function hasNoChangeFlag(result: Record<string, unknown>): boolean {
   return result.changed === false || result.updated === false || result.saved === false ||
     result.intakeLogged === false || result.unchanged === true || result.replayed === true ||
     result.duplicate === true || result.noop === true || result.alreadyPosted === true ||
-    result.alreadyAdded === true || result.created === false || result.needsDetails === true;
+    result.alreadyAdded === true || (result.created === false && result.changed !== true) ||
+    result.needsDetails === true;
 }
 
 const isUnconfirmedStatus = (value: unknown): boolean => {

@@ -714,7 +714,11 @@ export function createPiMcpRoutes(options: {
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
               !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
-            grant.receipts.push({ confirmation: parsed.confirmation, action: effect === 'action' });
+            grant.receipts.push({
+              confirmation: parsed.confirmation,
+              action: effect === 'action',
+              ...(outcome !== 'ok' ? { failed: true } : {}),
+            });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.
           const result = grant.brain && outcome === 'ok' && readOnly

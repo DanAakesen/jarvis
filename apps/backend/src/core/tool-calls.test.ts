@@ -109,6 +109,22 @@ describe('the confirmation of a failed or refused tool call', () => {
       .toBe('Already handled; nothing was changed.');
     expect(confirmToolCall('gym_lifts', 'ok', { status: 'unavailable', reason: 'Max lift history is temporarily unavailable.' }, { effect: 'read' }))
       .toBe('Not done. Max lift history is temporarily unavailable.');
+    expect(confirmToolCall('pi_note', 'ok', { path: 'PI/Notes/Deploys.md', created: false, changed: true }, { effect: 'action' }))
+      .toBe('pi_note answered.');
+    expect(confirmToolCall('weather', 'ok', { status: 'failed', reason: 'Provider returned 502.' }, { effect: 'read' }))
+      .toBe('Could not look it up. Provider returned 502.');
+    expect(confirmToolCall('weather', 'ok', { status: 'timeout' }, { effect: 'read' }))
+      .toBe('Could not look it up.');
+    expect(confirmToolCall('weather', 'ok', { status: 'error' }, { effect: 'read' }))
+      .toBe('Could not look it up.');
+    expect(confirmToolCall('show_in_chat', 'ok', { blockId: 'b1', confirmation: 'The block will appear under your reply.' }, { effect: 'read' }))
+      .toBe('The block will appear under your reply.');
+    expect(confirmToolCall('workspaces_open', 'ok', { id: 'w1', opened: true }, { effect: 'read' }))
+      .toBe('Shown.');
+    expect(confirmToolCall('folio_open', 'ok', { id: 'f1', attached: true, confirmation: 'Visual saved in Chat.' }, { effect: 'read' }))
+      .toBe('Visual saved in Chat.');
+    expect(confirmToolCall('pin_restore', 'ok', { viewId: 'v1', restored: true }, { effect: 'read' }))
+      .toBe('Shown.');
   });
 });
 
