@@ -178,6 +178,8 @@ jobs:
               raise SystemExit("Archive contains an unexpected companion identity or build number.")
           print(f"Verified signed archive for iPhone and its embedded Watch companion, build {build}.")
           PY
+      - name: Verify archived app icons
+        run: python3 .github/scripts/check_ios_icons.py --app "$(echo "$RUNNER_TEMP"/Jarvis.xcarchive/Products/Applications/*.app)"
       - name: Prepare export options
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
