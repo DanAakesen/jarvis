@@ -100,8 +100,7 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(JarvisThemeLibrary.saving(JarvisSavedTheme(id: "Theme-2", name: "Renamed", values: [:]), in: read)?.count, 24)
         let fresh = JarvisThemeLibrary.newID(existing: read)
         XCTAssertTrue(fresh.hasPrefix("theme-") && fresh.count == 14 && JarvisSavedTheme.isValidID(fresh))
-        XCTAssertEqual(JarvisSavedTheme.cleanName("	Night
-shift " + String(repeating: "é", count: 50)).unicodeScalars.count, 40)
+        XCTAssertEqual(JarvisSavedTheme.cleanName("\tNight\nshift " + String(repeating: "é", count: 50)).unicodeScalars.count, 40)
         XCTAssertEqual(JarvisSavedTheme(id: "a", name: String(repeating: "n", count: 60), values: ["surface-card": .string("#FFFFFF")]).values, [:])
 
         let valid = JarvisThemeLibrary.encode(Array(read.prefix(3)))
