@@ -2011,9 +2011,13 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);
     expect(t.gateway.wakes).toHaveLength(batch + 1);
+    // A wake with a mail event also carries the mail rule (#2412); everything else in it must fit the same envelope.
     expect(t.gateway.wakes[batch]!.estimatedInputTokens).toBeLessThanOrEqual(
-      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3),
+      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3) +
+        (input.source === 'mail' ? Math.ceil(Buffer.byteLength(`
+${quietMailRule}`) / 3) : 0),
     );
+    if (input.source === 'mail') expect(t.gateway.wakes[batch]!.body).toContain(quietMailRule);
     t.advance(MIN_WAKE_GAP_MS);
   }
   expect(t.conversations.messages.filter(message => message.role === 'jarvis')).toHaveLength(messages.reduce((a, b) => a + b, 0));

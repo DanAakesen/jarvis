@@ -116,10 +116,12 @@ it('gives Home the same delimited character instructions as a PI turn', async ()
   } finally { brief.close(); }
 });
 
-it('cites a few unread mails while Mail is on, and degrades cleanly when Mail is off or unreadable (#2412)', async () => {
+it('cites a few unread mails while Mail is on, withholds credential-shaped ones, and degrades cleanly when Mail is off or unreadable (#2412)', async () => {
   const observedAt = '2026-12-11T07:00:00Z';
+  // The first subject carries a one-time code: it must never reach the model or the brief.
   const mails = Array.from({ length: 8 }, (_, i) => ({
-    kind: 'mail' as const, ref: `gmail-message:m${i}`, label: 'Mail', text: `From Invented Sender ${i} | Invented question ${i}`, observedAt,
+    kind: 'mail' as const, ref: `gmail-message:m${i}`, label: 'Mail', observedAt,
+    text: i === 0 ? 'From Invented Bank | Your one-time password is 123456' : `From Invented Sender ${i} | Invented question ${i}`,
   }));
   let mailState: 'ok' | 'unavailable' = 'ok';
   let mailReads = 0;
@@ -143,24 +145,26 @@ it('cites a few unread mails while Mail is on, and degrades cleanly when Mail is
       expect(system).toContain('Mail facts are unread messages');
       sent = JSON.parse(user) as typeof sent;
       const mail = sent.facts.find(fact => fact.kind === 'mail');
-      return JSON.stringify({ text: mail ? 'Invented Sender 0 waits for your answer.' : 'A quiet day.', evidenceRefs: mail ? [mail.ref] : [] });
+      return JSON.stringify({ text: mail ? 'Invented Sender 1 waits for your answer.' : 'A quiet day.', evidenceRefs: mail ? [mail.ref] : [] });
     },
   });
   try {
-    // At most five mails go to the one model call, and the brief can cite one.
-    expect(await brief.read()).toMatchObject({ state: 'generated', evidenceRefs: ['gmail-message:m0'] });
+    // At most five mails go to the one model call, the credential-shaped one is not among them, and the brief can cite one.
+    expect(await brief.read()).toMatchObject({ state: 'generated', evidenceRefs: ['gmail-message:m1'] });
     expect(sent.facts.filter(fact => fact.kind === 'mail')).toHaveLength(5);
-    // Unreadable mail is named as unknown and never blocks the brief.
+    expect(JSON.stringify(sent)).not.toContain('one-time password');
+    // Switched off, the next read drops mail at once, inside the 60-second fact cache and without a refresh: not read, not missing.
+    mailOn = false;
+    const reads = mailReads;
+    const off = await brief.read();
+    expect(off).toMatchObject({ state: 'generated', text: 'A quiet day.' });
+    expect(off.unavailableSources).not.toContain('mail');
+    expect(sent.facts.some(fact => fact.kind === 'mail')).toBe(false);
+    expect(mailReads).toBe(reads);
+    // On again but unreadable: mail is named as unknown and never blocks the brief.
+    mailOn = true;
     mailState = 'unavailable';
     clock += 61_000;
     expect(await brief.read(true)).toMatchObject({ state: 'generated', unavailableSources: expect.arrayContaining(['mail']) });
-    // Switched off, mail is not read and not reported missing.
-    mailOn = false;
-    clock += 61_000;
-    const reads = mailReads;
-    const off = await brief.read(true);
-    expect(off).toMatchObject({ state: 'generated', text: 'A quiet day.' });
-    expect(off.unavailableSources).not.toContain('mail');
-    expect(mailReads).toBe(reads);
   } finally { brief.close(); }
 });

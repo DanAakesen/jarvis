@@ -49,8 +49,8 @@ and when this file no longer matches the registry.
 | 7 | `apple_maps` | 536 | 536 | 938 |
 | 8 | `health_show` | 498 | 498 | 1065 |
 | 9 | `health_saved_food` | 489 | 489 | 686 |
-| 10 | `message_dan` | 453 | 453 | 890 |
-| 11 | `health_nutrition_history` | 447 | 447 | 686 |
+| 10 | `health_nutrition_history` | 447 | 447 | 686 |
+| 11 | `message_dan` | 444 | 444 | 890 |
 | 12 | `health_query` | 391 | 391 | 1182 |
 | 13 | `health_food` | 340 | 340 | 542 |
 | 14 | `proactive_preferences` | 340 | 340 | 431 |
@@ -162,7 +162,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_list` | notes | chat and voice | read | ok | "List up to 25 current saved memories with their original source messa…" (derived, #1) | ok (2 calls) | 29 |  |
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
-| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 453 |  |
+| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |

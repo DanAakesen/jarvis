@@ -65,8 +65,9 @@ export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s ow
 
 /**
  * The owner's decision of 11 December 2026 (#2412): a mail leads to a message only when the wake acted on it (the server's receipt)
- * or it needs Dan. Printed in a wake that carries a mail event and in every scheduled look; the action rule's last clause says the
- * same in short for every wake. A quiet mail is not lost: its event settles quiet and the next scheduled look lists it.
+ * or it needs Dan. Printed only in an event wake that carries a mail event; the action rule's last clause says the same in short for
+ * every wake. A scheduled look gets its own wording with the mail it lists (`readMailSinceLook`), and a quiet mail is not lost: its
+ * event settles quiet and the next scheduled look lists it.
  */
 export const quietMailRule = 'Mail rule: message Dan about a mail only when this wake changed something for it (the server sends that line), or it needs his decision or action that no open task or calendar entry covers, or you are unsure whether to act: one short line, what is needed and by when, with needs set, unless Already told has it. Anything else (an offer, newsletter, receipt, shipping notice, someone else’s booking, a notice that needs nothing, a mail whose only news is that it arrived) gets no message; give the reason in your closing statement (quiet: offer). The next scheduled look lists it.';
 
@@ -154,7 +155,7 @@ export function formatWake(input: WakeInput): string {
   if (events.length > 0 && input.activationType !== 'scheduled') lines.push('', eventWakeScope);
   for (const section of input.sections ?? []) lines.push('', section);
   lines.push('', actionRule);
-  if (input.activationType === 'scheduled' || events.some(event => event.source === 'mail')) lines.push(quietMailRule);
+  if (input.activationType !== 'scheduled' && events.some(event => event.source === 'mail')) lines.push(quietMailRule);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
   if (input.feedback) {

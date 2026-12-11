@@ -141,7 +141,7 @@ export function createBrainTools(options: {
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
       'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
-      'When the message asks something of Dan, set needs: decision, action, or unsure (you did not act because you were not sure).',
+      'When the message asks something of Dan, set needs to decision, action, or unsure (you did not act because you were not sure); any other value counts as not set.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
@@ -153,7 +153,8 @@ export function createBrainTools(options: {
         category: { enum: [...findingCategories] },
         suggestionScope: { enum: ['personal', 'work', 'unknown'] },
         relatedCategories: { type: 'array', items: { enum: [...findingCategories] }, maxItems: 4, uniqueItems: true },
-        needs: { enum: [...messageNeeds] },
+        // Any value passes the route's schema check: needs must never refuse or change a call. The tool reads it below.
+        needs: {},
         evidenceSources: {
           type: 'array',
           items: { enum: [...sourceIds] },
@@ -240,7 +241,7 @@ export function createBrainTools(options: {
         ? input.evidence
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
-      // Only recorded on the run, for counting; it changes no check and no delivery.
+      // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
       const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       // A refusal of the named IDs themselves still holds the wake's events among them.
