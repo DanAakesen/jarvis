@@ -76,6 +76,8 @@ export interface Settings {
     screenShareDailyFrameCap: number;
     visionDailyBudgetUsd: number;
     conversationSummaryDailyLimit: number;
+    /** Posts the X stream may receive per UTC day; X bills each one. Zero keeps the stream closed. */
+    xDailyPostCap: number;
   };
   newProjects: {
     owner: string;
@@ -175,6 +177,7 @@ export const defaultSettings: Settings = {
     screenShareDailyFrameCap: 300,
     visionDailyBudgetUsd: 1,
     conversationSummaryDailyLimit: 24,
+    xDailyPostCap: 100,
   },
   newProjects: {
     owner: 'DanAakesen',
@@ -260,6 +263,7 @@ const settingKeys = {
     screenShareDailyFrameCap: 'global.screen_share_daily_frame_cap',
     visionDailyBudgetUsd: 'global.vision_daily_budget_usd',
     conversationSummaryDailyLimit: 'global.conversation_summary_daily_limit',
+    xDailyPostCap: 'global.x_daily_post_cap',
   },
   newProjects: {
     owner: 'new_projects.owner',
@@ -408,6 +412,9 @@ function validSetting(
   }
   if (area === 'global' && key === 'conversationSummaryDailyLimit') {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 48;
+  }
+  if (area === 'global' && key === 'xDailyPostCap') {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 1000;
   }
   if (area === 'newProjects') {
     if (key === 'owner') {
@@ -558,6 +565,7 @@ const settingsPatchSchema = {
             screenShareDailyFrameCap: { type: 'integer', minimum: 1, maximum: 300 },
             visionDailyBudgetUsd: { type: 'number', minimum: 0, maximum: 100 },
             conversationSummaryDailyLimit: { type: 'integer', minimum: 0, maximum: 48 },
+            xDailyPostCap: { type: 'integer', minimum: 0, maximum: 1000 },
           },
         },
         newProjects: {
@@ -1264,6 +1272,13 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       } | undefined)?.settings?.global?.conversationSummaryDailyLimit;
       // Zero disables summaries, so null, booleans and strings must not coerce to it.
       if (summaryLimit !== undefined && typeof summaryLimit !== 'number') {
+        return reply.code(400).send({ error: 'Invalid setting value' });
+      }
+      const xPostCap = (request.body as {
+        settings?: { global?: { xDailyPostCap?: unknown } };
+      } | undefined)?.settings?.global?.xDailyPostCap;
+      // Zero closes the X stream, so the same rule applies.
+      if (xPostCap !== undefined && typeof xPostCap !== 'number') {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const research = (request.body as {
