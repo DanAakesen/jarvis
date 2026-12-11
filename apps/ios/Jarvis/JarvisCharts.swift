@@ -609,7 +609,7 @@ struct JarvisProgressTrack: View {
                 }
                 Text(trailingLabel)
             }
-            .font(JarvisFont.font(size: 12, relativeTo: .caption))
+            .jarvisType(.caption)
             .monospacedDigit()
             .foregroundStyle(palette.inkFaint)
             .lineLimit(1)
@@ -676,7 +676,7 @@ struct JarvisSessionStrip: View {
                         }
                     }
                     Text(day.label)
-                        .font(JarvisFont.font(size: 12, weight: day.isToday ? .semibold : .regular, relativeTo: .caption))
+                        .jarvisType(day.isToday ? .subheading : .caption)
                         .foregroundStyle(day.isToday ? palette.ink : palette.inkFaint)
                 }
                 .frame(maxWidth: .infinity)
@@ -688,7 +688,7 @@ struct JarvisSessionStrip: View {
 
     private func label(_ title: String, color: Color) -> some View {
         Text(title)
-            .font(JarvisFont.font(size: 11, weight: .semibold, relativeTo: .caption2))
+            .jarvisType(.caption)
             .foregroundStyle(color)
             .lineLimit(1)
             .minimumScaleFactor(0.6)
@@ -721,9 +721,9 @@ struct JarvisRing: View {
                     .rotationEffect(.degrees(-90))
             }
             VStack(spacing: 3) {
-                Text(value).font(JarvisFont.font(size: 22, weight: .semibold, relativeTo: .title2)).monospacedDigit()
+                Text(value).jarvisType(.numLG)
                     .foregroundStyle(palette.ink).lineLimit(1).minimumScaleFactor(0.6)
-                Text(caption).font(JarvisFont.font(size: 12, relativeTo: .caption)).foregroundStyle(palette.inkMuted)
+                Text(caption).jarvisType(.caption).foregroundStyle(palette.inkMuted)
                     .lineLimit(1).minimumScaleFactor(0.7)
             }
             .padding(.horizontal, 16)
@@ -769,7 +769,7 @@ struct JarvisDotWeek: View {
                         }
                         .stroke(palette.inkMuted, style: StrokeStyle(lineWidth: 1, dash: [3, 5]))
                         if let targetLabel {
-                            Text(targetLabel).font(JarvisFont.font(size: 11, relativeTo: .caption2))
+                            Text(targetLabel).jarvisType(.caption)
                                 .foregroundStyle(palette.inkFaint)
                                 .frame(width: size.width, alignment: .trailing)
                                 .offset(y: max(0, y(target) - 16))
@@ -795,7 +795,7 @@ struct JarvisDotWeek: View {
             HStack(spacing: 0) {
                 ForEach(Array(labels.enumerated()), id: \.offset) { index, label in
                     Text(label)
-                        .font(JarvisFont.font(size: 11, weight: index == todayIndex ? .semibold : .regular, relativeTo: .caption2))
+                        .jarvisType(index == todayIndex ? .subheading : .caption)
                         .foregroundStyle(index == todayIndex ? palette.ink : palette.inkFaint)
                         .frame(maxWidth: .infinity)
                 }

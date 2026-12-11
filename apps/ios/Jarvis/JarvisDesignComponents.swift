@@ -1513,7 +1513,7 @@ struct JarvisStatusTag: View {
         let palette = design.palette
         HStack(spacing: 5) {
             JarvisStatusDot(tone: tone)
-            Text(title).font(JarvisFont.font(size: 12.5, weight: .semibold, relativeTo: .caption)).foregroundStyle(palette.ink)
+            Text(title).jarvisType(.subheading).foregroundStyle(palette.ink)
                 .lineLimit(1)
         }
         .padding(.horizontal, 9)
