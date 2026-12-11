@@ -6,13 +6,14 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceSurfaceKeys as mobileSurfaceKeys, calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
+import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
 } from './model-catalog.js';
@@ -57,6 +58,7 @@ export interface Settings {
   research: ResearchSettings;
   timeouts: TimeoutSettings;
   memory: MemorySettings;
+  calendar: CalendarSettings;
   location: HomeLocationSettings;
   codex: {
     model: string;
@@ -108,6 +110,8 @@ export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'openin
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  readInternal?(key: string): Promise<string | undefined>;
+  writeInternal?(key: string, value: string): Promise<void>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -159,6 +163,7 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
     captureHealthAndFinance: false,
   },
+  calendar: { workMirrorEmail: '', workMirrorPrivate: true },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
   copilot: { model: defaultRoleModels.copilot },
@@ -241,6 +246,10 @@ const settingKeys = {
     graphTextSimilarityThreshold: 'memory.graph_text_similarity_threshold',
     automaticCapture: 'memory.automatic_capture',
     captureHealthAndFinance: 'memory.capture_health_and_finance',
+  },
+  calendar: {
+    workMirrorEmail: WORK_MIRROR_EMAIL_KEY,
+    workMirrorPrivate: WORK_MIRROR_PRIVATE_KEY,
   },
   location: {
     city: 'location.home_city',
@@ -364,6 +373,10 @@ function validSetting(
         value <= memorySettingsBounds.searchTopK.maximum;
     }
     if (key === 'automaticCapture' || key === 'captureHealthAndFinance') return typeof value === 'boolean';
+  }
+  if (area === 'calendar') {
+    if (key === 'workMirrorEmail') return validWorkMirrorEmail(value);
+    if (key === 'workMirrorPrivate') return typeof value === 'boolean';
   }
   if (area === 'location') {
     if (key === 'city') {
@@ -533,6 +546,7 @@ const settingsPatchSchema = {
           properties: timeoutSettingsSchema.properties,
         },
         memory: memorySettingsSchema,
+        calendar: calendarSettingsSchema,
         location: homeLocationSettingsSchema,
         codex: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1307,8 +1321,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
+    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
+    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];
     return {
       settings: await readSettings(app.settingsStore, catalogue),

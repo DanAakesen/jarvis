@@ -46,6 +46,7 @@ export interface EventPathOptions {
   ownerObjectId: string;
   googleApiClient?: GoogleApiClient | undefined;
   settingsStore?: SettingsStore | undefined;
+  timeZone?: string | undefined;
   pool?: sql.ConnectionPool | undefined;
   store: ProactiveStore;
   sources: readonly ProactiveSource[];
@@ -160,7 +161,9 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     settings: () => options.store.settings.read(),
     ...(options.googleApiClient && options.pool ? {
       googleChanges: createGoogleChanges({ google: options.googleApiClient, store: createGoogleChangeStore(options.pool, options.ownerObjectId),
-        sink, now: options.now, warn: (source, reason) => options.logger?.warn({ source, reason }, 'proactive.event_source') }),
+        sink, now: options.now, warn: (source, reason) => options.logger?.warn({ source, reason }, 'proactive.event_source'),
+        ...(options.settingsStore ? { settingsStore: options.settingsStore } : {}),
+        ...(options.timeZone ? { timeZone: options.timeZone } : {}) }),
       googleSourceStatuses: () => options.store.sources.list(),
     } : {}),
     ...(options.situation ? {

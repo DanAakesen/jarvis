@@ -6,12 +6,13 @@ import {
 } from './settings.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { hasCredentialMarker } from './memory-policy.js';
+import { recordWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
 
 const getSettingsSchema = {
   type: 'object',
   properties: {
-    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'research', 'memory', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
+    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'research', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
   },
   additionalProperties: false,
 } as const;
@@ -49,6 +50,11 @@ export async function applySettingsPatch(
       request.jarvisPi !== 'turn') {
     throw new ToolRefusal('Personal Memory preferences can be changed in Settings or by the owner in Chat or Voice.');
   }
+  if (isObject(value) && isObject(value.calendar) &&
+      (Object.hasOwn(value.calendar, 'workMirrorEmail') || Object.hasOwn(value.calendar, 'workMirrorPrivate')) &&
+      request.jarvisPi !== 'turn') {
+    throw new ToolRefusal('Work calendar mirror settings can be changed in Settings or by the owner in Chat or Voice.');
+  }
   if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
     throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
   }
@@ -71,8 +77,12 @@ export async function applySettingsPatch(
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
     await store.write(acceptedPatch);
+    const workMirrorChanged = acceptedPatch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
+    if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
     return readSettings(store, catalogue);
   };
 
@@ -113,6 +123,7 @@ export const getSettingsTool: JarvisTool = {
       voice: [],
       research: ['researchDepths', 'researchSettings'],
       memory: ['memorySettings'],
+      calendar: [],
       timeouts: ['timeoutSettings'],
       appearance: ['themes', 'backgrounds', 'themeMotions', 'themeDensities'],
       personality: ['personalityResponseStyles'],

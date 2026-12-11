@@ -71,6 +71,9 @@ export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s ow
  */
 export const quietMailRule = 'Mail rule: message Dan about a mail only when this wake changed something for it (the server sends that line), or it needs his decision or action that no open task or calendar entry covers, or you are unsure whether to act: one short line, what is needed and by when, with needs set, unless Already told has it. Anything else (an offer, newsletter, receipt, shipping notice, someone else’s booking, a notice that needs nothing, a mail whose only news is that it arrived) gets no message; give the reason in your closing statement (quiet: offer). The next scheduled look lists it.';
 
+/** Printed next to a work-calendar decline event only, so ordinary wakes stay unchanged. */
+export const workDeclinedRule = 'Work calendar declined this personal entry: tell Dan which entry clashes with work and offer to move it; never move it yourself.';
+
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
   const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(trimmed)?.[1] ?? trimmed;
@@ -146,7 +149,8 @@ export function formatWake(input: WakeInput): string {
       // An event given back because an earlier wake's message about it was held (#2263): say which check held it.
       const hold = returnedHold(event.heldOutreach);
       const held = hold ? ` | an earlier wake's message about this event was held by ${hold.code ?? hold.reason}: ${hold.label} Correct it and call message_dan again; if on reflection no message is needed, say so in your closing statement and call nothing (try ${event.attempts} of ${MAX_EVENT_ATTEMPTS}; if message_dan is still refused after that, the server tells the owner itself)` : '';
-      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${said}${detail}`);
+      const workDeclined = event.source === 'calendar' && event.kind === 'event.work_declined' ? ` | ${workDeclinedRule}` : '';
+      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${workDeclined}${said}${detail}`);
     }
   }
   if (events.some(isDigestChange)) {
