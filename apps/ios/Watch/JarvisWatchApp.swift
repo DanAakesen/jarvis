@@ -54,6 +54,7 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=nutrition") { path = [.nutrition] }
         if arguments.contains("--watch-screen=complications") { path = [.complications] }
         if arguments.contains("--watch-screen=lifts") { path = [.lifts] }
+        if arguments.contains("--watch-screen=workouts") { path = [.workouts] }
         if arguments.contains("--watch-screen=new-lift") { path = [.newLift] }
         if arguments.contains("--watch-screen=new-task") { path = [.factoryNewTask] }
         if arguments.contains("--watch-screen=project") { path = [.project] }

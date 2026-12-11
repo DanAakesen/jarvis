@@ -142,7 +142,7 @@ struct WatchBodyFatView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(WatchDashboardFormatting.percentage(latest.percent))
                             .watchType(.number).foregroundStyle(WatchColor.ink)
-                        Text("Measured \(latest.date)").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
+                        Text("Measured \(WatchDashboardFormatting.dayLabel(latest.date))").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
                         WatchLineChart(values: points.map(\.percent))
                             .frame(height: WatchDesignMetrics.dataBarHeight * 3)
                             .padding(.top, WatchDesignMetrics.gap)
@@ -155,7 +155,7 @@ struct WatchBodyFatView: View {
                 ForEach(Array(points.reversed())) { point in
                     WatchRow {
                         HStack {
-                            Text(point.date).watchType(.body).foregroundStyle(WatchColor.inkMuted)
+                            Text(WatchDashboardFormatting.dayLabel(point.date)).watchType(.body).foregroundStyle(WatchColor.inkMuted)
                             Spacer(minLength: WatchDesignMetrics.gap)
                             Text(WatchDashboardFormatting.percentage(point.percent))
                                 .watchType(.rowTitle).foregroundStyle(WatchColor.ink)
@@ -418,7 +418,7 @@ struct WatchNutritionView: View {
             clear: { loader.clear() }
         ) {
             if let nutrition = loader.value {
-                Text(nutrition.date).watchType(.caption).foregroundStyle(WatchColor.inkMuted)
+                Text(WatchDashboardFormatting.dayLabel(nutrition.date)).watchType(.caption).foregroundStyle(WatchColor.inkMuted)
                 macro("Carbs", key: "CARB", consumed: nutrition.carbsGrams, goal: nutrition.carbsGoalGrams,
                       color: WatchColor.data1, partials: nutrition.partialNutrients)
                 macro("Fat", key: "FAT", consumed: nutrition.fatGrams, goal: nutrition.fatGoalGrams,
