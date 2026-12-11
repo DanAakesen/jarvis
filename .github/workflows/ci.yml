@@ -6,7 +6,7 @@
 # dispatches this workflow after marking a PR ready.
 # "CI result" is the single check to require on main before merging a PR. It covers
 # the quick jobs and, for iOS changes, a build of the full iPhone app on macOS; a PR
-# that changes the navigation shell also runs one Simulator tap test (JarvisUITests).
+# that changes the app's Swift sources also runs one Simulator tap test (JarvisUITests).
 # Component workflows are reusable (workflow_call) so each check runs once.
 name: CI
 
@@ -104,7 +104,7 @@ jobs:
     name: iOS
     needs: plan
     if: needs.plan.outputs.ios == 'true'
-    # The Linux JarvisCore job and the macOS iPhone app build (with the navigation tap test for shell changes). A failed job in the called workflow fails
+    # The Linux JarvisCore job and the macOS iPhone app build (with the navigation tap test for app source changes). A failed job in the called workflow fails
     # `ios`, which fails CI result; a skipped `ios` (no iOS change) is what pipeline_impact.py expects.
     permissions:
       contents: read
