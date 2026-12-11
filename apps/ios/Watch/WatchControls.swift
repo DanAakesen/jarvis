@@ -59,15 +59,16 @@ struct WatchStepper: View {
     var body: some View {
         WatchCard {
             HStack(spacing: WatchDesignMetrics.gap) {
-                WatchRoundButton(icon: .minus, label: "Decrease \(title)",
+                WatchRoundButton(icon: .minus, label: "Decrease \(title)", size: WatchDesignMetrics.ringButton,
                                  isEnabled: isEnabled && canDecrease, action: decrease)
                 VStack(spacing: 0) {
                     Text(value).watchType(.number).foregroundStyle(WatchColor.ink).lineLimit(1).minimumScaleFactor(0.6)
                     Text(title).watchType(.label).foregroundStyle(WatchColor.inkMuted)
+                        .lineLimit(1).minimumScaleFactor(0.7)
                 }
                 .frame(maxWidth: .infinity)
                 .accessibilityElement(children: .combine)
-                WatchRoundButton(icon: .plus, label: "Increase \(title)",
+                WatchRoundButton(icon: .plus, label: "Increase \(title)", size: WatchDesignMetrics.ringButton,
                                  isEnabled: isEnabled && canIncrease, action: increase)
             }
         }

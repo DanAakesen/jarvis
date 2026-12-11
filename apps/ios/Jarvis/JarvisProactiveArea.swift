@@ -403,7 +403,7 @@ struct JarvisProactiveArea: View {
                                 ? formatted(.usageProactiveTurnsCount, turns.usedTurns, turns.allowedTurns)
                                 : "\(turns.usedTurns)"
                             metricPair(
-                                label: text(.proactiveTurnsToday),
+                                label: text(.usageProactiveDailyTurns),
                                 value: turnsValue,
                                 isWarn: turns.allowedTurns > 0 && turns.usedTurns >= turns.allowedTurns
                             )
