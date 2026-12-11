@@ -35,8 +35,9 @@ describe('claimsUnbackedAction', () => {
     expect(claimsUnbackedAction(text)).toBe(false);
   });
 
-  it('picks the unconfirmed note in the message language', () => {
+  it('picks the unconfirmed note in the message language without triggering on Danish letters in English text', () => {
     expect(unconfirmedActionNote('I sent the email.')).toBe(UNCONFIRMED_ACTION_NOTE);
+    expect(unconfirmedActionNote('I updated the meeting with Søren in Værløse near Århus.')).toBe(UNCONFIRMED_ACTION_NOTE);
     expect(unconfirmedActionNote('Jeg har sendt mailen til holdet.')).toBe(UNCONFIRMED_ACTION_NOTE_DA);
     expect(unconfirmedActionNote('Jeg oprettede påmindelsen.')).toBe(UNCONFIRMED_ACTION_NOTE_DA);
   });

@@ -5,7 +5,7 @@ import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
 import {
-  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, reconcileWakeActions,
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
   type BrainComms, type BrainPushState,
 } from './comms.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
@@ -147,7 +147,7 @@ export function createBrainTools(options: {
   readonly inbox?: Pick<InboxStore, 'find' | 'replace'> | undefined;
   readonly deliverXFinding?: ReturnType<typeof createXFindingDelivery>;
   readonly situation?: PiSituationService | undefined;
-  readonly actionReceipts?: Pick<PiActionReceiptStore, 'discard' | 'latestDelivered'> | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'discard' | 'latestDelivered' | 'hasRecentSucceeded'> | undefined;
   readonly now: () => Date;
 }): JarvisTool[] {
   const { registry, comms } = options;
@@ -466,10 +466,18 @@ export function createBrainTools(options: {
           brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
           return { delivery: 'inbox', pushed: false, ...sourceNote };
         }
+        const now = options.now();
         const hasSucceededAction = (brain.actions ?? []).some(
           action => action.certainty === 'confirmed' || action.certainty === 'reported',
         );
-        const unbackedClaim = !watches.length && !hasSucceededAction && claimsUnbackedAction(text);
+        const unbackedClaim = !watches.length && !hasSucceededAction && claimsUnbackedAction(text) && !(
+          options.actionReceipts?.hasRecentSucceeded
+            ? await options.actionReceipts.hasRecentSucceeded(
+                grant.ownerObjectId,
+                new Date(now.getTime() - RECENT_ACTION_WINDOW_MS),
+              ).catch(() => false)
+            : false
+        );
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
@@ -486,7 +494,7 @@ export function createBrainTools(options: {
             const prior = failedTools.length && options.actionReceipts?.latestDelivered
               ? await options.actionReceipts.latestDelivered(grant.ownerObjectId, failedTools).catch(() => undefined)
               : undefined;
-            const reconciled = reconcileWakeActions(pendingActions, prior);
+            const reconciled = reconcileWakeActions(pendingActions, prior, now);
             activePending = reconciled.kept;
             if (reconciled.dropped.length) {
               const droppedIds = new Set(reconciled.dropped.map(action => action.id));

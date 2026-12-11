@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type {
   ConversationMessage, ConversationSession, ConversationStore, ProactiveConversationEvidence,
 } from '../../core/conversation-store.js';
-import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import type { DeliveredPiActionReceipt, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { VaultWriteConflictError } from '../../vault/github-client.js';
 import type { PiVault } from '../area.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
@@ -48,7 +48,7 @@ export interface MemoryActionReceipts extends PiActionReceiptStore {
 
 export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date()): MemoryActionReceipts {
   interface Row extends PiActionReceipt {
-    ready: Date | null; created: number; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
+    ready: Date | null; created: number; createdAt: Date; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
     attempts: number; retryAfter: Date | null; abandoned: boolean;
   }
   const rows = new Map<string, Row>();
@@ -64,7 +64,8 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     async record(action) {
       const id = lower(action.id);
       if (rows.has(id)) return;
-      rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, updated: clock(),
+      const at = clock();
+      rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
         messageId: null, leaseOwner: null, leaseUntil: null, attempts: 0, retryAfter: null, abandoned: false });
     },
     async settle(ownerInput, id, outcome) {
@@ -82,15 +83,27 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
     async latestDelivered(ownerInput, tools) {
       own(ownerInput);
       const wanted = new Set(tools.map(t => t.trim()).filter(Boolean));
-      const latest = new Map<string, { created: number; certainty: PiActionCertainty; confirmation: string }>();
+      const latest = new Map<string, { created: number; receipt: DeliveredPiActionReceipt }>();
       for (const row of rows.values()) {
         if (row.messageId === null || !wanted.has(row.tool)) continue;
         const current = latest.get(row.tool);
-        if (!current || row.created > current.created) {
-          latest.set(row.tool, { created: row.created, certainty: row.certainty, confirmation: row.confirmation });
+        if (!current || row.createdAt.getTime() > current.receipt.createdAt.getTime() ||
+            (row.createdAt.getTime() === current.receipt.createdAt.getTime() && row.created > current.created)) {
+          latest.set(row.tool, {
+            created: row.created,
+            receipt: { certainty: row.certainty, confirmation: row.confirmation, createdAt: row.createdAt },
+          });
         }
       }
-      return new Map([...latest.entries()].map(([tool, entry]) => [tool, { certainty: entry.certainty, confirmation: entry.confirmation }]));
+      return new Map([...latest.entries()].map(([tool, entry]) => [tool, entry.receipt]));
+    },
+    async hasRecentSucceeded(ownerInput, since) {
+      own(ownerInput);
+      return [...rows.values()].some(row =>
+        row.messageId !== null &&
+        (row.certainty === 'confirmed' || row.certainty === 'reported') &&
+        row.createdAt.getTime() > since.getTime(),
+      );
     },
     async ready(ownerInput, runId) {
       own(ownerInput);

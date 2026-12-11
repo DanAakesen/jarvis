@@ -348,7 +348,7 @@ export function createPiMcpRoutes(options: {
       for (let index = (brain.actions?.length ?? 0) - 1; index >= 0; index -= 1) {
         const candidate = brain.actions![index]!;
         if (candidate.id === settledId) continue;
-        if (candidate.tool === tool && candidate.certainty === 'failed' && !stillCovered.has(candidate.id)) {
+        if (candidate.tool === tool && candidate.asked === asked && candidate.certainty === 'failed' && !stillCovered.has(candidate.id)) {
           brain.actions!.splice(index, 1);
           if (candidate.receiptPersisted && store) superseded.push(candidate.id);
         }
@@ -507,7 +507,8 @@ export function createPiMcpRoutes(options: {
       grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
       if (done.readOnly) grant.remote.unverified -= 1;
       grant.results.push({ tool: name, outcome: done.outcome });
-      if (done.outcome === 'ok' && remoteEffect === 'action') grant.actions.count += 1;
+      const isRemoteAction = remoteEffect !== 'read' && !done.readOnly;
+      if (done.outcome === 'ok' && isRemoteAction) grant.actions.count += 1;
       let actionReceiptId: string | undefined;
       if (ahead) {
         if (done.outcome === 'ok') {
@@ -522,7 +523,7 @@ export function createPiMcpRoutes(options: {
           actionReceiptId = ahead.id;
         }
       }
-      if (!grant.brain && !grant.smoke && remoteEffect === 'action' &&
+      if (!grant.brain && !grant.smoke && isRemoteAction &&
           (done.outcome === 'ok' || (done.outcome === 'error' && !done.outcomeUnknown))) {
         grant.receipts.push({
           confirmation: done.outcome === 'ok'

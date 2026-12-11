@@ -31,8 +31,10 @@ const conditionalOrFuture = /\b(?:if|whether|when|before|after|unless|should|wou
 const pastTime = /\b(?:yesterday|earlier|previously|the other day|last\s+(?:week|month|year|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|ago|i\s+går|igår|i\s+forgårs|tidligere|forleden|sidste\s+(?:uge|måned|år|nat|mandag|tirsdag|onsdag|torsdag|fredag|lørdag|søndag)|for\s+\S+(?:\s+\S+)?\s+siden)\b/iu;
 const alreadyUncertain = /(?:no confirmed action receipt|ingen bekræftet kvittering|could not confirm|may or may not|did not work|reported an error|nothing was done|not confirmed|kunne ikke bekræfte|intet blev)/iu;
 
-const danishLetters = /[æøåÆØÅ]/u;
-const danishWords = /\b(?:jeg|har|ikke|dig|din|dit|dine|på|fra|som|det|den|der|og|er|blev|sendt|oprettet|opdateret|slettet|flyttet|gemt|arkiveret|annulleret|besked|aftale|påmindelse|opgave|mailen|kalenderen|bemærk|ingen|intet|godmorgen|hej)\b/giu;
+const danishWords = new RegExp(
+  `(?<![\\p{L}\\p{N}_])(?:jeg|har|ikke|dig|din|dit|dine|på|fra|med|som|det|der|og|er|blev|bliver|vil|skal|kunne|også|lige|allerede|bemærk|ingen|intet|ingenting|godmorgen|hej|besked(?:en)?|aftale(?:n)?|påmindelse(?:n)?|opgave(?:n)?|mailen|kalenderen|mødet|${danishActionVerbs})(?![\\p{L}\\p{N}_])`,
+  'giu',
+);
 
 function stripQuoted(text: string): string {
   return text
@@ -44,9 +46,8 @@ function stripQuoted(text: string): string {
     .replace(/`[^`\n]*`/gu, ' ');
 }
 
-/** Pick the unconfirmed-action note in Danish when the message is Danish, and English otherwise. */
+/** Pick the unconfirmed-action note in Danish when the message contains at least two Danish words, and English otherwise. */
 export function unconfirmedActionNote(text: string): string {
-  if (danishLetters.test(text)) return UNCONFIRMED_ACTION_NOTE_DA;
   const matches = text.match(danishWords);
   return matches && matches.length >= 2 ? UNCONFIRMED_ACTION_NOTE_DA : UNCONFIRMED_ACTION_NOTE;
 }

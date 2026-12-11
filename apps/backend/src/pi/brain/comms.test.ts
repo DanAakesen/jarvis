@@ -233,27 +233,44 @@ describe('the brain\'s chat message', () => {
     }])).toBe('I tried to make a change for you, but it reported an error and sensitive details were withheld.');
   });
 
-  it('drops recovered failures and merges repeating continuing failures across wakes', () => {
-    const recovered = reconcileWakeActions([
-      { id: '1', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: timeout.' },
-      { id: '2', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'I updated the event.' },
-    ]);
-    expect(recovered.kept.map(a => a.id)).toEqual(['2']);
-    expect(recovered.dropped.map(a => a.id)).toEqual(['1']);
+  it('keeps distinct failures alongside successes and merges repeating continuing failures within 24 hours', () => {
+    const now = new Date('2026-11-16T10:00:00Z');
+    const keptBoth = reconcileWakeActions([
+      { id: '1', tool: 'calendar_add_travel_buffer', certainty: 'failed', confirmation: 'I tried to add travel time out, but it reported an error: timeout.' },
+      { id: '2', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'I added travel time home.' },
+    ], undefined, now);
+    expect(keptBoth.kept.map(a => a.id)).toEqual(['1', '2']);
+    expect(keptBoth.dropped).toEqual([]);
 
-    const prior = new Map([
-      ['calendar_update_event', { certainty: 'failed' as const, confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' }],
+    const recentPrior = new Map([
+      ['calendar_update_event', {
+        certainty: 'failed' as const,
+        confirmation: 'I tried to update the event, but it reported an error: quota exceeded.',
+        createdAt: new Date(now.getTime() - 23 * 60 * 60_000),
+      }],
     ]);
     const continuing = reconcileWakeActions([
       { id: '3', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' },
       { id: '4', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' },
-    ], prior);
+    ], recentPrior, now);
     expect(continuing.kept).toEqual([]);
     expect(continuing.dropped.map(a => a.id)).toEqual(['3', '4']);
 
+    const stalePrior = new Map([
+      ['calendar_update_event', {
+        certainty: 'failed' as const,
+        confirmation: 'I tried to update the event, but it reported an error: quota exceeded.',
+        createdAt: new Date(now.getTime() - 24 * 60 * 60_000),
+      }],
+    ]);
+    const afterExpiry = reconcileWakeActions([
+      { id: '5', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' },
+    ], stalePrior, now);
+    expect(afterExpiry.kept.map(a => a.id)).toEqual(['5']);
+
     const changed = reconcileWakeActions([
-      { id: '5', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: auth expired.' },
-    ], prior);
-    expect(changed.kept.map(a => a.id)).toEqual(['5']);
+      { id: '6', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: auth expired.' },
+    ], recentPrior, now);
+    expect(changed.kept.map(a => a.id)).toEqual(['6']);
   });
 });

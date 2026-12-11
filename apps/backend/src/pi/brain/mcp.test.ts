@@ -39,6 +39,7 @@ function setup(...bridges: RemoteMcpBridge[]) {
 
 function setupWith(options: {
   deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'];
+  actionReceipts?: Parameters<typeof createBrainTools>[0]['actionReceipts'];
   pushResult?: 'sent' | 'queued' | 'refused' | 'failed' | 'no_devices' | 'disabled';
 }, bridges: RemoteMcpBridge[]) {
   calls.length = 0;
@@ -85,6 +86,7 @@ function setupWith(options: {
       { id: 'pi', tools: createBrainTools({
         registry, comms, proactive, situation,
         ...(options.deliverXFinding ? { deliverXFinding: options.deliverXFinding } : {}),
+        ...(options.actionReceipts ? { actionReceipts: options.actionReceipts } : {}),
         area: createPiArea({ vault }), now: () => new Date('2026-11-16T10:00:00Z'),
       }),
         registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges }) }],
@@ -790,7 +792,14 @@ describe('background delivery after durable actions', () => {
   }, 15_000);
 
   it('reports the real push state and flags an unbacked action claim in message_dan', async () => {
-    const { tool, wake, conversations } = setupWith({ pushResult: 'refused' }, []);
+    let hasPriorReceipt = false;
+    const { tool, wake, conversations } = setupWith({
+      pushResult: 'refused',
+      actionReceipts: {
+        discard: async () => {},
+        hasRecentSucceeded: async () => hasPriorReceipt,
+      },
+    }, []);
     const grant = wake();
     grant.brain!.evidence = [{
       source: 'factory', ref: 'event-claim-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
@@ -848,6 +857,19 @@ describe('background delivery after durable actions', () => {
     });
     expect(backed.outcome).toBe('ok');
     expect(backed.result).not.toHaveProperty('unconfirmedActionClaim');
+
+    // A confirmed receipt delivered by an earlier wake within 24 hours also backs a later wake's message_dan.
+    grant.brain!.actions = [];
+    hasPriorReceipt = true;
+    const backedByPrior = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: "I've added your appointment and the travel time.",
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(backedByPrior.outcome).toBe('ok');
+    expect(backedByPrior.result).not.toHaveProperty('unconfirmedActionClaim');
+    expect(conversations.messages.at(-1)?.text).toBe("I've added your appointment and the travel time.");
     expect(conversations.messages.at(-1)?.text).not.toContain('no confirmed action receipt');
   }, 15_000);
 

@@ -30,7 +30,7 @@ import { safeProactiveNotificationBody } from '../../push/reply-notifications.js
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import {
-  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, reconcileWakeActions,
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
   type BrainComms, type BrainCommsSend, type DeliveredActionSnapshot,
 } from './comms.js';
 import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
@@ -570,17 +570,38 @@ export function createBrain(options: BrainOptions) {
     const failedTools = [...new Set(actions.filter(action => action.certainty === 'failed').map(action => action.tool))];
     if (failedTools.length && options.actionReceipts?.latestDelivered) {
       const stored = await options.actionReceipts.latestDelivered(options.owner, failedTools).catch(() => undefined);
-      if (stored) for (const [tool, snapshot] of stored) merged.set(tool, snapshot);
+      if (stored) {
+        for (const [tool, snapshot] of stored) {
+          const existing = merged.get(tool);
+          if (!existing || snapshot.createdAt.getTime() >= existing.createdAt.getTime()) {
+            merged.set(tool, snapshot);
+          }
+        }
+      }
     }
     return merged;
   }
 
   function rememberDelivered(
     actions: readonly { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }[],
+    at: Date = now(),
   ): void {
     for (const action of actions) {
-      lastDeliveredByTool.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation });
+      lastDeliveredByTool.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation, createdAt: at });
     }
+  }
+
+  async function hasRecentDeliveredSuccess(at: Date): Promise<boolean> {
+    const since = new Date(at.getTime() - RECENT_ACTION_WINDOW_MS);
+    for (const entry of lastDeliveredByTool.values()) {
+      if ((entry.certainty === 'confirmed' || entry.certainty === 'reported') && entry.createdAt.getTime() > since.getTime()) {
+        return true;
+      }
+    }
+    if (options.actionReceipts?.hasRecentSucceeded) {
+      return options.actionReceipts.hasRecentSucceeded(options.owner, since).catch(() => false);
+    }
+    return false;
   }
 
   async function flushReadyActionReceipts(): Promise<void> {
@@ -589,8 +610,9 @@ export function createBrain(options: BrainOptions) {
     for (let count = 0; count < 10; count += 1) {
       const claimToken = randomUUID();
       let claimed;
+      let at: Date;
       try {
-        const at = now();
+        at = now();
         claimed = await store.claimReady(options.owner, at, claimToken, new Date(at.getTime() + LEASE_MS));
       } catch {
         if (!receiptStoreDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: 0, failure: 'store_unavailable' });
@@ -600,7 +622,7 @@ export function createBrain(options: BrainOptions) {
       receiptStoreDown = false;
       if (!claimed) return;
       const prior = await priorDeliveredFor(claimed.actions);
-      const { kept, dropped } = reconcileWakeActions(claimed.actions, prior);
+      const { kept, dropped } = reconcileWakeActions(claimed.actions, prior, at);
       if (dropped.length) {
         await Promise.all(dropped.map(action => store.discard(options.owner, action.id, claimToken).catch(() => undefined)));
       }
@@ -658,7 +680,7 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     const prior = await priorDeliveredFor(uncovered);
-    const { kept, dropped } = reconcileWakeActions(uncovered, prior);
+    const { kept, dropped } = reconcileWakeActions(uncovered, prior, now());
     if (dropped.length && options.actionReceipts) {
       await Promise.all(dropped
         .filter(action => action.receiptPersisted === true)
@@ -1145,7 +1167,7 @@ export function createBrain(options: BrainOptions) {
         // the two do not fit or cannot be sent together, the check-in goes alone and the receipts follow on their own.
         const rawActions = outcome.run.actions ?? [];
         const prior = await priorDeliveredFor(rawActions);
-        const { kept: actions, dropped } = reconcileWakeActions(rawActions, prior);
+        const { kept: actions, dropped } = reconcileWakeActions(rawActions, prior, at);
         if (dropped.length) {
           const droppedIds = new Set(dropped.map(action => action.id));
           if (outcome.run.actions) {
@@ -1160,7 +1182,7 @@ export function createBrain(options: BrainOptions) {
           }
         }
         const hasSucceededAction = actions.some(action => action.certainty === 'confirmed' || action.certainty === 'reported');
-        const unbackedClaim = !hasSucceededAction && claimsUnbackedAction(message.text);
+        const unbackedClaim = !hasSucceededAction && claimsUnbackedAction(message.text) && !(await hasRecentDeliveredSuccess(at));
         let baseText = message.text;
         if (unbackedClaim) {
           const trimmed = message.text.trim();

@@ -29,6 +29,12 @@ export interface PiActionReceiptFailure {
   readonly abandon: boolean;
 }
 
+export interface DeliveredPiActionReceipt {
+  readonly certainty: PiActionCertainty;
+  readonly confirmation: string;
+  readonly createdAt: Date;
+}
+
 /**
  * A receipt is written ahead of the external write (`record`, certainty `unconfirmed`) and then settled (`settle`) or removed
  * (`discard`) when the write is known to have changed or not changed anything. A crash in between leaves the `unconfirmed` row, which
@@ -46,7 +52,8 @@ export interface PiActionReceiptStore {
   touch(owner: string, runId: string): Promise<void>;
   claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
-  latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, Pick<PiActionReceipt, 'certainty' | 'confirmation'>>>;
+  latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
+  hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
 }
 
 interface ActionRow {
@@ -117,18 +124,31 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         request.input(`tool${index}`, sql.VarChar(128), tool);
         return `@tool${index}`;
       });
-      const result = await request.query<Pick<ActionRow, 'tool' | 'certainty' | 'confirmation'>>(`WITH latest AS (
-        SELECT tool, certainty, confirmation,
+      const result = await request.query<Pick<ActionRow, 'tool' | 'certainty' | 'confirmation'> & { created_at: Date | string }>(`WITH latest AS (
+        SELECT tool, certainty, confirmation, created_at,
           ROW_NUMBER() OVER (PARTITION BY tool ORDER BY created_at DESC, id DESC) AS rn
         FROM dbo.pi_action_receipts
         WHERE owner_object_id = @owner AND message_id IS NOT NULL AND tool IN (${placeholders.join(', ')})
       )
-      SELECT tool, certainty, confirmation FROM latest WHERE rn = 1;`);
-      const out = new Map<string, Pick<PiActionReceipt, 'certainty' | 'confirmation'>>();
+      SELECT tool, certainty, confirmation, created_at FROM latest WHERE rn = 1;`);
+      const out = new Map<string, DeliveredPiActionReceipt>();
       for (const row of result.recordset ?? []) {
-        out.set(row.tool, { certainty: row.certainty, confirmation: row.confirmation });
+        const createdAt = row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
+        out.set(row.tool, { certainty: row.certainty, confirmation: row.confirmation, createdAt });
       }
       return out;
+    },
+
+    async hasRecentSucceeded(ownerInput, since) {
+      if (canonical(ownerInput) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
+      const result = await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('since', sql.DateTime2, since)
+        .query<{ ok: number }>(`SELECT TOP (1) 1 AS ok
+          FROM dbo.pi_action_receipts
+          WHERE owner_object_id = @owner AND message_id IS NOT NULL
+            AND certainty IN ('confirmed', 'reported') AND created_at > @since;`);
+      return (result.recordset?.length ?? 0) > 0;
     },
 
     async ready(ownerInput, runId) {

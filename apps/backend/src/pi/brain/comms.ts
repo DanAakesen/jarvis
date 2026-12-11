@@ -52,45 +52,45 @@ export function safeActionConfirmation(action: {
   return 'I made a change for you, but sensitive details were withheld.';
 }
 
+export const RECENT_ACTION_WINDOW_MS = 24 * 60 * 60_000;
+
 export interface DeliveredActionSnapshot {
   readonly certainty: PiActionCertainty;
   readonly confirmation: string;
+  readonly createdAt: Date;
 }
 
 /**
  * Reconciles wake action receipts before delivering them:
- * 1. Drops a `failed` receipt when a later call to the same tool in the same run succeeded (`confirmed` or `reported`).
- * 2. Merges repeating identical `failed` receipts for the same tool (within the wake or continuing from the last delivered
- *    receipt for that tool) so the owner is told once until the failure changes or recovers.
+ * Merges repeating identical `failed` receipts for the same tool (within the wake or continuing from a delivered receipt
+ * less than 24 hours old) so the owner is told once until the failure changes, recovers, or ages past 24 hours.
  */
 export function reconcileWakeActions<T extends { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }>(
   actions: readonly T[],
   priorByTool?: ReadonlyMap<string, DeliveredActionSnapshot>,
+  now: Date = new Date(),
 ): { readonly kept: T[]; readonly dropped: T[] } {
-  const lastSuccessAt = new Map<string, number>();
-  actions.forEach((action, index) => {
-    if (action.certainty === 'confirmed' || action.certainty === 'reported') {
-      lastSuccessAt.set(action.tool, index);
+  const seen = new Map<string, DeliveredActionSnapshot>();
+  if (priorByTool) {
+    for (const [tool, snapshot] of priorByTool) {
+      if (now.getTime() - snapshot.createdAt.getTime() < RECENT_ACTION_WINDOW_MS) {
+        seen.set(tool, snapshot);
+      }
     }
-  });
-  const seen = new Map<string, DeliveredActionSnapshot>(priorByTool);
+  }
   const kept: T[] = [];
   const dropped: T[] = [];
-  actions.forEach((action, index) => {
+  for (const action of actions) {
     if (action.certainty === 'failed') {
-      if ((lastSuccessAt.get(action.tool) ?? -1) > index) {
-        dropped.push(action);
-        return;
-      }
       const previous = seen.get(action.tool);
       if (previous?.certainty === 'failed' && previous.confirmation === action.confirmation) {
         dropped.push(action);
-        return;
+        continue;
       }
     }
     kept.push(action);
-    seen.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation });
-  });
+    seen.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation, createdAt: now });
+  }
   return { kept, dropped };
 }
 
