@@ -24,7 +24,6 @@ public struct PendingConfirmation: Codable, Equatable, Sendable {
 
 public struct PendingConfirmations: Codable, Equatable, Sendable {
     public let confirmations: [PendingConfirmation]
-    public let awayMode: Bool
     public let updatedAt: String
 }
 
@@ -32,7 +31,6 @@ public enum JarvisApprovalsClientError: Error, Equatable, Sendable {
     case invalidConfirmationID
     case invalidResponse
     case confirmationUnavailable
-    case awayMode
 }
 
 /// The confirmation subset of the existing Now routes, not a general Now-feed client.
@@ -82,8 +80,6 @@ public final class JarvisApprovalsClient: Sendable {
             guard response.statusCode == 204 else { throw JarvisApprovalsClientError.invalidResponse }
         } catch JarvisClientError.httpStatus(404) {
             throw JarvisApprovalsClientError.confirmationUnavailable
-        } catch JarvisClientError.httpStatus(409) {
-            throw JarvisApprovalsClientError.awayMode
         }
     }
 

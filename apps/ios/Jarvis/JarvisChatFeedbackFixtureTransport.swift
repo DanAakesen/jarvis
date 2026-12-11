@@ -68,7 +68,7 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             let items: [[String: Any]] = ProcessInfo.processInfo.arguments.contains("--ui-test-chat-follow-now") ?
                 [["id": "1", "category": "attention", "title": "Synthetic background activity",
                   "at": "2026-11-07T12:00:00Z"]] : []
-            return try json(["running": [], "items": items, "confirmations": [], "awayMode": false, "updatedAt": "2026-11-07T12:00:00Z"])
+            return try json(["running": [], "items": items, "confirmations": [], "updatedAt": "2026-11-07T12:00:00Z"])
         case "/api/jobs": return try json(["jobs": []])
         case "/api/conversation/sessions/12/steer":
             guard turn != nil else { return HTTPResponse(statusCode: 409) }

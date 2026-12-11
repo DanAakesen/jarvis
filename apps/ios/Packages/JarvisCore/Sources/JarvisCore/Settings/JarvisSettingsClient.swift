@@ -332,15 +332,6 @@ public struct JarvisMemoryPage: Codable, Equatable, Sendable {
     }
 }
 
-public struct JarvisRoutine: Codable, Equatable, Sendable, Identifiable {
-    public let id: String
-    public let kind: String
-    public let key: String
-    public let goal: String
-
-    public var title: String { "\(kind): \(key)" }
-}
-
 public struct JarvisOwnerProfile: Codable, Equatable, Sendable {
     public let name: String
 }
@@ -573,20 +564,6 @@ public struct JarvisSettingsClient: Sendable {
         return response.statusCode == 202
     }
 
-    public func loadRoutines() async throws -> [JarvisRoutine] {
-        let response: RoutineResponse = try await send(.get, path: ["routines"], idempotent: true)
-        guard response.routines.count <= 100,
-              Set(response.routines.map(\.id)).count == response.routines.count else {
-            throw JarvisSettingsClientError.invalidResponse
-        }
-        return response.routines
-    }
-
-    public func deleteRoutine(id: String) async throws {
-        guard JarvisSettingsLogic.validRoutineID(id) else { throw JarvisSettingsClientError.invalidRequest }
-        try await sendNoContent(.delete, path: ["recipes", id])
-    }
-
     public func loadOwnerProfile() async throws -> JarvisOwnerProfile {
         try await send(.get, path: ["me"], idempotent: true)
     }
@@ -722,10 +699,6 @@ private struct TargetPatch: Encodable {
 
 private struct MemoryPatch: Encodable {
     let text: String
-}
-
-private struct RoutineResponse: Decodable {
-    let routines: [JarvisRoutine]
 }
 
 public enum JarvisSettingsLogic {
@@ -871,8 +844,7 @@ public enum JarvisSettingsLogic {
                 case ("personality", "modeInstructions"):
                     if case .object(let modes) = value {
                         valid = !modes.isEmpty && modes.allSatisfy { mode, text in
-                            ["present", "away", "on_the_move"].contains(mode)
-                                && validSettingsFieldValue(text, maximumLength: 2_000)
+                            mode == "present" && validSettingsFieldValue(text, maximumLength: 2_000)
                         }
                     } else { valid = false }
                 case ("presentation", "showWork"):
@@ -1021,10 +993,6 @@ public enum JarvisSettingsLogic {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             text.utf8.count <= maximumMemoryTextBytes &&
             !text.unicodeScalars.contains(where: { $0.value < 0x20 && $0 != "\n" && $0 != "\r" && $0 != "\t" })
-    }
-
-    public static func validRoutineID(_ id: String) -> Bool {
-        matches(id, pattern: #"^[a-f0-9]{64}$"#)
     }
 
     public static func numericBounds(area: String, key: String) -> ClosedRange<Double>? {

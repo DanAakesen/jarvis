@@ -51,7 +51,6 @@ enum JarvisFixtureScenario {
                 "running": [],
                 "items": [],
                 "updatedAt": "2026-10-30T09:34:00Z",
-                "awayMode": emptyActivity,
                 "confirmations": [],
             ]
         }
@@ -59,7 +58,7 @@ enum JarvisFixtureScenario {
         if calendarChangeFixture {
             let summary = "Synthetic preview — no calendar writes.\nReschedule the meeting:\n• Title: Product review\n• From: 2 November 2026, 09:00–09:30\n• To: 2 November 2026, 10:00–10:30\n• Time zone: Europe/Copenhagen"
             response["body"] = [
-                "running": [], "items": [], "awayMode": false,
+                "running": [], "items": [],
                 "updatedAt": "2026-11-01T09:34:00Z",
                 "confirmations": [[
                     "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -122,7 +121,7 @@ enum JarvisFixtureScenario {
           "body": {
             "settings": {
               "appearance": {"theme": "system"},
-              "personality": {"responseStyle": "balanced", "modeInstructions": {"present": "Synthetic present instruction", "away": "Synthetic away instruction", "on_the_move": "Synthetic move instruction"}},
+              "personality": {"responseStyle": "balanced", "modeInstructions": {"present": "Synthetic present instruction"}},
               "homeBrief": {"instruction": "Synthetic grounded Home brief instruction", "maxVisibleLines": 3},
               "identity": {"description": "Synthetic assistant Soul"},
               "aboutMe": {"text": "Synthetic About me"},
@@ -272,7 +271,6 @@ enum JarvisFixtureScenario {
               {"id":"25","category":"alert","title":"Synthetic alert","link":null,"at":"2026-10-30T09:33:00Z"}
             ],
             "updatedAt":"2026-10-30T09:34:00Z",
-            "awayMode":false,
             "confirmations":[{"id":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","actionKind":"other","summary":"Synthetic confirmation awaiting a decision.","expiresAt":"2026-10-30T09:39:00Z"}]
           }}
         },
