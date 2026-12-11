@@ -78,17 +78,17 @@ struct JarvisHealthCards<Lifts: View>: View {
                 } else { trainingSummary }
                 Divider()
                 lifts()
-            }.environment(\.jarvisCardRole, "training").accessibilityIdentifier("health.hero.training")
+            }.accessibilityIdentifier("health.hero.training")
             JarvisPageHeroCard(title: "Steps", accessory: { range($stepRange, .steps) }) {
                 if fullHistory.contains(.steps) {
                     historyChart(.steps)
                 } else { stepSummary }
-            }.environment(\.jarvisCardRole, "steps")
+            }
             JarvisPageHeroCard(title: "Sleep", accessory: { range($sleep, .sleep) }) {
                 if fullHistory.contains(.sleep) {
                     historyChart(.sleep)
                 } else { sleepSummary }
-            }.environment(\.jarvisCardRole, "sleep").accessibilityIdentifier("health.hero.sleep").id("sleep")
+            }.accessibilityIdentifier("health.hero.sleep").id("sleep")
             JarvisPageHeroCard(title: "Nutrition", accessory: { range($nutrition, .nutrition) }) {
                 if fullHistory.contains(.nutrition) {
                     historyChart(.nutrition)
@@ -118,7 +118,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 }
                 .tint(accent)
                 .accessibilityIdentifier("health.nutrition.mealLog")
-            }.environment(\.jarvisCardRole, "nutrition").accessibilityIdentifier("health.hero.nutrition").id("nutrition")
+            }.accessibilityIdentifier("health.hero.nutrition").id("nutrition")
         }
         .onChange(of: training) { _, _ in selectedDay = nil }
         .onChange(of: fullHistory.contains(.training)) { _, _ in selectedDay = nil }

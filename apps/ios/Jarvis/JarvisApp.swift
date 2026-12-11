@@ -63,7 +63,6 @@ struct JarvisApp: App {
                 .environment(\.jarvisThemeProfile, appearance.profile)
                 .environment(\.colorScheme, appearance.colorScheme)
                 .environment(\.dynamicTypeSize, appearance.dynamicTypeSize)
-                .environment(\.jarvisReduceTransparencyPreview, appearance.reduceTransparency)
         } else {
             root.environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
         }
