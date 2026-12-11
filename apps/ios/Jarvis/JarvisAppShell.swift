@@ -877,6 +877,7 @@ struct JarvisHeaderSearchButton: View {
     @Environment(\.jarvisShell) private var shell
 
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         if let shell {
@@ -886,7 +887,7 @@ struct JarvisHeaderSearchButton: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.accentInk)
                     .frame(width: 28, height: 28)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: theme.radius.scaled(7), style: .continuous))
                     .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
                     .contentShape(Rectangle())
             }

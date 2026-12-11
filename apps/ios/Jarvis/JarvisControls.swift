@@ -701,10 +701,11 @@ struct JarvisCheckMark: View {
     var tint: Color?
     var size: CGFloat = 16
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(4), style: .continuous)
         ZStack {
             if isChecked {
                 shape.fill(tint ?? palette.accent)
