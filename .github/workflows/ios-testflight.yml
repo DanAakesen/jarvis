@@ -27,7 +27,7 @@ jobs:
     name: Archive and upload to TestFlight
     environment: ios-testflight
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - name: Validate dispatch branch
         env:
@@ -87,6 +87,21 @@ jobs:
       - name: Generate Xcode project
         working-directory: apps/ios
         run: xcodegen generate
+      # A build whose bottom navigation does not answer taps is never uploaded (#2395). Runs before any key is
+      # written: the Simulator build is unsigned and reads no secret.
+      - name: Tap the bottom navigation in the Simulator
+        timeout-minutes: 20
+        run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/NavigationTest" "$RUNNER_TEMP/navigation"
+      - name: Upload navigation tap test results
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: iphone-navigation-tap-test
+          path: |
+            ${{ runner.temp }}/navigation/navigation-build.log
+            ${{ runner.temp }}/navigation/navigation-test.log
+            ${{ runner.temp }}/navigation/navigation-pictures
+          retention-days: 7
       - name: Write App Store Connect key
         env:
           APP_STORE_CONNECT_KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}

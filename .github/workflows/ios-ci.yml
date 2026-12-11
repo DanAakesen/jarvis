@@ -12,10 +12,11 @@ permissions:
 jobs:
   app:
     name: iPhone app builds
-    # Compile only, no Simulator run: the full iPhone app with every target it embeds must build before merge.
+    # The full iPhone app with every target it embeds must build before merge. A pull request that changes the
+    # navigation shell also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 40
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -29,18 +30,46 @@ jobs:
           echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $RUNNER_TEMP/xcodegen.zip" | shasum --check
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Decide whether the navigation tap test runs
+        id: navigation
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Only pull requests that change the root shell, the bottom navigation and More sheet, the gate, the
+          # navigation model, or the test itself pay for the Simulator run. TestFlight runs it before every upload.
+          RUN=false
+          if [[ -n "$BASE" ]] && git fetch --no-tags --depth=1 origin "$BASE"             && git diff --name-only "$BASE" HEAD | grep -qE '^(apps/ios/Jarvis/(ContentView|JarvisAppShell|JarvisGateRootView|JarvisApp)\.swift|apps/ios/Shared/JarvisNavigationModel\.swift|apps/ios/Tests/UITests/|apps/ios/project\.yml|\.github/scripts/ios_navigation_tap_test\.sh|\.github/workflows/ios-ci\.yml)'; then
+            RUN=true
+          fi
+          echo "Navigation tap test: $RUN"
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
       - name: Build the iPhone app for the simulator
         working-directory: apps/ios
+        env:
+          ACTION: ${{ steps.navigation.outputs.run == 'true' && 'build-for-testing' || 'build' }}
         run: |
           set -o pipefail
           xcodegen generate
-          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO "$ACTION" | tee "$RUNNER_TEMP/phone-build.log"
+      - name: Tap the bottom navigation in the Simulator
+        if: steps.navigation.outputs.run == 'true'
+        timeout-minutes: 15
+        run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/PhoneBuild" "$RUNNER_TEMP/navigation" --built
       - name: Upload build log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: iphone-app-build-log
           path: ${{ runner.temp }}/phone-build.log
+          retention-days: 7
+      - name: Upload navigation tap test results
+        if: ${{ !cancelled() && steps.navigation.outputs.run == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: iphone-navigation-tap-test
+          path: |
+            ${{ runner.temp }}/navigation/navigation-test.log
+            ${{ runner.temp }}/navigation/navigation-pictures
           retention-days: 7
 
   linux:
@@ -63,7 +92,7 @@ jobs:
           ruby -ryaml -e '
             project = YAML.safe_load_file("apps/ios/project.yml")
             abort "unexpected iOS target" unless project.dig("targets", "Jarvis", "platform") == "iOS"
-            abort "unexpected iOS targets" unless project["targets"].keys == ["Jarvis", "JarvisWatch", "JarvisWatchWidgets", "JarvisBroadcast", "JarvisVoiceActivity", "JarvisWidgets"]
+            abort "unexpected iOS targets" unless project["targets"].keys == ["Jarvis", "JarvisWatch", "JarvisWatchWidgets", "JarvisBroadcast", "JarvisVoiceActivity", "JarvisWidgets", "JarvisUITests"]
             abort "iPhone application target is required" unless project.dig("targets", "Jarvis", "type") == "application"
             abort "paired Watch app target is required" unless project.dig("targets", "JarvisWatch", "platform") == "watchOS" && project.dig("targets", "JarvisWatch", "type") == "application"
             abort "Watch complications target is required" unless project.dig("targets", "JarvisWatchWidgets", "platform") == "watchOS" && project.dig("targets", "JarvisWatchWidgets", "type") == "app-extension"
