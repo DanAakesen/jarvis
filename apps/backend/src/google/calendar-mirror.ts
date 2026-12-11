@@ -11,7 +11,29 @@ export const WORK_MIRROR_CLEANUP_KEY = 'calendar.work_mirror_cleanup';
 export const WORK_MIRROR_BACKFILL_DAYS = 180;
 export const WORK_MIRROR_BACKFILL_MAX_PAGES = 10;
 export const WORK_MIRROR_BACKFILL_MAX_PATCHES = 100;
+export const WORK_MIRROR_PATCH_DELAY_MS = 300;
+export const WORK_MIRROR_FOLLOWUP_CAPPED_MS = 5 * 60_000;
+export const WORK_MIRROR_FOLLOWUP_RATE_LIMIT_MS = 15 * 60_000;
+export const WORK_MIRROR_MAX_PASSES_PER_HOUR = 4;
 const MAX_PENDING_CLEANUP_EMAILS = 10;
+
+const mirrorStateLocks = new WeakMap<SettingsStore, Promise<void>>();
+
+/** Serializes read-modify-write updates to internal work-mirror keys per settings store in this process. */
+async function withMirrorStateLock<T>(settingsStore: SettingsStore, run: () => Promise<T>): Promise<T> {
+  const previous = mirrorStateLocks.get(settingsStore) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.catch(() => undefined).then(() => gate);
+  mirrorStateLocks.set(settingsStore, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await run();
+  } finally {
+    release();
+    if (mirrorStateLocks.get(settingsStore) === tail) mirrorStateLocks.delete(settingsStore);
+  }
+}
 
 export type MirrorEmails = string | readonly string[] | undefined;
 
@@ -138,7 +160,8 @@ export async function readWorkMirrorEmail(settingsStore?: SettingsStore | null):
 
 /**
  * Records a change or clear of `calendar.workMirrorEmail` in durable cleanup state so any retired address is removed
- * from upcoming events in a restart-safe pass (and stays excluded from guest guards until that pass completes).
+ * from upcoming events in a restart-safe pass (and stays excluded from guest guards until that pass completes), and
+ * resets backfill completion whenever the configured address changes so switching A -> B -> A re-mirrors A.
  * Returns `true` when background cleanup or backfill should run.
  */
 export async function recordWorkMirrorEmailChange(
@@ -149,20 +172,30 @@ export async function recordWorkMirrorEmailChange(
 ): Promise<boolean> {
   const previous = normalizeMirrorEmail(previousEmail);
   const next = normalizeMirrorEmail(nextEmail);
-  const existing = parseCleanupState(await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
-  const updated = existing.filter((candidate) => !sameEmail(candidate, next));
-  if (previous && !sameEmail(previous, next) && !updated.some((candidate) => sameEmail(candidate, previous))) {
-    updated.push(previous);
-  }
-  const bounded = updated.slice(-MAX_PENDING_CLEANUP_EMAILS);
-  const changed = bounded.length !== existing.length || bounded.some((item, index) => item !== existing[index]);
-  if (changed) {
-    await settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
-      pendingEmails: bounded,
-      updatedAt: now.toISOString(),
-    } satisfies WorkMirrorCleanupState));
-  }
-  return bounded.length > 0 || next !== undefined;
+  const emailChanged = !sameEmail(previous, next) && (previous !== undefined || next !== undefined);
+  return withMirrorStateLock(settingsStore, async () => {
+    const existing = parseCleanupState(await settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
+    const updated = existing.filter((candidate) => !sameEmail(candidate, next));
+    if (previous && !sameEmail(previous, next) && !updated.some((candidate) => sameEmail(candidate, previous))) {
+      updated.push(previous);
+    }
+    const bounded = updated.slice(-MAX_PENDING_CLEANUP_EMAILS);
+    const cleanupChanged = bounded.length !== existing.length || bounded.some((item, index) => item !== existing[index]);
+    if (cleanupChanged) {
+      await settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
+        pendingEmails: bounded,
+        updatedAt: now.toISOString(),
+      } satisfies WorkMirrorCleanupState));
+    }
+    if (emailChanged) {
+      await settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
+        emailHash: next ? mirrorEmailHash(next) : '',
+        status: 'pending',
+        updatedAt: now.toISOString(),
+      } satisfies WorkMirrorBackfillState));
+    }
+    return bounded.length > 0 || next !== undefined;
+  });
 }
 
 /**
@@ -428,8 +461,11 @@ export async function workMirrorNeedsBackfill(settingsStore: SettingsStore): Pro
   };
 }
 
+export type WorkMirrorPartialReason = 'capped' | 'rate_limited' | 'error' | 'aborted';
+
 export interface WorkMirrorBackfillResult {
   readonly status: 'skipped' | 'completed' | 'partial';
+  readonly reason?: WorkMirrorPartialReason;
   readonly mirrored: number;
   readonly removed: number;
   readonly skipped: number;
@@ -446,17 +482,36 @@ function isIgnorableRaceError(error: unknown): boolean {
     (error.statusCode === 404 || error.statusCode === 409 || error.statusCode === 410 || error.statusCode === 412);
 }
 
+/** Only malformed/ineligible per-event responses are skipped; 403 and 429 stop the pass as rate/invite limits. */
 function isPerEventRefusalError(error: unknown): boolean {
   return error instanceof GoogleApiError &&
-    (error.statusCode === 400 || error.statusCode === 403 || error.statusCode === 422);
+    (error.statusCode === 400 || error.statusCode === 422);
+}
+
+function isRateLimitError(error: unknown): boolean {
+  return error instanceof GoogleApiError &&
+    (error.statusCode === 403 || error.statusCode === 429);
+}
+
+function delayWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
  * Bounded, idempotent maintenance pass over upcoming primary-calendar events when the owner sets, changes or clears
  * `calendar.workMirrorEmail`. First removes any retiring mirror address(es), then mirrors the current address (if set).
  * Uses `singleEvents=false` so recurring series are updated on the master only, reads full `attendees` so other guests'
- * details are preserved, skips per-event refusals so one rejected event never stalls or repeats the pass, and persists
- * completion so restarts resume interrupted passes and never repeat completed ones.
+ * details are preserved, spaces PATCHes with a short delay, skips 400/422 per-event refusals, stops as `partial` on
+ * 403/429 or cap exhaustion without marking completion or dropping unfinished cleanup addresses, and persists completion
+ * only when the full pass finishes without truncation.
  */
 export async function runWorkCalendarMirrorBackfill(options: {
   google: GoogleApiClient;
@@ -464,12 +519,18 @@ export async function runWorkCalendarMirrorBackfill(options: {
   timeZone: string;
   now?: () => Date;
   signal: AbortSignal;
+  maxPatches?: number;
+  patchDelayMs?: number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   log?: {
     info: (obj: Record<string, unknown>, msg: string) => void;
     warn: (obj: Record<string, unknown>, msg: string) => void;
   };
 }): Promise<WorkMirrorBackfillResult> {
   const nowFn = options.now ?? (() => new Date());
+  const maxPatches = Math.max(1, options.maxPatches ?? WORK_MIRROR_BACKFILL_MAX_PATCHES);
+  const patchDelayMs = Math.max(0, options.patchDelayMs ?? WORK_MIRROR_PATCH_DELAY_MS);
+  const sleepFn = options.sleep ?? delayWithSignal;
   const check = await workMirrorNeedsBackfill(options.settingsStore);
   if (!check.needed) {
     return { status: 'skipped', mirrored: 0, removed: 0, skipped: 0, refused: 0, failed: 0, truncated: false };
@@ -483,48 +544,48 @@ export async function runWorkCalendarMirrorBackfill(options: {
   let skipped = 0;
   let refused = 0;
   let failed = 0;
-  let truncated = false;
+  let patchesSent = 0;
 
-  const partialResult = (): WorkMirrorBackfillResult => {
-    options.log?.warn({ outcome: 'partial', mirrored, removed, skipped, refused, failed }, 'calendar.work_mirror_backfill');
-    return { status: 'partial', mirrored, removed, skipped, refused, failed, truncated: true };
+  const partialResult = (reason: WorkMirrorPartialReason): WorkMirrorBackfillResult => {
+    options.log?.warn({ outcome: 'partial', reason, mirrored, removed, skipped, refused, failed }, 'calendar.work_mirror_backfill');
+    return { status: 'partial', reason, mirrored, removed, skipped, refused, failed, truncated: true };
   };
 
   for (const oldEmail of check.retiringEmails ?? []) {
-    let removedForEmail = 0;
     let pageToken: string | undefined;
-    let emailTruncated = false;
     const seenTokens = new Set<string>();
     for (let page = 0; page < WORK_MIRROR_BACKFILL_MAX_PAGES; page += 1) {
-      if (options.signal.aborted) return partialResult();
+      if (options.signal.aborted) return partialResult('aborted');
       const params = new URLSearchParams({
         singleEvents: 'false',
         timeMin: startedAt.toISOString(),
         timeMax: timeMax.toISOString(),
-        maxResults: '100',
+        maxResults: '250',
         fields: BACKFILL_LIST_FIELDS,
       });
       if (pageToken) params.set('pageToken', pageToken);
       let payload: Json;
       try {
         payload = await options.google.request('calendar', `/calendars/primary/events?${params.toString()}`, { signal: options.signal });
-      } catch {
+      } catch (error) {
+        if (options.signal.aborted) return partialResult('aborted');
         failed += 1;
-        return partialResult();
+        return partialResult(isRateLimitError(error) ? 'rate_limited' : 'error');
       }
       const items = Array.isArray(payload.items) ? payload.items.filter(isRecord) : [];
       for (const item of items) {
-        if (options.signal.aborted) return partialResult();
-        if (removedForEmail >= WORK_MIRROR_BACKFILL_MAX_PATCHES) {
-          emailTruncated = true;
-          truncated = true;
-          break;
-        }
+        if (options.signal.aborted) return partialResult('aborted');
         const id = typeof item.id === 'string' && item.id ? item.id : undefined;
+        // Already-cleaned or ineligible events never count toward the per-pass cap.
         if (!id || !hasMirrorAttendee(item, oldEmail) || !isOwnerOrganised(item) || !isActiveEvent(item) ||
             isRecurringOccurrence(item) || !isUpcomingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true })) {
           skipped += 1;
           continue;
+        }
+        if (patchesSent >= maxPatches) return partialResult('capped');
+        if (patchesSent > 0 && patchDelayMs > 0) {
+          await sleepFn(patchDelayMs, options.signal);
+          if (options.signal.aborted) return partialResult('aborted');
         }
         try {
           await options.google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}?sendUpdates=all`, {
@@ -536,8 +597,9 @@ export async function runWorkCalendarMirrorBackfill(options: {
             },
           });
           removed += 1;
-          removedForEmail += 1;
+          patchesSent += 1;
         } catch (error) {
+          if (options.signal.aborted) return partialResult('aborted');
           if (isIgnorableRaceError(error)) {
             skipped += 1;
             continue;
@@ -548,68 +610,75 @@ export async function runWorkCalendarMirrorBackfill(options: {
             continue;
           }
           failed += 1;
-          return partialResult();
+          return partialResult(isRateLimitError(error) ? 'rate_limited' : 'error');
         }
       }
-      if (emailTruncated) break;
       const next = typeof payload.nextPageToken === 'string' && payload.nextPageToken ? payload.nextPageToken : undefined;
       if (!next) break;
       if (seenTokens.has(next) || page === WORK_MIRROR_BACKFILL_MAX_PAGES - 1) {
-        truncated = true;
-        break;
+        return partialResult('capped');
       }
       seenTokens.add(next);
       pageToken = next;
     }
-    const latestPending = parseCleanupState(await options.settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
-    const remaining = latestPending.filter((candidate) => !sameEmail(candidate, oldEmail));
-    await options.settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
-      pendingEmails: remaining,
-      updatedAt: nowFn().toISOString(),
-    } satisfies WorkMirrorCleanupState));
+    const abortedDuringSave = await withMirrorStateLock(options.settingsStore, async () => {
+      if (options.signal.aborted) return true;
+      const latestPending = parseCleanupState(await options.settingsStore.readInternal?.(WORK_MIRROR_CLEANUP_KEY))?.pendingEmails ?? [];
+      const remaining = latestPending.filter((candidate) => !sameEmail(candidate, oldEmail));
+      await options.settingsStore.writeInternal?.(WORK_MIRROR_CLEANUP_KEY, JSON.stringify({
+        pendingEmails: remaining,
+        updatedAt: nowFn().toISOString(),
+      } satisfies WorkMirrorCleanupState));
+      return false;
+    });
+    if (abortedDuringSave) return partialResult('aborted');
   }
 
   if (check.mirrorEmail) {
     const mirrorEmail = check.mirrorEmail;
     const emailHash = mirrorEmailHash(mirrorEmail);
-    await options.settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-      emailHash, status: 'pending', updatedAt: startedAt.toISOString(),
-    } satisfies WorkMirrorBackfillState));
+    const pendingAt = nowFn().toISOString();
+    await withMirrorStateLock(options.settingsStore, async () => {
+      await options.settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
+        emailHash, status: 'pending', updatedAt: pendingAt,
+      } satisfies WorkMirrorBackfillState));
+    });
 
     let pageToken: string | undefined;
-    let addTruncated = false;
     const seenTokens = new Set<string>();
 
     for (let page = 0; page < WORK_MIRROR_BACKFILL_MAX_PAGES; page += 1) {
-      if (options.signal.aborted) return partialResult();
+      if (options.signal.aborted) return partialResult('aborted');
       const params = new URLSearchParams({
         singleEvents: 'false',
         timeMin: startedAt.toISOString(),
         timeMax: timeMax.toISOString(),
-        maxResults: '100',
+        maxResults: '250',
         fields: BACKFILL_LIST_FIELDS,
       });
       if (pageToken) params.set('pageToken', pageToken);
       let payload: Json;
       try {
         payload = await options.google.request('calendar', `/calendars/primary/events?${params.toString()}`, { signal: options.signal });
-      } catch {
+      } catch (error) {
+        if (options.signal.aborted) return partialResult('aborted');
         failed += 1;
-        return partialResult();
+        return partialResult(isRateLimitError(error) ? 'rate_limited' : 'error');
       }
       const items = Array.isArray(payload.items) ? payload.items.filter(isRecord) : [];
       for (const item of items) {
-        if (options.signal.aborted) return partialResult();
-        if (mirrored >= WORK_MIRROR_BACKFILL_MAX_PATCHES) {
-          addTruncated = true;
-          truncated = true;
-          break;
-        }
+        if (options.signal.aborted) return partialResult('aborted');
         const id = typeof item.id === 'string' && item.id ? item.id : undefined;
+        // Already-mirrored or ineligible events never count toward the per-pass cap.
         if (!id || hasMirrorAttendee(item, mirrorEmail) ||
             !canMirrorExistingEvent(item, startedAt, options.timeZone, { trustedFutureSeries: true })) {
           skipped += 1;
           continue;
+        }
+        if (patchesSent >= maxPatches) return partialResult('capped');
+        if (patchesSent > 0 && patchDelayMs > 0) {
+          await sleepFn(patchDelayMs, options.signal);
+          if (options.signal.aborted) return partialResult('aborted');
         }
         try {
           await options.google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}?sendUpdates=all`, {
@@ -622,7 +691,9 @@ export async function runWorkCalendarMirrorBackfill(options: {
             },
           });
           mirrored += 1;
+          patchesSent += 1;
         } catch (error) {
+          if (options.signal.aborted) return partialResult('aborted');
           if (isIgnorableRaceError(error)) {
             skipped += 1;
             continue;
@@ -633,29 +704,140 @@ export async function runWorkCalendarMirrorBackfill(options: {
             continue;
           }
           failed += 1;
-          return partialResult();
+          return partialResult(isRateLimitError(error) ? 'rate_limited' : 'error');
         }
       }
-      if (addTruncated) break;
       const next = typeof payload.nextPageToken === 'string' && payload.nextPageToken ? payload.nextPageToken : undefined;
       if (!next) break;
       if (seenTokens.has(next) || page === WORK_MIRROR_BACKFILL_MAX_PAGES - 1) {
-        truncated = true;
-        break;
+        return partialResult('capped');
       }
       seenTokens.add(next);
       pageToken = next;
     }
 
-    // Only mark completed when the configured address has not changed while the pass ran.
-    const latestEmail = await readWorkMirrorEmail(options.settingsStore);
-    if (latestEmail && mirrorEmailHash(latestEmail) === emailHash) {
-      const finishedAt = nowFn().toISOString();
-      await options.settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
-        emailHash, status: 'completed', updatedAt: finishedAt, completedAt: finishedAt,
-      } satisfies WorkMirrorBackfillState));
-    }
+    // Only mark completed when the pass finished in full and the address did not change mid-pass.
+    const abortedDuringSave = await withMirrorStateLock(options.settingsStore, async () => {
+      if (options.signal.aborted) return true;
+      const latestEmail = await readWorkMirrorEmail(options.settingsStore);
+      const currentState = parseBackfillState(await options.settingsStore.readInternal?.(WORK_MIRROR_BACKFILL_KEY));
+      if (latestEmail && mirrorEmailHash(latestEmail) === emailHash &&
+          currentState?.emailHash === emailHash && currentState.updatedAt === pendingAt) {
+        const finishedAt = nowFn().toISOString();
+        await options.settingsStore.writeInternal?.(WORK_MIRROR_BACKFILL_KEY, JSON.stringify({
+          emailHash, status: 'completed', updatedAt: finishedAt, completedAt: finishedAt,
+        } satisfies WorkMirrorBackfillState));
+      }
+      return false;
+    });
+    if (abortedDuringSave) return partialResult('aborted');
   }
-  options.log?.info({ outcome: 'completed', mirrored, removed, skipped, refused, failed, truncated }, 'calendar.work_mirror_backfill');
-  return { status: 'completed', mirrored, removed, skipped, refused, failed, truncated };
+  options.log?.info({ outcome: 'completed', mirrored, removed, skipped, refused, failed, truncated: false }, 'calendar.work_mirror_backfill');
+  return { status: 'completed', mirrored, removed, skipped, refused, failed, truncated: false };
+}
+
+/**
+ * Coordinates single-flight execution and bounded automatic follow-ups (at most `maxPassesPerHour` per rolling hour,
+ * with a longer pause after 403/429 than after a plain cap stop) for `runWorkCalendarMirrorBackfill`.
+ */
+export function createWorkCalendarMirrorRunner(options: {
+  google: GoogleApiClient;
+  settingsStore: SettingsStore;
+  timeZone: string;
+  now?: () => Date;
+  maxPassesPerHour?: number;
+  cappedDelayMs?: number;
+  rateLimitDelayMs?: number;
+  log?: {
+    info: (obj: Record<string, unknown>, msg: string) => void;
+    warn: (obj: Record<string, unknown>, msg: string) => void;
+  };
+  onError?: (error: unknown) => void;
+}): { trigger: () => void; stop: () => Promise<void> } {
+  const nowFn = options.now ?? (() => new Date());
+  const maxPassesPerHour = Math.max(1, options.maxPassesPerHour ?? WORK_MIRROR_MAX_PASSES_PER_HOUR);
+  const cappedDelayMs = options.cappedDelayMs ?? WORK_MIRROR_FOLLOWUP_CAPPED_MS;
+  const rateLimitDelayMs = options.rateLimitDelayMs ?? WORK_MIRROR_FOLLOWUP_RATE_LIMIT_MS;
+  let active: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;
+  let followUpTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const recentRuns: number[] = [];
+
+  const clearFollowUp = () => {
+    if (followUpTimer !== undefined) {
+      clearTimeout(followUpTimer);
+      followUpTimer = undefined;
+    }
+  };
+
+  const scheduleFollowUp = (reason: WorkMirrorPartialReason) => {
+    if (stopped || reason === 'aborted') return;
+    clearFollowUp();
+    const nowMs = nowFn().getTime();
+    const hourAgo = nowMs - 60 * 60_000;
+    while (recentRuns.length > 0 && recentRuns[0]! <= hourAgo) recentRuns.shift();
+    let delay = reason === 'capped' ? cappedDelayMs : rateLimitDelayMs;
+    if (recentRuns.length >= maxPassesPerHour) {
+      delay = Math.max(delay, recentRuns[0]! + 60 * 60_000 - nowMs);
+    }
+    followUpTimer = setTimeout(() => {
+      followUpTimer = undefined;
+      if (!stopped) trigger();
+    }, Math.max(1_000, delay));
+    followUpTimer.unref?.();
+  };
+
+  const trigger = () => {
+    if (stopped) return;
+    clearFollowUp();
+    const previous = active;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const run = async () => {
+      if (previous) await previous.pending.catch(() => undefined);
+      if (stopped || controller.signal.aborted) return;
+      recentRuns.push(nowFn().getTime());
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60_000)]);
+      const result = await runWorkCalendarMirrorBackfill({
+        google: options.google,
+        settingsStore: options.settingsStore,
+        timeZone: options.timeZone,
+        now: nowFn,
+        signal,
+      });
+      if (result.status !== 'skipped') {
+        options.log?.info({
+          status: result.status,
+          ...(result.reason ? { reason: result.reason } : {}),
+          mirrored: result.mirrored,
+          removed: result.removed,
+          skipped: result.skipped,
+          refused: result.refused,
+          failed: result.failed,
+          truncated: result.truncated,
+        }, 'calendar.work_mirror_backfill');
+      }
+      if (result.status === 'partial' && result.reason && result.reason !== 'aborted') {
+        scheduleFollowUp(result.reason);
+      }
+    };
+    const pending = run().catch((error: unknown) => {
+      options.onError?.(error);
+      if (!stopped && !controller.signal.aborted) scheduleFollowUp('error');
+    });
+    active = { controller, pending };
+    const clearActive = () => {
+      if (active?.controller === controller) active = undefined;
+    };
+    void pending.then(clearActive, clearActive);
+  };
+
+  const stop = async () => {
+    stopped = true;
+    clearFollowUp();
+    active?.controller.abort();
+    await active?.pending;
+  };
+
+  return { trigger, stop };
 }

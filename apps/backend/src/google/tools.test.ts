@@ -13,6 +13,7 @@ import {
   WORK_MIRROR_BACKFILL_KEY,
   WORK_MIRROR_CLEANUP_KEY,
   WORK_MIRROR_EMAIL_KEY,
+  WORK_MIRROR_PATCH_DELAY_MS,
   WORK_MIRROR_PRIVATE_KEY,
 } from './calendar-mirror.js';
 import { createGoogleModule, travelLegIds } from './tools.js';
@@ -1134,7 +1135,7 @@ describe('work calendar mirror', () => {
       },
     };
     const first = await runWorkCalendarMirrorBackfill({
-      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, patchDelayMs: 0,
     });
     expect(listFields).toContain(',attendees)');
     expect(listFields).toContain(',eventType,');
@@ -1154,7 +1155,7 @@ describe('work calendar mirror', () => {
     // Second run for the same address does nothing; changing/clearing removes the old address and resumes after outage.
     patches.length = 0;
     const second = await runWorkCalendarMirrorBackfill({
-      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, patchDelayMs: 0,
     });
     expect(second).toMatchObject({ status: 'skipped', mirrored: 0, removed: 0 });
     expect(patches).toHaveLength(0);
@@ -1198,13 +1199,13 @@ describe('work calendar mirror', () => {
       },
     };
     const partial = await runWorkCalendarMirrorBackfill({
-      google: cleanupClient, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+      google: cleanupClient, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, patchDelayMs: 0,
     });
     expect(partial.status).toBe('partial');
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
 
     const resumed = await runWorkCalendarMirrorBackfill({
-      google: cleanupClient, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+      google: cleanupClient, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, patchDelayMs: 0,
     });
     expect(resumed).toMatchObject({ status: 'completed', removed: 1, mirrored: 1, failed: 0 });
     expect(cleanupPatches[0]).toMatchObject({
@@ -1214,6 +1215,106 @@ describe('work calendar mirror', () => {
       path: '/calendars/primary/events/has-old', sendUpdates: 'all', body: { attendees: [guestWithDetails, { email: nextEmail }], visibility: 'private' },
     });
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
+  });
+
+  it('keeps cap-truncated backfill and cleanup unfinished until the next pass completes the rest', async () => {
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const items: Json[] = [
+      event('done-0', 'Already', '09:00', '09:30', { etag: '"d0"', organizer: { self: true }, attendees: [{ email: mirrorEmail }] }),
+      event('ev-1', 'One', '10:00', '10:30', { etag: '"e1"', organizer: { self: true } }),
+      event('ev-2', 'Two', '11:00', '11:30', { etag: '"e2"', organizer: { self: true } }),
+      event('ev-3', 'Three', '12:00', '12:30', { etag: '"e3"', organizer: { self: true } }),
+    ];
+    const client: GoogleApiClient = {
+      async request(_api, path, { method = 'GET', body }) {
+        if (method === 'GET') return { items };
+        const id = path.split('?')[0]!.split('/').pop()!;
+        const idx = items.findIndex((item) => item.id === id);
+        if (idx >= 0 && body && typeof body === 'object' && 'attendees' in body) {
+          items[idx] = { ...items[idx]!, attendees: (body as Json).attendees };
+        }
+        return {};
+      },
+    };
+    const first = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, maxPatches: 2, patchDelayMs: 0,
+    });
+    expect(first).toMatchObject({ status: 'partial', reason: 'capped', mirrored: 2, skipped: 1, truncated: true });
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain('"status":"pending"');
+
+    const second = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, maxPatches: 2, patchDelayMs: 0,
+    });
+    expect(second).toMatchObject({ status: 'completed', mirrored: 1, skipped: 3, truncated: false });
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain('"status":"completed"');
+
+    // Clearing then restoring the same address resets backfill state and keeps cap-truncated cleanup pending until done.
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify('');
+    await recordWorkMirrorEmailChange(store, mirrorEmail, '', now());
+    const clean1 = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, maxPatches: 2, patchDelayMs: 0,
+    });
+    expect(clean1).toMatchObject({ status: 'partial', reason: 'capped', removed: 2, truncated: true });
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
+
+    const clean2 = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, maxPatches: 2, patchDelayMs: 0,
+    });
+    expect(clean2).toMatchObject({ status: 'completed', removed: 2, truncated: false });
+    expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).not.toContain(mirrorEmail);
+
+    // Switching back to the original address re-runs backfill rather than skipping as previously completed.
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(mirrorEmail);
+    await recordWorkMirrorEmailChange(store, '', mirrorEmail, now());
+    const readded = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, maxPatches: 10, patchDelayMs: 0,
+    });
+    expect(readded).toMatchObject({ status: 'completed', mirrored: 4, truncated: false });
+  });
+
+  it('stops on 403 rate/invite limits without marking backfill complete or dropping retiring addresses', async () => {
+    const { store, internal } = makeSettings(mirrorEmail, true);
+    const items: Json[] = [
+      event('ev-1', 'One', '10:00', '10:30', { etag: '"e1"', organizer: { self: true } }),
+      event('ev-2', 'Two', '11:00', '11:30', { etag: '"e2"', organizer: { self: true } }),
+      event('ev-3', 'Three', '12:00', '12:30', { etag: '"e3"', organizer: { self: true } }),
+    ];
+    const delays: number[] = [];
+    const client: GoogleApiClient = {
+      async request(_api, path, { method = 'GET' }) {
+        if (method === 'GET') return { items };
+        if (path.includes('/ev-2')) throw new GoogleApiError('rateLimitExceeded', 403);
+        return {};
+      },
+    };
+    const res = await runWorkCalendarMirrorBackfill({
+      google: client,
+      settingsStore: store,
+      timeZone: 'Europe/Copenhagen',
+      now,
+      signal: new AbortController().signal,
+      sleep: async (ms) => { delays.push(ms); },
+    });
+    expect(res).toMatchObject({ status: 'partial', reason: 'rate_limited', mirrored: 1, refused: 0, failed: 1, truncated: true });
+    expect(delays).toEqual([WORK_MIRROR_PATCH_DELAY_MS]);
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain('"status":"pending"');
+
+    // A 403 during cleanup also stops partial without dropping the retiring address.
+    const cleanup403 = makeSettings('', true);
+    await recordWorkMirrorEmailChange(cleanup403.store, mirrorEmail, '', now());
+    const cleanClient: GoogleApiClient = {
+      async request(_api, _path, { method = 'GET' }) {
+        if (method === 'GET') {
+          return { items: [event('ev-old', 'Old', '10:00', '10:30', { etag: '"o1"', organizer: { self: true }, attendees: [{ email: mirrorEmail }] })] };
+        }
+        throw new GoogleApiError('rateLimitExceeded', 403);
+      },
+    };
+    const cleanRes = await runWorkCalendarMirrorBackfill({
+      google: cleanClient, settingsStore: cleanup403.store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal, patchDelayMs: 0,
+    });
+    expect(cleanRes).toMatchObject({ status: 'partial', reason: 'rate_limited', removed: 0, refused: 0, failed: 1, truncated: true });
+    expect(cleanup403.internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
   });
 
   it('keeps main receipt text when mirror is off and still completes writes when settings read fails', async () => {

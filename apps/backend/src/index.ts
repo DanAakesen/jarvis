@@ -174,7 +174,7 @@ import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
 import { createGoogleApiClient } from './google/api-client.js';
-import { runWorkCalendarMirrorBackfill, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
+import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
 import { createGoogleDriveModule } from './google/drive-tools.js';
@@ -1473,7 +1473,15 @@ try {
     })
     : undefined;
   let activeEmbeddingReindex: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;
-  let activeWorkMirrorBackfill: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;
+  const workMirrorRunner = googleApiClient && settingsStore
+    ? createWorkCalendarMirrorRunner({
+      google: googleApiClient,
+      settingsStore,
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      log: logger,
+      onError: (error) => logger.warn(safeErrorFields(error), 'calendar.work_mirror_backfill_failed'),
+    })
+    : undefined;
   const foundryCapabilityStatus = async (
     configured: boolean,
     capability: 'chat' | 'realtime' | 'embeddings',
@@ -1776,41 +1784,9 @@ try {
         void pending.then(clearActive, clearActive);
       },
     } : {}),
-    ...(googleApiClient && settingsStore ? {
+    ...(workMirrorRunner ? {
       onCalendarWorkMirrorChanged: async () => {
-        const previous = activeWorkMirrorBackfill;
-        previous?.controller.abort();
-        const controller = new AbortController();
-        const run = async () => {
-          if (previous) await previous.pending.catch(() => undefined);
-          if (controller.signal.aborted) return;
-          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60_000)]);
-          const result = await runWorkCalendarMirrorBackfill({
-            google: googleApiClient,
-            settingsStore,
-            timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
-            signal,
-          });
-          if (result.status !== 'skipped') {
-            logger.info({
-              status: result.status,
-              mirrored: result.mirrored,
-              removed: result.removed,
-              skipped: result.skipped,
-              refused: result.refused,
-              failed: result.failed,
-              truncated: result.truncated,
-            }, 'calendar.work_mirror_backfill');
-          }
-        };
-        const pending = run().catch((error: unknown) => {
-          logger.warn(safeErrorFields(error), 'calendar.work_mirror_backfill_failed');
-        });
-        activeWorkMirrorBackfill = { controller, pending };
-        const clearActive = () => {
-          if (activeWorkMirrorBackfill?.controller === controller) activeWorkMirrorBackfill = undefined;
-        };
-        void pending.then(clearActive, clearActive);
+        workMirrorRunner.trigger();
       },
     } : {}),
     ...(credentialStatusStore ? { credentialStatusStore } : {}),
@@ -2258,8 +2234,7 @@ try {
   }
   if (dispatcher) app.addHook('onClose', async () => { await dispatcher.stop(); });
   app.addHook('onClose', async () => {
-    activeWorkMirrorBackfill?.controller.abort();
-    await activeWorkMirrorBackfill?.pending;
+    await workMirrorRunner?.stop();
   });
   if (database) registerDatabase(app, database);
   else logger.info('database.not_configured');

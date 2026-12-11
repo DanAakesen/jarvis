@@ -10,7 +10,7 @@ import {
   isUpcomingEvent,
   mirrorResponseStatus,
   mirrorVisibilityField,
-  readWorkMirrorSettings,
+  readWorkMirrorSettingsSafe,
   withMirrorAttendee,
   withSendUpdates,
   type MirrorEmails,
@@ -223,7 +223,9 @@ export function createGoogleChanges(options: {
 
   async function calendar(get: Get, account: string, generation: string, signal: AbortSignal) {
     const stream = hash(['calendar', account, 'primary', generation]);
-    const mirror = await readWorkMirrorSettings(options.settingsStore);
+    const mirror = await readWorkMirrorSettingsSafe(options.settingsStore, () => {
+      options.warn('calendar', 'work_mirror_settings_read_failed');
+    });
     const mirrorEmail = mirror.email;
     const timeZone = options.timeZone ?? 'Europe/Copenhagen';
     let { position, revision } = await store.read(stream);
