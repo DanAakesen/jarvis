@@ -1,5 +1,4 @@
-import { builtInModeInstructions } from '../core/presence-instructions.js';
-import type { Settings } from '../core/settings.js';
+import { builtInModeInstructions, type Settings } from '../core/settings.js';
 import { hasCredentialMarker, memoryContainsCredential } from '../core/memory-policy.js';
 import type { MemoryStore } from '../database/memory-store.js';
 import type { MemoryEmbedder } from '../core/memory-embeddings.js';

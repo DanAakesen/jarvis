@@ -191,7 +191,6 @@ import { createOwnerInteractionService } from './core/owner-interactions.js';
 import { createAzureWatchTranscriber, SPEECH_AUTH_SCOPE } from './voice/watch-transcription.js';
 import { createVoiceCredentialCache } from './voice/credential-cache.js';
 import { createWatchCredentialStore, WatchCredentials } from './auth/watch-credential.js';
-import { createAwayModeStore } from './database/away-mode-store.js';
 import { createImageGenerationModule } from './core/image-generation.js';
 import { WorkspaceArtifactStore } from './database/workspace-artifact-store.js';
 import { attachmentRetentionDays, ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -364,7 +363,6 @@ try {
     const event = workerEvent(taskEvent, new Date());
     if (event) enqueueProactiveEvent(event);
   });
-  const awayModeStore = database ? createAwayModeStore(database.pool) : undefined;
   const alertNotifier = createAlertNotifier(telemetry);
   const credentialStatusStore = database ? createCredentialStatusStore(database.pool, {
     alertNotifier,
@@ -1752,7 +1750,6 @@ try {
         void pending.then(clearActive, clearActive);
       },
     } : {}),
-    ...(awayModeStore ? { awayModeStore } : {}),
     ...(credentialStatusStore ? { credentialStatusStore } : {}),
     ...(credentialStatusStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName ? {
       renewCodexCredential: () => runCodexRenewalOnce(

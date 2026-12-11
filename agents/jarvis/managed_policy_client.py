@@ -2,7 +2,7 @@
 """Retain Jarvis application policy while using the managed native protocol.
 
 This adapter shares _complete rather than copying its authorization-adjacent
-calendar, identity, receipt, source, steering, mode and usage behavior.
+calendar, identity, receipt, source, steering and usage behavior.
 """
 from __future__ import annotations
 
@@ -129,9 +129,9 @@ async def prepare_managed_response(client, binding, cursor, inputs, instructions
     """Foundry captures structured policy when a conversation starts.
 
     Each Jarvis turn begins with a new cursor, so its verified history is seeded
-    into a fresh provider conversation. A mode change during a tool loop rotates
-    again. Unchanged-policy continuations send only new inputs. The durable claim
-    and compare-and-swap binding stay outside model control.
+    into a fresh provider conversation. Unchanged-policy continuations send only
+    new inputs. The durable claim and compare-and-swap binding stay outside model
+    control.
     """
     if not isinstance(instructions, str) or not instructions.strip():
         raise ManagedChatError("managed_definition_instructions_missing")

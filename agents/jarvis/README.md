@@ -19,7 +19,7 @@ bridge, which CI smoke-tests over a local WebSocket.
 | `model_client.py` | Foundry model adapter and tool loop with the per-session model and reasoning effort: the Responses API, or Anthropic Messages for Claude models on chat and smoke turns and on turns with images |
 | `model_contract.py` | Types the model clients share: `StreamingModelClient`, `ConversationSummarizer`, `AcknowledgmentBoundary` and `ToolLoopStalled` |
 | `state.py` | `ModelMessage`, `ModelImage` and the `ModelSettings` snapshot that chat, the model client and the tool client share, plus the retained voice bridge's session state |
-| `jarvis_tools.py` | `BackendToolClient` for the backend tool registry, the per-turn request context and the loaders for the three JSON contracts below |
+| `jarvis_tools.py` | `BackendToolClient` for the backend tool registry, the per-turn request context and the loaders for the two JSON contracts below |
 | `tool_lookup.py` | `find_tools` and `call_tool` meta tools on the Responses path; the backend ranks voice tools the same way in `apps/backend/src/voice/voice-tools.ts` |
 | `calendar_flow.py` | Calendar replies use backend evidence, never conversational staging claims |
 | `visual_context.py` | Bounded provenance for user-requested visual observations |
@@ -27,11 +27,10 @@ bridge, which CI smoke-tests over a local WebSocket.
 | `managed_runtime_factory.py`, `managed_copilot.py`, `managed_policy_client.py`, `managed_bindings.py` | The lazy managed `copilot` runtime: an HTTP Responses bridge to an explicitly configured managed Copilot prompt agent that keeps Jarvis's application policy, with agent-authenticated durable native bindings |
 | `managed_copilot_definition.py`, `managed_definition_fingerprint.py`, `managed_policy_compatibility.py`, `managed_policy_template.py`, `managed_provider_cause.py` | Pure helpers for that runtime: definition construction and readback checks, canonical fingerprints, activation evidence for an exact target, the single `{{jarvis_policy}}` instruction value and content-free provider diagnostics. They never provision an agent or grant access |
 | `response_coordinator.py`, `response_telemetry.py` | The retained voice bridge: response sequencing and response telemetry (tracer `VoiceHostedAgent.Response`); not a normal voice route |
-| `identity-contract.json`, `presence-instructions.json`, `limits.json` | Contracts that `jarvis_tools.py` reads at start-up and the image copies |
+| `identity-contract.json`, `limits.json` | Contracts that `jarvis_tools.py` reads at start-up and the image copies |
 | `scripts/smoke_test.py`, `tests/` | The model-free `/help` smoke turn over the WebSocket, and unit tests for tool lookup, bindings and response telemetry |
 
-The backend reads `identity-contract.json` (`core/identity-composition.ts`) and
-`presence-instructions.json` (`core/presence-instructions.ts`) too, and
+The backend reads `identity-contract.json` (`core/identity-composition.ts`) too, and
 `.github/scripts/provision_pi_agent.py` reads the identity contract. The agent uses
 `capabilityInstructionsMaxCodePoints` and `maxToolDescriptionCharacters` from
 `limits.json`; the backend keeps matching constants in

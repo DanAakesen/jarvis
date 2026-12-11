@@ -101,9 +101,6 @@ class ModelSettings:
     model: str
     reasoning_effort: str
     response_style: str = "concise"
-    mode: str = "present"
-    changed_at: str | None = None
-    mode_instructions: dict[str, str] = field(default_factory=dict)
     jarvis_repository: str = "DanAakesen/jarvis"
     projects: tuple[tuple[str, str, str], ...] = ()
     tool_timeout_seconds: int = 30
@@ -114,10 +111,6 @@ class ModelSettings:
     identity_description: str = ""
     identity_contract_version: int = 1
     composition_revision: str = ""
-
-    @property
-    def away_mode(self) -> bool:
-        return self.mode != "present"
 
 
 DEFAULT_MODEL_SETTINGS = ModelSettings("gpt-6-luna", "none")

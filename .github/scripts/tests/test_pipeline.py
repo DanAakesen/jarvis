@@ -78,8 +78,7 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual({c for c, on in selected.items() if on}, {"backend", "python"}, other)
 
     def test_shared_agent_contracts_feed_both_backend_and_agent_deploys(self):
-        for path in ("agents/jarvis/identity-contract.json", "agents/jarvis/presence-instructions.json"):
-            self.assertEqual(deploy_parts(path), {"backend", "agent"}, path)
+        self.assertEqual(deploy_parts("agents/jarvis/identity-contract.json"), {"backend", "agent"})
 
     def test_paths_outside_production_feed_no_part(self):
         for path in ("apps/ios/Jarvis/App.swift", "apps/windows/src/main.ts", ".agents/skills/jarvis-design/SKILL.md",
