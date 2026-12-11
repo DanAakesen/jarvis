@@ -257,10 +257,13 @@ struct WatchHomeView: View {
     private var allPages: some View {
         VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
             WatchSectionLabel(title: "All pages")
-            ForEach(Self.pages) { page in
-                NavigationLink(value: page.route) { WatchTile(title: page.title, icon: page.icon) }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("watch.home.page.\(page.title.lowercased())")
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: CGFloat(WatchDesignMetrics.gap)), GridItem(.flexible())],
+                      spacing: CGFloat(WatchDesignMetrics.gap)) {
+                ForEach(Self.pages) { page in
+                    NavigationLink(value: page.route) { WatchTile(title: page.title, icon: page.icon) }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("watch.home.page.\(page.title.lowercased())")
+                }
             }
         }
         .id("pages")
