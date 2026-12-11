@@ -36,6 +36,9 @@ struct VoiceScreenView: View {
     @State private var windowPresent = false
     @State private var showsPlus = false
     @State private var hasEntered = false
+    /// The control row's measured block (its gap above, the row and its margin to the bottom safe area), so the
+    /// stage, captions included, ends above it at any text size (#2436).
+    @State private var controlsBlock: CGFloat?
 
     var body: some View {
         GeometryReader { geometry in
@@ -43,10 +46,17 @@ struct VoiceScreenView: View {
             let size = geometry.size
             let layout = stageLayout(size: size, insets: insets)
             ZStack(alignment: .top) {
-                column(layout: layout, size: size)
-                windowLayer(layout: layout, size: size, insets: insets)
-                videoWindowLayer(layout: layout)
-                controlsLayer(insets: insets)
+                // The control row is the stage's floating footer (`jarvisPageFooter`, the bottom inset pages use
+                // for floating controls): the orb, captions and windows lay out in the height above it.
+                ZStack(alignment: .top) {
+                    column(layout: layout, size: size)
+                    windowLayer(layout: layout, size: size, insets: insets)
+                    videoWindowLayer(layout: layout)
+                }
+                .jarvisPageFooter {
+                    controlsLayer(insets: insets)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsBlock = $0 }
+                }
                 if showsPlus {
                     plusLayer
                         .transition(plusTransition)
@@ -419,9 +429,11 @@ struct VoiceScreenView: View {
         }
     }
 
-    /// From the bottom of the safe area to the top of the control row, plus the gap above it.
+    /// From the bottom of the safe area to the top of the control row, plus the gap above it: the measured footer
+    /// once it is laid out, its drawn size before.
     private func controlsTopClearance(insets: EdgeInsets) -> CGFloat {
-        max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
+        controlsBlock
+            ?? max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
     }
 
     private func controlsLayer(insets: EdgeInsets) -> some View {
@@ -457,8 +469,9 @@ struct VoiceScreenView: View {
 
             VoiceEndButton(title: voice(.end), isEnabled: model.canEnd, action: endVoice)
         }
+        .padding(.top, VoiceDesign.controlGap)
         .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .frame(maxWidth: .infinity)
         .allowsHitTesting(!fixtureMode)
         .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
         .opacity(hasEntered ? 1 : 0)

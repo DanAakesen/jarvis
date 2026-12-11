@@ -83,6 +83,24 @@ final class JarvisNavigationUITests: XCTestCase {
         picture("design-role-models")
     }
 
+    /// Pictures only (#2436): Voice listening with long captions on, at the default text size and at a large
+    /// accessibility size. The captions must end above the control row. Synthetic fixture captions, no live session.
+    func testVoiceCaptionPictures() {
+        let runs: [(name: String, size: String?)] = [
+            ("design-voice-captions", nil), ("design-voice-captions-large", "UICTContentSizeCategoryAccessibilityL"),
+        ]
+        for (name, size) in runs {
+            app.terminate()
+            app.launchArguments = ["--screenshot-chat-fixture", "--screenshot-voice-fixture", "--screenshot-voice-state=listening", "--screenshot-voice-captions"]
+                + (size.map { ["-UIPreferredContentSizeCategoryName", $0] } ?? [])
+            app.launch()
+            if !element("voice.captions").waitForExistence(timeout: 30) { attachTree("\(name)-no-voice") }
+            // The orb and controls rise in; let them settle.
+            _ = waitUntil(timeout: 3) { false }
+            picture(name)
+        }
+    }
+
     /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.
     private func openFromWheel(_ identifier: String, picture name: String?) {
         tapIcon("more")
