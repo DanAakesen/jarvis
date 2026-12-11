@@ -359,10 +359,10 @@ struct JarvisMoreSheet: View {
         .accessibilityAction(.escape, onClose)
         .accessibilityIdentifier("navigation.moreSheet")
         .onChange(of: isLifting) { _, active in
-            // onEnded has already pinned on a normal drop; this only catches a cancelled gesture, which never pins.
-            if !active { finishLift(pinning: false) }
+            // Catches a cancelled gesture; a drop has already pinned from its own end value.
+            if !active { resetLift() }
         }
-        .onDisappear { finishLift(pinning: false) }
+        .onDisappear { resetLift() }
     }
 
     private var wheel: some View {
@@ -454,16 +454,20 @@ struct JarvisMoreSheet: View {
                 shell.liftProgress = t * t * (3 - 2 * t)
                 shell.isOverNavigation = drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2
             }
-            .onEnded { _ in finishLift(pinning: true) }
+            .onEnded { value in
+                // The drop is decided from this gesture's own end value, not from shell state the reset below may
+                // already have cleared, so the order of onEnded and the isLifting reset does not matter.
+                if case .second(true, let drag?) = value,
+                   drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
+                    pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw)
+                }
+                resetLift()
+            }
     }
 
-    /// Ends the lift. Safe to run twice (the end and the reset of `isLifting` both call it): the second run finds
-    /// nothing lifted. Only a drop (`onEnded`) pins.
-    private func finishLift(pinning: Bool) {
+    /// Puts the lift state back. It never pins, so running it before or after a drop, or on a cancel, is harmless.
+    private func resetLift() {
         if let shell {
-            if pinning, shell.isOverNavigation, let lifted = shell.lifted {
-                pinsRaw = JarvisNavigationPins.adding(lifted, to: pinsRaw)
-            }
             shell.lifted = nil
             shell.liftProgress = 0
             shell.isOverNavigation = false
