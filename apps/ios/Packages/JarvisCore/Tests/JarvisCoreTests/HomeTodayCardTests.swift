@@ -23,9 +23,9 @@ final class HomeTodayCardTests: XCTestCase {
                   path: "Personal/Tasks.md", line: 1, heading: nil, version: "1")
     }
 
-    func testNextUpSkipsAllDayShowsRunningEventAndCountsDown() {
+    func testNextUpShowsRunningEventCountsDownAndIgnoresAllDayEvents() {
         let entries = [
-            event("Holiday", "2026-12-11T00:00", "2026-12-12T00:00", allDay: true),
+            event("Week 50", "2026-12-11T00:00", "2026-12-12T00:00", allDay: true),
             event("Standup", "2026-12-11T09:00", "2026-12-11T09:30"),
             event("Dentist", "2026-12-11T15:00", "2026-12-11T16:00"),
         ]
@@ -39,9 +39,8 @@ final class HomeTodayCardTests: XCTestCase {
         XCTAssertEqual(later.nextUp?.isInProgress, false)
         XCTAssertEqual(JarvisHomeTodayCard.countdownText(minutes: later.nextUp?.minutesUntilStart ?? 0), "1 h 05")
         XCTAssertEqual(JarvisHomeTodayCard.countdownText(minutes: 25), "25 min")
-        // The all-day event is a dated row for today instead.
-        XCTAssertEqual(later.rows.map(\.id), ["day.2026-12-11"])
-        XCTAssertEqual(later.rows.first?.title, "Holiday")
+        // All-day events are not deadlines either: a weekly all-day marker never takes a dated row.
+        XCTAssertTrue(later.rows.isEmpty)
     }
 
     func testEndOfDayMovesToTomorrowAndNothingLeftIsEmpty() {

@@ -1,9 +1,10 @@
 import JarvisCore
 import SwiftUI
 
-/// The Today card on Home (#2441, design A): what is next in large type and at most three dated rows. No prose and
-/// nothing written by a model: `JarvisHomeTodayCard` picks the content from the calendar entries and open tasks
-/// Home already loaded, and it is recomputed every minute so the countdown stays current without a fetch.
+/// The Today card on Home (#2441, design A): what is next in large type and at most three dated rows of open tasks
+/// with a due date (all-day events are not deadlines and stay off the rows). No prose and nothing written by a model:
+/// `JarvisHomeTodayCard` picks the content from the calendar entries and open tasks Home already loaded, and it is
+/// recomputed every minute so the countdown stays current without a fetch.
 struct JarvisHomeTodayPanel<Accessory: View>: View {
     let calendarSection: JarvisTodaySection<[JarvisTodayCalendarEntry]>
     let taskSection: JarvisTodaySection<JarvisTodayTaskData>
@@ -50,7 +51,7 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
             let card = JarvisHomeTodayCard(entries: calendarValue ?? [], tasks: tasks ?? [], now: now, calendar: calendar)
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
                 nextUpBlock(card.nextUp)
-                rowsBlock(card, entriesLoaded: calendarValue != nil)
+                rowsBlock(card)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -148,8 +149,8 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
     // MARK: Dated rows
 
     @ViewBuilder
-    private func rowsBlock(_ card: JarvisHomeTodayCard, entriesLoaded: Bool) -> some View {
-        if taskSection.value != nil || (taskSection.failure == .unavailable && entriesLoaded) {
+    private func rowsBlock(_ card: JarvisHomeTodayCard) -> some View {
+        if taskSection.value != nil {
             if !card.rows.isEmpty {
                 let labels = card.rows.map(dateLabel)
                 VStack(spacing: 0) {
@@ -162,7 +163,7 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
                         moreRow(card.moreCount)
                     }
                 }
-                .jarvisStale(taskSection.failure != nil && taskSection.failure != .unavailable)
+                .jarvisStale(taskSection.failure != nil)
             }
         } else if taskSection.isLoading {
             rowsPlaceholder
@@ -187,7 +188,7 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
                 if row.isHighPriority {
                     JarvisStatusDot(tone: .bad)
                 }
-                Text(title(row.items.first))
+                Text(JarvisTaskTitle.plain(row.title))
                     .jarvisType(.body)
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
@@ -211,9 +212,7 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
     }
 
     private func hint(_ row: JarvisHomeTodayCard.DatedRow) -> String {
-        if opensTasks(row) { return copy(.openTasks) }
-        if let first = row.items.first, isTask(first) { return copy(.openTask) }
-        return copy(.openCalendar)
+        row.count > 1 ? copy(.openTasks) : copy(.openTask)
     }
 
     private func moreRow(_ count: Int) -> some View {
@@ -249,31 +248,9 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
 
     // MARK: Row content
 
+    /// One task opens its sheet; several open Tasks.
     private func open(_ row: JarvisHomeTodayCard.DatedRow) {
-        if opensTasks(row) { onOpenTasks(); return }
-        switch row.items.first {
-        case .task(let task): onOpenTask(task)
-        case .event(let entry): onOpenEvent(entry)
-        case nil: break
-        }
-    }
-
-    /// One item opens itself; several open Tasks, unless they are all events, which open the first in Calendar.
-    private func opensTasks(_ row: JarvisHomeTodayCard.DatedRow) -> Bool {
-        row.count > 1 && row.items.contains(where: isTask)
-    }
-
-    private func isTask(_ item: JarvisHomeTodayCard.Item) -> Bool {
-        if case .task = item { return true }
-        return false
-    }
-
-    private func title(_ item: JarvisHomeTodayCard.Item?) -> String {
-        switch item {
-        case .task(let task): JarvisTaskTitle.plain(task.text)
-        case .event(let entry): entry.title
-        case nil: ""
-        }
+        if row.count == 1, let task = row.tasks.first { onOpenTask(task) } else { onOpenTasks() }
     }
 
     /// "3 · 13:30" when several share the date, the time alone for one timed item.
@@ -299,7 +276,7 @@ struct JarvisHomeTodayPanel<Accessory: View>: View {
     }
 
     private func accessibilityText(_ row: JarvisHomeTodayCard.DatedRow, label: String) -> String {
-        var parts = [label, title(row.items.first)]
+        var parts = [label, JarvisTaskTitle.plain(row.title)]
         if row.isHighPriority { parts.append(copy(.highPriority)) }
         if let meta = meta(row) { parts.append(meta) }
         return parts.joined(separator: ", ")
