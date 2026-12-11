@@ -7,11 +7,15 @@ import {
   hasMirrorAttendee,
   isOwnerOrganised,
   isPrimaryCalendar,
+  isWorkMirrorOptedOut,
   mirrorVisibilityField,
   readWorkMirrorSettingsSafe,
   withMirrorAttendee,
   withoutMirrorAttendee,
   withSendUpdates,
+  withWorkMirrorExtendedProperty,
+  WORK_MIRROR_FREE_REFUSAL,
+  WORK_MIRROR_OPT_OUT_VALUE,
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
 
@@ -27,6 +31,8 @@ interface Appointment {
   recurrence?: string[];
   reminders?: Reminders;
   transparency?: 'busy' | 'free';
+  /** False keeps the event out of the work calendar; true opts back in when busy. */
+  workMirror?: boolean;
   /** A Jarvis note this event is tied to; null removes the link. */
   noteId?: string | null;
 }
@@ -53,6 +59,7 @@ const fields = {
     },
   },
   transparency: { enum: ['busy', 'free'] },
+  workMirror: { type: 'boolean' },
 };
 const noteId = { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,128}$' };
 const params = {
@@ -134,11 +141,18 @@ export function registerCalendarEdits(
   }, async (request, reply) => {
     const body = eventBody(request.body, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
+    if (request.body.workMirror === true && request.body.transparency === 'free') {
+      return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+    }
+    const primary = isPrimaryCalendar(request.body.calendarId);
+    if (primary && request.body.workMirror === false) {
+      body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+    }
     try {
       const mirror = await readMirror(request);
       const mirrorEmail = mirror.email;
       const shouldMirror = Boolean(
-        mirrorEmail && isPrimaryCalendar(request.body.calendarId) && canMirrorNewEvent(body, now(), defaultTimeZone),
+        mirrorEmail && primary && request.body.workMirror !== false && canMirrorNewEvent(body, now(), defaultTimeZone),
       );
       const writeBody = shouldMirror
         ? {
@@ -185,6 +199,12 @@ export function registerCalendarEdits(
       if (request.body.scope === 'following') {
         const signal = AbortSignal.timeout(30_000);
         const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal, mirror?.guardEmails);
+        const effectiveFree = request.body.transparency !== undefined
+          ? request.body.transparency === 'free'
+          : split.instance.transparency === 'transparent';
+        if (request.body.workMirror === true && effectiveFree) {
+          return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+        }
         const zone = (split.master.start as { timeZone?: unknown } | undefined)?.timeZone;
         const timeZone = typeof zone === 'string' && zone !== 'UTC' ? zone : defaultTimeZone;
         const wasAllDay = typeof (split.master.start as { date?: unknown } | undefined)?.date === 'string';
@@ -206,8 +226,15 @@ export function registerCalendarEdits(
           transparency: split.instance.transparency,
           extendedProperties: typeof note === 'string' && request.body.noteId !== null ? { private: { [noteProperty]: note } } : undefined,
         })) if (body[key] === undefined && value !== undefined) body[key] = value;
+        const inheritedOptOut = isWorkMirrorOptedOut(split.instance) ||
+          (isWorkMirrorOptedOut(split.master) && !hasMirrorAttendee(split.instance, mirrorEmail));
+        const optOutNewSeries = request.body.workMirror === false ||
+          (request.body.workMirror !== true && inheritedOptOut);
+        if (primary && optOutNewSeries) {
+          body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+        }
         const shouldMirrorNew = Boolean(
-          mirrorEmail && isOwnerOrganised(split.master) && canMirrorNewEvent(body, now(), timeZone),
+          mirrorEmail && !optOutNewSeries && isOwnerOrganised(split.master) && canMirrorNewEvent(body, now(), timeZone),
         );
         if (shouldMirrorNew) {
           body.attendees = withMirrorAttendee(body.attendees, mirrorEmail!);
@@ -230,6 +257,12 @@ export function registerCalendarEdits(
       }
       if (request.body.recurrence?.length === 0) body.recurrence = [];
       const existing = await google.request('calendar', collection + '/' + request.params.id, { signal: AbortSignal.timeout(20_000) });
+      const effectiveFree = request.body.transparency !== undefined
+        ? request.body.transparency === 'free'
+        : existing.transparency === 'transparent';
+      if (request.body.workMirror === true && effectiveFree) {
+        return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+      }
       if (request.body.recurrence !== undefined) {
         if (typeof existing.recurringEventId === 'string') {
           return reply.code(400).send({ error: 'Repeat settings can only be changed for the whole series.' });
@@ -274,17 +307,29 @@ export function registerCalendarEdits(
           );
         }
       }
+      const wasOptedOut = isWorkMirrorOptedOut(existing);
+      const optedOut = request.body.workMirror === false || (request.body.workMirror !== true && wasOptedOut);
+      if (primary && request.body.workMirror === false) {
+        body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+      } else if (primary && request.body.workMirror === true && wasOptedOut) {
+        body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, null);
+      }
       let sendUpdates: 'all' | undefined;
       if (mirrorEmail) {
         const alreadyMirrored = hasMirrorAttendee(existing, mirrorEmail);
-        if (request.body.transparency === 'free' && alreadyMirrored && isOwnerOrganised(existing)) {
+        if ((effectiveFree || optedOut) && alreadyMirrored && isOwnerOrganised(existing)) {
           body.attendees = withoutMirrorAttendee(existing.attendees, mirrorEmail);
           sendUpdates = 'all';
-        } else if (!alreadyMirrored && canMirrorExistingEvent({ ...existing, ...body }, now(), defaultTimeZone)) {
+        } else if (!alreadyMirrored && !optedOut && canMirrorExistingEvent(
+          { ...existing, ...body, extendedProperties: undefined },
+          now(),
+          defaultTimeZone,
+          { allowOccurrence: request.body.workMirror === true },
+        )) {
           body.attendees = withMirrorAttendee(existing.attendees, mirrorEmail);
           Object.assign(body, mirrorVisibilityField(existing, mirror!.privateVisibility));
           sendUpdates = 'all';
-        } else if (alreadyMirrored) {
+        } else if (alreadyMirrored && !effectiveFree && !optedOut) {
           sendUpdates = 'all';
         }
       }
