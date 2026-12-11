@@ -141,10 +141,10 @@ struct JarvisMemorySettingsView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         Text(memory.title)
-                            .font(.body.weight(.medium))
+                            .font(JarvisFont.font(.heading))
                             .foregroundStyle(JarvisTextTone.primary.style)
                         Text(memory.text)
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(2)
                     }
@@ -541,7 +541,7 @@ struct JarvisTargetsSettingsView: View {
                         .accessibilityHint(targets?.bounds[key] == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
                     if let bound = targets?.bounds[key] {
                             Text("\(bound.min)–\(bound.max) \(localizedUnit(bound.unit))")
-                                .font(.footnote)
+                                .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                     } else if loading {
                         JarvisLoadingView(title: copy(.loading))
@@ -871,7 +871,7 @@ struct JarvisCredentialsSettingsView: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack {
                         Text(credentialTitle(credential.name))
-                            .font(.body.weight(.medium))
+                            .font(JarvisFont.font(.heading))
                         Spacer()
                         Text(statusTitle(credential.status))
                             .foregroundStyle(JarvisTextTone.secondary.style)

@@ -269,8 +269,8 @@ struct JarvisActivitySheet: View {
             JarvisRowGroup {
                 ForEach(tasks) { task in
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                        Text(task.title).font(.body)
-                        if let detail = task.detail { Text(detail).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                        Text(task.title).font(JarvisFont.font(.body))
+                        if let detail = task.detail { Text(detail).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                     }
                     .jarvisListRow(separator: task.id != tasks.last?.id)
                 }
@@ -297,9 +297,9 @@ struct JarvisActivitySheet: View {
             .jarvisPadding(.top, .small)
         } label: {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                Text(copy(.failedChecksTitle)).font(.headline)
+                Text(copy(.failedChecksTitle)).font(JarvisFont.font(.heading))
                 Text(String(format: copy(.failedChecksSummary), tasks.count))
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
@@ -310,9 +310,9 @@ struct JarvisActivitySheet: View {
     private func failedTaskRow(_ task: BackgroundTaskRecord) -> some View {
         HStack(alignment: .center, spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                Text(task.title).font(.body)
+                Text(task.title).font(JarvisFont.font(.body))
                 if let detail = task.detail {
-                    Text(detail).font(.callout).foregroundStyle(JarvisTextTone.secondary.style)
+                    Text(detail).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             Spacer(minLength: 0)
@@ -340,9 +340,9 @@ struct JarvisActivitySheet: View {
                 ForEach(tasks, id: \.id) { task in
                     taskLink(task.id, identifier: "activity.running.open.\(task.id)") {
                         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                            Text(task.title).font(.body.weight(.medium))
-                            Text(task.activity).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
-                            Text("\(task.project) · \(task.agent.capitalized)").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                            Text(task.title).font(JarvisFont.font(.heading))
+                            Text(task.activity).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
+                            Text("\(task.project) · \(task.agent.capitalized)").font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                     .jarvisListRow(separator: task.id != tasks.last?.id)
@@ -373,14 +373,14 @@ struct JarvisActivitySheet: View {
             HStack(alignment: .center, spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
                 taskLink(group.latest.factoryTaskID, identifier: "activity.open.\(group.latest.id)") {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                        Text(group.latest.title).font(.body)
+                        Text(group.latest.title).font(JarvisFont.font(.body))
                         JarvisThemeHStack(spacing: .small) {
                             Text(timeString(group.latest.at))
                             if group.olderCount > 0 {
                                 Text(String(format: copy(.groupMore), group.olderCount))
                             }
                         }
-                        .font(.caption)
+                        .font(JarvisFont.font(.caption))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
@@ -430,8 +430,8 @@ struct JarvisActivitySheet: View {
                             HStack(alignment: .center) {
                                 taskLink(item.factoryTaskID, identifier: "activity.open.\(item.id)") {
                                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                                        Text(item.title).font(.callout)
-                                        Text(timeString(item.at)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                        Text(item.title).font(JarvisFont.font(.bodySmall))
+                                        Text(timeString(item.at)).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                 }
                                 Spacer(minLength: 0)
@@ -467,7 +467,7 @@ struct JarvisActivitySheet: View {
                     content()
                     Spacer(minLength: 0)
                     JarvisIcon(.chevronRight)
-                        .font(.caption.weight(.semibold))
+                        .font(JarvisFont.font(.caption))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityHidden(true)
                 }
