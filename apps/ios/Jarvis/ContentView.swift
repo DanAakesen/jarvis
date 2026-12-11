@@ -657,6 +657,8 @@ struct ContentView: View {
     }
 
     static func resolvedSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
+        JarvisNavDiag.log("resolvedSafeAreaInsets fallback=\(fallback)")
+        if ProcessInfo.processInfo.arguments.contains("--diag-no-window-insets") { return fallback }
         guard let window = keyWindow else {
             return fallback
         }
