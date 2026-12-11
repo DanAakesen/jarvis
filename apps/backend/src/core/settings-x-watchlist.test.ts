@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { flattenSettings, validateSettingsPatch, xWatchlistStoreKey, XWatchlistConflict } from './settings.js';
+import { defaultSettings, flattenSettings, validateSettingsPatch, xWatchlistStoreKey, XWatchlistConflict } from './settings.js';
 
 const person: XWatch = { id: 'first', handle: '@Example', interest: 'Codex pricing changes', enabled: true, delivery: 'inbox' };
 
@@ -14,6 +14,12 @@ describe('global X settings', () => {
     }
     expect(validateSettingsPatch({ xWatchlist: { watches: [person, person] } })).toBeNull();
     expect(validateSettingsPatch({ xWatchlist: { watches: [] } })).toEqual({ xWatchlist: { watches: [] } });
+  });
+
+  it('bounds the daily X post cap, where zero keeps the stream closed', () => {
+    expect(defaultSettings.global.xDailyPostCap).toBe(100);
+    expect(validateSettingsPatch({ global: { xDailyPostCap: 0 } })).toEqual({ global: { xDailyPostCap: 0 } });
+    for (const xDailyPostCap of [-1, 1001, 2.5, null]) expect(validateSettingsPatch({ global: { xDailyPostCap } })).toBeNull();
   });
 
   it('round trips person and topic choices and refuses stale edits through the owner API', async () => {

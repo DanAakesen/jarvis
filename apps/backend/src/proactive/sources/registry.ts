@@ -1,4 +1,4 @@
-import { createXSource } from './x.js';
+import { createXStreamSource } from './x.js';
 import type { ProactiveSource, SourceId } from '../types.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { TaskStore } from '../../factory/task-store.js';
@@ -41,7 +41,7 @@ export function buildSourceRegistry(dependencies: SourceDependencies): Proactive
   ];
   sources.push(...createContextSources(dependencies));
   sources.sort((left, right) => left.id.localeCompare(right.id));
-  sources.push(dependencies.xSource ?? createXSource());
+  sources.push(dependencies.xSource ?? createXStreamSource());
   return sources;
 }
 
