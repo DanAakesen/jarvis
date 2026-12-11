@@ -170,37 +170,60 @@ export async function validateAttachmentFile(input: {
   return { fileName, contentType: documentType, bytes: input.bytes, extension };
 }
 
+export interface PdfText {
+  readonly text: string;
+  readonly pageCount: number;
+  /** The pages whose text was read: fewer than `pageCount` when the page or character limit stopped the reading. */
+  readonly pagesRead: number;
+}
+
+/**
+ * The text layer of a PDF, page by page, within the limits. A scanned PDF without a text layer gives empty text: nothing is guessed.
+ * No fonts or remote resources are loaded.
+ */
+export async function extractPdfText(
+  bytes: Buffer,
+  signal: AbortSignal,
+  limits: { readonly readPages: number; readonly maxCharacters: number; readonly refuseAbovePages?: number },
+): Promise<PdfText> {
+  signal.throwIfAborted();
+  const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const loadingTask = getDocument({
+    data: new Uint8Array(bytes),
+    useSystemFonts: false,
+    verbosity: 0,
+  });
+  const document = await loadingTask.promise;
+  const destroyOnAbort = () => { void loadingTask.destroy(); };
+  signal.addEventListener('abort', destroyOnAbort, { once: true });
+  try {
+    if (limits.refuseAbovePages !== undefined && document.numPages > limits.refuseAbovePages) throw new Error('PDF exceeds the page limit');
+    const pages: string[] = [];
+    let length = 0;
+    for (let pageNumber = 1; pageNumber <= Math.min(document.numPages, limits.readPages); pageNumber += 1) {
+      signal.throwIfAborted();
+      const page = await document.getPage(pageNumber);
+      const content = await page.getTextContent();
+      const text = content.items.flatMap((item) =>
+        'str' in item && typeof item.str === 'string' ? [item.str] : []).join(' ');
+      pages.push(text);
+      length += text.length + 1;
+      if (length >= limits.maxCharacters) break;
+    }
+    return { text: pages.join('\n').slice(0, limits.maxCharacters).trim(), pageCount: document.numPages, pagesRead: pages.length };
+  } finally {
+    signal.removeEventListener('abort', destroyOnAbort);
+    await loadingTask.destroy();
+  }
+}
+
 export async function extractAttachment(
   attachment: ValidatedAttachment,
   signal: AbortSignal,
 ): Promise<string> {
   signal.throwIfAborted();
   if (attachment.extension === 'pdf') {
-    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const loadingTask = getDocument({
-      data: new Uint8Array(attachment.bytes),
-      useSystemFonts: false,
-      verbosity: 0,
-    });
-    const document = await loadingTask.promise;
-    const destroyOnAbort = () => { void loadingTask.destroy(); };
-    signal.addEventListener('abort', destroyOnAbort, { once: true });
-    try {
-      if (document.numPages > 100) throw new Error('PDF exceeds the page limit');
-      const pages: string[] = [];
-      for (let pageNumber = 1; pageNumber <= Math.min(document.numPages, 25); pageNumber += 1) {
-        signal.throwIfAborted();
-        const page = await document.getPage(pageNumber);
-        const content = await page.getTextContent();
-        pages.push(content.items.flatMap((item) =>
-          'str' in item && typeof item.str === 'string' ? [item.str] : []).join(' '));
-        if (pages.join('\n').length >= 100_000) break;
-      }
-      return pages.join('\n').slice(0, 100_000).trim();
-    } finally {
-      signal.removeEventListener('abort', destroyOnAbort);
-      await loadingTask.destroy();
-    }
+    return (await extractPdfText(attachment.bytes, signal, { readPages: 25, maxCharacters: 100_000, refuseAbovePages: 100 })).text;
   }
   const text = extractAttachmentText(attachment.extension, attachment.bytes);
   signal.throwIfAborted();

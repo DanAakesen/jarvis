@@ -12,6 +12,7 @@ import { createPiTurnRegistry, type PiTurnRegistry } from '../turns.js';
 import { coreGroup } from './groups/core.testkit.js';
 import { factoryGroup } from './groups/factory.testkit.js';
 import { googleGroup } from './groups/google.testkit.js';
+import { googleDriveGroup } from './groups/google-drive.testkit.js';
 import { healthGroup } from './groups/health.testkit.js';
 import { notesGroup } from './groups/notes.testkit.js';
 import { pcGroup } from './groups/pc.testkit.js';
@@ -24,7 +25,7 @@ import type { ConformanceContext, ConformanceGroup, GroupFactory } from './types
 
 /** Every group, in the order modules are composed. A new production module must be claimed by one of them (`covers`). */
 export const allGroups: readonly GroupFactory[] = [
-  coreGroup, notesGroup, factoryGroup, googleGroup, healthGroup, pcGroup, workspaceGroup, piGroup,
+  coreGroup, notesGroup, factoryGroup, googleGroup, googleDriveGroup, healthGroup, pcGroup, workspaceGroup, piGroup,
 ];
 
 export const defaultOwnerMessage = 'Please do that now.';
