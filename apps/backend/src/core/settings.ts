@@ -5,8 +5,8 @@ import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
 import {
-  appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  appearanceSurfaceKeys as mobileSurfaceKeys, calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
+  calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
@@ -704,6 +704,12 @@ export function settingsPatchRefusal(value: unknown, catalogue: ModelCatalogue, 
       }
     }
   }
+  if (patch.appearance && Object.hasOwn(patch.appearance, 'theme-id')) {
+    const nextThemes = patch.appearance.themes ?? current.appearance.themes ?? [];
+    if (!isValidAppearanceThemeId(patch.appearance['theme-id'], nextThemes)) {
+      return `Invalid settings key appearance.theme-id. Use null, a built-in theme id (${appearanceBuiltInThemeIds.join(', ')}), or an id present in appearance.themes.`;
+    }
+  }
   const normalized = withRoleSettings(patch);
   for (const role of modelRoles) {
     const update = normalized.roles?.[role];
@@ -779,6 +785,11 @@ function isSettingsPatch(
       if (area === 'appearance' && setting === null &&
           (clearableAppearanceKeys as readonly string[]).includes(key)) continue;
       if (!validSetting(area as keyof Settings, key, setting, catalogue)) return false;
+    }
+    if (area === 'appearance' && Object.hasOwn(values, 'theme-id')) {
+      const appearance = values as Record<string, unknown>;
+      const nextThemes = Array.isArray(appearance.themes) ? appearance.themes : (current.appearance.themes ?? []);
+      if (!isValidAppearanceThemeId(appearance['theme-id'], nextThemes as AppearancePreferences['themes'])) return false;
     }
   }
   return true;
@@ -977,6 +988,12 @@ export function validateSettingsPatch(
   }
   if (!isSettingsPatch(value, catalogue, current)) return null;
   const patch = withRoleSettings(value);
+  if (patch.appearance?.themes !== undefined && patch.appearance['theme-id'] === undefined) {
+    const selectedThemeId = current.appearance['theme-id'] ?? null;
+    if (selectedThemeId !== null && !isValidAppearanceThemeId(selectedThemeId, patch.appearance.themes)) {
+      patch.appearance = { ...patch.appearance, 'theme-id': null };
+    }
+  }
   if (patch.xWatchlist?.watches) {
     const watches = normalizeXWatches(patch.xWatchlist.watches);
     if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
@@ -1093,10 +1110,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
     const saved = parseStoredValues(await app.settingsStore.read('appearance')).appearance;
     const appearance = { ...defaultSettings.appearance, ...saved };
-    const inheritedTints = Object.fromEntries([...mobileSurfaceKeys, 'surface-tint'].map(key => [key, null]));
+    const nullDefaults = Object.fromEntries(
+      Object.entries(appearanceFieldRegistry).filter(([, field]) => field.default === null).map(([key]) => [key, null]),
+    );
     return {
       appearance,
-      effective: { ...inheritedTints, ...appearanceDefaults, ...appearance },
+      effective: { ...nullDefaults, ...appearanceDefaults, ...appearance },
       options: { orbPresets: appearanceOrbPresets, fields: appearanceFieldSchemas, registry: appearanceFieldRegistry },
     };
   });
@@ -1247,6 +1266,13 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
           appearance[key] !== undefined && typeof appearance[key] !== 'boolean')) {
           return reply.code(400).send({ error: 'Invalid appearance value' });
         }
+      }
+      const nextAppearance = body?.settings?.appearance;
+      if (isObject(nextAppearance) && (
+        (nextAppearance.themes !== undefined && !isAppearanceFieldValue('themes', nextAppearance.themes)) ||
+        (nextAppearance['theme-id'] !== undefined && !isAppearanceFieldValue('theme-id', nextAppearance['theme-id']))
+      )) {
+        return reply.code(400).send({ error: 'Invalid appearance value' });
       }
       const presentation = (request.body as {
         settings?: { presentation?: Record<string, unknown> };

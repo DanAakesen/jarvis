@@ -43,8 +43,8 @@ and when this file no longer matches the registry.
 | 1 | `show_in_chat` | 13075 | 3735 | 13363 |
 | 2 | `workspace_command` | 12597 | 3422 | 13566 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
-| 4 | `health_food_review` | 891 | 891 | 1188 |
-| 5 | `set_theme` | 633 | 633 | 687 |
+| 4 | `set_theme` | 1272 | 1272 | 1327 |
+| 5 | `health_food_review` | 891 | 891 | 1188 |
 | 6 | `github_write` | 590 | 590 | 946 |
 | 7 | `apple_maps` | 536 | 536 | 938 |
 | 8 | `health_show` | 498 | 498 | 1065 |
@@ -208,7 +208,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `search_x` | pi | chat and voice | read | ok | "search recent public posts on X for model releases" (en, #1) | ok | 53 |  |
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
-| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 633 |  |
+| `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 1272 |  |
 | `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |

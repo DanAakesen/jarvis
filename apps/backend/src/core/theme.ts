@@ -1,4 +1,4 @@
-import { appearanceFieldSchemas } from '@jarvis/contracts';
+import { appearanceFieldSchemas, isAppearanceFieldValue } from '@jarvis/contracts';
 import type { JarvisTool } from './tool-registry.js';
 import type { SettingsPatch } from './settings.js';
 import { applySettingsPatch } from './settings-tools.js';
@@ -18,6 +18,16 @@ function nullNumberTokens(input: unknown): string[] {
     .filter(([key, field]) => (field.type === 'number' || field.type === 'integer') &&
       (tokens as Record<string, unknown>)[key] === null)
     .map(([key]) => key);
+}
+
+function invalidThemeFields(input: unknown): string[] {
+  const tokens = (input as { tokens?: unknown } | null | undefined)?.tokens;
+  if (typeof tokens !== 'object' || tokens === null || Array.isArray(tokens)) return [];
+  const record = tokens as Record<string, unknown>;
+  const invalid: string[] = [];
+  if (record.themes !== undefined && !isAppearanceFieldValue('themes', record.themes)) invalid.push('tokens.themes');
+  if (record['theme-id'] !== undefined && !isAppearanceFieldValue('theme-id', record['theme-id'])) invalid.push('tokens.theme-id');
+  return invalid;
 }
 
 const inputSchema = {
@@ -44,10 +54,12 @@ export const setThemeTool: JarvisTool = {
   name: 'set_theme',
   description: 'Set shared Jarvis Appearance settings. Set a colour to null to remove its override and use the theme default, or use reset: true to remove all three colour overrides.',
   inputSchema,
-  validateInput: (input) => nullNumberTokens(input).length === 0,
+  validateInput: (input) => nullNumberTokens(input).length === 0 && invalidThemeFields(input).length === 0,
   explainInvalidInput(input) {
     const keys = nullNumberTokens(input);
-    return keys.length === 0 ? undefined : `${keys.map((key) => `tokens.${key}`).join(' and ')} must be a number, not null.`;
+    if (keys.length > 0) return `${keys.map((key) => `tokens.${key}`).join(' and ')} must be a number, not null.`;
+    const invalid = invalidThemeFields(input);
+    return invalid.length === 0 ? undefined : `${invalid.join(' and ')} has an invalid theme value.`;
   },
   async execute(input, request, signal) {
     if (signal.aborted) throw new Error('Theme update was cancelled.');
