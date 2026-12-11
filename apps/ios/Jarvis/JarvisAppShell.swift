@@ -305,6 +305,7 @@ struct JarvisMoreSheet: View {
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
     @State private var dragDown: CGFloat = 0
     @State private var liftStart: CGPoint?
+    @GestureState private var isLifting = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -357,6 +358,11 @@ struct JarvisMoreSheet: View {
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, onClose)
         .accessibilityIdentifier("navigation.moreSheet")
+        .onChange(of: isLifting) { _, active in
+            // Catches a cancelled gesture; a drop has already pinned from its own end value.
+            if !active { resetLift() }
+        }
+        .onDisappear { resetLift() }
     }
 
     private var wheel: some View {
@@ -425,10 +431,14 @@ struct JarvisMoreSheet: View {
     }
 
     /// Hold a title (380 ms), then drag: it lifts as a tile and shrinks to the page's icon on the way down. Dropped
-    /// on the navigation it is pinned; anywhere else it goes back.
+    /// on the navigation it is pinned; anywhere else it goes back. `isLifting` resets itself when the gesture ends
+    /// or is cancelled, and that is what puts the lift state back (`onEnded` does not run on a cancel).
     private func lift(_ destination: JarvisDestination) -> some Gesture {
         LongPressGesture(minimumDuration: JarvisShellMetrics.liftDelay)
             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .updating($isLifting) { value, state, _ in
+                if case .second(true, _) = value { state = true }
+            }
             .onChanged { value in
                 guard let shell, case .second(true, let drag) = value else { return }
                 guard let drag else {
@@ -444,17 +454,25 @@ struct JarvisMoreSheet: View {
                 shell.liftProgress = t * t * (3 - 2 * t)
                 shell.isOverNavigation = drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2
             }
-            .onEnded { _ in
-                if let shell {
-                    if shell.isOverNavigation, let lifted = shell.lifted {
-                        pinsRaw = JarvisNavigationPins.adding(lifted, to: pinsRaw)
-                    }
-                    shell.lifted = nil
-                    shell.liftProgress = 0
-                    shell.isOverNavigation = false
+            .onEnded { value in
+                // The drop is decided from this gesture's own end value, not from shell state the reset below may
+                // already have cleared, so the order of onEnded and the isLifting reset does not matter.
+                if case .second(true, let drag?) = value,
+                   drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
+                    pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw)
                 }
-                liftStart = nil
+                resetLift()
             }
+    }
+
+    /// Puts the lift state back. It never pins, so running it before or after a drop, or on a cancel, is harmless.
+    private func resetLift() {
+        if let shell {
+            shell.lifted = nil
+            shell.liftProgress = 0
+            shell.isOverNavigation = false
+        }
+        liftStart = nil
     }
 }
 
