@@ -113,27 +113,6 @@ final class JarvisTodayModel: ObservableObject {
 
     // MARK: Derived
 
-    func greeting(language: JarvisAppLanguage) -> JarvisTodayGreeting {
-        if let fixture = dependencies.fixture { return fixture.brief().greeting }
-        if let value = brief.value,
-           JarvisHealthLogic.day(value.generatedAt) == JarvisHealthPeriod.make(.today, now: now).startDate {
-            if brief.failure != nil, value.state == "generated" {
-                return .brief(text: JarvisTodayLocalization.string(.briefStale, language: language) + value.text,
-                    highlights: value.highlights ?? [])
-            }
-            return value.greeting
-        }
-        if brief.isLoading {
-            return .brief(text: JarvisTodayLocalization.string(.briefLoading, language: language), highlights: [])
-        }
-        return .brief(text: JarvisTodayLocalization.string(.briefUnavailable, language: language), highlights: [])
-    }
-
-    var briefMaxVisibleLines: Int {
-        if let fixture = dependencies.fixture { return fixture.maxBriefLines }
-        return brief.value?.maxVisibleLines ?? 3
-    }
-
     func refreshBrief(force: Bool = false) async {
         if let fixture = dependencies.fixture {
             brief = JarvisTodaySection(value: fixture.brief(), isLoading: false)
