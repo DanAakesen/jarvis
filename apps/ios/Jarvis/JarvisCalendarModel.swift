@@ -329,6 +329,20 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         Task { await openEditor(entry) }
     }
 
+    /// A tapped event alert: reads that one event and opens it, or says why it could not be opened.
+    @MainActor func openEvent(_ target: JarvisCalendarEventTarget) async {
+        guard let source else { return }
+        do {
+            let entry = try await source.event(id: target.eventID, calendarId: target.calendarID)
+            await openEditor(entry)
+        } catch {
+            if Task.isCancelled { return }
+            show(JarvisCalendarToast(
+                text: "This event could not be opened. It may have been moved or deleted.",
+                systemImage: "exclamationmark.circle"))
+        }
+    }
+
     func create(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) {
         Task { await createEditor(on: day, minutes: minutes, endMinutes: endMinutes) }
     }

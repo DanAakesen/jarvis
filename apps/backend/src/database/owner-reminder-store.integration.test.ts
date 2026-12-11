@@ -593,6 +593,35 @@ describe('durable owner reminder outbox', () => {
     );
   });
 
+  it('plans one calendar event alert per occurrence and fire time, apart from task reminders, and plans it again after a change is undone', async () => {
+    const owner = randomUUID();
+    const store = createOwnerReminderStore(pool, owner);
+    const now = new Date('2026-12-11T08:00:00.000Z');
+    const candidate = {
+      idempotencyKey: 'e'.repeat(64), occurrenceIdentity: 'd'.repeat(64), title: 'Planning review',
+      fireAt: new Date('2026-12-11T08:50:00.000Z'), localTime: '09:50', calendarId: 'main', eventId: 'a1',
+      eventStart: new Date('2026-12-11T09:00:00.000Z'), allDay: false, minutesBefore: 10, usesDefault: false, place: 'Room 4',
+    };
+    const first = await store.planCalendarEventAlert(candidate, now);
+    expect(first).toMatchObject({ created: true, schedule: { kind: 'calendar_event', state: 'scheduled' } });
+    expect(await Promise.all([store.planCalendarEventAlert(candidate, now), store.planCalendarEventAlert(candidate, now)]))
+      .toMatchObject([{ created: false, schedule: { id: first.schedule.id } }, { created: false, schedule: { id: first.schedule.id } }]);
+    expect(await store.list(20)).toEqual([]);
+    expect(await store.scheduledCalendarEventAlerts(10)).toMatchObject([{
+      schedule: { id: first.schedule.id },
+      details: { calendarId: 'main', eventId: 'a1', eventStart: candidate.eventStart, minutesBefore: 10, usesDefault: false, place: 'Room 4' },
+    }]);
+
+    expect(await store.cancelCalendarEventAlert(first.schedule.id, 'event_changed')).toBe(true);
+    expect(await store.scheduledCalendarEventAlerts(10)).toEqual([]);
+    expect(await store.planCalendarEventAlert({ ...candidate, place: 'Room 5' }, now))
+      .toMatchObject({ created: true, schedule: { id: first.schedule.id, state: 'scheduled', reason: null } });
+    expect(await store.calendarEventAlert(first.schedule.id)).toMatchObject({ place: 'Room 5' });
+
+    const down = await readFile(new URL('../../../../db/migrations/down/0137_calendar_event_alerts.sql', import.meta.url), 'utf8');
+    await expect(pool.request().batch(down)).rejects.toThrow(/must be retained before rollback/u);
+  });
+
   it('refuses rollback while delivery evidence exists and reapplies cleanly after it is retired', async () => {
     const up = await readFile(
       new URL('../../../../db/migrations/0102_owner_reminder_delivery_outbox.sql', import.meta.url),
@@ -606,6 +635,7 @@ describe('durable owner reminder outbox', () => {
 
     await pool.request().batch(`DELETE FROM dbo.owner_reminder_deliveries;
       DELETE FROM dbo.owner_reminder_delivery_snapshots;
+      DELETE FROM dbo.owner_reminder_calendar_events;
       DELETE FROM dbo.owner_reminder_schedules;`);
     await pool.request().batch(down);
     expect((await pool.request().query<{ table_id: number | null }>(

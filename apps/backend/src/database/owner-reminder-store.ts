@@ -2,11 +2,15 @@ import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import type {
+  CalendarEventAlertCancelReason,
+  CalendarEventAlertDetails,
+  CalendarEventAlertStore,
   ClaimedOwnerReminderDelivery,
   NewOwnerReminder,
   OwnerReminderCadence,
   OwnerReminderDelivery,
   OwnerReminderDeliveryStore,
+  OwnerReminderKind,
   OwnerReminderProvider,
   OwnerReminderProviderOutcome,
   OwnerReminderSchedule,
@@ -14,10 +18,11 @@ import type {
   OwnerReminderStore,
   OwnerReminderUpdate,
 } from '../proactive/owner-reminder-store.js';
-import { summarizeOwnerReminderDeliveries } from '../proactive/owner-reminder-store.js';
+import { calendarEventAlertLimit, summarizeOwnerReminderDeliveries } from '../proactive/owner-reminder-store.js';
 
 interface OwnerReminderDatabaseRow {
   id: string;
+  kind: OwnerReminderKind;
   idempotency_key: string;
   task_identity: string;
   task_title: string;
@@ -45,7 +50,7 @@ interface OwnerReminderDatabaseRow {
   updated_at: Date | string;
 }
 
-const columns = `id, idempotency_key, task_identity, task_title, fire_at, local_time, anchor_date, cadence,
+const columns = `id, kind, idempotency_key, task_identity, task_title, fire_at, local_time, anchor_date, cadence,
   until_task_done, state, reason, verify_attempts, send_attempts, next_attempt_at, item_id, last_fire_at,
   last_delivery, last_provider, last_provider_outcome, last_provider_status_code, recipient_count, accepted_recipient_count,
   claim_token, lease_until, created_at, updated_at`;
@@ -58,6 +63,7 @@ function date(value: Date | string): Date {
 function mapRow(row: OwnerReminderDatabaseRow): OwnerReminderSchedule {
   return {
     id: row.id.toLowerCase(),
+    kind: row.kind,
     idempotencyKey: row.idempotency_key,
     taskIdentity: row.task_identity,
     taskTitle: row.task_title,
@@ -94,6 +100,28 @@ const updateColumns: Record<keyof OwnerReminderUpdate, string> = {
   untilTaskDone: 'until_task_done',
   taskTitle: 'task_title',
 };
+
+interface CalendarEventDetailsRow {
+  calendar_id: string;
+  event_id: string;
+  event_start: Date | string;
+  all_day: boolean;
+  minutes_before: number;
+  uses_default: boolean;
+  place: string;
+}
+
+function mapCalendarEventDetails(row: CalendarEventDetailsRow): CalendarEventAlertDetails {
+  return {
+    calendarId: row.calendar_id,
+    eventId: row.event_id,
+    eventStart: date(row.event_start),
+    allDay: row.all_day,
+    minutesBefore: row.minutes_before,
+    usesDefault: row.uses_default,
+    place: row.place,
+  };
+}
 
 interface OwnerReminderDeliveryDatabaseRow {
   id: string;
@@ -136,7 +164,7 @@ function mapClaimedDelivery(row: OwnerReminderDeliveryDatabaseRow): ClaimedOwner
 export function createOwnerReminderStore(
   pool: sql.ConnectionPool,
   ownerObjectId: string,
-): OwnerReminderStore & OwnerReminderDeliveryStore {
+): OwnerReminderStore & OwnerReminderDeliveryStore & CalendarEventAlertStore {
   const owner = ownerObjectId.toLowerCase();
   const nativeDeliverySummary = async (scheduleId: string, occurrenceAt: Date) => {
     const { recordset } = await databaseReadRequest(pool)
@@ -157,6 +185,33 @@ export function createOwnerReminderStore(
       leaseUntil: row.lease_until === null ? null : date(row.lease_until),
       lastAttemptAt: row.last_attempt_at === null ? null : date(row.last_attempt_at),
     })));
+  };
+  const cancelWith = async (id: string, reason: 'cancelled' | CalendarEventAlertCancelReason, kind?: OwnerReminderKind) => {
+    const { recordset } = await new sql.Request(pool)
+      .input('owner', sql.UniqueIdentifier, owner)
+      .input('id', sql.UniqueIdentifier, id)
+      .input('reason', sql.NVarChar(64), reason)
+      .input('kind', sql.NVarChar(16), kind ?? null)
+      .query<{ cancelled: boolean }>(`SET XACT_ABORT ON;
+        BEGIN TRANSACTION;
+        DECLARE @cancelled int;
+        UPDATE dbo.owner_reminder_schedules
+          SET state = N'cancelled', reason = @reason,
+            next_attempt_at = NULL, claim_token = NULL, lease_until = NULL,
+            updated_at = SYSUTCDATETIME()
+          WHERE owner_object_id = @owner AND id = @id
+            AND state IN (N'scheduled', N'retrying') AND (@kind IS NULL OR kind = @kind);
+        SET @cancelled = @@ROWCOUNT;
+        IF @cancelled = 1
+          UPDATE dbo.owner_reminder_deliveries
+            SET state = N'suppressed', last_result = N'cancelled',
+                completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
+                next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
+            WHERE owner_object_id = @owner AND reminder_id = @id
+              AND state IN (N'pending', N'retrying');
+        COMMIT TRANSACTION;
+        SELECT CONVERT(bit, @cancelled) AS cancelled;`);
+    return recordset[0]?.cancelled === true;
   };
   return {
     async create(candidate: NewOwnerReminder, now: Date) {
@@ -184,7 +239,7 @@ export function createOwnerReminderStore(
         const active = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.owner_reminder_schedules WITH (UPDLOCK, HOLDLOCK)
-            WHERE owner_object_id = @owner AND state IN (N'scheduled', N'sending', N'retrying');`);
+            WHERE owner_object_id = @owner AND kind = N'task' AND state IN (N'scheduled', N'sending', N'retrying');`);
         if ((active.recordset[0]?.count ?? 0) >= 100) throw new RangeError('Owner reminder limit reached');
         const rowId = randomUUID();
         const saved = await new sql.Request(transaction)
@@ -218,7 +273,7 @@ export function createOwnerReminderStore(
         .input('owner', sql.UniqueIdentifier, owner)
         .input('limit', sql.Int, limit)
         .query<OwnerReminderDatabaseRow>(`SELECT TOP (@limit) ${columns} FROM dbo.owner_reminder_schedules
-          WHERE owner_object_id = @owner
+          WHERE owner_object_id = @owner AND kind = N'task'
           ORDER BY CASE WHEN state IN (N'scheduled', N'sending', N'retrying') THEN 0 ELSE 1 END,
             CASE WHEN state IN (N'scheduled', N'sending', N'retrying')
               THEN COALESCE(next_attempt_at, fire_at) END ASC,
@@ -273,29 +328,7 @@ export function createOwnerReminderStore(
       return recordset[0]?.updated === true;
     },
     async cancel(id) {
-      const { recordset } = await new sql.Request(pool)
-        .input('owner', sql.UniqueIdentifier, owner)
-        .input('id', sql.UniqueIdentifier, id)
-        .query<{ cancelled: boolean }>(`SET XACT_ABORT ON;
-          BEGIN TRANSACTION;
-          DECLARE @cancelled int;
-          UPDATE dbo.owner_reminder_schedules
-            SET state = N'cancelled', reason = N'cancelled',
-              next_attempt_at = NULL, claim_token = NULL, lease_until = NULL,
-              updated_at = SYSUTCDATETIME()
-            WHERE owner_object_id = @owner AND id = @id
-              AND state IN (N'scheduled', N'retrying');
-          SET @cancelled = @@ROWCOUNT;
-          IF @cancelled = 1
-            UPDATE dbo.owner_reminder_deliveries
-              SET state = N'suppressed', last_result = N'cancelled',
-                  completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
-                  next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
-              WHERE owner_object_id = @owner AND reminder_id = @id
-                AND state IN (N'pending', N'retrying');
-          COMMIT TRANSACTION;
-          SELECT CONVERT(bit, @cancelled) AS cancelled;`);
-      return recordset[0]?.cancelled === true;
+      return cancelWith(id, 'cancelled');
     },
     async earliestFireAt() {
       const { recordset } = await databaseReadRequest(pool)
@@ -658,6 +691,128 @@ export function createOwnerReminderStore(
     },
     async nativeDeliverySummary(scheduleId, occurrenceAt) {
       return nativeDeliverySummary(scheduleId, occurrenceAt);
+    },
+    async planCalendarEventAlert(candidate, now) {
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+      try {
+        const lock = await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .query<{ result: number }>(`DECLARE @result int;
+            DECLARE @resource nvarchar(255) =
+              CONCAT(N'jarvis.owner-reminders:', LOWER(CONVERT(nvarchar(36), @owner)));
+            EXEC @result = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction', @LockTimeout = 10000;
+            SELECT @result AS result;`);
+        if ((lock.recordset[0]?.result ?? -1) < 0) throw new Error('Calendar event alert lock was not acquired');
+        const existing = await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('key', sql.Char(64), candidate.idempotencyKey)
+          .query<OwnerReminderDatabaseRow>(`SELECT ${columns} FROM dbo.owner_reminder_schedules WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND idempotency_key = @key;`);
+        const previous = existing.recordset[0] ? mapRow(existing.recordset[0]) : undefined;
+        const details = (request: sql.Request, id: string) => request
+          .input('reminderId', sql.UniqueIdentifier, id)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('calendarId', sql.NVarChar(1024), candidate.calendarId)
+          .input('eventId', sql.NVarChar(1024), candidate.eventId)
+          .input('eventStart', sql.DateTime2, candidate.eventStart)
+          .input('allDay', sql.Bit, candidate.allDay)
+          .input('minutes', sql.Int, candidate.minutesBefore)
+          .input('usesDefault', sql.Bit, candidate.usesDefault)
+          .input('place', sql.NVarChar(300), candidate.place);
+        if (previous) {
+          const reopen = previous.kind === 'calendar_event' && previous.state === 'cancelled' &&
+            (previous.reason === 'event_changed' || previous.reason === 'alerts_off') &&
+            previous.fireAt.getTime() > now.getTime();
+          if (!reopen) {
+            if (previous.kind === 'calendar_event' && previous.state === 'scheduled') {
+              // The same alert time with newer event details (a move that kept the fire time, a new title or place).
+              await details(new sql.Request(transaction), previous.id)
+                .input('title', sql.NVarChar(300), candidate.title)
+                .query(`UPDATE dbo.owner_reminder_calendar_events
+                  SET event_start = @eventStart, all_day = @allDay, minutes_before = @minutes, uses_default = @usesDefault, place = @place
+                  WHERE reminder_id = @reminderId AND owner_object_id = @owner;
+                  UPDATE dbo.owner_reminder_schedules SET task_title = @title, updated_at = SYSUTCDATETIME()
+                  WHERE id = @reminderId AND owner_object_id = @owner AND state = N'scheduled';`);
+              previous.taskTitle = candidate.title;
+            }
+            await transaction.commit();
+            return { schedule: previous, created: false };
+          }
+          const reopened = await new sql.Request(transaction)
+            .input('owner', sql.UniqueIdentifier, owner)
+            .input('id', sql.UniqueIdentifier, previous.id)
+            .input('title', sql.NVarChar(300), candidate.title)
+            .input('now', sql.DateTime2, now)
+            .query<OwnerReminderDatabaseRow>(`UPDATE dbo.owner_reminder_schedules
+              SET state = N'scheduled', reason = NULL, task_title = @title, verify_attempts = 0, send_attempts = 0,
+                next_attempt_at = NULL, last_delivery = NULL, last_provider = NULL, last_provider_outcome = NULL,
+                last_provider_status_code = NULL, recipient_count = 0, accepted_recipient_count = 0, updated_at = @now
+              OUTPUT ${outputColumns}
+              WHERE owner_object_id = @owner AND id = @id AND kind = N'calendar_event' AND state = N'cancelled';`);
+          await details(new sql.Request(transaction), previous.id).query(`UPDATE dbo.owner_reminder_calendar_events
+            SET event_start = @eventStart, all_day = @allDay, minutes_before = @minutes, uses_default = @usesDefault, place = @place
+            WHERE reminder_id = @reminderId AND owner_object_id = @owner;`);
+          if (!reopened.recordset[0]) throw new Error('Calendar event alert was not planned again');
+          await transaction.commit();
+          return { schedule: mapRow(reopened.recordset[0]), created: true };
+        }
+        const active = await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.owner_reminder_schedules WITH (UPDLOCK, HOLDLOCK)
+            WHERE owner_object_id = @owner AND kind = N'calendar_event' AND state IN (N'scheduled', N'sending', N'retrying');`);
+        if ((active.recordset[0]?.count ?? 0) >= calendarEventAlertLimit) throw new RangeError('Calendar event alert limit reached');
+        const rowId = randomUUID();
+        const saved = await new sql.Request(transaction)
+          .input('id', sql.UniqueIdentifier, rowId)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('key', sql.Char(64), candidate.idempotencyKey)
+          .input('identity', sql.Char(64), candidate.occurrenceIdentity)
+          .input('title', sql.NVarChar(300), candidate.title)
+          .input('fireAt', sql.DateTime2, candidate.fireAt)
+          .input('localTime', sql.Char(5), candidate.localTime)
+          .input('now', sql.DateTime2, now)
+          .query<OwnerReminderDatabaseRow>(`INSERT dbo.owner_reminder_schedules
+            (id, owner_object_id, kind, idempotency_key, task_identity, task_title, fire_at, local_time,
+             anchor_date, cadence, until_task_done, created_at, updated_at)
+            OUTPUT ${outputColumns}
+            VALUES (@id, @owner, N'calendar_event', @key, @identity, @title, @fireAt, @localTime, NULL, NULL, 0, @now, @now);`);
+        await details(new sql.Request(transaction), rowId).query(`INSERT dbo.owner_reminder_calendar_events
+          (reminder_id, owner_object_id, calendar_id, event_id, event_start, all_day, minutes_before, uses_default, place)
+          VALUES (@reminderId, @owner, @calendarId, @eventId, @eventStart, @allDay, @minutes, @usesDefault, @place);`);
+        if (!saved.recordset[0]) throw new Error('Calendar event alert was not saved');
+        await transaction.commit();
+        return { schedule: mapRow(saved.recordset[0]), created: true };
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* Preserve the store failure. */ }
+        throw error;
+      }
+    },
+    async scheduledCalendarEventAlerts(limit) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > calendarEventAlertLimit) throw new RangeError('Invalid alert limit');
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('limit', sql.Int, limit)
+        .query<OwnerReminderDatabaseRow & CalendarEventDetailsRow>(`SELECT TOP (@limit)
+            ${columns.split(/\s*,\s*/u).map((column) => `s.${column}`).join(', ')},
+            e.calendar_id, e.event_id, e.event_start, e.all_day, e.minutes_before, e.uses_default, e.place
+          FROM dbo.owner_reminder_schedules s
+          INNER JOIN dbo.owner_reminder_calendar_events e ON e.reminder_id = s.id AND e.owner_object_id = s.owner_object_id
+          WHERE s.owner_object_id = @owner AND s.kind = N'calendar_event' AND s.state = N'scheduled'
+          ORDER BY s.fire_at ASC;`);
+      return recordset.map((row) => ({ schedule: mapRow(row), details: mapCalendarEventDetails(row) }));
+    },
+    async calendarEventAlert(id) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('id', sql.UniqueIdentifier, id)
+        .query<CalendarEventDetailsRow>(`SELECT calendar_id, event_id, event_start, all_day, minutes_before, uses_default, place
+          FROM dbo.owner_reminder_calendar_events WHERE owner_object_id = @owner AND reminder_id = @id;`);
+      return recordset[0] ? mapCalendarEventDetails(recordset[0]) : null;
+    },
+    async cancelCalendarEventAlert(id, reason) {
+      return cancelWith(id, reason, 'calendar_event');
     },
   };
 }
