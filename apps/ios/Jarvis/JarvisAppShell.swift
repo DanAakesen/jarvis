@@ -66,10 +66,11 @@ enum JarvisWheelEmphasis {
         faintestOpacity + (1 - faintestOpacity) * Double(closeness(rows: rows))
     }
 
-    /// How many rows a view's centre is from the selection line, `selection` points below the scroll view's top.
+    /// How many rows a view's centre is from the selection line, `selection` points below the scroll view's top. The
+    /// frame in the scroll view's space always resolves while the view is in the wheel (`bounds(of:)` can be nil,
+    /// which left every title at the far size).
     nonisolated static func rows(_ proxy: GeometryProxy, selection: CGFloat, row: CGFloat) -> CGFloat {
-        let visible = proxy.bounds(of: .scrollView) ?? CGRect(origin: .zero, size: proxy.size)
-        return abs(visible.minY + selection - proxy.size.height / 2) / max(1, row)
+        abs(proxy.frame(in: .scrollView).midY - selection) / max(1, row)
     }
 }
 

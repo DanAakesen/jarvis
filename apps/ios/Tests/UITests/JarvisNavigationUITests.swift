@@ -48,26 +48,38 @@ final class JarvisNavigationUITests: XCTestCase {
         tapIcon("chat")
         _ = screen(.chat).waitForExistence(timeout: 5)
         picture("design-chat")
+        openFromWheel("navigation.calendar", picture: "design-wheel")
+        _ = element("calendar.week").waitForExistence(timeout: 10)
+        picture("design-calendar-week")
+        openPickers()
+        tapIcon("today")
+        _ = screen(.today).waitForExistence(timeout: 5)
+        openFromWheel("navigation.softwareFactory", picture: nil)
+        _ = waitUntil(timeout: 5) { !self.moreSheet.exists }
+        picture("design-factory")
+        tapIcon("today")
+        _ = screen(.today).waitForExistence(timeout: 5)
         tapIcon("more")
         _ = moreSheet.waitForExistence(timeout: 5)
-        picture("design-wheel")
         openSettings("design")
         tapElement("settings.group.models")
         tapElement("settings.row.deployments")
         _ = element("settings.back").waitForExistence(timeout: 5)
         picture("design-settings-back")
-        tapIcon("more")
-        _ = moreSheet.waitForExistence(timeout: 5)
-        tapElement("navigation.calendar")
+        // From a pushed Settings page, More and a wheel title still reach another page.
+        openFromWheel("navigation.calendar", picture: nil)
         _ = element("calendar.week").waitForExistence(timeout: 10)
-        picture("design-calendar-week")
-        openPickers()
+        if !element("calendar.week").exists { attachTree("settings-subpage-to-calendar") }
+        picture("design-settings-subpage-to-calendar")
+    }
+
+    /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.
+    private func openFromWheel(_ identifier: String, picture name: String?) {
         tapIcon("more")
-        _ = moreSheet.waitForExistence(timeout: 5)
-        revealInWheel("navigation.softwareFactory")
-        tapElement("navigation.softwareFactory")
-        _ = waitUntil(timeout: 5) { !self.moreSheet.exists }
-        picture("design-factory")
+        guard moreSheet.waitForExistence(timeout: 5) else { return attachTree("more-not-open-for-\(identifier)") }
+        if let name { picture(name) }
+        revealInWheel(identifier)
+        tapElement(identifier)
     }
 
     /// Opens a timed event of the week in its editor, then its date picker and its time picker, one picture each.
