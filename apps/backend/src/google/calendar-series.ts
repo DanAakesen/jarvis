@@ -51,6 +51,42 @@ export function laterRecurrence(recurrence: readonly string[], splitDay: string,
   });
 }
 
+function localWallClock(dateTime: string, timeZone: string): string {
+  const parsed = new Date(dateTime);
+  if (!Number.isFinite(parsed.getTime())) return '000000';
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone, hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(parsed).map(({ type, value }) => [type, value]));
+  return `${parts.hour ?? '00'}${parts.minute ?? '00'}${parts.second ?? '00'}`;
+}
+
+/** Converts RRULE UNTIL and EXDATE/RDATE value kinds when a series switches between all-day (DATE) and timed (DATE-TIME). */
+export function alignRecurrenceKind(
+  recurrence: readonly string[],
+  allDay: boolean,
+  timedStart?: { readonly dateTime: string; readonly timeZone: string },
+): string[] {
+  const clock = timedStart ? localWallClock(timedStart.dateTime, timedStart.timeZone) : '000000';
+  return recurrence.map((line) => {
+    if (line.startsWith('RRULE:')) {
+      return allDay
+        ? line.replace(/(^|;)UNTIL=(\d{8})T\d{6}Z?(?=$|;)/u, '$1UNTIL=$2')
+        : line.replace(/(^|;)UNTIL=(\d{8})(?=$|;)/u, '$1UNTIL=$2T235959Z');
+    }
+    const dates = /^(EXDATE|RDATE)([^:]*):(.*)$/u.exec(line);
+    if (!dates) return line;
+    const values = dates[3]!.split(',').map((value) => value.trim()).filter(Boolean);
+    if (values.length === 0) return line;
+    if (allDay) {
+      const days = values.map((value) => value.slice(0, 8));
+      return `${dates[1]};VALUE=DATE:${days.join(',')}`;
+    }
+    if (!timedStart || values.every((value) => value.includes('T'))) return line;
+    const converted = values.map((value) => (value.includes('T') ? value : `${value.slice(0, 8)}T${clock}`));
+    return `${dates[1]};TZID=${timedStart.timeZone}:${converted.join(',')}`;
+  });
+}
+
 export interface SeriesSplit {
   readonly instance: Json;
   readonly master: Json;

@@ -13,7 +13,7 @@ import {
   withoutMirrorAttendee,
   withSendUpdates,
 } from './calendar-mirror.js';
-import { calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
+import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
 
 interface Reminders { useDefault?: boolean; minutes?: number[] }
 
@@ -187,12 +187,16 @@ export function registerCalendarEdits(
         const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal, mirror?.guardEmails);
         const zone = (split.master.start as { timeZone?: unknown } | undefined)?.timeZone;
         const timeZone = typeof zone === 'string' && zone !== 'UTC' ? zone : defaultTimeZone;
+        const wasAllDay = typeof (split.master.start as { date?: unknown } | undefined)?.date === 'string';
         if (!request.body.allDay) {
           body.start = { ...(body.start as object), timeZone };
           body.end = { ...(body.end as object), timeZone };
         }
-        const later = request.body.recurrence !== undefined ? request.body.recurrence
+        const rawLater = request.body.recurrence !== undefined ? request.body.recurrence
           : [...laterRecurrence(split.recurrence, split.splitDay, split.remainingCount), ...split.deleted];
+        const later = request.body.recurrence === undefined && rawLater.length && wasAllDay !== request.body.allDay
+          ? alignRecurrenceKind(rawLater, request.body.allDay, request.body.allDay ? undefined : { dateTime: request.body.start, timeZone })
+          : rawLater;
         if (later.length) body.recurrence = later; else delete body.recurrence;
         const note = (split.instance.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private?.[noteProperty];
         for (const [key, value] of Object.entries({
@@ -229,16 +233,32 @@ export function registerCalendarEdits(
           return reply.code(400).send({ error: 'Repeat settings can only be changed for the whole series.' });
         }
       }
-      if (!request.body.allDay) {
-        const zone = typeof existing.start === 'object' && existing.start !== null
-          ? (existing.start as Record<string, unknown>).timeZone : undefined;
+      const existingStart = typeof existing.start === 'object' && existing.start !== null
+        ? existing.start as Record<string, unknown> : undefined;
+      const wasAllDay = typeof existingStart?.date === 'string';
+      let resolvedZone = defaultTimeZone;
+      if (request.body.allDay) {
+        // Google Calendar PATCH merges start/end with the existing event; null clears the opposite kind.
+        body.start = { date: request.body.start, dateTime: null, timeZone: null };
+        body.end = { date: request.body.end, dateTime: null, timeZone: null };
+      } else {
+        const zone = existingStart?.timeZone;
         const existingRecurrence = Array.isArray(existing.recurrence) && existing.recurrence.length > 0;
         const startingSeries = request.body.recurrence !== undefined && request.body.recurrence.length > 0 && !existingRecurrence;
         const rebaseLegacyTimeZone = startingSeries && (typeof zone !== 'string' || zone === 'UTC');
-        const start = body.start as Record<string, unknown>;
-        const end = body.end as Record<string, unknown>;
-        body.start = { ...start, timeZone: rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone };
-        body.end = { ...end, timeZone: rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone };
+        resolvedZone = rebaseLegacyTimeZone ? defaultTimeZone : typeof zone === 'string' ? zone : defaultTimeZone;
+        body.start = { date: null, dateTime: request.body.start, timeZone: resolvedZone };
+        body.end = { date: null, dateTime: request.body.end, timeZone: resolvedZone };
+      }
+      if (request.body.recurrence === undefined && wasAllDay !== request.body.allDay && Array.isArray(existing.recurrence)) {
+        const existingRecurrence = existing.recurrence.filter((line): line is string => typeof line === 'string');
+        if (existingRecurrence.length) {
+          body.recurrence = alignRecurrenceKind(
+            existingRecurrence,
+            request.body.allDay,
+            request.body.allDay ? undefined : { dateTime: request.body.start, timeZone: resolvedZone },
+          );
+        }
       }
       let sendUpdates: 'all' | undefined;
       if (mirrorEmail) {
