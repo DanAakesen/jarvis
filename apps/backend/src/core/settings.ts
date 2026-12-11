@@ -592,6 +592,7 @@ const settingsPatchSchema = {
 interface SettingField {
   path: string;
   type: string | readonly string[];
+  description?: string;
   allowedValues?: readonly unknown[];
   minimum?: number;
   maximum?: number;
@@ -626,6 +627,12 @@ const modelFieldRoles: Record<string, ModelRole> = {
   'copilot.model': 'copilot',
 };
 
+const settingFieldDescriptions: Readonly<Record<string, string>> = {
+  'calendar.workMirrorEmail': 'Owner work email address for the work calendar mirror (empty string disables it). Invites this address to eligible personal primary-calendar events so the work calendar shows busy; never reads the work calendar or work mail. First save or change triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (also notifying any other guests on those events).',
+  'calendar.workMirrorPrivate': 'When true (default), marks newly mirrored personal events private (visibility: "private") unless the event already has an explicit visibility.',
+  'calendar.eventAlerts': 'When true, Jarvis sends an iPhone push notification shortly before upcoming calendar events (default false). Not email and unrelated to calendar.workMirrorEmail.',
+};
+
 export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: Settings): SettingField[] {
   const fields: SettingField[] = [];
   const visit = (properties: Record<string, FieldSchema>, prefix = '') => {
@@ -645,8 +652,9 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
           ]
         : schema.enum ?? (schema.type === 'boolean' ? [true, false] : undefined);
       const { type, minimum, maximum, minLength, maxLength, pattern, maxItems, items } = schema;
+      const description = settingFieldDescriptions[path];
       fields.push({
-        path, type, ...(allowedValues ? { allowedValues } : {}),
+        path, type, ...(description ? { description } : {}), ...(allowedValues ? { allowedValues } : {}),
         ...(minimum === undefined ? {} : { minimum }),
         ...(maximum === undefined ? {} : { maximum }),
         ...(minLength === undefined ? {} : { minLength }),
