@@ -1,4 +1,4 @@
-import { isMirrorAttendee } from '../../google/calendar-mirror.js';
+import { isMirrorAttendee, type MirrorEmails } from '../../google/calendar-mirror.js';
 import { calendarViewPath } from '../../google/tools.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import { copenhagenDateStart } from '../time.js';
@@ -50,7 +50,7 @@ function eventInstant(value: unknown): { date: Date; allDay: boolean } | undefin
   return Number.isFinite(date.getTime()) ? { date, allDay: false } : undefined;
 }
 
-function normalizeEvent(value: unknown, includeFree = false, mirrorEmail?: string): CalendarEvent | undefined {
+function normalizeEvent(value: unknown, includeFree = false, mirrorEmail?: MirrorEmails): CalendarEvent | undefined {
   const event = record(value);
   if (!event || event.status === 'cancelled' || (event.transparency === 'transparent' && !includeFree)) return undefined;
   const attendees = Array.isArray(event.attendees) ? event.attendees : [];
@@ -90,8 +90,8 @@ export async function readCalendarEvents(
     from: Date; to: Date; signal: AbortSignal;
     /** Keep events marked free, such as an all-day stay (Google's default for all-day events). */
     includeFree?: boolean;
-    /** Optional work mirror email excluded from attendee counts. */
-    mirrorEmail?: string;
+    /** Optional active or retiring work mirror email(s) excluded from attendee counts. */
+    mirrorEmail?: MirrorEmails;
   },
 ): Promise<CalendarEvent[]> {
   if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to) {

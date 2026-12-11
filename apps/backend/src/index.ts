@@ -1792,7 +1792,9 @@ try {
             logger.info({
               status: result.status,
               mirrored: result.mirrored,
+              removed: result.removed,
               skipped: result.skipped,
+              refused: result.refused,
               failed: result.failed,
               truncated: result.truncated,
             }, 'calendar.work_mirror_backfill');

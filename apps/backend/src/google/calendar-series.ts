@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { hasNonMirrorGuests, withSendUpdates } from './calendar-mirror.js';
+import { hasNonMirrorGuests, withSendUpdates, type MirrorEmails } from './calendar-mirror.js';
 
 type Json = Record<string, unknown>;
 
@@ -69,7 +69,7 @@ export interface SeriesSplit {
 /** Reads the occurrence and its series and checks the occurrence still has the version the owner saw. */
 export async function readSplit(
   google: GoogleApiClient, calendarId: string, id: string, ifMatch: string, signal: AbortSignal,
-  mirrorEmail?: string,
+  mirrorEmails?: MirrorEmails,
 ): Promise<SeriesSplit> {
   const path = eventsPath(calendarId);
   const instance = await google.request('calendar', `${path}/${encodeURIComponent(id)}`, { signal });
@@ -80,7 +80,7 @@ export async function readSplit(
   const master = await google.request('calendar', `${path}/${encodeURIComponent(instance.recurringEventId)}`, { signal });
   const recurrence = Array.isArray(master.recurrence) ? master.recurrence.filter((line): line is string => typeof line === 'string') : [];
   if (!recurrence.length) throw new SeriesRefusal('Calendar has no repeat rule for this series. Refresh and try again.');
-  if (hasNonMirrorGuests(master, mirrorEmail) || hasNonMirrorGuests(instance, mirrorEmail)) {
+  if (hasNonMirrorGuests(master, mirrorEmails) || hasNonMirrorGuests(instance, mirrorEmails)) {
     throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
   }
   const split = instantOf(original);

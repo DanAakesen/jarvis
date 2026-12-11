@@ -206,7 +206,7 @@ describe('Google proactive synchronization', () => {
       attendees: [{ email: 'lea@example.test', responseStatus: 'needsAction' }, { email: 'me@example.test', responseStatus: 'needsAction', self: true }],
       start: { dateTime: '2027-07-14T09:00:00Z' }, end: { dateTime: '2027-07-14T10:00:00Z' } };
     const f = fixture(path => {
-      expect(path.searchParams.get('fields')).toMatch(/description.*hangoutLink.*conferenceData\(entryPoints\(uri\)\).*attendees\(email,responseStatus,self\)/u);
+      expect(path.searchParams.get('fields')).toMatch(/description.*hangoutLink.*conferenceData\(entryPoints\(uri\)\),attendees,/u);
       const sync = path.searchParams.get('syncToken');
       if (!sync) return { items: [original], nextSyncToken: 'baseline' };
       // Dan's own answer and the order of the attendees are not changes.
@@ -281,28 +281,40 @@ describe('Google proactive synchronization', () => {
       write: async () => {},
     };
     const patches: { path: string; body: unknown }[] = [];
+    const guestWithDetails = {
+      email: 'colleague@example.com', displayName: 'Colleague', optional: true, comment: 'Remote', additionalGuests: 1,
+    };
     const baseEvent = {
-      id: 'dentist', summary: 'Dentist', organizer: { self: true },
+      id: 'dentist', summary: 'Dentist', organizer: { self: true }, attendees: [guestWithDetails],
       start: { dateTime: '2026-12-08T09:00:00Z' }, end: { dateTime: '2026-12-08T10:00:00Z' },
     };
     const freeEvent = {
       id: 'free-note', summary: 'Free', organizer: { self: true }, transparency: 'transparent',
       start: { dateTime: '2026-12-08T11:00:00Z' }, end: { dateTime: '2026-12-08T12:00:00Z' },
     };
+    const oooEvent = {
+      id: 'ooo', summary: 'Out of office', organizer: { self: true }, eventType: 'outOfOffice',
+      start: { dateTime: '2026-12-08T13:00:00Z' }, end: { dateTime: '2026-12-08T14:00:00Z' },
+    };
+    const racedEvent = {
+      id: 'raced', summary: 'Raced', organizer: { self: true }, etag: 'r1',
+      start: { dateTime: '2026-12-08T15:00:00Z' }, end: { dateTime: '2026-12-08T16:00:00Z' },
+    };
     const syncResponses: Record<string, unknown>[] = [
       { nextSyncToken: 't0', items: [] },
-      { nextSyncToken: 't1', items: [{ ...baseEvent, etag: 'v1' }, { ...freeEvent, etag: 'f1' }] },
+      { nextSyncToken: 't1', items: [{ ...baseEvent, etag: 'v1' }, { ...freeEvent, etag: 'f1' }, { ...oooEvent, etag: 'o1' }, racedEvent] },
       // Echo after sync added mirror (needsAction): silent, no second PATCH.
-      { nextSyncToken: 't2', items: [{ ...baseEvent, etag: 'v2', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'needsAction' }] }] },
+      { nextSyncToken: 't2', items: [{ ...baseEvent, etag: 'v2', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'needsAction' }] }] },
       // Work calendar accepts, then tentative: both completely silent (zero events enqueued).
-      { nextSyncToken: 't3', items: [{ ...baseEvent, etag: 'v3', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }] }] },
-      { nextSyncToken: 't4', items: [{ ...baseEvent, etag: 'v4', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'tentative' }] }] },
+      { nextSyncToken: 't3', items: [{ ...baseEvent, etag: 'v3', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'accepted' }] }] },
+      { nextSyncToken: 't4', items: [{ ...baseEvent, etag: 'v4', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'tentative' }] }] },
       // Work calendar declines: one owner-class event.work_declined, no work email in summary or detail.
-      { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'declined' }] }] },
+      { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
       // Repeated sync while still declined: does not re-emit event.work_declined.
-      { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'declined' }] }] },
+      { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
     ];
     let step = 0;
+    let syncFields = '';
     const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
     const items = new Map<string, Map<string, GoogleChangeSnapshot>>();
     const store: GoogleChangeStore = {
@@ -318,26 +330,38 @@ describe('Google proactive synchronization', () => {
       },
     };
     const events: ProactiveEventInput[] = [];
+    const warn = vi.fn();
     const google = {
       async openReadSession() {
-        return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async () => syncResponses[step++]! };
+        return {
+          cacheKey: 'fixture',
+          grantKey: 'fixture-grant',
+          get: async (path: string) => {
+            syncFields = new URL('https://g.test' + path).searchParams.get('fields') ?? '';
+            return syncResponses[step++]!;
+          },
+        };
       },
       request: async (_api: string, path: string, init?: { method?: string; body?: unknown }) => {
+        if (init?.method === 'PATCH' && path.includes('/raced')) throw new GoogleApiError('rejected', 412);
         if (init?.method === 'PATCH') patches.push({ path, body: init.body });
         return {};
       },
     };
     const poll = createGoogleChanges({
       google, store, sink: { enqueue: async (e) => { events.push(e); } },
-      now: () => new Date('2026-12-07T12:00Z'), warn: vi.fn(), settingsStore, timeZone: 'Europe/Copenhagen',
+      now: () => new Date('2026-12-07T12:00Z'), warn, settingsStore, timeZone: 'Europe/Copenhagen',
     });
 
     await poll('calendar', 'initial', new AbortController().signal); // baseline
-    await poll('calendar', 'initial', new AbortController().signal); // new events -> mirrors dentist only
+    await poll('calendar', 'initial', new AbortController().signal); // new events -> mirrors dentist (preserving guest details), skips free/OOO, ignores 412 race
+    expect(syncFields).toContain(',attendees,');
+    expect(syncFields).toContain(',eventType,');
     expect(patches).toEqual([{
       path: '/calendars/primary/events/dentist?sendUpdates=all',
-      body: { attendees: [{ email: mirrorEmail }], visibility: 'private' },
+      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private' },
     }]);
+    expect(warn).not.toHaveBeenCalledWith('calendar', 'work_mirror_failed');
     events.length = 0;
 
     // Mirror add echo, accept, tentative: zero queue entries, zero extra patches.

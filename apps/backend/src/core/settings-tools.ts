@@ -6,6 +6,7 @@ import {
 } from './settings.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { hasCredentialMarker } from './memory-policy.js';
+import { recordWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
 
 const getSettingsSchema = {
@@ -75,12 +76,13 @@ export async function applySettingsPatch(
     if (!acceptedPatch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, latest));
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
-    const workMirrorSet = acceptedPatch.calendar?.workMirrorEmail !== undefined &&
-      acceptedPatch.calendar.workMirrorEmail !== '';
     await store.write(acceptedPatch);
+    const workMirrorChanged = acceptedPatch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
-    if (workMirrorSet) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
+    if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
     return readSettings(store, catalogue);
   };
 

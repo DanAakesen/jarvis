@@ -16,11 +16,13 @@ import {
   canMirrorNewEvent,
   hasMirrorAttendee,
   hasNonMirrorGuests,
+  mirrorEmailList,
   mirrorVisibilityField,
   nonMirrorAttendeeEmails,
-  readWorkMirrorSettings,
+  readWorkMirrorSettingsSafe,
   withMirrorAttendee,
   withSendUpdates,
+  type MirrorEmails,
 } from './calendar-mirror.js';
 import { calendarIdPattern, eventsPath } from './calendar-series.js';
 import { PendingGoogleActions, type GoogleActionScope } from './pending-actions.js';
@@ -453,7 +455,7 @@ function calendarChanges(
   before: Record<string, unknown> | undefined,
   patch: Record<string, unknown>,
   timeZone: string,
-  mirrorEmail?: string,
+  mirrorEmails?: MirrorEmails,
 ): string[] {
   const quoted = (value: unknown) => { const name = receiptName(value, 60); return name === undefined ? 'none' : `"${name}"`; };
   const fromTo = (field: string, was: string, now: string) => before ? `${field} from ${was} to ${now}` : `${field} to ${now}`;
@@ -469,7 +471,8 @@ function calendarChanges(
   if (patch.description !== undefined && (patch.description || '') !== (was.description ?? '')) changes.push('the description');
   if (patch.recurrence !== undefined && !isDeepStrictEqual(patch.recurrence, Array.isArray(was.recurrence) ? was.recurrence : [])) changes.push('the repeat schedule');
   if (patch.attendees !== undefined) {
-    if (!before || !isDeepStrictEqual(nonMirrorAttendeeEmails(was, mirrorEmail), nonMirrorAttendeeEmails(patch, mirrorEmail))) {
+    if (mirrorEmailList(mirrorEmails).length === 0 || !before ||
+        !isDeepStrictEqual(nonMirrorAttendeeEmails(was.attendees, mirrorEmails), nonMirrorAttendeeEmails(patch.attendees, mirrorEmails))) {
       changes.push('the guests');
     }
   }
@@ -891,7 +894,10 @@ export function createGoogleModule(
 ): BackendModule {
   try { new Intl.DateTimeFormat('en-GB', { timeZone }); }
   catch { throw new TypeError('Google Calendar time zone is invalid'); }
-  const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettings(settingsStore ?? request.server?.settingsStore);
+  const mirrorSettingsFor = (request: FastifyRequest) => readWorkMirrorSettingsSafe(
+    settingsStore ?? request.server?.settingsStore,
+    (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
+  );
   const mirrorEmailFor = async (request: FastifyRequest) => (await mirrorSettingsFor(request)).email;
 
   const tools: JarvisTool[] = [
@@ -1068,7 +1074,7 @@ export function createGoogleModule(
         const wake = isPiWake(request);
         const mirror = await mirrorSettingsFor(request);
         const mirrorEmail = mirror.email;
-        if (wake && hasNonMirrorGuests(event.body, mirrorEmail)) throw new ToolRefusal(wakeGuestRefusal);
+        if (wake && hasNonMirrorGuests(event.body, mirror.guardEmails)) throw new ToolRefusal(wakeGuestRefusal);
         const threadId = object(raw)?.mailThreadId;
         if (threadId !== undefined && (typeof threadId !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/u.test(threadId))) {
           throw new ToolRefusal('mailThreadId must be the Gmail thread id.');
@@ -1230,7 +1236,7 @@ export function createGoogleModule(
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const shouldMirror = Boolean(
               mirrorEmail && canMirrorNewEvent(body, now(), timeZone) &&
-              !(wake && existing && hasNonMirrorGuests(existing, mirrorEmail)),
+              !(wake && existing && hasNonMirrorGuests(existing, mirror.guardEmails)),
             );
             const requireMirror = shouldMirror ? mirrorEmail : undefined;
             if (existing && sameTravelBody(existing, body, requireMirror)) {
@@ -1267,7 +1273,7 @@ export function createGoogleModule(
               throw new ToolFailure('The travel block write could not be verified. Read the primary calendar before retrying.', { outcomeUnknown: true });
             }
             // A block that was already there and is now patched says what changed in it, from what to what.
-            const changes = previous ? calendarChanges(previous, writeBody, timeZone, mirrorEmail) : [];
+            const changes = previous ? calendarChanges(previous, writeBody, timeZone, mirror.guardEmails) : [];
             const mirrorOnly = Boolean(previous && changes.length === 0 && shouldMirror);
             return {
               status: 'completed',
@@ -1487,7 +1493,7 @@ export function createGoogleModule(
           }
           if (recurrence !== undefined) patch.recurrence = recurrence;
           const alreadyMirrored = hasMirrorAttendee(event, mirrorEmail);
-          const otherGuests = hasNonMirrorGuests(event, mirrorEmail);
+          const otherGuests = hasNonMirrorGuests(event, mirror.guardEmails);
           let addedMirror = false;
           if (mirrorEmail) {
             const merged = { ...event, ...patch };
@@ -1532,7 +1538,7 @@ export function createGoogleModule(
             description === undefined ? undefined : `description to ${JSON.stringify(description)}`,
             recurrence === undefined ? undefined : `repeat schedule to ${recurrence.length ? recurrence.join(', ') : 'none'}`,
           ].filter((change): change is string => change !== undefined);
-          const changedFields = calendarChanges(event, patch, timeZone, mirrorEmail);
+          const changedFields = calendarChanges(event, patch, timeZone, mirror.guardEmails);
           const workCalendarMirrored = sendUpdates === 'all' && Boolean(mirrorEmail && (alreadyMirrored || willHaveMirror));
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),

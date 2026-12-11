@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { safeErrorFields } from '../logging.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import {
   canMirrorExistingEvent,
@@ -7,8 +8,7 @@ import {
   isOwnerOrganised,
   isPrimaryCalendar,
   mirrorVisibilityField,
-  readWorkMirrorEmail,
-  readWorkMirrorSettings,
+  readWorkMirrorSettingsSafe,
   withMirrorAttendee,
   withoutMirrorAttendee,
   withSendUpdates,
@@ -120,6 +120,12 @@ export function registerCalendarEdits(
   defaultTimeZone: string,
   now: () => Date = () => new Date(),
 ) {
+  const readMirror = (request: { log?: { warn?: (obj: unknown, msg: string) => void } }) =>
+    readWorkMirrorSettingsSafe(
+      app.settingsStore,
+      (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
+    );
+
   app.post<{ Body: Appointment & { id: string; calendarId?: string } }>('/calendar/events', {
     schema: { body: {
       type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay', 'id'],
@@ -129,7 +135,7 @@ export function registerCalendarEdits(
     const body = eventBody(request.body, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     try {
-      const mirror = await readWorkMirrorSettings(app.settingsStore);
+      const mirror = await readMirror(request);
       const mirrorEmail = mirror.email;
       const shouldMirror = Boolean(
         mirrorEmail && isPrimaryCalendar(request.body.calendarId) && canMirrorNewEvent(body, now(), defaultTimeZone),
@@ -174,11 +180,11 @@ export function registerCalendarEdits(
     const ifMatch = String(request.headers['if-match']);
     const primary = isPrimaryCalendar(request.body.calendarId);
     try {
-      const mirror = primary ? await readWorkMirrorSettings(app.settingsStore) : undefined;
+      const mirror = primary ? await readMirror(request) : undefined;
       const mirrorEmail = mirror?.email;
       if (request.body.scope === 'following') {
         const signal = AbortSignal.timeout(30_000);
-        const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal, mirrorEmail);
+        const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal, mirror?.guardEmails);
         const zone = (split.master.start as { timeZone?: unknown } | undefined)?.timeZone;
         const timeZone = typeof zone === 'string' && zone !== 'UTC' ? zone : defaultTimeZone;
         if (!request.body.allDay) {
@@ -265,10 +271,11 @@ export function registerCalendarEdits(
     try {
       const signal = AbortSignal.timeout(30_000);
       const primary = isPrimaryCalendar(request.query.calendarId);
-      const mirrorEmail = primary ? await readWorkMirrorEmail(app.settingsStore) : undefined;
+      const mirror = primary ? await readMirror(request) : undefined;
+      const mirrorEmail = mirror?.email;
       if (request.query.scope === 'following') {
         const split = await readSplit(
-          google, request.query.calendarId ?? 'primary', request.params.id, String(request.headers['if-match']), signal, mirrorEmail,
+          google, request.query.calendarId ?? 'primary', request.params.id, String(request.headers['if-match']), signal, mirror?.guardEmails,
         );
         const endOptions = mirrorEmail && hasMirrorAttendee(split.master, mirrorEmail)
           ? { sendUpdates: 'all' as const } : undefined;

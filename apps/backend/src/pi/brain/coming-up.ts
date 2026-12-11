@@ -1,7 +1,7 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
-import { readWorkMirrorEmail } from '../../google/calendar-mirror.js';
+import { readWorkMirrorSettingsSafe } from '../../google/calendar-mirror.js';
 import { gmailHeaders, travelLegIds } from '../../google/tools.js';
 import { readCalendarEvents, type CalendarEvent } from '../../proactive/sources/calendar-reader.js';
 import { decodeHeaderWords, senderName } from '../../proactive/sources/mail.js';
@@ -241,7 +241,7 @@ async function readComingUpCalendar(
 ) {
   const days = dates.join(', ');
   try {
-    const mirrorEmail = await readWorkMirrorEmail(settingsStore);
+    const mirror = await readWorkMirrorSettingsSafe(settingsStore);
     const until = copenhagenDateStart(shiftDate(dates.at(-1)!, 1));
     // Free events count: Google marks an all-day event, such as a stay, as free by default.
     const events = await readCalendarEvents(google, {
@@ -249,7 +249,7 @@ async function readComingUpCalendar(
       to: until,
       signal,
       includeFree: true,
-      ...(mirrorEmail ? { mirrorEmail } : {}),
+      ...(mirror.guardEmails.length ? { mirrorEmail: mirror.guardEmails } : {}),
     });
     const observedAt = now.toISOString();
     const { legs, blocks, laterUnread } = await travelMarks(google, events, until, signal);

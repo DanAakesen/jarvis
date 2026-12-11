@@ -13,7 +13,7 @@ import {
 import type {
   AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
-import { validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
+import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
 } from './model-catalog.js';
@@ -1315,16 +1315,18 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
-    const workMirrorSet = patch.calendar?.workMirrorEmail !== undefined && patch.calendar.workMirrorEmail !== '';
     try {
       await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined);
     } catch (error) {
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
+    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
-    if (workMirrorSet) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
+    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];
     return {
       settings: await readSettings(app.settingsStore, catalogue),

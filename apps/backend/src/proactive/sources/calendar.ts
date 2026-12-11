@@ -1,6 +1,6 @@
 import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
-import { readWorkMirrorEmail } from '../../google/calendar-mirror.js';
+import { readWorkMirrorSettingsSafe } from '../../google/calendar-mirror.js';
 import type { ProactiveSource, SourceContext, SourceResult } from '../types.js';
 import { readCalendarEvents } from './calendar-reader.js';
 import { calendarFact, observedAtOrEpoch, sourceFailureReason, sourceSignal } from './shared.js';
@@ -17,12 +17,12 @@ export function createCalendarSource(google?: GoogleApiClient, settingsStore?: S
       if (!google) return { source: 'calendar', state: 'unavailable', reason: 'not_connected', facts: [], observedAt };
       const signal = sourceSignal(context.signal);
       try {
-        const mirrorEmail = await readWorkMirrorEmail(settingsStore);
+        const mirror = await readWorkMirrorSettingsSafe(settingsStore);
         const events = await readCalendarEvents(google, {
           from: context.now,
           to: new Date(context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000),
           signal,
-          ...(mirrorEmail ? { mirrorEmail } : {}),
+          ...(mirror.guardEmails.length ? { mirrorEmail: mirror.guardEmails } : {}),
         });
         return {
           source: 'calendar',

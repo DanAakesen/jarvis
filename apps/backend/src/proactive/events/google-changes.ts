@@ -13,6 +13,7 @@ import {
   readWorkMirrorSettings,
   withMirrorAttendee,
   withSendUpdates,
+  type MirrorEmails,
 } from '../../google/calendar-mirror.js';
 import { gmailHeaders } from '../../google/tools.js';
 import { cleanSourceText } from '../sources/shared.js';
@@ -85,13 +86,13 @@ const objects = (value: unknown): Row[] => Array.isArray(value)
  * attendees answered. Only a hash is stored. Dan's own answer and the work mirror address are left out so mirror
  * additions and accept/tentative responses do not look like ordinary event updates.
  */
-function calendarFingerprint(event: Row, mirrorEmail?: string): string {
+function calendarFingerprint(event: Row, mirrorEmails?: MirrorEmails): string {
   const links = new Set<string>();
   if (typeof event.hangoutLink === 'string') links.add(event.hangoutLink);
   const conference = event.conferenceData && typeof event.conferenceData === 'object' ? event.conferenceData as Row : {};
   for (const point of objects(conference.entryPoints)) if (typeof point.uri === 'string') links.add(point.uri);
   const responses = objects(event.attendees)
-    .filter(attendee => attendee.self !== true && !isMirrorAttendee(attendee, mirrorEmail))
+    .filter(attendee => attendee.self !== true && !isMirrorAttendee(attendee, mirrorEmails))
     .map(attendee =>
       [typeof attendee.email === 'string' ? attendee.email.toLowerCase() : '', typeof attendee.responseStatus === 'string' ? attendee.responseStatus : ''])
     .sort((a, b) => (a[0]! + '\0' + a[1]!).localeCompare(b[0]! + '\0' + b[1]!));
@@ -228,7 +229,7 @@ export function createGoogleChanges(options: {
     let { position, revision } = await store.read(stream);
     for (let page = 0; page < 4; page++) {
       const params = new URLSearchParams({ singleEvents: 'false', showDeleted: 'true', maxResults: '250',
-        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees(email,responseStatus,self),organizer(self),transparency,visibility,recurrence)' });
+        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,eventType,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees,organizer(self),transparency,visibility,recurrence)' });
       if (position.token) params.set('syncToken', position.token);
       if (position.page) params.set('pageToken', position.page);
       let payload: Row;
@@ -253,7 +254,7 @@ export function createGoogleChanges(options: {
         const mirrorResponse = mirrorResponseStatus(event, mirrorEmail);
         const snapshot: GoogleChangeSnapshot = {
           ...shown,
-          fingerprint: calendarFingerprint(event, mirrorEmail),
+          fingerprint: calendarFingerprint(event, mirror.guardEmails),
           ...(mirrorResponse ? { mirrorResponse } : {}),
         };
         if (!position.baseline) {
@@ -273,8 +274,10 @@ export function createGoogleChanges(options: {
                   },
                 },
               );
-            } catch {
-              options.warn('calendar', 'work_mirror_failed');
+            } catch (error) {
+              if (!status(error, 409) && !status(error, 412)) {
+                options.warn('calendar', 'work_mirror_failed');
+              }
             }
           }
           const moved = previous && !cancelled && (start !== previous.start || end !== previous.end || location !== previous.location);
