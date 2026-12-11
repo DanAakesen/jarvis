@@ -293,6 +293,7 @@ describe('real SQL Server migration contract', () => {
     await events.recordResearchReads(['123', '125', '125'], at);
     await events.recordResearchReads(['125'], at);
     expect(await events.next()).toBeNull();
+    expect([await events.readsOnDay('2026-12-01'), await events.readsOnDay('2026-11-30')]).toEqual([3, 1]);
     await events.receive('125', ['alpha'], at, { ...notice, id: '125', watchIds: ['alpha'] });
     const researchedMatch = await events.next();
     expect(researchedMatch?.notice).toMatchObject({ id: '125', watchIds: ['alpha'] });
