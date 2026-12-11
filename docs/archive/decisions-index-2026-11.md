@@ -4,6 +4,17 @@
 
 - [November dated index](https://github.com/DanAakesen/jarvis/blob/3851f4d96cc6d33b2c4b55f6a0c8ae29d1816177/docs/archive/decisions-index-2026-11.md) — search by date, title or ID.
 - [Full decision text in source view](https://github.com/DanAakesen/jarvis/blob/3851f4d96cc6d33b2c4b55f6a0c8ae29d1816177/docs/archive/decisions-2026-11.md?plain=1).
+- 26 November — [GitHub is project context (#2098)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L515-L517).
+- 26 November — [iPhone information cards (#2094, #2099)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L519-L521).
+- 26 November — [CarPlay shares the phone's authenticated call (#2104)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L523-L525).
+- 25 November — [Voice and Appearance](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L527-L529).
+- 24 November — [iPhone dashboard and editor (#2071, #2076)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L531-L533).
+- 24 November — [Personal native palette](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L535-L538).
+- 23 November — [Use the local day boundary for capped work](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L540-L542).
+- 23 November — [PI can diagnose its backend requests](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L544-L546).
+- 23 November — [Resume the accepted Chat turn and verify internal TestFlight availability (#2043)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L548-L550).
+- 23 November — [iPhone entry points and Watch navigation (#2055)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L552-L556).
+- 23 November — [Scoped Azure MCP capabilities](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L558-L560).
 - 22 November — [One continuous conversation and direct Settings access](https://github.com/DanAakesen/jarvis/blob/62b275c2bb4637bd6f0c7dfea9581cfcbce5cad9/docs/decisions.md?plain=1#L172-L174).
 - 22 November — [Qualify the exact PR tree before merge (#2038)](https://github.com/DanAakesen/jarvis/blob/62b275c2bb4637bd6f0c7dfea9581cfcbce5cad9/docs/decisions.md?plain=1#L176-L178).
 - 22 November — [One source of truth for agents, only current key files, delete working material](https://github.com/DanAakesen/jarvis/blob/62b275c2bb4637bd6f0c7dfea9581cfcbce5cad9/docs/decisions.md?plain=1#L180-L182).
