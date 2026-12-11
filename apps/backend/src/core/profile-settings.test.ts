@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { flattenSettings, readSettings, validateSettingsPatch, type SettingsPatch } from './settings.js';
 import { fallbackModelCatalogue } from './model-catalog.js';
-import { applySettingsPatch, updateProfileTool } from './settings-tools.js';
+import { applySettingsPatch, getSettingsTool, updateProfileTool, updateSettingsTool } from './settings-tools.js';
+import { confirmToolCall } from './tool-calls.js';
 import type { FastifyRequest } from 'fastify';
 import { isWakeTool } from './tool-registry.js';
 
@@ -102,5 +103,73 @@ describe('shared profile settings', () => {
       .rejects.toThrow('Work calendar mirror');
     await expect(applySettingsPatch({ jarvisPi: 'wake' } as unknown as FastifyRequest, { calendar: { workMirrorPrivate: false } }, new AbortController().signal))
       .rejects.toThrow('Work calendar mirror');
+  });
+
+  it('writes work calendar mirror and event alerts via update_settings and returns masked owner-worded confirmations', async () => {
+    const stored: Record<string, string> = {};
+    const store = {
+      read: async () => stored,
+      write: async (patch: SettingsPatch) => {
+        for (const { key, value } of flattenSettings(patch)) stored[key] = value;
+      },
+      readInternal: async (key: string) => stored[key],
+      writeInternal: async (key: string, value: string) => { stored[key] = value; },
+    };
+    const onCalendarWorkMirrorChanged = vi.fn(async () => {});
+    const request = {
+      jarvisPi: 'turn',
+      server: {
+        settingsStore: store,
+        modelCatalogue: { read: async () => fallbackModelCatalogue() },
+        nowEventHub: { publish: vi.fn() },
+        onCalendarWorkMirrorChanged,
+      },
+    } as unknown as FastifyRequest;
+    const signal = new AbortController().signal;
+
+    const mirrorInput = { settings: { calendar: { workMirrorEmail: 'owner@example.com' } } };
+    const mirrorResult = await updateSettingsTool.execute(mirrorInput, request, signal);
+    expect(stored['calendar.work_mirror_email']).toBe(JSON.stringify('owner@example.com'));
+    expect(onCalendarWorkMirrorChanged).toHaveBeenCalledOnce();
+    const mirrorConfirmation = confirmToolCall('update_settings', 'ok', mirrorResult, {
+      effect: 'action', receipt: updateSettingsTool.receipt, input: mirrorInput,
+    });
+    expect(mirrorConfirmation).toBe('Work calendar mirror is on for o***@example.com.');
+    expect(mirrorConfirmation).not.toContain('owner@example.com');
+
+    const alertInput = { settings: { calendar: { eventAlerts: true } } };
+    const alertResult = await updateSettingsTool.execute(alertInput, request, signal);
+    expect(stored['calendar.event_alerts']).toBe('true');
+    expect(confirmToolCall('update_settings', 'ok', alertResult, {
+      effect: 'action', receipt: updateSettingsTool.receipt, input: alertInput,
+    })).toBe('Event alerts are on.');
+
+    const offInput = { settings: { calendar: { workMirrorEmail: '', eventAlerts: false } } };
+    const offResult = await updateSettingsTool.execute(offInput, request, signal);
+    expect(confirmToolCall('update_settings', 'ok', offResult, {
+      effect: 'action', receipt: updateSettingsTool.receipt, input: offInput,
+    })).toBe('Work calendar mirror is off. Event alerts are off.');
+
+    // Never claim the mirror is on when the returned settings did not persist the address.
+    expect(confirmToolCall('update_settings', 'ok', offResult, {
+      effect: 'action', receipt: updateSettingsTool.receipt, input: mirrorInput,
+    })).toBe('Nothing was changed.');
+  });
+
+  it('includes plain descriptions for work calendar mirror and event alert fields in get_settings(calendar)', async () => {
+    const store = { read: async () => ({}), write: async () => {} };
+    const request = {
+      jarvisPi: 'turn',
+      server: { settingsStore: store, modelCatalogue: { read: async () => fallbackModelCatalogue() } },
+    } as unknown as FastifyRequest;
+    const result = await getSettingsTool.execute({ area: 'calendar' }, request, new AbortController().signal) as {
+      fields: { path: string; description?: string }[];
+    };
+    const byPath = new Map(result.fields.map((field) => [field.path, field.description ?? '']));
+    expect(byPath.get('calendar.workMirrorEmail')).toMatch(/work calendar mirror/iu);
+    expect(byPath.get('calendar.workMirrorEmail')).toMatch(/100 upcoming/iu);
+    expect(byPath.get('calendar.workMirrorPrivate')).toMatch(/private/iu);
+    expect(byPath.get('calendar.eventAlerts')).toMatch(/push notification/iu);
+    expect(byPath.get('calendar.eventAlerts')).toMatch(/Not email/iu);
   });
 });
