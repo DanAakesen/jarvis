@@ -29,8 +29,6 @@ struct WatchMenuView: View {
         Item(title: "Factory", icon: .chevronLeftForwardslashChevronRight, route: .factory),
     ]
 
-    @Environment(\.dynamicTypeSize) private var typeSize
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
@@ -49,15 +47,9 @@ struct WatchMenuView: View {
     private func group(_ title: String, _ items: [Item]) -> some View {
         VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
             WatchSectionLabel(title: title)
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.flexible(), spacing: WatchDesignMetrics.gap),
-                               count: typeSize.isAccessibilitySize ? 1 : 2),
-                spacing: WatchDesignMetrics.gap
-            ) {
-                ForEach(items) { item in
-                    NavigationLink(value: item.route) { WatchTile(title: item.title, icon: item.icon) }
-                        .buttonStyle(.plain)
-                }
+            ForEach(items) { item in
+                NavigationLink(value: item.route) { WatchTile(title: item.title, icon: item.icon) }
+                    .buttonStyle(.plain)
             }
         }
     }
