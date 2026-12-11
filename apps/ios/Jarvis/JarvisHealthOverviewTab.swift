@@ -37,18 +37,19 @@ struct JarvisHealthOverviewTab: View {
     /// A card that opens its tab. Old numbers dim while a refresh runs or after it failed. A card whose body holds
     /// Retry is not a button itself, so a tap on Retry never also opens the tab.
     @ViewBuilder private func card<Accessory: View, Content: View>(
-        _ tab: JarvisHealthTab, title: String, subtitle: String? = nil, dimmed: Bool = false, failed: Bool = false,
-        @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content
+        _ tab: JarvisHealthTab, id: String? = nil, title: String, subtitle: String? = nil, dimmed: Bool = false,
+        failed: Bool = false, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content
     ) -> some View {
         let panel = JarvisPanel(title: title, subtitle: subtitle, accessory: accessory, content: content)
             .jarvisStale(dimmed)
+        let identifier = "health.overview.\(id ?? tab.rawValue)"
         if failed {
-            panel.accessibilityIdentifier("health.overview.\(tab.rawValue)")
+            panel.accessibilityIdentifier(identifier)
         } else {
             Button { open(tab) } label: { panel.contentShape(Rectangle()) }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens \(tab.title)")
-                .accessibilityIdentifier("health.overview.\(tab.rawValue)")
+                .accessibilityIdentifier(identifier)
         }
     }
 
@@ -196,7 +197,9 @@ struct JarvisHealthOverviewTab: View {
         let trend = bodyTrend(.weight)
         let read = bodyRead(.weight)
         let latest = trend?.latest
-        return card(.body, title: "Weight", subtitle: "12 weeks", dimmed: isDimmed([read]), failed: hasFailed(read)) {
+        return card(
+            .body, id: "weight", title: "Weight", subtitle: "12 weeks", dimmed: isDimmed([read]), failed: hasFailed(read)
+        ) {
             if let latest { Text("latest \(format.day(latest.day))").jarvisType(.caption).foregroundStyle(palette.inkMuted) }
         } content: {
             if let trend, let latest, let pace = weightPace {
@@ -257,7 +260,9 @@ struct JarvisHealthOverviewTab: View {
         let palette = design.palette
         let trend = bodyTrend(.fatPercent)
         let read = bodyRead(.fatPercent)
-        return card(.body, title: "Body fat", subtitle: "12 weeks", dimmed: isDimmed([read]), failed: hasFailed(read)) {
+        return card(
+            .body, id: "bodyFat", title: "Body fat", subtitle: "12 weeks", dimmed: isDimmed([read]), failed: hasFailed(read)
+        ) {
             if let latest = trend?.latest {
                 Text("latest \(format.day(latest.day))").jarvisType(.caption).foregroundStyle(palette.inkMuted)
             }
