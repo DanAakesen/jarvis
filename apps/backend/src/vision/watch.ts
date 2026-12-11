@@ -190,6 +190,13 @@ export class VisionWatchService {
         throw new ScreenVisionError(404, 'Active conversation session not found.');
       }
       const state = this.state(input.sessionId);
+      const sourceState = state[input.source];
+      if (!sourceState.continuousDescription && sourceState.instructions.length === 0) {
+        input.signal.throwIfAborted();
+        sourceState.receivedAt = started;
+        if (input.feedId) sourceState.feedId = input.feedId;
+        return { summary: '', speak: null, budget: { usedUsd: 0, limitUsd: input.limitUsd } };
+      }
       const latestQuestion = await this.conversations.getLatestDanMessageText?.(input.sessionId) ?? null;
       const at = new Date(started);
       const eventId = `watch:${input.source}:${randomUUID()}`;
@@ -208,7 +215,6 @@ export class VisionWatchService {
         throw new ScreenVisionError(429, 'Please wait 2.5 seconds before watching another frame from this source.');
       }
       input.signal.throwIfAborted();
-      const sourceState = state[input.source];
       sourceState.receivedAt = started;
       if (input.feedId) sourceState.feedId = input.feedId;
       clearReceipt = () => {

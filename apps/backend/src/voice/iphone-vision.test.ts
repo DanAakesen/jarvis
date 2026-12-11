@@ -10,6 +10,7 @@ import type { ConversationMessage, ConversationStore } from '../core/conversatio
 import { createLogger } from '../logging.js';
 import { FrameStore } from '../vision/frame-store.js';
 import { ScreenVisionError, ScreenVisionService, type ScreenFrameUsageStore, type ScreenVisionModel } from '../vision/screen.js';
+import { createVisionWatchModule, VisionWatchService, type VisionWatchUsageStore } from '../vision/watch.js';
 import { createVoiceFrameCaptioner, IphoneVoiceVision } from './iphone-vision.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
@@ -185,6 +186,138 @@ describe('IphoneVoiceVision', () => {
       { type: 'jarvis.screen.context.unavailable', reason: 'frame_unavailable', itemId: 'aaaa1111bbbb2222cccc3333dddd4444' },
       { type: 'jarvis.screen.context.unavailable', reason: 'budget_exhausted', itemId: 'eeee1111ffff2222aaaa3333bbbb4444' },
     ]);
+  });
+
+  it('rejects frames from another owner, wrong turnId, and replays of a consumed handle', async () => {
+    const clock = createVirtualClock();
+    const nowMs = Date.parse('2026-12-10T10:00:00.000Z');
+    let modelCalls = 0;
+    const model: ScreenVisionModel = {
+      describe: async () => {
+        modelCalls += 1;
+        return { description: 'A ceramic mug on a desk.', inputTokens: 80, outputTokens: 15 };
+      },
+    };
+    const usage = createFakeUsage('reserved');
+    const screenVision = new ScreenVisionService(model, usage.store, () => nowMs);
+    const frameStore = new FrameStore(60_000, 16, () => nowMs);
+    cleanups.push(async () => frameStore.close());
+
+    const otherOwnerFrame = await frameStore.put({
+      ownerObjectId: '00000000-0000-4000-8000-999999999999',
+      sessionId: '42',
+      turnId: 'other-owner-item',
+      image: await makeTinyJpeg(),
+      capturedAt: nowMs,
+    });
+    const wrongTurnFrame = await frameStore.put({
+      ownerObjectId: config.auth.ownerObjectId,
+      sessionId: '42',
+      turnId: 'expected-turn-id',
+      image: await makeTinyJpeg(),
+      capturedAt: nowMs,
+    });
+    const replayableFrame = await frameStore.put({
+      ownerObjectId: config.auth.ownerObjectId,
+      sessionId: '42',
+      turnId: 'photo-once-item',
+      image: await makeTinyJpeg(),
+      capturedAt: nowMs,
+    });
+
+    const sent: Record<string, unknown>[] = [];
+    const vision = new IphoneVoiceVision({
+      captioner: createVoiceFrameCaptioner({
+        frameStore,
+        screenVision,
+        readVisionSettings: async () => ({ model: 'gpt-6-luna', limitUsd: 2 }),
+      }),
+      ownerObjectId: config.auth.ownerObjectId,
+      getSessionId: () => '42',
+      sendClient: event => sent.push(event),
+      clock,
+      wallNow: () => nowMs,
+    });
+
+    vision.receive({
+      type: 'jarvis.screen.context',
+      source: 'camera',
+      capturedAt: new Date(nowMs).toISOString(),
+      frameId: otherOwnerFrame,
+      itemId: 'other-owner-item',
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    vision.receive({
+      type: 'jarvis.screen.context',
+      source: 'camera',
+      capturedAt: new Date(nowMs).toISOString(),
+      frameId: wrongTurnFrame,
+      itemId: 'different-turn-id',
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(modelCalls).toBe(0);
+
+    // First use consumes the handle; a replay of the same frameId fails closed without a second model call.
+    vision.receive({
+      type: 'jarvis.screen.context',
+      source: 'camera',
+      capturedAt: new Date(nowMs).toISOString(),
+      frameId: replayableFrame,
+      itemId: 'photo-once-item',
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(modelCalls).toBe(1);
+
+    vision.receive({
+      type: 'jarvis.screen.context',
+      source: 'camera',
+      capturedAt: new Date(nowMs).toISOString(),
+      frameId: replayableFrame,
+      itemId: 'photo-once-item',
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(modelCalls).toBe(1);
+    expect(sent).toEqual([
+      { type: 'jarvis.screen.context.unavailable', reason: 'frame_unavailable', itemId: 'other-owner-item' },
+      { type: 'jarvis.screen.context.unavailable', reason: 'frame_unavailable', itemId: 'different-turn-id' },
+      { type: 'jarvis.visual_context', visualPath: 'caption', itemId: 'photo-once-item' },
+      { type: 'jarvis.screen.context.unavailable', reason: 'frame_unavailable', itemId: 'photo-once-item' },
+    ]);
+  });
+
+  it('expires an unused pendingPhoto after 60 s so it never attaches to a later unrelated turn', async () => {
+    const clock = createVirtualClock();
+    const nowMs = Date.parse('2026-12-10T10:00:00.000Z');
+    const vision = new IphoneVoiceVision({
+      captioner: {
+        captionFrame: async () => ({
+          description: 'A notebook on a table.',
+          capturedAt: new Date(nowMs).toISOString(),
+          captionMs: 25,
+        }),
+      },
+      ownerObjectId: config.auth.ownerObjectId,
+      getSessionId: () => '42',
+      sendClient: () => {},
+      clock,
+      wallNow: () => nowMs,
+    });
+
+    vision.receive({
+      type: 'jarvis.screen.context',
+      source: 'camera',
+      capturedAt: new Date(nowMs).toISOString(),
+      frameId: 'expiring-photo-1',
+      itemId: 'photo-exp-1',
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(vision.willCapture('input_turn1')).toBe(true);
+
+    clock.runTo(clock.now() + 60_000);
+    expect(vision.willCapture('input_turn2')).toBe(false);
+    expect(await vision.capture('input_turn2', 'Unrelated question minutes later', new AbortController().signal)).toBeUndefined();
   });
 
   it('handles live camera turns, discards unused direct frames, and unblocks immediately on camera off or client failure', async () => {
@@ -447,4 +580,116 @@ describe('/voice relay iPhone vision integration', () => {
       { type: 'jarvis.screen.context.unavailable', reason: 'not_supported', itemId: '12345678' },
     ]);
   }, 15_000);
+});
+
+describe('POST /vision/watch idle gating for live camera streams', () => {
+  it('makes zero model calls and reserves nothing while no watch instruction or continuous description is active', async () => {
+    const nowMs = Date.parse('2026-12-10T10:00:00.000Z');
+    let modelCalls = 0;
+    let reserveCalls = 0;
+    let recordCalls = 0;
+    const model: ScreenVisionModel = {
+      describe: async () => {
+        modelCalls += 1;
+        return {
+          description: JSON.stringify({ summary: 'Front door clear.', noteworthy: false, speak: null }),
+          inputTokens: 90,
+          outputTokens: 20,
+          costDkk: 0.05,
+        };
+      },
+    };
+    const usage: VisionWatchUsageStore = {
+      reserveWatchFrame: async () => {
+        reserveCalls += 1;
+        return { outcome: 'reserved' };
+      },
+      recordTokens: async () => {
+        recordCalls += 1;
+      },
+      readWatchBudget: async () => 0.05,
+    };
+    const conversations: Pick<ConversationStore, 'getSession'> = {
+      getSession: async (id) => {
+        if (id === '42') return { id: '42', startedAt: new Date(nowMs).toISOString(), endedAt: null };
+        if (id === '99') return { id: '99', startedAt: new Date(nowMs).toISOString(), endedAt: new Date(nowMs).toISOString() };
+        return null;
+      },
+    };
+    const service = new VisionWatchService(model, usage, conversations, () => nowMs);
+    const app = await buildApp(config, createLogger({ ...config, logLevel: 'silent' } as typeof config), {
+      auth: async () => ({
+        objectId: config.auth.ownerObjectId,
+        tenantId: config.auth.tenantId,
+        displayName: 'Dan',
+      }),
+      settingsStore: {
+        read: async () => ({}),
+        write: async () => ({}),
+      },
+      modules: [createVisionWatchModule(service)],
+    });
+    cleanups.push(async () => app.close());
+
+    const frame = (await makeTinyJpeg()).toString('base64');
+    const feedId = '11111111-1111-4111-8111-111111111111';
+    const authHeader = { authorization: 'Bearer aaaa.bbbb.cccc' };
+
+    // Repeated live camera frames from the iPhone app with no active watch: 200 accepted, 0 model calls, 0 reservations.
+    for (let i = 0; i < 3; i += 1) {
+      const response = await app.inject({
+        method: 'POST',
+        url: '/vision/watch',
+        headers: authHeader,
+        payload: { sessionId: '42', source: 'camera', frame, feedId },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        summary: '',
+        speak: null,
+        budget: { usedUsd: 0, limitUsd: expect.any(Number) },
+      });
+    }
+    expect(modelCalls).toBe(0);
+    expect(reserveCalls).toBe(0);
+    expect(recordCalls).toBe(0);
+    expect(service.feedStatus('42', 'camera')).toBe('receiving');
+
+    // Activating watch_for turns on reservations and model calls on the next frame.
+    await service.setInstruction('42', 'camera', 'a parcel at the front door');
+    const activeResponse = await app.inject({
+      method: 'POST',
+      url: '/vision/watch',
+      headers: authHeader,
+      payload: { sessionId: '42', source: 'camera', frame, feedId },
+    });
+    expect(activeResponse.statusCode).toBe(200);
+    expect(modelCalls).toBe(1);
+    expect(reserveCalls).toBe(1);
+    expect(recordCalls).toBe(1);
+
+    // Clearing watch_for returns to zero model calls and zero reservations.
+    await service.setInstruction('42', 'camera', null);
+    const idleAgain = await app.inject({
+      method: 'POST',
+      url: '/vision/watch',
+      headers: authHeader,
+      payload: { sessionId: '42', source: 'camera', frame, feedId },
+    });
+    expect(idleAgain.statusCode).toBe(200);
+    expect(modelCalls).toBe(1);
+    expect(reserveCalls).toBe(1);
+    expect(recordCalls).toBe(1);
+
+    // Ended sessions still return 404 so the iPhone LiveFrameStreamer stops cleanly.
+    const ended = await app.inject({
+      method: 'POST',
+      url: '/vision/watch',
+      headers: authHeader,
+      payload: { sessionId: '99', source: 'camera', frame, feedId },
+    });
+    expect(ended.statusCode).toBe(404);
+    expect(modelCalls).toBe(1);
+    expect(reserveCalls).toBe(1);
+  });
 });

@@ -3,6 +3,7 @@ import type { FrameStore } from '../vision/frame-store.js';
 import { ScreenVisionError, type ScreenVisionService } from '../vision/screen.js';
 
 const MAX_CAPTURED_AT_SKEW_MS = 60_000;
+const PENDING_PHOTO_TTL_MS = 60_000;
 const MAX_DESCRIPTION_CHARACTERS = 12_000;
 const MAX_QUESTION_CHARACTERS = 500;
 const CAPTURE_TIMEOUT_MS = 14_000;
@@ -90,6 +91,7 @@ export function createVoiceFrameCaptioner(dependencies: {
 }
 
 export interface IphoneVoiceVisionClock {
+  readonly now: () => number;
   readonly setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
   readonly clearTimeout: (timer: ReturnType<typeof setTimeout> | undefined) => void;
 }
@@ -124,6 +126,8 @@ interface ParsedScreenContext {
 
 interface PendingPhoto {
   readonly source: VisualContext['source'];
+  readonly expiresAtClock: number;
+  readonly expiresAtWall: number;
   readonly controller?: AbortController;
   readonly promise: Promise<VisualContext | undefined>;
 }
@@ -227,17 +231,18 @@ export class IphoneVoiceVision {
 
   willCapture(turnId: string): boolean {
     return !this.closed && Boolean(
-      this.pendingPhoto || this.cameraOn || this.turnFrames.has(turnId) || this.unavailableTurns.has(turnId),
+      this.getActivePendingPhoto() || this.cameraOn || this.turnFrames.has(turnId) || this.unavailableTurns.has(turnId),
     );
   }
 
   async capture(turnId: string, turnText: string, signal: AbortSignal): Promise<IphoneVisualCapture | undefined> {
     if (this.closed || signal.aborted) return undefined;
 
-    if (this.pendingPhoto) {
+    const photo = this.getActivePendingPhoto();
+    if (photo) {
       this.discardTurnFrame(turnId);
       this.unavailableTurns.delete(turnId);
-      return this.capturePendingPhoto(this.pendingPhoto, signal);
+      return this.capturePendingPhoto(photo, signal);
     }
 
     if (this.unavailableTurns.delete(turnId)) {
@@ -316,15 +321,37 @@ export class IphoneVoiceVision {
     };
   }
 
+  private isPendingPhotoExpired(photo: PendingPhoto): boolean {
+    return this.options.clock.now() >= photo.expiresAtClock || this.wallNow() >= photo.expiresAtWall;
+  }
+
+  private getActivePendingPhoto(): PendingPhoto | undefined {
+    const photo = this.pendingPhoto;
+    if (!photo) return undefined;
+    if (this.isPendingPhotoExpired(photo)) {
+      photo.controller?.abort();
+      this.pendingPhoto = undefined;
+      return undefined;
+    }
+    return photo;
+  }
+
   private acceptStandaloneContext(frame: ParsedScreenContext, sessionId: string): void {
     this.pendingPhoto?.controller?.abort();
+    const expiresAtClock = this.options.clock.now() + PENDING_PHOTO_TTL_MS;
+    const expiresAtWall = this.wallNow() + PENDING_PHOTO_TTL_MS;
     if (!frame.frameId) {
       const ready: VisualContext = {
         source: frame.source,
         description: frame.description!,
         capturedAt: frame.capturedAt,
       };
-      this.pendingPhoto = { source: frame.source, promise: Promise.resolve(ready) };
+      this.pendingPhoto = {
+        source: frame.source,
+        expiresAtClock,
+        expiresAtWall,
+        promise: Promise.resolve(ready),
+      };
       this.sendAccepted(frame.itemId);
       this.options.log?.('info', { path: 'caption', channel: 'voice', reason: 'image_accepted' });
       return;
@@ -333,9 +360,13 @@ export class IphoneVoiceVision {
     const controller = new AbortController();
     const pending: PendingPhoto = {
       source: frame.source,
+      expiresAtClock,
+      expiresAtWall,
       controller,
       promise: this.captionParsedFrame(frame, sessionId, frame.question, controller.signal).then(context => {
-        if (!context && this.pendingPhoto === pending) this.pendingPhoto = undefined;
+        if ((!context || this.isPendingPhotoExpired(pending)) && this.pendingPhoto === pending) {
+          this.pendingPhoto = undefined;
+        }
         return context;
       }),
     };
@@ -345,6 +376,13 @@ export class IphoneVoiceVision {
   private async capturePendingPhoto(photo: PendingPhoto, signal: AbortSignal): Promise<IphoneVisualCapture | undefined> {
     const settled = await this.raceWithTimeoutAndAbort(photo.promise, signal);
     if (settled.kind === 'aborted') return undefined;
+    if (this.pendingPhoto !== photo || this.isPendingPhotoExpired(photo)) {
+      if (this.pendingPhoto === photo) {
+        photo.controller?.abort();
+        this.pendingPhoto = undefined;
+      }
+      return undefined;
+    }
     const commit = () => {
       if (this.pendingPhoto === photo) this.pendingPhoto = undefined;
     };
