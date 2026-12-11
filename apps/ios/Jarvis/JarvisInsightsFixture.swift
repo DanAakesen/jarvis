@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import JarvisCore
 
@@ -6,6 +7,8 @@ import JarvisCore
 /// kept for the life of the process so a saved change shows on the page afterwards.
 /// `--ui-test-insights=error|offline|empty` makes every read fail, fail offline or come back empty;
 /// `--ui-test-insights-save-fails-once` makes the first settings save fail so the retry can be exercised.
+/// `--ui-test-device-data` answers as the server does for a signed-in owner (#2435): an ETag on every read and 304
+/// when the app already holds that body, a Usage report at the server's 1,000-entry cap and a long Proactive log.
 actor JarvisInsightsFixtureTransport: HTTPTransport {
     enum Mode: String {
         case normal
@@ -42,6 +45,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     private var feedbackByID: [String: String] = [:]
     private var itemStates: [String: String] = [:]
     private var extraRuns: [[String: Any]] = []
+    private let deviceData: Bool
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
         let raw = arguments.first { $0.hasPrefix("--ui-test-insights=") }?
@@ -50,9 +54,23 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         failStatusOnly = arguments.contains("--ui-test-insights-status-only-fails")
         failUsageRefreshOnce = arguments.contains("--ui-test-insights-usage-refresh-fails-once")
         failNextSave = arguments.contains("--ui-test-insights-save-fails-once")
+        deviceData = arguments.contains("--ui-test-device-data")
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        let response = try await respond(request)
+        guard deviceData, request.method == .get, response.statusCode == 200 else { return response }
+        // Stable across launches, as the server's is, so the on-device cache revalidates after a relaunch too.
+        let etag = "\"" + SHA256.hash(data: response.body).prefix(12).map { String(format: "%02x", $0) }.joined() + "\""
+        if request.headers.first(where: { $0.key.caseInsensitiveCompare("If-None-Match") == .orderedSame })?.value == etag {
+            return HTTPResponse(statusCode: 304, headers: ["ETag": etag])
+        }
+        var headers = response.headers
+        headers["ETag"] = etag
+        return HTTPResponse(statusCode: 200, headers: headers, body: response.body)
+    }
+
+    private func respond(_ request: HTTPRequest) async throws -> HTTPResponse {
         if mode == .loading { try await Task.sleep(for: .seconds(60)) }
         if mode == .offline { throw HTTPTransportFailure.network }
         if mode == .error { return Self.response(500, ["error": "internal_error"]) }
@@ -207,8 +225,25 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                     ])
                     recordCost(dkk: 1.2, usd: 0.17, estimated: false)
                 }
+                // A signed-in owner's month: many model calls a day across tasks and models.
+                for call in 0..<(deviceData ? 40 : 0) {
+                    let model = ["gpt-5", "gpt-5-mini", "claude-sonnet", "o4-mini"][call % 4]
+                    entries.append([
+                        "taskId": "task-\(call % 9)", "taskTitle": "Synthetic task \(call % 9)",
+                        "projectId": project.0, "projectName": project.1,
+                        "agent": call % 3 == 0 ? "codex" : "jarvis", "source": call % 3 == 0 ? "sandbox" : "jarvis_model",
+                        "metric": call % 2 == 0 ? "input_tokens" : "output_tokens",
+                        "quantity": Double(1_000 + call * 37), "costUsd": 0.01, "costDkk": 0.07,
+                        "role": "chat", "model": model,
+                        "at": Self.iso(dayDate.addingTimeInterval(-Double(call) * 60)), "estimated": call % 5 == 0,
+                    ])
+                    recordCost(dkk: 0.07, usd: 0.01, estimated: call % 5 == 0)
+                }
             }
         }
+        // The server sends at most 1,000 entries and says how many there were.
+        let recorded = entries.count
+        if deviceData, entries.count > 1_000 { entries = Array(entries.prefix(1_000)) }
         let healthCostTotals: [[String: Any]] = dailyTotals.keys.sorted().map { key in
             let v = dailyTotals[key]!
             return [
@@ -235,8 +270,8 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "to": Self.iso(end),
             "codexToolCallsToday": mode == .empty ? [] : [["tool": "web_research", "count": "3"]],
             "entries": entries,
-            "totalEntries": String(entries.count),
-            "truncated": false,
+            "totalEntries": String(recorded),
+            "truncated": recorded > entries.count,
             "toolCalls": mode == .empty ? [] : [["tool": "web_research", "count": "5", "costStatus": "unverified"], ["tool": "image_generation", "count": "2", "costStatus": "unverified"]],
             "healthToolUsage": [
                 "date": "2026-10-31",
@@ -333,10 +368,23 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         ]
     }
 
+    /// An older finding of a long Proactive log (`--ui-test-device-data`), one every six hours going back.
+    private func olderItem(_ index: Int) -> [String: Any] {
+        [
+            "id": String(format: "6f1c0d5a-0b0e-4d6b-9d0e-%012d", 1_000 + index), "kind": "finding",
+            "title": "Synthetic finding \(index)", "body": "An older synthetic finding.",
+            "category": ["todo", "deadline", "weather", "travel"][index % 4], "urgency": "fyi",
+            "dueAt": NSNull(), "evidence": [], "state": index % 3 == 0 ? "dismissed" : "seen",
+            "snoozedUntil": NSNull(), "fewerLikeThis": false, "feedback": NSNull(), "runId": NSNull(),
+            "todoAdded": false, "language": "en", "createdAt": Self.ago(hours: Double(index) * 6 + 30),
+        ]
+    }
+
     private func items(state: String) -> [[String: Any]] {
         if mode == .empty { return [] }
         let open = Set(["new", "seen"])
-        return (0..<Self.itemIDs.count).map(item).filter {
+        let older = deviceData ? (0..<300).map(olderItem) : []
+        return ((0..<Self.itemIDs.count).map(item) + older).filter {
             let isOpen = open.contains($0["state"] as? String ?? "")
             return state == "all" || (state == "earlier" ? !isOpen : isOpen)
         }

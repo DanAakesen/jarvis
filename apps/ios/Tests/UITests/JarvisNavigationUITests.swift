@@ -47,21 +47,38 @@ final class JarvisNavigationUITests: XCTestCase {
         launch(["--ui-test-navigation", "--ui-test-today"])
         tapNavigation("chat", opens: .chat)
         tapNavigation("today", opens: .today)
-        for page in Self.morePages {
-            openMore()
-            let row = element("navigation.\(page.rawValue)")
-            guard row.waitForExistence(timeout: 3) else {
-                attachTree("open-\(page.rawValue)-no-row")
-                XCTFail("[open-\(page.rawValue)] the More wheel has no \(page.rawValue) row")
-                tapIcon("more")
-                continue
-            }
-            point(row.frame.minX + 60, row.frame.midY).tap()
-            expectPageOpened(page)
-        }
+        for page in Self.morePages { openFromMore(page) }
         openMore()
         openSettings("every-destination")
         XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
+    }
+
+    /// As on the owner's phone (#2435): the server's ETags and 304s, a Usage report at the 1,000-entry cap, a long
+    /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, open again from the
+    /// cache, and open once more after the app is started again with that cache.
+    func testPagesOpenFromTheDeviceCache() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-device-data", "--ui-test-large-notes"])
+        for round in ["first", "cached"] {
+            for page in [Page.usage, .proactive, .notes] {
+                openFromMore(page, step: "\(round)-")
+                openFromMore(page, step: "\(round)-again-")
+            }
+            app.terminate()
+            launch(app.launchArguments)
+        }
+    }
+
+    /// Opens a page from its row in the More wheel and expects it on screen with the app still running.
+    private func openFromMore(_ page: Page, step prefix: String = "") {
+        openMore()
+        let row = element("navigation.\(page.rawValue)")
+        guard row.waitForExistence(timeout: 3) else {
+            attachTree("open-\(prefix)\(page.rawValue)-no-row")
+            XCTFail("[open-\(prefix)\(page.rawValue)] the More wheel has no \(page.rawValue) row")
+            return tapIcon("more")
+        }
+        point(row.frame.minX + 60, row.frame.midY).tap()
+        expectPageOpened(page, name: "open-\(prefix)\(page.rawValue)")
     }
 
     /// The More pages in the wheel's order, and the element each one shows once its own content is on screen.
@@ -83,8 +100,7 @@ final class JarvisNavigationUITests: XCTestCase {
         return app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", id)).firstMatch
     }
 
-    private func expectPageOpened(_ page: Page) {
-        let name = "open-\(page.rawValue)"
+    private func expectPageOpened(_ page: Page, name: String) {
         let opened = screen(page).waitForExistence(timeout: 10) && pageContent(page).waitForExistence(timeout: 10)
         // A page that loads after it appears can still crash: give it two seconds.
         _ = waitUntil(timeout: 2) { self.app.state != .runningForeground }
@@ -96,7 +112,7 @@ final class JarvisNavigationUITests: XCTestCase {
             snapshot(name)
         } else {
             // A crash: start again on Home so the remaining pages are still opened in this run.
-            launch(["--ui-test-navigation", "--ui-test-today"])
+            launch(app.launchArguments)
         }
     }
 
