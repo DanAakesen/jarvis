@@ -119,7 +119,7 @@ export function parseTodosWithContext(content: string, path: string): ParsedVaul
       .replace(/\[reminder::\s*at_due_time\]/giu, ' ')
       .replace(/🕒\s*\d{2}:\d{2}/gu, ' ')
       .replace(/[⏳🛫➕✅❌]\s*\d{4}-\d{2}-\d{2}/gu, ' ')
-      .replace(/🔁\s*[^📅⏳🛫➕✅❌🔁🏁⏫🔼🔽⏬🔺🆔⛔🕒[]*/gu, ' ')
+      .replace(/🔁\s*[^📅⏳🛫➕✅❌🔁🏁⏫🔼🔽⏬🔺🆔⛔🕒[#^]*/gu, ' ')
       .replace(/[🆔⛔]\s*[a-z\d-]+(?:\s*,\s*[a-z\d-]+)*/giu, ' ')
       .replace(/🏁\s*(?:delete|keep)\b/giu, ' ')
       .replace(priorityMarkersPattern, ' ')
