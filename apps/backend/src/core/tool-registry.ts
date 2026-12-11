@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isBrainOnlyTool, isInteractiveOnlyTool } from '../pi/brain/policy.js';
 import { gmailAccessGuard } from './gmail-access-policy.js';
-import { writingTools } from './tool-effects.js';
+import { readOnlyTools, writingTools } from './tool-effects.js';
 import type { ToolReceipt } from './tool-receipt.js';
 
 // Kept as HTTP compatibility endpoints for older clients, but no longer
@@ -83,6 +83,12 @@ export function effectOf(tool: Pick<JarvisTool, 'execution'>, input: unknown): T
   const key = typeof named === 'boolean' ? String(named) : named;
   return typeof key === 'string' && Object.hasOwn(operation.effects, key)
     ? operation.effects[key]! : operation.effects['*'] ?? 'unclassified';
+}
+
+/** Like `effectOf`, but also resolves tools listed in `readOnlyTools` (which carry no `execution` metadata) to `'read'`. */
+export function declaredEffectOf(tool: Pick<JarvisTool, 'name' | 'execution'>, input: unknown): ToolEffect {
+  const effect = effectOf(tool, input);
+  return effect === 'unclassified' && tool.execution === undefined && readOnlyTools.has(tool.name) ? 'read' : effect;
 }
 
 /**

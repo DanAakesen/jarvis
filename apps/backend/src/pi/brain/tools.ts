@@ -547,7 +547,7 @@ export function createBrainTools(options: {
             ? await area.replace(path, `# ${name}\n\n${input.text.trim()}`, signal, `PI: note ${name}`)
             : await area.append(path, name, `_${stamp} UTC_\n\n${input.text.trim()}`, signal, `PI: note ${name}`);
           grant.brain!.wrote.push(path);
-          return { path, created: outcome.created };
+          return { path, created: outcome.created, changed: true };
         } catch (error) { return translate(error); }
       },
     });

@@ -1127,11 +1127,19 @@ export function createGoogleModule(
                 signal,
                 body,
               });
+              const eventId = typeof created.id === 'string' && created.id.trim().length > 0 ? created.id : undefined;
+              if (!eventId) {
+                return {
+                  status: 'unverified',
+                  detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.',
+                  ...(shouldMirror ? { workCalendarMirrored: true } : {}),
+                };
+              }
               // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
               return {
                 status: 'completed',
                 detail: 'The event was created in Google Calendar.',
-                ...(typeof created.id === 'string' ? { eventId: created.id } : {}),
+                eventId,
                 ...(shouldMirror ? { workCalendarMirrored: true } : {}),
               };
             } catch (error) { googleFailure(error); }
@@ -1383,9 +1391,14 @@ export function createGoogleModule(
                   }
                   : event.body;
                 const sendUpdates = shouldMirror ? 'all' : isPiWake(request) ? 'none' : undefined;
-                await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
+                const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                   method: 'POST', signal, body: writeBody,
                 });
+                if (typeof created.id !== 'string' || !created.id.trim()) {
+                  item.status = 'unverified';
+                  item.detail = 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.';
+                  break;
+                }
                 if (shouldMirror) mirroredCount += 1;
                 item.status = 'completed';
                 item.detail = 'The event was created in Google Calendar.';
