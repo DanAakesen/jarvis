@@ -12,11 +12,11 @@ permissions:
 jobs:
   app:
     name: iPhone app builds
-    # The full iPhone app with every target it embeds must build before merge, and the bottom navigation must answer
-    # real taps in the Simulator (JarvisUITests, #2395).
+    # The full iPhone app with every target it embeds must build before merge. A pull request that changes the
+    # navigation shell also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 40
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -30,65 +30,46 @@ jobs:
           echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $RUNNER_TEMP/xcodegen.zip" | shasum --check
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Decide whether the navigation tap test runs
+        id: navigation
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Only pull requests that change the root shell, the bottom navigation and More sheet, the gate, the
+          # navigation model, or the test itself pay for the Simulator run. TestFlight runs it before every upload.
+          RUN=false
+          if [[ -n "$BASE" ]] && git fetch --no-tags --depth=1 origin "$BASE"             && git diff --name-only "$BASE" HEAD | grep -qE '^(apps/ios/Jarvis/(ContentView|JarvisAppShell|JarvisGateRootView|JarvisApp)\.swift|apps/ios/Shared/JarvisNavigationModel\.swift|apps/ios/Tests/UITests/|apps/ios/project\.yml|\.github/scripts/ios_navigation_tap_test\.sh|\.github/workflows/ios-ci\.yml)'; then
+            RUN=true
+          fi
+          echo "Navigation tap test: $RUN"
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
       - name: Build the iPhone app for the simulator
         working-directory: apps/ios
+        env:
+          ACTION: ${{ steps.navigation.outputs.run == 'true' && 'build-for-testing' || 'build' }}
         run: |
           set -o pipefail
           xcodegen generate
-          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build-for-testing | tee "$RUNNER_TEMP/phone-build.log"
-      - name: Tap the bottom navigation in the simulator
-        working-directory: apps/ios
-        timeout-minutes: 25
-        run: |
-          SIM_ID="$(xcrun simctl list devices available --json \
-            | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$SIM_ID" ]]; then echo "::error::No iPhone Pro simulator is available."; exit 1; fi
-          xcrun simctl boot "$SIM_ID" || true
-          xcrun simctl bootstatus "$SIM_ID" -b
-          # TEMPORARY (#2395): three variants of the shell, each with the app's own log.
-          STATUS=0
-          for variant in shell no-window-insets direct-no-window-insets; do
-            case "$variant" in
-              shell) extra="" ;;
-              no-window-insets) extra="--diag-no-window-insets" ;;
-              direct-no-window-insets) extra="--diag-direct --diag-no-window-insets" ;;
-            esac
-            echo "=== VARIANT $variant ===" | tee -a "$RUNNER_TEMP/navigation-test.log"
-            xcrun simctl spawn "$SIM_ID" log stream --style compact \
-              --predicate 'process == "Jarvis" AND eventMessage CONTAINS "NAVDIAG"' \
-              > "$RUNNER_TEMP/navigation-app-$variant.log" 2>&1 &
-            VLOG=$!
-            TEST_RUNNER_NAV_EXTRA_ARGS="$extra" xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" \
-              -derivedDataPath "$RUNNER_TEMP/PhoneBuild" -resultBundlePath "$RUNNER_TEMP/navigation-$variant.xcresult" \
-              -only-testing:JarvisUITests/JarvisNavigationUITests/testBottomNavigation \
-              CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/navigation-test-$variant.log" 2>&1 || STATUS=1
-            grep -E "DIAGPROBE|error:|Test Case|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/navigation-test-$variant.log" | tee -a "$RUNNER_TEMP/navigation-test.log"
-            DATA="$(xcrun simctl get_app_container "$SIM_ID" com.danaakesen.jarvis data 2>/dev/null || true)"
-            if [[ -n "$DATA" && -f "$DATA/tmp/jarvis-stderr.log" ]]; then cp "$DATA/tmp/jarvis-stderr.log" "$RUNNER_TEMP/navigation-app-stderr-$variant.log"; fi
-            echo "VARIANT $variant cycles: $(grep -c 'AttributeGraph: cycle detected' "$RUNNER_TEMP/navigation-app-stderr-$variant.log" 2>/dev/null || echo none)" | tee -a "$RUNNER_TEMP/navigation-test.log"
-            kill "$VLOG" 2>/dev/null || true
-          done
-          exit $STATUS
-      - name: Export the navigation test pictures
-        if: ${{ !cancelled() }}
-        run: |
-          for result in "$RUNNER_TEMP"/navigation-*.xcresult; do
-            [[ -d "$result" ]] || continue
-            name="$(basename "$result" .xcresult)"
-            mkdir -p "$RUNNER_TEMP/navigation-pictures/$name"
-            xcrun xcresulttool export attachments --path "$result" \
-              --output-path "$RUNNER_TEMP/navigation-pictures/$name" || echo "::warning::Could not export the $name pictures."
-          done
-      - name: Upload build log and navigation test results
-        if: ${{ !cancelled() }}
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO "$ACTION" | tee "$RUNNER_TEMP/phone-build.log"
+      - name: Tap the bottom navigation in the Simulator
+        if: steps.navigation.outputs.run == 'true'
+        timeout-minutes: 15
+        run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/PhoneBuild" "$RUNNER_TEMP/navigation" --built
+      - name: Upload build log
+        if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: iphone-app-build-log
+          path: ${{ runner.temp }}/phone-build.log
+          retention-days: 7
+      - name: Upload navigation tap test results
+        if: ${{ !cancelled() && steps.navigation.outputs.run == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: iphone-navigation-tap-test
           path: |
-            ${{ runner.temp }}/phone-build.log
-            ${{ runner.temp }}/navigation-test*.log
-            ${{ runner.temp }}/navigation-app*.log
-            ${{ runner.temp }}/navigation-pictures
+            ${{ runner.temp }}/navigation/navigation-test.log
+            ${{ runner.temp }}/navigation/navigation-pictures
           retention-days: 7
 
   linux:

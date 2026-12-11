@@ -5,8 +5,6 @@ import SwiftUI
 struct JarvisApp: App {
     @UIApplicationDelegateAdaptor(JarvisAppDelegate.self) private var appDelegate
 
-    init() { JarvisNavDiag.captureStderr() }
-
     var body: some Scene {
         WindowGroup {
             #if DEBUG

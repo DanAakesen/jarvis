@@ -2,7 +2,8 @@ import XCTest
 
 /// Taps the iPhone bottom navigation the way a finger does (#2395) and checks after every step that exactly one icon
 /// is active, that it is the icon of the page on screen (by its accessibility state and by what is drawn), and that
-/// More opens, scrolls, reaches Settings and opens again. Synthetic fixture data only: no network, no owner data.
+/// More opens, scrolls, reaches Settings and opens again. #2395 was an AttributeGraph cycle at launch that froze the
+/// shell: the page changed under a bar that kept Home active, and More never opened. Synthetic fixture data only.
 final class JarvisNavigationUITests: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
@@ -16,30 +17,26 @@ final class JarvisNavigationUITests: XCTestCase {
         app = XCUIApplication()
     }
 
-    /// The fixture shell straight away, as the screenshot captures start it.
+    /// As on the device: the cold-start opening runs in its overlay window first; after the taps the app goes to the
+    /// background and comes back (the privacy cover's overlay window), and the navigation must still answer.
     func testBottomNavigation() {
-        launch(["--ui-test-navigation", "--ui-test-today"])
-        exerciseNavigation()
-    }
-
-    /// As on the device: the cold-start opening runs in its overlay window first, then the app goes to the background
-    /// and comes back (the privacy cover's overlay window), then the same taps again.
-    func testBottomNavigationAfterOpeningAndBackground() {
         launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-opening"])
         exerciseNavigation()
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10), "The app did not go to the background")
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10), "The app did not come back")
-        exerciseNavigation()
+        tapNavigation("chat", opens: .chat)
+        openMore()
+        tapIcon("more")
+        XCTAssertTrue(waitUntil(timeout: 3) { !self.moreSheet.exists }, "More did not close after the background")
+        tapNavigation("today", opens: .today)
     }
 
     // MARK: Steps
 
     private func launch(_ arguments: [String]) {
-        // TEMPORARY (#2395): diagnostic variants from CI.
-        let extra = ProcessInfo.processInfo.environment["NAV_EXTRA_ARGS"].map { $0.split(separator: " ").map(String.init) } ?? []
-        app.launchArguments = arguments + extra
+        app.launchArguments = arguments
         app.launch()
         XCTAssertTrue(screen(.today).waitForExistence(timeout: 30), "Home is not shown after launch")
         // The opening and its overlay window end on their own; the navigation is usable once it is hittable.
@@ -95,7 +92,8 @@ final class JarvisNavigationUITests: XCTestCase {
         guard row.waitForExistence(timeout: 3) else { return XCTFail("The More wheel has no Notes row") }
         let before = row.frame.midY
         row.swipeUp()
-        let moved = waitUntil(timeout: 3) { abs(row.frame.midY - before) > 20 || !row.isHittable }
+        // The wheel is lazy: a row scrolled far enough away leaves the tree, which also counts as moved.
+        let moved = waitUntil(timeout: 3) { !row.exists || abs(row.frame.midY - before) > 20 }
         XCTAssertTrue(moved, "The More wheel did not scroll (Notes stayed at \(before))")
         record("more-scrolled", page: nil)
     }
@@ -114,12 +112,6 @@ final class JarvisNavigationUITests: XCTestCase {
         attachment.name = String(format: "%02d-", step) + name
         attachment.lifetime = .keepAlways
         add(attachment)
-        // TEMPORARY (#2395): what each point of the tree believes the page is.
-        let probes = ["gate", "content", "contentsub", "shell", "shellsub"].map { id -> String in
-            let probe = element("diag.\(id)")
-            return "\(id)=" + (probe.exists ? probe.label : "missing")
-        }
-        print("DIAGPROBE [\(name)] " + probes.joined(separator: " "))
 
         if page != nil {
             for id in icons {

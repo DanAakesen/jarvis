@@ -765,7 +765,6 @@ struct JarvisGateRootView: View {
             .accessibilityElement(children: .contain)
             .accessibilityHidden(model.shouldCoverContent)
         }
-        .overlay(alignment: .topLeading) { JarvisNavDiagProbe(id: "gate").padding(.top, 100) }
         .environmentObject(navigation)
         // An in-app notice sits above the navigation, in the thumb's reach, and never over the gate.
         .overlay(alignment: .bottom) {

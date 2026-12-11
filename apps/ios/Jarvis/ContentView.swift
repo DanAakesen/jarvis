@@ -1,7 +1,6 @@
 import JarvisCore
 import SwiftUI
 import UIKit
-import os
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -19,6 +18,9 @@ struct ContentView: View {
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
     @State private var shell = JarvisShellModel()
+    /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
+    /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
+    @State private var windowInsets: EdgeInsets?
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private let chatClient: JarvisClient?
     private let startupError: String?
@@ -170,57 +172,14 @@ struct ContentView: View {
         ))
     }
 
-    @State private var diagID = String(UUID().uuidString.prefix(4))
-
-    @ViewBuilder
-    private var diagShell: some View {
-        if ProcessInfo.processInfo.arguments.contains("--diag-no-geometry") {
-            let _ = JarvisNavDiag.log("[\(diagID)] no-geometry shell current=\(navigation.currentDestination)")
-            JarvisShellObservers(
-                navigation: navigation, voiceModel: voiceModel,
-                workspaceRuntime: workspaceRuntime, keyboard: keyboard
-            ) {
-                sidebarShell(
-                    size: UIScreen.main.bounds.size,
-                    safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: EdgeInsets())
-                )
-            }
-        } else if ProcessInfo.processInfo.arguments.contains("--diag-direct") {
-            GeometryReader { geometry in
-                let _ = JarvisNavDiag.log("[\(diagID)] direct GeometryReader closure current=\(navigation.currentDestination) size=\(geometry.size)")
-                sidebarShell(
-                    size: geometry.size,
-                    safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
-                )
-            }
-        } else {
-            GeometryReader { geometry in
-                let _ = JarvisNavDiag.log("[\(diagID)] GeometryReader closure current=\(navigation.currentDestination) size=\(geometry.size)")
-                JarvisShellObservers(
-                    navigation: navigation, voiceModel: voiceModel,
-                    workspaceRuntime: workspaceRuntime, keyboard: keyboard
-                ) {
-                    sidebarShell(
-                        size: geometry.size,
-                        safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
-                    )
-                }
-            }
-        }
-    }
-
     var body: some View {
-        let _ = JarvisNavDiag.log("[\(diagID)] ContentView.body current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
-        diagShell
-        .overlay(alignment: .topLeading) {
-            VStack(spacing: 0) {
-                JarvisNavDiagLabel(id: "content", text: "\(navigation.currentDestination.rawValue)/\(navigation.isSidebarOpen)")
-                JarvisNavDiagProbe(id: "contentsub")
-            }
-            .padding(.top, 80)
+        GeometryReader { geometry in
+            sidebarShell(
+                size: geometry.size,
+                safeAreaInsets: Self.resolvedSafeAreaInsets(geometry.safeAreaInsets, window: windowInsets)
+            )
         }
-        .onAppear { JarvisNavDiag.log("[\(diagID)] ContentView appeared") }
-        .onDisappear { JarvisNavDiag.log("[\(diagID)] ContentView disappeared") }
+        .background { JarvisWindowInsetsReader { windowInsets = $0 } }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .preferredColorScheme(themeColorScheme)
@@ -290,17 +249,9 @@ struct ContentView: View {
         safeAreaInsets: EdgeInsets
     ) -> some View {
             // The bottom navigation is hidden during Voice and while the keyboard is up; pages inset by its height.
-            let _ = JarvisNavDiag.log("[\(diagID)] sidebarShell current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
             let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {
-                VStack(spacing: 0) {
-                    JarvisNavDiagLabel(id: "shell", text: "\(navigation.currentDestination.rawValue)/\(navigation.isSidebarOpen)")
-                    JarvisNavDiagProbe(id: "shellsub")
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.top, 90)
-                .zIndex(100)
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
                 // to appear because a path push was dropped.
@@ -443,7 +394,6 @@ struct ContentView: View {
                         bottomInset: safeAreaInsets.bottom,
                         onNavigate: { destination in navigate(to: destination) },
                         onMore: {
-                            JarvisNavDiag.log("onMore tapped more=\(navigation.isSidebarOpen) object=\(ObjectIdentifier(navigation))")
                             shell.dismissSearch()
                             if navigation.isSidebarOpen { navigation.closeSidebar() } else { navigation.openSidebar() }
                         }
@@ -649,25 +599,15 @@ struct ContentView: View {
         }
     }
 
-    static var keyWindow: UIWindow? {
-        UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-    }
-
-    static func resolvedSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
-        JarvisNavDiag.log("resolvedSafeAreaInsets fallback=\(fallback)")
-        if ProcessInfo.processInfo.arguments.contains("--diag-no-window-insets") { return fallback }
-        guard let window = keyWindow else {
-            return fallback
-        }
-        let insets = window.safeAreaInsets
+    /// The shell ignores the container safe area, so its own geometry reports none; the window's insets come from
+    /// `JarvisWindowInsetsReader` once UIKit has laid it out.
+    static func resolvedSafeAreaInsets(_ geometry: EdgeInsets, window: EdgeInsets?) -> EdgeInsets {
+        guard let window else { return geometry }
         return EdgeInsets(
-            top: max(fallback.top, insets.top),
-            leading: max(fallback.leading, insets.left),
-            bottom: max(fallback.bottom, insets.bottom),
-            trailing: max(fallback.trailing, insets.right)
+            top: max(geometry.top, window.top),
+            leading: max(geometry.leading, window.leading),
+            bottom: max(geometry.bottom, window.bottom),
+            trailing: max(geometry.trailing, window.trailing)
         )
     }
 
@@ -738,7 +678,6 @@ struct ContentView: View {
 #endif
 
     private func navigate(to destination: JarvisDestination) {
-        JarvisNavDiag.log("navigate(to: \(destination)) object=\(ObjectIdentifier(navigation))")
         navigation.navigate(to: destination)
     }
 
@@ -955,64 +894,53 @@ private struct JarvisPlaceholderView: View {
     }
 }
 
-/// Re-evaluates the shell whenever a model it reads changes. The shell is built inside ContentView's GeometryReader
-/// closure, which captures the same model objects on every pass, so SwiftUI can skip it when a model publishes: the
-/// bottom navigation then kept a stale active icon and More never opened. Observing here subscribes the shell itself.
-private struct JarvisShellObservers<Content: View>: View {
-    @ObservedObject var navigation: JarvisNavigationModel
-    @ObservedObject var voiceModel: VoiceScreenModel
-    @ObservedObject var workspaceRuntime: WorkspaceRuntime
-    @ObservedObject var keyboard: JarvisKeyboardObserver
-    @ViewBuilder let content: () -> Content
+/// Reports the window's safe area from UIKit after layout, outside any SwiftUI view update. Reading
+/// `UIWindow.safeAreaInsets` while a body is evaluated can lay the window out on the spot, which re-enters SwiftUI's
+/// update: AttributeGraph then breaks the cycle and the shell stops re-evaluating, so the bottom navigation kept its
+/// first active icon and More never opened (#2395).
+private struct JarvisWindowInsetsReader: UIViewRepresentable {
+    let onChange: (EdgeInsets) -> Void
 
-    var body: some View {
-        let _ = JarvisNavDiag.log("JarvisShellObservers.body current=\(navigation.currentDestination)")
-        content()
+    func makeUIView(context: Context) -> InsetsView {
+        let view = InsetsView()
+        view.isUserInteractionEnabled = false
+        view.onChange = onChange
+        return view
+    }
+
+    func updateUIView(_ view: InsetsView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class InsetsView: UIView {
+        var onChange: ((EdgeInsets) -> Void)?
+        private var reported: UIEdgeInsets?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            report()
+        }
+
+        /// Read and delivered on the next turn of the main queue, so neither the read nor the state change lands
+        /// inside a layout pass or a view update.
+        private func report() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let insets = self.window?.safeAreaInsets, insets != self.reported else { return }
+                self.reported = insets
+                self.onChange?(EdgeInsets(top: insets.top, leading: insets.left,
+                                          bottom: insets.bottom, trailing: insets.right))
+            }
+        }
     }
 }
 
-/// TEMPORARY (#2395): which part of the shell re-renders after a navigation tap.
-enum JarvisNavDiag {
-    static let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "navdiag")
-    static func log(_ message: String) {
-        logger.notice("NAVDIAG \(message, privacy: .public)")
-    }
-
-    /// Sends the app's stderr (SwiftUI and AttributeGraph warnings) to a file CI collects.
-    static func captureStderr() {
-        guard ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") else { return }
-        freopen(NSTemporaryDirectory() + "jarvis-stderr.log", "w", stderr)
-        setvbuf(stderr, nil, _IONBF, 0)
-    }
-}
-
-/// TEMPORARY (#2395): an accessibility label the test reads, holding the page as this point of the tree sees it.
-struct JarvisNavDiagLabel: View {
-    let id: String
-    let text: String
-
-    var body: some View {
-        Color.clear
-            .frame(width: 2, height: 2) // design-guard: allow numericFrame — temporary probe
-            .accessibilityElement()
-            .accessibilityLabel(text)
-            .accessibilityIdentifier("diag.\(id)")
-            .allowsHitTesting(false)
-    }
-}
-
-/// TEMPORARY (#2395): the same label from a view that subscribes to the navigation model itself.
-struct JarvisNavDiagProbe: View {
-    let id: String
-    @EnvironmentObject private var navigation: JarvisNavigationModel
-
-    var body: some View {
-        JarvisNavDiagLabel(id: id, text: "\(navigation.currentDestination.rawValue)/\(navigation.isSidebarOpen)")
-    }
-}
-
-/// Renders the root screen for the root-owned destination. It observes the model directly: reads made inside
-/// ContentView's GeometryReader closure are not a reliable subscription, so the screen could stay on Chat.
+/// Renders the root screen for the root-owned destination, observing the model directly, and gives Today, Chat and
+/// Voice their continuity transition.
 private struct JarvisDestinationHost<Content: View>: View {
     @ObservedObject var navigation: JarvisNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1027,7 +955,6 @@ private struct JarvisDestinationHost<Content: View>: View {
 
     var body: some View {
         let current = navigation.currentDestination
-        let _ = JarvisNavDiag.log("JarvisDestinationHost.body current=\(current)")
         let carriesOver = JarvisCarryOver.applies(from: shown, to: current)
         content(current)
             .overlay(alignment: .topLeading) {
@@ -1042,8 +969,5 @@ private struct JarvisDestinationHost<Content: View>: View {
                 $0.animation = carriesOver ? JarvisCarryOver.animation(reduceMotion: reduceMotion) : nil
             }
             .onChange(of: current) { _, destination in shown = destination }
-            .onReceive(navigation.$state) { state in
-                JarvisNavDiag.log("model published current=\(state.currentDestination) more=\(state.isSidebarOpen) object=\(ObjectIdentifier(navigation))")
-            }
     }
 }
