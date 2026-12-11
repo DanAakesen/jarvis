@@ -245,7 +245,7 @@ describe('repeating tasks (#2422)', () => {
     } finally { await app.close(); }
   });
 
-  it('clamps month-end and leap-year dates to the target month length', async () => {
+  it('clamps month-end and leap-year dates and restores the original anchor day on later occurrences', async () => {
     const path = 'Tasks.md';
     const content = [
       '# Personal',
@@ -257,49 +257,80 @@ describe('repeating tasks (#2422)', () => {
     const { app, vault, list, completeRoute } = fixture(path, content, { now: copenhagenMidnight });
     try {
       const find = async (text: string) => (await list()).find((item: { text: string; done: boolean }) => item.text === text && !item.done);
-      expect((await completeRoute(await find('Pay invoice'), true)).json().nextTask.dueDate).toBe('2026-02-28');
-      const april = await completeRoute(await find('Close books'), true);
-      expect(april.json().nextTask.dueDate).toBe('2026-04-30');
-      // Completing the clamped April 30 occurrence recovers the 31st in May.
-      const may = await completeRoute(april.json().nextTask, true);
-      expect(may.json().nextTask.dueDate).toBe('2026-05-31');
-      expect((await completeRoute(await find('Leap check'), true)).json().nextTask.dueDate).toBe('2025-02-28');
-      expect(vault.files.get(path)).toContain('- [ ] Close books 🔁 every month on the 31st 📅 2026-05-31\n');
+      const feb = (await completeRoute(await find('Pay invoice'), true)).json();
+      expect(feb.nextTask.dueDate).toBe('2026-02-28');
+      const mar = (await completeRoute(feb.nextTask, true)).json();
+      expect(mar.nextTask.dueDate).toBe('2026-03-31');
+
+      const april = (await completeRoute(await find('Close books'), true)).json();
+      expect(april.nextTask.dueDate).toBe('2026-04-30');
+      const may = (await completeRoute(april.nextTask, true)).json();
+      expect(may.nextTask.dueDate).toBe('2026-05-31');
+
+      let leap = await find('Leap check');
+      const leapDates: string[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const res = (await completeRoute(leap, true)).json();
+        leapDates.push(res.nextTask.dueDate);
+        leap = res.nextTask;
+      }
+      expect(leapDates).toEqual(['2025-02-28', '2026-02-28', '2027-02-28', '2028-02-29']);
+      expect(vault.files.get(path)).toContain('- [ ] Pay invoice 🔁 every month 📅 2026-03-31\n');
     } finally { await app.close(); }
   });
 
-  it('refuses unsupported repeat patterns without changing the note on both route and Chat tool', async () => {
+  it('refuses unsupported repeat patterns and invalid dates without changing the note', async () => {
     const path = 'Tasks.md';
-    const content = '# Personal\n- [ ] Quarterly audit 🔁 every 2nd Tuesday 📅 2026-05-12\n';
+    const content = [
+      '# Personal',
+      '- [ ] Quarterly audit 🔁 every 2nd Tuesday 📅 2026-05-12',
+      '- [ ] Broken date 🔁 every month 📅 2026-02-30',
+      '',
+    ].join('\n');
     const { app, vault, list, completeRoute, completeTool } = fixture(path, content, { now: copenhagenMidnight });
     const writeSpy = vi.spyOn(vault, 'write');
     try {
-      const [task] = await list();
-      const response = await completeRoute(task, true);
+      const [unsupported, badDate] = await list();
+      const response = await completeRoute(unsupported, true);
       expect(response.statusCode).toBe(400);
       expect(response.json().error).toContain('every 2nd Tuesday');
-      await expect(completeTool(task, true)).rejects.toThrow(ToolRefusal);
-      await expect(completeTool(task, true)).rejects.toThrow(/every 2nd Tuesday/u);
+      await expect(completeTool(unsupported, true)).rejects.toThrow(ToolRefusal);
+      await expect(completeTool(unsupported, true)).rejects.toThrow(/every 2nd Tuesday/u);
+
+      const badDateResponse = await completeRoute(badDate, true);
+      expect(badDateResponse.statusCode).toBe(400);
+      expect(badDateResponse.json().error).toContain('2026-02-30');
       expect(writeSpy).not.toHaveBeenCalled();
       expect(vault.files.get(path)).toBe(content);
     } finally { await app.close(); }
   });
 
-  it('reopens a completed repeating line without duplicating or deleting the next occurrence', async () => {
+  it('does not duplicate the next line on tick, untick, tick, and preserves spacing while keeping block ids on the completed line', async () => {
     const path = 'Tasks.md';
-    const content = '# Personal\n- [ ] Water plants 🔁 every week 📅 2026-05-04\n';
+    const content = '# Personal\n- [ ] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note -->\n';
     const { app, vault, list, completeRoute } = fixture(path, content, { now: copenhagenMidnight });
     try {
       const [original] = await list();
-      const completed = (await completeRoute(original, true)).json();
-      expect(completed.nextTask).toMatchObject({ line: 2, dueDate: '2026-05-11', done: false });
-      const reopened = await completeRoute(completed, false);
-      expect(reopened.statusCode).toBe(200);
-      expect(reopened.json().nextTask).toBeUndefined();
+      const firstTick = (await completeRoute(original, true)).json();
+      expect(firstTick.nextTask).toMatchObject({ line: 2, dueDate: '2026-05-11', done: false });
       expect(vault.files.get(path)).toBe([
         '# Personal',
-        '- [ ] Water plants 🔁 every week 📅 2026-05-11',
-        '- [ ] Water plants 🔁 every week 📅 2026-05-04',
+        '- [ ] Water  plants 🔁 every week 📅 2026-05-11 <!-- note -->',
+        '- [x] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note --> ✅ 2026-05-05',
+        '',
+      ].join('\n'));
+
+      const reopened = await completeRoute(firstTick, false);
+      expect(reopened.statusCode).toBe(200);
+      expect(reopened.json().nextTask).toBeUndefined();
+
+      const secondTick = await completeRoute(reopened.json(), true);
+      expect(secondTick.statusCode).toBe(200);
+      expect(secondTick.json().nextTask).toBeUndefined();
+      expect(vault.files.get(path)).toBe([
+        '# Personal',
+        '- [ ] Water  plants 🔁 every week 📅 2026-05-11 <!-- note -->',
+        '- [x] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note --> ✅ 2026-05-05',
         '',
       ].join('\n'));
     } finally { await app.close(); }

@@ -60,30 +60,79 @@ function localWallClock(dateTime: string, timeZone: string): string {
   return `${parts.hour ?? '00'}${parts.minute ?? '00'}${parts.second ?? '00'}`;
 }
 
-/** Converts RRULE UNTIL and EXDATE/RDATE value kinds when a series switches between all-day (DATE) and timed (DATE-TIME). */
+function localDateInZone(utcDate: Date, timeZone: string): string {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(utcDate).map(({ type, value }) => [type, value]));
+  return `${parts.year}${parts.month}${parts.day}`;
+}
+
+function parseCompactUtc(compact: string): Date | undefined {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/u.exec(compact);
+  if (!match) return undefined;
+  const date = new Date(Date.UTC(
+    Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+    Number(match[4]), Number(match[5]), Number(match[6]),
+  ));
+  return Number.isFinite(date.getTime()) ? date : undefined;
+}
+
+function endOfLocalDayUtcCompact(compactDate: string, timeZone: string): string {
+  const year = Number(compactDate.slice(0, 4));
+  const month = Number(compactDate.slice(4, 6));
+  const day = Number(compactDate.slice(6, 8));
+  const target = Date.UTC(year, month - 1, day + 1);
+  let candidate = target;
+  const format = new Intl.DateTimeFormat('en-GB', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = Object.fromEntries(format.formatToParts(new Date(candidate)).map(({ type, value }) => [type, value]));
+    const represented = Date.UTC(
+      Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+      Number(parts.hour), Number(parts.minute), Number(parts.second),
+    );
+    const adjustment = target - represented;
+    candidate += adjustment;
+    if (adjustment === 0) break;
+  }
+  return new Date(candidate - 1000).toISOString().replace(/[-:]|\.\d{3}/gu, '');
+}
+
+/** Converts RRULE UNTIL and EXDATE/RDATE value kinds through the event's time zone when switching between all-day and timed. */
 export function alignRecurrenceKind(
   recurrence: readonly string[],
   allDay: boolean,
-  timedStart?: { readonly dateTime: string; readonly timeZone: string },
+  timeZone: string,
+  timedStartDateTime?: string,
 ): string[] {
-  const clock = timedStart ? localWallClock(timedStart.dateTime, timedStart.timeZone) : '000000';
+  const clock = timedStartDateTime ? localWallClock(timedStartDateTime, timeZone) : '000000';
   return recurrence.map((line) => {
     if (line.startsWith('RRULE:')) {
-      return allDay
-        ? line.replace(/(^|;)UNTIL=(\d{8})T\d{6}Z?(?=$|;)/u, '$1UNTIL=$2')
-        : line.replace(/(^|;)UNTIL=(\d{8})(?=$|;)/u, '$1UNTIL=$2T235959Z');
+      if (allDay) {
+        return line.replace(/(^|;)UNTIL=(\d{8}T\d{6}Z?)(?=$|;)/u, (_match, prefix: string, value: string) => {
+          const utc = parseCompactUtc(value);
+          return `${prefix}UNTIL=${utc ? localDateInZone(utc, timeZone) : value.slice(0, 8)}`;
+        });
+      }
+      return line.replace(/(^|;)UNTIL=(\d{8})(?=$|;)/u, (_match, prefix: string, compactDate: string) =>
+        `${prefix}UNTIL=${endOfLocalDayUtcCompact(compactDate, timeZone)}`);
     }
     const dates = /^(EXDATE|RDATE)([^:]*):(.*)$/u.exec(line);
     if (!dates) return line;
     const values = dates[3]!.split(',').map((value) => value.trim()).filter(Boolean);
     if (values.length === 0) return line;
     if (allDay) {
-      const days = values.map((value) => value.slice(0, 8));
+      const days = values.map((value) => {
+        const utc = parseCompactUtc(value);
+        return utc ? localDateInZone(utc, timeZone) : value.slice(0, 8);
+      });
       return `${dates[1]};VALUE=DATE:${days.join(',')}`;
     }
-    if (!timedStart || values.every((value) => value.includes('T'))) return line;
+    if (!timedStartDateTime || values.every((value) => value.includes('T'))) return line;
     const converted = values.map((value) => (value.includes('T') ? value : `${value.slice(0, 8)}T${clock}`));
-    return `${dates[1]};TZID=${timedStart.timeZone}:${converted.join(',')}`;
+    return `${dates[1]};TZID=${timeZone}:${converted.join(',')}`;
   });
 }
 

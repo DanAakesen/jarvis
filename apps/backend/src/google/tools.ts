@@ -151,12 +151,12 @@ function dateTimeBody(value: Date, timeZone = 'UTC') {
   return { dateTime: value.toISOString(), timeZone };
 }
 
-function patchTimedBody(value: Date, timeZone = 'UTC') {
-  return { date: null, dateTime: value.toISOString(), timeZone };
+function patchTimedBody(value: Date, timeZone = 'UTC', clearDate = false) {
+  return clearDate ? { date: null, dateTime: value.toISOString(), timeZone } : dateTimeBody(value, timeZone);
 }
 
-function patchAllDayBody(value: string) {
-  return { date: value, dateTime: null, timeZone: null };
+function patchAllDayBody(value: string, clearDateTime = false) {
+  return clearDateTime ? { date: value, dateTime: null, timeZone: null } : { date: value };
 }
 
 function parseAllDayRange(startValue: unknown, endValue: unknown): { startDate: string; endDate: string } {
@@ -1518,27 +1518,29 @@ export function createGoogleModule(
           const rebaseLegacyTimeZone = startingSeries && timedEvent && !allDayRange && (typeof eventZone !== 'string' || eventZone === 'UTC');
           const timeZoneForEdit = rebaseLegacyTimeZone ? timeZone : typeof eventZone === 'string' ? eventZone : timeZone;
           if (start && end) {
-            patch.start = patchTimedBody(start, timeZoneForEdit);
-            patch.end = patchTimedBody(end, timeZoneForEdit);
+            patch.start = patchTimedBody(start, timeZoneForEdit, wasAllDay);
+            patch.end = patchTimedBody(end, timeZoneForEdit, wasAllDay);
           } else if (allDayRange) {
-            patch.start = patchAllDayBody(allDayRange.startDate);
-            patch.end = patchAllDayBody(allDayRange.endDate);
+            patch.start = patchAllDayBody(allDayRange.startDate, !wasAllDay);
+            patch.end = patchAllDayBody(allDayRange.endDate, !wasAllDay);
           } else if (rebaseLegacyTimeZone) {
             const existingStart = googleDateTime(event.start, timeZone);
             const existingEnd = googleDateTime(event.end, timeZone);
             if (!existingStart || !existingEnd) throw new ToolFailure('Google Calendar returned invalid times for this event.');
-            patch.start = patchTimedBody(existingStart, timeZone);
-            patch.end = patchTimedBody(existingEnd, timeZone);
+            patch.start = dateTimeBody(existingStart, timeZone);
+            patch.end = dateTimeBody(existingEnd, timeZone);
           }
           if (recurrence !== undefined) {
             patch.recurrence = recurrence;
           } else if (hasTimeChange && hadRecurrence && wasAllDay !== Boolean(allDayRange)) {
             const existingRecurrence = (event.recurrence as unknown[]).filter((line): line is string => typeof line === 'string');
             if (existingRecurrence.length) {
+              const alignZone = typeof eventZone === 'string' && eventZone !== 'UTC' ? eventZone : timeZone;
               patch.recurrence = alignRecurrenceKind(
                 existingRecurrence,
                 Boolean(allDayRange),
-                start ? { dateTime: start.toISOString(), timeZone: timeZoneForEdit } : undefined,
+                allDayRange ? alignZone : timeZoneForEdit,
+                start?.toISOString(),
               );
             }
           }
@@ -1709,20 +1711,22 @@ export function createGoogleModule(
           const wasAllDay = typeof object(event.start)?.date === 'string';
           const moveBody: Record<string, unknown> = allDayRange
             ? {
-              start: patchAllDayBody(allDayRange.startDate),
-              end: patchAllDayBody(allDayRange.endDate),
+              start: patchAllDayBody(allDayRange.startDate, !wasAllDay),
+              end: patchAllDayBody(allDayRange.endDate, !wasAllDay),
             }
             : {
-              start: patchTimedBody(start!, resolvedZone),
-              end: patchTimedBody(end!, resolvedZone),
+              start: patchTimedBody(start!, resolvedZone, wasAllDay),
+              end: patchTimedBody(end!, resolvedZone, wasAllDay),
             };
           if (Array.isArray(event.recurrence) && event.recurrence.length > 0 && wasAllDay !== Boolean(allDayRange)) {
             const existingRecurrence = event.recurrence.filter((line): line is string => typeof line === 'string');
             if (existingRecurrence.length) {
+              const alignZone = typeof zone === 'string' && zone !== 'UTC' ? zone : timeZone;
               moveBody.recurrence = alignRecurrenceKind(
                 existingRecurrence,
                 Boolean(allDayRange),
-                start ? { dateTime: start.toISOString(), timeZone: resolvedZone } : undefined,
+                allDayRange ? alignZone : resolvedZone,
+                start?.toISOString(),
               );
             }
           }

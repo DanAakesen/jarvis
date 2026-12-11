@@ -938,9 +938,10 @@ describe('all-day and timed calendar event switching (#2422)', () => {
     };
     const timedSeries = {
       id: 'timed-series', etag: '"ts1"', summary: 'Standup',
-      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z', 'EXDATE:20261201T080000Z'],
-      start: { dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
-      end: { dateTime: '2026-11-24T09:30:00+01:00', timeZone: 'Europe/Copenhagen' },
+      // 2026-12-30T23:30:00Z and 2026-11-30T23:30:00Z are 00:30 local on Dec 31 and Dec 1 in Europe/Copenhagen (+01:00).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261230T233000Z', 'EXDATE:20261130T233000Z'],
+      start: { dateTime: '2026-11-24T00:30:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-24T01:00:00+01:00', timeZone: 'Europe/Copenhagen' },
     };
     const google = scriptedGoogle({ events: [allDaySingle, timedSingle, allDaySeries, timedSeries] });
     const app = buildApp(config, pino({ level: 'silent' }), {
@@ -980,7 +981,7 @@ describe('all-day and timed calendar event switching (#2422)', () => {
       const seriesToTimedBody = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
       expect(seriesToTimedBody.start).toEqual({ date: null, dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' });
       expect(seriesToTimedBody.end).toEqual({ date: null, dateTime: '2026-11-24T11:00:00+01:00', timeZone: 'Europe/Copenhagen' });
-      expect(seriesToTimedBody.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z', 'EXDATE;TZID=Europe/Copenhagen:20261201T100000']);
+      expect(seriesToTimedBody.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231T225959Z', 'EXDATE;TZID=Europe/Copenhagen:20261201T100000']);
 
       // Whole series: timed -> all-day
       const seriesToAllDay = await app.inject({
@@ -1000,7 +1001,7 @@ describe('all-day and timed calendar event switching (#2422)', () => {
   it('switches a following series split cleanly between all-day and timed in both directions', async () => {
     const timedMaster = {
       id: 'tm', iCalUID: 'tm@x', etag: '"tm1"', summary: 'Check-in',
-      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z'],
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261231T225959Z'],
       start: { dateTime: '2026-11-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
       end: { dateTime: '2026-11-09T11:00:00+01:00', timeZone: 'Europe/Copenhagen' },
     };
@@ -1063,10 +1064,62 @@ describe('all-day and timed calendar event switching (#2422)', () => {
       const postedTimed = calls.filter((c) => c.method === 'POST').at(-1)!.body as Json;
       expect(postedTimed.start).toEqual({ dateTime: '2026-11-23T09:00:00+01:00', timeZone: 'Europe/Copenhagen' });
       expect(postedTimed.end).toEqual({ dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' });
-      expect(postedTimed.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231T235959Z', 'EXDATE;TZID=Europe/Copenhagen:20261130T090000']);
+      expect(postedTimed.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231T225959Z', 'EXDATE;TZID=Europe/Copenhagen:20261130T090000']);
     } finally {
       await app.close();
     }
+  });
+
+  it('sends no null start/end fields on ordinary timed and all-day edits when the kind does not change', async () => {
+    const timedEvent = {
+      id: 'ord-timed', etag: '"ot1"', summary: 'Review',
+      start: { dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const allDayEvent = {
+      id: 'ord-allday', etag: '"oa1"', summary: 'Offsite',
+      start: { date: '2026-11-24', timeZone: 'Europe/Copenhagen' },
+      end: { date: '2026-11-25', timeZone: 'Europe/Copenhagen' },
+    };
+    const google = scriptedGoogle({ events: [timedEvent, allDayEvent] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      expect((await app.inject({
+        method: 'PATCH', url: '/calendar/events/ord-timed', headers: { ...owner, 'if-match': '"ot1"' },
+        payload: { subject: 'Review', start: '2026-11-24T10:00:00+01:00', end: '2026-11-24T11:00:00+01:00', allDay: false },
+      })).statusCode).toBe(204);
+      const routeTimed = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(routeTimed.start).toEqual({ dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(routeTimed.end).toEqual({ dateTime: '2026-11-24T11:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+
+      expect((await app.inject({
+        method: 'PATCH', url: '/calendar/events/ord-allday', headers: { ...owner, 'if-match': '"oa1"' },
+        payload: { subject: 'Offsite', start: '2026-11-25', end: '2026-11-26', allDay: true },
+      })).statusCode).toBe(204);
+      const routeAllDay = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(routeAllDay.start).toEqual({ date: '2026-11-25' });
+      expect(routeAllDay.end).toEqual({ date: '2026-11-26' });
+    } finally {
+      await app.close();
+    }
+
+    const { call, calls } = tools({ events: [timedEvent, allDayEvent] });
+    expect(await call('calendar_update_event', {
+      eventId: 'ord-timed', startDateTime: '2026-11-24T11:00:00+01:00', endDateTime: '2026-11-24T12:00:00+01:00',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const toolTimed = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(toolTimed.start).toEqual({ dateTime: '2026-11-24T10:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+    expect(toolTimed.end).toEqual({ dateTime: '2026-11-24T11:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+
+    expect(await call('calendar_move_event', {
+      eventId: 'ord-allday', startDate: '2026-11-26', endDate: '2026-11-27',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const toolAllDay = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(toolAllDay.start).toEqual({ date: '2026-11-26' });
+    expect(toolAllDay.end).toEqual({ date: '2026-11-27' });
   });
 
   it('switches events between all-day and timed via calendar_update_event and calendar_move_event', async () => {

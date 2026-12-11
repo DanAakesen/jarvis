@@ -1,3 +1,4 @@
+import { parseTodosWithContext } from '../proactive/todo-file.js';
 import {
   encodeTaskMetadata,
   readTaskMetadata,
@@ -156,14 +157,17 @@ function addMonthsClamped(year: number, month: number, day: number, monthsToAdd:
   return formatIsoDate(nextYear, nextMonth, clampedDay);
 }
 
-export function advanceRepeatDate(baseDate: string, rule: RepeatRule): string {
+export function advanceRepeatDate(baseDate: string, rule: RepeatRule, anchorDay?: number): string {
   const { year, month, day } = parseIsoDate(baseDate);
   if (rule.kind === 'interval') {
+    const effectiveDay = anchorDay !== undefined && anchorDay > day && day === daysInMonth(year, month)
+      ? anchorDay
+      : day;
     switch (rule.unit) {
       case 'day': return shiftIsoDate(baseDate, rule.interval);
       case 'week': return shiftIsoDate(baseDate, rule.interval * 7);
-      case 'month': return addMonthsClamped(year, month, day, rule.interval);
-      case 'year': return addMonthsClamped(year, month, day, rule.interval * 12);
+      case 'month': return addMonthsClamped(year, month, effectiveDay, rule.interval);
+      case 'year': return addMonthsClamped(year, month, effectiveDay, rule.interval * 12);
     }
   }
   if (rule.kind === 'weekly-on') {
@@ -178,20 +182,16 @@ export function advanceRepeatDate(baseDate: string, rule: RepeatRule): string {
   return addMonthsClamped(year, month, rule.dayOfMonth, rule.interval);
 }
 
-/** Inserts text before any trailing jarvis-task metadata comment or Obsidian block ID. */
+/** Inserts text before any trailing jarvis-task metadata comment or Obsidian block ID without altering other spacing. */
 function appendBeforeTrailingMetadata(line: string, addition: string): string {
-  const trimmed = line.replace(/\s+$/u, '');
+  const trimmed = line.replace(/[ \t]+$/u, '');
   const suffix = /(?:\s*<!-- jarvis-task:[A-Za-z0-9_-]{1,16000} -->|\s+\^[\w-]+)+$/u.exec(trimmed);
   if (suffix) {
-    return `${trimmed.slice(0, suffix.index)} ${addition}${suffix[0]}`;
+    const before = trimmed.slice(0, suffix.index).replace(/[ \t]+$/u, '');
+    const sep = /^\s/u.test(suffix[0]) ? '' : ' ';
+    return `${before} ${addition}${sep}${suffix[0]}`;
   }
   return `${trimmed} ${addition}`;
-}
-
-function tidyLineSpacing(line: string): string {
-  const prefix = /^(\s*[-*]\s+\[[ xX]\])(.*)$/u.exec(line);
-  if (!prefix) return line;
-  return `${prefix[1]}${prefix[2]!.replace(/ {2,}/gu, ' ').replace(/\s+$/u, '')}`;
 }
 
 function updateMetadataDueAt(line: string, newDueDate: string, dueTimeFromLine?: string): string {
@@ -208,11 +208,69 @@ function updateMetadataDueAt(line: string, newDueDate: string, dueTimeFromLine?:
   return line.replace(taskMetadataComment, updated);
 }
 
+function sameIntervalRule(a: RepeatRule, b: RepeatRule): boolean {
+  return a.kind === 'interval' && b.kind === 'interval'
+    && a.unit === b.unit && a.interval === b.interval && a.whenDone === b.whenDone;
+}
+
+/**
+ * Infers the original day-of-month anchor from contiguous completed occurrences directly below
+ * when a monthly or yearly interval task is currently clamped at month-end (e.g. Jan 31 -> Feb 28 -> Mar 31).
+ */
+export function inferRepeatAnchorDay(rawLine: string, followingLines: readonly string[]): number | undefined {
+  const extracted = extractRepeatPattern(rawLine);
+  if (!extracted.ok) return undefined;
+  const parsed = parseRepeatPattern(extracted.pattern);
+  if (!parsed.ok || parsed.rule.kind !== 'interval' || parsed.rule.whenDone) return undefined;
+  if (parsed.rule.unit !== 'month' && parsed.rule.unit !== 'year') return undefined;
+
+  const withoutMeta = rawLine.replace(taskMetadataComment, '');
+  const dueMatch = DUE_MARKER.exec(withoutMeta);
+  const scheduledMatch = SCHEDULED_MARKER.exec(withoutMeta);
+  const primaryDate = dueMatch && validTaskDate(dueMatch[2])
+    ? dueMatch[2]
+    : scheduledMatch && validTaskDate(scheduledMatch[2]) ? scheduledMatch[2] : undefined;
+  if (!primaryDate) return undefined;
+  const base = parseIsoDate(primaryDate);
+  if (base.day !== daysInMonth(base.year, base.month)) return undefined;
+
+  const baseText = parseTodosWithContext(rawLine, 'task.md')[0]?.text;
+  if (baseText === undefined) return undefined;
+
+  let maxDay = base.day;
+  const limit = Math.min(followingLines.length, 60);
+  for (let i = 0; i < limit; i += 1) {
+    const sibling = followingLines[i]!;
+    if (!/^\s*[-*]\s+\[[xX]\]\s/u.test(sibling)) break;
+    const siblingText = parseTodosWithContext(sibling, 'task.md')[0]?.text;
+    if (siblingText !== baseText) break;
+    const siblingExtracted = extractRepeatPattern(sibling);
+    if (!siblingExtracted.ok) break;
+    const siblingParsed = parseRepeatPattern(siblingExtracted.pattern);
+    if (!siblingParsed.ok || !sameIntervalRule(parsed.rule, siblingParsed.rule)) break;
+    const siblingWithoutMeta = sibling.replace(taskMetadataComment, '');
+    const siblingDue = DUE_MARKER.exec(siblingWithoutMeta);
+    const siblingScheduled = SCHEDULED_MARKER.exec(siblingWithoutMeta);
+    const siblingDate = siblingDue && validTaskDate(siblingDue[2])
+      ? siblingDue[2]
+      : siblingScheduled && validTaskDate(siblingScheduled[2]) ? siblingScheduled[2] : undefined;
+    if (!siblingDate || siblingDate >= primaryDate) break;
+    const siblingParts = parseIsoDate(siblingDate);
+    if (parsed.rule.unit === 'year' && siblingParts.month !== base.month) break;
+    if (siblingParts.day > maxDay) maxDay = siblingParts.day;
+  }
+  return maxDay > base.day ? maxDay : undefined;
+}
+
 /**
  * Completes a repeating Obsidian Tasks line: returns the new unticked occurrence
  * (placed directly above) and the ticked line with its done date.
  */
-export function completeRepeatingTaskLine(rawLine: string, today: string): RepeatLineResult {
+export function completeRepeatingTaskLine(
+  rawLine: string,
+  today: string,
+  options: { readonly anchorDay?: number } = {},
+): RepeatLineResult {
   const extracted = extractRepeatPattern(rawLine);
   if (!extracted.ok) return extracted;
   const parsed = parseRepeatPattern(extracted.pattern);
@@ -223,15 +281,24 @@ export function completeRepeatingTaskLine(rawLine: string, today: string): Repea
   const dueMatch = DUE_MARKER.exec(withoutMeta);
   const scheduledMatch = SCHEDULED_MARKER.exec(withoutMeta);
   const startMatch = START_MARKER.exec(withoutMeta);
-  const dueDate = dueMatch && validTaskDate(dueMatch[2]) ? dueMatch[2] : undefined;
-  const scheduledDate = scheduledMatch && validTaskDate(scheduledMatch[2]) ? scheduledMatch[2] : undefined;
-  const startDate = startMatch && validTaskDate(startMatch[2]) ? startMatch[2] : undefined;
+  if (dueMatch && !validTaskDate(dueMatch[2])) {
+    return { ok: false, message: `Invalid due date "${dueMatch[2]}". Nothing was changed.` };
+  }
+  if (scheduledMatch && !validTaskDate(scheduledMatch[2])) {
+    return { ok: false, message: `Invalid scheduled date "${scheduledMatch[2]}". Nothing was changed.` };
+  }
+  if (startMatch && !validTaskDate(startMatch[2])) {
+    return { ok: false, message: `Invalid start date "${startMatch[2]}". Nothing was changed.` };
+  }
+  const dueDate = dueMatch ? dueMatch[2] : undefined;
+  const scheduledDate = scheduledMatch ? scheduledMatch[2] : undefined;
+  const startDate = startMatch ? startMatch[2] : undefined;
 
   const primaryDate = dueDate ?? scheduledDate ?? today;
   const baseDate = rule.whenDone ? today : primaryDate;
-  const nextDate = advanceRepeatDate(baseDate, rule);
+  const nextDate = advanceRepeatDate(baseDate, rule, rule.whenDone ? undefined : options.anchorDay);
 
-  // Build completed line: tick checkbox and record done date.
+  // Build completed line: tick checkbox and record done date without disturbing unrelated spacing.
   let completedLine = rawLine.replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1x$2');
   if (DONE_MARKER.test(completedLine.replace(taskMetadataComment, ''))) {
     completedLine = completedLine.replace(DONE_MARKER, `$1${today}`);
@@ -240,11 +307,13 @@ export function completeRepeatingTaskLine(rawLine: string, today: string): Repea
   }
 
   // Build next unticked occurrence line: preserve text, priority, tags, repeat mark, shift dates.
+  // Strip done/cancelled dates, task IDs, and trailing block IDs (even before comments) only at their edit sites.
   let nextLine = rawLine
     .replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1 $2')
-    .replace(/\s*[✅❌]\s*\d{4}-\d{2}-\d{2}/gu, '')
-    .replace(/\s*🆔\s*[a-z\d-]+(?:\s*,\s*[a-z\d-]+)*/giu, '')
-    .replace(/\s+\^[\w-]+(?=\s*$)/u, '');
+    .replace(/[ \t]*[✅❌]\s*\d{4}-\d{2}-\d{2}/gu, '')
+    .replace(/[ \t]*🆔\s*[a-z\d-]+(?:\s*,\s*[a-z\d-]+)*/giu, '')
+    .replace(/[ \t]+\^[\w-]+(?=(?:[ \t]*<!--[\s\S]*?-->)*[ \t]*$)/gu, '')
+    .replace(/[ \t]+$/u, '');
 
   let newDueDate: string | undefined;
   if (dueDate) {
@@ -285,13 +354,13 @@ export function completeRepeatingTaskLine(rawLine: string, today: string): Repea
     nextLine = updateMetadataDueAt(nextLine, newDueDate, dueTimeFromLine);
   }
 
-  return { ok: true, nextLine: tidyLineSpacing(nextLine), completedLine: tidyLineSpacing(completedLine) };
+  return { ok: true, nextLine, completedLine };
 }
 
-/** Reopens a completed repeating line without touching any adjacent occurrence line. */
+/** Reopens a completed repeating line without touching any adjacent occurrence line or unrelated spacing. */
 export function reopenRepeatingTaskLine(rawLine: string): string {
-  const unchecked = rawLine
+  return rawLine
     .replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1 $2')
-    .replace(/\s*✅\s*\d{4}-\d{2}-\d{2}/gu, '');
-  return tidyLineSpacing(unchecked);
+    .replace(/[ \t]*✅\s*\d{4}-\d{2}-\d{2}/gu, '')
+    .replace(/[ \t]+$/u, '');
 }

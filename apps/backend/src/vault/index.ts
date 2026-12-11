@@ -57,7 +57,7 @@ import { dayKey } from '../proactive/time.js';
 import { isTodoFileWritable } from '../proactive/todo-lines.js';
 import { parseTodosWithContext, sanitizeFactText, taskLineVersion, taskMetadata } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, setTaskScopeMetadata, type TaskScope, taskLocalInstant, taskMetadataComment } from './task-metadata.js';
-import { completeRepeatingTaskLine, hasRepeatMark, reopenRepeatingTaskLine } from './task-recurrence.js';
+import { completeRepeatingTaskLine, hasRepeatMark, inferRepeatAnchorDay, reopenRepeatingTaskLine } from './task-recurrence.js';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
@@ -652,8 +652,23 @@ function setTaskDone(
   const rawWithoutBom = hasBom ? current.slice(1) : current;
   if (hasRepeatMark(rawWithoutBom)) {
     if (done) {
-      const repeated = completeRepeatingTaskLine(rawWithoutBom, today);
+      const followingLines: string[] = [];
+      for (let idx = line * 2; idx < parts.length; idx += 2) {
+        followingLines.push(parts[idx]!);
+      }
+      const anchorDay = inferRepeatAnchorDay(rawWithoutBom, followingLines);
+      const repeated = completeRepeatingTaskLine(rawWithoutBom, today, anchorDay === undefined ? {} : { anchorDay });
       if (!repeated.ok) return { status: 'refused', message: repeated.message };
+      const previousLine = line >= 2 ? parts[(line - 2) * 2]?.replace(/^\uFEFF/u, '') : undefined;
+      if (previousLine === repeated.nextLine) {
+        parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${repeated.completedLine}`;
+        return {
+          status: 'changed',
+          content: parts.join(''),
+          version: taskLineVersion(repeated.completedLine),
+          completedLine: line,
+        };
+      }
       const eol = parts.find((_, index) => index % 2 === 1) ?? '\n';
       parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${repeated.nextLine}${eol}${repeated.completedLine}`;
       return {
