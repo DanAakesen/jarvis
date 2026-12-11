@@ -170,20 +170,50 @@ struct ContentView: View {
         ))
     }
 
-    var body: some View {
-        let _ = JarvisNavDiag.log("ContentView.body current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
-        GeometryReader { geometry in
-            let _ = JarvisNavDiag.log("GeometryReader closure current=\(navigation.currentDestination)")
+    @State private var diagID = String(UUID().uuidString.prefix(4))
+
+    @ViewBuilder
+    private var diagShell: some View {
+        if ProcessInfo.processInfo.arguments.contains("--diag-no-geometry") {
+            let _ = JarvisNavDiag.log("[\(diagID)] no-geometry shell current=\(navigation.currentDestination)")
             JarvisShellObservers(
                 navigation: navigation, voiceModel: voiceModel,
                 workspaceRuntime: workspaceRuntime, keyboard: keyboard
             ) {
                 sidebarShell(
+                    size: UIScreen.main.bounds.size,
+                    safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: EdgeInsets())
+                )
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--diag-direct") {
+            GeometryReader { geometry in
+                let _ = JarvisNavDiag.log("[\(diagID)] direct GeometryReader closure current=\(navigation.currentDestination) size=\(geometry.size)")
+                sidebarShell(
                     size: geometry.size,
                     safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
                 )
             }
+        } else {
+            GeometryReader { geometry in
+                let _ = JarvisNavDiag.log("[\(diagID)] GeometryReader closure current=\(navigation.currentDestination) size=\(geometry.size)")
+                JarvisShellObservers(
+                    navigation: navigation, voiceModel: voiceModel,
+                    workspaceRuntime: workspaceRuntime, keyboard: keyboard
+                ) {
+                    sidebarShell(
+                        size: geometry.size,
+                        safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
+                    )
+                }
+            }
         }
+    }
+
+    var body: some View {
+        let _ = JarvisNavDiag.log("[\(diagID)] ContentView.body current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
+        diagShell
+        .onAppear { JarvisNavDiag.log("[\(diagID)] ContentView appeared") }
+        .onDisappear { JarvisNavDiag.log("[\(diagID)] ContentView disappeared") }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .preferredColorScheme(themeColorScheme)
@@ -253,7 +283,7 @@ struct ContentView: View {
         safeAreaInsets: EdgeInsets
     ) -> some View {
             // The bottom navigation is hidden during Voice and while the keyboard is up; pages inset by its height.
-            let _ = JarvisNavDiag.log("sidebarShell current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
+            let _ = JarvisNavDiag.log("[\(diagID)] sidebarShell current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
             let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {

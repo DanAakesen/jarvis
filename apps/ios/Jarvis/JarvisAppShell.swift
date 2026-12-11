@@ -180,13 +180,14 @@ struct JarvisBottomNavigation: View {
     let onMore: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
     @State private var editing: JarvisDestination?
+    @State private var diagID = String(UUID().uuidString.prefix(4))
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
 
     private var pins: [JarvisDestination] { JarvisNavigationPins.decode(pinsRaw) }
 
     var body: some View {
-        let _ = JarvisNavDiag.log("JarvisBottomNavigation.body current=\(current) more=\(isMoreOpen)")
+        let _ = JarvisNavDiag.log("[\(diagID)] JarvisBottomNavigation.body current=\(current) more=\(isMoreOpen)")
         let palette = design.palette
         HStack(spacing: JarvisShellMetrics.navSpacing) {
             item(.today, title: JarvisDestination.today.localizedTitle(language: language))
@@ -230,6 +231,8 @@ struct JarvisBottomNavigation: View {
         .jarvisMotion(.fast, value: editing)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main")
+        .onAppear { JarvisNavDiag.log("[\(diagID)] JarvisBottomNavigation appeared") }
+        .onDisappear { JarvisNavDiag.log("[\(diagID)] JarvisBottomNavigation disappeared") }
     }
 
     private func item(_ destination: JarvisDestination, title: String) -> some View {

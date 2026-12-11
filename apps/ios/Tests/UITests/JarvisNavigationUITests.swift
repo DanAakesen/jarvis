@@ -37,7 +37,9 @@ final class JarvisNavigationUITests: XCTestCase {
     // MARK: Steps
 
     private func launch(_ arguments: [String]) {
-        app.launchArguments = arguments
+        // TEMPORARY (#2395): diagnostic variants from CI.
+        let extra = ProcessInfo.processInfo.environment["NAV_EXTRA_ARGS"].map { $0.split(separator: " ").map(String.init) } ?? []
+        app.launchArguments = arguments + extra
         app.launch()
         XCTAssertTrue(screen(.today).waitForExistence(timeout: 30), "Home is not shown after launch")
         // The opening and its overlay window end on their own; the navigation is usable once it is hittable.

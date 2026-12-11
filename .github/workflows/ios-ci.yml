@@ -16,14 +16,12 @@ jobs:
     # real taps in the Simulator (JarvisUITests, #2395).
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
-    timeout-minutes: 120
+    timeout-minutes: 60
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - name: Select Xcode
         run: sudo xcode-select --switch /Applications/Xcode_26.6.app
       - name: Install pinned XcodeGen
@@ -40,33 +38,41 @@ jobs:
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build-for-testing | tee "$RUNNER_TEMP/phone-build.log"
       - name: Tap the bottom navigation in the simulator
         working-directory: apps/ios
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
-          set -o pipefail
-          SIM_ID="$(xcrun simctl list devices available --json             | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          SIM_ID="$(xcrun simctl list devices available --json \
+            | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
           if [[ -z "$SIM_ID" ]]; then echo "::error::No iPhone Pro simulator is available."; exit 1; fi
           xcrun simctl boot "$SIM_ID" || true
           xcrun simctl bootstatus "$SIM_ID" -b
-          # TEMPORARY (#2395): the app's own log during the test.
-          xcrun simctl spawn "$SIM_ID" log stream --level debug --style compact             --predicate 'process == "Jarvis" AND (eventMessage CONTAINS "NAVDIAG" OR eventMessage CONTAINS[c] "AttributeGraph" OR eventMessage CONTAINS[c] "cycle" OR eventMessage CONTAINS[c] "Publishing changes" OR eventMessage CONTAINS[c] "multiple times per frame")'             > "$RUNNER_TEMP/navigation-app.log" 2>&1 &
-          LOGGER=$!
-          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/PhoneBuild"             -resultBundlePath "$RUNNER_TEMP/navigation.xcresult" -only-testing:JarvisUITests/JarvisNavigationUITests/testBottomNavigation             CODE_SIGNING_ALLOWED=NO test-without-building | tee "$RUNNER_TEMP/navigation-test.log"
-          STATUS=$?
-          kill "$LOGGER" 2>/dev/null || true
+          # TEMPORARY (#2395): three variants of the shell, each with the app's own log.
+          STATUS=0
+          for variant in shell direct no-geometry; do
+            extra=""
+            if [[ "$variant" != shell ]]; then extra="--diag-$variant"; fi
+            echo "=== VARIANT $variant ===" | tee -a "$RUNNER_TEMP/navigation-test.log"
+            xcrun simctl spawn "$SIM_ID" log stream --style compact \
+              --predicate 'process == "Jarvis" AND eventMessage CONTAINS "NAVDIAG"' \
+              > "$RUNNER_TEMP/navigation-app-$variant.log" 2>&1 &
+            VLOG=$!
+            TEST_RUNNER_NAV_EXTRA_ARGS="$extra" xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" \
+              -derivedDataPath "$RUNNER_TEMP/PhoneBuild" -resultBundlePath "$RUNNER_TEMP/navigation-$variant.xcresult" \
+              -only-testing:JarvisUITests/JarvisNavigationUITests/testBottomNavigation \
+              CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/navigation-test-$variant.log" 2>&1 || STATUS=1
+            grep -E "error:|Test Case|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/navigation-test-$variant.log" | tee -a "$RUNNER_TEMP/navigation-test.log"
+            kill "$VLOG" 2>/dev/null || true
+          done
           exit $STATUS
-      - name: TEMPORARY bisect of the bottom navigation fault between builds 174 and 175 (#2395)
-        if: ${{ !cancelled() }}
-        timeout-minutes: 90
-        run: |
-          SIM_ID="$(xcrun simctl list devices available --json             | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          bash .github/scripts/ios_nav_bisect.sh "$SIM_ID"
       - name: Export the navigation test pictures
         if: ${{ !cancelled() }}
         run: |
-          if [[ -d "$RUNNER_TEMP/navigation.xcresult" ]]; then
-            mkdir -p "$RUNNER_TEMP/navigation-pictures"
-            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/navigation.xcresult"               --output-path "$RUNNER_TEMP/navigation-pictures" || echo "::warning::Could not export the test pictures."
-          fi
+          for result in "$RUNNER_TEMP"/navigation-*.xcresult; do
+            [[ -d "$result" ]] || continue
+            name="$(basename "$result" .xcresult)"
+            mkdir -p "$RUNNER_TEMP/navigation-pictures/$name"
+            xcrun xcresulttool export attachments --path "$result" \
+              --output-path "$RUNNER_TEMP/navigation-pictures/$name" || echo "::warning::Could not export the $name pictures."
+          done
       - name: Upload build log and navigation test results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -74,11 +80,9 @@ jobs:
           name: iphone-app-build-log
           path: |
             ${{ runner.temp }}/phone-build.log
-            ${{ runner.temp }}/navigation-test.log
-            ${{ runner.temp }}/navigation-app.log
+            ${{ runner.temp }}/navigation-test*.log
+            ${{ runner.temp }}/navigation-app*.log
             ${{ runner.temp }}/navigation-pictures
-            ${{ runner.temp }}/bisect/*.log
-            ${{ runner.temp }}/bisect/summary.txt
           retention-days: 7
 
   linux:
