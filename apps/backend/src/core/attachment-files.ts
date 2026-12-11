@@ -193,10 +193,11 @@ export async function extractPdfText(
     useSystemFonts: false,
     verbosity: 0,
   });
-  const document = await loadingTask.promise;
+  // Registered before the first parse, so a cancellation also stops a slow document load.
   const destroyOnAbort = () => { void loadingTask.destroy(); };
   signal.addEventListener('abort', destroyOnAbort, { once: true });
   try {
+    const document = await loadingTask.promise;
     if (limits.refuseAbovePages !== undefined && document.numPages > limits.refuseAbovePages) throw new Error('PDF exceeds the page limit');
     const pages: string[] = [];
     let length = 0;

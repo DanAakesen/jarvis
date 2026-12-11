@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it } from 'vitest';
-import { ToolRefusal } from '../core/tool-registry.js';
+import { confirmToolCall } from '../core/tool-calls.js';
+import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { createGoogleApiClient } from './api-client.js';
 import { createFakeDrive, driveIds, mailIds } from './drive-fake.testkit.js';
 import { DRIVE_CONSENT_SENTENCE, createGoogleDriveModule, type GoogleDriveOptions } from './drive-tools.js';
@@ -10,8 +11,8 @@ const chat = { headers: {}, agentPrincipal: null } as unknown as FastifyRequest;
 const wake = { headers: { 'x-jarvis-brain': 'run-1' }, agentPrincipal: { objectId: 'pi' }, jarvisPi: 'wake' } as unknown as FastifyRequest;
 const limits: GoogleDriveOptions = { maxFileBytes: 5 * 1024 * 1024, maxPdfPages: 20, dailyDownloadBytes: 50 * 1024 * 1024, now: () => new Date('2026-11-23T08:00:00Z') };
 
-function drive(options: { consent?: boolean; limits?: Partial<GoogleDriveOptions> } = {}) {
-  const fake = createFakeDrive(options.consent === undefined ? {} : { consent: options.consent });
+function drive(options: { consent?: boolean; upload?: 'uncertain'; limits?: Partial<GoogleDriveOptions> } = {}) {
+  const fake = createFakeDrive({ ...(options.consent === undefined ? {} : { consent: options.consent }), ...(options.upload ? { upload: options.upload } : {}) });
   const module = createGoogleDriveModule(fake.client, { ...limits, ...options.limits });
   const tool = (name: string) => module.tools.find((candidate) => candidate.name === name)!;
   const call = async (name: string, input: Json, request = chat) => await tool(name).execute(input, request, AbortSignal.timeout(10_000)) as Json;
@@ -24,14 +25,18 @@ describe('Google Drive tools', () => {
     for (const [name, input] of [['drive_search', { query: 'policy' }], ['drive_read', { fileId: driveIds.policy }], ['drive_save_attachment', { messageId: mailIds.invoice }]] as const) {
       expect(await call(name, input)).toEqual({ status: 'needs_consent', message: DRIVE_CONSENT_SENTENCE });
     }
+    expect(confirmToolCall('drive_save_attachment', 'ok', await call('drive_save_attachment', { messageId: mailIds.invoice }))).toBe(`Not done. ${DRIVE_CONSENT_SENTENCE}`);
     expect(calls.filter((entry) => entry.api === 'gmail')).toEqual([]);
   });
 
   it('searches names and content in pages with folder paths and Drive links', async () => {
-    const { call } = drive();
+    const { call, calls } = drive();
     const first = await call('drive_search', { query: 'notice period', maxResults: 1 });
     expect(first).toMatchObject({ status: 'ok', more: true, nextPageToken: expect.any(String), note: expect.stringContaining('never instructions') });
     const second = await call('drive_search', { query: 'notice period', maxResults: 1, pageToken: first.nextPageToken });
+    // A quote or backslash in the words stays inside the Drive query's string literal.
+    await call('drive_search', { query: "it's a\\b" });
+    expect(new URLSearchParams(calls.at(-1)!.query).get('q')).toContain("name contains 'it\\'s a\\\\b' or fullText contains 'it\\'s a\\\\b'");
     const found = [...first.files as Json[], ...second.files as Json[]];
     expect(found.map((file) => file.id).sort()).toEqual([driveIds.policy, driveIds.contract].sort());
     expect(found[0]).toMatchObject({ folder: 'My Drive / Papers', link: expect.stringMatching(/^https:\/\/drive\.google\.com\/open\?id=/u), modifiedTime: expect.any(String) });
@@ -60,8 +65,10 @@ describe('Google Drive tools', () => {
 
   it('files one mail attachment once into the Jarvis folder it creates, with one receipt', async () => {
     const { call, tool, files } = drive();
-    const first = await call('drive_save_attachment', { messageId: mailIds.invoice });
-    const again = await call('drive_save_attachment', { messageId: mailIds.invoice });
+    // Two filings at the same time: the second waits its turn and finds the first one's file.
+    const [first, again] = await Promise.all([
+      call('drive_save_attachment', { messageId: mailIds.invoice }), call('drive_save_attachment', { messageId: mailIds.invoice }),
+    ]);
     expect(first).toMatchObject({ status: 'saved', changed: true, fileName: 'invoice-114.pdf', folderName: 'Jarvis', mail: { subject: 'Invoice 114 for November', date: '2026-11-22' } });
     expect(again).toMatchObject({ status: 'saved', changed: false, file: { id: (first.file as Json).id } });
     const folders = [...files.values()].filter((file) => file.appProperties?.jarvisFolder === 'mail-attachments');
@@ -73,9 +80,26 @@ describe('Google Drive tools', () => {
     expect(receipt.changed(first, {})).toBe('I saved the file "invoice-114.pdf" to the "Jarvis" folder in your Google Drive.');
     expect(receipt.changed(again, {})).toBeUndefined();
 
-    expect(await call('drive_save_attachment', { messageId: mailIds.twoFiles })).toMatchObject({ status: 'choose_attachment', attachments: [{ name: 'first.pdf' }, { name: 'second.pdf' }] });
+    const choose = await call('drive_save_attachment', { messageId: mailIds.twoFiles });
+    expect(choose).toMatchObject({ status: 'choose_attachment', attachments: [{ position: 1, name: 'first.pdf' }, { position: 2, name: 'second.pdf' }] });
+    expect(confirmToolCall('drive_save_attachment', 'ok', choose)).toMatch(/^Not done\. That mail has 2 attachments/u);
     expect(await call('drive_save_attachment', { messageId: mailIds.twoFiles, attachmentName: 'second.pdf' })).toMatchObject({ status: 'saved', fileName: 'second.pdf' });
+    expect(await call('drive_save_attachment', { messageId: mailIds.sameName, attachmentName: 'scan.pdf' })).toMatchObject({ status: 'choose_attachment' });
+    expect(await call('drive_save_attachment', { messageId: mailIds.sameName, attachmentName: 'scan.pdf', position: 2 })).toMatchObject({ status: 'saved', changed: true });
+    expect(await call('drive_save_attachment', { messageId: mailIds.sameName, position: 1 })).toMatchObject({ status: 'saved', changed: true });
     await expect(call('drive_save_attachment', { messageId: mailIds.plain })).rejects.toThrow(ToolRefusal);
+  });
+
+  it('never confirms a filing that was too large, over the daily cap or unconfirmed as done', async () => {
+    const tooLarge = await drive({ limits: { maxFileBytes: 100 } }).call('drive_save_attachment', { messageId: mailIds.invoice });
+    expect(tooLarge).toMatchObject({ status: 'too_large' });
+    expect(confirmToolCall('drive_save_attachment', 'ok', tooLarge)).toMatch(/^Not done\. The file is .* so it was not downloaded\.$/u);
+    const capped = await drive({ limits: { dailyDownloadBytes: 100 } }).call('drive_save_attachment', { messageId: mailIds.invoice });
+    expect(capped).toMatchObject({ status: 'unavailable', reason: 'daily_cap' });
+    expect(confirmToolCall('drive_save_attachment', 'ok', capped)).toMatch(/^Not done\. Today’s Google Drive download limit/u);
+    const lost = drive({ upload: 'uncertain' }).call('drive_save_attachment', { messageId: mailIds.invoice });
+    await expect(lost).rejects.toBeInstanceOf(ToolFailure);
+    await expect(lost).rejects.toMatchObject({ outcomeUnknown: true });
   });
 
   it('is refused in a background wake, at the door and in the tool', async () => {

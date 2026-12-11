@@ -155,7 +155,8 @@ function driveFailure(error: unknown): ReturnType<typeof needsConsent> {
 /** A Gmail failure inside the filing tool: never `needs_consent`, which is about Drive only. */
 async function gmail<T>(call: () => Promise<T>): Promise<T> {
   try { return await call(); } catch (error) {
-    if (!(error instanceof GoogleApiError)) throw error;
+    // A body over the size limit is a size refusal, answered by the caller, not a Gmail failure.
+    if (!(error instanceof GoogleApiError) || error.reason === 'too-large') throw error;
     const failure = new ToolFailure(error.kind === 'not-found' ? 'That mail or its attachment could not be found.'
       : error.kind === 'throttled' ? 'Gmail is rate-limiting requests. Try again shortly.'
         : error.kind === 'credentials-expired' ? 'Google credentials have expired. Dan must reconnect Google before using mail.'
@@ -211,8 +212,7 @@ function mailHeader(message: Json, name: string): string {
 export function createGoogleDriveModule(google: GoogleApiClient, options: GoogleDriveOptions): BackendModule {
   const now = options.now ?? (() => new Date());
   const cache = new Map<string, { readonly text: string; readonly limits: readonly string[]; readonly expiresAt: number }>();
-  const filing = new Map<string, Promise<unknown>>();
-  let folderLookup: Promise<{ id: string; name: string }> | undefined;
+  const locks = new Map<string, Promise<void>>();
   let usage = { day: '', bytes: 0 };
 
   /** What is left of today's download budget (UTC day, this process). */
@@ -224,12 +224,35 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
   const spend = (bytes: number) => { remainingToday(); usage.bytes += bytes; };
   const dailyCap = () => ({
     status: 'unavailable', reason: 'daily_cap',
-    message: `Today’s Google Drive download limit of ${megabytes(options.dailyDownloadBytes)} is used up, so nothing was read. It resets at midnight UTC.`,
+    message: `Today’s Google Drive download limit of ${megabytes(options.dailyDownloadBytes)} is used up, so nothing was downloaded. It resets at midnight UTC.`,
   });
   const tooLarge = (bytes?: number) => ({
     status: 'too_large',
-    message: `The file is ${bytes === undefined ? 'larger than' : `${megabytes(bytes)}, above`} the ${megabytes(options.maxFileBytes)} limit, so it was not read. Open it in Drive instead.`,
+    message: `The file is ${bytes === undefined ? 'larger than' : `${megabytes(bytes)}, above`} the ${megabytes(options.maxFileBytes)} limit, so it was not downloaded.`,
   });
+
+  /**
+   * Runs `work` after every earlier call with the same key has finished, so a repeat sees what the first one did. Each caller's own
+   * signal stops its own wait and its own requests; it never cancels another caller.
+   */
+  async function exclusive<T>(key: string, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const previous = locks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => { release = resolve; });
+    // The next caller waits for every earlier caller and for this one; the entry goes once all of them have finished.
+    const tail = Promise.all([previous, mine]).then(() => undefined);
+    locks.set(key, tail);
+    void tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        void previous.then(() => { signal.removeEventListener('abort', onAbort); resolve(); });
+      });
+      return await work();
+    } finally { release(); }
+  }
 
   /** Downloads within the file cap and today's budget. Returns the bytes, or the answer that says why not. */
   async function fetchBytes(load: (maxBytes: number) => Promise<Buffer>, declaredSize: number | undefined) {
@@ -344,10 +367,9 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
     return existing ? { id: existing.id, name: existing.name } : undefined;
   }
 
-  /** The Jarvis folder, created once. Concurrent calls share one lookup, so two filings cannot create two folders here. */
-  function jarvisFolder(): Promise<{ id: string; name: string }> {
-    folderLookup ??= (async () => {
-      const signal = AbortSignal.timeout(30_000);
+  /** The Jarvis folder, created once: calls take turns, so a second call finds the folder the first one made. */
+  function jarvisFolder(signal: AbortSignal): Promise<{ id: string; name: string }> {
+    return exclusive('folder', signal, async () => {
       const existing = await findFolder(signal);
       if (existing) return existing;
       const created = driveFile(await google.request('drive', '/files?fields=id,name,mimeType', {
@@ -355,8 +377,7 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
         body: { name: FOLDER_NAME, mimeType: FOLDER_MIME, appProperties: { [FOLDER_PROPERTY.key]: FOLDER_PROPERTY.value } },
       }));
       return { id: created.id, name: created.name };
-    })().finally(() => { folderLookup = undefined; });
-    return folderLookup;
+    });
   }
 
   const tools: JarvisTool[] = [
@@ -473,13 +494,14 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
     },
     {
       name: 'drive_save_attachment',
-      description: 'Save one attachment of a Gmail message into the Jarvis folder in Dan’s Google Drive (created on first use), with the mail’s subject and date as the file description. Use the messageId from mail_search; name the attachment when the mail has several. Saving the same attachment again keeps the one file. It never changes, moves, shares or deletes other Drive files.',
+      description: 'Save one attachment of a Gmail message into the Jarvis folder in Dan’s Google Drive (created on first use), with the mail’s subject and date as the file description. Use the messageId from mail_search; when the mail has several attachments, pass attachmentName or the position from a choose_attachment answer. Saving the same attachment again keeps the one file. It never changes, moves, shares or deletes other Drive files.',
       execution: { defaultEffect: 'action' },
       inputSchema: {
         type: 'object',
         properties: {
           messageId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' },
           attachmentName: { type: 'string', minLength: 1, maxLength: 255 },
+          position: { type: 'integer', minimum: 1, maximum: 100, description: 'The attachment’s position from a choose_attachment answer.' },
         },
         required: ['messageId'],
         additionalProperties: false,
@@ -498,6 +520,10 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
         if (typeof input.messageId !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/u.test(input.messageId)) throw new ToolRefusal('messageId must be the Gmail message id.');
         const messageId = input.messageId;
         const wanted = input.attachmentName === undefined ? undefined : text(input.attachmentName, 'attachmentName', 255).toLowerCase();
+        const position = input.position;
+        if (position !== undefined && (typeof position !== 'number' || !Number.isInteger(position) || position < 1 || position > 100)) {
+          throw new ToolRefusal('position must be an integer from 1 to 100.');
+        }
         const upload = google.uploadFile;
         if (!upload) throw new ToolFailure('Google Drive uploads are unavailable.');
         try {
@@ -506,16 +532,18 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
           const message = await gmail(() => google.request('gmail', `/users/me/messages/${encodeURIComponent(messageId)}?format=full`, { signal }));
           const attachments = mailAttachments(message.payload);
           if (!attachments.length) throw new ToolRefusal('That mail has no attachments to save.');
-          const chosen = wanted === undefined
-            ? (attachments.length === 1 ? attachments[0] : undefined)
-            : attachments.find((attachment) => attachment.name.toLowerCase() === wanted);
+          const named = wanted === undefined ? attachments : attachments.filter((attachment) => attachment.name.toLowerCase() === wanted);
+          const chosen = position !== undefined
+            ? (named === attachments || named.includes(attachments[position - 1]!) ? attachments[position - 1] : undefined)
+            : named.length === 1 ? named[0] : undefined;
           if (!chosen) {
             return {
               status: 'choose_attachment',
-              message: wanted === undefined
-                ? 'That mail has more than one attachment. Ask Dan which one, then call again with its name as attachmentName.'
-                : 'No attachment of that mail has that name. Call again with one of these names as attachmentName.',
-              attachments: attachments.slice(0, 20).map(({ name, mimeType, size }) => ({ name, type: typeLabel(mimeType), size })),
+              message: position !== undefined ? 'No attachment of that mail is at that position, so nothing was saved yet. Say which one to save.'
+                : wanted === undefined || named.length > 1
+                  ? `That mail has ${named.length} attachments${wanted === undefined ? '' : ' with that name'}, so nothing was saved yet. Say which one to save.`
+                  : 'No attachment of that mail has that name, so nothing was saved yet. Say which one to save.',
+              attachments: attachments.slice(0, 20).map(({ name, mimeType, size }, index) => ({ position: index + 1, name, type: typeLabel(mimeType), size })),
               note: UNTRUSTED_NOTE,
             };
           }
@@ -532,12 +560,11 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
               file: { id: savedFile.id, name: savedFile.name, link: driveLink(savedFile.id) },
               folder: { name: folder.name, ...(folder.id ? { id: folder.id, link: driveLink(folder.id) } : {}) },
               mail: { subject, ...(received ? { date: received } : {}) },
+              note: UNTRUSTED_NOTE,
             };
           };
-          // One mail attachment is filed once: a concurrent repeat waits for the first, and a later one finds its file.
-          let pending = filing.get(key);
-          if (!pending) {
-            pending = (async () => {
+          // One mail attachment is filed once: a concurrent repeat waits its turn, then finds the first one's file (changed: false).
+          return await exclusive(key, signal, async () => {
               const listing = await google.request('drive', `/files?${new URLSearchParams({
                 q: `appProperties has { key=${quoted(MAIL_PART_PROPERTY)} and value=${quoted(key)} } and trashed = false`,
                 pageSize: '1', spaces: 'drive', fields: 'files(id,name,mimeType)',
@@ -554,7 +581,7 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
                 return bytes;
               }, chosen.size || undefined);
               if (fetched.refused) return fetched.refused;
-              const folder = found ?? await jarvisFolder();
+              const folder = found ?? await jarvisFolder(signal);
               const created = await upload(new URLSearchParams({ fields: 'id,name,mimeType' }).toString(), {
                 name: chosen.name,
                 parents: [folder.id],
@@ -562,11 +589,11 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
                 description: `Saved by Jarvis from the mail "${subject}"${received ? ` received ${received}` : ''}.`,
                 appProperties: { [MAIL_PART_PROPERTY]: key },
               }, { bytes: fetched.bytes, contentType: chosen.mimeType }, signal);
+              if (typeof created.id !== 'string' || !new RegExp(idPattern, 'u').test(created.id)) {
+                throw new ToolFailure('Google Drive accepted the upload but I could not confirm the file. Check the Jarvis folder in Drive before trying again.', { outcomeUnknown: true });
+              }
               return saved(created, true, folder);
-            })().finally(() => { filing.delete(key); });
-            filing.set(key, pending);
-          }
-          return await pending;
+          });
         } catch (error) { return driveFailure(error); }
       },
     },

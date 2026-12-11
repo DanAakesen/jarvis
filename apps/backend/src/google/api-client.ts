@@ -100,7 +100,8 @@ async function readBytes(response: Response, maxBytes: number, tooLarge: () => G
 async function readJson(response: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<Record<string, unknown>> {
   let text: string;
   try {
-    text = new TextDecoder('utf-8', { fatal: false }).decode(await readBytes(response, maxBytes, () => new GoogleApiError('unavailable')));
+    // Over the limit stays `unavailable` for every caller, and says why, so a caller that set the limit can answer it as a size refusal.
+    text = new TextDecoder('utf-8', { fatal: false }).decode(await readBytes(response, maxBytes, () => new GoogleApiError('unavailable', undefined, 'too-large')));
   } catch (error) {
     if (error instanceof GoogleApiError) throw error;
     throw new GoogleApiError('unavailable');

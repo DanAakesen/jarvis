@@ -47,10 +47,10 @@ const policyText = Array.from({ length: 300 }, (_, index) =>
 export const driveIds = {
   root: 'fld-root', papers: 'fld-papers', policy: 'doc-policy', contract: 'pdf-contract', scan: 'pdf-scan', sheet: 'sheet-budget',
 } as const;
-export const mailIds = { invoice: 'msg-invoice', twoFiles: 'msg-two-files', plain: 'msg-plain' } as const;
+export const mailIds = { invoice: 'msg-invoice', twoFiles: 'msg-two-files', sameName: 'msg-same-name', plain: 'msg-plain' } as const;
 const attachmentBytes = testPdf('Invoice 114. Amount due: 1,000 DKK.');
 
-export function createFakeDrive(options: { consent?: boolean } = {}) {
+export function createFakeDrive(options: { consent?: boolean; upload?: 'uncertain' } = {}) {
   const files = new Map<string, FakeDriveFile>();
   const add = (file: FakeDriveFile) => files.set(file.id, file);
   add({ id: driveIds.root, name: 'My Drive', mimeType: 'application/vnd.google-apps.folder' });
@@ -80,13 +80,20 @@ export function createFakeDrive(options: { consent?: boolean } = {}) {
         parts: [attachmentPart('1', 'first.pdf', 'att-first'), attachmentPart('2', 'second.pdf', 'att-second')],
       },
     },
+    [mailIds.sameName]: {
+      id: mailIds.sameName, internalDate: String(Date.parse('2026-11-21T09:00:00Z')),
+      payload: {
+        mimeType: 'multipart/mixed', headers: [{ name: 'Subject', value: 'Two scans' }],
+        parts: [attachmentPart('1', 'scan.pdf', 'att-scan-1'), attachmentPart('2', 'scan.pdf', 'att-scan-2')],
+      },
+    },
     [mailIds.plain]: {
       id: mailIds.plain, internalDate: String(Date.parse('2026-11-20T08:00:00Z')),
       payload: { mimeType: 'text/plain', headers: [{ name: 'Subject', value: 'No files' }], body: { size: 2, data: Buffer.from('Hi').toString('base64url') } },
     },
   };
 
-  const calls: { readonly api: string; readonly method: string; readonly path: string }[] = [];
+  const calls: { readonly api: string; readonly method: string; readonly path: string; readonly query?: string }[] = [];
   let created = 0;
   const refuseWithoutConsent = () => {
     if (options.consent === false) throw new GoogleApiError('forbidden', 403, 'insufficient-scope');
@@ -123,7 +130,7 @@ export function createFakeDrive(options: { consent?: boolean } = {}) {
   const client: GoogleApiClient = {
     async request(api, path, { method = 'GET', body }) {
       const [route = '', query = ''] = path.split('?');
-      calls.push({ api, method, path: route });
+      calls.push({ api, method, path: route, query });
       const params = new URLSearchParams(query);
       if (api === 'gmail') {
         const attachment = /^\/users\/me\/messages\/([^/]+)\/attachments\/([^/]+)$/u.exec(route);
@@ -161,6 +168,7 @@ export function createFakeDrive(options: { consent?: boolean } = {}) {
     async uploadFile(_query, metadata, content) {
       calls.push({ api: 'drive', method: 'UPLOAD', path: '/files' });
       refuseWithoutConsent();
+      if (options.upload === 'uncertain') throw new GoogleApiError('uncertain');
       const id = `new-${++created}`;
       add({ ...(metadata as unknown as FakeDriveFile), id, content: content.bytes, modifiedTime: '2026-11-23T08:00:00.000Z' });
       return shape(files.get(id)!);
