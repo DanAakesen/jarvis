@@ -59,7 +59,9 @@ struct JarvisHealthStepsTab: View {
                         )
                     },
                     height: JarvisHealthLayout.weekBarHeight,
-                    topAxisLabel: buckets.compactMap { JarvisHealthBuckets.average(values, in: $0) }.max().map { format.thousands($0) },
+                    // The top of the scale, which reaches the target when the target is higher than every bar.
+                    topAxisLabel: (buckets.compactMap { JarvisHealthBuckets.average(values, in: $0) } + [dailyTarget ?? 0])
+                        .max().flatMap { $0 > 0 ? format.thousands($0) : nil },
                     goal: dailyTarget
                 )
                 .accessibilityElement(children: .ignore)
