@@ -213,6 +213,24 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: body), valid)
     }
 
+    func testOnlyThePresentStandingInstructionIsAcceptedAsAModeInstruction() throws {
+        func patch(_ mode: String) -> JarvisSettingsPatch {
+            .init(areas: ["personality": ["modeInstructions": .object([mode: .string("Be brief.")])]])
+        }
+        try JarvisSettingsLogic.validateSettingsPatch(patch("present"))
+        for retired in ["away", "on_the_move"] {
+            XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(patch(retired)))
+        }
+    }
+
+    func testNowFeedDecodesWithAndWithoutTheRetiredAwayModeField() throws {
+        let base = #""running":[],"items":[],"updatedAt":"2026-10-30T09:34:00Z","confirmations":[]"#
+        for body in ["{\(base),\"awayMode\":false}", "{\(base)}"] {
+            let feed = try JSONDecoder().decode(JarvisNowFeed.self, from: Data(body.utf8))
+            XCTAssertEqual(feed.updatedAt, "2026-10-30T09:34:00Z")
+        }
+    }
+
     func testOwnerCanReadEditAndReopenBothTargetPages() async throws {
         for training in [true, false] {
             let kind = training ? "training" : "nutrition"

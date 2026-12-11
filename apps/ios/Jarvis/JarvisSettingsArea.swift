@@ -264,8 +264,6 @@ struct JarvisSettingsArea: View {
                       action: .page(.proactive)),
                 .init(id: "savedMemories", title: JarvisSettingsCopy.savedMemories, note: JarvisSettingsCopy.savedMemoriesNote,
                       action: .page(.savedMemories)),
-                .init(id: "routines", title: JarvisSettingsCopy.routines, note: JarvisSettingsCopy.routinesNote,
-                      action: .page(.routines)),
             ]
         case .models:
             [
@@ -511,9 +509,6 @@ struct JarvisSettingsArea: View {
             JarvisSettingsNotificationsPage()
         case .savedMemories:
             JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
-        case .routines:
-            JarvisRoutinesSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
                 .toolbar(.visible, for: .navigationBar)
         case .trainingTargets:
             JarvisTargetsSettingsView(

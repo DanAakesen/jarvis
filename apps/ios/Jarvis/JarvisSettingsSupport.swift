@@ -137,7 +137,7 @@ enum JarvisSettingsCopy {
     static let groupPhoneNote = "Appearance, notifications, location"
     static let groupAccount = "Account"
 
-    static let instructionsNote = "Soul, About me, presence, daily brief"
+    static let instructionsNote = "Soul, About me, standing instruction, daily brief"
     static let minimiseWindows = "Minimise windows for voice"
     static let minimiseWindowsNote = "On the PC, when voice starts"
     static let memory = "Memory"
@@ -151,7 +151,6 @@ enum JarvisSettingsCopy {
     static let memoryUnavailable = "Memory settings are not in this account's settings yet."
     static let proactive = "Proactive"
     static let savedMemories = "Saved memories"
-    static let routines = "Routines"
 
     static let chatModel = "Chat model"
     static let reasoning = "Reasoning"
@@ -226,7 +225,6 @@ enum JarvisSettingsCopy {
     static let appearanceNote = "Theme, mode and surfaces"
     static let proactiveNote = "Checks, sources and budget"
     static let savedMemoriesNote = "What Jarvis has kept"
-    static let routinesNote = "Daily and weekly routines"
     static let modelsNote = "Chat model and coding agents"
     static let roleModelsNote = "A model for each role"
     static let deploymentsNote = "Model deployments"
