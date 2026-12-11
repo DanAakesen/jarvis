@@ -12,10 +12,11 @@ permissions:
 jobs:
   app:
     name: iPhone app builds
-    # Compile only, no Simulator run: the full iPhone app with every target it embeds must build before merge.
+    # The full iPhone app with every target it embeds must build before merge, and the bottom navigation must answer
+    # real taps in the Simulator (JarvisUITests, #2395).
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 40
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -34,13 +35,33 @@ jobs:
         run: |
           set -o pipefail
           xcodegen generate
-          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
-      - name: Upload build log
-        if: failure()
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build-for-testing | tee "$RUNNER_TEMP/phone-build.log"
+      - name: Tap the bottom navigation in the simulator
+        working-directory: apps/ios
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          SIM_ID="$(xcrun simctl list devices available --json             | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$SIM_ID" ]]; then echo "::error::No iPhone Pro simulator is available."; exit 1; fi
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/PhoneBuild"             -resultBundlePath "$RUNNER_TEMP/navigation.xcresult" -only-testing:JarvisUITests             CODE_SIGNING_ALLOWED=NO test-without-building | tee "$RUNNER_TEMP/navigation-test.log"
+      - name: Export the navigation test pictures
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -d "$RUNNER_TEMP/navigation.xcresult" ]]; then
+            mkdir -p "$RUNNER_TEMP/navigation-pictures"
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/navigation.xcresult"               --output-path "$RUNNER_TEMP/navigation-pictures" || echo "::warning::Could not export the test pictures."
+          fi
+      - name: Upload build log and navigation test results
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: iphone-app-build-log
-          path: ${{ runner.temp }}/phone-build.log
+          path: |
+            ${{ runner.temp }}/phone-build.log
+            ${{ runner.temp }}/navigation-test.log
+            ${{ runner.temp }}/navigation-pictures
           retention-days: 7
 
   linux:
@@ -63,7 +84,7 @@ jobs:
           ruby -ryaml -e '
             project = YAML.safe_load_file("apps/ios/project.yml")
             abort "unexpected iOS target" unless project.dig("targets", "Jarvis", "platform") == "iOS"
-            abort "unexpected iOS targets" unless project["targets"].keys == ["Jarvis", "JarvisWatch", "JarvisWatchWidgets", "JarvisBroadcast", "JarvisVoiceActivity", "JarvisWidgets"]
+            abort "unexpected iOS targets" unless project["targets"].keys == ["Jarvis", "JarvisWatch", "JarvisWatchWidgets", "JarvisBroadcast", "JarvisVoiceActivity", "JarvisWidgets", "JarvisUITests"]
             abort "iPhone application target is required" unless project.dig("targets", "Jarvis", "type") == "application"
             abort "paired Watch app target is required" unless project.dig("targets", "JarvisWatch", "platform") == "watchOS" && project.dig("targets", "JarvisWatch", "type") == "application"
             abort "Watch complications target is required" unless project.dig("targets", "JarvisWatchWidgets", "platform") == "watchOS" && project.dig("targets", "JarvisWatchWidgets", "type") == "app-extension"
