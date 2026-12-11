@@ -1140,7 +1140,8 @@ struct JarvisLiveIcon: View {
     var body: some View {
         let moves = isAnimated && !reduceMotion && theme.motion.scale > 0 && isVisible && scenePhase == .active
         let color = design.palette.accent
-        let scale = max(0.05, theme.motion.scale)
+        // The loop takes as much longer as a transition does: Full as designed, Calm slower.
+        let scale = max(0.05, JarvisDesignTokens.Motion.durationFactor(scale: theme.motion.scale))
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moves)) { timeline in
             let time: Double? = moves ? timeline.date.timeIntervalSinceReferenceDate / scale : nil
             Canvas { context, canvas in

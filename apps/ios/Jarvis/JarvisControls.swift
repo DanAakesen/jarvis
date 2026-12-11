@@ -542,7 +542,7 @@ struct JarvisComposerTrailingButton: View {
                         .keyframeAnimator(initialValue: Burst(), trigger: sends) { ring, burst in
                             ring.scaleEffect(burst.scale).opacity(burst.opacity)
                         } keyframes: { _ in
-                            let duration = 0.6 * max(0.05, theme.motion.scale)
+                            let duration = 0.6 * max(0.05, JarvisDesignTokens.Motion.durationFactor(scale: theme.motion.scale))
                             KeyframeTrack(\.scale) {
                                 MoveKeyframe(1)
                                 CubicKeyframe(1.7, duration: duration)
