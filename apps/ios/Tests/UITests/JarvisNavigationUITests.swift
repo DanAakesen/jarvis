@@ -39,6 +39,67 @@ final class JarvisNavigationUITests: XCTestCase {
         pinNotes()
     }
 
+    /// Opens every page the navigation reaches (#2435: Usage, Proactive and Notes crashed on open): Home and Chat
+    /// from the bar, each page in the More wheel, and Settings from the gear. After each one the app must still be
+    /// running and the page's own content must be on screen. A crash is reported with the page that caused it, and
+    /// the app is launched again so the remaining pages are still checked in the same run.
+    func testEveryDestinationOpens() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        tapNavigation("chat", opens: .chat)
+        tapNavigation("today", opens: .today)
+        for page in Self.morePages {
+            openMore()
+            let row = element("navigation.\(page.rawValue)")
+            guard row.waitForExistence(timeout: 3) else {
+                attachTree("open-\(page.rawValue)-no-row")
+                XCTFail("[open-\(page.rawValue)] the More wheel has no \(page.rawValue) row")
+                tapIcon("more")
+                continue
+            }
+            point(row.frame.minX + 60, row.frame.midY).tap()
+            expectPageOpened(page)
+        }
+        openMore()
+        openSettings("every-destination")
+        XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
+    }
+
+    /// The More pages in the wheel's order, and the element each one shows once its own content is on screen.
+    private static let morePages: [Page] = [.status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage]
+
+    private static func rootElement(of page: Page) -> String {
+        switch page {
+        case .calendar: "calendar.page"
+        case .softwareFactory: "factory.page"
+        case .health: "health."
+        default: "\(page.rawValue).scroll"
+        }
+    }
+
+    /// The page's root element; Health has no single root, so any of its own elements counts.
+    private func pageContent(_ page: Page) -> XCUIElement {
+        let id = Self.rootElement(of: page)
+        guard id.hasSuffix(".") else { return element(id) }
+        return app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", id)).firstMatch
+    }
+
+    private func expectPageOpened(_ page: Page) {
+        let name = "open-\(page.rawValue)"
+        let opened = screen(page).waitForExistence(timeout: 10) && pageContent(page).waitForExistence(timeout: 10)
+        // A page that loads after it appears can still crash: give it two seconds.
+        _ = waitUntil(timeout: 2) { self.app.state != .runningForeground }
+        let running = app.state == .runningForeground
+        XCTAssertTrue(running, "[\(name)] the app stopped running after opening \(page.rawValue) (state \(app.state.rawValue))")
+        XCTAssertTrue(opened || !running, "[\(name)] \(page.rawValue) did not show \(Self.rootElement(of: page))")
+        if running {
+            if !opened { attachTree(name) }
+            snapshot(name)
+        } else {
+            // A crash: start again on Home so the remaining pages are still opened in this run.
+            launch(["--ui-test-navigation", "--ui-test-today"])
+        }
+    }
+
     /// Holds Notes until it lifts and lets go where it is: no page opens and More stays open.
     private func holdInPlace() {
         let row = element("navigation.notes")
@@ -108,9 +169,16 @@ final class JarvisNavigationUITests: XCTestCase {
         record("settings-\(attempt)", page: .settings)
     }
 
+    /// A tap the shell missed (the page did not change within 5 s) is repeated once before the step fails: on two
+    /// pull requests the first tap on Chat was lost at random on a busy Simulator.
     private func tapNavigation(_ id: String, opens page: Page) {
         tapIcon(id)
-        XCTAssertTrue(screen(page).waitForExistence(timeout: 5), "\(page.rawValue) did not open from the navigation")
+        var opened = screen(page).waitForExistence(timeout: 5)
+        if !opened {
+            tapIcon(id)
+            opened = screen(page).waitForExistence(timeout: 5)
+        }
+        XCTAssertTrue(opened, "\(page.rawValue) did not open from the navigation")
         record("tap-\(id)", page: page)
     }
 
@@ -155,17 +223,22 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(row.exists && abs(row.frame.midY - before) < 5,
                       "The More wheel scrolled while a title was lifted (Notes \(before) -> \(row.exists ? row.frame.midY : -1))")
         // A picture only: the pin has moved More, so the icon positions read at launch no longer hold.
-        step += 1
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = String(format: "%02d-", step) + "pin-notes"
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        snapshot("pin-notes")
     }
 
     // MARK: Checks
 
     private enum Page: String {
-        case today, chat, settings, notes
+        case today, chat, settings, notes, status, proactive, calendar, health, softwareFactory, usage
+    }
+
+    /// Attaches a picture of the screen without judging the navigation.
+    private func snapshot(_ name: String) {
+        step += 1
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = String(format: "%02d-", step) + name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     /// Asserts the navigation for the page shown, or for the open More menu when `page` is nil, and attaches a picture.

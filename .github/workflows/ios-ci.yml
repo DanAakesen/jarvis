@@ -70,6 +70,7 @@ jobs:
           path: |
             ${{ runner.temp }}/navigation/navigation-test.log
             ${{ runner.temp }}/navigation/navigation-pictures
+            ${{ runner.temp }}/navigation/crash-reports
           retention-days: 7
 
   linux:
