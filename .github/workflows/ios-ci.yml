@@ -13,7 +13,7 @@ jobs:
   app:
     name: iPhone app builds
     # The full iPhone app with every target it embeds must build before merge. A pull request that changes the
-    # navigation shell also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
+    # app's Swift sources also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
     timeout-minutes: 40
@@ -35,10 +35,10 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Only pull requests that change the root shell, the bottom navigation and More sheet, the gate, the
-          # navigation model, or the test itself pay for the Simulator run. TestFlight runs it before every upload.
+          # Only pull requests that change the app's Swift sources (apps/ios/Jarvis/), the navigation model, the UI
+          # test or this setup pay for the Simulator run. The pull request check is the gate; TestFlight does not run it.
           RUN=false
-          if [[ -n "$BASE" ]] && git fetch --no-tags --depth=1 origin "$BASE"             && git diff --name-only "$BASE" HEAD | grep -qE '^(apps/ios/Jarvis/(ContentView|JarvisAppShell|JarvisGateRootView|JarvisApp)\.swift|apps/ios/Shared/JarvisNavigationModel\.swift|apps/ios/Tests/UITests/|apps/ios/project\.yml|\.github/scripts/ios_navigation_tap_test\.sh|\.github/workflows/ios-ci\.yml)'; then
+          if [[ -n "$BASE" ]] && git fetch --no-tags --depth=1 origin "$BASE"             && git diff --name-only "$BASE" HEAD | grep -qE '^(apps/ios/Jarvis/|apps/ios/Shared/JarvisNavigationModel\.swift|apps/ios/Tests/UITests/|apps/ios/project\.yml|\.github/scripts/ios_navigation_tap_test\.sh|\.github/workflows/ios-ci\.yml)'; then
             RUN=true
           fi
           echo "Navigation tap test: $RUN"
