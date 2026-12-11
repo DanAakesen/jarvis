@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { niceStep } from "../design/charts";
 import { layoutFlow } from "./flow";
 
 /** The colour of the nth largest group. Past the fourth, groups share the neutral "Other" colour. */
@@ -16,23 +17,23 @@ function useWidth() {
   return [host, width] as const;
 }
 
-function niceStep(max: number, ticks: number) {
-  const raw = max / ticks, power = 10 ** Math.floor(Math.log10(raw || 1));
-  return [1, 2, 2.5, 5, 10].map(m => m * power).find(step => step >= raw) ?? raw;
-}
-
 export type Bucket = { at: number; label: string; tick: string; total: number; parts: number[] };
 
-/** Cost per interval as stacked bars with a value axis, gridlines and the unit. Every bar is a button: it reads out
- *  its exact values on hover or focus and selects its interval when pressed. */
-export function CostChart({ buckets, series, unit, format, selected, onSelect, height = 232, label }: {
-  buckets: Bucket[]; series: { name: string; colour: string }[]; unit: string; format: (value: number) => string;
+/** How the cost per interval is drawn. */
+export type CostType = "stacked" | "grouped" | "line" | "area";
+
+/** Cost per interval with a value axis, gridlines and the unit: stacked or grouped bars, a line per group, or a
+ *  stacked area. Every interval is a button: it reads out its exact values on hover or focus and selects its interval
+ *  when pressed. */
+export function CostChart({ buckets, series, unit, format, selected, onSelect, height = 232, label, type = "stacked" }: {
+  type?: CostType; buckets: Bucket[]; series: { name: string; colour: string }[]; unit: string; format: (value: number) => string;
   selected: number | null; onSelect: (at: number | null) => void; height?: number; label: string;
 }) {
   const id = useId();
   const [host, width] = useWidth(), [at, setAt] = useState<number | null>(null);
   const count = buckets.length;
-  const top = Math.max(...buckets.map(b => b.total), 0);
+  const apart = type === "grouped" || type === "line", used = series.map((_, part) => part).filter(part => buckets.some(b => b.parts[part] > 0));
+  const top = Math.max(...buckets.flatMap(b => apart ? b.parts : [b.total]), 0);
   const step = niceStep(top || 1, 4), max = Math.max(step, Math.ceil(top / step) * step);
   const left = 46, right = 4, bottom = 20, pad = 24, plotW = Math.max(0, width - left - right), plotH = height - bottom - pad;
   const slot = count ? plotW / count : 0, bar = Math.max(1, Math.min(22, slot - Math.min(3, slot * .25)));
@@ -49,14 +50,27 @@ export function CostChart({ buckets, series, unit, format, selected, onSelect, h
       {ticks.map(v => <g key={v}><line className={v ? "jv-grid" : "jv-base"} x1={left} x2={width - right} y1={Math.round(y(v)) + .5} y2={Math.round(y(v)) + .5} />
         <text className="jv-tick" x={left - 6} y={y(v) + 4} textAnchor="end">{format(v)}</text></g>)}
       {buckets.map((b, i) => i % every === 0 && <text key={b.at} className="jv-tick" x={cx(i)} y={height - 5} textAnchor="middle">{b.tick}</text>)}
-      {buckets.map((b, i) => {
+      {(type === "stacked" || type === "grouped") && buckets.map((b, i) => {
         let base = 0;
+        const wide = type === "grouped" ? bar / Math.max(1, used.length) : bar;
         return <g key={b.at} opacity={(selected === null || selected === b.at) && (at === null || at === i) ? 1 : .5}>{b.parts.map((v, part) => {
-          const from = base;
+          const from = type === "grouped" ? 0 : base, x = cx(i) - bar / 2 + (type === "grouped" ? used.indexOf(part) * wide : 0), w = Math.max(1, type === "grouped" && wide > 3 ? wide - 1 : wide);
           base += v;
-          return v > 0 && <rect key={part} x={cx(i) - bar / 2} width={bar} y={y(from + v)} height={Math.max(1, y(from) - y(from + v) - (from && bar > 3 ? 1 : 0))} rx={bar > 4 ? 1.5 : 0} fill={series[part].colour} />;
+          return v > 0 && <rect key={part} className="jv-mark" x={x} width={w} y={y(from + v)} height={Math.max(1, y(from) - y(from + v) - (from && bar > 3 ? 1.5 : 0))} rx={Math.min(2, w / 2)} fill={series[part].colour} />;
         })}</g>;
       })}
+      {(type === "line" || type === "area") && count > 0 && used.map((part, n) => {
+        // A stacked area stands on the groups below it; a line is the group's own value.
+        const under = (i: number) => type === "area" ? used.slice(0, n).reduce((sum, below) => sum + buckets[i].parts[below], 0) : 0;
+        const line = buckets.map((b, i) => (i ? "L" : "M") + cx(i).toFixed(1) + " " + y(under(i) + b.parts[part]).toFixed(1)).join("");
+        const back = buckets.map((_, k) => "L" + cx(count - 1 - k).toFixed(1) + " " + y(under(count - 1 - k)).toFixed(1)).join("");
+        return <g key={part} className="jv-stroke">
+          {type === "area" && <path d={line + back + "Z"} fill={series[part].colour} opacity={.26} />}
+          <path d={line} fill="none" stroke={series[part].colour} strokeWidth={1.75} strokeLinejoin="round" strokeLinecap="round" />
+          {(at !== null || count === 1) && <circle className="jv-dot-mark" cx={cx(at ?? 0)} cy={y(under(at ?? 0) + buckets[at ?? 0].parts[part])} r={3.5} fill={series[part].colour} />}
+        </g>;
+      })}
+      {(type === "line" || type === "area") && at !== null && <line className="jv-cross" x1={cx(at)} x2={cx(at)} y1={pad} y2={pad + plotH} />}
     </svg>
     <div className="jv-usage-bars" style={{ left, right, top: pad, height: plotH }} onPointerLeave={() => setAt(null)}>
       {buckets.map((b, i) => <button type="button" key={b.at} aria-pressed={selected === b.at} aria-label={b.label + " · " + format(b.total) + " " + unit}

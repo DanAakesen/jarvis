@@ -1,19 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CaretRight, Check, FileText, FolderOpen, FolderPlus, FolderSimple, ListNumbers, MagnifyingGlass, PencilSimple, Plus, PushPin, SlidersHorizontal, Stack, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowUpRight, CaretRight, Check, FileText, FolderOpen, FolderPlus, FolderSimple, ListNumbers, MagnifyingGlass, PencilSimple, Plus, PushPin, SlidersHorizontal, Stack, X } from "@phosphor-icons/react";
+import { DateTimeInput } from "../design/DateInput";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
 import { MarkdownText } from "../ui/MarkdownText";
 import { noteKeys, NoteToolbar } from "./NoteToolbar";
-import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh } from "./DesktopParts";
+import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
 import { gymSession, liftError, readLifts, sessions, sessionTitle } from "./gym-note";
 import { wordCount } from "./task-week.mjs";
 import { formatDate, type Library, type Note } from "./useLibrary";
 import { useNoteSearch } from "./useNoteSearch";
+import { NoteContextMenu, useNoteMenu } from "./NoteMenu";
+import { FolderContextMenu, useFolderMenu } from "./FolderMenu";
 import "../design/library.css";
 
 type Mode = "edit" | "read";
 type View = "folder" | "pinned" | "unsaved";
 // A note opens for writing; reading is the view someone turns to, and the choice is kept.
 const modeKey = "jarvis.windows.notes.mode";
+/** The next note opened in Notes opens for writing, for an action that says Edit. */
+export function keepEditing() { try { localStorage.setItem(modeKey, "edit"); } catch { /* The note then opens in the view that was last used. */ } }
 // A long vault is drawn a page at a time, so opening Notes stays quick.
 const page = 200;
 
@@ -26,7 +31,14 @@ export function firstLine(body: string) {
   return line.length > 120 ? line.slice(0, 120) + "…" : line;
 }
 
-function NoteDetail({ library, note, existing, mode, setMode }: { library: Library; note: Note; existing: boolean; mode: Mode; setMode: (mode: Mode) => void }) {
+/** Whether a note opens for writing or for reading. The choice is kept, and is the same wherever a note is shown. */
+export function useNoteMode() {
+  const [mode, setModeState] = useState<Mode>(() => { try { return localStorage.getItem(modeKey) === "read" ? "read" : "edit"; } catch { return "edit"; } });
+  function setMode(next: Mode) { setModeState(next); try { localStorage.setItem(modeKey, next); } catch { /* The choice then lasts for this visit only. */ } }
+  return [mode, setMode] as const;
+}
+
+export function NoteDetail({ library, note, existing, mode, setMode, pane }: { library: Library; note: Note; existing: boolean; mode: Mode; setMode: (mode: Mode) => void; pane?: RecordPane }) {
   const { notes } = library;
   const { anchor } = notes;
   const title = useRef<HTMLInputElement>(null);
@@ -76,7 +88,7 @@ function NoteDetail({ library, note, existing, mode, setMode }: { library: Libra
     if (path) { setLinkError(""); library.openSource(path); }
     else setLinkError("This link does not identify a unique note in your vault.");
   }
-  const close = existing ? library.backFromNote : notes.discard;
+  const close = !existing ? notes.discard : pane?.close ?? library.backFromNote;
 
   return <form className="jv-panel jv-lib-detail" aria-label={existing ? note.title || "Note" : "New note"} inert={library.saving || undefined}
     onSubmit={event => { event.preventDefault(); submit(); }}
@@ -85,10 +97,11 @@ function NoteDetail({ library, note, existing, mode, setMode }: { library: Libra
       if (event.key === "Enter" && (event.ctrlKey || event.metaKey || event.target === title.current)) { event.preventDefault(); submit(); }
       else if (existing && event.key === "Escape" && (event.target === title.current || event.target instanceof HTMLTextAreaElement)) {
         event.preventDefault(); event.stopPropagation();
-        if (changed) library.saveNote(); else { notes.finishTitle(titleBeforeTyping.current); library.backFromNote(); }
+        if (changed) library.saveNote(); else { notes.finishTitle(titleBeforeTyping.current); close(); }
       }
     }}>
     <header className="jv-panel__head">
+      {pane?.back && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={pane.back.label} title={pane.back.label} onClick={pane.back.go}><ArrowLeft size={14} aria-hidden="true" /></button>}
       <span className="jv-sub jv-trunc">{existing ? folderName(anchor?.folder ?? note.folder) : "New note"}</span>
       {unsaved && <span className="jv-status jv-status--caution"><PencilSimple aria-hidden="true" />{existing ? "Unsaved changes" : "Not saved yet"}</span>}
       <span className="jv-grow" />
@@ -100,6 +113,7 @@ function NoteDetail({ library, note, existing, mode, setMode }: { library: Libra
         <select className="jv-select" aria-label="Folder" value={note.folder} onChange={event => notes.change({ ...note, folder: event.target.value })}>
           {[...new Set(["", ...library.directories, note.folder])].map(path => <option key={path} value={path}>{folderName(path)}</option>)}</select></label>
       {existing && <DeleteRecord kind="note" title={note.title} library={library} />}
+      {pane && existing && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={pane.open.label} title={pane.open.label} onClick={pane.open.go}><ArrowUpRight size={14} aria-hidden="true" /></button>}
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close note" title="Close note" onClick={close}><X size={14} aria-hidden="true" /></button>
     </header>
     {shown === "edit" && <NoteToolbar field={body} onChange={write} />}
@@ -118,7 +132,7 @@ function NoteDetail({ library, note, existing, mode, setMode }: { library: Libra
           <select className="jv-select" aria-label="Session" value={session.name} onChange={event => changeSession(event.target.value, session.date + "T" + session.time)}>
             {sessions.map(name => <option key={name} value={name}>{sessionTitle(name)}</option>)}</select>
           <span className="jv-form__label">Performed</span>
-          <label className="jv-field jv-lib-stamp"><input type="datetime-local" aria-label="Performed" value={session.date + "T" + session.time} onChange={event => changeSession(session.name, event.currentTarget.value)} /></label>
+          <span className="jv-field jv-lib-stamp"><DateTimeInput label="Performed" value={session.date + "T" + session.time} onChange={value => changeSession(session.name, value)} /></span>
         </div>}
         {lifts.map((lift, index) => <div className="jv-lib-lift" key={index}>
           <label>Exercise<span className="jv-field"><input maxLength={80} value={lift.values.exercise} onChange={event => notes.change({ ...note, body: lift.change("exercise", event.currentTarget.value) })} /></span></label>
@@ -166,14 +180,14 @@ export function NotesDesktop({ library }: { library: Library }) {
   const { notes, folder, setFolder, newNote } = library;
   const { draft, anchor, query } = notes;
   const indexed = useNoteSearch(library.account, query, library.revision);
+  const menu = useNoteMenu(), folderMenu = useFolderMenu();
   const [view, setView] = useState<View>("folder");
   const [ordering, setOrdering] = useState(false);
   const [adding, setAdding] = useState(false), [name, setName] = useState("");
   const [limit, setLimit] = useState(page);
   const [opening, setOpening] = useState("");
-  const [mode, setModeState] = useState<Mode>(() => { try { return localStorage.getItem(modeKey) === "read" ? "read" : "edit"; } catch { return "edit"; } });
+  const [mode, setMode] = useNoteMode();
   const change = useChange();
-  function setMode(next: Mode) { setModeState(next); try { localStorage.setItem(modeKey, next); } catch { /* The choice then lasts for this visit only. */ } }
   // A folder chosen from elsewhere (a link in a note, Search, a task's source note) brings the list back to that folder.
   useEffect(() => { setView("folder"); setLimit(page); }, [folder]);
   useEffect(() => { if (opening && (anchor?.id === opening || library.error)) setOpening(""); }, [opening, anchor?.id, library.error]);
@@ -200,7 +214,7 @@ export function NotesDesktop({ library }: { library: Library }) {
   for (const task of library.tasks.items) if (!task.done) openTasks.set(task.noteId, (openTasks.get(task.noteId) ?? 0) + 1);
 
   const listed = search
-    ? library.remote && indexed.connected ? indexed.rows.map(note => ({ ...note, pinned: pins.includes(note.id) }))
+    ? library.remote && indexed.connected ? menu.visible(indexed.rows, notes.items).map(note => ({ ...note, pinned: pins.includes(note.id) }))
       : notes.rows.filter(note => [note.title, note.body, note.folder].some(text => text.toLowerCase().includes(search)))
     : view === "pinned" ? pinned
       : view === "unsaved" ? pending.map(edit => edit.draft)
@@ -253,7 +267,7 @@ export function NotesDesktop({ library }: { library: Library }) {
     }
     event.preventDefault();
   }
-  function open(note: Note) {
+  function open(note: Pick<Note, "id">) {
     if (library.remote && note.id !== anchor?.id) setOpening(note.id);
     void notes.open(note.id);
   }
@@ -266,7 +280,7 @@ export function NotesDesktop({ library }: { library: Library }) {
           {kids ? <button type="button" className="jv-lib-twist" tabIndex={-1} aria-label={(expanded ? "Collapse " : "Expand ") + leaf} data-open={expanded} onClick={() => expand(item, !expanded)}><CaretRight size={11} weight="bold" aria-hidden="true" /></button>
             : <span className="jv-lib-twist" aria-hidden="true" />}
           <button type="button" className={"jv-menu-row jv-lib-row" + (view === "folder" && !search && folder === item ? " is-active" : "")} data-path={item} aria-expanded={expanded}
-            aria-current={view === "folder" && folder === item || undefined} aria-label={"Folder: " + item} title={item} onClick={() => choose(item)}>
+            aria-current={view === "folder" && folder === item || undefined} aria-label={"Folder: " + item} title={item} onClick={() => choose(item)} {...folderMenu.bind(item)}>
             {expanded && kids ? <FolderOpen size={15} aria-hidden="true" /> : <FolderSimple size={15} aria-hidden="true" />}
             <span className="jv-grow jv-trunc">{leaf}</span><span className="jv-faint">{counts.get(item) ?? 0}</span></button>
           {ordering && folders.length > 1 && <MoveButtons name={leaf} ids={folders} index={index} disabled={change.busy} onChange={list => void change.perform(() => library.orderFolders(path, list))} />}
@@ -281,7 +295,7 @@ export function NotesDesktop({ library }: { library: Library }) {
     const text = firstLine(note.body);
     const meta = [note.id === opening ? "Opening…" : "", away ? folderName(note.folder) : "", tasks ? plural(tasks, "open task") : "", note.body.trim() ? plural(wordCount(note.body), "word") : ""].filter(Boolean).join(" · ");
     return <div className="jv-lib-noterow" key={note.id}>
-      <button type="button" className={"jv-note" + (selected ? " is-selected" : "")} data-record-id={note.id} aria-current={selected || undefined} aria-label={`Open note: ${note.title || "Untitled note"}`} onClick={() => open(note)}>
+      <button type="button" className={"jv-note" + (selected ? " is-selected" : "")} data-record-id={note.id} aria-current={selected || undefined} aria-label={`Open note: ${note.title || "Untitled note"}`} onClick={() => open(note)} {...(notes.edits.get(note.id)?.anchor === null ? {} : menu.bind(note))}>
         <span className="jv-note__top"><b className="jv-trunc">{note.title || "Untitled note"}</b></span>
         {text && <span className="jv-note__text jv-trunc">{text}</span>}
         {(note.pinned || edited || meta) && <span className="jv-note__meta">{note.pinned && <PushPin weight="fill" aria-label="Pinned" />}{edited && <PencilSimple aria-label="Unsaved changes" />}<span className="jv-trunc">{meta}</span></span>}
@@ -355,5 +369,7 @@ export function NotesDesktop({ library }: { library: Library }) {
       {draft ? <NoteDetail key={draft.id} library={library} note={draft} existing={!!anchor} mode={mode} setMode={setMode} />
         : <section className="jv-panel jv-lib-detail" aria-label="Note detail"><div className="jv-empty"><FileText aria-hidden="true" /><strong>Select a note</strong><span>It opens here to read and edit.</span></div></section>}
     </div>
+    <NoteContextMenu menu={menu} library={library} onEdit={note => { setMode("edit"); open(note); }} onDeleted={note => { if (opening === note.id) setOpening(""); }} />
+    <FolderContextMenu menu={folderMenu} library={library} notesIn={path => notes.items.filter(note => note.folder === path || note.folder.startsWith(path + "/")).length} />
   </div>;
 }

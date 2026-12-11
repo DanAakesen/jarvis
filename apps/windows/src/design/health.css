@@ -63,7 +63,21 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 .jv-hl-rowbtn:hover { background: var(--fill-control); } .jv-hl-rowbtn > span { flex: 1; min-width: 0; display: flex; flex-direction: column; } .jv-hl-rowbtn b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-hl-rowbtn small, .jv-hl-rowbtn em { font-size: 12px; font-style: normal; color: var(--ink-faint); white-space: nowrap; } .jv-hl-rowbtn > svg { flex: none; color: var(--ink-faint); }
 .jv-hl-metric { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-hl-metric:last-child { border-bottom: 0; }
-.jv-hl-thirds { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: 1; } .jv-hl-thirds > div { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; padding: var(--jv-pad); } .jv-hl-thirds > div + div { border-left: 1px solid var(--line); }
+.jv-hl-stat > span > .jv-key { display: inline-block; margin-right: 6px; }
+.jv-hl-panel[data-hl-panel=Body] .jv-chart--fill { min-height: 190px; }
+/* Recovery: a figure, its level, where that sits between the worst and the best level, and what to aim for. */
+.jv-hl-rec { display: flex; flex-direction: column; gap: 6px; padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-hl-rec:last-child { border-bottom: 0; }
+.jv-hl-rec__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); font-size: 12px; color: var(--ink-muted); } .jv-hl-rec__head > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-hl-rec__now { display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; font-size: 12px; } .jv-hl-rec__now > b { display: flex; align-items: baseline; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.jv-hl-rec__now > .jv-faint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .jv-hl-rec__now > svg { flex: none; align-self: center; margin-left: auto; }
+.jv-hl-rec__note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ink-muted); } .jv-hl-rec__note .jv-delta { vertical-align: baseline; }
+.jv-hl-levels { display: flex; flex-direction: column; gap: 4px; padding-top: 3px; }
+.jv-hl-levels__bar { position: relative; display: flex; gap: 2px; height: 6px; }
+.jv-hl-levels__bar > i { flex: 1; border-radius: 2px; background: var(--c); opacity: .28; transition: opacity var(--jv-base); } .jv-hl-levels__bar > i.is-now { opacity: 1; }
+.jv-hl-levels__bar > i.is-positive { --c: var(--positive); } .jv-hl-levels__bar > i.is-caution { --c: var(--caution); } .jv-hl-levels__bar > i.is-critical { --c: var(--critical); }
+.jv-hl-levels__bar > b { position: absolute; top: -3px; bottom: -3px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--ink); box-shadow: 0 0 0 2px var(--surface); transition: left var(--jv-slow); }
+.jv-hl-levels__cuts { position: relative; height: 12px; font-size: 10.5px; line-height: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; } .jv-hl-levels__cuts > span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.jv-hl-compare { flex-wrap: wrap; } .jv-hl-compare .jv-field { flex: 1 1 90px; }.jv-hl-thirds { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: 1; } .jv-hl-thirds > div { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; padding: var(--jv-pad); } .jv-hl-thirds > div + div { border-left: 1px solid var(--line); }
 .jv-hl-thirds .jv-chart { margin-top: auto; }
 .jv-hl-bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px var(--space-3); align-items: center; font-size: 12px; } .jv-hl-bars > div { display: contents; }
 .jv-hl-bars span { color: var(--ink-muted); } .jv-hl-bars b { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; } .jv-hl-bars .jv-kpi__bar { display: block; margin: 0; }
@@ -87,13 +101,16 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 .health-capture fieldset:has([name=exercise]) { grid-template-columns: repeat(3, minmax(0, 1fr)); } .health-capture label { min-width: 0; }
 .health-capture fieldset:has([name=exercise]):not(:has(select)) label:has([name=exercise]) { grid-column: span 2; }
 .health-capture fieldset:has([name=exercise]):not(:has([name=time])) label:has([name=exercise]) { grid-column: 1 / -1; }
-@container (max-width: 770px) { .health-capture fieldset:has([name=exercise]) label:is(:has(select), :has([name=time]), :has([name=exercise])) { grid-column: 1 / -1 !important; } }
+@container (max-width: 770px) { .health-capture fieldset:has([name=exercise]) :is(label, div.jv-label):is(:has(select), :has([name=time]), :has([name=exercise])) { grid-column: 1 / -1 !important; } }
 .health-capture :is(input, select).jv-field { display: block; width: 100%; min-width: 0; color: var(--ink); font-size: 13px; outline: 0; color-scheme: inherit; } .health-capture :is(input, select).jv-field:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+/* A select draws its value and its arrow as two boxes; side by side on one line, never stacked. */
+.health-capture select.jv-field { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); white-space: nowrap; overflow: hidden; }
+.health-capture .jv-hl-when { display: flex; gap: var(--space-2); min-width: 0; } .health-capture .jv-hl-when > .jv-field:first-child { flex: 1; min-width: 0; } .health-capture div.jv-label { min-width: 0; }
 .health-capture select.jv-field option { background: var(--surface-raised); color: var(--ink); }
 .lift-recent { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; } .lift-recent small { color: var(--ink-muted); font-size: 12px; } .lift-recent .jv-chip { max-width: 100%; cursor: pointer; } .lift-recent .jv-chip:hover { color: var(--ink); background: var(--fill-control); }
 .health-capture fieldset > small { grid-column: 1 / -1; color: var(--ink-faint); font-size: 12px; }
 .health-capture__error { padding: 0 var(--jv-pad) var(--space-2); color: var(--critical); } .health-capture > .jv-panel__foot { min-height: 48px; }
-.health-receipt { align-self: flex-start; flex: none; } .health-receipt > svg { color: var(--positive); }
+.health-receipt { align-self: flex-start; flex: none; padding-right: var(--space-3); } .health-receipt > svg { color: var(--positive); }
 
 /* Narrower windows: small panels pair up, then everything stacks. */
 @container (max-width: 1180px) {
@@ -104,3 +121,57 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
   .jv-hl-panel[data-size=s] { grid-column: span 12; } .jv-hl-thirds { grid-auto-flow: row; } .jv-hl-thirds > div + div { border-left: 0; border-top: 1px solid var(--line); }
   .jv-hl-year { gap: 1px; } .jv-hl-year__d { font-size: 9px; }
 }
+
+/* Edit Health works as Edit Home: the same grid of twelve columns and fixed rows, the grip in the middle of the header
+   and a handle in each corner. A tab the owner arranged keeps those places; its panels scroll when their content is taller. */
+.jv-hl-grid.is-custom { --jv-rowh: 72px; position: relative; isolation: isolate; grid-auto-flow: row; grid-auto-rows: var(--jv-rowh); }
+.jv-hl-grid.is-custom > .jv-hl-panel { grid-column: var(--x) / span var(--w, 4); grid-row: var(--y) / span var(--rows); }
+.jv-hl-grid.is-custom > .jv-hl-panel > .jv-panel__body { overflow: auto; }
+.jv-hl-grid.is-editing.is-custom { padding-bottom: calc(2 * (var(--jv-rowh) + var(--jv-gap))); }
+.jv-hl-grid.is-editing.is-custom::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 7%, transparent) calc(100% - var(--jv-gap)), transparent calc(100% - var(--jv-gap))) 0 0 / calc((100% + var(--jv-gap)) / 12) 100%;
+  -webkit-mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap)));
+  mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap))); }
+.jv-hl-grid.is-editing .jv-hl-panel { outline: 1px dashed var(--line-strong); outline-offset: 3px; }
+.jv-hl-grid.is-editing .jv-hl-panel.is-moving { opacity: .6; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); z-index: 2; }
+.jv-hl-grid.is-editing .jv-hl-panel > :is(.jv-panel__head, .jv-hl-head) { position: relative; gap: var(--space-2); }
+.jv-hl-grid.is-editing .jv-hl-panel > .jv-panel__head .jv-sub { display: none; }
+.jv-hl-panel .jv-widget__grip { left: 50%; display: grid; place-items: center; width: 28px; height: 16px; margin: -8px 0 0 -14px; padding: 0; border: 0; border-radius: 2px; background: none; touch-action: none; opacity: 1; }
+.jv-hl-panel .jv-widget__size { padding: 0; border-top: 0; border-left: 0; background: none; touch-action: none; }
+.jv-hl-panel .jv-widget__dim { display: inline-flex; }
+.jv-hl-panel .jv-widget__grip:active { cursor: grabbing; }
+/* Edit mode: a chart opens the choice of chart type and colour. */
+.jv-hl-grid.is-editing .jv-chart > .jv-plot { cursor: pointer; }
+.jv-hl-grid.is-editing .jv-chart > .jv-plot:hover { outline: 1px dashed var(--line-strong); outline-offset: 2px; }
+@container (max-width: 1180px) { .jv-hl-grid.is-custom > .jv-hl-panel { grid-column: span max(var(--w, 4), 6); grid-row: span var(--rows); } }
+@container (max-width: 760px) { .jv-hl-grid.is-custom > .jv-hl-panel { grid-column: 1 / -1; } }
+.jv-hl-part th { padding-top: var(--space-3); color: var(--ink-faint); font-size: 11px; font-weight: 500; text-align: left; } .jv-hl-part th.is-num { text-align: right; }
+
+.jv-hl-best { margin-left: var(--space-2); font-size: 11px; }
+.health-capture .jv-hl-groups { grid-column: 1 / -1; display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; margin: 0; padding: 0; border: 0; } .health-capture .jv-hl-groups > div { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+
+/* The Day panel: the day's energy on top, six figures in two columns that share the height, the night's stages below. */
+.jv-hl-day { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.jv-hl-day__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 1fr; flex: 1; border-top: 1px solid var(--line); }
+.jv-hl-day__grid > .jv-kpi { justify-content: center; border-bottom: 1px solid var(--line); } .jv-hl-day__grid > .jv-kpi:nth-child(odd) { border-right: 1px solid var(--line); }
+.jv-hl-day .jv-kpi__foot > span, .jv-hl-day .jv-kpi__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.jv-hl-day__sleep { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--jv-pad) var(--jv-pad); }
+.jv-hl-day:not(:has(.jv-hl-day__sleep)) .jv-hl-day__grid > .jv-kpi:nth-last-child(-n+2) { border-bottom: 0; }
+
+.jv-hl-line { min-height: 20px; line-height: 20px; white-space: nowrap; } .jv-hl-line .jv-hl-pr { margin-right: 0; }
+
+/* Workout types: a tile for each muscle group, stronger the more it was trained, and the sessions split by activity. */
+.jv-hl-types { display: flex; flex-direction: column; gap: var(--space-3); flex: 1; min-height: 0; padding: var(--space-3) var(--jv-pad) var(--jv-pad); container-type: inline-size; }
+.jv-hl-types > p { margin: 0; font-size: 12px; } .jv-hl-types .jv-kpi__label .jv-faint { font-weight: 400; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.jv-hl-muscles { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); grid-auto-rows: minmax(64px, 1fr); gap: var(--space-2); flex: 1; }
+@container (max-width: 560px) { .jv-hl-muscles { grid-template-columns: repeat(4, minmax(0, 1fr)); } } @container (max-width: 340px) { .jv-hl-muscles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.jv-hl-muscle { display: flex; flex-direction: column; justify-content: center; gap: 1px; min-width: 0; padding: var(--space-2) var(--space-3); border-radius: var(--jv-r-control);
+  background: color-mix(in oklab, var(--data-1) calc(12% + var(--v) * 38%), transparent); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--data-1) calc(25% + var(--v) * 45%), transparent); }
+.jv-hl-muscle > span { font-size: 12px; font-weight: 500; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .jv-hl-muscle > small { font-size: 11px; color: var(--ink-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jv-hl-muscle.is-off { background: transparent; box-shadow: inset 0 0 0 1px var(--line); } .jv-hl-muscle.is-off > b { color: var(--ink-faint); }
+/* A muscle group is a button: it shows its workouts in the Workout log. */
+button.jv-hl-muscle { border: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; transition: box-shadow var(--jv-fast), background var(--jv-fast); }
+button.jv-hl-muscle:disabled { cursor: default; } button.jv-hl-muscle:not(:disabled):hover { box-shadow: inset 0 0 0 1px var(--data-1); }
+button.jv-hl-muscle[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
+.jv-hl-filter { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; } .jv-hl-filter:hover { color: var(--ink); background: var(--fill-control); }
+.jv-hl-line .jv-link { font: inherit; text-align: left; }

@@ -30,7 +30,12 @@
 .split-divider:is(:hover,:focus-visible)::after {background:var(--amber);}
 .context-tile .ws-document {border:0;box-shadow:none;background:transparent;overflow:visible;}
 .context-tile .side-empty svg {color:var(--amber);}
-.browser-pane,.browser-viewport {min-height:0;min-width:0;display:flex;flex:1;flex-direction:column;}
+.browser-pane,.browser-frame,.browser-viewport {min-height:0;min-width:0;display:flex;flex:1;flex-direction:column;}
+/* A shared tab: a thin line in the primary colour with a faint glow. The page is another window on top, so the frame is the room left around it. */
+.browser-frame.is-shared {padding:2px;background:color-mix(in srgb,var(--accent,var(--amber)) 30%,transparent);box-shadow:inset 0 0 0 1px var(--accent,var(--amber)),0 0 10px color-mix(in srgb,var(--accent,var(--amber)) 40%,transparent);}
+.browser-sharing {flex-shrink:0;display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px;border:0;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;
+  color:var(--accent-ink,var(--amber));background:color-mix(in srgb,var(--accent,var(--amber)) 18%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent,var(--amber)) 55%,transparent);}
+.browser-sharing:is(:hover,:focus-visible) {background:color-mix(in srgb,var(--accent,var(--amber)) 28%,transparent);}
 .browser-location {flex-shrink:0;padding:5px 6px;gap:2px;border-bottom:1px solid var(--control-line);}
 .browser-location label {flex:1;min-width:0;gap:5px;border:1px solid var(--control-line);border-radius:8px;padding:5px;color:var(--muted);}
 .browser-location input {min-width:0;width:100%;border:0;background:transparent;color:var(--text);outline:none;}

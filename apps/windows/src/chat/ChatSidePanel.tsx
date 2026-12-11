@@ -29,7 +29,7 @@ export function ChatSidePanel({tabs,workspace,account,onNote,reduced}:{tabs:Pane
   return <motion.aside id="chat-side-panel" aria-label="Chat side panel" className="jv jv-ctx chat-side-panel" style={{width:width+"%"}}
     initial={reduced?false:{opacity:0,x:12}} animate={{opacity:1,x:0}} transition={{duration:reduced?0:.24,ease:[.16,1,.3,1]}}>
     <PaneResizer width={width} setWidth={setWidth} label="Resize chat side panel"/>
-    {/* One row, as in the design: the tabs, then new tab, split and close. */}
+    {/* One row, as in the design: the tabs with new tab right after the last one, as in Chrome, then split and close. */}
     <div className="jv-ctx__head">
       {tabs.items.length?<div className="jv-tabs" role="tablist" aria-label="Panel tabs">{tabs.items.map(t=>{
         const selected=t.id===(tabs.selection.active===1?tabs.second:tabs.first);
@@ -37,8 +37,8 @@ export function ChatSidePanel({tabs,workspace,account,onNote,reduced}:{tabs:Pane
           <button type="button" role="tab" aria-selected={selected} onClick={()=>tabs.select(t.id)}>{"web" in t?<Globe size={14} aria-hidden="true"/>:<Stack size={14} aria-hidden="true"/>}<span>{t.title}</span></button>
           <button type="button" className="jv-ctx__x" aria-label={"Close tab "+t.title} onClick={()=>tabs.close(t.id)}><X size={12} aria-hidden="true"/></button></span>;
       })}</div>:<span className="jv-ctx__title">Context</span>}
-      <span className="jv-grow"/>
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="New browser tab" title="New browser tab" disabled={tabs.items.filter(t=>"web" in t).length>=16} onClick={()=>tabs.newTab()}><Plus size={16} aria-hidden="true"/></button>
+      <span className="jv-grow"/>
       <button type="button" className={"jv-icon-btn jv-icon-btn--sm"+(tabs.selection.split?" is-on":"")} aria-label={tabs.selection.split?"Use one pane":"Split panel"} title={tabs.selection.split?"Use one pane":"Split panel"} aria-pressed={tabs.selection.split} onClick={tabs.split}>{tabs.selection.split?<Square size={16} aria-hidden="true"/>:<RowsPlusBottom size={16} aria-hidden="true"/>}</button>
       {tabs.selection.split&&<button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={orientation==="stack"?"Arrange side by side":"Stack panes"} title={orientation==="stack"?"Arrange side by side":"Stack panes"} onClick={()=>setOrientation(orientation==="stack"?"columns":"stack")}>{columns?<Rows size={16} aria-hidden="true"/>:<Columns size={16} aria-hidden="true"/>}</button>}
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close side panel" title="Close side panel" onClick={()=>workspace.setPanel(false)}><X size={16} aria-hidden="true"/></button>

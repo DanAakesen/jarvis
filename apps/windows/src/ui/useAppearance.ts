@@ -68,21 +68,25 @@ export function useAppearance() {
     const timer=window.setInterval(visible,30000);
     return ()=>{++sequence.current;window.clearInterval(timer);window.removeEventListener("focus",visible);document.removeEventListener("visibilitychange",visible);};
   },[refresh]);
-  async function save(changes:AppearanceValues) {
+  /** Saves and verifies the changes. With `showNow` the page takes the new values at once and the save follows; a save that fails puts the old values back. */
+  async function save(changes:AppearanceValues,showNow=false) {
+    const before=profile;
+    const shown=showNow?Object.fromEntries(Object.entries(changes).filter(([,v])=>v!==null)):null;
+    const withShown=(data:AppearanceProfile)=>shown?{...data,effective:{...data.effective,...shown}}:data;
     if(writing.current)throw Error("Wait for the current save to finish.");
-    writing.current=true;setSaving(true);
+    writing.current=true;setSaving(true);if(shown&&before)setProfile(withShown(before));
     const run=++sequence.current;
     try {
       if(native) {
-        const read=async()=>{
+        const read=async(keep=false)=>{
           const result=await native.appearance();
           if(run!==sequence.current||!("data" in result)||!result.data?.appearance||
             !result.data.effective||!result.data.options?.fields||!Array.isArray(result.data.options.orbPresets))
             throw Error("Could not verify Appearance. Your edits are still here.");
-          setProfile(result.data);etag.current=result.etag??undefined;setError("");
+          setProfile(keep?withShown(result.data):result.data);etag.current=result.etag??undefined;setError("");
           return result.data.appearance;
         };
-        const current=await read();
+        const current=await read(true);
         if(conflicts(changes,baseline,current).length)throw Error("Choose which changes to keep.");
         const patch=Object.fromEntries(Object.entries(changes).filter(([k,v])=>normalized(v)!==normalized(current[k])));
         if(Object.keys(patch).length){
@@ -98,7 +102,8 @@ export function useAppearance() {
         for(const [key,value] of Object.entries(changes)) { if(value===null) delete saved[key]; else saved[key]=value; }
         setProfile({...preview,appearance:saved,effective:{...preview.effective,...saved}});
       }
-    } finally {writing.current=false;setSaving(false);}
+    } catch(e) {if(shown&&before)setProfile(before);throw e;}
+    finally {writing.current=false;setSaving(false);}
   }
   async function changeAccount(all=false) {
     if (!native) return;

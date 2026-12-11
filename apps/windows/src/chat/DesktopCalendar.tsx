@@ -67,7 +67,14 @@ function useEvents(account: string | null, from: string, to: string, version: nu
 export function useEventEditor(account: string | null, selected: string) {
   const api = window.jarvisWindow;
   const { draft, initial, begin, setDraft, busy, setBusy, error, setError, revision, snapshot, accepted, pending, syncingId, enqueue, update } = useEventDraft();
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false), [quiet, setQuiet] = useState(false);
+  /** A change made on the calendar itself, such as pulling an edge: saved at once. The dialog opens only when the save fails. */
+  function saveNow(next: Parameters<typeof begin>[0]) { setError(""); setConfirmDelete(false); setQuiet(true); begin(next, true); }
+  useEffect(() => {
+    if (!quiet) return;
+    if (!draft || error) setQuiet(false);
+    else if (!busy) void commit();
+  }, [quiet, draft, error, busy]);
   function create(slot?: { start: string; end: string; allDay?: boolean }) {
     setError(""); setConfirmDelete(false);
     begin({ id: newId(), subject: "", start: slot?.start ?? selected + "T09:00", end: slot?.end ?? selected + "T10:00", allDay: slot?.allDay ?? false, fresh: true });
@@ -113,13 +120,13 @@ export function useEventEditor(account: string | null, selected: string) {
       </button>)}
     </div>
   </section>;
-  const editor = draft && <EventDialog draft={draft} initial={initial} change={setDraft} busy={busy} error={error} confirming={confirmDelete}
+  const editor = draft && !quiet && <EventDialog draft={draft} initial={initial} change={setDraft} busy={busy} error={error} confirming={confirmDelete}
     review={pending.some(item => item.draft.id === draft.id && !!item.review)}
     save={() => void commit()} discard={() => { setError(""); setConfirmDelete(false); setDraft(null); }}
     remove={() => { if (confirmDelete) void commit(true); else setConfirmDelete(true); }}
     duplicate={() => { const next = copy(); if (next) { setConfirmDelete(false); begin(next, true); } }}
     keepAsNew={() => { const next = copy(); if (next) update({ draft: next, initial: null, pending: pending.filter(item => item.draft.id !== draft.id), error: "" }); }} />;
-  return { draft, begin, setConfirmDelete, busy, create, open, editor, queue, revision };
+  return { draft, begin, saveNow, setConfirmDelete, busy, create, open, editor, queue, revision };
 }
 
 /** Calendar: the personal calendar as day, week, month and agenda, with the day's tasks from Jarvis beside the events.
@@ -211,36 +218,39 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
       onPointerCancel: () => setMarked(null),
     };
   }
-  // Dragging the top or bottom edge of an event changes its start or end, to the quarter hour. Letting go opens the editor with the new time, like a move.
+  // Dragging the top or bottom edge of an event changes its start or end, to the quarter hour. Letting go saves it at once, like a move.
   const [sizing, setSizing] = useState<{ id: string; day: string; a: number; b: number } | null>(null);
   const resized = useRef(0);
+  const dateAt = at;
   function edgeProps(item: Entry, day: string, from: number, length: number, edge: "a" | "b") {
     const a = Math.round(from * 4), b = Math.round((from + length) * 4);
-    const quarterIn = (e: PointerEvent<HTMLElement>) => { const box = e.currentTarget.closest(".jv-cal__day")!.getBoundingClientRect(); return Math.max(0, Math.min(96, Math.round((e.clientY - box.top) / box.height * 96))); };
     return {
       className: "jv-ev__edge jv-ev__edge--" + edge, "aria-hidden": true,
+      // The drag is followed on the window, so it keeps going when the pointer leaves the thin edge or the event is drawn again.
       onPointerDown: (e: PointerEvent<HTMLElement>) => {
         if (e.button !== 0 || locked || busy || draft) return;
         e.stopPropagation(); e.preventDefault();
-        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* The edge still follows the pointer while it stays over it. */ }
-        setSizing({ id: item.id, day, a, b });
+        const column = e.currentTarget.closest<HTMLElement>(".jv-cal__day")!;
+        let now = { id: item.id, day, a, b };
+        setSizing(now);
+        const move = (at: globalThis.PointerEvent) => {
+          const box = column.getBoundingClientRect(), q = Math.max(0, Math.min(96, Math.round((at.clientY - box.top) / box.height * 96)));
+          const next = edge === "a" ? { ...now, a: Math.min(q, now.b - 1) } : { ...now, b: Math.max(q, now.a + 1) };
+          if (next.a !== now.a || next.b !== now.b) { now = next; setSizing(next); }
+        };
+        const end = (at: globalThis.PointerEvent) => {
+          window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end);
+          setSizing(null); resized.current = Date.now();
+          if (at.type === "pointercancel" || now.a === a && now.b === b) return;
+          const d = dateAt(day), stamp = (q: number) => q === 96 ? day + "T23:59" : fieldTime(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, q * 15));
+          setPicked(item.id); setSelected(day); editor.setConfirmDelete(false);
+          editor.saveNow({ ...item, start: now.a === a ? fieldTime(new Date(item.start)) : stamp(now.a), end: now.b === b ? fieldTime(new Date(item.end)) : stamp(now.b), original: item, fresh: false });
+        };
+        window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
       },
-      onPointerMove: (e: PointerEvent<HTMLElement>) => {
-        if (sizing?.id !== item.id || sizing.day !== day) return;
-        const q = quarterIn(e), next = edge === "a" ? { ...sizing, a: Math.min(q, sizing.b - 1) } : { ...sizing, b: Math.max(q, sizing.a + 1) };
-        if (next.a !== sizing.a || next.b !== sizing.b) setSizing(next);
-      },
-      onPointerUp: () => {
-        if (sizing?.id !== item.id || sizing.day !== day) return;
-        setSizing(null); resized.current = Date.now();
-        if (sizing.a === a && sizing.b === b) return;
-        const d = at(day), stamp = (q: number) => q === 96 ? day + "T23:59" : fieldTime(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, q * 15));
-        setPicked(item.id); setSelected(day); editor.setConfirmDelete(false);
-        editor.begin({ ...item, start: sizing.a === a ? fieldTime(new Date(item.start)) : stamp(sizing.a), end: sizing.b === b ? fieldTime(new Date(item.end)) : stamp(sizing.b), original: item, fresh: false }, true);
-      },
-      onPointerCancel: () => setSizing(null),
       // Without this the event itself would start to move.
       onMouseDown: (e: MouseEvent<HTMLElement>) => e.preventDefault(),
+      onDragStart: (e: DragEvent<HTMLElement>) => { e.preventDefault(); e.stopPropagation(); },
       onClick: (e: MouseEvent<HTMLElement>) => e.stopPropagation(),
       onDoubleClick: (e: MouseEvent<HTMLElement>) => e.stopPropagation(),
     };
@@ -271,7 +281,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
       },
     };
   }
-  /** A drop opens the editor with the new time, so the move is saved or discarded like any other edit. */
+  /** A drop saves the event at its new time at once, like a drag of its edge. A failed save shows in the editor, which then holds the new time. */
   function proposeMove(to: string, minutes: number | null) {
     const drag = dragged.current;
     setDropDate(""); dragged.current = null;
@@ -280,7 +290,7 @@ export function DesktopCalendar({ account, library, openTask, createTask }: { ac
     if (next.start === (item.allDay ? item.start.slice(0, 10) : fieldTime(new Date(item.start)))) return;
     if (period !== "Agenda") setSelected(to);
     setPicked(item.id); editor.setConfirmDelete(false);
-    editor.begin({ ...item, ...next, original: item, fresh: false }, true);
+    editor.saveNow({ ...item, ...next, original: item, fresh: false });
   }
 
   const first = days[0], last = days[days.length - 1];

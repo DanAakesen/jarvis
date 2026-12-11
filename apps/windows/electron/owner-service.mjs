@@ -315,11 +315,15 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     }
     const {method, path, body, headers}=workspaceRequest(operation,input);
     const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote"].includes(operation);
+    // A refused folder change says why (too large, a fixed folder, a count that changed); the page shows that reason as it is.
+    const folderChange = operation==="renameFolder"||operation==="deleteFolder";
+    // So does a refused GitHub action on a Factory task: a missing permission, a guard, a rate limit or GitHub being away.
+    const refusable = folderChange ? [400,404,409,422,503] : operation==="factoryGithubAction" ? [403,404,409,429,502,503] : null;
     const remember=method==="GET"&&cachedReads.has(operation)&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
     let response;
     try{
       if(operation==="preferences") await preferences.retry();
-      response=await ownerRequest(method,path,body,headers,expectedConflict ? [409] : []);
+      response=await ownerRequest(method,path,body,headers,refusable ?? (expectedConflict ? [409] : []));
     }catch(error){
       if(remember&&/could not reach the server|could not confirm the change/.test(error.message)){
         const copy=await cache.load(owner.token,path);
@@ -327,6 +331,10 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
         throw Error("Offline. Open this item online once to keep a local copy.");
       }
       throw error;
+    }
+    if (refusable && !response.ok) {
+      const reason=(await response.json().catch(()=>null))?.error;
+      return { refused: { status: response.status, message: typeof reason==="string" ? reason.slice(0,400) : "" } };
     }
     if (response.status === 409) return { conflict: await response.json() };
     const value=response.status===204?null:await response.json();

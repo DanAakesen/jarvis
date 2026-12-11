@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { DateInput } from "../design/DateInput";
+import { DateInput, DateTimeInput, TimeInput } from "../design/DateInput";
 import { ArrowUpRight, Bell, CaretLeft, Check, CheckCircle, CheckSquare, FileText, FolderSimple, Link, ListBullets, MagnifyingGlass, NoteBlank, PencilSimple, Plus, PushPin, TextB, TextH, WarningCircle, X } from "@phosphor-icons/react";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
 import { MarkdownText } from "../ui/MarkdownText";
@@ -133,7 +133,7 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
           <select className="jv-select" aria-label="Session" value={session.name} onChange={event => changeSession(event.target.value, session.date + "T" + session.time)}>
             {sessions.map(name => <option key={name} value={name}>{sessionTitle(name)}</option>)}</select>
           <span className="jv-form__label">Performed</span>
-          <label className="jv-field jv-lib-stamp"><input type="datetime-local" aria-label="Performed" value={session.date + "T" + session.time} onChange={event => changeSession(session.name, event.currentTarget.value)} /></label>
+          <span className="jv-field jv-lib-stamp"><DateTimeInput label="Performed" value={session.date + "T" + session.time} onChange={value => changeSession(session.name, value)} /></span>
         </div>}
         {lifts.map((lift, index) => <div className="jv-lib-lift" key={index}>
           <label>Exercise<span className="jv-field"><input maxLength={80} value={lift.values.exercise} onChange={event => notes.change({ ...note, body: lift.change("exercise", event.currentTarget.value) })} /></span></label>
@@ -283,7 +283,7 @@ function TaskCard({ library, task, existing, showSource }: { library: Library; t
         {chip("Tomorrow", task.due === tomorrow, () => due(tomorrow))}
         {chip("No date", !task.due, () => due(""))}
         <span className="jv-wg__date"><DateInput aria-label="Due date" value={task.due} onChange={due} /></span>
-        <input type="time" aria-label="Time" value={task.time} disabled={!task.due} title={task.due ? undefined : "Choose a due date first"} onChange={event => tasks.change({ ...task, time: event.target.value })} />
+        <span className="jv-wg__date" title={task.due ? undefined : "Choose a due date first"}><TimeInput aria-label="Time" value={task.time} disabled={!task.due} onChange={time => tasks.change({ ...task, time })} /></span>
       </dd>
       <dt>Priority</dt>
       <dd role="group" aria-label="Priority">{(["Normal", "Medium", "High"] as const).map(value => chip(value, task.priority === value, () => tasks.change({ ...task, priority: value })))}</dd>

@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitMerge, Robot, Stack, Timer, Wallet, Warning } from "@phosphor-icons/react";
-import { FactoryDetail, stateName } from "../chat/FactoryTask";
+import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryTask";
+import { Menu, MenuRow } from "../design/Menu";
+import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
+import { advice, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
 
 // Every state a task on the line can be in. A finished worker stays on the line until its pull request is merged or closed.
 const lineStates = ["Running", "NeedsAttention", "Paused", "PauseRequested", "Ready", "Done"];
@@ -87,6 +89,11 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   const search = query.trim().toLowerCase();
   const shown = rows.filter(({ task }) => !search || task.title.toLowerCase().includes(search) || String(task.issueNumber ?? "") === search.replace(/^#/, ""));
   const [chosen, setChosen] = useState("");
+  // The menu of a row (right click, the context-menu key or Shift+F10). An action selects the task and is carried out by its panel below, which shows the result.
+  const [menu, setMenu] = useState<{ row: FloorRow; anchor: HTMLElement; point: { x: number; y: number } } | null>(null);
+  const [ask, setAsk] = useState<{ id: string; action: string; n: number } | null>(null), [linkError, setLinkError] = useState("");
+  const github = (path: string) => { setLinkError(""); void window.jarvisWindow?.openWebLink("https://github.com/" + project.repo + "/" + path).catch(() => setLinkError("Could not open GitHub.")); };
+  const canLink = !!window.jarvisWindow && /^[-\w.]+\/[-\w.]+$/.test(project.repo);
   const selected = shown.find(row => row.task.id === chosen) ?? shown.find(row => row.ball !== "wait" && row.ball !== "ok") ?? shown[0];
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [selected?.task.id]);
 
@@ -128,9 +135,12 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
         <div className="jv-floor__rows jv-scroll">
           {shown.map((row, index) => {
             const { task, status } = row;
-            const headline = status?.headline ?? stateName(task.state), detail = status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable";
+            const stuck = advice(task, status);
+            const headline = stuck?.headline ?? status?.headline ?? stateName(task.state), detail = stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
             return <button type="button" key={task.id} className={"jv-floor__row is-" + row.ball + (selected?.task.id === task.id ? " is-selected" : "")} aria-pressed={selected?.task.id === task.id}
-              aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}>
+              aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}
+              onContextMenu={event => { event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint(event.nativeEvent, event.currentTarget.getBoundingClientRect()) }); }}
+              onKeyDown={event => { if (!isMenuKey(event.nativeEvent)) return; event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint({ button: 0 }, event.currentTarget.getBoundingClientRect()) }); }}>
               <span className="jv-floor__t"><b>{task.issueNumber ? <em>#{task.issueNumber} </em> : null}{task.title}</b><small>{titleCase(task.agent)} · {task.attemptCount ? "attempt " + task.attemptCount : "not started"}</small></span>
               <Track row={row} index={index} />
               <span className="jv-floor__s"><b title={headline}>{headline}</b><small title={detail ?? undefined}>{row.ball === "run" && detail ? <span className="jv-wait">{detail}</span> : detail}</small></span>
@@ -142,8 +152,19 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
       </div>}
     </section>
 
+    {linkError && <p className="jv-fac-note is-bad" role="alert">{linkError}</p>}
+    {menu && (() => {
+      const { task, status } = menu.row, pull = status?.pullRequest ?? task.pullRequest, close = () => setMenu(null);
+      const actions = controls(task, status).filter(action => action !== "steer");
+      return <Menu anchor={menu.anchor} point={menu.point} width={232} label={"Actions for " + task.title} onClose={close}>
+        <MenuRow onSelect={() => { close(); onOpen(task.id); }}>Open task</MenuRow>
+        {actions.map(action => <MenuRow key={action} onSelect={() => { close(); setChosen(task.id); setAsk({ id: task.id, action, n: Date.now() }); }}>{actionName(action)}</MenuRow>)}
+        {canLink && task.issueNumber ? <MenuRow onSelect={() => { close(); github("issues/" + task.issueNumber); }}>Open issue #{task.issueNumber} on GitHub</MenuRow> : null}
+        {canLink && pull ? <MenuRow onSelect={() => { close(); github("pull/" + pull.number); }}>Open pull request #{pull.number} on GitHub</MenuRow> : null}
+      </Menu>;
+    })()}
     <div className="jv-floor__lower">
-      {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} />
+      {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} ask={ask?.id === selected.task.id ? ask : undefined} />
         : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}
       <section className="jv-panel jv-shipped" aria-label="Shipped">
         <header className="jv-panel__head"><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>

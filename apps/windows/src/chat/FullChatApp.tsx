@@ -87,12 +87,13 @@ export default function FullChatApp({
     library.tasks.open(id);
     setRecord({kind:"Task",task:{id},open:()=>openDestination("tasks")});
   }
-  function createRecord(kind:"notes"|"tasks",date?:string){
+  // `scope` is the list the task is made from, when the place it was made shows one; otherwise the Tasks page's own.
+  function createRecord(kind:"notes"|"tasks",date?:string,scope?:"All"|"Work"|"Personal"){
     if(kind==="notes"){
       library.newNote();
       setRecord({kind:"Note",note:{id:library.notes.selected()!},open:()=>openDestination("notes")});
     }else{
-      library.suggestTask("",date??null,library.scope);
+      library.suggestTask("",date??null,scope&&scope!=="All"?scope:library.scope);
       setRecord({kind:"Task",task:{id:library.tasks.selected()!},open:()=>openDestination("tasks")});
     }
   }
@@ -136,7 +137,7 @@ export default function FullChatApp({
       case "status": return <DesktopStatus account={account}/>;
       case "proactive": return <DesktopProactive key={account??"preview"} account={account} openSettings={()=>openDestination("settings")}/>;
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
-      case "home": return <HomeView key={account??"preview"} account={account} library={library} chat={chat} reduced={reduced} 
+      case "home": return <HomeView key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced} 
         records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
         openHealth={route=>{setHealthRoute(route);openDestination("health");}}
         openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;

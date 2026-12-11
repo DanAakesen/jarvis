@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, ArrowClockwise, ArrowUpRight, Globe, Broadcast } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, ArrowClockwise, ArrowUpRight, Globe, Broadcast, Stop } from "@phosphor-icons/react";
 import { IconButton } from "../ui/Controls";
 import { BrowserBookmarks } from "./BrowserBookmarks";
 import type { BrowserTab } from "./usePanelTabs";
@@ -40,18 +40,21 @@ export function BrowserPane({tab,navigate}:{tab:BrowserTab;navigate:(id:string,u
   async function act(action:"back"|"forward"|"reload"){try{setError("");await api?.panelBrowser(tab.id,action);}catch{setError("Browser action unavailable.");}}
   return <div className="browser-pane">
     <form className="browser-location" onSubmit={e=>{e.preventDefault();if(input.trim()){field.current?.blur();setError("");void navigate(tab.id,input);}}}>
+      {/* As in Chrome: back, forward and reload sit before the address. */}
       <IconButton label="Go back" disabled={!tab.back} onClick={()=>void act("back")}><ArrowLeft/></IconButton><IconButton label="Go forward" disabled={!tab.forward} onClick={()=>void act("forward")}><ArrowRight/></IconButton>
+      <IconButton label="Reload page" disabled={!tab.url} onClick={()=>void act("reload")}><ArrowClockwise/></IconButton>
       <label><Globe size={14}/><input ref={field} aria-label="Website address" placeholder="Enter a web address" spellCheck={false} autoComplete="off" value={input} onChange={e=>setInput(e.target.value)}/></label>
-      {input!==tab.url||!tab.url?<IconButton type="submit" label="Open address" disabled={!input.trim()}><ArrowUpRight/></IconButton>:<IconButton label="Reload page" onClick={()=>void act("reload")}><ArrowClockwise/></IconButton>}
-      {api&&tab.url&&<IconButton label={tab.shared?"Stop sharing this tab with Jarvis":"Share this tab with Jarvis"} aria-pressed={!!tab.shared}
-        onClick={()=>{void api.panelBrowser(tab.id,"share",!tab.shared).catch(()=>setError("Could not change tab sharing."));}}>
-        <Broadcast size={16} color={tab.shared?"var(--amber)":undefined}/>
-      </IconButton>}
+      {(input!==tab.url||!tab.url)&&<IconButton type="submit" label="Open address" disabled={!input.trim()}><ArrowUpRight/></IconButton>}
+      {/* While a tab is shared the button says so and names what a press does; the page itself gets a frame (see .browser-frame). */}
+      {api&&tab.url&&(tab.shared
+        ?<button type="button" className="browser-sharing" aria-pressed="true" title="Stop sharing this tab with Jarvis" onClick={()=>{void api.panelBrowser(tab.id,"share",false).catch(()=>setError("Could not change tab sharing."));}}>
+          <Broadcast size={15} weight="fill" aria-hidden="true"/>Sharing<Stop size={12} weight="fill" aria-hidden="true"/><span className="jv-sr">Stop sharing this tab with Jarvis</span></button>
+        :<IconButton label="Share this tab with Jarvis" aria-pressed={false} onClick={()=>{void api.panelBrowser(tab.id,"share",true).catch(()=>setError("Could not change tab sharing."));}}><Broadcast size={16}/></IconButton>)}
     </form>
     {api&&<BrowserBookmarks read={api.readBrowserBookmarks} onOpen={url=>{
       setError("");void navigate(tab.id,url);
     }}/>}
     {(tab.error||localError)&&<p role="alert">{tab.error||localError}</p>}
-    <div ref={host} className="browser-viewport">{!tab.url&&<span><Globe size={30} weight="light"/>New tab</span>}</div>
+    <div className={"browser-frame"+(tab.shared?" is-shared":"")}><div ref={host} className="browser-viewport">{!tab.url&&<span><Globe size={30} weight="light"/>New tab</span>}</div></div>
   </div>;
 }

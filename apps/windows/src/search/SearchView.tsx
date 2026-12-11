@@ -7,6 +7,8 @@ import { SearchPane, type Detail } from "../chat/SearchPane";
 import type { PaneSize } from "../chat/PaneResizer";
 import { formatDate, type Library, type Note, type Task } from "../library/useLibrary";
 import { useNoteSearch } from "../library/useNoteSearch";
+import { keepEditing } from "../library/NotesDesktop";
+import { NoteContextMenu, useNoteMenu } from "../library/NoteMenu";
 import { MarkdownText } from "../ui/MarkdownText";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { openMarkdown } from "../../shared/vault-note.mjs";
@@ -66,10 +68,11 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
 
   // The same matching as before the redesign: the vault index for notes when online, plain text for the rest.
   const indexed = useNoteSearch(account, query, library.revision);
+  const menu = useNoteMenu();
   const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const has = (...fields: string[]) => { const all = fields.join(" ").toLocaleLowerCase(); return terms.every(term => all.includes(term)); };
   const inFolder = (path: string) => !folder || path === folder || path.startsWith(folder + "/");
-  const found: Note[] = !query ? [] : library.remote && indexed.connected ? indexed.rows : library.notes.items.filter(note => has(note.title, note.folder, note.body));
+  const found: Note[] = !query ? [] : library.remote && indexed.connected ? menu.visible(indexed.rows, library.notes.items) : library.notes.items.filter(note => has(note.title, note.folder, note.body));
   const notes = showNotes ? found.filter(note => inFolder(note.folder)) : [];
   const tasks = query && showTasks ? library.tasks.items.filter(task => (!folder || inFolder(task.noteId.split("/").slice(0, -1).join("/")) || library.taskScope(task) === folder) && has(task.title, task.due, task.priority, library.taskScope(task))) : [];
   const pending = !!query && showNotes && indexed.pending;
@@ -149,7 +152,7 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
       return <div key={group.name}>
         <div className="jv-ghead"><i className="jv-key" style={{ "--c": "rgb(" + group.rgb.join(",") + ")", borderRadius: "50%" } as React.CSSProperties} />{group.name}<span className="jv-count">{mine.length}</span></div>
         {mine.slice(0, limit).map(({ id, note, task }) => note
-          ? <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "")} onClick={() => choose(id)} onDoubleClick={() => openNote(note)}>
+          ? <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "")} onClick={() => choose(id)} onDoubleClick={() => openNote(note)} {...menu.bind(note)}>
             <FileText aria-hidden="true" /><span><b><Marked text={note.title} terms={terms} /></b><small>{note.folder || "Vault"}{note.body ? <> · <Marked text={snippet(note.body, terms)} terms={terms} /></> : null}</small></span></button>
           : <button type="button" key={id} className={"jv-res" + (selected === id ? " is-selected" : "") + (task!.done ? " is-done" : "")} onClick={() => choose(id)} onDoubleClick={() => openTask(task!)}>
             <CheckCircle aria-hidden="true" /><span><b><Marked text={plain(task!.title)} terms={terms} /></b><small>{taskLine(task!)}</small></span></button>)}
@@ -234,5 +237,7 @@ export function SearchView({ pane, library, reduced, account, navigate }: Props)
     {host && detail && <SearchPane library={library} origin="Search" source={id => editNote({ id, folder: id.split("/").slice(0, -1).join("/") }, detail.kind === "Task" ? detail : undefined)}
       pane={pane ?? { width, setWidth }} reduced={reduced} host={host} detail={detail}
       back={() => setDetail(detail.kind === "Note" ? detail.parent : undefined)} close={() => setDetail(undefined)}>{null}</SearchPane>}
+    <NoteContextMenu menu={menu} library={library} onEdit={note => { keepEditing(); openNote(note); }}
+      onDeleted={note => { if (selected === (brain?.byPath.get(note.id) ?? note.id)) setSelected(""); if (detail?.kind === "Note" && detail.note.id === note.id) setDetail(undefined); read.refresh(); }} />
   </div>;
 }

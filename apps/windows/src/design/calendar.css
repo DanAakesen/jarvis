@@ -137,5 +137,7 @@ html[data-transparency=solid] .jv-evdialog { background: var(--surface-raised); 
 .jv-cal__new { position: absolute; z-index: 4; left: 2px; right: 4px; top: calc(var(--s) / var(--hrs) * 100%); height: calc(var(--d) / var(--hrs) * 100%); padding: 2px 6px; border-radius: var(--jv-r-tiny); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); color: var(--ink); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; overflow: hidden; pointer-events: none; }
 .jv-cal__day { touch-action: pan-y; user-select: none; }
 /* The top and bottom edge of an event on the hour grid: drag to change when it starts or ends. */
-.jv-ev__edge { position: absolute; left: 0; right: 0; height: 6px; cursor: ns-resize; touch-action: none; } .jv-ev__edge--a { top: 0; } .jv-ev__edge--b { bottom: 0; }
+.jv-ev__edge { position: absolute; left: 0; right: 0; height: 8px; cursor: ns-resize; touch-action: none; } .jv-ev__edge--a { top: -2px; } .jv-ev__edge--b { bottom: -2px; }
+/* A short bar in the middle of each edge shows on hover that the edge can be pulled. */
+.jv-ev__edge::after { content: ""; position: absolute; left: 50%; top: 3px; width: 18px; height: 2px; margin-left: -9px; border-radius: 1px; background: var(--ink); opacity: 0; transition: opacity var(--jv-fast, .12s); } .jv-ev:hover .jv-ev__edge::after, .jv-ev.is-sizing .jv-ev__edge::after { opacity: .55; }
 .jv-ev.is-sizing { z-index: 5; box-shadow: inset 0 0 0 1px var(--accent); }

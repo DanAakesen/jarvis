@@ -1,10 +1,13 @@
+import { Columns } from "../design/Columns";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowClockwise, ArrowUpRight, ChartBar } from "@phosphor-icons/react";
 import { resolveTask } from "./resolve-task";
 import type { FactoryLocation } from "./factory-navigation";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { Empty, Failed, Fresh, Loading, clock } from "../design/Widget";
-import { CostChart, FlowChart, groupColour, type Bucket } from "../usage/UsageCharts";
+import { CostChart, FlowChart, groupColour, type Bucket, type CostType } from "../usage/UsageCharts";
+import { chartTypes } from "../design/charts";
+import { Menu, MenuRow } from "../design/Menu";
 import { periods, summarize, validCosts, type Currency, type Entry, type Group, type Period, type Report, type Tool } from "./usage-report";
 import "../design/usage.css";
 
@@ -79,6 +82,8 @@ function ToolRows({ title, tools }: { title: string; tools: Tool[] | undefined |
 }
 
 /** Usage: what Jarvis recorded of its own running cost, by interval, source, model, meter, agent and task. */
+const costTypes: CostType[] = ["stacked", "grouped", "line", "area"], costTypeKey = "jarvis.windows.usage.chart";
+
 export function DesktopUsage({ account, openTask }: { account: string | null; openTask: (location: FactoryLocation) => void }) {
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   async function inspect(entry: Entry, button: HTMLButtonElement) {
@@ -94,6 +99,9 @@ export function DesktopUsage({ account, openTask }: { account: string | null; op
     finally { setBusy(false); }
   }
   const [period, setPeriod] = useState<Period>("current_month"), [group, setGroup] = useState<Group>("source"), [selected, setSelected] = useState<number | null>(null);
+  // How the cost chart is drawn; remembered on this PC.
+  const [costType, setCostType] = useState<CostType>(() => { try { const saved = localStorage.getItem(costTypeKey) as CostType; return costTypes.includes(saved) ? saved : "stacked"; } catch { return "stacked"; } });
+  const [typeMenu, setTypeMenu] = useState<HTMLElement | null>(null), closeTypeMenu = useCallback(() => setTypeMenu(null), []);
   const [wanted, setCurrency] = useState<Currency>("dkk"), [limit, setLimit] = useState(120), [readAt, setReadAt] = useState<Date>();
   const sample = useCallback(() => demo(period), [period]);
   const check = useCallback((r: Report) => valid(r) && r.period === period, [period]);
@@ -210,20 +218,27 @@ export function DesktopUsage({ account, openTask }: { account: string | null; op
           <header className="jv-panel__head"><h3>{title}</h3><span className="jv-sub">UTC {interval}s · {unit}</span><span className="jv-grow" />
             {selected !== null && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setSelected(null)}>Show whole period</button>}
             <div className="jv-seg" role="group" aria-label="Group by">{(Object.keys(groups) as Group[]).map(g => <button type="button" key={g} aria-pressed={g === group} onClick={() => setGroup(g)}>{groups[g].label}</button>)}</div>
+            <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Chart type: " + chartTypes[costType].name} title="Chart type" aria-haspopup="menu" aria-expanded={!!typeMenu}
+              onClick={e => setTypeMenu(typeMenu ? null : e.currentTarget)}>{chartTypes[costType].icon}</button>
+            {typeMenu && <Menu anchor={typeMenu} label="Chart type" width={190} onClose={closeTypeMenu}>
+              <div className="jv-menu-head">Chart type</div>
+              {costTypes.map(item => <MenuRow key={item} icon={chartTypes[item].icon} checked={item === costType}
+                onSelect={() => { setCostType(item); setTypeMenu(null); try { localStorage.setItem(costTypeKey, item); } catch { /* The choice then lasts until the page closes. */ } }}>{chartTypes[item].name}</MenuRow>)}
+            </Menu>}
           </header>
           <div className="jv-panel__body">
             <div className="jv-legend">{chart.series.map(s => <span key={s.name}><i className="jv-key" style={{ "--c": s.colour } as React.CSSProperties} />{s.name}</span>)}</div>
-            <CostChart buckets={chart.buckets} series={chart.series} unit={unit} format={format} selected={selected} onSelect={setSelected} label={title + ", " + periods[period]} />
+            <CostChart type={costType} buckets={chart.buckets} series={chart.series} unit={unit} format={format} selected={selected} onSelect={setSelected} label={title + ", " + periods[period]} />
           </div>
         </section>
         <section className="jv-panel is-side" aria-label={"By " + groups[group].label.toLowerCase()}>
           <header className="jv-panel__head"><h3>By {groups[group].label.toLowerCase()}</h3><span className="jv-sub">{scope}</span></header>
-          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{breakdown.length ? <table className="jv-table">
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{breakdown.length ? <Columns id="usage.1"><table className="jv-table">
             <thead><tr><th>{groups[group].label}</th><th className="is-num">Entries</th><th className="is-num">{unit}</th><th>Share</th></tr></thead>
             <tbody>{breakdown.map(row => <tr key={row.name}><td className="is-main"><i className="jv-key" style={{ "--c": groupColour(chart.rank.get(row.name) ?? 4) } as React.CSSProperties} />{row.name}</td>
               <td className="is-num is-dim">{whole.format(row.entries)}</td><td className="is-num">{format(row.value)}</td>
               <td className="is-dim"><span className="jv-cellbar" style={bar(share(row.value, detail), groupColour(chart.rank.get(row.name) ?? 4))} /> {share(row.value, detail)}%</td></tr>)}</tbody>
-          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No detail entries in this interval" />}</div>
+          </table></Columns> : <Empty icon={<ChartBar aria-hidden="true" />} title="No detail entries in this interval" />}</div>
         </section>
         <section className="jv-panel is-flow" aria-label="Where the recorded cost went">
           <header className="jv-panel__head"><h3>{usesCost ? "Where the recorded cost went" : "Where the entries went"}</h3><span className="jv-sub">source → model → meter · {format(detail)} {unit} · {scope}</span></header>
@@ -232,37 +247,37 @@ export function DesktopUsage({ account, openTask }: { account: string | null; op
         </section>
         <section className="jv-panel is-models" aria-label="Models">
           <header className="jv-panel__head"><h3>Models</h3><span className="jv-sub">per model · {scope}</span></header>
-          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{models.length ? <table className="jv-table">
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{models.length ? <Columns id="usage.2"><table className="jv-table">
             <thead><tr><th>Model</th><th className="is-num">In</th><th className="is-num">Out</th><th className="is-num">Other</th><th className="is-num">Entries</th><th className="is-num">{unit}</th></tr></thead>
             <tbody>{models.map(m => <tr key={m.name}><td className="is-main"><span className="jv-usage-two"><b>{m.name}</b>{m.roles.size > 0 && <small className="jv-sub">{[...m.roles].join(", ")}</small>}</span></td>
               <td className="is-num">{m.input ? compact(m.input) : "–"}</td><td className="is-num">{m.output ? compact(m.output) : "–"}</td>
               <td className="is-num is-dim">{m.other.size ? [...m.other].map(([metric, quantity]) => compact(quantity) + " " + human(metric)).join(", ") : "–"}</td>
               <td className="is-num is-dim">{whole.format(m.entries)}</td><td className="is-num">{format(m.value)}</td></tr>)}</tbody>
-          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No model usage in this interval" />}</div>
+          </table></Columns> : <Empty icon={<ChartBar aria-hidden="true" />} title="No model usage in this interval" />}</div>
           <footer className="jv-panel__foot">In and Out are tokens. Counted from Jarvis's own log.</footer>
         </section>
         <section className="jv-panel is-meters" aria-label="Meters">
           <header className="jv-panel__head"><h3>Meters</h3><span className="jv-sub">{meters.length} · {scope}</span></header>
-          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{meters.length ? <table className="jv-table">
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{meters.length ? <Columns id="usage.3"><table className="jv-table">
             <thead><tr><th>Meter</th><th>Source</th><th className="is-num">Quantity</th>{usesCost && <th className="is-num">Average price</th>}<th className="is-num">{unit}</th></tr></thead>
             <tbody>{meters.map(m => <tr key={m.id}><td className="is-main">{human(m.metric)}</td><td className="is-dim">{sourceName(m.source)}</td><td className="is-num">{compact(m.quantity)}</td>
               {usesCost && <td className="is-num is-dim">{m.priced && m.quantity > 0 ? isTokens(m.metric) ? fixed.format(m.value / m.quantity * 1e6) + " / M" : number.format(m.value / m.quantity) + " / " + human(m.metric).replace(/s$/, "") : "–"}</td>}
               <td className="is-num">{m.priced || !usesCost ? format(m.value) : "–"}</td></tr>)}</tbody>
-          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No meters in this interval" />}</div>
+          </table></Columns> : <Empty icon={<ChartBar aria-hidden="true" />} title="No meters in this interval" />}</div>
         </section>
         <section className="jv-panel is-tools" aria-label="Tool calls">
           <header className="jv-panel__head"><h3>Tool calls</h3><span className="jv-sub">counts, no price</span></header>
-          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{report.toolCalls || report.healthToolUsage || report.codexToolCallsToday ? <table className="jv-table">
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{report.toolCalls || report.healthToolUsage || report.codexToolCallsToday ? <Columns id="usage.4"><table className="jv-table">
             <thead><tr><th>Tool</th><th className="is-num">Calls</th></tr></thead>
-            <tbody><ToolRows title={"Metered tools · " + shortPeriods[period]} tools={report.toolCalls} />
-              <ToolRows title={"Health tools · " + (report.healthToolUsage?.date ?? "")} tools={report.healthToolUsage?.tools} />
-              <ToolRows title="Codex tools · today" tools={report.codexToolCallsToday} /></tbody>
-          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No tool counts in this report" />}</div>
+            <tbody>{ToolRows({ title: "Metered tools · " + shortPeriods[period], tools: report.toolCalls })}
+              {ToolRows({ title: "Health tools · " + (report.healthToolUsage?.date ?? ""), tools: report.healthToolUsage?.tools })}
+              {ToolRows({ title: "Codex tools · today", tools: report.codexToolCallsToday })}</tbody>
+          </table></Columns> : <Empty icon={<ChartBar aria-hidden="true" />} title="No tool counts in this report" />}</div>
         </section>
         <section className="jv-panel is-activity" aria-label="Activity">
           <header className="jv-panel__head"><h3>Activity</h3><span className="jv-count">{rows.length}</span><span className="jv-sub">{scope} · tasks, agents and entries</span></header>
           {error && <p className="jv-usage-note" role="alert">{error}</p>}
-          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{rows.length ? <table className="jv-table">
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{rows.length ? <Columns id="usage.5"><table className="jv-table">
             <thead><tr><th>Item</th><th>When</th><th>Agent</th><th>Project</th><th>Model</th><th className="is-num">Quantity</th><th className="is-num">{usesCost ? unit : "Cost"}</th></tr></thead>
             <tbody>{rows.slice(0, limit).map((e, i) => <tr key={period + ":" + selected + ":" + i + ":" + e.taskId}>
               <td className="is-main">{e.taskId ? <button type="button" className="jv-link jv-usage-task" disabled={busy} aria-label={"Open Factory task " + (e.taskTitle ?? e.taskId)} onClick={event => void inspect(e, event.currentTarget)}>{e.taskTitle ?? "Open Factory task"}<ArrowUpRight size={13} aria-hidden="true" /></button> : e.taskTitle ?? sourceName(e.source)}</td>
@@ -270,7 +285,7 @@ export function DesktopUsage({ account, openTask }: { account: string | null; op
               <td>{human(e.agent)}</td><td className="is-dim">{e.projectName ?? "–"}</td><td className="is-dim">{e.model ?? "–"}</td>
               <td className="is-num">{compact(e.quantity)} <span className="jv-faint">{human(e.metric)}</span></td>
               <td className="is-num">{e.costDkk === null ? <span className="jv-faint">No price</span> : <>{fixed.format((currency === "usd" ? e.costUsd : e.costDkk) ?? 0)}{(e.estimated || e.costStatus === "estimated") && <span className="jv-faint"> est.</span>}</>}</td></tr>)}</tbody>
-          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No detail entries in this interval" />}</div>
+          </table></Columns> : <Empty icon={<ChartBar aria-hidden="true" />} title="No detail entries in this interval" />}</div>
           {rows.length > limit && <footer className="jv-panel__foot"><span>Showing {limit} of {rows.length}</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setLimit(rows.length)}>Show all</button></footer>}
         </section>
       </div>

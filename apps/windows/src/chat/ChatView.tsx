@@ -7,7 +7,7 @@ import { ToolActivity, placeTools, type ActivityMessage } from "./ToolActivity";
 import { lazy, Suspense, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  ArrowUp, ArrowDown,
+  ArrowUp, ArrowDown, ClosedCaptioning,
   Microphone,
   MicrophoneSlash,
   Waveform,
@@ -22,6 +22,7 @@ import { ChatComposer } from "./ChatComposer";
 import { Button, IconButton } from "../ui/Controls";
 import { ChatSearch } from "./ChatSearch";
 import "../design/chat.css";
+import { LiveIcon, liveKind } from "../design/LiveIcon";
 import type { GeneratedView } from "@jarvis/contracts";
 const InlineResults=lazy(()=>import("./InlineResults"));
 
@@ -31,11 +32,11 @@ export function Activity({ chat }: { chat: PreviewChat }) {
       className={`chat-activity ${chat.busy ? "is-busy" : ""}`}
       role="status"
     >
-      <span className="activity-mark" aria-hidden="true">
+      {chat.busy ? <LiveIcon kind={liveKind(chat.status)} /> : <span className="activity-mark" aria-hidden="true">
         <i />
         <i />
         <i />
-      </span>
+      </span>}
       <span className={chat.busy ? "state-shimmer" : ""}>{chat.status}</span>
     </span>
   );
@@ -88,6 +89,10 @@ export function ChatView({
     .reverse()
     .find((message: { role: string }) => message.role === "assistant");
   const [follow,setFollow]=useState(true);
+  // Captions (CC) stay as chosen on this PC. The share buttons of a live session are drawn by VoiceSharing into the row of voice controls.
+  const [captions,setCaptions]=useState(()=>{try{return localStorage.getItem("jarvis.windows.voice.captions")!=="off";}catch{return true;}});
+  const [shareSlot,setShareSlot]=useState<HTMLElement|null>(null);
+  function toggleCaptions(){const next=!captions;setCaptions(next);try{localStorage.setItem("jarvis.windows.voice.captions",next?"on":"off");}catch{/* The choice then lasts for this visit only. */}}
   const anchor=useRef<{row:Element;top:number}|null>(null);
   // Only mount the recent tail on open. Keep its first ID stable while
   // reading so incoming turns cannot push the reader out of the window.
@@ -209,7 +214,7 @@ export function ChatView({
               <MarkdownText source={message.text}/>
               {Array.isArray(message.blocks)&&message.blocks.length>0&&<Suspense fallback={null}><InlineResults blocks={message.blocks} open={openResult} onNote={onNote} account={account}/></Suspense>}
               <div className="jv-msgmeta">
-                {live?<span className="jv-status jv-status--accent jv-status--live" role="status"><Waveform aria-hidden="true"/><span className="jv-wait">Replying</span></span>:<>
+                {live?<span className="jv-status jv-status--accent jv-status--live" role="status"><LiveIcon kind="wave" size={14}/><span className="jv-wait">Replying</span></span>:<>
                   {clock(message.at)&&<span>{clock(message.at)}</span>}
                   {!!message.text&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Copy reply" title={copied===message.id?"Copied":copied===message.id+"!"?"Copy failed. Select the text and press Ctrl+C.":"Copy reply"}
                     onClick={()=>{void write(message.text).then(()=>message.id,()=>message.id+"!").then(mark=>{setCopied(mark);window.setTimeout(()=>setCopied(""),2400);});}}>
@@ -222,7 +227,7 @@ export function ChatView({
           </div>;
         })}
         {results}
-        {busy&&!streaming&&!liveTools&&<div className="jv-reply" role="status"><div className="jv-thinking"><span className="jv-thinking__dots" aria-hidden="true"><i/><i/><i/></span><span className="jv-wait">{chat.status}</span></div></div>}
+        {busy&&!streaming&&!liveTools&&<div className="jv-reply" role="status"><div className="jv-thinking"><LiveIcon kind={liveKind(chat.status)}/><span className="jv-wait">{chat.status}</span></div></div>}
         {state.phase==="stopped"&&<div className="jv-msgmeta"><span>Reply stopped.</span><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={()=>dispatch({type:"retry"})}><ArrowCounterClockwise size={14} aria-hidden="true"/>Try again</button></div>}
       </div>
     </div>
@@ -258,7 +263,7 @@ export function ChatView({
             exit={{ opacity: 0 }}
             transition={{ duration: reduced ? 0 : .25, ease:[.16,1,.3,1] }}
           >
-            {chat.live&&<VoiceSharing/>}
+            {chat.live&&<VoiceSharing slot={shareSlot}/>}
             <div className="voice-orb-space" aria-hidden="true"/>
             <Activity chat={chat} />
             <div
@@ -268,6 +273,7 @@ export function ChatView({
                 followVoice.current=view.scrollHeight-view.scrollTop-view.clientHeight<36;
               }}
               className="voice-transcript"
+              style={captions?undefined:{display:"none"}}
               role="log"
               aria-label="Voice transcript"
               aria-live="polite"
@@ -293,6 +299,7 @@ export function ChatView({
               <Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button>
             </div>}
             <div className="voice-controls">
+              <IconButton label={captions?"Hide captions":"Show captions"} aria-pressed={captions} onClick={toggleCaptions}><ClosedCaptioning size={20} /></IconButton>
               <IconButton
                 autoFocus
                 label={
@@ -307,6 +314,7 @@ export function ChatView({
                   <Microphone size={20} />
                 )}
               </IconButton>
+              <span ref={setShareSlot} style={{display:"contents"}}/>
               {chat.live ? null : busy ? (
                 <Button onClick={() => dispatch({ type: "stop" })}>
                   <Stop size={17} />

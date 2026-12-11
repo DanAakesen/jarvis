@@ -6,6 +6,10 @@ export type Delivery = {
   taskId: string; flowStep: string; flowStages?: Stage[]; headline: string; explanation: string | null; checkedAt: string; baseBranch?: string; rulesVerified?: boolean;
   pullRequest: { number: number; url: string; state: "open" | "closed" | "merged" | null; headSha: string | null; checks: "pending" | "passed" | "failed" | null; checkRuns: Check[] } | null;
   canMerge: boolean; canRerun: boolean;
+  /** What GitHub says now about the task's issue and branch, whether the agent can be started again, and the GitHub actions the server offers. */
+  workerState?: string; canStartAgain?: boolean; githubActions?: string[];
+  issue?: { number: number; url: string; state: "open" | "closed" | null; stateReason?: string | null } | null;
+  branch?: { name: string; exists: boolean | null; isDefault: boolean; hasOpenPullRequest: boolean | null } | null;
 };
 /** Who has the ball: an agent, GitHub, the owner, nobody (blocked), or it is merged. */
 export type Ball = "run" | "wait" | "you" | "bad" | "ok";
@@ -17,6 +21,7 @@ const stageStates = ["complete", "current", "pending", "blocked", "unknown"];
 
 export const validStatus = (v: Delivery) => !!v && typeof v.taskId === "string" && stageIds.includes(v.flowStep) && typeof v.headline === "string" && typeof v.checkedAt === "string" &&
   (v.explanation === null || typeof v.explanation === "string") &&
+  (v.issue == null || Number.isSafeInteger(v.issue.number) && v.issue.number > 0) && (v.branch == null || typeof v.branch.name === "string") && (v.githubActions === undefined || Array.isArray(v.githubActions)) &&
   (!v.flowStages || Array.isArray(v.flowStages) && v.flowStages.every(s => stageIds.includes(s.id) && typeof s.label === "string" && stageStates.includes(s.state) && (s.detail === undefined || typeof s.detail === "string") && (s.url === undefined || typeof s.url === "string"))) &&
   (v.pullRequest === null || !!v.pullRequest && Number.isSafeInteger(v.pullRequest.number) && v.pullRequest.number > 0 && typeof v.pullRequest.url === "string" &&
     (v.pullRequest.headSha === null || typeof v.pullRequest.headSha === "string" && /^[a-f0-9]{40}$/.test(v.pullRequest.headSha)) &&
@@ -48,6 +53,18 @@ export function floorRows(tasks: Job[], statuses: Record<string, Delivery | null
   }).sort((a, b) => stageIds.indexOf(b.step) - stageIds.indexOf(a.step) || a.task.createdAt.localeCompare(b.task.createdAt) || a.task.id.localeCompare(b.task.id));
 }
 
+/** A task that is stuck, in plain words, for when its delivery report could not be read. With a report the server's own headline and
+ *  explanation say what happened, so this returns null. */
+export function advice(task: Job, status: Delivery | null): { headline: string; text: string } | null {
+  if (status) return null;
+  const pull = task.pullRequest;
+  if (pull?.state === "closed") return { headline: "Pull request closed without merging", text: "Nothing will ship from this task." };
+  if (task.state !== "NeedsAttention") return null;
+  if (task.latestSessionEndReason === "idle_expired") return { headline: "Session expired", text: "The agent's session ran out before the work was finished. Recover starts the agent again; Cancel task stops it for good." };
+  if (task.latestSessionEndReason === "crashed") return { headline: "Agent crashed", text: "The agent stopped with an error. Recover starts it again; Cancel task stops it for good." };
+  if (!pull && task.latestSessionEndReason === "done") return { headline: "Agent stopped without a pull request", text: "The agent ended its session but opened no pull request." };
+  return null;
+}
 /** Tasks that are still on the line: every open state, and finished workers whose pull request is not merged or closed yet. */
 export const onTheLine = (task: Job) => task.state !== "Cancelled" && (task.state !== "Done" || task.pullRequest?.state === "open");
 

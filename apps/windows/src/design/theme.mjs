@@ -22,3 +22,18 @@ export function nearestTheme(colour) {
   const distance = (/** @type {number} */ to) => Math.min(Math.abs(hue - to), 360 - Math.abs(hue - to));
   return /** @type {"orange"|"red"|"teal"|"blue"} */ (Object.entries(hues).sort((a, b) => distance(a[1]) - distance(b[1]))[0][0]);
 }
+
+/** Whether two colours are the same hex value, whatever their capitals. */
+export function sameColour(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** The owner's own theme, when the accent in use is not the colour of a standard theme: the accent, the secondary
+ * colour as saved (null when it follows the default) and the orb. Null while a standard theme is in use.
+ * @param {Record<string, unknown>} effective @param {Record<string, unknown>} saved @param {{primary:string}[]} presets */
+export function customTheme(effective, saved, presets) {
+  const accent = effective.accent;
+  if (typeof accent !== "string" || !/^#[0-9a-f]{6}$/i.test(accent) || presets.some(preset => sameColour(preset.primary, accent))) return null;
+  const second = saved["accent-secondary"];
+  return { accent: accent.toUpperCase(), "accent-secondary": typeof second === "string" ? second : null, "app-icon": String(effective["app-icon"] ?? "orange") };
+}

@@ -1,7 +1,9 @@
 import { useSyncExternalStore, useState, type CSSProperties } from "react";
+import { densities, readDensity, setDensity, watchDensity } from "../design/density.mjs";
 import { Check, ArrowCounterClockwise, ArrowsClockwise, WarningCircle } from "@phosphor-icons/react";
 import type { AppearanceController } from "./useAppearance";
 import { Range, Row, Section, Toggle } from "../settings/parts";
+import { JarvisOrb } from "../orb/JarvisOrb";
 import "../design/settings.css";
 
 const labels:Record<string,string>={accent:"Primary colour","accent-secondary":"Secondary colour", theme:"Display mode","card-glow":"Card glow","card-glow-color":"Custom glow colour","surface-page":"Page backdrop","surface-card":"Cards and sections","surface-control":"Buttons and toggles","surface-selected":"Selected controls","surface-field":"Input fields","opening-screen":"Opening screen","background-motion":"Background motion","app-icon":"Orb theme"};
@@ -16,9 +18,9 @@ const what:Record<string,string>={
   "opening-screen":"Show the opening screen when Jarvis starts.",
 };
 const shared=["surface-page","surface-card","surface-control","surface-selected","surface-field","surface-tint"];
-const knownOrbs = new Set(["orange", "red", "teal", "violet"]);
-function orbImage(preset: string) {
-  return "./orb-" + (knownOrbs.has(preset) ? preset : "orange") + ".png";
+/** The app icon in a theme's colour: the orb at rest, drawn by the same code as the live orb, on the dark tile of the icon. */
+function ThemeIcon({colour, size}: {colour: unknown; size: number}) {
+  return <span className="jv-themeicon" style={{width:size,height:size,...(isHex(colour)?{"--accent":colour}:{})} as CSSProperties} aria-hidden="true"><JarvisOrb reduced activity="idle"/></span>;
 }
 const isHex=(value:unknown):value is string=>typeof value==="string"&&/^#[a-f0-9]{6}$/i.test(value);
 
@@ -35,7 +37,7 @@ function FinishPreview({values}: {values: AppearanceValues}) {
   return <div className="jv-finish" style={style} aria-hidden="true">
     <section className="jv-panel">
       <header className="jv-panel__head"><h3>Preview</h3><span className="jv-grow"/><span className="jv-btn jv-btn--sm jv-btn--primary">Primary</span></header>
-      <div className="jv-panel__body"><img alt="" src={orbImage(String(values["app-icon"]))}/><span className="jv-float">Menu over content</span></div>
+      <div className="jv-panel__body"><ThemeIcon colour={values.accent} size={56}/><span className="jv-float">Menu over content</span></div>
     </section>
   </div>;
 }
@@ -44,6 +46,7 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
   const draft=c.drafts.appearance;
   const changes=useSyncExternalStore(draft.subscribe,draft.get), setChanges=draft.set;
   const [message,setMessage]=useState("");
+  const density=useSyncExternalStore(watchDensity,readDensity);
   const profile=c.profile;
 
   const clashes=c.conflicts(changes,c.baseline,profile?.appearance??{});
@@ -112,13 +115,17 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
           <div>
             <Section title="Theme">
               <div className="appearance-presets" role="group" aria-label="Orb theme">{profile.options.orbPresets.map(p=><button type="button" key={p.id} aria-pressed={p.id===values["app-icon"]} onClick={()=>edit({"app-icon":p.id,accent:p.primary})}>
-                <img alt="" width={36} height={36} src={orbImage(p.id)}/><span>{p.id===values["app-icon"]&&<Check/>}{p.label}</span></button>)}</div>
+                <ThemeIcon colour={p.primary} size={48}/><span>{p.id===values["app-icon"]&&<Check/>}{p.label}</span></button>)}</div>
               {mainKeys.map(field)}
             </Section>
             <Section title="Surface finish">
               <FinishPreview values={values}/>
               {finish.filter(k=>k!=="card-glow-color"||values["card-glow"]==="custom").map(field)}
               <Row plain label="Default finish" help="Gradient 50%, frost 20%, glass 65%."><button type="button" className="jv-btn jv-btn--sm" onClick={()=>edit({gradient:50,frost:20,glass:65})}>Restore default finish</button></Row>
+            </Section>
+            <Section title="Density" note="Kept on this PC and applied at once.">
+              <Row plain label="Rows and padding" help="How tall table rows are and how much room panels leave around their content.">
+                <div className="jv-seg" role="group" aria-label="Density">{densities.map(([id,name])=><button type="button" key={id} aria-pressed={density===id} onClick={()=>setDensity(id)}>{name}</button>)}</div></Row>
             </Section>
           </div>
           <div>

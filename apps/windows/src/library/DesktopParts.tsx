@@ -17,6 +17,9 @@ export function VaultFresh({ library }: { library: Library }) {
   return <span className="jv-fresh">Vault{at ? " " + at.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : ""}</span>;
 }
 
+/** Set when the record is shown in the pane beside a page and not on its own page: where Back leads (when it differs from closing), the record's own page, and closing the pane. */
+export type RecordPane = { back?: { label: string; go: () => void }; open: { label: string; go: () => void }; close: () => void };
+
 /** A segmented choice. The value is always one of the options, so it has no empty state. */
 export function Seg<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: readonly (T | [T, string])[]; onChange: (value: T) => void }) {
   return <div className="jv-seg" role="group" aria-label={label}>

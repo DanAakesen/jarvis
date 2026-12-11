@@ -1,3 +1,5 @@
+import { Columns } from "../design/Columns";
+import { sizeOf, usePanelPlace } from "../health/HealthLayout";
 import { useEffect, useState } from "react";
 import { Scales } from "@phosphor-icons/react";
 import { Empty, Failed, Loading } from "../design/Widget";
@@ -56,9 +58,9 @@ function Readings({ range }: { range: Range }) {
         labels={rows.map(r => dateTitle(r.metric_date))} axis={rows.map(r => dateTitle(r.metric_date).replace(/,? \d{4}$/, ""))} picked={i} onPick={setPicked}
         layers={[{ kind: "line", name: label(range.metric_name), colour: tone(1), values: rows.map(r => r.value) }]} />
     </div>
-    <div className="jv-scroll jv-hl-tall"><table className="jv-table"><thead><tr><th>Date</th><th className="is-num">{label(range.metric_name)}</th></tr></thead>
+    <div className="jv-scroll jv-hl-tall"><Columns id="bodytrends.1"><table className="jv-table"><thead><tr><th>Date</th><th className="is-num">{label(range.metric_name)}</th></tr></thead>
       <tbody>{rows.map((r, j) => ({ r, j })).reverse().map(({ r, j }) => <tr key={r.metric_date + "-" + j} aria-selected={i === j} className="jv-hl-pick" onClick={() => setPicked(j)}>
-        <td><button type="button" className="jv-link" aria-pressed={i === j} onClick={() => setPicked(j)}>{dateTitle(r.metric_date)}</button></td><td className="is-num">{number(r.value!)} {r.unit}</td></tr>)}</tbody></table></div>
+        <td><button type="button" className="jv-link" aria-pressed={i === j} onClick={() => setPicked(j)}>{dateTitle(r.metric_date)}</button></td><td className="is-num">{number(r.value!)} {r.unit}</td></tr>)}</tbody></table></Columns></div>
   </div>;
 }
 /** Every stored body measurement, by measure and year. */
@@ -66,12 +68,14 @@ export function BodyTrends({ account }: { account: string | null }) {
   const catalog = useWorkspaceRead(account, "healthHistory", { metric: "body" }, samples, valid);
   const [index, setIndex] = useState("0");
   const ranges = catalog.data?.ranges ?? [], range = ranges[Number(index)] ?? ranges[0];
-  return <section className="jv-panel jv-hl-panel" data-size="xl" style={{ "--w": 12 } as React.CSSProperties} aria-label="Measurements">
-    <header className="jv-panel__head"><h3>Measurements</h3><span className="jv-sub">every stored reading{range ? " · " + ranges.length + (ranges.length === 1 ? " series" : " series") : ""}</span><span className="jv-grow" />
-      {!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}</header>
+  const place = usePanelPlace("Measurements", 12);
+  if (place.hidden) return null;
+  return <section className={"jv-panel jv-hl-panel" + (place.moving ? " is-moving" : "")} data-hl-panel="Measurements" data-w={12} data-size={sizeOf(place.w)} style={place.style} aria-label="Measurements">
+    <header className="jv-panel__head">{place.grip}<h3>Measurements</h3><span className="jv-sub">every stored reading{range ? " · " + ranges.length + (ranges.length === 1 ? " series" : " series") : ""}</span><span className="jv-grow" />
+      {!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}{place.tools}</header>
     <div className="jv-panel__body">
       {range ? <Readings key={range.metric_name + range.first_date} range={range} /> : catalog.error ? <Failed what="the measurements" error={catalog.error} retry={catalog.refresh} />
         : catalog.loading ? <Loading /> : <Empty icon={<Scales aria-hidden="true" />} title="No measurements recorded" />}
-    </div>
+    </div>{place.corners}
   </section>;
 }

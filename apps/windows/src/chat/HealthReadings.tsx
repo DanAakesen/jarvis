@@ -1,3 +1,4 @@
+import { Columns } from "../design/Columns";
 import { useEffect, useRef, useState } from "react";
 import { type Row, sources, dayKey, localDate, number, type Metric, type QueryPage } from "./health-data";
 
@@ -37,9 +38,9 @@ export function HealthReadings({ account, metric, month, from, through }: { acco
   }
   useEffect(() => { setRows([]); setNext(null); void load(); return () => { generation.current++; }; }, [account, metric, month, from, through]);
   return <div className="health-readings jv-hl-readings">
-    {rows.length > 0 && <table className="jv-table"><thead><tr><th>Date</th>{columns[metric].map(([name], i) => <th key={name} className={i || metric !== "training" ? "is-num" : undefined}>{name}</th>)}</tr></thead>
+    {rows.length > 0 && <Columns id="healthreadings.1"><table className="jv-table"><thead><tr><th>Date</th>{columns[metric].map(([name], i) => <th key={name} className={i || metric !== "training" ? "is-num" : undefined}>{name}</th>)}</tr></thead>
       <tbody>{rows.map((r, i) => <tr key={String(r.id ?? r[dayKey[metric]]) + "-" + i}><td>{String(r[dayKey[metric]] ?? "").slice(0, 10)}</td>
-        {columns[metric].map(([name, value], c) => <td key={name} className={c || metric !== "training" ? "is-num" : undefined}>{value(r)}</td>)}</tr>)}</tbody></table>}
+        {columns[metric].map(([name, value], c) => <td key={name} className={c || metric !== "training" ? "is-num" : undefined}>{value(r)}</td>)}</tr>)}</tbody></table></Columns>}
     {error && <p className="jv-sub" role="alert">{error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => void load(next)}>Retry</button></p>}
     {busy && <p className="jv-sub" role="status"><span className="jv-wait">Loading entries…</span></p>}{!busy && !error && !rows.length && <p className="jv-sub">No entries for this period.</p>}
     {next != null && !error && <button type="button" className="jv-btn jv-btn--sm" disabled={busy} onClick={() => void load(next)}>More entries</button>}</div>;

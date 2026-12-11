@@ -13,15 +13,16 @@
    Activity cannot scroll, so it takes more rows when its tiles wrap in a narrow window (see the container rules below). */
 .jv-widgets { --jv-rowh: 72px; position: relative; isolation: isolate; grid-auto-rows: var(--jv-rowh); align-items: stretch; }
 .jv-widget { grid-row: span var(--rows); height: auto; }
+/* Free grid: each widget has its own place. The narrow rules below come later and return it to the flow. */
+.jv-widgets--free .jv-widget { grid-column: var(--x) / span var(--w, 4); grid-row: var(--y) / span var(--rows); }
 /* Edit mode shows the cells a widget snaps to when it is moved or resized, with two spare rows to grow into. */
 .is-editing .jv-widgets { padding-bottom: calc(2 * (var(--jv-rowh) + var(--jv-gap))); }
 .is-editing .jv-widgets::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);
   background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 7%, transparent) calc(100% - var(--jv-gap)), transparent calc(100% - var(--jv-gap))) 0 0 / calc((100% + var(--jv-gap)) / 12) 100%;
   -webkit-mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap)));
   mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap))); }
-/* The grip sits in its own gutter, clear of the title. */
-.is-editing .jv-widget .jv-panel__head { padding-left: calc(var(--jv-pad) + 12px); }
-.is-editing .jv-widget__grip { left: 7px; }
+/* The grip sits in the middle of the header. */
+.jv-widget .jv-widget__grip { left: 50%; width: 28px; height: 16px; margin: -8px 0 0 -14px; }
 .jv-widget.is-moving { opacity: .6; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); }
 .is-dragging { user-select: none; } .is-dragging .jv-widget__grip { cursor: grabbing; }
 .jv-widget__grip { display: grid; place-items: center; padding: 0; border: 0; border-radius: 2px; background: none; touch-action: none; }
@@ -41,6 +42,27 @@
 /* Activity */
 .jv-kpi { border: 0; background: none; text-align: left; } button.jv-kpi:hover { background: var(--fill-control); }
 .jv-kpi__value { min-height: 28px; }
+/* The tiles fill the widget in the columns ActivityWidget picks for its size (--cols), and scroll when it is too small.
+   Each tile draws the line at its left and top; the lines at the outer edge are clipped. */
+.jv-kpis--fit { flex: 1; min-height: 0; overflow: hidden; grid-auto-flow: row; grid-template-columns: repeat(var(--cols, 8), minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); }
+/* The tiles never scroll. One without room for all its lines drops the note, then the bar, then sets the figure beside its name. */
+.jv-kpis--narrow .jv-unit, .jv-kpis--narrow .jv-status, .jv-kpis--narrow .jv-kpi__foot > .jv-svg { display: none; } .jv-kpis--narrow .jv-kpi { padding-inline: var(--space-2); }
+.jv-kpis--tight .jv-kpi__foot { display: none; } .jv-kpis--tight .jv-kpi { justify-content: center; padding-block: var(--space-2); }
+.jv-kpis--bare .jv-kpi__bar, .jv-kpis--tiny .jv-kpi__bar { display: none; } .jv-kpis--bare .jv-kpi { padding-block: 4px; }
+.jv-kpis--tiny .jv-kpi { flex-direction: row; align-items: center; justify-content: flex-start; gap: var(--space-2); padding-block: 0; } .jv-kpis--tiny .jv-kpi__value { min-height: 0; } .jv-kpis--tiny .num-lg { font-size: 15px; line-height: 20px; } .jv-kpis--tiny .jv-unit { display: none; }
+.jv-kpis--fit > * + * { border-left: 0; } .jv-kpis--fit > * { box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); }
+.jv-kpis--fit .jv-kpi__foot > span { overflow: hidden; text-overflow: ellipsis; }
+/* A tile with room: a larger figure, and below the figures its trend drawn large or its figures in detail. */
+.jv-kpis--roomy .num-lg { font-size: 28px; line-height: 32px; } .jv-kpis--roomy .jv-kpi__value { min-height: 32px; }
+.jv-kpis--roomy .jv-kpi__bar { height: 6px; border-radius: 3px; }
+.jv-kpi__chart { flex: 1; min-height: 0; max-height: 240px; display: flex; flex-direction: column; margin-top: var(--space-2); }
+.jv-kpi__open { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin: -4px; padding: 4px; border: 0; border-radius: var(--jv-r-tiny); background: none; color: inherit; font: inherit; text-align: left; } .jv-kpi__open:hover { background: var(--fill-control); }
+.jv-usage-heat { display: flex; flex-direction: column; height: 132px; }
+.jv-kpi__rows { display: grid; grid-template-columns: 1fr auto; gap: 4px var(--space-3); margin-top: var(--space-2); font-size: 12px; overflow: hidden; }
+.jv-kpi__rows > span { color: var(--ink-muted); } .jv-kpi__rows > b { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+/* Edit mode: a chart opens the choice of chart type. */
+.is-editing .jv-widget :is(.jv-svg, .jv-chart, .jv-split, .jv-heat) { cursor: pointer; }
+.is-editing .jv-widget :is(.jv-chart, .jv-split, .jv-heat, .jv-kpi__foot > .jv-svg):hover { outline: 1px dashed var(--line-strong); outline-offset: 2px; }
 
 /* Calendar */
 .jv-agenda-top { flex: none; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-3) var(--jv-pad); }
@@ -62,19 +84,16 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 
 /* Narrow windows: widgets take half the grid, then all of it. */
 @container (max-width: 1080px) {
-  .jv-home .jv-widget { grid-column: span max(var(--w, 4), 6); }
+  .jv-home .jv-widget { grid-column: span max(var(--w, 4), 6); grid-row: span var(--rows); }
   .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 4); }
-  .jv-home .jv-kpis { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .jv-home .jv-kpis > :nth-child(4n + 1) { border-left: 0; } .jv-home .jv-kpis > :nth-child(n + 5) { border-top: 1px solid var(--line); }
   .jv-hint { display: none; }
 }
 @container (max-width: 700px) {
   .jv-home .jv-widget { grid-column: 1 / -1; }
   .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 7); }
-  .jv-home .jv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .jv-home .jv-kpis > :nth-child(odd) { border-left: 0; } .jv-home .jv-kpis > :nth-child(n + 3) { border-top: 1px solid var(--line); }
 }
 
 
 /* Camera capture takes the dock's place while it is open. */
 .jv-home-page > .composer-camera, .jv-chat > .composer-camera { position: absolute; left: 50%; bottom: 16px; z-index: 6; transform: translateX(-50%); max-height: 70%; margin: 0; }
+.jv-themedot { flex: none; width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line-strong); }

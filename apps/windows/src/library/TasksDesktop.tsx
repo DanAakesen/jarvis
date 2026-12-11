@@ -1,8 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { DateInput } from "../design/DateInput";
-import { Bell, Check, CheckCircle, Clock, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
+import { DateInput, TimeInput } from "../design/DateInput";
+import { ArrowLeft, ArrowUpRight, Bell, Check, CheckCircle, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
 import { formatDate, localDate, type Library, type Scope, type Task } from "./useLibrary";
-import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh } from "./DesktopParts";
+import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
 import { weekStrip } from "./task-week.mjs";
 import "../design/library.css";
 
@@ -23,7 +23,7 @@ export function dueText(task: Task, today: string) {
 }
 const dayLabel = (date: string) => new Date(date + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
 
-function TaskDetail({ library, task, existing, showSource }: { library: Library; task: Task; existing: boolean; showSource: (id: string) => void }) {
+export function TaskDetail({ library, task, existing, showSource, pane }: { library: Library; task: Task; existing: boolean; showSource: (id: string) => void; pane?: RecordPane }) {
   const { tasks, notes } = library;
   const { anchor } = tasks;
   const title = useRef<HTMLInputElement>(null);
@@ -43,7 +43,8 @@ function TaskDetail({ library, task, existing, showSource }: { library: Library;
       tasks.create();
     } else if (changed) library.saveTask();
   }
-  const close = existing ? tasks.close : tasks.discard;
+  // A task that is not saved yet is dropped when it is closed; in the pane a saved one stays open on its page.
+  const close = !existing ? tasks.discard : pane?.close ?? tasks.close;
   return <form className="jv-panel jv-lib-detail" aria-label={existing ? task.title || "Task" : "New task"} inert={library.saving || undefined}
     onSubmit={event => { event.preventDefault(); submit(); }}
     onKeyDown={event => {
@@ -55,6 +56,7 @@ function TaskDetail({ library, task, existing, showSource }: { library: Library;
       }
     }}>
     <header className="jv-panel__head">
+      {pane?.back && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={pane.back.label} title={pane.back.label} onClick={pane.back.go}><ArrowLeft size={14} aria-hidden="true" /></button>}
       <h3>{existing ? "Task" : "New task"}</h3>
       {existing && <span className="jv-sub jv-trunc">from the note {sourceName}</span>}
       <span className="jv-grow" />
@@ -64,6 +66,7 @@ function TaskDetail({ library, task, existing, showSource }: { library: Library;
         onClick={() => library.remote ? library.toggleTask(task.id) : tasks.change({ ...task, done: !task.done })}>
         <Check size={13} weight="bold" aria-hidden="true" />{task.done ? "Reopen" : "Complete"}</button>}
       {existing && <DeleteRecord kind="task" title={task.title} library={library} />}
+      {pane && existing && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={pane.open.label} title={pane.open.label} onClick={pane.open.go}><ArrowUpRight size={14} aria-hidden="true" /></button>}
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close task" title="Close task" onClick={close}><X size={14} aria-hidden="true" /></button>
     </header>
     <div className="jv-panel__body jv-scroll">
@@ -90,8 +93,8 @@ function TaskDetail({ library, task, existing, showSource }: { library: Library;
         <div className="jv-row">
           <span className="jv-field jv-lib-date"><DateInput aria-label="Due date" value={task.due}
             onChange={due => tasks.change({ ...task, due, time: due ? task.time : "" })} /></span>
-          <label className="jv-field jv-lib-time" title={task.due ? undefined : "Choose a due date first"}><Clock size={14} aria-hidden="true" /><input type="time" aria-label="Time" value={task.time} disabled={!task.due}
-            onChange={event => tasks.change({ ...task, time: event.target.value })} /></label>
+          <span className="jv-field jv-lib-time" title={task.due ? undefined : "Choose a due date first"}><TimeInput aria-label="Time" value={task.time} disabled={!task.due}
+            onChange={time => tasks.change({ ...task, time })} /></span>
         </div>
         <span className="jv-form__label">Priority</span>
         <Seg label="Priority" value={task.priority} options={["Normal", "Medium", "High"]} onChange={priority => tasks.change({ ...task, priority })} />

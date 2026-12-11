@@ -1,3 +1,4 @@
+import { Columns } from "../design/Columns";
 import { useCallback, useState } from "react";
 import { CalendarBlank, CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { Empty, Failed, Fresh, Loading, Widget } from "../design/Widget";
@@ -61,12 +62,12 @@ export function CalendarWidget({ account, today, view, setView, tasks, openCalen
         <div className="jv-day__hours" aria-hidden="true">{Array.from({ length: hours / 2 + 1 }, (_, i) => <span key={i}>{String(first + i * 2).padStart(2, "0")}</span>)}</div></div>
       </div>
       <div className="jv-scroll jv-ruled">{!upcoming.length && !coming.length ? <Empty icon={<CalendarBlank size={24} aria-hidden="true" />} title={todays.length ? "Nothing more today" : "No events today"}>The next seven days are clear.</Empty>
-        : <table className="jv-table"><thead><tr><th>Time</th><th>Event</th><th>Where</th><th className="is-num">Length</th></tr></thead><tbody>
+        : <Columns id="calendarwidget.1"><table className="jv-table"><thead><tr><th>Time</th><th>Event</th><th>Where</th><th className="is-num">Length</th></tr></thead><tbody>
           {upcoming.map(row)}
           {!upcoming.length && <tr><td colSpan={4} className="is-dim">{todays.length ? "Nothing more today" : "No events today"}</td></tr>}
           {coming.flatMap(day => { const list = on(day), booked = list.reduce((sum, e) => sum + bookedMinutes(e, day), 0);
             return [<tr className="jv-table__group" key={day}><td colSpan={4}>{day === addDays(today, 1) ? "Tomorrow · " : ""}{dayName(day)}<span>{list.length} {list.length === 1 ? "event" : "events"}{booked ? " · " + length(booked) : ""}</span></td></tr>, ...list.map(row)]; })}
-        </tbody></table>}</div>
+        </tbody></table></Columns>}</div>
     </div>;
   }
   function week() {
@@ -90,10 +91,10 @@ export function CalendarWidget({ account, today, view, setView, tasks, openCalen
           {grid.slice(0, 7).map(day => <b key={day}>{noon(day).toLocaleDateString(undefined, { weekday: "short" })}</b>)}
           {grid.map(day => <span key={day} className={day === today ? "is-today" : day.slice(0, 7) !== month ? "is-out" : ""} title={on(day).length + " events"}>{Number(day.slice(8))}<i style={{ "--n": Math.min(6, on(day).length) } as React.CSSProperties} /></span>)}
         </div></div>
-      <div className="jv-scroll jv-ruled">{listed.length ? <table className="jv-table"><thead><tr><th>Day</th><th>First event</th><th className="is-num">Events</th><th className="is-num">Booked</th></tr></thead><tbody>
+      <div className="jv-scroll jv-ruled">{listed.length ? <Columns id="calendarwidget.2"><table className="jv-table"><thead><tr><th>Day</th><th>First event</th><th className="is-num">Events</th><th className="is-num">Booked</th></tr></thead><tbody>
         {listed.map(day => { const list = on(day), booked = list.reduce((sum, e) => sum + bookedMinutes(e, day), 0); return <tr key={day} {...open}><td>{dayName(day)}</td>
           <td className="is-main"><span className="is-dim jv-mono">{list[0].allDay ? "All day" : time(list[0].start)}</span> {list[0].subject}</td><td className="is-num">{list.length}</td><td className="is-num is-dim">{booked ? length(booked) : "–"}</td></tr>; })}
-      </tbody></table> : <p className="jv-note-line">{offset ? "No events this month." : "No more events this month."}</p>}</div>
+      </tbody></table></Columns> : <p className="jv-note-line">{offset ? "No events this month." : "No more events this month."}</p>}</div>
     </div>;
   }
   const stepLabel = view === "month" ? "month" : "week";
