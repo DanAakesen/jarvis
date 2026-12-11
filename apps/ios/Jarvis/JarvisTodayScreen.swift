@@ -16,7 +16,7 @@ struct JarvisHomeHeader: View {
     }
 }
 
-/// Home: the numbers of the day, the brief and the day line, what is due, and the composer that carries a draft into
+/// Home: the numbers of the day, the Today card (next up and a short dated list), what is due, and the composer that carries a draft into
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Sheet: Identifiable {
@@ -43,7 +43,8 @@ struct JarvisTodayScreen: View {
     /// The voice call: while it is minimised its bar stands in the composer's place.
     var voiceModel: VoiceScreenModel? = nil
     var onRestoreVoice: () -> Void = {}
-    var onCalendar: () -> Void = {}
+    var onOpenEvent: (JarvisTodayCalendarEntry) -> Void = { _ in }
+    var onOpenTasks: () -> Void = {}
     var onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil
 
     @State private var healthSyncState: JarvisHealthSyncState?
@@ -203,29 +204,6 @@ struct JarvisTodayScreen: View {
         (calendarSection.value ?? []).filter { calendar.isDate($0.start, inSameDayAs: model.now) }
     }
 
-    /// Entries and timed tasks of today, in hour order, for the day line.
-    private var dayBlocks: [JarvisHomeDayBlock] {
-        let entries = todaysEntries.filter { $0.allDay != true }.map {
-            JarvisHomeDayBlock(id: "entry." + $0.id, title: $0.title, start: $0.start,
-                               end: max($0.end, $0.start.addingTimeInterval(JarvisHomeMetrics.dayMinimumDuration)), isTask: false)
-        }
-        let tasks: [JarvisHomeDayBlock] = (taskLists?.today ?? []).compactMap { task in
-            guard task.dueDate == todayKey, let start = timedDate(task) else { return nil }
-            return JarvisHomeDayBlock(id: "task." + task.id, title: JarvisTaskTitle.plain(task.text), start: start,
-                                      end: start.addingTimeInterval(JarvisHomeMetrics.dayMinimumDuration), isTask: true)
-        }
-        return entries + tasks
-    }
-
-    private func timedDate(_ task: VaultTask) -> Date? {
-        guard let day = task.dueDate, let time = task.dueTime else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.date(from: day + " " + String(time.prefix(5)))
-    }
-
     private var briefIsToday: Bool {
         guard let value = model.brief.value, value.state == "generated" else { return false }
         return JarvisHealthLogic.day(value.generatedAt) == JarvisHealthPeriod.make(.today, now: model.now).startDate
@@ -240,26 +218,6 @@ struct JarvisTodayScreen: View {
         return JarvisTodayGreeting.timeText(date, language: language, calendar: calendar)
     }
 
-    /// The brief of the day when there is one; otherwise a sentence built from the real next event and due count.
-    private var summary: JarvisTodayGreeting {
-        if briefIsToday { return model.greeting(language: language) }
-        return JarvisTodayGreeting.make(
-            timeOfDay: JarvisTimeOfDay(date: model.now, calendar: calendar),
-            nextEvent: JarvisTodayAgenda.nextEntry(calendarSection.value ?? [], now: model.now, calendar: calendar),
-            tasksDueToday: taskLists?.today.count ?? 0,
-            language: language,
-            calendar: calendar
-        )
-    }
-
-    private var summaryText: Text {
-        summary.segments.reduce(Text("")) { text, segment in
-            text + (segment.isKey
-                ? Text(segment.text).font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(design.palette.ink)
-                : Text(segment.text).font(JarvisFont.font(size: 13)).foregroundStyle(design.palette.inkMuted))
-        }
-    }
-
     private var eventsSubtitle: String? {
         let count = todaysEntries.count
         guard calendarSection.value != nil, count > 0 else { return nil }
@@ -267,89 +225,34 @@ struct JarvisTodayScreen: View {
     }
 
     private var todayPanel: some View {
-        JarvisPanel(title: copy(.panelToday), subtitle: eventsSubtitle) {
-            panelFreshness
-        } content: {
-            VStack(alignment: .leading, spacing: theme.spacing.medium) {
-                if calendarSection.value != nil || taskLists != nil {
-                    summaryText
-                        .lineSpacing(JarvisHomeMetrics.summaryLineSpacing)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("today.brief")
-                }
-                dayContent
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .accessibilityIdentifier("today.panel")
+        JarvisHomeTodayPanel(
+            calendarSection: calendarSection,
+            taskSection: model.taskData,
+            subtitle: eventsSubtitle,
+            language: language,
+            calendar: calendar,
+            fixedNow: fixtureMode ? model.now : nil,
+            accessory: { panelFreshness },
+            onOpenEvent: onOpenEvent,
+            onOpenTask: { present(.taskDetail($0)) },
+            onOpenTasks: onOpenTasks,
+            onRetry: { Task { await model.refresh(force: true) } },
+            onRetryTasks: { Task { await model.refreshTasks() } }
+        )
+    }
+
+    /// Why the card shows older calendar or task data than the last attempt, so stale rows never read as fresh.
+    private var staleFailure: JarvisTodayFailure? {
+        let calendarFailure = calendarSection.value != nil ? calendarSection.failure : nil
+        let taskFailure = model.taskData.value != nil ? model.taskData.failure : nil
+        return [calendarFailure, taskFailure].compactMap { $0 }.first { $0 != .unavailable }
     }
 
     @ViewBuilder private var panelFreshness: some View {
-        if calendarSection.value != nil, calendarSection.failure != nil {
-            JarvisFreshness(state: .stale, text: calendarSection.failure == .offline ? copy(.offline) : copy(.loadFailed))
+        if let failure = staleFailure {
+            JarvisFreshness(state: .stale, text: failure == .offline ? copy(.offline) : copy(.loadFailed))
         } else if let briefTime {
             JarvisFreshness(state: .partial, text: String(format: copy(.briefAt), briefTime))
-        }
-    }
-
-    private var allDayEntries: [JarvisTodayCalendarEntry] { todaysEntries.filter { $0.allDay == true } }
-
-    private func allDayRow(_ entry: JarvisTodayCalendarEntry) -> some View {
-        Button(action: onCalendar) {
-            HStack(spacing: theme.spacing.small) {
-                Text(copy(.allDay))
-                    .font(JarvisFont.font(size: JarvisHomeMetrics.dayLabelSize, weight: .medium))
-                    .foregroundStyle(design.palette.accentInk)
-                    .padding(.horizontal, theme.spacing.xSmall)
-                    .frame(minHeight: JarvisHomeMetrics.dayLaneHeight)
-                    .background(design.palette.accentSoft, in: RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous))
-                Text(entry.title)
-                    .font(JarvisFont.font(size: JarvisHomeMetrics.allDayTitleSize))
-                    .foregroundStyle(design.palette.ink)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .frame(minHeight: theme.size.touchTarget)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copy(.allDay) + ", " + entry.title)
-        .accessibilityHint(copy(.openCalendar))
-        .accessibilityIdentifier("today.allday." + entry.id)
-    }
-
-    private func selectBlock(_ block: JarvisHomeDayBlock) {
-        if block.isTask {
-            let id = String(block.id.dropFirst("task.".count))
-            if let task = dueTasks.first(where: { $0.id == id }) { present(.taskDetail(task)) }
-        } else {
-            onCalendar()
-        }
-    }
-
-    @ViewBuilder private var dayContent: some View {
-        if calendarSection.value != nil {
-            if dayBlocks.isEmpty && allDayEntries.isEmpty {
-                JarvisEmptyState(title: copy(.nothingToday), message: copy(.nothingTodayMessage))
-            } else {
-                VStack(alignment: .leading, spacing: theme.spacing.small) {
-                    ForEach(allDayEntries, id: \.id) { allDayRow($0) }
-                    if !dayBlocks.isEmpty {
-                        JarvisHomeDayTimeline(blocks: dayBlocks, now: model.now, calendar: calendar, onSelect: selectBlock)
-                    }
-                }
-            }
-        } else if calendarSection.isLoading {
-            VStack(alignment: .leading, spacing: theme.spacing.small) {
-                JarvisSkeletonLine(width: nil)
-                JarvisSkeletonLine(width: JarvisHomeMetrics.skeletonShortWidth)
-            }
-            .accessibilityLabel(copy(.loading))
-        } else if calendarSection.failure == .unavailable {
-            JarvisEmptyState(title: copy(.calendarUnavailable))
-        } else {
-            JarvisFailureNotice(title: copy(.loadFailed), message: copy(.calendarFailed),
-                                actionTitle: copy(.retry)) { Task { await model.refresh(force: true) } }
         }
     }
 

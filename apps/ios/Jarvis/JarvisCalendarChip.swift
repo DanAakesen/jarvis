@@ -55,14 +55,10 @@ enum JarvisCalendarBlockTone {
     case calendar(Color)
     /// The new event being created.
     case draft
-    /// An event on Home's day line.
-    case accent
-    /// A task on Home's day line.
-    case task
 }
 
-/// The one event block (#2436): Week events and all-day chips, the new-event block, Month's pills and the blocks on
-/// Home's day line. The text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the
+/// The one event block (#2436): Week events and all-day chips, the new-event block and Month's pills. The
+/// text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the
 /// block; the title is the `micro` role (12 pt) and a short block still holds one readable line
 /// (`minimumEventHeight`). `height` nil hugs the text. A block narrower than `narrowBlockWidth` (events side by side)
 /// keeps only `narrowBlockInset` at the sides and wraps its title at any character, clipped by the block, so it shows
@@ -119,8 +115,7 @@ struct JarvisCalendarEventBlock: View {
         let palette = design.palette
         switch tone {
         case .calendar: return palette.ink
-        case .draft, .accent: return palette.accentInk
-        case .task: return palette.inkMuted
+        case .draft: return palette.accentInk
         }
     }
 
@@ -129,8 +124,6 @@ struct JarvisCalendarEventBlock: View {
         switch tone {
         case .calendar(let colour): return colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix)
         case .draft: return palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04)
-        case .accent: return palette.accentSoft
-        case .task: return palette.fillSelected
         }
     }
 
@@ -139,8 +132,6 @@ struct JarvisCalendarEventBlock: View {
         switch tone {
         case .calendar(let colour): return (colour.opacity(JarvisCalendarMetrics.blockRing), JarvisCalendarMetrics.eventRing)
         case .draft: return (palette.accent, JarvisCalendarMetrics.nowLineHeight)
-        case .accent: return (palette.accent.opacity(0.45), JarvisCalendarMetrics.eventRing)
-        case .task: return (palette.inkMuted, JarvisCalendarMetrics.eventRing)
         }
     }
 }

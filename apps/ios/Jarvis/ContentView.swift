@@ -503,7 +503,15 @@ struct ContentView: View {
                     voiceModel.restore()
                     navigate(to: .voice)
                 },
-                onCalendar: { navigate(to: .calendar) },
+                onOpenEvent: { entry in
+                    calendarOpenRequest = JarvisCalendarEventTarget(eventID: entry.id, calendarID: entry.calendarId)
+                        .map { JarvisCalendarOpenRequest(target: $0) }
+                    navigate(to: .calendar)
+                },
+                onOpenTasks: {
+                    notesSelectedTab = .tasks
+                    navigate(to: .notes)
+                },
                 onSyncAppleHealth: refreshAppleHealth
             )
         } else if destination == .calendar {

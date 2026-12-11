@@ -46,17 +46,10 @@ struct JarvisTodayFixture {
         return try? JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(json.utf8))
     }
 
-    var maxBriefLines: Int {
-        let value = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--home-brief-lines=") }
-            .flatMap { Int($0.dropFirst("--home-brief-lines=".count)) } ?? 3
-        return min(6, max(1, value))
-    }
+    /// The brief only gives the Today card its "Brief 14:30" time; its text is not shown on Home.
     func brief() -> JarvisHomeBrief {
-        let long = ProcessInfo.processInfo.arguments.contains("--home-brief-long")
-        let text = "Design review starts at 15:00. You have two tasks due today."
-        return JarvisHomeBrief(text: long ? Array(repeating: text, count: 8).joined(separator: " ") : text,
-            maxVisibleLines: maxBriefLines,
-            generatedAt: "2026-11-02T13:30:00Z", highlights: ["Design review"])
+        JarvisHomeBrief(text: "Design review starts at 15:00. You have two tasks due today.",
+                        generatedAt: "2026-11-02T13:30:00Z", highlights: ["Design review"])
     }
 
     /// Monday 2 November 2026, 14:30 in Copenhagen.

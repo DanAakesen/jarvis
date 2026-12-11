@@ -52,6 +52,8 @@ jobs:
           set -o pipefail
           xcodegen generate
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO "$ACTION" | tee "$RUNNER_TEMP/phone-build.log"
+      - name: Check the built app's icons
+        run: python3 .github/scripts/check_ios_icons.py --app "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
       - name: Tap the bottom navigation in the Simulator
         if: steps.navigation.outputs.run == 'true'
         timeout-minutes: 25
@@ -88,6 +90,8 @@ jobs:
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$GITHUB_WORKSPACE:/work" \
             -w /work/apps/ios/Packages/JarvisCore swift:6.2 bash -c "swift build && swift test"
+      - name: Check source icons
+        run: python3 .github/scripts/check_ios_icons.py
       - name: Check iOS project and platform metadata
         run: |
           ruby -ryaml -e '
