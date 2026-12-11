@@ -72,21 +72,33 @@ struct JarvisLossyArray<Element: Decodable>: Decodable {
 public enum JarvisInsightsDates {
     public static let timeZone = TimeZone(identifier: "Europe/Copenhagen") ?? TimeZone(secondsFromGMT: 0)!
 
-    public static var calendar: Calendar {
+    public static let calendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         calendar.firstWeekday = 2
         calendar.minimumDaysInFirstWeek = 4
         return calendar
-    }
+    }()
+
+    // Formatters are made once and reused. Usage, Proactive and Notes parse and format dates for every row on
+    // every redraw; making new formatters each time blocked the main thread for many seconds (#2435).
+    // Foundation's date formatters are thread safe once set up, so sharing them is safe.
+    nonisolated(unsafe) private static let fractionalParser: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    nonisolated(unsafe) private static let plainParser: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static let formatters = JarvisDateFormatterCache.shared
 
     public static func parse(_ value: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: value)
+        fractionalParser.date(from: value) ?? plainParser.date(from: value)
     }
 
     /// `yyyy-MM-dd` for the Danish calendar day containing the date.
@@ -107,22 +119,24 @@ public enum JarvisInsightsDates {
         dateStyle: DateFormatter.Style = .none,
         timeStyle: DateFormatter.Style = .short
     ) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = language.locale
-        formatter.calendar = calendar
-        formatter.timeZone = timeZone
-        formatter.dateStyle = dateStyle
-        formatter.timeStyle = timeStyle
-        return formatter.string(from: date)
+        let key = "\(language.locale.identifier)|style|\(dateStyle.rawValue)|\(timeStyle.rawValue)"
+        return formatters.formatter(for: key) { formatter in
+            formatter.locale = language.locale
+            formatter.calendar = calendar
+            formatter.timeZone = timeZone
+            formatter.dateStyle = dateStyle
+            formatter.timeStyle = timeStyle
+        }.string(from: date)
     }
 
     public static func template(_ date: Date, _ template: String, language: JarvisAppLanguage) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = language.locale
-        formatter.calendar = calendar
-        formatter.timeZone = timeZone
-        formatter.setLocalizedDateFormatFromTemplate(template)
-        return formatter.string(from: date)
+        let key = "\(language.locale.identifier)|template|\(template)"
+        return formatters.formatter(for: key) { formatter in
+            formatter.locale = language.locale
+            formatter.calendar = calendar
+            formatter.timeZone = timeZone
+            formatter.setLocalizedDateFormatFromTemplate(template)
+        }.string(from: date)
     }
 
     /// "just now", "5 min ago", "3 h ago", "2 d ago".
@@ -132,5 +146,23 @@ public enum JarvisInsightsDates {
         if minutes < 60 { return JarvisInsightsLocalization.format(.minutesAgo, language: language, minutes) }
         if minutes < 1_440 { return JarvisInsightsLocalization.format(.hoursAgo, language: language, minutes / 60) }
         return JarvisInsightsLocalization.format(.daysAgo, language: language, minutes / 1_440)
+    }
+}
+
+/// Date formatters made once per key and kept. A configured `DateFormatter` is thread safe for formatting.
+final class JarvisDateFormatterCache: @unchecked Sendable {
+    static let shared = JarvisDateFormatterCache()
+
+    private let lock = NSLock()
+    private var formatters: [String: DateFormatter] = [:]
+
+    func formatter(for key: String, configure: (DateFormatter) -> Void) -> DateFormatter {
+        lock.lock()
+        defer { lock.unlock() }
+        if let formatter = formatters[key] { return formatter }
+        let formatter = DateFormatter()
+        configure(formatter)
+        formatters[key] = formatter
+        return formatter
     }
 }

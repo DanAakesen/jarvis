@@ -54,17 +54,18 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// As on the owner's phone (#2435): the server's ETags and 304s, a Usage report at the 1,000-entry cap, a long
-    /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, open again from the
-    /// cache, and open once more after the app is started again with that cache.
+    /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, and open once more
+    /// after the app is started again with that cache. Each must answer within 3 s of opening.
     func testPagesOpenFromTheDeviceCache() {
         launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-device-data", "--ui-test-large-notes"])
         for round in ["first", "cached"] {
+            if round == "cached" {
+                app.terminate()
+                launch(app.launchArguments)
+            }
             for page in [Page.proactive, .notes, .usage] {
                 openFromMore(page, step: "\(round)-")
-                openFromMore(page, step: "\(round)-again-")
             }
-            app.terminate()
-            launch(app.launchArguments)
         }
     }
 

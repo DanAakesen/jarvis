@@ -37,7 +37,7 @@ touch "$STARTED"
 
 status=0
 xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" -derivedDataPath "$DERIVED" \
-  -resultBundlePath "$OUT/navigation.xcresult" -only-testing:JarvisUITests/JarvisNavigationUITests/testPagesOpenFromTheDeviceCache CODE_SIGNING_ALLOWED=NO \
+  -resultBundlePath "$OUT/navigation.xcresult" -only-testing:JarvisUITests CODE_SIGNING_ALLOWED=NO \
   test-without-building > "$OUT/navigation-test.log" 2>&1 || status=$?
 grep -E "error:|Test Case|\[timing\]|TEST (EXECUTE )?(SUCCEEDED|FAILED)" "$OUT/navigation-test.log" || true
 
