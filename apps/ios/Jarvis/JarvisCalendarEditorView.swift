@@ -18,6 +18,8 @@ struct JarvisCalendarEditorBox: View {
     @State private var confirmsDiscardDraft = false
     @State private var fieldsHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
+    /// Fits the longest field label ("Calendar", "Show as") at the reading size, growing with Dynamic Type.
+    @ScaledMetric(relativeTo: .caption) private var labelWidth = JarvisCalendarMetrics.fieldLabelWidth
 
     private static let reminderPresets = [0, 5, 10, 30, 60, 1_440, 10_080]
     private static let weekdays: [(number: Int, letter: String, name: String)] = [
@@ -193,7 +195,8 @@ struct JarvisCalendarEditorBox: View {
             Text(label)
                 .font(JarvisFont.font(size: 12))
                 .foregroundStyle(palette.inkMuted)
-                .frame(width: JarvisCalendarMetrics.fieldLabelWidth, height: JarvisCalendarMetrics.fieldRowHeight, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: labelWidth, height: JarvisCalendarMetrics.fieldRowHeight, alignment: .leading)
             content()
             Spacer(minLength: 0)
         }
@@ -492,13 +495,19 @@ struct JarvisCalendarEditorBox: View {
         if session.isNew && writable.count > 1 {
             fieldRow("Calendar") {
                 if writable.count <= 3 {
-                    ForEach(writable) { info in
-                        JarvisCalendarChip(title: info.name, isOn: session.active.calendarId == info.id,
-                                           identifier: "calendar.editor.calendar.\(info.id)") {
-                            session.update { $0.calendarId = info.id }
-                            model.setNewEventCalendar(info)
+                    // Whole names in a row that scrolls sideways, never pills cut off at the card's edge.
+                    ScrollView(.horizontal) {
+                        HStack(spacing: theme.spacing.xSmall) {
+                            ForEach(writable) { info in
+                                JarvisCalendarChip(title: info.name, isOn: session.active.calendarId == info.id,
+                                                   identifier: "calendar.editor.calendar.\(info.id)") {
+                                    session.update { $0.calendarId = info.id }
+                                    model.setNewEventCalendar(info)
+                                }
+                            }
                         }
                     }
+                    .scrollIndicators(.hidden)
                 } else {
                     JarvisCalendarChip(title: writable.first { $0.id == session.active.calendarId }?.name ?? "Choose",
                                        systemImage: "chevron.up.chevron.down", isOn: true,

@@ -61,12 +61,32 @@ final class JarvisNavigationUITests: XCTestCase {
         tapElement("navigation.calendar")
         _ = element("calendar.week").waitForExistence(timeout: 10)
         picture("design-calendar-week")
+        openPickers()
         tapIcon("more")
         _ = moreSheet.waitForExistence(timeout: 5)
         revealInWheel("navigation.softwareFactory")
         tapElement("navigation.softwareFactory")
         _ = waitUntil(timeout: 5) { !self.moreSheet.exists }
         picture("design-factory")
+    }
+
+    /// Opens a timed event of the week in its editor, then its date picker and its time picker, one picture each.
+    private func openPickers() {
+        let events = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.week.event.'"))
+        guard events.firstMatch.waitForExistence(timeout: 5) else { return attachTree("no-week-event") }
+        let timed = (0..<min(events.count, 12)).map { events.element(boundBy: $0) }
+            .first { $0.frame.height > 30 && $0.isHittable } ?? events.firstMatch
+        point(timed.frame.midX, timed.frame.minY + min(12, timed.frame.height / 2)).tap()
+        for (chip, name) in [("calendar.editor.date", "design-date-picker"), ("calendar.editor.start", "design-time-picker")] {
+            guard element(chip).waitForExistence(timeout: 5) else { attachTree("missing-\(chip)"); continue }
+            tapElement(chip)
+            _ = element("picker.sheet").waitForExistence(timeout: 5)
+            picture(name)
+            tapElement("picker.done")
+            _ = waitUntil(timeout: 3) { !self.element("picker.sheet").exists }
+        }
+        picture("design-event-editor")
     }
 
     /// Holds Notes until it lifts and lets go where it is: no page opens and More stays open.

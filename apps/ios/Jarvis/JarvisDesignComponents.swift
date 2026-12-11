@@ -2060,3 +2060,53 @@ struct JarvisGatePage<Content: View, Actions: View>: View {
         }
     }
 }
+
+// MARK: Date and time pickers
+
+/// The one way a date or time picker opens on iPhone (#2436): a sheet from the bottom of the screen, within thumb
+/// reach, at the picker's own natural size, so a month grid shows all seven columns and the time wheels show hours
+/// and minutes in full. It is never a popover sized by the control that opened it. `content` is the picker and any
+/// rows of its own; with `showsDone` a Done button under it closes the sheet (the picker writes as it changes).
+struct JarvisPickerPanel<Content: View>: View {
+    @Binding var isPresented: Bool
+    var showsDone = true
+    @ViewBuilder let content: Content
+
+    @Environment(\.jarvisTheme) private var theme
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        VStack(spacing: theme.spacing.medium) {
+            content
+                .frame(maxWidth: .infinity)
+            if showsDone {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Done") { isPresented = false }
+                        .buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+                        .accessibilityIdentifier("picker.done")
+                }
+            }
+        }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.top, theme.spacing.large)
+        .padding(.bottom, theme.spacing.medium)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        .frame(maxHeight: .infinity, alignment: .top)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("picker.sheet")
+        .jarvisSheetChrome(detents: [height > 0 ? .height(height) : .medium], dragIndicator: .hidden)
+    }
+}
+
+extension View {
+    /// Presents a date or time picker the shared way (`JarvisPickerPanel`).
+    func jarvisPickerSheet<Content: View>(
+        isPresented: Binding<Bool>, showsDone: Bool = true, @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        sheet(isPresented: isPresented) {
+            JarvisPickerPanel(isPresented: isPresented, showsDone: showsDone, content: content)
+        }
+    }
+}

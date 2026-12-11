@@ -52,7 +52,7 @@ enum JarvisCalendarMetrics {
 
     /// The inline editor.
     static let weekdayCircle: CGFloat = 30
-    static let fieldLabelWidth: CGFloat = 52
+    static let fieldLabelWidth: CGFloat = 68
     static let editorNotesMinHeight: CGFloat = 56
     static let chipHeight: CGFloat = 24
     static let chipHitInset: CGFloat = 4
