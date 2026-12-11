@@ -24,11 +24,33 @@ final class JarvisHealthOverviewUITests: XCTestCase {
         picture("health-overview-bottom")
 
         let steps = element("health.overview.steps")
-        if !steps.isHittable { app.swipeDown() }
         guard steps.waitForExistence(timeout: 5) else { return XCTFail("The overview has no Steps card") }
-        steps.tap()
+        tapClear(steps)
         XCTAssertTrue(element("health.span").waitForExistence(timeout: 5), "The Steps card did not open Steps")
         picture("health-steps")
+    }
+
+    /// Taps the part of a card that shows between the page header and the log buttons, scrolling it there first. A
+    /// card half under the header still counts as hittable, so a plain tap can land on the header instead.
+    private func tapClear(_ card: XCUIElement) {
+        let window = app.frame
+        let top = window.minY + window.height * 0.2, bottom = window.minY + window.height * 0.7
+        for _ in 0..<6 {
+            let frame = card.frame
+            let low = max(frame.minY, top), high = min(frame.maxY, bottom)
+            if high - low >= 44 {
+                return point(frame.midX, (low + high) / 2).tap()
+            }
+            // A short drag of a third of the window, up when the card is below the band, down when above it.
+            let distance = window.height / 3 * (frame.midY > bottom ? -1 : 1)
+            let start = point(window.midX, window.midY)
+            start.press(forDuration: 0.05, thenDragTo: point(window.midX, window.midY + distance))
+        }
+        XCTFail("The Steps card never showed between the header and the log buttons")
+    }
+
+    private func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
     }
 
     private func element(_ identifier: String) -> XCUIElement {
