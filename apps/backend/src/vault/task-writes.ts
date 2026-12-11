@@ -1,6 +1,7 @@
 import type { VaultPreferenceChange } from './notes-preferences.js';
 import { createHash } from 'node:crypto';
 import { ToolRefusal } from '../core/tool-registry.js';
+import { dayKey } from '../proactive/time.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, type TaskScope, taskLocalParts, validTaskTimeZone } from './task-metadata.js';
 import {
@@ -187,8 +188,9 @@ export class TaskWriteError extends Error {
 
 type DoneChange =
   | { status: 'mismatch' }
+  | { status: 'refused'; message: string }
   | { status: 'unchanged'; version: string }
-  | { status: 'changed'; content: string; version: string };
+  | { status: 'changed'; content: string; version: string; completedLine?: number; nextLine?: number };
 
 type RemoveChange =
   | { status: 'mismatch' }
@@ -206,7 +208,7 @@ export interface TaskWriterOptions {
   inTaskScope: (path: string) => boolean;
   shouldRedact: (value: string) => boolean;
   newTaskText: (value: string) => string;
-  setTaskDone: (content: string, path: string, line: number, text: string, version: string, done: boolean) => DoneChange;
+  setTaskDone: (content: string, path: string, line: number, text: string, version: string, done: boolean, today: string) => DoneChange;
   removeTaskLine: (content: string, path: string, line: number, text: string, version: string) => RemoveChange;
   setTaskText: (
     content: string, path: string, line: number, text: string, version: string,
@@ -218,6 +220,25 @@ export interface TaskWriterOptions {
   onWrite: () => void;
   onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   log: (event: 'vault.write', fields: { outcome: 'ok' | 'error' | 'refused'; folder: string }) => void;
+  now?: () => Date;
+}
+
+export interface NextTaskResult {
+  id: string;
+  path: string;
+  line: number;
+  text: string;
+  scope: TaskScope;
+  done: boolean;
+  dueDate: string | null;
+  dueTime: string | null;
+  dueAt: string | null;
+  priority: 'high' | 'medium' | 'normal';
+  heading: string | null;
+  version: string;
+  remindAtDue: boolean;
+  notes?: string;
+  timeZone?: string;
 }
 
 export interface TaskWriteResult {
@@ -236,6 +257,7 @@ export interface TaskWriteResult {
   remindAtDue: boolean;
   notes?: string;
   timeZone?: string;
+  nextTask?: NextTaskResult;
 }
 
 const changedMessage = 'This task changed in the vault. Refresh the list.';
@@ -245,7 +267,7 @@ const unknownMessage = 'The task save outcome is unknown. Refresh the task list 
 export const WAKE_TASK_SOURCE = 'pi-wake';
 
 export function createTaskWriter(options: TaskWriterOptions) {
-  function persisted(content: string, path: string, line: number, commit: string | null): TaskWriteResult {
+  function taskSnapshot(content: string, path: string, line: number): NextTaskResult {
     const task = parseTodosWithContext(content, path).find((candidate) => candidate.line === line);
     if (!task) throw new TaskWriteError(400, 'That wording cannot be saved on this task line.');
     return {
@@ -253,9 +275,21 @@ export function createTaskWriter(options: TaskWriterOptions) {
       text: options.shouldRedact(task.text) ? '[redacted]' : task.text,
       scope: task.scopeOverride ?? inheritedTaskScope(path, task.heading),
       done: task.done, dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
-      priority: task.priorityLevel, version: task.version, commit, remindAtDue: task.remindAtDue === true,
+      priority: task.priorityLevel, heading: task.heading, version: task.version, remindAtDue: task.remindAtDue === true,
       ...(task.notes === undefined ? {} : { notes: options.shouldRedact(task.notes) ? '[redacted]' : task.notes }),
       ...(task.timeZone === undefined ? {} : { timeZone: task.timeZone }),
+    };
+  }
+
+  function persisted(content: string, path: string, line: number, commit: string | null, nextLine?: number): TaskWriteResult {
+    const task = taskSnapshot(content, path, line);
+    return {
+      id: task.id, path: task.path, line: task.line, text: task.text, scope: task.scope,
+      done: task.done, dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
+      priority: task.priority, version: task.version, commit, remindAtDue: task.remindAtDue,
+      ...(task.notes === undefined ? {} : { notes: task.notes }),
+      ...(task.timeZone === undefined ? {} : { timeZone: task.timeZone }),
+      ...(nextLine === undefined ? {} : { nextTask: taskSnapshot(content, path, nextLine) }),
     };
   }
 
@@ -311,20 +345,27 @@ export function createTaskWriter(options: TaskWriterOptions) {
         signal.throwIfAborted();
         const current = await options.client.read(path, signal);
         if (!current) throw new TaskWriteError(409, 'The task note no longer exists. Refresh the list.');
+        const today = dayKey((options.now ?? (() => new Date()))());
         const change = complete
-          ? options.setTaskDone(current.content, path, input.line, input.text, input.version, input.done)
+          ? options.setTaskDone(current.content, path, input.line, input.text, input.version, input.done, today)
           : options.setTaskText(current.content, path, input.line, input.text, input.version, {
             newText, scope: input.scope, due: input.due, time: input.time, priority: input.priority, remindAtDue: input.remindAtDue,
             notes: input.notes, timeZone: input.timeZone,
           });
         if (change.status === 'mismatch') throw new TaskWriteError(409, changedMessage);
-        if (change.status === 'refused') throw new TaskWriteError(400, 'That wording cannot be saved on this task line.');
+        if (change.status === 'refused') {
+          throw new TaskWriteError(400, 'message' in change && typeof change.message === 'string' && change.message
+            ? change.message
+            : 'That wording cannot be saved on this task line.');
+        }
         if (change.status === 'unchanged') {
           if (complete && input.done) await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
           return persisted(current.content, path, input.line, null);
         }
         checkSize(change.content);
-        const result = persisted(change.content, path, input.line, null);
+        const targetLine = 'completedLine' in change && change.completedLine !== undefined ? change.completedLine : input.line;
+        const nextLine = 'nextLine' in change ? change.nextLine : undefined;
+        const result = persisted(change.content, path, targetLine, null, nextLine);
         try {
           signal.throwIfAborted();
           const commit = await options.client.write(path, change.content,

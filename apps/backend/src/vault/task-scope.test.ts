@@ -1,6 +1,8 @@
+import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { ToolRefusal } from '../core/tool-registry.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { createTodosSource } from '../proactive/sources/todos.js';
@@ -12,13 +14,21 @@ import { encodeTaskMetadata } from './task-metadata.js';
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
 const headers = { authorization: ['Bearer', 'header.owner.signature'].join(' ') };
 
-function fixture(path: string, content: string) {
+function fixture(path: string, content: string, options: { now?: () => Date } = {}) {
   const vault = createMemoryVault();
   vault.seed(path, content);
   const preferences = emptyNotesPreferences();
   const onPreferenceChange = vi.fn(async (change: VaultPreferenceChange) => { applyPreferenceOperations(preferences, [change]); });
+  const ownerMessage = { id: '101', sessionId: '7', role: 'dan' as const, text: 'Complete that task.', model: null, at: new Date('2026-05-05T08:00:00Z') };
+  const vaultModule = createVaultModule({
+    onPreferenceChange,
+    client: vault,
+    indexStore: createVaultIndexFake(),
+    memoryStore: { getSourceMessage: vi.fn(async () => ownerMessage) },
+    ...(options.now ? { now: options.now } : {}),
+  });
   const app = buildApp(config, undefined, {
-    modules: [createVaultModule({ onPreferenceChange, client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() } })],
+    modules: [vaultModule],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
   });
   const list = async () => {
@@ -30,7 +40,27 @@ function fixture(path: string, content: string) {
     app.inject({ url: '/vault/tasks', method: 'PUT', headers, payload: {
       path, line: task.line, text: task.text, newText: task.text, version: task.version, ...fields,
     } });
-  return { app, vault, list, edit, onPreferenceChange, preferences };
+  const completeRoute = (task: { line: number; text: string; version: string }, done: boolean) =>
+    app.inject({ url: '/vault/tasks', method: 'PATCH', headers, payload: {
+      path, line: task.line, text: task.text, version: task.version, done,
+    } });
+  const completeTool = (task: { line: number; text: string; version: string }, done: boolean) => {
+    const tool = vaultModule.tools.find((candidate) => candidate.name === 'vault_task_complete')!;
+    const request = {
+      headers: { 'x-jarvis-message-id': ownerMessage.id },
+      principal: { objectId: config.auth.ownerObjectId },
+      agentPrincipal: { objectId: 'pi' },
+      jarvisPi: 'turn',
+      server: {
+        ownerObjectId: config.auth.ownerObjectId,
+        conversationStore: { getSession: async () => ({ id: ownerMessage.sessionId, channel: 'chat' }) },
+      },
+      log: { error() {} },
+      jarvisConversationMessage: ownerMessage,
+    } as unknown as FastifyRequest;
+    return tool.execute({ path, line: task.line, text: task.text, version: task.version, done }, request, AbortSignal.timeout(5_000));
+  };
+  return { app, vault, list, edit, completeRoute, completeTool, onPreferenceChange, preferences };
 }
 
 describe('task scope edits', () => {
@@ -118,6 +148,191 @@ describe('task scope edits', () => {
       const reclassified = (await list()).find((task: { id: string }) => task.id === sibling.id);
       expect((await edit(reclassified, { scope: 'personal' })).json().scope).toBe('personal');
       expect(vault.files.get(path)).toBe(before);
+    } finally { await app.close(); }
+  });
+});
+
+describe('repeating tasks (#2422)', () => {
+  // 2026-05-04T22:30Z is 2026-05-05 00:30 in Europe/Copenhagen (CEST), ensuring home timezone is used instead of UTC.
+  const copenhagenMidnight = () => new Date('2026-05-04T22:30:00.000Z');
+
+  it('writes the next weekly occurrence directly above the completed line in one write and returns additive nextTask', async () => {
+    const path = 'Tasks.md';
+    const content = '# Personal\n- [ ] Water plants ⏫ #home 🔁 every week 📅 2026-05-04\n';
+    const { app, vault, list, completeRoute } = fixture(path, content, { now: copenhagenMidnight });
+    const writeSpy = vi.spyOn(vault, 'write');
+    try {
+      const [original] = await list();
+      const response = await completeRoute(original, true);
+      expect(response.statusCode).toBe(200);
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      expect(vault.files.get(path)).toBe([
+        '# Personal',
+        '- [ ] Water plants ⏫ #home 🔁 every week 📅 2026-05-11',
+        '- [x] Water plants ⏫ #home 🔁 every week 📅 2026-05-04 ✅ 2026-05-05',
+        '',
+      ].join('\n'));
+      const body = response.json();
+      expect(body).toMatchObject({
+        path,
+        line: 3,
+        text: 'Water plants #home',
+        done: true,
+        dueDate: '2026-05-04',
+        priority: 'high',
+        nextTask: {
+          path,
+          line: 2,
+          text: 'Water plants #home',
+          scope: 'personal',
+          done: false,
+          dueDate: '2026-05-11',
+          priority: 'high',
+          heading: 'Personal',
+        },
+      });
+      const [nextFromList, completedFromList] = await list();
+      expect(body.nextTask.version).toBe(nextFromList.version);
+      expect(body.version).toBe(completedFromList.version);
+      // Stale version from before completion is still rejected without writing.
+      expect((await completeRoute(original, true)).statusCode).toBe(409);
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+    } finally { await app.close(); }
+  });
+
+  it('handles every N days, weekday, when-done, scheduled-only, and undated tasks through route and Chat tool', async () => {
+    const path = 'Tasks.md';
+    const content = [
+      '# Personal',
+      '- [ ] Review notes 🔁 every 3 days 📅 2026-05-04',
+      '- [ ] Sync ledger 🔁 every week on Monday 📅 2026-05-06',
+      '- [ ] Tidy desk 🔁 every 2 days when done 📅 2026-05-01',
+      '- [ ] Backup check 🔁 every week ⏳ 2026-05-02',
+      '- [ ] Stretch break 🔁 every day',
+      '',
+    ].join('\n');
+    const { app, vault, list, completeRoute, completeTool } = fixture(path, content, { now: copenhagenMidnight });
+    try {
+      const find = async (text: string) => (await list()).find((item: { text: string; done: boolean }) => item.text === text && !item.done);
+
+      // Complete the first repeating task via the Chat tool to prove both entrypoints share one path.
+      const toolResult = await completeTool(await find('Review notes'), true) as Record<string, unknown>;
+      expect(toolResult).toMatchObject({
+        done: true,
+        dueDate: '2026-05-04',
+        nextTask: { done: false, dueDate: '2026-05-07' },
+      });
+
+      for (const name of ['Sync ledger', 'Tidy desk', 'Backup check', 'Stretch break']) {
+        const res = await completeRoute(await find(name), true);
+        expect(res.statusCode).toBe(200);
+      }
+
+      expect(vault.files.get(path)).toBe([
+        '# Personal',
+        '- [ ] Review notes 🔁 every 3 days 📅 2026-05-07',
+        '- [x] Review notes 🔁 every 3 days 📅 2026-05-04 ✅ 2026-05-05',
+        '- [ ] Sync ledger 🔁 every week on Monday 📅 2026-05-11',
+        '- [x] Sync ledger 🔁 every week on Monday 📅 2026-05-06 ✅ 2026-05-05',
+        '- [ ] Tidy desk 🔁 every 2 days when done 📅 2026-05-07',
+        '- [x] Tidy desk 🔁 every 2 days when done 📅 2026-05-01 ✅ 2026-05-05',
+        '- [ ] Backup check 🔁 every week ⏳ 2026-05-09',
+        '- [x] Backup check 🔁 every week ⏳ 2026-05-02 ✅ 2026-05-05',
+        '- [ ] Stretch break 🔁 every day 📅 2026-05-06',
+        '- [x] Stretch break 🔁 every day ✅ 2026-05-05',
+        '',
+      ].join('\n'));
+    } finally { await app.close(); }
+  });
+
+  it('clamps month-end and leap-year dates and restores the original anchor day on later occurrences', async () => {
+    const path = 'Tasks.md';
+    const content = [
+      '# Personal',
+      '- [ ] Pay invoice 🔁 every month 📅 2026-01-31',
+      '- [ ] Close books 🔁 every month on the 31st 📅 2026-03-31',
+      '- [ ] Leap check 🔁 every year 📅 2024-02-29',
+      '',
+    ].join('\n');
+    const { app, vault, list, completeRoute } = fixture(path, content, { now: copenhagenMidnight });
+    try {
+      const find = async (text: string) => (await list()).find((item: { text: string; done: boolean }) => item.text === text && !item.done);
+      const feb = (await completeRoute(await find('Pay invoice'), true)).json();
+      expect(feb.nextTask.dueDate).toBe('2026-02-28');
+      const mar = (await completeRoute(feb.nextTask, true)).json();
+      expect(mar.nextTask.dueDate).toBe('2026-03-31');
+
+      const april = (await completeRoute(await find('Close books'), true)).json();
+      expect(april.nextTask.dueDate).toBe('2026-04-30');
+      const may = (await completeRoute(april.nextTask, true)).json();
+      expect(may.nextTask.dueDate).toBe('2026-05-31');
+
+      let leap = await find('Leap check');
+      const leapDates: string[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        const res = (await completeRoute(leap, true)).json();
+        leapDates.push(res.nextTask.dueDate);
+        leap = res.nextTask;
+      }
+      expect(leapDates).toEqual(['2025-02-28', '2026-02-28', '2027-02-28', '2028-02-29']);
+      expect(vault.files.get(path)).toContain('- [ ] Pay invoice 🔁 every month 📅 2026-03-31\n');
+    } finally { await app.close(); }
+  });
+
+  it('refuses unsupported repeat patterns and invalid dates without changing the note', async () => {
+    const path = 'Tasks.md';
+    const content = [
+      '# Personal',
+      '- [ ] Quarterly audit 🔁 every 2nd Tuesday 📅 2026-05-12',
+      '- [ ] Broken date 🔁 every month 📅 2026-02-30',
+      '',
+    ].join('\n');
+    const { app, vault, list, completeRoute, completeTool } = fixture(path, content, { now: copenhagenMidnight });
+    const writeSpy = vi.spyOn(vault, 'write');
+    try {
+      const [unsupported, badDate] = await list();
+      const response = await completeRoute(unsupported, true);
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toContain('every 2nd Tuesday');
+      await expect(completeTool(unsupported, true)).rejects.toThrow(ToolRefusal);
+      await expect(completeTool(unsupported, true)).rejects.toThrow(/every 2nd Tuesday/u);
+
+      const badDateResponse = await completeRoute(badDate, true);
+      expect(badDateResponse.statusCode).toBe(400);
+      expect(badDateResponse.json().error).toContain('2026-02-30');
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(vault.files.get(path)).toBe(content);
+    } finally { await app.close(); }
+  });
+
+  it('does not duplicate the next line on tick, untick, tick, and preserves spacing while keeping block ids on the completed line', async () => {
+    const path = 'Tasks.md';
+    const content = '# Personal\n- [ ] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note -->\n';
+    const { app, vault, list, completeRoute } = fixture(path, content, { now: copenhagenMidnight });
+    try {
+      const [original] = await list();
+      const firstTick = (await completeRoute(original, true)).json();
+      expect(firstTick.nextTask).toMatchObject({ line: 2, dueDate: '2026-05-11', done: false });
+      expect(vault.files.get(path)).toBe([
+        '# Personal',
+        '- [ ] Water  plants 🔁 every week 📅 2026-05-11 <!-- note -->',
+        '- [x] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note --> ✅ 2026-05-05',
+        '',
+      ].join('\n'));
+
+      const reopened = await completeRoute(firstTick, false);
+      expect(reopened.statusCode).toBe(200);
+      expect(reopened.json().nextTask).toBeUndefined();
+
+      const secondTick = await completeRoute(reopened.json(), true);
+      expect(secondTick.statusCode).toBe(200);
+      expect(secondTick.json().nextTask).toBeUndefined();
+      expect(vault.files.get(path)).toBe([
+        '# Personal',
+        '- [ ] Water  plants 🔁 every week 📅 2026-05-11 <!-- note -->',
+        '- [x] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note --> ✅ 2026-05-05',
+        '',
+      ].join('\n'));
     } finally { await app.close(); }
   });
 });
