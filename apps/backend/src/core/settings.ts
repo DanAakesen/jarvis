@@ -597,6 +597,8 @@ interface SettingField {
   minLength?: number;
   maxLength?: number;
   pattern?: string;
+  maxItems?: number;
+  items?: unknown;
   nowConfirmation: boolean;
 }
 
@@ -608,6 +610,8 @@ interface FieldSchema {
   minLength?: number;
   maxLength?: number;
   pattern?: string;
+  maxItems?: number;
+  items?: unknown;
   properties?: Record<string, FieldSchema>;
 }
 
@@ -639,7 +643,7 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
             ...reasoningForModel(catalogue, role, current.roles[role].model),
           ]
         : schema.enum ?? (schema.type === 'boolean' ? [true, false] : undefined);
-      const { type, minimum, maximum, minLength, maxLength, pattern } = schema;
+      const { type, minimum, maximum, minLength, maxLength, pattern, maxItems, items } = schema;
       fields.push({
         path, type, ...(allowedValues ? { allowedValues } : {}),
         ...(minimum === undefined ? {} : { minimum }),
@@ -647,6 +651,8 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
         ...(minLength === undefined ? {} : { minLength }),
         ...(maxLength === undefined ? {} : { maxLength }),
         ...(pattern === undefined ? {} : { pattern }),
+        ...(maxItems === undefined ? {} : { maxItems }),
+        ...(items === undefined ? {} : { items }),
         nowConfirmation: Boolean(role) || path === 'global.visionDailyBudgetUsd',
       });
     }
@@ -988,11 +994,16 @@ export function validateSettingsPatch(
   }
   if (!isSettingsPatch(value, catalogue, current)) return null;
   const patch = withRoleSettings(value);
-  if (patch.appearance?.themes !== undefined && patch.appearance['theme-id'] === undefined) {
+  if (patch.appearance?.themes !== undefined) {
+    const trimmedThemes = patch.appearance.themes.map(entry => ({ ...entry, name: entry.name.trim() }));
     const selectedThemeId = current.appearance['theme-id'] ?? null;
-    if (selectedThemeId !== null && !isValidAppearanceThemeId(selectedThemeId, patch.appearance.themes)) {
-      patch.appearance = { ...patch.appearance, 'theme-id': null };
-    }
+    const clearSelected = patch.appearance['theme-id'] === undefined &&
+      selectedThemeId !== null && !isValidAppearanceThemeId(selectedThemeId, trimmedThemes);
+    patch.appearance = {
+      ...patch.appearance,
+      themes: trimmedThemes,
+      ...(clearSelected ? { 'theme-id': null } : {}),
+    };
   }
   if (patch.xWatchlist?.watches) {
     const watches = normalizeXWatches(patch.xWatchlist.watches);

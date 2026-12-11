@@ -54,6 +54,15 @@ describe('set_theme glow and radius', () => {
     expect(written).toEqual([{ appearance: { theme: 'system', frost: 42, density: 'compact', 'surface-sleep': '#122334' } }]);
   });
 
+  it('resets colour overrides and clears appearance.theme-id when reset is true', async () => {
+    const result = await callTool({ reset: true });
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      result: { updated: true, tokens: { reset: true, accent: null, 'accent-secondary': null, 'surface-tint': null, 'theme-id': null } },
+    });
+    expect(written).toEqual([{ appearance: { accent: null, 'accent-secondary': null, 'surface-tint': null, 'theme-id': null } }]);
+  });
+
   it('leaves odd bodies to the schema instead of throwing', () => {
     for (const body of [null, 'text', [], {}, { tokens: 'dark' }, { tokens: [null] }, { tokens: { accent: null } }]) {
       expect(setThemeTool.validateInput?.(body)).toBe(true);

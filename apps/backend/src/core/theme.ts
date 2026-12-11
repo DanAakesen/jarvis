@@ -43,7 +43,7 @@ function settingsPatch(value: unknown): SettingsPatch {
   const appearance = {
     ...tokens,
     ...(theme === undefined ? {} : { theme }),
-    ...(reset === true ? { accent: null, 'accent-secondary': null, 'surface-tint': null } : {}),
+    ...(reset === true ? { accent: null, 'accent-secondary': null, 'surface-tint': null, 'theme-id': null } : {}),
   };
   return {
     appearance: appearance as NonNullable<SettingsPatch['appearance']>,
@@ -52,7 +52,7 @@ function settingsPatch(value: unknown): SettingsPatch {
 
 export const setThemeTool: JarvisTool = {
   name: 'set_theme',
-  description: 'Set shared Jarvis Appearance settings. Set a colour to null to remove its override and use the theme default, or use reset: true to remove all three colour overrides.',
+  description: 'Set shared Jarvis Appearance settings. Saved themes live in appearance.themes and the selected one in appearance.theme-id. Set a colour to null to remove its override and use the theme default, or use reset: true to clear colour overrides and the selected theme.',
   inputSchema,
   validateInput: (input) => nullNumberTokens(input).length === 0 && invalidThemeFields(input).length === 0,
   explainInvalidInput(input) {
@@ -69,7 +69,7 @@ export const setThemeTool: JarvisTool = {
     const patch = settingsPatch(tokens);
     await applySettingsPatch(request, patch, signal);
     const normalizedTokens = typeof tokens === 'object' && tokens !== null && !Array.isArray(tokens) && (tokens as { reset?: true }).reset
-      ? { ...tokens, accent: null, 'accent-secondary': null, 'surface-tint': null }
+      ? { ...tokens, accent: null, 'accent-secondary': null, 'surface-tint': null, 'theme-id': null }
       : tokens;
     return { updated: true, tokens: normalizedTokens };
   },

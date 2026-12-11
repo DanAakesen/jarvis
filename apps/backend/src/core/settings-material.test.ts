@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { flattenSettings, readSettings, validateSettingsPatch } from './settings.js';
+import { fallbackModelCatalogue } from './model-catalog.js';
+import { defaultSettings, flattenSettings, readSettings, settingsFieldsForCatalogue, validateSettingsPatch } from './settings.js';
 
 describe('native surface appearance', () => {
   it('round-trips independent percentages without replacing existing colours', async () => {
@@ -126,8 +127,15 @@ describe('saved themes, theme-id, blue/violet compatibility, and four-step densi
     { id: 'blue', name: 'My Blue', values: { accent: '#629DFD', 'app-icon': 'violet' } },
   ];
 
-  it('validates appearance.themes entries, forbidden keys, limits, duplicates, and byte size', () => {
-    expect(validateSettingsPatch({ appearance: { themes: validThemes } })).toEqual({ appearance: { themes: validThemes } });
+  it('validates appearance.themes entries, trims names, and enforces forbidden keys, limits, and case-insensitive uniqueness', () => {
+    expect(validateSettingsPatch({ appearance: { themes: validThemes } })).toEqual({
+      appearance: {
+        themes: [
+          { ...validThemes[0]!, name: 'Warm Sunset' },
+          validThemes[1]!,
+        ],
+      },
+    });
     // Behaviour keys, per-card surface tint keys, and theme-management keys are rejected inside theme values.
     for (const forbidden of [
       { theme: 'dark' }, { motion: 'calm' }, { density: 'cosy' }, { 'opening-screen': false },
@@ -139,14 +147,13 @@ describe('saved themes, theme-id, blue/violet compatibility, and four-step densi
     // Too many entries (25 > 24).
     const tooMany = Array.from({ length: 25 }, (_, i) => ({ id: `t_${i}`, name: `Theme ${i}`, values: {} }));
     expect(validateSettingsPatch({ appearance: { themes: tooMany } })).toBeNull();
-    // Serialised size over 32 KB.
-    const oversized = Array.from({ length: 24 }, (_, i) => ({ id: `t_${i}`, name: `${' '.repeat(1400)}a`, values: {} }));
-    expect(validateSettingsPatch({ appearance: { themes: oversized } })).toBeNull();
-    // Duplicate id.
-    expect(validateSettingsPatch({ appearance: { themes: [
-      { id: 'dup', name: 'First', values: {} },
-      { id: 'dup', name: 'Second', values: {} },
-    ] } })).toBeNull();
+    // Duplicate id (exact and differing only by case).
+    for (const pair of [['dup', 'dup'], ['Teal', 'teal']]) {
+      expect(validateSettingsPatch({ appearance: { themes: [
+        { id: pair[0]!, name: 'First', values: {} },
+        { id: pair[1]!, name: 'Second', values: {} },
+      ] } })).toBeNull();
+    }
     // Invalid name (blank after trim, control char, > 40 chars) and invalid id.
     for (const bad of [
       { id: 'ok', name: '   ', values: {} },
@@ -157,6 +164,10 @@ describe('saved themes, theme-id, blue/violet compatibility, and four-step densi
     ]) {
       expect(validateSettingsPatch({ appearance: { themes: [bad] } })).toBeNull();
     }
+    // Catalogue passes maxItems and items through for appearance.themes.
+    const themesField = settingsFieldsForCatalogue(fallbackModelCatalogue(), defaultSettings)
+      .find(field => field.path === 'appearance.themes');
+    expect(themesField).toMatchObject({ type: 'array', maxItems: 24, items: { type: 'object' } });
   });
 
   it('validates theme-id against resulting themes, clears removed selected theme, and does not copy values into flat keys', async () => {
@@ -180,11 +191,17 @@ describe('saved themes, theme-id, blue/violet compatibility, and four-step densi
       expect((await save({ 'theme-id': 'violet' })).statusCode).toBe(400);
       // Coercion guard rejects invalid nested types before AJV coerces them.
       expect((await save({ themes: [{ id: 123, name: 'Bad', values: { gradient: null } }] })).statusCode).toBe(400);
-      // Creating and selecting a custom theme in the same save succeeds without copying values into flat keys.
+      // Creating and selecting a custom theme in the same save trims its name without copying values into flat keys.
       const created = await save({ themes: validThemes, 'theme-id': 'sunset_1' });
       expect(created.statusCode).toBe(200);
+      expect(created.json().settings.appearance.themes[0].name).toBe('Warm Sunset');
       expect(created.json().settings.appearance['theme-id']).toBe('sunset_1');
       expect(created.json().settings.appearance.accent).toBeUndefined();
+      // Built-in theme-id matches case-insensitively and stores the id as given.
+      const caseBuiltIn = await save({ 'theme-id': 'Teal' });
+      expect(caseBuiltIn.statusCode).toBe(200);
+      expect(caseBuiltIn.json().settings.appearance['theme-id']).toBe('Teal');
+      expect((await save({ 'theme-id': 'sunset_1' })).statusCode).toBe(200);
       // Removing the selected custom theme while still specifying it in the same save is rejected.
       expect((await save({ themes: [validThemes[1]!], 'theme-id': 'sunset_1' })).statusCode).toBe(400);
       // Removing the selected custom theme without setting theme-id clears theme-id to null in that same save.

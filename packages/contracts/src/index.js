@@ -105,7 +105,7 @@ const appearanceThemeSchema = Object.freeze({
   type: 'object',
   properties: {
     id: { type: 'string', minLength: 1, maxLength: 40, pattern: appearanceThemeIdPattern },
-    name: { type: 'string', minLength: 1, maxLength: 120 },
+    name: { type: 'string', minLength: 1, maxLength: 40 },
     values: { type: 'object', additionalProperties: false, properties: appearanceThemeValueSchemas },
   },
   required: ['id', 'name', 'values'],
@@ -149,6 +149,7 @@ export function isAppearanceTheme(value) {
   if (keys.length !== 3 || !Object.hasOwn(value, 'id') || !Object.hasOwn(value, 'name') || !Object.hasOwn(value, 'values')) return false;
   if (!isAppearanceThemeId(value.id)) return false;
   if (typeof value.name !== 'string' || appearanceThemeControlCharRegex.test(value.name)) return false;
+  if ([...value.name].length > 40) return false;
   const trimmedNameLength = [...value.name.trim()].length;
   if (trimmedNameLength < 1 || trimmedNameLength > 40) return false;
   if (typeof value.values !== 'object' || value.values === null || Array.isArray(value.values)) return false;
@@ -164,8 +165,10 @@ export function isAppearanceThemes(value) {
   if (!Array.isArray(value) || value.length > appearanceThemesMaxCount) return false;
   const seen = new Set();
   for (const entry of value) {
-    if (!isAppearanceTheme(entry) || seen.has(entry.id)) return false;
-    seen.add(entry.id);
+    if (!isAppearanceTheme(entry)) return false;
+    const normalizedId = entry.id.toLowerCase();
+    if (seen.has(normalizedId)) return false;
+    seen.add(normalizedId);
   }
   return appearanceThemeEncoder.encode(JSON.stringify(value)).length <= appearanceThemesMaxBytes;
 }
@@ -173,8 +176,9 @@ export function isAppearanceThemes(value) {
 export function isValidAppearanceThemeId(themeId, themes = []) {
   if (themeId === null) return true;
   if (!isAppearanceThemeId(themeId)) return false;
-  return appearanceBuiltInThemeIds.includes(themeId) ||
-    (Array.isArray(themes) && themes.some(entry => typeof entry === 'object' && entry !== null && entry.id === themeId));
+  const normalizedId = themeId.toLowerCase();
+  return appearanceBuiltInThemeIds.includes(normalizedId) ||
+    (Array.isArray(themes) && themes.some(entry => typeof entry === 'object' && entry !== null && typeof entry.id === 'string' && entry.id.toLowerCase() === normalizedId));
 }
 
 export function isAppearanceFieldValue(key, value) {
