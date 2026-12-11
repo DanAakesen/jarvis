@@ -171,10 +171,15 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            sidebarShell(
-                size: geometry.size,
-                safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
-            )
+            JarvisShellObservers(
+                navigation: navigation, voiceModel: voiceModel,
+                workspaceRuntime: workspaceRuntime, keyboard: keyboard
+            ) {
+                sidebarShell(
+                    size: geometry.size,
+                    safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
+                )
+            }
         }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
@@ -896,6 +901,19 @@ private struct JarvisPlaceholderView: View {
         .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
     }
+}
+
+/// Re-evaluates the shell whenever a model it reads changes. The shell is built inside ContentView's GeometryReader
+/// closure, which captures the same model objects on every pass, so SwiftUI can skip it when a model publishes: the
+/// bottom navigation then kept a stale active icon and More never opened. Observing here subscribes the shell itself.
+private struct JarvisShellObservers<Content: View>: View {
+    @ObservedObject var navigation: JarvisNavigationModel
+    @ObservedObject var voiceModel: VoiceScreenModel
+    @ObservedObject var workspaceRuntime: WorkspaceRuntime
+    @ObservedObject var keyboard: JarvisKeyboardObserver
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
 }
 
 /// Renders the root screen for the root-owned destination. It observes the model directly: reads made inside
