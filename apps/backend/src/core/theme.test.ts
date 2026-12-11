@@ -29,7 +29,7 @@ async function callTool(tokens: unknown) {
 }
 
 describe('set_theme glow and radius', () => {
-  it.each([['glow', 0], ['radius', 0]])('accepts %s of 0 and stores 0', async (key, value) => {
+  it.each([['glow', 0], ['radius', 0], ['radius', 48]])('accepts %s of %d and stores it', async (key, value) => {
     const answer = await callTool({ [key]: value });
     expect(answer).toMatchObject({ outcome: 'ok', result: { updated: true, tokens: { [key]: value } } });
     expect(written).toEqual([{ appearance: { [key]: value } }]);
@@ -42,7 +42,7 @@ describe('set_theme glow and radius', () => {
     expect(written).toEqual([]);
   });
 
-  it.each([{ glow: 1.5 }, { radius: 25 }])('still refuses %j as out of range', async (tokens) => {
+  it.each([{ glow: 1.5 }, { radius: 49 }])('still refuses %j as out of range', async (tokens) => {
     expect((await callTool(tokens)).outcome).toBe('refused');
     expect(written).toEqual([]);
   });

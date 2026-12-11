@@ -298,6 +298,8 @@ public enum JarvisDesignTokens {
         public static let pill: Double = 999
         /// The Corners setting that leaves every radius as drawn.
         public static let referenceSetting: Double = 24
+        /// The top of the Corners setting: twice the radii as drawn.
+        public static let maximumSetting: Double = 48
     }
 
     public enum Size {

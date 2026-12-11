@@ -98,11 +98,13 @@ Use the JarvisCore stack and padding components for shared spacing on iPhone, Wa
 - **Token:** web radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills
   only for noninteractive status; `apps/web/src/styles.css`). Appearance → Corner radius overrides the first three
   through `--theme-radius`.
-- **Token:** iOS corner roles (`JarvisThemeSpec.baseline`): tiny 4 pt, control 10 pt, card 16 pt, surface 24 pt, pill 999.
-  Dashboard cards, list rows, shared controls and sheets use the surface role. The card role covers the Apple Maps card,
-  generated windows and success feedback. Appearance → Corner radius (0–24 pt) sets the surface role and scales tiny,
-  control and card with it; the pill stays 999. This includes the composer rim, joined row corners, photo masks and the
-  Voice panel overlay.
+- **Token:** iOS corner roles (`JarvisDesignTokens.Radius`, `JarvisThemeSpec.baseline`): tiny 3 pt, control 6 pt, card
+  10 pt, surface 12 pt, pill 999. Dashboard cards, list rows, shared controls and sheets use the surface role. The card
+  role covers the Apple Maps card, generated windows and success feedback. Appearance → Corners (0–48) scales every
+  role linearly by setting ÷ 24: 24 is the default and the radii as drawn, 0 is square, 48 doubles them (6, 12, 20, 24);
+  the pill stays 999. Radii without a role of their own use `theme.radius.scaled(_:)`. A radius above half a control's
+  height shows as a pill, never a broken shape. This includes the composer rim, joined row corners, photo masks and the
+  Voice panel overlay. The Watch keeps its own fixed radii.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.

@@ -36,7 +36,6 @@ enum JarvisCalendarMetrics {
     static let rowVertical: CGFloat = 9
     static let rowBarHeight: CGFloat = 30
     static let stripDot: CGFloat = 4
-    static let stripButtonRadius: CGFloat = 12
     static let stripButtonHeight: CGFloat = 60
     static let calendarDot: CGFloat = 9
     static let calendarSwatchRadius: CGFloat = 2
@@ -45,7 +44,6 @@ enum JarvisCalendarMetrics {
     static let monthCellHeight: CGFloat = 66
     static let monthDayCircle: CGFloat = 22
     static let monthPillHeight: CGFloat = 11
-    static let monthPillRadius: CGFloat = 3
     static let monthPillMix: Double = 0.32
     static let monthCellRadius: CGFloat = 8
     static let monthPills = 2
