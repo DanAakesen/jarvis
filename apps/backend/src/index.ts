@@ -176,6 +176,7 @@ import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/bud
 import { createGoogleApiClient } from './google/api-client.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
+import { createGoogleDriveModule } from './google/drive-tools.js';
 import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
@@ -446,6 +447,7 @@ try {
   const googleModule = googleApiClient
     ? createGoogleModule(googleApiClient, { timeZone: config.googleTimeZone! })
     : undefined;
+  const googleDriveModule = googleApiClient ? createGoogleDriveModule(googleApiClient, config.googleDrive) : undefined;
   const getGitHubAppPrivateKey = async () => {
     if (!githubAppKeyVault) throw new Error('GitHub App private key is unavailable');
     const secret = await githubAppKeyVault.getSecret('github-app-private-key');
@@ -1398,6 +1400,7 @@ try {
     webSearch: webSearchModule,
     htmlResearch: htmlResearchModule,
     google: googleModule,
+    googleDrive: googleDriveModule,
     githubWebhook: githubWebhookModule,
     pc: pcModule,
     phoneCall: undefined,
