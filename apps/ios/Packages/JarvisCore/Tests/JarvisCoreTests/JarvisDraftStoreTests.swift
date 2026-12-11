@@ -23,7 +23,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testDraftIsWrittenAndReadBackWithItsContentVersionAndKey() throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let record = try noteRecord("Unsaved text")
         try store.write(record)
 
@@ -36,7 +36,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testEventDraftKeepsTheSeriesScopeAndTheOccurrenceItWasMadeFor() throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let start = Date(timeIntervalSince1970: 1_797_238_800.25)
         var occurrence = CalendarEventDraft(start: start)
         occurrence.id = "s1_20261214T090000Z"
@@ -56,7 +56,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testAnOlderSendDoesNotRemoveANewerDraft() throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let sent = try noteRecord("first")
         try store.write(sent)
         try store.write(try noteRecord("first and more"))
@@ -66,7 +66,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testDraftStaysUntilTheServerConfirmsThenIsRemoved() async throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let record = try noteRecord("Edited", base: "v1")
         try store.write(record)
         let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "old", sha: "v1", url: ""))
@@ -85,7 +85,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testNewerServerVersionIsAConflictAndNothingIsWritten() async throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let record = try noteRecord("My edit", base: "v1")
         try store.write(record)
         let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "Changed elsewhere", sha: "v2", url: ""))
@@ -100,7 +100,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testRetryOfACreateWhoseAnswerWasLostDoesNotMakeASecondNote() async throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let record = try JarvisDraftRecord(
             kind: .note, key: "new-1", baseVersion: nil, isNew: true,
             body: JarvisNoteDraftBody(path: "Inbox/Idea.md", folder: "Inbox", title: "Idea", content: "Body")
@@ -124,7 +124,7 @@ final class JarvisDraftStoreTests: XCTestCase {
     }
 
     func testResendSkipsADraftAnOpenPageHolds() async throws {
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         try store.write(try noteRecord("Held", path: "Inbox/held.md"))
         try store.write(try noteRecord("Free", path: "Inbox/free.md"))
         store.claim(.note, key: "Inbox/held.md")
@@ -139,12 +139,51 @@ final class JarvisDraftStoreTests: XCTestCase {
         XCTAssertNotNil(store.read(.note, key: "Inbox/held.md"))
         XCTAssertNil(store.read(.note, key: "Inbox/free.md"))
     }
+
+    func testAnotherAccountNeverSeesOrSendsADraft() async throws {
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        try store.write(try noteRecord("Mine"))
+        let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "old", sha: "v1", url: ""))
+
+        store.bind(account: "b")
+        XCTAssertTrue(store.all(.note).isEmpty)
+        XCTAssertNil(store.read(.note, key: "Inbox/a.md"))
+        let sentAsB = await JarvisNoteDraftResender(transport: server, store: store).resendAll()
+        XCTAssertEqual(sentAsB, 0)
+
+        store.bind(account: nil)
+        XCTAssertTrue(store.all(.note).isEmpty)
+        XCTAssertThrowsError(try store.write(try noteRecord("Nowhere")))
+        let sentUnbound = await JarvisNoteDraftResender(transport: server, store: store).resendAll()
+        XCTAssertEqual(sentUnbound, 0)
+        let writes = await server.saveCount
+        XCTAssertEqual(writes, 0)
+
+        store.bind(account: "a")
+        XCTAssertEqual(store.read(.note, key: "Inbox/a.md")?.body(JarvisNoteDraftBody.self)?.content, "Mine")
+    }
+
+    func testADraftDiscardedWhileItIsBeingSentIsNotSent() async throws {
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let record = try noteRecord("Discard me", base: "v1")
+        try store.write(record)
+        let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "old", sha: "v1", url: ""))
+        await server.onRead { store.remove(.note, key: "Inbox/a.md") }
+
+        let outcome = await JarvisNoteDraftSender(transport: server, store: store).send(record)
+
+        XCTAssertEqual(outcome, .changed)
+        let writes = await server.saveCount
+        XCTAssertEqual(writes, 0)
+        XCTAssertNil(store.read(.note, key: "Inbox/a.md"))
+    }
 }
 
 private actor FakeNotesServer: JarvisNoteDraftTransport {
     private var notes: [String: VaultNote]
     private var failSave = false
     private var loseCreate = false
+    private var readHook: (@Sendable () -> Void)?
     private(set) var saveCount = 0
     private(set) var createCount = 0
 
@@ -159,10 +198,12 @@ private actor FakeNotesServer: JarvisNoteDraftTransport {
     var paths: [String] { notes.keys.sorted() }
 
     func failNextSave() { failSave = true }
+    func onRead(_ hook: @escaping @Sendable () -> Void) { readHook = hook }
     func loseNextCreateAnswer() { loseCreate = true }
     func note(at path: String) -> VaultNote? { notes[path] }
 
     func readNote(path: String) async throws -> VaultNote {
+        readHook?()
         guard let note = notes[path] else { throw JarvisNotesClientError.noteNotFound }
         return note
     }

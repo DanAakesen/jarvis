@@ -56,8 +56,10 @@ public enum JarvisNoteDraftOutcome: Equatable, Sendable {
     /// The note changed on the server since the draft was based on it, or a different note is at the new note's
     /// file. Nothing was written; the owner decides.
     case conflict(VaultNote)
-    /// The note no longer exists on the server. The draft stays.
+    /// The note no longer exists on the server. The draft stays, marked as needing the owner, and is not retried.
     case missing
+    /// The draft was discarded or replaced while it was being sent. Nothing was written.
+    case changed
     /// Not sent (offline, server error): the draft stays and is tried again.
     case failed
 }
@@ -77,7 +79,7 @@ public struct JarvisNoteDraftResender: Sendable {
     @discardableResult
     public func resendAll() async -> Int {
         var sent = 0
-        for record in store.all(.note) where !store.isClaimed(.note, key: record.key) {
+        for record in store.all(.note) where !record.needsOwner && !store.isClaimed(.note, key: record.key) {
             if Task.isCancelled { break }
             if await sender.send(record) == .confirmed { sent += 1 }
         }
@@ -102,6 +104,7 @@ public struct JarvisNoteDraftSender: Sendable {
     }
 
     private func sendNew(_ record: JarvisDraftRecord, _ body: JarvisNoteDraftBody, stamp: String) async -> JarvisNoteDraftOutcome {
+        guard store.isUnchanged(record) else { return .changed }
         guard let target = body.newNoteWrite(stamp: stamp) else { return .failed }
         var record = record
         if body.path != target.path {
@@ -114,6 +117,7 @@ public struct JarvisNoteDraftSender: Sendable {
             ), (try? store.write(updated)) != nil else { return .failed }
             record = updated
         }
+        guard store.isUnchanged(record) else { return .changed }
         do {
             try await transport.createDraftNote(path: target.path, content: target.content)
             return confirm(record)
@@ -137,17 +141,18 @@ public struct JarvisNoteDraftSender: Sendable {
         do {
             latest = try await transport.readNote(path: path)
         } catch {
-            return JarvisNoteSaveFailure.classify(error) == .notFound ? .missing : .failed
+            return JarvisNoteSaveFailure.classify(error) == .notFound ? gone(record) : .failed
         }
         if latest.content == body.content { return confirm(record) }
         if latest.sha != record.baseVersion { return .conflict(latest) }
+        guard store.isUnchanged(record) else { return .changed }
         do {
             try await transport.saveDraftNote(path: path, content: body.content, sha: latest.sha)
             return confirm(record)
         } catch {
             switch JarvisNoteSaveFailure.classify(error) {
             case .notFound:
-                return .missing
+                return gone(record)
             case .conflict, .outcomeUnknown:
                 // A save whose answer was lost may have landed: the note then already holds this text.
                 guard let current = try? await transport.readNote(path: path) else { return .failed }
@@ -157,6 +162,11 @@ public struct JarvisNoteDraftSender: Sendable {
                 return .failed
             }
         }
+    }
+
+    /// The note is gone: the draft stays for the owner and the background resend stops trying it.
+    private func gone(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {
+        store.markNeedsOwner(record) ? .missing : .changed
     }
 
     private func confirm(_ record: JarvisDraftRecord) -> JarvisNoteDraftOutcome {

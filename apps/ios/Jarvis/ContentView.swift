@@ -191,11 +191,19 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        .task { await JarvisAppCache.bindIfNeeded() }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let notesClient else { return }
             while !Task.isCancelled {
-                await JarvisNoteDraftResender(transport: notesClient).resendAll()
                 await JarvisSharedNotes.shared.refresh(notesClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !fixtureMode, let notesClient else { return }
+            while !Task.isCancelled {
+                await JarvisAppCache.bindIfNeeded()
+                await JarvisNoteDraftResender(transport: notesClient).resendAll()
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }

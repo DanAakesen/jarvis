@@ -215,7 +215,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
 
     private var worthKeeping: Bool {
         guard !readOnly, !isDeleted, !isSplit, hasChanges else { return false }
-        if isNew { return touched && !occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if isNew { return touched }
         return true
     }
 

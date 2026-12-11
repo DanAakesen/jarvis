@@ -25,6 +25,7 @@ extension JarvisNotesCopy {
     var untitled: String { "Untitled" }
     var savedKept: String { "Kept on this phone." }
     var waitingToBeSent: String { "Waiting to be sent" }
+    var draftNeedsYou: String { "Needs you" }
     var discardChanges: String { "Discard unsaved changes" }
     var discardChangesTitle: String { "Discard unsaved changes?" }
     var discardChangesMessage: String { "The text kept on this phone is deleted. The saved note does not change." }

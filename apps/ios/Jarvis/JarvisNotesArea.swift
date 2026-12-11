@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import JarvisCore
 import SwiftUI
@@ -167,7 +168,9 @@ struct JarvisNotesArea: View {
         .task { await applyScreenshotState() }
         .task(id: refreshVersion) { await resendDrafts() }
         .onAppear { reloadDrafts() }
-        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange)) { _ in reloadDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
+            reloadDrafts()
+        }
         .onDisappear {
             loadRequest = UUID()
             searchRequest = UUID()
@@ -713,6 +716,8 @@ struct JarvisNotesArea: View {
     }
 
     func noteDeleted(_ path: String) async {
+        // An unsent edit of a note that is gone has nothing left to be applied to.
+        JarvisDraftStore.shared.remove(.note, key: path)
         await JarvisAppCache.removeDeletedNote(path: path, client: client)
         pinnedSummaries.removeValue(forKey: path)
         for directory in Array(directoryNotes.keys) {

@@ -12,7 +12,7 @@ extension JarvisNotePageView {
     /// without a title waits; when the owner is leaving it is saved under a title from its first line.
     @MainActor
     func save(leaving: Bool = false, explicit: Bool = false) async {
-        guard !saving, !deleted, isDirty else { return }
+        guard !saving, !deleted, !discarding, isDirty else { return }
         guard let target = pendingWrite(leaving: leaving) else {
             saveState = .needsTitle
             return
@@ -36,12 +36,13 @@ extension JarvisNotePageView {
 
     @MainActor
     private func write(path: String, submitted: String, title: String, body: String, explicit: Bool) async {
-        let retriedCreate = baseline == nil && unconfirmedCreate == path
+        let retriedCreate = baseline == nil && unconfirmedCreate == path && createAttempted
         do {
             if let baseline {
                 _ = try await client.saveNote(path: baseline.path, content: submitted, sha: baseline.sha)
             } else {
                 unconfirmedCreate = path
+                createAttempted = true
                 _ = try await client.createNote(path: path, content: submitted)
             }
             await rebase(path: path, title: title, body: body)
@@ -105,13 +106,22 @@ extension JarvisNotePageView {
     /// else is a different note with this name.
     @MainActor
     private func adoptExisting(path: String, submitted: String, ours: Bool) async {
-        if let existing = try? await client.readNote(path: path), ours || existing.content == submitted {
+        guard let existing = try? await client.readNote(path: path) else {
+            if !ours { unconfirmedCreate = nil }
+            fail(copy[.noteExists])
+            return
+        }
+        if ours || existing.content == submitted {
             await JarvisAppCache.invalidateAll(.notes)
             baseline = existing
             unconfirmedCreate = nil
             saveState = .saved(Date())
+        } else if restoredCreate == path, heldConflictSha != existing.sha {
+            // A restored draft chose this file before the app was closed: a different note there is the owner's call.
+            saveState = .failed
+            conflict = existing
         } else {
-            if !ours { unconfirmedCreate = nil }
+            unconfirmedCreate = nil
             fail(copy[.noteExists])
         }
     }

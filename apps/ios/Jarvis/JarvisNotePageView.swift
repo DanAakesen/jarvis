@@ -69,6 +69,11 @@ struct JarvisNotePageView: View {
     @State var heldConflictSha: String?
     /// The file of a create that may have landed without the page learning it; the retry adopts it.
     @State var unconfirmedCreate: String?
+    /// True once this page itself sent a create for `unconfirmedCreate`. A path restored from a draft is only a chosen
+    /// name: an existing file there is not known to be this note's.
+    @State var createAttempted = false
+    /// The file a restored new-note draft chose; an existing file with other text there goes to the comparison.
+    @State var restoredCreate: String?
     @State var toast: JarvisNotesToast?
     @State var tools = JarvisNoteToolStore.load()
     @State var sheet: PageSheet?
@@ -85,6 +90,10 @@ struct JarvisNotePageView: View {
     /// True only while a draft of the unsaved text really is on this phone.
     @State var draftStored: Bool
     @State var confirmingDiscard = false
+    /// False between the page going away and coming back, so a late release cannot un-claim a page that is shown again.
+    @State var visible = false
+    /// True while the owner's discard is being applied: nothing is sent or stored from the page until it is done.
+    @State var discarding = false
 
     init(
         client: JarvisNotesClient, copy: JarvisNotesCopy, initial: VaultNote?, startFolder: String,
@@ -123,6 +132,7 @@ struct JarvisNotePageView: View {
             _folder = State(initialValue: saved.folder)
             _baseline = State(initialValue: nil)
             _unconfirmedCreate = State(initialValue: saved.path)
+            _restoredCreate = State(initialValue: saved.path)
         } else if let note = initial {
             let parts = JarvisNoteParts(note.content)
             _parts = State(initialValue: parts)
@@ -249,13 +259,18 @@ struct JarvisNotePageView: View {
         .onDisappear {
             // Any way out (tab switch, deep link, swipe back) keeps the text: it is stored before the save is tried.
             storeDraft()
+            visible = false
             Task {
                 _ = await settle(leaving: true)
                 onChanged()
-                JarvisDraftStore.shared.release(.note, key: draftKey)
+                // A page that came back meanwhile holds its draft again; only a page still away lets go of it.
+                if !visible { JarvisDraftStore.shared.release(.note, key: draftKey) }
             }
         }
-        .onAppear { JarvisDraftStore.shared.claim(.note, key: draftKey) }
+        .onAppear {
+            visible = true
+            JarvisDraftStore.shared.claim(.note, key: draftKey)
+        }
         .sheet(item: $sheet) { presented in sheetContent(presented) }
         .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
             Button(copy.discardChanges, role: .destructive) { discardChanges() }

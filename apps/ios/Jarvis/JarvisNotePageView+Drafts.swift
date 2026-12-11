@@ -11,7 +11,7 @@ extension JarvisNotePageView {
     /// `createPath` is the file a create is about to use, so a retry and the background resend aim at the same file.
     @discardableResult
     func storeDraft(createPath: String? = nil) -> Bool {
-        guard !deleted else { return true }
+        guard !deleted, !discarding else { return true }
         guard isDirty else {
             dropDraft()
             return true
@@ -56,8 +56,10 @@ extension JarvisNotePageView {
         JarvisDraftStore.shared.release(.note, key: old)
     }
 
-    /// The owner confirmed: the unsaved text goes, and the page shows the note as the server has it.
+    /// The owner confirmed: the unsaved text goes, and the page shows the note as the server has it. Until it does, no
+    /// save or draft write may send or store the discarded text, and a save already under way is waited for.
     func discardChanges() {
+        discarding = true
         dropDraft()
         guard let current = baseline else {
             parts = JarvisNoteParts(newTitle: "", body: "")
@@ -66,11 +68,14 @@ extension JarvisNotePageView {
             unconfirmedCreate = nil
             conflict = nil
             saveState = .idle
+            discarding = false
             return
         }
         Task { @MainActor in
+            while saving { try? await Task.sleep(for: .milliseconds(100)) }
             let latest = (try? await client.readNote(path: current.path)) ?? conflict ?? current
             applyLatest(latest)
+            discarding = false
         }
     }
 }

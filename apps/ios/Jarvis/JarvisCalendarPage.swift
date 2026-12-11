@@ -1,3 +1,4 @@
+import Combine
 import JarvisCore
 import SwiftUI
 
@@ -61,7 +62,9 @@ struct JarvisCalendarPage: View {
         }
         .task { await keepNowCurrent() }
         .onAppear { model.reloadDrafts() }
-        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange)) { _ in model.reloadDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
+            model.reloadDrafts()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.persistEditorDraft() }
         }

@@ -461,7 +461,7 @@ final class JarvisClientTransportTests: XCTestCase {
     func testRetriedCreateThatAlreadyLandedAdoptsTheEventInsteadOfSendingASecond() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let draft = CalendarEventDraft(start: Date(timeIntervalSince1970: 1_797_238_800))
         let landed = jsonResponse(status: 200, body: [
             "event": [
@@ -491,10 +491,64 @@ final class JarvisClientTransportTests: XCTestCase {
     }
 
     @MainActor
+    func testThisAndLaterDraftKeepsItsScopeWhenReopenedAndSent() async throws {
+        func event(_ id: String, _ etag: String, start: String, recurrence: Any) -> HTTPResponse {
+            var body: [String: Any] = [
+                "id": id, "subject": "Standup", "start": start, "end": start.replacingOccurrences(of: "09", with: "10"),
+                "allDay": false, "etag": etag, "recurrence": recurrence,
+            ]
+            if id != "s1" { body["recurringEventId"] = "s1" }
+            return jsonResponse(status: 200, body: ["event": body, "timeZone": "UTC"])
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let occurrenceId = "s1_20261214T090000Z"
+        let occurrence = event(occurrenceId, "\"occ\"", start: "2026-12-14T09:00:00.000Z", recurrence: [])
+        let transport = FakeHTTPTransport([
+            .response(occurrence),
+            .response(event("s1", "\"master\"", start: "2026-11-02T09:00:00.000Z", recurrence: ["RRULE:FREQ=WEEKLY"])),
+            .response(occurrence), .response(HTTPResponse(statusCode: 204)),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let draft = CalendarEventDraft(JarvisTodayCalendarEntry(
+            id: occurrenceId, title: "Standup", start: start, end: start.addingTimeInterval(3_600),
+            recurringEventId: "s1", etag: "\"stale\""
+        ))
+        func openSession() -> JarvisCalendarEditSession {
+            JarvisCalendarEditSession(draft: draft, source: source, calendar: calendar, readOnly: false,
+                                      calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in })
+        }
+
+        let first = openSession()
+        await first.load()
+        await first.choose(.following)
+        first.update { $0.title = "Daily standup" }
+        XCTAssertTrue(first.persistDraft())
+
+        let reopened = openSession()
+        await reopened.load()
+        XCTAssertEqual(reopened.scope, .following)
+        XCTAssertEqual(reopened.occurrence.title, "Daily standup")
+        let saved = await reopened.save()
+
+        XCTAssertTrue(saved)
+        let requests = await transport.recordedRequests()
+        let patch = try XCTUnwrap(requests.last)
+        XCTAssertEqual(patch.method, .patch)
+        XCTAssertEqual(patch.url.path, "/api/calendar/events/\(occurrenceId)")
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(patch.body)) as? [String: Any])
+        XCTAssertEqual(body["scope"] as? String, "following")
+    }
+
+    @MainActor
     func testFailedCreateIsKeptOnDiskAndReopensWithTheOwnersText() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = JarvisDraftStore(directory: directory)
+        let store = JarvisDraftStore(directory: directory, account: "a")
         let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 500))])
         let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
         var calendar = Calendar(identifier: .gregorian)

@@ -97,12 +97,15 @@ extension JarvisNotesArea {
 
     // MARK: Drafts
 
-    /// One line saying how many changes are waiting, and the notes that exist only as a draft so far. A note that is
-    /// already in the list carries its own mark.
+    /// One line saying how many changes are waiting, and the drafts that have no row in the list: notes that exist only
+    /// as a draft so far, and edits of a note the list does not show (deleted elsewhere). A note that is in the list
+    /// carries its own mark.
     @ViewBuilder
     private var draftsSection: some View {
         JarvisStatusBanner(systemImage: "clock.arrow.circlepath", title: copy.changesWaiting(noteDrafts.count))
-        let fresh = noteDrafts.filter(\.isNew)
+        let listed = Set(listNotes.map(\.path))
+        let listLoaded = graph != nil || !directoryNotes.isEmpty
+        let fresh = noteDrafts.filter { $0.isNew || (!listed.contains($0.key) && (listLoaded || $0.needsOwner)) }
         if !fresh.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 JarvisGroupHeading(title: copy.newNoteDraftsTitle, count: fresh.count)
@@ -120,7 +123,12 @@ extension JarvisNotesArea {
         let saved = record.body(JarvisNoteDraftBody.self)
         let typed = saved?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let firstLine = saved?.content.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        let title = typed.isEmpty ? (firstLine.isEmpty ? copy.untitled : firstLine) : typed
+        let title: String
+        if record.isNew {
+            title = typed.isEmpty ? (firstLine.isEmpty ? copy.untitled : firstLine) : typed
+        } else {
+            title = JarvisNoteTitle.title(content: saved?.content ?? "", path: record.key)
+        }
         let discard = JarvisSwipeAction(
             id: "notes.draft.\(record.key).discard", title: copy.discardDraft, systemImage: "arrow.uturn.backward",
             isDestructive: true
@@ -131,7 +139,7 @@ extension JarvisNotesArea {
                     Text(title)
                         .font(JarvisFont.font(size: 14, weight: .semibold))
                         .foregroundStyle(palette.ink).lineLimit(1)
-                    JarvisInlineTag(title: copy.waitingToBeSent, isAccent: true)
+                    JarvisInlineTag(title: record.needsOwner ? copy.draftNeedsYou : copy.waitingToBeSent, isAccent: true)
                     Spacer(minLength: 0)
                 }
                 .padding(.vertical, NoteSpace.s3).padding(.horizontal, NoteSpace.s3)
@@ -150,6 +158,7 @@ extension JarvisNotesArea {
             .compactMap { $0 }.joined(separator: " \u{00B7} ")
         let busy = openingNotePaths.contains(note.path)
         let hasDraft = noteDrafts.contains { !$0.isNew && $0.key == note.path }
+        let needsOwner = noteDrafts.contains { !$0.isNew && $0.key == note.path && $0.needsOwner }
         var actions = [
             JarvisSwipeAction(id: "notes.note.\(note.path).pin", title: isPinned ? copy.unpin : copy.pin,
                               systemImage: isPinned ? "pin.slash" : "pin") {
@@ -177,7 +186,9 @@ extension JarvisNotesArea {
                             Image(systemName: JarvisNoteGlyph.pin).font(JarvisFont.font(size: 10, weight: .medium))
                                 .foregroundStyle(palette.accentInk).accessibilityHidden(true)
                         }
-                        if hasDraft { JarvisInlineTag(title: copy.waitingToBeSent, isAccent: true) }
+                        if hasDraft {
+                            JarvisInlineTag(title: needsOwner ? copy.draftNeedsYou : copy.waitingToBeSent, isAccent: true)
+                        }
                     }
                     Text(meta).font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
                 }
