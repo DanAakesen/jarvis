@@ -138,16 +138,16 @@ const needsConsent = () => ({ status: 'needs_consent', message: DRIVE_CONSENT_SE
 function driveFailure(error: unknown): ReturnType<typeof needsConsent> {
   if (!(error instanceof GoogleApiError)) throw error;
   if (error.kind === 'forbidden' && (error.reason === 'insufficient-scope' || error.reason === 'api-disabled')) return needsConsent();
-  const failure = new ToolFailure(
-    error.kind === 'throttled' ? 'Google Drive is rate-limiting requests. Try again shortly.'
-      : error.kind === 'not-found' ? 'That Drive file could not be found, or Jarvis may not open it.'
-        : error.kind === 'forbidden' ? 'Google Drive did not allow this request. Nothing was changed.'
-          : error.kind === 'credentials-expired' ? 'Google credentials have expired. Dan must reconnect Google before using Drive.'
-            : error.kind === 'uncertain' ? 'I could not verify whether Google Drive saved the file. Check the Jarvis folder in Drive before trying again.'
+  // An upload whose answer was lost may have saved the file; every other Drive failure changed nothing.
+  const failure = error.kind === 'uncertain'
+    ? new ToolFailure('I could not verify whether Google Drive saved the file. Check the Jarvis folder in Drive before trying again.', { outcomeUnknown: true })
+    : new ToolFailure(
+      error.kind === 'throttled' ? 'Google Drive is rate-limiting requests. Try again shortly.'
+        : error.kind === 'not-found' ? 'That Drive file could not be found, or Jarvis may not open it.'
+          : error.kind === 'forbidden' ? 'Google Drive did not allow this request. Nothing was changed.'
+            : error.kind === 'credentials-expired' ? 'Google credentials have expired. Dan must reconnect Google before using Drive.'
               : error.kind === 'rejected' ? 'Google Drive rejected the request.'
-                : 'Google Drive is temporarily unavailable. Try again shortly.',
-    error.kind === 'uncertain' ? { outcomeUnknown: true } : {},
-  );
+                : 'Google Drive is temporarily unavailable. Try again shortly.');
   failure.cause = error;
   throw failure;
 }
