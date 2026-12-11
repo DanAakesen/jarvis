@@ -163,10 +163,22 @@ enum JarvisFont {
         return style.isNumeral ? font.monospacedDigit() : font
     }
 
-    /// A size the scale does not name (the More wheel's 30 pt titles, an icon-sized glyph).
+    /// A size the scale does not name (the More wheel's 30 pt titles, an icon-sized glyph). The size is moved onto
+    /// the iPhone scale (`JarvisDesignTokens.readableSize`): small sizes read one step larger and never under 12 pt,
+    /// so a number written in a screen follows the same scale as the named roles.
     static func font(size: CGFloat, weight: JarvisFontWeight = .regular, mono: Bool = false,
                      relativeTo style: Font.TextStyle = .body) -> Font {
-        Font.custom(name(weight, mono: mono), size: size, relativeTo: style)
+        Font.custom(name(weight, mono: mono), size: readable(size), relativeTo: style)
+    }
+
+    /// A decorative mark that is not text (the ▲ of a delta, a dot): drawn at the size given.
+    static func glyph(size: CGFloat, weight: JarvisFontWeight = .regular) -> Font {
+        Font.custom(name(weight), size: size, relativeTo: .body)
+    }
+
+    /// The size `font(size:)` draws at, for code that measures text with UIKit.
+    static func readable(_ size: CGFloat) -> CGFloat {
+        CGFloat(JarvisDesignTokens.readableSize(Double(size)))
     }
 
     private static func textStyle(_ role: Role) -> Font.TextStyle {
@@ -174,12 +186,12 @@ enum JarvisFont {
         case .numXL, .watchNum: .largeTitle
         case .numLG: .title
         case .numMD, .title: .title3
-        case .heading, .watchTitle: .headline
+        case .heading, .section, .watchTitle: .headline
         case .subheading, .numSM: .subheadline
         case .body, .watchBody: .body
         case .bodySmall: .callout
-        case .caption, .watchCaption, .code: .caption
-        case .micro: .caption2
+        case .caption, .tag, .watchCaption, .code: .caption
+        case .micro, .watchSmall: .caption2
         }
     }
 }

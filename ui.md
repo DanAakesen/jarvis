@@ -4,7 +4,7 @@ Screens and widgets in source, by surface. See [behaviour](DESIGN.md), [appearan
 
 ## iPhone
 
-The bottom navigation holds Home, Chat, up to two pinned pages and More (`JarvisBottomNavigation`). More opens a wheel of the other pages (`JarvisMoreSheet`, order in `JarvisMorePages`) with Settings behind its gear; hold a page and drag it onto the bar to pin it, and hold a pin to remove it. Voice and Workspaces are not in More. Page actions sit in a floating bar at the bottom, the header shows only the title, and Search opens from the Home header or the floating bar. The shell is in `JarvisAppShell.swift`, shared controls in `JarvisControls.swift` and `JarvisDesignComponents.swift`, and page chrome in `JarvisPageHeader.swift`.
+The bottom navigation holds Home, Chat, up to two pinned pages and More (`JarvisBottomNavigation`). More opens a wheel of the other pages (`JarvisMoreSheet`, order in `JarvisMorePages`) with Settings as its last row; hold a page and drag it onto the bar to pin it, and hold a pin to remove it. Voice and Workspaces are not in More. Page actions sit in a floating bar at the bottom, the header shows only the title, and Search opens from the Home header or the floating bar. The shell is in `JarvisAppShell.swift`, shared controls in `JarvisControls.swift` and `JarvisDesignComponents.swift`, and page chrome in `JarvisPageHeader.swift`.
 
 | Destination | What it shows | Main code |
 | --- | --- | --- |

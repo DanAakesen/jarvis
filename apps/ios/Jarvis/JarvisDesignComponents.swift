@@ -20,10 +20,11 @@ struct JarvisDivider: View {
     }
 }
 
-/// A small count beside a heading or tab (`.jv-count`): 18 pt, fill-selected, tabular figures.
+/// A small count beside a heading or tab (`.jv-count`): the tag type in semibold on fill-selected, tabular figures.
 struct JarvisCount: View {
     let value: Int
     @Environment(\.jarvisDesign) private var design
+    @ScaledMetric(relativeTo: .caption) private var side: CGFloat = 20
 
     init(_ value: Int) {
         self.value = value
@@ -31,12 +32,29 @@ struct JarvisCount: View {
 
     var body: some View {
         Text(value, format: .number)
-            .font(JarvisFont.font(size: 11, weight: .semibold))
+            .font(JarvisFont.font(size: 11, weight: .semibold, relativeTo: .caption))
             .monospacedDigit()
             .foregroundStyle(design.palette.inkMuted)
-            .padding(.horizontal, 5)
-            .frame(minWidth: 18, minHeight: 18)
+            .padding(.horizontal, 6)
+            .frame(minWidth: side, minHeight: side)
             .background(design.palette.fillSelected, in: Capsule())
+    }
+}
+
+/// The one section heading style (#2436): the title above a list, a group of cards or a block inside an opened card
+/// (`JarvisGroupHeading`, `JarvisSectionHeadline`, `FactorySectionTitle`, Settings groups). The `section` role in ink,
+/// so it reads above the row labels under it; a late group is critical. A VoiceOver heading.
+struct JarvisSectionTitle: View {
+    let title: String
+    var isLate = false
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Text(title)
+            .jarvisType(.section)
+            .foregroundStyle(isLate ? design.palette.critical : design.palette.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -62,11 +80,12 @@ struct JarvisChip: View {
                 if let systemImage {
                     Image(systemName: systemImage).font(JarvisFont.font(size: isLarge ? 13 : 11, weight: .medium))
                 }
-                Text(title).font(JarvisFont.font(size: 12, weight: .medium))
+                Text(title).jarvisType(.tag)
             }
             .foregroundStyle(isOn ? palette.ink : palette.inkMuted)
-            .padding(.horizontal, isLarge ? 10 : 6)
-            .frame(height: isLarge ? 28 : 22)
+            .padding(.horizontal, isLarge ? 12 : JarvisTagMetrics.horizontal)
+            .padding(.vertical, JarvisTagMetrics.vertical)
+            .frame(minHeight: isLarge ? 32 : 26)
             .background {
                 shape.fill(isOn ? palette.accentSoft : Color.clear)
                     .overlay { shape.strokeBorder(isOn ? Color.clear : palette.line, lineWidth: 1) }
@@ -135,7 +154,7 @@ struct JarvisDelta: View {
         let palette = design.palette
         let color = isGood.map { $0 ? palette.positive : palette.critical } ?? palette.inkMuted
         HStack(spacing: 3) {
-            Text(isUp ? "▲" : "▼").font(JarvisFont.font(size: 8, weight: .medium)).foregroundStyle(color)
+            Text(isUp ? "▲" : "▼").font(JarvisFont.glyph(size: 9, weight: .medium)).foregroundStyle(color)
             Text(text).font(JarvisFont.font(size: 12, weight: .medium)).monospacedDigit().foregroundStyle(color)
         }
         .accessibilityElement(children: .ignore)
@@ -571,22 +590,21 @@ extension JarvisPanel where Foot == EmptyView, Accessory == EmptyView {
     }
 }
 
-/// A group heading over a list on a phone page (`.jv-pgroup`): 12 pt medium ink-muted, with a count.
+/// A group heading over a list on a phone page (`.jv-pgroup`): the shared section title with a count.
 struct JarvisGroupHeading: View {
     let title: String
     var count: Int?
     var isLate = false
-    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(title).font(JarvisFont.font(size: 12, weight: .medium))
-                .foregroundStyle(isLate ? design.palette.critical : design.palette.inkMuted)
-                .accessibilityAddTraits(.isHeader)
+        HStack(alignment: .center, spacing: theme.spacing.small) {
+            JarvisSectionTitle(title: title, isLate: isLate)
             if let count { JarvisCount(count) }
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 4)
+        .padding(.horizontal, theme.spacing.xSmall)
+        .padding(.top, theme.spacing.small)
+        .padding(.bottom, theme.spacing.xxSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -1484,7 +1502,13 @@ struct JarvisShareBarRow: View {
     }
 }
 
-/// Passive inline tag pill (`.jv-po-tag`) for source names, "In Tasks", or "Snoozed to ...".
+/// The padding of every tag pill (#2436): room around the `tag` type so it never touches the capsule.
+enum JarvisTagMetrics {
+    static let horizontal: CGFloat = 9
+    static let vertical: CGFloat = 4
+}
+
+/// The one passive tag pill (`.jv-po-tag`): source names, labels, "In Tasks", "Snoozed to ...". Factory's tags use it.
 struct JarvisInlineTag: View {
     let title: String
     var isAccent = false
@@ -1493,12 +1517,12 @@ struct JarvisInlineTag: View {
     var body: some View {
         let palette = design.palette
         Text(title)
-            .font(JarvisFont.font(size: 11, weight: .medium))
+            .jarvisType(.tag)
             .foregroundStyle(isAccent ? palette.accentInk : palette.inkMuted)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(isAccent ? palette.accentSoft : palette.fillControl, in: Capsule())
             .lineLimit(1)
+            .padding(.horizontal, JarvisTagMetrics.horizontal)
+            .padding(.vertical, JarvisTagMetrics.vertical)
+            .background(isAccent ? palette.accentSoft : palette.fillControl, in: Capsule())
     }
 }
 

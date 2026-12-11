@@ -256,7 +256,8 @@ private struct JarvisCalendarHeader: View {
         VStack(alignment: .trailing, spacing: theme.spacing.small) {
             if !model.isSearching, model.editor == nil {
                 JarvisIconButton(
-                    title: "New event", systemImage: "plus", identifier: "calendar.add", isPrimary: true
+                    title: "New event", systemImage: "plus", identifier: "calendar.add", isPrimary: true,
+                    isFloating: true
                 ) { model.create(on: model.selectedDay) }
                 .padding(.trailing, theme.spacing.large)
             }

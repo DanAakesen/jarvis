@@ -144,6 +144,7 @@ struct JarvisChatScreen: View {
         .jarvisPageHeader {
             JarvisChatHeader(
                 title: JarvisDestination.chat.localizedTitle(language: appLanguage),
+                language: appLanguage,
                 needsYouCount: displayedNeedsYouCount
             ) {
                 presentedSheet = .activity(.activity)

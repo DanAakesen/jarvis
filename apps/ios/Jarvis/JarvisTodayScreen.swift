@@ -1,35 +1,18 @@
 import JarvisCore
 import SwiftUI
 
-/// The Home header (`ScreenPhoneApp`): the date as the title, how fresh the page is, and the one magnifier. Nothing
-/// else to press sits at the top, so the header draws only in the top slot and inline.
+/// The Home header (`ScreenPhoneApp`): the shared transparent page header with the date as the title, how fresh the
+/// page is, and the one magnifier. Nothing else to press sits at the top.
 struct JarvisHomeHeader: View {
     let title: String
     let freshnessText: String?
     let freshnessState: JarvisFreshnessState
-    @Environment(\.jarvisHeaderSlot) private var slot
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
+    var language: JarvisAppLanguage = .en
 
     var body: some View {
-        if slot != .bottom {
-            HStack(alignment: .center, spacing: theme.spacing.small) {
-                Text(title)
-                    .jarvisType(.title)
-                    .foregroundStyle(design.palette.ink)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("page.title")
-                if let freshnessText {
-                    JarvisFreshness(state: freshnessState, text: freshnessText)
-                        .accessibilityIdentifier("today.freshness")
-                }
-                JarvisHeaderSearchButton()
-            }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.vertical, theme.spacing.small)
-        }
+        JarvisPageHeader(title: title, language: language, info: freshnessText.map { text in
+            AnyView(JarvisFreshness(state: freshnessState, text: text).accessibilityIdentifier("today.freshness"))
+        }) { EmptyView() }
     }
 }
 
@@ -124,7 +107,8 @@ struct JarvisTodayScreen: View {
         }
         .scrollIndicators(.hidden)
         .jarvisPageHeader {
-            JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState)
+            JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState,
+                             language: language)
         }
         .environment(\.timeZone, calendar.timeZone)
         .accessibilityIdentifier("today.list")

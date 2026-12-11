@@ -2,7 +2,8 @@ import XCTest
 
 /// Taps the iPhone bottom navigation the way a finger does (#2395) and checks after every step that exactly one icon
 /// is active, that it is the icon of the page on screen (by its accessibility state and by what is drawn), and that
-/// More opens, its wheel scrolls under a finger, its gear opens Settings every time, and a held title still pins.
+/// More opens, its wheel scrolls under a finger, its Settings row opens Settings every time, and a held title still
+/// pins.
 /// #2395 was two faults: an AttributeGraph cycle at launch froze the shell (the page changed under a bar that kept
 /// Home active, and More never opened), and the wheel's lift gesture took every touch, so the wheel never scrolled.
 /// Synthetic fixture data only.
@@ -37,6 +38,35 @@ final class JarvisNavigationUITests: XCTestCase {
         openMore()
         holdInPlace()
         pinNotes()
+    }
+
+    /// Pictures only, for the design review (#2436): Home, Chat, the open wheel with its light, a Settings subpage with
+    /// its floating back button, Calendar's week and Factory. Nothing is asserted beyond reaching each page.
+    func testDesignPictures() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-week"])
+        picture("design-home")
+        tapIcon("chat")
+        _ = screen(.chat).waitForExistence(timeout: 5)
+        picture("design-chat")
+        tapIcon("more")
+        _ = moreSheet.waitForExistence(timeout: 5)
+        picture("design-wheel")
+        openSettings("design")
+        tapElement("settings.group.models")
+        tapElement("settings.row.deployments")
+        _ = element("settings.back").waitForExistence(timeout: 5)
+        picture("design-settings-back")
+        tapIcon("more")
+        _ = moreSheet.waitForExistence(timeout: 5)
+        tapElement("navigation.calendar")
+        _ = element("calendar.week").waitForExistence(timeout: 10)
+        picture("design-calendar-week")
+        tapIcon("more")
+        _ = moreSheet.waitForExistence(timeout: 5)
+        revealInWheel("navigation.softwareFactory")
+        tapElement("navigation.softwareFactory")
+        _ = waitUntil(timeout: 5) { !self.moreSheet.exists }
+        picture("design-factory")
     }
 
     /// Holds Notes until it lifts and lets go where it is: no page opens and More stays open.
@@ -90,17 +120,17 @@ final class JarvisNavigationUITests: XCTestCase {
         tapNavigation("today", opens: .today)
     }
 
-    /// Taps the gear in the open More menu where a finger would, and expects Settings with More closed.
+    /// Scrolls the open More wheel to its last row, Settings, taps it where a finger would, and expects Settings with
+    /// More closed.
     private func openSettings(_ attempt: String) {
-        let gear = element("navigation.settings")
-        guard gear.waitForExistence(timeout: 5) else {
-            attachTree("settings-\(attempt)-no-gear")
-            return XCTFail("[settings-\(attempt)] the Settings gear is not in the open More menu")
+        let row = element("navigation.settings")
+        revealInWheel("navigation.settings")
+        guard row.exists else {
+            attachTree("settings-\(attempt)-no-row")
+            return XCTFail("[settings-\(attempt)] the Settings row is not in the open More wheel")
         }
-        // The gear's accessibility frame is the whole header row; the gear itself is drawn at its trailing end (the
-        // last 44 pt, pushed 14 pt past the row), where a finger taps it.
-        let frame = gear.frame
-        point(frame.maxX + 14 - 22, frame.midY).tap()
+        let frame = row.frame
+        point(frame.minX + 60, frame.midY).tap()
         let opened = screen(.settings).waitForExistence(timeout: 5)
         if !opened { attachTree("settings-\(attempt)-not-opened") }
         XCTAssertTrue(opened, "[settings-\(attempt)] Settings did not open from More")
@@ -137,6 +167,18 @@ final class JarvisNavigationUITests: XCTestCase {
         record("more-scrolled", page: nil)
     }
 
+    /// Drags the open wheel up a row at a time, as a finger does, until the row is clear of the navigation. The wheel
+    /// is lazy and Settings is its last row, so it may not exist until the wheel has moved.
+    private func revealInWheel(_ identifier: String) {
+        let row = element(identifier)
+        let limit = (iconFrames["today"]?.minY ?? app.frame.maxY) - 32
+        let x = app.frame.minX + app.frame.width / 3
+        for _ in 0..<6 where !(row.exists && row.frame.midY < limit) {
+            point(x, limit - 120).press(forDuration: 0.05, thenDragTo: point(x, limit - 172),
+                                        withVelocity: XCUIGestureVelocity(300), thenHoldForDuration: 0.4)
+        }
+    }
+
     /// Holds Notes in the wheel until it lifts, drags it onto the navigation and expects it pinned there.
     private func pinNotes() {
         let row = element("navigation.notes")
@@ -160,6 +202,22 @@ final class JarvisNavigationUITests: XCTestCase {
         attachment.name = String(format: "%02d-", step) + "pin-notes"
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    /// A picture without checks.
+    private func picture(_ name: String) {
+        step += 1
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = String(format: "%02d-", step) + name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func tapElement(_ identifier: String) {
+        let target = element(identifier)
+        guard target.waitForExistence(timeout: 5) else { return attachTree("missing-\(identifier)") }
+        let frame = target.frame
+        point(frame.minX + min(60, frame.width / 2), frame.midY).tap()
     }
 
     // MARK: Checks

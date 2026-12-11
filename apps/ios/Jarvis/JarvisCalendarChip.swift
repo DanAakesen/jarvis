@@ -17,12 +17,12 @@ struct JarvisCalendarChipLabel: View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
         HStack(spacing: theme.spacing.xSmall) {
             if let systemImage { JarvisIcon(systemName: systemImage) }
-            Text(title).font(JarvisFont.font(size: 12, weight: .medium)).lineLimit(1)
+            Text(title).jarvisType(.tag).lineLimit(1)
             if let trailingImage { JarvisIcon(systemName: trailingImage) }
         }
         .foregroundStyle(isOn ? palette.ink : palette.inkMuted)
         .padding(.horizontal, theme.spacing.compact)
-        .frame(height: JarvisCalendarMetrics.chipHeight)
+        .frame(minHeight: JarvisCalendarMetrics.chipHeight)
         .background {
             shape.fill(isOn ? palette.accentSoft : Color.clear)
                 .overlay { shape.strokeBorder(isOn ? Color.clear : palette.line, lineWidth: 1) }
@@ -46,5 +46,84 @@ struct JarvisCalendarChip: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier(identifier)
+    }
+}
+
+/// What an event block is drawn for. Colour carries the calendar; the words carry the meaning.
+enum JarvisCalendarBlockTone {
+    /// An event in its calendar's colour.
+    case calendar(Color)
+    /// The new event being created.
+    case draft
+    /// An event on Home's day line.
+    case accent
+    /// A task on Home's day line.
+    case task
+}
+
+/// The one event block (#2436): Week events and all-day chips, the new-event block, Month's pills and the blocks on
+/// Home's day line. The text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the
+/// block; the title is the `micro` role (12 pt) and a short block still holds one readable line
+/// (`minimumEventHeight`). `height` nil hugs the text.
+struct JarvisCalendarEventBlock: View {
+    let title: String
+    var detail: String?
+    let tone: JarvisCalendarBlockTone
+    var height: CGFloat?
+    var titleLines = 1
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .jarvisType(.micro)
+                .foregroundStyle(ink)
+                .lineLimit(titleLines)
+            if let detail {
+                Text(detail)
+                    .font(JarvisFont.font(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(design.palette.inkMuted)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, JarvisCalendarMetrics.blockInset.horizontal)
+        .padding(.vertical, JarvisCalendarMetrics.blockInset.vertical)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(height: height, alignment: .topLeading)
+        .background(fill, in: shape)
+        .overlay(shape.strokeBorder(ring.color, lineWidth: ring.width))
+        .clipShape(shape)
+    }
+
+    private var ink: Color {
+        let palette = design.palette
+        switch tone {
+        case .calendar: return palette.ink
+        case .draft, .accent: return palette.accentInk
+        case .task: return palette.inkMuted
+        }
+    }
+
+    private var fill: Color {
+        let palette = design.palette
+        switch tone {
+        case .calendar(let colour): return colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix)
+        case .draft: return palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04)
+        case .accent: return palette.accentSoft
+        case .task: return palette.fillSelected
+        }
+    }
+
+    private var ring: (color: Color, width: CGFloat) {
+        let palette = design.palette
+        switch tone {
+        case .calendar(let colour): return (colour.opacity(JarvisCalendarMetrics.blockRing), JarvisCalendarMetrics.eventRing)
+        case .draft: return (palette.accent, JarvisCalendarMetrics.nowLineHeight)
+        case .accent: return (palette.accent.opacity(0.45), JarvisCalendarMetrics.eventRing)
+        case .task: return (palette.inkMuted, JarvisCalendarMetrics.eventRing)
+        }
     }
 }

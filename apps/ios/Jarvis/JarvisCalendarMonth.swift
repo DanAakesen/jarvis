@@ -89,14 +89,7 @@ struct JarvisCalendarMonth: View {
 
     private func pill(_ entry: JarvisTodayCalendarEntry, dimmed: Bool) -> some View {
         let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: entry), palette: palette)
-        return Text(entry.title)
-            .font(JarvisFont.font(size: 8.5, weight: .medium))
-            .foregroundStyle(palette.ink)
-            .lineLimit(1)
-            .padding(.horizontal, theme.spacing.xxSmall)
-            .frame(maxWidth: .infinity, minHeight: JarvisCalendarMetrics.monthPillHeight, alignment: .leading)
-            .background(colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.monthPillMix),
-                        in: RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous))
+        return JarvisCalendarEventBlock(title: entry.title, tone: .calendar(colour))
             .opacity(dimmed ? JarvisCalendarMetrics.pastOpacity : 1)
     }
 

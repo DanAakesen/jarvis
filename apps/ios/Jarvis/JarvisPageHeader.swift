@@ -316,12 +316,8 @@ struct JarvisSectionHeadline<Accessory: View>: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-            Text(title)
-                .jarvisType(.heading)
-                .foregroundStyle(design.palette.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+        HStack(alignment: .center, spacing: theme.spacing.small) {
+            JarvisSectionTitle(title: title)
             if let count {
                 JarvisCount(count)
             }

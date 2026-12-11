@@ -42,8 +42,6 @@ enum JarvisTaskMetrics {
     static let timePopoverWidth: CGFloat = 280
     /// The new-task chips start under the title: checkbox slot plus the gap.
     static let newChipsIndent = CGFloat(JarvisDesignTokens.Size.control + JarvisDesignTokens.Space.s2)
-    static let fabSize: CGFloat = 48
-    static let fabIcon: CGFloat = 18
     static let closeIcon: CGFloat = 12
     static let skeletonShort: CGFloat = 120
     static let skeletonLong: CGFloat = 200

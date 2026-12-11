@@ -180,7 +180,7 @@ struct JarvisSettingsArea: View {
                 if phase == .background { model.flush() }
             }
             .navigationDestination(for: JarvisSettingsPageID.self) { id in
-                page(id)
+                page(id).jarvisDockClearance()
             }
             .toolbar(.hidden, for: .navigationBar)
         }

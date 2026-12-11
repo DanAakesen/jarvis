@@ -4,12 +4,13 @@ import SwiftUI
 /// The Calendar's measures, from the cards ScreenPhoneCalendar, ScreenPhoneCalendarEdit and DayTimeline. Screens
 /// name them here instead of writing numbers in layout calls.
 enum JarvisCalendarMetrics {
-    /// Week: one hour is 34 pt; 07 to 21 show and the rest scrolls.
-    static let hourHeight: CGFloat = 34
+    /// Week: one hour is 40 pt, so a half-hour event holds a line of the 12 pt title; the day scrolls.
+    static let hourHeight: CGFloat = 40
     static let firstVisibleHour: CGFloat = 7
     static let gutterWidth: CGFloat = 30
-    static let allDayChipHeight: CGFloat = 16
-    static let allDayRowMinHeight: CGFloat = 22
+    static let allDayRowMinHeight: CGFloat = 24
+    /// Room above the first hour line of the week grid, so the label centred on it is never cut (#2436).
+    static let gridTopInset: CGFloat = 10
     static let weekHeaderCircle: CGFloat = 26
     static let eventRadius: CGFloat = 5
     static let eventRing: CGFloat = 1
@@ -17,7 +18,10 @@ enum JarvisCalendarMetrics {
     static let nowLineHeight: CGFloat = 1.5
     static let nowDot: CGFloat = 7
     static let handleSize: CGFloat = 9
-    static let minimumEventHeight: CGFloat = 14
+    /// The least height of an event block: one line of the title inside `blockInset`.
+    static let minimumEventHeight: CGFloat = 21
+    /// The text inset of every event block, on all sides (#2436).
+    static let blockInset: (horizontal: CGFloat, vertical: CGFloat) = (5, 3)
     /// The editor box is scrolled to start at least this share of the visible height below the top, so a long event
     /// above it never leaves the box too little room.
     static let editorLeadShare: CGFloat = 0.3
@@ -43,14 +47,8 @@ enum JarvisCalendarMetrics {
     /// Month.
     static let monthCellHeight: CGFloat = 66
     static let monthDayCircle: CGFloat = 22
-    static let monthPillHeight: CGFloat = 11
-    static let monthPillMix: Double = 0.32
     static let monthCellRadius: CGFloat = 8
     static let monthPills = 2
-
-    /// The round add button above the floating bar.
-    static let addButton: CGFloat = 48
-    static let addButtonIcon: CGFloat = 20
 
     /// The inline editor.
     static let weekdayCircle: CGFloat = 30

@@ -78,14 +78,14 @@ struct JarvisHomeDayTimeline: View {
                 .filter { $0.item.lane == frame.item.lane && $0.left > frame.left }
                 .map(\.left).min() ?? width
             let room = nextLeft - frame.left - JarvisHomeMetrics.dayBlockGap
-            let needed = Self.textWidth(frame.item.block.title) + theme.spacing.xSmall * 2
+            let needed = Self.textWidth(frame.item.block.title) + JarvisCalendarMetrics.blockInset.horizontal * 2
             return PlacedFrame(item: frame.item, left: frame.left, width: frame.width, showsLabel: needed <= room)
         }
     }
 
     private static func textWidth(_ text: String) -> CGFloat {
-        let font = UIFont(name: JarvisFont.name(.medium), size: JarvisHomeMetrics.dayLabelSize)
-            ?? UIFont.systemFont(ofSize: JarvisHomeMetrics.dayLabelSize, weight: .medium)
+        let font = UIFont(name: JarvisFont.name(.medium), size: CGFloat(JarvisDesignTokens.typeStyle(.micro).size))
+            ?? UIFont.systemFont(ofSize: CGFloat(JarvisDesignTokens.typeStyle(.micro).size), weight: .medium)
         return ceil((text as NSString).size(withAttributes: [.font: font]).width * JarvisHomeMetrics.dayLabelSafety)
     }
 
@@ -157,21 +157,10 @@ struct JarvisHomeDayTimeline: View {
     }
 
     private func blockView(_ block: JarvisHomeDayBlock, width: CGFloat, showsLabel: Bool) -> some View {
-        let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous)
         let isPast = block.end <= now
-        return ZStack(alignment: .leading) {
-            shape.fill(block.isTask ? palette.fillSelected : palette.accentSoft)
-            shape.strokeBorder(block.isTask ? palette.inkMuted : palette.accent.opacity(0.45), lineWidth: JarvisControlMetrics.hairline)
-            if showsLabel {
-                Text(block.title)
-                    .font(JarvisFont.font(size: JarvisHomeMetrics.dayLabelSize, weight: .medium))
-                    .foregroundStyle(block.isTask ? palette.inkMuted : palette.accentInk)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, theme.spacing.xSmall)
-            }
-        }
+        // The shared event block; a block too narrow for its title shows none (the title is in its label).
+        return JarvisCalendarEventBlock(title: showsLabel ? block.title : "", tone: block.isTask ? .task : .accent,
+                                        height: JarvisHomeMetrics.dayLaneHeight)
         .frame(width: width, height: JarvisHomeMetrics.dayLaneHeight, alignment: .leading)
         .opacity(isPast ? 0.5 : 1)
         .contentShape(Rectangle())

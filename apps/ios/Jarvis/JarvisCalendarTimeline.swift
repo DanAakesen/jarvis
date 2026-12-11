@@ -2,8 +2,9 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-/// Week: a gutter of hours and seven day columns on the 34 pt hour scale of the DayTimeline card. Hold an empty slot
-/// to create, hold an event and drag to move it, tap an event to edit it in a box at the event.
+/// Week: a gutter of hours and seven day columns on the `JarvisCalendarMetrics.hourHeight` scale. Hold an empty slot
+/// to create, hold an event and drag to move it, tap an event to edit it in a box at the event. The all-day row uses
+/// the same gutter: its label sits where the hour labels sit, and its events span the day columns they cover.
 struct JarvisCalendarWeek: View {
     let model: JarvisCalendarModel
 
@@ -13,6 +14,8 @@ struct JarvisCalendarWeek: View {
     @State private var shift = CGSize.zero
     @State private var hold: Hold?
     @State private var placed = false
+    @ScaledMetric(relativeTo: .caption) private var allDayLane = JarvisCalendarMetrics.minimumEventHeight
+    @ScaledMetric(relativeTo: .caption) private var gridTop = JarvisCalendarMetrics.gridTopInset
 
     private struct Hold: Equatable {
         let day: Date
@@ -24,6 +27,14 @@ struct JarvisCalendarWeek: View {
         let start, end: CGFloat
         let lane: Int
         var lanes: Int
+        var id: String { entry.id }
+    }
+
+    /// An all-day event across the week: the first and last day column it covers and its lane in the row.
+    private struct AllDaySpan: Identifiable {
+        let entry: JarvisTodayCalendarEntry
+        let first, last: Int
+        var lane = 0
         var id: String { entry.id }
     }
 
@@ -107,36 +118,62 @@ struct JarvisCalendarWeek: View {
         )
     }
 
-    private var allDayRow: some View {
-        HStack(alignment: .top, spacing: 0) {
-            Text("all day")
-                .font(JarvisFont.font(size: 9))
-                .foregroundStyle(palette.inkFaint)
-                .frame(width: gutter, alignment: .center)
-            ForEach(days, id: \.self) { day in
-                VStack(spacing: theme.spacing.xxSmall) {
-                    ForEach(model.entries(on: day).filter(\.isAllDay)) { entry in
-                        let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: entry), palette: palette)
-                        Button { model.open(entry) } label: {
-                            Text(entry.title)
-                                .font(JarvisFont.font(size: 9, weight: .medium))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, minHeight: JarvisCalendarMetrics.allDayChipHeight)
-                                .background(colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix),
-                                            in: RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(entry.title), all day")
-                        .accessibilityIdentifier("calendar.week.event.\(entry.id)")
-                    }
+    /// Every all-day event of the week once, spanning the columns it covers, packed into as few lanes as fit.
+    private var allDaySpans: [AllDaySpan] {
+        var spans: [AllDaySpan] = []
+        for (index, day) in days.enumerated() {
+            for entry in model.entries(on: day) where entry.isAllDay {
+                if let found = spans.firstIndex(where: { $0.entry.id == entry.id }) {
+                    spans[found] = AllDaySpan(entry: entry, first: spans[found].first, last: index)
+                } else {
+                    spans.append(AllDaySpan(entry: entry, first: index, last: index))
                 }
-                .padding(.horizontal, JarvisCalendarMetrics.eventInset)
-                .frame(maxWidth: .infinity, alignment: .top)
             }
         }
-        .frame(minHeight: JarvisCalendarMetrics.allDayRowMinHeight, alignment: .top)
-        .padding(.bottom, theme.spacing.xxSmall)
+        spans.sort { ($0.first, $1.last - $1.first) < ($1.first, $0.last - $0.first) }
+        var laneEnds: [Int] = []
+        for index in spans.indices {
+            let lane = laneEnds.firstIndex { $0 < spans[index].first } ?? laneEnds.count
+            if lane == laneEnds.count { laneEnds.append(spans[index].last) } else { laneEnds[lane] = spans[index].last }
+            spans[index].lane = lane
+        }
+        return spans
+    }
+
+    private var allDayRow: some View {
+        let spans = allDaySpans
+        let lanes = CGFloat((spans.map(\.lane).max() ?? -1) + 1)
+        let gap = theme.spacing.xxSmall
+        let height = max(JarvisCalendarMetrics.allDayRowMinHeight, lanes * allDayLane + max(0, lanes - 1) * gap)
+        return HStack(alignment: .top, spacing: theme.spacing.xxSmall) {
+            Text("all day")
+                .font(JarvisFont.font(size: 9.5))
+                .foregroundStyle(palette.inkFaint)
+                .multilineTextAlignment(.trailing)
+                .lineLimit(2)
+                .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
+            GeometryReader { proxy in
+                let column = max(1, proxy.size.width / 7)
+                ZStack(alignment: .topLeading) {
+                    ForEach(spans) { span in
+                        let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: span.entry), palette: palette)
+                        Button { model.open(span.entry) } label: {
+                            JarvisCalendarEventBlock(title: span.entry.title, tone: .calendar(colour), height: allDayLane)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(width: max(1, CGFloat(span.last - span.first + 1) * column - JarvisCalendarMetrics.eventInset * 2))
+                        .offset(x: CGFloat(span.first) * column + JarvisCalendarMetrics.eventInset,
+                                y: CGFloat(span.lane) * (allDayLane + gap))
+                        .accessibilityLabel("\(span.entry.title), all day")
+                        .accessibilityIdentifier("calendar.week.event.\(span.entry.id)")
+                    }
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+            }
+            // The label's width and the spacing add up to the gutter, so the columns line up with the grid's.
+            .frame(height: height)
+        }
+        .padding(.vertical, theme.spacing.xSmall)
     }
 
     // MARK: Grid
@@ -144,6 +181,23 @@ struct JarvisCalendarWeek: View {
     private func grid(width: CGFloat, viewport: CGFloat) -> some View {
         let column = max(1, (width - gutter) / 7)
         return ZStack(alignment: .topLeading) {
+            // The scroll targets start a `gridTop` above their hour line, so the label centred on the first visible
+            // line is never cut by the top of the scroll area.
+            VStack(spacing: 0) {
+                ForEach(0..<24, id: \.self) { index in
+                    Color.clear.frame(height: hour).id(hourId(index))
+                }
+            }
+            .accessibilityHidden(true)
+            hours(column: column, width: width, viewport: viewport)
+                .padding(.top, gridTop)
+        }
+        .frame(width: width, height: gridTop + gridHeight + (model.editor == nil ? 0 : viewport), alignment: .topLeading)
+    }
+
+    /// The hour lines sit exactly on the hour (where events start) with their labels centred on them in the gutter.
+    private func hours(column: CGFloat, width: CGFloat, viewport: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 ForEach(0..<24, id: \.self) { index in
                     HStack(spacing: theme.spacing.xxSmall) {
@@ -154,8 +208,8 @@ struct JarvisCalendarWeek: View {
                             .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
                         Rectangle().fill(palette.grid).frame(height: JarvisCalendarMetrics.eventRing)
                     }
+                    .alignmentGuide(.top) { $0[VerticalAlignment.center] }
                     .frame(height: hour, alignment: .top)
-                    .id(hourId(index))
                 }
             }
             columnRules(column: column)
@@ -264,24 +318,14 @@ struct JarvisCalendarWeek: View {
                     .frame(width: max(1, width - JarvisCalendarMetrics.eventInset), height: height)
                     .offset(x: -shift.width, y: -shift.height)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                Text(entry.title)
-                    .font(JarvisFont.font(size: 9.5, weight: .medium))
-                    .lineLimit(slot.lanes > 1 ? 1 : (height > hour ? 3 : 1))
-                if height > hour * 0.9, slot.lanes == 1 {
-                    Text(format.time(entry.start))
-                        .font(JarvisFont.font(size: 9))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.inkMuted)
-                }
-            }
-            .foregroundStyle(palette.ink)
-            .padding(.horizontal, theme.spacing.xxSmall)
-            .padding(.top, JarvisCalendarMetrics.eventInset)
+            JarvisCalendarEventBlock(
+                title: entry.title,
+                detail: height > hour * 0.9 && slot.lanes == 1 ? format.time(entry.start) : nil,
+                tone: .calendar(colour),
+                height: height,
+                titleLines: slot.lanes > 1 ? 1 : (height > hour * 1.4 ? 3 : (height > hour ? 2 : 1))
+            )
             .frame(width: max(1, width - JarvisCalendarMetrics.eventInset), height: height, alignment: .topLeading)
-            .background(colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix), in: shape)
-            .overlay(shape.strokeBorder(colour.opacity(JarvisCalendarMetrics.blockRing), lineWidth: JarvisCalendarMetrics.eventRing))
-            .clipShape(shape)
             .opacity(isPast && !isActive ? JarvisCalendarMetrics.pastOpacity : 1)
             .contentShape(shape)
             .onTapGesture { model.open(entry) }
@@ -383,17 +427,9 @@ struct JarvisCalendarWeek: View {
     }
 
     private func draftBlock(index: Int, minutes: Int, length: Int, column: CGFloat, label: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
-        return Text(label)
-            .font(JarvisFont.font(size: 9.5, weight: .medium))
-            .foregroundStyle(palette.accentInk)
-            .lineLimit(1)
-            .padding(.horizontal, theme.spacing.xxSmall)
-            .frame(width: max(1, column - JarvisCalendarMetrics.eventInset),
-                   height: max(JarvisCalendarMetrics.minimumEventHeight, CGFloat(length) / 60 * hour),
-                   alignment: .topLeading)
-            .background(palette.accent.opacity(JarvisCalendarMetrics.blockMix + 0.04), in: shape)
-            .overlay(shape.strokeBorder(palette.accent, lineWidth: JarvisCalendarMetrics.nowLineHeight))
+        let height = max(JarvisCalendarMetrics.minimumEventHeight, CGFloat(length) / 60 * hour)
+        return JarvisCalendarEventBlock(title: label, tone: .draft, height: height)
+            .frame(width: max(1, column - JarvisCalendarMetrics.eventInset), height: height, alignment: .topLeading)
             .offset(x: gutter + CGFloat(index) * column, y: CGFloat(minutes) / 60 * hour)
             .zIndex(3)
             .allowsHitTesting(false)
@@ -425,7 +461,7 @@ struct JarvisCalendarWeek: View {
         let top = endY + theme.spacing.xxSmall
         let wanted = max(startY - hour, top - viewport * JarvisCalendarMetrics.editorLeadShare)
         let scrollHour = min(23, max(0, Int((wanted / hour).rounded(.down))))
-        let room = viewport - (top - CGFloat(scrollHour) * hour) - theme.spacing.small
+        let room = viewport - (gridTop + top - CGFloat(scrollHour) * hour) - theme.spacing.small
         return (top, scrollHour, max(JarvisCalendarMetrics.editorMinimumFields, room))
     }
 }

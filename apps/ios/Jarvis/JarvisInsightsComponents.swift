@@ -63,33 +63,6 @@ struct JarvisInsightsDisclosure<Content: View>: View {
     }
 }
 
-/// The page header: title on the left, page actions, then the sidebar button on the right as on every page.
-struct JarvisInsightsHeader<Actions: View>: View {
-    let title: String
-    let language: JarvisAppLanguage
-    let actions: Actions
-
-    init(title: String, language: JarvisAppLanguage, @ViewBuilder actions: () -> Actions) {
-        self.title = title
-        self.language = language
-        self.actions = actions()
-    }
-
-    var body: some View {
-        JarvisThemeHStack(spacing: .medium) {
-            Text(title)
-                .font(.title2.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            actions
-            JarvisSidebarMenuButton(language: language)
-        }
-        .padding(.horizontal)
-    }
-}
-
 /// Loading, error, offline, sign-in, unavailable and empty, each as one icon, one line and an optional retry.
 struct JarvisInsightsStateView: View {
     enum Kind {
