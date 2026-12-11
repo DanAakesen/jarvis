@@ -16,6 +16,8 @@ export interface GoogleChangeSnapshot {
   thread?: string;
   /** Calendar: hash of the description, meeting links and the other attendees' responses. A change here is a real update. */
   fingerprint?: string;
+  /** Calendar: last observed responseStatus of the owner's work mirror address (`needsAction`, `accepted`, `tentative`, `declined`). */
+  mirrorResponse?: string;
 }
 
 export interface GoogleChangeStore {

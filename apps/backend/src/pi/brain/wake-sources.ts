@@ -1,4 +1,5 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { InboxIndex } from '../../inbox/item-index.js';
 import type { PiProactiveEvidence } from '../store.js';
@@ -13,7 +14,7 @@ const taskFollowUpGuidance = 'For an owner commitment related to current changes
 
 /** With `google`, every wake also carries the calendar of the next whole days and the mail that mentions them (coming-up.ts). */
 export async function readWakeSources(sources: readonly ProactiveSource[], context: SourceContext, vault?: Vault,
-  recordPriority?: (evidence: PiProactiveEvidence) => void, google?: GoogleApiClient): Promise<string[]> {
+  recordPriority?: (evidence: PiProactiveEvidence) => void, google?: GoogleApiClient, settingsStore?: SettingsStore): Promise<string[]> {
   if (!context.admittedWake || context.settings.paused) return [];
   const allowed = context.settings.sources;
   const sections = await Promise.all([
@@ -34,7 +35,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
     })(),
     // The whole-days calendar replaces the calendar sample; the mail section and the comparison follow it.
     google && (allowed.calendar || allowed.mail)
-      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }).then(parts => parts.join('\n'))
+      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }, settingsStore).then(parts => parts.join('\n'))
       : '',
     ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'location', 'notes', 'todos'].includes(s.id) &&
       !(google && s.id === 'calendar')).map(async source => {

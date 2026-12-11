@@ -6,7 +6,10 @@ import { createGoogleApiClient, GoogleApiError } from '../../google/api-client.j
 import { createGoogleTokenProvider } from '../../google/oauth.js';
 import { createGoogleChanges } from './google-changes.js';
 import { groupKey } from './priority/signals.js';
-import type { ProactiveEventInput } from './types.js';
+import { isOwnerEvent, type ProactiveEventInput } from './types.js';
+import type { SettingsStore } from '../../core/settings.js';
+import { WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
+import { actionRule } from '../../pi/brain/wake.js';
 
 function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
   const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
@@ -266,5 +269,96 @@ describe('Google proactive synchronization', () => {
     expect(await call('mail_search', { threadId: 't', bodyOffset: 2500 })).toMatchObject({ nextOffset: 1, messages: [{ body: 'first message conclusion', nextBodyOffset: null }] });
     expect(await call('mail_search', { threadId: 't', offset: 1, maxResults: 1 })).toMatchObject({ nextOffset: null, messages: [{ id: 'b', body: 'actual second message' }] });
     expect(requested).toContain('/users/me/messages/b');
+  });
+
+  it('mirrors eligible upcoming events on calendar sync, stays silent on add/accept/tentative, and wakes once on work decline', async () => {
+    const mirrorEmail = 'work@example.com';
+    const settingsStore: SettingsStore = {
+      read: async () => ({
+        [WORK_MIRROR_EMAIL_KEY]: JSON.stringify(mirrorEmail),
+        [WORK_MIRROR_PRIVATE_KEY]: 'true',
+      }),
+      write: async () => {},
+    };
+    const patches: { path: string; body: unknown }[] = [];
+    const baseEvent = {
+      id: 'dentist', summary: 'Dentist', organizer: { self: true },
+      start: { dateTime: '2026-12-08T09:00:00Z' }, end: { dateTime: '2026-12-08T10:00:00Z' },
+    };
+    const freeEvent = {
+      id: 'free-note', summary: 'Free', organizer: { self: true }, transparency: 'transparent',
+      start: { dateTime: '2026-12-08T11:00:00Z' }, end: { dateTime: '2026-12-08T12:00:00Z' },
+    };
+    const syncResponses: Record<string, unknown>[] = [
+      { nextSyncToken: 't0', items: [] },
+      { nextSyncToken: 't1', items: [{ ...baseEvent, etag: 'v1' }, { ...freeEvent, etag: 'f1' }] },
+      // Echo after sync added mirror (needsAction): silent, no second PATCH.
+      { nextSyncToken: 't2', items: [{ ...baseEvent, etag: 'v2', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'needsAction' }] }] },
+      // Work calendar accepts, then tentative: both completely silent (zero events enqueued).
+      { nextSyncToken: 't3', items: [{ ...baseEvent, etag: 'v3', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }] }] },
+      { nextSyncToken: 't4', items: [{ ...baseEvent, etag: 'v4', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'tentative' }] }] },
+      // Work calendar declines: one owner-class event.work_declined, no work email in summary or detail.
+      { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'declined' }] }] },
+      // Repeated sync while still declined: does not re-emit event.work_declined.
+      { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [{ email: mirrorEmail, responseStatus: 'declined' }] }] },
+    ];
+    let step = 0;
+    const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
+    const items = new Map<string, Map<string, GoogleChangeSnapshot>>();
+    const store: GoogleChangeStore = {
+      async read(key) { return positions.get(key) ?? { revision: 0, position: { baseline: true } }; },
+      async items(key, ids) { return new Map([...items.get(key) ?? []].filter(([id]) => ids.includes(id))); },
+      async commit(key, revision, position, changes, reset) {
+        if ((positions.get(key)?.revision ?? 0) !== revision) return false;
+        const state = reset ? new Map<string, GoogleChangeSnapshot>() : items.get(key) ?? new Map<string, GoogleChangeSnapshot>();
+        for (const [id, snapshot] of changes) { if (snapshot) state.set(id, snapshot); else state.delete(id); }
+        items.set(key, state);
+        positions.set(key, { revision: revision + 1, position });
+        return true;
+      },
+    };
+    const events: ProactiveEventInput[] = [];
+    const google = {
+      async openReadSession() {
+        return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async () => syncResponses[step++]! };
+      },
+      request: async (_api: string, path: string, init?: { method?: string; body?: unknown }) => {
+        if (init?.method === 'PATCH') patches.push({ path, body: init.body });
+        return {};
+      },
+    };
+    const poll = createGoogleChanges({
+      google, store, sink: { enqueue: async (e) => { events.push(e); } },
+      now: () => new Date('2026-12-07T12:00Z'), warn: vi.fn(), settingsStore, timeZone: 'Europe/Copenhagen',
+    });
+
+    await poll('calendar', 'initial', new AbortController().signal); // baseline
+    await poll('calendar', 'initial', new AbortController().signal); // new events -> mirrors dentist only
+    expect(patches).toEqual([{
+      path: '/calendars/primary/events/dentist?sendUpdates=all',
+      body: { attendees: [{ email: mirrorEmail }], visibility: 'private' },
+    }]);
+    events.length = 0;
+
+    // Mirror add echo, accept, tentative: zero queue entries, zero extra patches.
+    await poll('calendar', 'initial', new AbortController().signal);
+    await poll('calendar', 'initial', new AbortController().signal);
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(events).toHaveLength(0);
+    expect(patches).toHaveLength(1);
+
+    // Work calendar decline -> one owner-class event.work_declined without leaking work email.
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ source: 'calendar', kind: 'event.work_declined' });
+    expect(isOwnerEvent({ source: events[0]!.source, kind: events[0]!.kind })).toBe(true);
+    expect(JSON.stringify(events[0])).not.toContain(mirrorEmail);
+    expect(actionRule).toContain('Work calendar declined');
+    expect(actionRule).toContain('never move it yourself');
+
+    // Repeated sync while still declined does not emit another work_declined event.
+    events.length = 0;
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(events.filter((e) => e.kind === 'event.work_declined')).toHaveLength(0);
   });
 });

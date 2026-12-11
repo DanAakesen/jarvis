@@ -47,6 +47,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   googleApiClient?: GoogleApiClient;
   vaultClient?: GitHubVaultClient;
   settingsStore?: SettingsStore;
+  timeZone?: string;
   xSource?: import('./types.js').ProactiveSource;
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
   modelCatalogue?: ModelCatalogueReader;
@@ -128,6 +129,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     enabled: options.eventsEnabled === true,
     settingsStore: options.settingsStore,
     googleApiClient: options.googleApiClient,
+    ...(options.timeZone ? { timeZone: options.timeZone } : {}),
     brain: brain && ((queue) => brain(queue, afterScheduledWake)),
     ownerObjectId: options.ownerObjectId,
     pool: options.pool,

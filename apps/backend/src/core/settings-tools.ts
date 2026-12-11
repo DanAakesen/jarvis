@@ -11,7 +11,7 @@ import { readDeviceLocation } from '../proactive/sources/location.js';
 const getSettingsSchema = {
   type: 'object',
   properties: {
-    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'research', 'memory', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
+    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'research', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
   },
   additionalProperties: false,
 } as const;
@@ -49,6 +49,11 @@ export async function applySettingsPatch(
       request.jarvisPi !== 'turn') {
     throw new ToolRefusal('Personal Memory preferences can be changed in Settings or by the owner in Chat or Voice.');
   }
+  if (isObject(value) && isObject(value.calendar) &&
+      (Object.hasOwn(value.calendar, 'workMirrorEmail') || Object.hasOwn(value.calendar, 'workMirrorPrivate')) &&
+      request.jarvisPi !== 'turn') {
+    throw new ToolRefusal('Work calendar mirror settings can be changed in Settings or by the owner in Chat or Voice.');
+  }
   if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
     throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
   }
@@ -70,9 +75,12 @@ export async function applySettingsPatch(
     if (!acceptedPatch) throw new ToolRefusal(settingsPatchRefusal(value, catalogue, latest));
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
+    const workMirrorSet = acceptedPatch.calendar?.workMirrorEmail !== undefined &&
+      acceptedPatch.calendar.workMirrorEmail !== '';
     await store.write(acceptedPatch);
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
+    if (workMirrorSet) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
     return readSettings(store, catalogue);
   };
 
@@ -113,6 +121,7 @@ export const getSettingsTool: JarvisTool = {
       voice: [],
       research: ['researchDepths', 'researchSettings'],
       memory: ['memorySettings'],
+      calendar: [],
       timeouts: ['timeoutSettings'],
       appearance: ['themes', 'backgrounds', 'themeMotions', 'themeDensities'],
       personality: ['personalityResponseStyles'],

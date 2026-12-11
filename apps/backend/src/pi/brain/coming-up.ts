@@ -1,5 +1,7 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
+import { readWorkMirrorEmail } from '../../google/calendar-mirror.js';
 import { gmailHeaders, travelLegIds } from '../../google/tools.js';
 import { readCalendarEvents, type CalendarEvent } from '../../proactive/sources/calendar-reader.js';
 import { decodeHeaderWords, senderName } from '../../proactive/sources/mail.js';
@@ -230,12 +232,25 @@ async function travelMarks(google: GoogleApiClient, events: readonly CalendarEve
   return { legs, blocks, laterUnread };
 }
 
-async function readComingUpCalendar(google: GoogleApiClient, now: Date, dates: readonly string[], signal: AbortSignal) {
+async function readComingUpCalendar(
+  google: GoogleApiClient,
+  now: Date,
+  dates: readonly string[],
+  signal: AbortSignal,
+  settingsStore?: SettingsStore,
+) {
   const days = dates.join(', ');
   try {
+    const mirrorEmail = await readWorkMirrorEmail(settingsStore);
     const until = copenhagenDateStart(shiftDate(dates.at(-1)!, 1));
     // Free events count: Google marks an all-day event, such as a stay, as free by default.
-    const events = await readCalendarEvents(google, { from: copenhagenDateStart(dates[0]!), to: until, signal, includeFree: true });
+    const events = await readCalendarEvents(google, {
+      from: copenhagenDateStart(dates[0]!),
+      to: until,
+      signal,
+      includeFree: true,
+      ...(mirrorEmail ? { mirrorEmail } : {}),
+    });
     const observedAt = now.toISOString();
     const { legs, blocks, laterUnread } = await travelMarks(google, events, until, signal);
     const rows = events.map((event) => ({ event, fact: calendarFact(event, 'Calendar', observedAt) }))
@@ -264,10 +279,10 @@ async function readComingUpCalendar(google: GoogleApiClient, now: Date, dates: r
  * the calendar the wake is told that the comparison could not be made.
  */
 export async function readComingUp(google: GoogleApiClient, now: Date, signal: AbortSignal,
-  sources: { readonly calendar: boolean; readonly mail: boolean }): Promise<string[]> {
+  sources: { readonly calendar: boolean; readonly mail: boolean }, settingsStore?: SettingsStore): Promise<string[]> {
   const dates = comingUpDates(now);
   const [calendar, mail] = await Promise.all([
-    sources.calendar ? readComingUpCalendar(google, now, dates, signal) : undefined,
+    sources.calendar ? readComingUpCalendar(google, now, dates, signal, settingsStore) : undefined,
     sources.mail ? readComingUpMail(google, dates, signal) : undefined,
   ]);
   const compare = mail?.state !== 'rows' ? []

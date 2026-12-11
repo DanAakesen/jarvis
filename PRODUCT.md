@@ -62,7 +62,7 @@ List Tasks by their current state, not by stale chat text. Dan can create, find,
 
 ### Calendar
 
-Browse and edit the owner's Google calendars used by Home, Chat and Voice, in Agenda, Week and Month views. Create, edit, move and delete events inline, with repeat settings, a reminder, the calendar, a place and notes. A repeating event offers **This event**, **This and later** and **Entire series**. Search finds events across the calendars. Switch calendars on or off and pick where new events go; read-only calendars and events say so. Before Google consent only the main calendar is connected and the app says so; iCloud calendars are not connected yet. Schedule combines appointments with tasks and keeps their actions distinct.
+Browse and edit the owner's Google calendars used by Home, Chat and Voice, in Agenda, Week and Month views. Create, edit, move and delete events inline, with repeat settings, a reminder, the calendar, a place and notes. A repeating event offers **This event**, **This and later** and **Entire series**. Search finds events across the calendars. Switch calendars on or off and pick where new events go; read-only calendars and events say so. Before Google consent only the main calendar is connected and the app says so; iCloud calendars are not connected yet. Schedule combines appointments with tasks and keeps their actions distinct. When the owner sets a work calendar mirror address in Settings (`calendar.workMirrorEmail`), Jarvis invites that address to eligible upcoming personal busy events (marked private by default via `calendar.workMirrorPrivate`) and notifies the owner if work declines one, offering to move it without moving it automatically.
 
 ### Appearance
 

@@ -141,6 +141,7 @@ export interface BuildAppOptions {
   readonly usageStore?: UsageStore;
   readonly backgroundJobStore?: BackgroundJobStore;
   readonly onEmbeddingModelChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
+  readonly onCalendarWorkMirrorChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
   readonly nowFeedStore?: NowFeedStore;
   readonly nowEventHub?: NowFeedEventHub;
   readonly jarvisActivityHub?: JarvisActivityHub;
@@ -233,6 +234,7 @@ declare module 'fastify' {
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
+    onCalendarWorkMirrorChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     systemStatusReader: SystemStatusReader;
     vaultMirrorStatusReader: import('./vault-mirror-status.js').VaultMirrorStatusReader | null;
     systemHealthDiagnostics: SystemHealthDiagnostics;
@@ -398,6 +400,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   const backgroundJobs = new BackgroundJobRegistry(app.jarvisActivityHub, Date.now, options.backgroundJobStore);
   app.decorate('backgroundJobs', backgroundJobs);
   app.decorate('onEmbeddingModelChanged', options.onEmbeddingModelChanged ?? null);
+  app.decorate('onCalendarWorkMirrorChanged', options.onCalendarWorkMirrorChanged ?? null);
   app.addHook('onReady', async () => { await backgroundJobs.initialize(); });
   const refreshFactoryActivity = registerActivityKitRoutes(app, options.activityKit);
   registerApprovalNotificationRoutes(app, options.approvalNotifications);

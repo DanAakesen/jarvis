@@ -55,7 +55,7 @@ interface OwnerEventRule {
  */
 export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
   { source: 'mail', kinds: ['message.new'] },
-  { source: 'calendar', kinds: ['event.created', 'event.moved', 'event.cancelled', 'event.updated', 'event.new_or_changed', 'calendar.clash'] },
+  { source: 'calendar', kinds: ['event.created', 'event.moved', 'event.cancelled', 'event.updated', 'event.new_or_changed', 'event.work_declined', 'calendar.clash'] },
   // A non-baseline notes event is an edit Dan made. Jarvis-made and first-poll changes are stored as baseline.
   { source: 'notes', kindPrefix: 'vault.' },
   { source: 'followup' },

@@ -6,13 +6,14 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceSurfaceKeys as mobileSurfaceKeys, calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
+import { validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
 } from './model-catalog.js';
@@ -57,6 +58,7 @@ export interface Settings {
   research: ResearchSettings;
   timeouts: TimeoutSettings;
   memory: MemorySettings;
+  calendar: CalendarSettings;
   location: HomeLocationSettings;
   codex: {
     model: string;
@@ -106,6 +108,8 @@ export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'openin
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  readInternal?(key: string): Promise<string | undefined>;
+  writeInternal?(key: string, value: string): Promise<void>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -157,6 +161,7 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
     captureHealthAndFinance: false,
   },
+  calendar: { workMirrorEmail: '', workMirrorPrivate: true },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
   copilot: { model: defaultRoleModels.copilot },
@@ -238,6 +243,10 @@ const settingKeys = {
     graphTextSimilarityThreshold: 'memory.graph_text_similarity_threshold',
     automaticCapture: 'memory.automatic_capture',
     captureHealthAndFinance: 'memory.capture_health_and_finance',
+  },
+  calendar: {
+    workMirrorEmail: WORK_MIRROR_EMAIL_KEY,
+    workMirrorPrivate: WORK_MIRROR_PRIVATE_KEY,
   },
   location: {
     city: 'location.home_city',
@@ -360,6 +369,10 @@ function validSetting(
         value <= memorySettingsBounds.searchTopK.maximum;
     }
     if (key === 'automaticCapture' || key === 'captureHealthAndFinance') return typeof value === 'boolean';
+  }
+  if (area === 'calendar') {
+    if (key === 'workMirrorEmail') return validWorkMirrorEmail(value);
+    if (key === 'workMirrorPrivate') return typeof value === 'boolean';
   }
   if (area === 'location') {
     if (key === 'city') {
@@ -526,6 +539,7 @@ const settingsPatchSchema = {
           properties: timeoutSettingsSchema.properties,
         },
         memory: memorySettingsSchema,
+        calendar: calendarSettingsSchema,
         location: homeLocationSettingsSchema,
         codex: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1286,6 +1300,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
+    const workMirrorSet = patch.calendar?.workMirrorEmail !== undefined && patch.calendar.workMirrorEmail !== '';
     try {
       await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined);
     } catch (error) {
@@ -1294,6 +1309,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     }
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
+    if (workMirrorSet) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];
     return {
       settings: await readSettings(app.settingsStore, catalogue),

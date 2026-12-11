@@ -320,6 +320,16 @@ export const memorySettingsSchema: Readonly<{
   additionalProperties: false;
   properties: Readonly<Record<keyof MemorySettings, Readonly<Record<string, unknown>>>>;
 }>;
+export interface CalendarSettings {
+  workMirrorEmail: string;
+  workMirrorPrivate: boolean;
+}
+export const calendarSettingsSchema: Readonly<{
+  type: 'object';
+  minProperties: 1;
+  additionalProperties: false;
+  properties: Readonly<Record<keyof CalendarSettings, Readonly<Record<string, unknown>>>>;
+}>;
 export interface HomeLocationSettings {
   city: string;
   latitude: number | null;

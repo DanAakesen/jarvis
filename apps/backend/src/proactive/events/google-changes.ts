@@ -1,7 +1,19 @@
 import { createHash } from 'node:crypto';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleChangePosition, GoogleChangeSnapshot, GoogleChangeStore } from '../../database/google-change-store.js';
 import { GoogleApiError, type GoogleApiClient, type GoogleReadSession } from '../../google/api-client.js';
+import {
+  canMirrorExistingEvent,
+  hasMirrorAttendee,
+  isMirrorAttendee,
+  isUpcomingEvent,
+  mirrorResponseStatus,
+  mirrorVisibilityField,
+  readWorkMirrorSettings,
+  withMirrorAttendee,
+  withSendUpdates,
+} from '../../google/calendar-mirror.js';
 import { gmailHeaders } from '../../google/tools.js';
 import { cleanSourceText } from '../sources/shared.js';
 import { decodeHeaderWords } from '../sources/mail.js';
@@ -70,15 +82,18 @@ const objects = (value: unknown): Row[] => Array.isArray(value)
   ? value.filter((item): item is Row => !!item && typeof item === 'object' && !Array.isArray(item)) : [];
 /**
  * What the visible snapshot (title, time, place) does not carry: the description, the meeting links and how the other
- * attendees answered. Only a hash is stored. Dan's own answer is his own action echoing back, so it is left out.
+ * attendees answered. Only a hash is stored. Dan's own answer and the work mirror address are left out so mirror
+ * additions and accept/tentative responses do not look like ordinary event updates.
  */
-function calendarFingerprint(event: Row): string {
+function calendarFingerprint(event: Row, mirrorEmail?: string): string {
   const links = new Set<string>();
   if (typeof event.hangoutLink === 'string') links.add(event.hangoutLink);
   const conference = event.conferenceData && typeof event.conferenceData === 'object' ? event.conferenceData as Row : {};
   for (const point of objects(conference.entryPoints)) if (typeof point.uri === 'string') links.add(point.uri);
-  const responses = objects(event.attendees).filter(attendee => attendee.self !== true).map(attendee =>
-    [typeof attendee.email === 'string' ? attendee.email.toLowerCase() : '', typeof attendee.responseStatus === 'string' ? attendee.responseStatus : ''])
+  const responses = objects(event.attendees)
+    .filter(attendee => attendee.self !== true && !isMirrorAttendee(attendee, mirrorEmail))
+    .map(attendee =>
+      [typeof attendee.email === 'string' ? attendee.email.toLowerCase() : '', typeof attendee.responseStatus === 'string' ? attendee.responseStatus : ''])
     .sort((a, b) => (a[0]! + '\0' + a[1]!).localeCompare(b[0]! + '\0' + b[1]!));
   return hash([typeof event.description === 'string' ? event.description : '', [...links].sort(), responses]).slice(0, 32);
 }
@@ -107,6 +122,8 @@ function mailChanges(history: Row): MailChange[] {
 export function createGoogleChanges(options: {
   google: GoogleApiClient; store: GoogleChangeStore; sink: ProactiveEventSink; now: () => Date;
   warn: (source: 'mail' | 'calendar', reason: string) => void;
+  settingsStore?: SettingsStore;
+  timeZone?: string;
 }) {
   const { store, sink } = options;
   async function mail(get: Get, generation: string) {
@@ -203,12 +220,15 @@ export function createGoogleChanges(options: {
     }
   }
 
-  async function calendar(get: Get, account: string, generation: string) {
+  async function calendar(get: Get, account: string, generation: string, signal: AbortSignal) {
     const stream = hash(['calendar', account, 'primary', generation]);
+    const mirror = await readWorkMirrorSettings(options.settingsStore);
+    const mirrorEmail = mirror.email;
+    const timeZone = options.timeZone ?? 'Europe/Copenhagen';
     let { position, revision } = await store.read(stream);
     for (let page = 0; page < 4; page++) {
       const params = new URLSearchParams({ singleEvents: 'false', showDeleted: 'true', maxResults: '250',
-        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees(email,responseStatus,self))' });
+        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees(email,responseStatus,self),organizer(self),transparency,visibility,recurrence)' });
       if (position.token) params.set('syncToken', position.token);
       if (position.page) params.set('pageToken', position.page);
       let payload: Row;
@@ -230,31 +250,90 @@ export function createGoogleChanges(options: {
         const end = instant(event.end) ?? previous?.end;
         const location = safeText(typeof event.location === 'string' ? event.location : '', 100, '');
         const shown = { title, ...(start ? { start } : {}), ...(end ? { end } : {}), location };
-        const snapshot = { ...shown, fingerprint: calendarFingerprint(event) };
+        const mirrorResponse = mirrorResponseStatus(event, mirrorEmail);
+        const snapshot: GoogleChangeSnapshot = {
+          ...shown,
+          fingerprint: calendarFingerprint(event, mirrorEmail),
+          ...(mirrorResponse ? { mirrorResponse } : {}),
+        };
         if (!position.baseline) {
+          if (mirrorEmail && !cancelled && !hasMirrorAttendee(event, mirrorEmail) &&
+              canMirrorExistingEvent(event, options.now(), timeZone)) {
+            try {
+              await options.google.request(
+                'calendar',
+                withSendUpdates(`/calendars/primary/events/${encodeURIComponent(id)}`, 'all'),
+                {
+                  method: 'PATCH',
+                  signal,
+                  ...(typeof event.etag === 'string' && event.etag ? { ifMatch: event.etag } : {}),
+                  body: {
+                    attendees: withMirrorAttendee(event.attendees, mirrorEmail),
+                    ...mirrorVisibilityField(event, mirror.privateVisibility),
+                  },
+                },
+              );
+            } catch {
+              options.warn('calendar', 'work_mirror_failed');
+            }
+          }
           const moved = previous && !cancelled && (start !== previous.start || end !== previous.end || location !== previous.location);
           const kind = cancelled ? 'event.cancelled' : moved ? 'event.moved' : previous ? 'event.updated' : 'event.created';
           const version = event.etag ?? event.updated ?? position.token;
           const key = hash([stream, id, version]);
-          const content = eventContent(
-            `Change: ${kind.slice(6)}`, contentField('Title', title, 140),
-            start ? `Starts: ${start}` : undefined, end ? `Ends: ${end}` : undefined,
-            moved && previous.start ? `Was: ${previous.start}` : undefined,
-            moved && previous.location !== location ? contentField('Place', location, 100) : undefined,
-          );
-          const contentPart = content ? { [EVENT_CONTENT_KEY]: content } : {};
-          const detail = { eventId: id, ...shown, ...contentPart,
-            ...(moved ? { previousStart: previous.start ?? null, previousEnd: previous.end ?? null, previousLocation: previous.location ?? null } : {}) };
           // An update that leaves title, time, place, description, meeting links and the other attendees' answers as they were
           // (a reminder, a calendar refresh) is evidence only. A snapshot stored before the fingerprint existed counts as unchanged once.
           const echo = kind === 'event.updated' && previous?.title === title &&
             (previous.fingerprint === undefined || previous.fingerprint === snapshot.fingerprint);
-          await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
-            summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
-            detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end, ...contentPart },
-            occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
-            signals: { ownerDirect: true, ...(start ? { subjectAt: new Date(start) } : {}),
-              ...(typeof event.recurringEventId === 'string' && event.recurringEventId ? { group: groupKey(event.recurringEventId) } : {}) } });
+          const mirrorChanged = Boolean(mirrorEmail && mirrorResponse !== previous?.mirrorResponse);
+          const mirrorDeclined = Boolean(
+            mirrorEmail && !cancelled && mirrorResponse === 'declined' && previous?.mirrorResponse !== 'declined' &&
+            (!event.end || isUpcomingEvent(event, options.now(), timeZone)),
+          );
+          const signals = {
+            ownerDirect: true,
+            ...(start ? { subjectAt: new Date(start) } : {}),
+            ...(typeof event.recurringEventId === 'string' && event.recurringEventId ? { group: groupKey(event.recurringEventId) } : {}),
+          };
+          if (!echo || (!mirrorChanged && !mirrorDeclined)) {
+            const content = eventContent(
+              `Change: ${kind.slice(6)}`, contentField('Title', title, 140),
+              start ? `Starts: ${start}` : undefined, end ? `Ends: ${end}` : undefined,
+              moved && previous.start ? `Was: ${previous.start}` : undefined,
+              moved && previous.location !== location ? contentField('Place', location, 100) : undefined,
+            );
+            const contentPart = content ? { [EVENT_CONTENT_KEY]: content } : {};
+            const detail = { eventId: id, ...shown, ...contentPart,
+              ...(moved ? { previousStart: previous.start ?? null, previousEnd: previous.end ?? null, previousLocation: previous.location ?? null } : {}) };
+            await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
+              summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
+              detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end, ...contentPart },
+              occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
+              signals });
+          }
+          if (mirrorDeclined) {
+            const declineKey = hash([stream, id, version, 'work_declined']);
+            const declineContent = eventContent(
+              'Work calendar declined',
+              contentField('Title', title, 140),
+              start ? `Starts: ${start}` : undefined,
+              end ? `Ends: ${end}` : undefined,
+              location ? contentField('Place', location, 100) : undefined,
+            );
+            const declineContentPart = declineContent ? { [EVENT_CONTENT_KEY]: declineContent } : {};
+            const declineDetail = { eventId: id, ...shown, ...declineContentPart };
+            await sink.enqueue({
+              source: 'calendar',
+              kind: 'event.work_declined',
+              dedupeKey: 'calendar:work_declined:' + declineKey,
+              material: declineKey,
+              summary: cleanSourceText(`Work calendar declined: ${title}${start ? ' · ' + start : ''}`, 360),
+              detail: Buffer.byteLength(JSON.stringify(declineDetail)) <= EVENT_DETAIL_MAX_BYTES
+                ? declineDetail : { eventId: id, start, end, ...declineContentPart },
+              occurredAt: options.now(),
+              signals,
+            });
+          }
         }
         updates.set(id, cancelled ? null : snapshot);
       }
@@ -273,6 +352,6 @@ export function createGoogleChanges(options: {
     if (source === 'mail') return mail(session.get, generation);
     const account = session.grantKey;
     if (!account) throw new Error('Missing Google Calendar grant identity');
-    await calendar(session.get, account, generation);
+    await calendar(session.get, account, generation, signal);
   };
 }

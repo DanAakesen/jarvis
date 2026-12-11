@@ -7,7 +7,9 @@ import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { runWorkCalendarMirrorBackfill, WORK_MIRROR_BACKFILL_KEY, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from './calendar-mirror.js';
 import { createGoogleModule, travelLegIds } from './tools.js';
+import type { SettingsStore } from '../core/settings.js';
 
 type Json = Record<string, unknown>;
 interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly sendUpdates?: string | null; readonly body?: unknown }
@@ -892,5 +894,236 @@ describe('several calendars and splitting a series', () => {
   it('rejects calendar ids made only of dots', async () => {
     expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=..', headers: owner })).statusCode).toBe(400);
     expect((await app.inject({ method: 'GET', url: '/calendar/events/lesson?calendarId=..', headers: owner })).statusCode).toBe(400);
+  });
+});
+
+describe('work calendar mirror', () => {
+  const mirrorEmail = 'work@example.com';
+  const makeSettings = (email = mirrorEmail, privateVisibility = true) => {
+    const raw: Record<string, string> = {};
+    const internal = new Map<string, string>();
+    if (email) raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify(email);
+    raw[WORK_MIRROR_PRIVATE_KEY] = JSON.stringify(privateVisibility);
+    const store: SettingsStore = {
+      read: async () => ({ ...raw }),
+      write: async () => {},
+      readInternal: async (key) => internal.get(key),
+      writeInternal: async (key, value) => { internal.set(key, value); },
+    };
+    return { store, raw, internal };
+  };
+
+  it('invites the work address on eligible writes, respects wake sendUpdates silence with other guests, and keeps empty settings unchanged', async () => {
+    const empty = makeSettings('');
+    const emptyGoogle = scriptedGoogle();
+    const emptyTools = createGoogleModule(emptyGoogle.client, { timeZone: 'Europe/Copenhagen', now, settingsStore: empty.store }).tools;
+    const makeReq = (wake: boolean) => ({
+      headers: wake ? { 'x-jarvis-brain': 'wake-1' } : {},
+      principal: { objectId: 'owner' },
+      agentPrincipal: wake ? { objectId: 'pi' } : null,
+      ...(wake ? { jarvisPi: 'wake' } : {}),
+      log: { error() {} },
+      jarvisConversationMessage: danMessage,
+    }) as unknown as FastifyRequest;
+    const runEmpty = (name: string, args: Json, wake = false) => emptyTools.find((t) => t.name === name)!.execute(
+      args, makeReq(wake), new AbortController().signal,
+    );
+    await runEmpty('calendar_create_event', { subject: 'Dentist', startDateTime: '2026-11-23T10:00:00+01:00', endDateTime: '2026-11-23T11:00:00+01:00' }, true);
+    expect(emptyGoogle.calls.at(-1)).toMatchObject({ method: 'POST', sendUpdates: 'none' });
+    expect((emptyGoogle.calls.at(-1)!.body as Json)).not.toHaveProperty('attendees');
+    expect((emptyGoogle.calls.at(-1)!.body as Json)).not.toHaveProperty('visibility');
+
+    const active = makeSettings(mirrorEmail, true);
+    const soloEvent = event('solo', 'Dentist', '10:00', '11:00', {
+      etag: '"1"', organizer: { self: true }, attendees: [{ email: mirrorEmail, responseStatus: 'needsAction' }],
+    });
+    const sharedEvent = event('shared', 'Lunch', '12:00', '13:00', {
+      etag: '"2"', organizer: { self: true },
+      attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }, { email: 'colleague@example.com', responseStatus: 'accepted' }],
+    });
+    const google = scriptedGoogle({ events: [soloEvent, sharedEvent] });
+    const tools = createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now, settingsStore: active.store }).tools;
+    const run = (name: string, args: Json, wake = false) => tools.find((t) => t.name === name)!.execute(
+      args, makeReq(wake), new AbortController().signal,
+    );
+
+    // Wake creation succeeds with mirror (does not trip guest refusal), sets visibility: 'private' and sendUpdates=all.
+    const created = await run('calendar_create_event', {
+      subject: 'Physio', startDateTime: '2026-11-23T14:00:00+01:00', endDateTime: '2026-11-23T15:00:00+01:00',
+    }, true);
+    expect(google.calls.filter((c) => c.method === 'POST').at(-1)).toMatchObject({
+      sendUpdates: 'all',
+      body: { attendees: [{ email: mirrorEmail }], visibility: 'private' },
+    });
+    expect(created).not.toHaveProperty('guests');
+
+    // Wake update with mirror as only guest sends updates; with another guest keeps wake silence (sendUpdates=none).
+    await run('calendar_update_event', { eventId: 'solo', title: 'Dentist updated' }, true);
+    expect(google.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'all' });
+    await run('calendar_update_event', { eventId: 'shared', title: 'Lunch updated' }, true);
+    expect(google.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'none' });
+
+    // Travel buffer mirrors with private visibility and sendUpdates=all, and stays repeat-safe on replay.
+    await run('calendar_add_travel_buffer', {
+      summary: 'Travel to Dentist', startDateTime: '2026-11-23T09:30:00+01:00', endDateTime: '2026-11-23T10:00:00+01:00',
+      toEventId: 'solo', from: 'Aarhus', to: 'Odense',
+    }, true);
+    const travelPost = google.calls.filter((c) => c.method === 'POST').at(-1);
+    expect(travelPost).toMatchObject({
+      sendUpdates: 'all',
+      body: { attendees: [{ email: mirrorEmail }], visibility: 'private' },
+    });
+    const writesBeforeReplay = google.calls.filter((c) => c.method !== 'GET').length;
+    await run('calendar_add_travel_buffer', {
+      summary: 'Travel to Dentist', startDateTime: '2026-11-23T09:30:00+01:00', endDateTime: '2026-11-23T10:00:00+01:00',
+      toEventId: 'solo', from: 'Aarhus', to: 'Odense',
+    }, true);
+    expect(google.calls.filter((c) => c.method !== 'GET').length).toBe(writesBeforeReplay);
+
+    // Free and past events are not mirrored; disabling workMirrorPrivate omits visibility: 'private'.
+    await run('calendar_create_event', {
+      subject: 'Past note', startDateTime: '2026-11-22T09:00:00+01:00', endDateTime: '2026-11-22T10:00:00+01:00',
+    });
+    expect(google.calls.filter((c) => c.method === 'POST').at(-1)?.body).not.toHaveProperty('attendees');
+    active.raw[WORK_MIRROR_PRIVATE_KEY] = 'false';
+    await run('calendar_create_event', {
+      subject: 'Public talk', startDateTime: '2026-11-24T10:00:00+01:00', endDateTime: '2026-11-24T11:00:00+01:00',
+    });
+    const noPrivate = google.calls.filter((c) => c.method === 'POST').at(-1);
+    expect(noPrivate?.body).toMatchObject({ attendees: [{ email: mirrorEmail }] });
+    expect(noPrivate?.body).not.toHaveProperty('visibility');
+  });
+
+  it('mirrors owner REST routes, preserves owner-set visibility, and ignores mirror in series split guard', async () => {
+    const config = loadConfig({});
+    const owner = { authorization: 'Bearer test.owner.fixture' };
+    const { store } = makeSettings(mirrorEmail, true);
+    const master = {
+      id: 'lesson', iCalUID: 'lesson@x', etag: '"m1"', summary: 'Lesson', organizer: { self: true },
+      recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4'], visibility: 'public',
+      attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }],
+      start: { dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-23T11:00:00+01:00' },
+    };
+    const occurrence = {
+      id: 'lesson_20261130', etag: '"i1"', summary: 'Lesson', recurringEventId: 'lesson', organizer: { self: true },
+      attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }],
+      start: { dateTime: '2026-11-30T10:00:00+01:00' }, end: { dateTime: '2026-11-30T11:00:00+01:00' },
+      originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' },
+    };
+    const publicEvent = event('pub', 'Open house', '14:00', '15:00', {
+      etag: '"p1"', organizer: { self: true }, visibility: 'public',
+    });
+    const calls: Call[] = [];
+    const client: GoogleApiClient = {
+      async request(_api, path, { method = 'GET', ifMatch, body }) {
+        const [pathname, query = ''] = path.split('?');
+        calls.push({ method, path: pathname!, sendUpdates: new URLSearchParams(query).get('sendUpdates'), ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) });
+        if (pathname === '/calendars/primary/events' && method === 'GET' && query.includes('iCalUID')) return { items: [] };
+        if (pathname === '/calendars/primary/events/lesson/instances') {
+          return { items: ['2026-11-23', '2026-11-30'].map((d) => ({ originalStartTime: { dateTime: `${d}T10:00:00+01:00` } })) };
+        }
+        if (pathname === '/calendars/primary/events/lesson') return master;
+        if (pathname === '/calendars/primary/events/lesson_20261130') return occurrence;
+        if (pathname === '/calendars/primary/events/pub') return publicEvent;
+        return { id: 'created-id' };
+      },
+    };
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now, settingsStore: store })],
+      settingsStore: store,
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      const created = await app.inject({
+        method: 'POST', url: '/calendar/events', headers: owner,
+        payload: { id: '0123456789abcdef0123456789abcdef', subject: 'Haircut', start: '2026-11-24T10:00:00+01:00', end: '2026-11-24T11:00:00+01:00', allDay: false },
+      });
+      expect(created.statusCode).toBe(201);
+      expect(calls.find((c) => c.method === 'POST')).toMatchObject({
+        sendUpdates: 'all', body: { attendees: [{ email: mirrorEmail }], visibility: 'private' },
+      });
+
+      // Updating an event that already has owner-set visibility ('public') leaves visibility untouched.
+      const patched = await app.inject({
+        method: 'PATCH', url: '/calendar/events/pub', headers: { ...owner, 'if-match': '"p1"' },
+        payload: { subject: 'Open house', start: '2026-11-23T14:00:00+01:00', end: '2026-11-23T15:00:00+01:00', allDay: false },
+      });
+      expect(patched.statusCode).toBe(204);
+      const patchCall = calls.filter((c) => c.method === 'PATCH').at(-1);
+      expect(patchCall).toMatchObject({ sendUpdates: 'all', body: { attendees: [{ email: mirrorEmail }] } });
+      expect(patchCall?.body).not.toHaveProperty('visibility');
+
+      // "This and later" succeeds when the only guest on the series is the work mirror address.
+      calls.length = 0;
+      const split = await app.inject({
+        method: 'PATCH', url: '/calendar/events/lesson_20261130', headers: { ...owner, 'if-match': '"i1"' },
+        payload: { subject: 'Lesson', start: '2026-11-30T11:00:00+01:00', end: '2026-11-30T12:00:00+01:00', allDay: false, scope: 'following' },
+      });
+      expect(split.statusCode).toBe(200);
+      expect(calls.find((c) => c.method === 'POST')).toMatchObject({
+        sendUpdates: 'all', body: { attendees: [{ email: mirrorEmail }] },
+      });
+      expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({
+        path: '/calendars/primary/events/lesson', sendUpdates: 'all',
+      });
+
+      // Deleting a mirrored event sends cancellation updates.
+      const del = await app.inject({ method: 'DELETE', url: '/calendar/events/lesson', headers: { ...owner, 'if-match': '"m1"' } });
+      expect(del.statusCode).toBe(204);
+      expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ sendUpdates: 'all' });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('runs a bounded, idempotent, restart-safe backfill over upcoming personal events and recurring masters', async () => {
+    const { store, raw, internal } = makeSettings(mirrorEmail, true);
+    const items: Json[] = [
+      event('eligible', 'Dentist', '10:00', '11:00', { etag: '"e1"', organizer: { self: true } }),
+      event('public-own', 'Public talk', '12:00', '13:00', { etag: '"e2"', organizer: { self: true }, visibility: 'public' }),
+      event('master', 'Gym', '14:00', '15:00', { etag: '"e3"', organizer: { self: true }, recurrence: ['RRULE:FREQ=WEEKLY'] }),
+      event('occurrence', 'Gym', '14:00', '15:00', { etag: '"e4"', organizer: { self: true }, recurringEventId: 'master' }),
+      event('already', 'Mirrored', '15:00', '16:00', { etag: '"e5"', organizer: { self: true }, attendees: [{ email: mirrorEmail }] }),
+      event('other-org', 'Invited', '16:00', '17:00', { etag: '"e6"', organizer: { self: false } }),
+      event('free-ev', 'Free note', '17:00', '18:00', { etag: '"e7"', organizer: { self: true }, transparency: 'transparent' }),
+      event('past-ev', 'Past', '06:00', '07:00', { etag: '"e8"', organizer: { self: true } }),
+    ];
+    const patches: Call[] = [];
+    const client: GoogleApiClient = {
+      async request(_api, path, { method = 'GET', ifMatch, body }) {
+        const [pathname, query = ''] = path.split('?');
+        if (method === 'GET') return { items };
+        patches.push({ method, path: pathname!, sendUpdates: new URLSearchParams(query).get('sendUpdates'), ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) });
+        return {};
+      },
+    };
+    const first = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+    });
+    expect(first).toEqual({ status: 'completed', mirrored: 3, skipped: 5, failed: 0, truncated: false });
+    expect(patches.map((p) => p.path)).toEqual([
+      '/calendars/primary/events/eligible',
+      '/calendars/primary/events/public-own',
+      '/calendars/primary/events/master',
+    ]);
+    expect(patches[0]).toMatchObject({ sendUpdates: 'all', body: { attendees: [{ email: mirrorEmail }], visibility: 'private' } });
+    expect(patches[1]?.body).not.toHaveProperty('visibility');
+    expect(internal.get(WORK_MIRROR_BACKFILL_KEY)).toContain('"status":"completed"');
+
+    // Second run for the same address does nothing; a pending state (simulated restart) resumes; a new address runs fresh.
+    patches.length = 0;
+    const second = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+    });
+    expect(second).toMatchObject({ status: 'skipped', mirrored: 0 });
+    expect(patches).toHaveLength(0);
+
+    raw[WORK_MIRROR_EMAIL_KEY] = JSON.stringify('other-work@example.com');
+    const changed = await runWorkCalendarMirrorBackfill({
+      google: client, settingsStore: store, timeZone: 'Europe/Copenhagen', now, signal: new AbortController().signal,
+    });
+    expect(changed.status).toBe('completed');
+    expect(patches.length).toBeGreaterThan(0);
   });
 });

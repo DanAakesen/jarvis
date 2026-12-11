@@ -56,4 +56,29 @@ describe('shared profile settings', () => {
       modeInstructions: expect.any(Object),
     });
   });
+
+  it('validates calendar work mirror settings, defaults private visibility to true, and blocks wake edits', async () => {
+    const stored: Record<string, string> = {};
+    const store = { read: async () => stored, write: async () => {} };
+    expect((await readSettings(store)).calendar).toEqual({ workMirrorEmail: '', workMirrorPrivate: true });
+    expect(validateSettingsPatch({ calendar: { workMirrorEmail: 'work@example.com' } })).toEqual({
+      calendar: { workMirrorEmail: 'work@example.com' },
+    });
+    expect(validateSettingsPatch({ calendar: { workMirrorEmail: '' } })).toEqual({
+      calendar: { workMirrorEmail: '' },
+    });
+    expect(validateSettingsPatch({ calendar: { workMirrorPrivate: false } })).toEqual({
+      calendar: { workMirrorPrivate: false },
+    });
+    expect(validateSettingsPatch({ calendar: { workMirrorEmail: 'not-an-email' } })).toBeNull();
+    expect(validateSettingsPatch({ calendar: { workMirrorEmail: ' work@example.com ' } })).toBeNull();
+    expect(validateSettingsPatch({ calendar: { workMirrorPrivate: 'true' } })).toBeNull();
+    stored['calendar.work_mirror_email'] = JSON.stringify('work@example.com');
+    stored['calendar.work_mirror_private'] = 'false';
+    expect((await readSettings(store)).calendar).toEqual({ workMirrorEmail: 'work@example.com', workMirrorPrivate: false });
+    await expect(applySettingsPatch({ jarvisPi: 'wake' } as unknown as FastifyRequest, { calendar: { workMirrorEmail: 'work@example.com' } }, new AbortController().signal))
+      .rejects.toThrow('Work calendar mirror');
+    await expect(applySettingsPatch({ jarvisPi: 'wake' } as unknown as FastifyRequest, { calendar: { workMirrorPrivate: false } }, new AbortController().signal))
+      .rejects.toThrow('Work calendar mirror');
+  });
 });

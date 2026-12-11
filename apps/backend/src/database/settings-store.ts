@@ -15,6 +15,24 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       );
       return Object.fromEntries(result.recordset.map(({ key, value }) => [key, value]));
     },
+    async readInternal(key) {
+      const result = await databaseReadRequest(pool)
+        .input('scope', sql.NVarChar(64), 'global')
+        .input('key', sql.NVarChar(128), key)
+        .query<{ value: string }>('SELECT value FROM dbo.settings WHERE scope = @scope AND [key] = @key;');
+      return result.recordset[0]?.value;
+    },
+    async writeInternal(key, value) {
+      await pool.request()
+        .input('scope', sql.NVarChar(64), 'global')
+        .input('key', sql.NVarChar(128), key)
+        .input('value', sql.NVarChar(sql.MAX), value)
+        .query(`MERGE dbo.settings WITH (HOLDLOCK) AS target
+          USING (SELECT @scope AS scope, @key AS [key], @value AS value) AS source
+          ON target.scope = source.scope AND target.[key] = source.[key]
+          WHEN MATCHED THEN UPDATE SET value = source.value, updated_at = SYSUTCDATETIME()
+          WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
+    },
     async readXUsage(month) {
       const result = await databaseReadRequest(pool).input('start', sql.Char(10), month + '-01')
         .query<{ id: string; postReads: number; estimatedUsd: number }>(`
