@@ -631,7 +631,7 @@ describe('recurring calendar events', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({
         timeZone: 'Europe/Copenhagen',
-        event: { id: 'weekly-instance', recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' }, etag: '"instance-v3"' },
+        event: { id: 'weekly-instance', allDay: false, recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' }, etag: '"instance-v3"' },
       });
     } finally { await app.close(); }
   });
@@ -843,7 +843,7 @@ describe('several calendars and splitting a series', () => {
   it('merges named calendars in time order and marks the read-only ones', async () => {
     const response = await app.inject({ method: 'GET', url: '/calendar/events' + day + '&q=holi&calendarIds=primary,holidays%23x', headers: owner });
     expect(response.json()).toMatchObject({ events: [
-      { id: 'p1', calendarId: 'primary', readOnly: false }, { id: 'h1', calendarId: 'holidays#x', readOnly: true, transparency: 'free' },
+      { id: 'p1', calendarId: 'primary', readOnly: false, allDay: false }, { id: 'h1', calendarId: 'holidays#x', readOnly: true, allDay: true, transparency: 'free' },
     ] });
     expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=bad/id', headers: owner })).statusCode).toBe(400);
   });

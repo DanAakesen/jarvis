@@ -587,6 +587,7 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
     subject: event.summary,
     start: start.toISOString(),
     end: end.toISOString(),
+    allDay: false,
     startLocal: calendarLocalTime(start, timeZone),
     endLocal: calendarLocalTime(end, timeZone),
     ...(typeof event.location === 'string' && event.location ? { location: event.location } : {}),
