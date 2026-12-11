@@ -3,7 +3,7 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-regis
 import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
-import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from '../turns.js';
+import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
 import { proactiveNotificationAlert, safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
@@ -141,6 +141,7 @@ export function createBrainTools(options: {
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
       'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
+      'When the message asks something of Dan, set needs: decision, action, or unsure (you did not act because you were not sure).',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
@@ -152,6 +153,7 @@ export function createBrainTools(options: {
         category: { enum: [...findingCategories] },
         suggestionScope: { enum: ['personal', 'work', 'unknown'] },
         relatedCategories: { type: 'array', items: { enum: [...findingCategories] }, maxItems: 4, uniqueItems: true },
+        needs: { enum: [...messageNeeds] },
         evidenceSources: {
           type: 'array',
           items: { enum: [...sourceIds] },
@@ -238,6 +240,8 @@ export function createBrainTools(options: {
         ? input.evidence
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      // Only recorded on the run, for counting; it changes no check and no delivery.
+      const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       // A refusal of the named IDs themselves still holds the wake's events among them.
       concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
@@ -472,7 +476,7 @@ export function createBrainTools(options: {
           });
           brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
           brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal',
-            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}) });
+            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}), ...(needs ? { needs } : {}) });
           return { sent: true, messageId: 'rehearsal', ...sourceNote };
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
@@ -482,6 +486,7 @@ export function createBrainTools(options: {
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),
+          ...(needs ? { needs } : {}),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {

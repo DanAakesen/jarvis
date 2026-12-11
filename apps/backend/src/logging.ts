@@ -700,7 +700,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     } else if (input.msg === 'pi.brain') {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
-      for (const key of ['events', 'sent', 'tools', 'pending']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (count(input.actions, 10_000)) fields.actions = input.actions;
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;

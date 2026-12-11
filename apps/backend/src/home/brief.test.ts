@@ -115,3 +115,52 @@ it('gives Home the same delimited character instructions as a PI turn', async ()
     expect(prompt).toContain(soul);
   } finally { brief.close(); }
 });
+
+it('cites a few unread mails while Mail is on, and degrades cleanly when Mail is off or unreadable (#2412)', async () => {
+  const observedAt = '2026-12-11T07:00:00Z';
+  const mails = Array.from({ length: 8 }, (_, i) => ({
+    kind: 'mail' as const, ref: `gmail-message:m${i}`, label: 'Mail', text: `From Invented Sender ${i} | Invented question ${i}`, observedAt,
+  }));
+  let mailState: 'ok' | 'unavailable' = 'ok';
+  let mailReads = 0;
+  let mailOn = true;
+  let clock = Date.parse(observedAt);
+  let sent: { facts: SourceFact[]; unavailableSources: string[] } = { facts: [], unavailableSources: [] };
+  const sources: ProactiveSource[] = [
+    ...(['calendar', 'todos'] as const).map(id => ({
+      id, label: id, read: async () => ({ source: id, state: 'ok' as const, facts: [], reason: null, observedAt }),
+    })),
+    { id: 'mail', label: 'Mail', read: async () => {
+      mailReads += 1;
+      return mailState === 'ok' ? { source: 'mail', state: 'ok', facts: mails, reason: null, observedAt }
+        : { source: 'mail', state: 'unavailable', facts: [], reason: 'read_failed', observedAt };
+    } },
+  ];
+  const brief = new HomeBriefService({
+    now: () => clock, ownerObjectId: 'owner', settingsStore: { read: async () => ({}), write: async () => {} },
+    sources, mailEnabled: async () => mailOn,
+    model: async ({ system, user }) => {
+      expect(system).toContain('Mail facts are unread messages');
+      sent = JSON.parse(user) as typeof sent;
+      const mail = sent.facts.find(fact => fact.kind === 'mail');
+      return JSON.stringify({ text: mail ? 'Invented Sender 0 waits for your answer.' : 'A quiet day.', evidenceRefs: mail ? [mail.ref] : [] });
+    },
+  });
+  try {
+    // At most five mails go to the one model call, and the brief can cite one.
+    expect(await brief.read()).toMatchObject({ state: 'generated', evidenceRefs: ['gmail-message:m0'] });
+    expect(sent.facts.filter(fact => fact.kind === 'mail')).toHaveLength(5);
+    // Unreadable mail is named as unknown and never blocks the brief.
+    mailState = 'unavailable';
+    clock += 61_000;
+    expect(await brief.read(true)).toMatchObject({ state: 'generated', unavailableSources: expect.arrayContaining(['mail']) });
+    // Switched off, mail is not read and not reported missing.
+    mailOn = false;
+    clock += 61_000;
+    const reads = mailReads;
+    const off = await brief.read(true);
+    expect(off).toMatchObject({ state: 'generated', text: 'A quiet day.' });
+    expect(off.unavailableSources).not.toContain('mail');
+    expect(mailReads).toBe(reads);
+  } finally { brief.close(); }
+});

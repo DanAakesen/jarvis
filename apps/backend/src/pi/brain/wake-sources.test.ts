@@ -244,4 +244,39 @@ describe('sources on an admitted review', () => {
     expect((await readWakeSources([], ctx, undefined, undefined, google())).join(' ')).not.toContain('Coming up in mail');
     expect(lists).toHaveLength(0);
   });
+
+  it('lists the mail since the previous look for a scheduled look only, bounded, and says when Gmail cannot be read (#2412)', async () => {
+    const asked: string[] = [];
+    const google = (fail?: 'list' | 'reads'): GoogleApiClient => ({
+      async request(api, path) {
+        if (api === 'calendar') return { items: [] };
+        const url = new URL(path, 'https://gmail.test');
+        const q = url.searchParams.get('q') ?? '';
+        if (url.pathname === '/users/me/messages' && !q.includes('after:')) return { messages: [] };
+        if (url.pathname === '/users/me/messages') {
+          asked.push(q);
+          if (fail === 'list') throw new GoogleApiError('forbidden', 403);
+          return { messages: [{ id: 'q1' }, { id: 'q2' }], nextPageToken: 'more' };
+        }
+        if (fail === 'reads') throw new GoogleApiError('unavailable', 503);
+        const id = url.pathname.split('/').at(-1)!;
+        return { id, internalDate: String(Date.UTC(2026, 10, 27, 6)), snippet: 'never shown',
+          payload: { headers: [{ name: 'From', value: 'Invented Shop <news@example.test>' }, { name: 'Subject', value: id === 'q2' ? 'Your one-time password is 123456' : 'Invented offer' }] } };
+      },
+    });
+    const ctx = { ...context(), mailSince: new Date('2026-11-26T17:00Z') };
+    const section = (await readWakeSources([], ctx, undefined, undefined, google())).join('\n').split('\n').find(line => line.startsWith('Mail since the previous look'))!;
+    expect(asked).toEqual([`in:inbox -category:promotions -category:social after:${Date.parse('2026-11-26T17:00Z') / 1_000}`]);
+    expect(JSON.parse(/: (\[.*?\])/u.exec(section)![1]!)).toEqual([{ from: 'Invented Shop', subject: 'Invented offer', arrived: '2026-11-27T06:00:00.000Z' }]);
+    expect(section).toContain('More arrived than the 20 shown. 1 message is left out because it carries a credential marker.');
+    expect(section).not.toContain('never shown');
+    // A failed list or failed reads are said, not hidden; without mailSince (an event wake) or with Mail off, Gmail is not asked.
+    expect((await readWakeSources([], ctx, undefined, undefined, google('list'))).join('\n')).toContain('Mail since the previous look is unavailable (not_authorised)');
+    expect((await readWakeSources([], ctx, undefined, undefined, google('reads'))).join('\n')).toContain('Mail since the previous look is unavailable (read_failed)');
+    asked.length = 0;
+    await readWakeSources([], context(), undefined, undefined, google());
+    ctx.settings.sources.mail = false;
+    await readWakeSources([], ctx, undefined, undefined, google());
+    expect(asked).toEqual([]);
+  });
 });

@@ -2166,6 +2166,8 @@ try {
       ...(vaultClient ? { vaultClient } : {}),
       settingsStore,
     }),
+    // The brief names mail waiting for a reply only while the owner's Proactive Mail switch is on (#2412).
+    ...(proactiveStore ? { mailEnabled: async () => (await proactiveStore.settings.read()).sources.mail } : {}),
     ...(approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
       model: createFoundryJsonCompletion({
         endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE,
