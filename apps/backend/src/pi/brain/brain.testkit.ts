@@ -72,10 +72,25 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       const row = rows.get(lower(id));
       if (row && row.messageId === null) Object.assign(row, { certainty: outcome.certainty, confirmation: outcome.confirmation, updated: clock() });
     },
-    async discard(ownerInput, id) {
+    async discard(ownerInput, id, claimToken) {
       own(ownerInput);
       const row = rows.get(lower(id));
-      if (row && row.messageId === null && row.leaseOwner === null) rows.delete(row.id);
+      const allowed = row && row.messageId === null &&
+        (claimToken ? row.leaseOwner === lower(claimToken) : row.leaseOwner === null);
+      if (allowed) rows.delete(row.id);
+    },
+    async latestDelivered(ownerInput, tools) {
+      own(ownerInput);
+      const wanted = new Set(tools.map(t => t.trim()).filter(Boolean));
+      const latest = new Map<string, { created: number; certainty: PiActionCertainty; confirmation: string }>();
+      for (const row of rows.values()) {
+        if (row.messageId === null || !wanted.has(row.tool)) continue;
+        const current = latest.get(row.tool);
+        if (!current || row.created > current.created) {
+          latest.set(row.tool, { created: row.created, certainty: row.certainty, confirmation: row.confirmation });
+        }
+      }
+      return new Map([...latest.entries()].map(([tool, entry]) => [tool, { certainty: entry.certainty, confirmation: entry.confirmation }]));
     },
     async ready(ownerInput, runId) {
       own(ownerInput);

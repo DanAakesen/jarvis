@@ -7,7 +7,6 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
-import { UNCONFIRMED_ACTION_NOTE, claimsUnbackedAction } from './claim-check.js';
 import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
 import { windowsPresentation } from '../core/windows-origin.js';
 import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalContextNote, voiceChannelNote } from './prompt.js';
@@ -1375,7 +1374,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
       let segment = '';
-      let retainedText = '';
       let boundaries = 0;
       let retainedReply = false;
       for await (const event of respond(conversationId, text, deadline, turn)) {
@@ -1405,7 +1403,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             boundaries += 1;
           } else if (segment.trim()) {
             retainedReply = true;
-            retainedText += segment;
           }
           segment = '';
         } else if (event.kind === 'round_calls') {
@@ -1423,12 +1420,6 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       if (grant.receipts.length && !retainedReply && !segment.trim()) {
         throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
-      }
-      const finalReply = `${retainedText}${segment}`.trim();
-      const hasBackedAction = grant.receipts.some(receipt => receipt.action && !receipt.failed && !receipt.unconfirmed);
-      if (finalReply && !hasBackedAction && claimsUnbackedAction(finalReply)) {
-        log('pi.unbacked_action_claim', { surface: input.channel });
-        yield `\n\n${UNCONFIRMED_ACTION_NOTE}`;
       }
       await untilAborted(() => options.store.markWarm(options.owner, activationHash, now(), deadline), deadline)
         .catch(() => { if (!deadline.aborted) log('pi.mark_warm_failed', {}); });

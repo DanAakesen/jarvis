@@ -2274,23 +2274,4 @@ describe('PI gateway', () => {
     await expect(agent.stream({ messageId: '1', text: 'x' }, 'a', new AbortController().signal)[Symbol.asyncIterator]().next())
       .rejects.toBeInstanceOf(PiGatewayError);
   });
-
-  it('flags a Chat reply that claims an action with no confirmed receipt, and leaves a backed claim clean', async () => {
-    const unbacked = setup([() => sse(delta('I sent the email for you.'), completed(1, 0, 1))]);
-    expect((await unbacked.run('send it')).join('')).toContain('Note: no confirmed action receipt backs the change claimed above.');
-
-    const failedOnly = setup([call => {
-      const grant = failedOnly.registry.resolve(turnOf(call))!;
-      grant.receipts.push({ confirmation: 'Failed to send.', action: true, failed: true });
-      return sse(delta('I sent the email for you.'), completed(1, 0, 1));
-    }]);
-    expect((await failedOnly.run('send it')).join('')).toContain('Note: no confirmed action receipt backs the change claimed above.');
-
-    const backed = setup([call => {
-      const grant = backed.registry.resolve(turnOf(call))!;
-      grant.receipts.push({ confirmation: 'I sent the email.', action: true });
-      return sse(delta('I sent the email for you.'), completed(1, 0, 1));
-    }]);
-    expect((await backed.run('send it')).join('')).toBe('I sent the email for you.');
-  });
 });

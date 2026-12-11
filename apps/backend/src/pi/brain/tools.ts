@@ -4,9 +4,12 @@ import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainPushState } from './comms.js';
-import { clipGraphemes } from '../../core/tool-receipt.js';
-import { UNCONFIRMED_ACTION_NOTE, claimsUnbackedAction } from '../claim-check.js';
+import {
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, reconcileWakeActions,
+  type BrainComms, type BrainPushState,
+} from './comms.js';
+import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import { claimsUnbackedAction, unconfirmedActionNote } from '../claim-check.js';
 import { proactiveNotificationAlert, safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
   findingCategories,
@@ -122,12 +125,12 @@ function translate(error: unknown): never {
 function pushStateNote(state: BrainPushState): string | undefined {
   switch (state) {
     case 'sent': return undefined;
-    case 'queued': return 'Stored in Chat; push notification is queued and not yet confirmed sent.';
-    case 'refused': return 'Stored in Chat; push notification was refused (quiet hours or disabled).';
-    case 'failed': return 'Stored in Chat; push notification failed to send.';
-    case 'no_devices': return 'Stored in Chat; no push-capable device is registered.';
-    case 'disabled': return 'Stored in Chat; push notifications are disabled for this message.';
-    case 'existing': return 'Message was already stored in Chat; no new push was sent.';
+    case 'queued': return 'The message is saved in Chat and the push alert is queued (not yet confirmed delivered). Do not resend this message.';
+    case 'refused': return 'The message is saved in Chat; a duplicate push alert was suppressed because an approval notification was already delivered. Do not resend this message.';
+    case 'failed': return 'The message is saved in Chat, but the push alert failed to deliver. Do not resend this message.';
+    case 'no_devices': return 'The message is saved in Chat; no push-capable device is registered. Do not resend this message.';
+    case 'disabled': return 'The message is saved in Chat; push alerts are disabled for this message. Do not resend this message.';
+    case 'existing': return 'This message was already saved in Chat; no new push was sent. Do not resend this message.';
   }
 }
 
@@ -144,6 +147,7 @@ export function createBrainTools(options: {
   readonly inbox?: Pick<InboxStore, 'find' | 'replace'> | undefined;
   readonly deliverXFinding?: ReturnType<typeof createXFindingDelivery>;
   readonly situation?: PiSituationService | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'discard' | 'latestDelivered'> | undefined;
   readonly now: () => Date;
 }): JarvisTool[] {
   const { registry, comms } = options;
@@ -476,17 +480,46 @@ export function createBrainTools(options: {
           body = item.text;
           deliveryTitle = item.title;
         } else {
-          const baseText = unbackedClaim
-            ? `${clipGraphemes(text.trim(), MAX_BRAIN_MESSAGE_CHARACTERS - UNCONFIRMED_ACTION_NOTE.length - 2)}\n\n${UNCONFIRMED_ACTION_NOTE}`
-            : text.trim();
+          let activePending = pendingActions;
+          if (pendingActions.length) {
+            const failedTools = [...new Set(pendingActions.filter(a => a.certainty === 'failed').map(a => a.tool))];
+            const prior = failedTools.length && options.actionReceipts?.latestDelivered
+              ? await options.actionReceipts.latestDelivered(grant.ownerObjectId, failedTools).catch(() => undefined)
+              : undefined;
+            const reconciled = reconcileWakeActions(pendingActions, prior);
+            activePending = reconciled.kept;
+            if (reconciled.dropped.length) {
+              const droppedIds = new Set(reconciled.dropped.map(action => action.id));
+              if (brain.actions) {
+                for (let index = brain.actions.length - 1; index >= 0; index -= 1) {
+                  if (droppedIds.has(brain.actions[index]!.id)) brain.actions.splice(index, 1);
+                }
+              }
+              if (options.actionReceipts) {
+                await Promise.all(reconciled.dropped
+                  .filter(action => action.receiptPersisted === true)
+                  .map(action => options.actionReceipts!.discard(grant.ownerObjectId, action.id).catch(() => undefined)));
+              }
+            }
+          }
+          const trimmed = text.trim();
+          let baseText = trimmed;
+          if (unbackedClaim) {
+            const note = unconfirmedActionNote(trimmed);
+            const flagged = `${trimmed}\n\n${note}`;
+            const noteAppended = Array.from(flagged).length <= MAX_BRAIN_MESSAGE_CHARACTERS;
+            // Never clip model text to make room for the note: if it does not fit, send unchanged and only log.
+            if (noteAppended) baseText = flagged;
+            request.log.warn({ surface: 'message_dan', noteAppended }, 'pi.unbacked_action_claim');
+          }
           body = baseText;
-          if (pendingActions.length && baseText) {
+          if (activePending.length && baseText) {
             // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
             // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
-            const combined = `${baseText}\n\n${actionReceiptText(pendingActions)}`;
+            const combined = `${baseText}\n\n${actionReceiptText(activePending)}`;
             if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
               body = combined;
-              coveredActions = pendingActions;
+              coveredActions = activePending;
               // The lock screen keeps the model's own message; what was changed stays in Chat.
               notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
             }

@@ -24,13 +24,16 @@ import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { clipGraphemes } from '../../core/tool-receipt.js';
-import { UNCONFIRMED_ACTION_NOTE, claimsUnbackedAction } from '../claim-check.js';
+import { claimsUnbackedAction, unconfirmedActionNote } from '../claim-check.js';
 import { shouldRedact } from '../../vault/index.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainCommsSend } from './comms.js';
-import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import {
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, reconcileWakeActions,
+  type BrainComms, type BrainCommsSend, type DeliveredActionSnapshot,
+} from './comms.js';
+import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
@@ -54,7 +57,7 @@ const maxPendingLogs = 24;
 const diagnosticReadMs = 5_000;
 const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
 
-type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'certainty' | 'confirmation'>;
+type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 'confirmation'>;
 
 /** A notice that could not be stored is tried again on later claims, at most this many claims in all, then given up. */
 const MAX_NOTICE_ATTEMPTS = MAX_EVENT_ATTEMPTS + 2;
@@ -230,7 +233,7 @@ type SweepClaim = { run: { id: string; slot: string | null; trigger: 'scheduled'
  */
 export function createBrain(options: BrainOptions) {
   const { queue, proactive, now } = options;
-  const emit = (level: 'info' | 'warn', message: 'pi.brain' | 'pi.brain_tick' | 'pi.brain_state', data: LogFields) => {
+  const emit = (level: 'info' | 'warn', message: 'pi.brain' | 'pi.brain_tick' | 'pi.brain_state' | 'pi.unbacked_action_claim', data: LogFields) => {
     try { options.logger?.[level]?.(data, message); } catch { /* Logging cannot change a wake. */ }
   };
   const log = (level: 'info' | 'warn', data: LogFields & { reason: BrainLogReason }) => emit(level, 'pi.brain', data);
@@ -557,6 +560,28 @@ export function createBrain(options: BrainOptions) {
   // A failure that stays the same is logged once, not on every 30 s tick.
   let receiptStoreDown = false;
   let receiptPolicyDown = false;
+  // Last delivered receipt per tool in this process (supplements the persistent receipt store when it is absent or unreadable).
+  const lastDeliveredByTool = new Map<string, DeliveredActionSnapshot>();
+
+  async function priorDeliveredFor(
+    actions: readonly { readonly tool: string; readonly certainty: PiActionCertainty }[],
+  ): Promise<ReadonlyMap<string, DeliveredActionSnapshot>> {
+    const merged = new Map<string, DeliveredActionSnapshot>(lastDeliveredByTool);
+    const failedTools = [...new Set(actions.filter(action => action.certainty === 'failed').map(action => action.tool))];
+    if (failedTools.length && options.actionReceipts?.latestDelivered) {
+      const stored = await options.actionReceipts.latestDelivered(options.owner, failedTools).catch(() => undefined);
+      if (stored) for (const [tool, snapshot] of stored) merged.set(tool, snapshot);
+    }
+    return merged;
+  }
+
+  function rememberDelivered(
+    actions: readonly { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }[],
+  ): void {
+    for (const action of actions) {
+      lastDeliveredByTool.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation });
+    }
+  }
 
   async function flushReadyActionReceipts(): Promise<void> {
     const store = options.actionReceipts;
@@ -574,21 +599,28 @@ export function createBrain(options: BrainOptions) {
       }
       receiptStoreDown = false;
       if (!claimed) return;
+      const prior = await priorDeliveredFor(claimed.actions);
+      const { kept, dropped } = reconcileWakeActions(claimed.actions, prior);
+      if (dropped.length) {
+        await Promise.all(dropped.map(action => store.discard(options.owner, action.id, claimToken).catch(() => undefined)));
+      }
+      if (!kept.length) continue;
       const delivery = await receiptDelivery();
       if (!delivery) {
         await store.release(options.owner, claimed.runId, claimToken).catch(() => undefined);
-        if (!receiptPolicyDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length, failure: 'policy_unavailable' });
+        if (!receiptPolicyDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: kept.length, failure: 'policy_unavailable' });
         receiptPolicyDown = true;
         return;
       }
       receiptPolicyDown = false;
       let delivered = 0;
       try {
-        for (const group of actionReceiptMessages(claimed.actions)) {
+        for (const group of actionReceiptMessages(kept)) {
           // The message, the outbox row and the coverage of these receipts commit together, so a failure here leaves them all pending.
           const receipt = await options.comms.send({ ...receiptMessage(group, delivery), actionClaimToken: claimToken },
-            { runId: claimed.runId, sent: [], actions: [...claimed.actions], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+            { runId: claimed.runId, sent: [], actions: [...kept], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
           delivered += group.actions.length;
+          rememberDelivered(group.actions);
           log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
         }
       } catch (error) {
@@ -599,12 +631,12 @@ export function createBrain(options: BrainOptions) {
         try {
           await store.release(options.owner, claimed.runId, claimToken, { retryAt, abandon });
         } catch {
-          if (!receiptStoreDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length - delivered, failure: 'store_unavailable' });
+          if (!receiptStoreDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: kept.length - delivered, failure: 'store_unavailable' });
           receiptStoreDown = true;
           return;
         }
         log('warn', { reason: abandon ? 'action_receipt_abandoned' : 'action_receipt_delivery_failed',
-          actions: claimed.actions.length - delivered, attempt,
+          actions: kept.length - delivered, attempt,
           failure: error instanceof BrainCommsRefusal ? error.reason : 'delivery_error' });
       }
     }
@@ -612,20 +644,30 @@ export function createBrain(options: BrainOptions) {
 
   async function notifyDurableActions(outcome: PiBrainRunResult): Promise<void> {
     const covered = new Set((outcome.run.sent ?? []).flatMap(message => message.actionIds ?? []));
-    const actions = (outcome.run.actions ?? []).filter(action => !covered.has(action.id));
-    if (!actions.length) return;
-    if (options.actionReceipts && actions.every(action => action.receiptPersisted === true)) {
+    const allActions = outcome.run.actions ?? [];
+    rememberDelivered(allActions.filter(action => covered.has(action.id)));
+    const uncovered = allActions.filter(action => !covered.has(action.id));
+    if (!uncovered.length) return;
+    if (options.actionReceipts && uncovered.every(action => action.receiptPersisted === true)) {
       try {
         await options.actionReceipts.ready(options.owner, outcome.run.runId);
         await flushReadyActionReceipts();
       } catch {
-        log('warn', { reason: 'action_receipt_delivery_failed', actions: actions.length, failure: 'store_unavailable' });
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: uncovered.length, failure: 'store_unavailable' });
       }
       return;
     }
+    const prior = await priorDeliveredFor(uncovered);
+    const { kept, dropped } = reconcileWakeActions(uncovered, prior);
+    if (dropped.length && options.actionReceipts) {
+      await Promise.all(dropped
+        .filter(action => action.receiptPersisted === true)
+        .map(action => options.actionReceipts!.discard(options.owner, action.id).catch(() => undefined)));
+    }
+    if (!kept.length) return;
     // Nothing is stored to recover from, so the message is stored now; a failed policy read must not drop it.
     const delivery = await receiptDelivery() ?? { push: true };
-    for (const group of actionReceiptMessages(actions)) {
+    for (const group of actionReceiptMessages(kept)) {
       let lastError: unknown;
       let stored = false;
       for (let attempt = 0; attempt < 3 && !stored; attempt += 1) {
@@ -633,6 +675,7 @@ export function createBrain(options: BrainOptions) {
           // Do not pass an aborted wake signal: the durable chat/outbox write must survive a model timeout after a tool committed.
           const receipt = await options.comms.send(receiptMessage(group, delivery), outcome.run, AbortSignal.timeout(15_000));
           log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
+          rememberDelivered(group.actions);
           stored = true;
         } catch (error) {
           lastError = error;
@@ -1100,22 +1143,51 @@ export function createBrain(options: BrainOptions) {
       if (message.text) {
         // What the look changed goes into the check-in, as message_dan does elsewhere: one message that covers the receipts. When
         // the two do not fit or cannot be sent together, the check-in goes alone and the receipts follow on their own.
-        const actions = outcome.run.actions ?? [];
+        const rawActions = outcome.run.actions ?? [];
+        const prior = await priorDeliveredFor(rawActions);
+        const { kept: actions, dropped } = reconcileWakeActions(rawActions, prior);
+        if (dropped.length) {
+          const droppedIds = new Set(dropped.map(action => action.id));
+          if (outcome.run.actions) {
+            for (let index = outcome.run.actions.length - 1; index >= 0; index -= 1) {
+              if (droppedIds.has(outcome.run.actions[index]!.id)) outcome.run.actions.splice(index, 1);
+            }
+          }
+          if (options.actionReceipts) {
+            await Promise.all(dropped
+              .filter(action => action.receiptPersisted === true)
+              .map(action => options.actionReceipts!.discard(options.owner, action.id).catch(() => undefined)));
+          }
+        }
         const hasSucceededAction = actions.some(action => action.certainty === 'confirmed' || action.certainty === 'reported');
         const unbackedClaim = !hasSucceededAction && claimsUnbackedAction(message.text);
-        const baseText = unbackedClaim
-          ? `${clipGraphemes(message.text.trim(), MAX_BRAIN_MESSAGE_CHARACTERS - UNCONFIRMED_ACTION_NOTE.length - 2)}\n\n${UNCONFIRMED_ACTION_NOTE}`
-          : message.text;
-        const baseMessage = unbackedClaim ? { ...message, text: baseText } : message;
+        let baseText = message.text;
+        if (unbackedClaim) {
+          const trimmed = message.text.trim();
+          const note = unconfirmedActionNote(trimmed);
+          const flagged = `${trimmed}\n\n${note}`;
+          const noteAppended = Array.from(flagged).length <= MAX_BRAIN_MESSAGE_CHARACTERS;
+          // Never clip model text to make room for the note: if it does not fit, send unchanged and only log.
+          if (noteAppended) baseText = flagged;
+          emit('warn', 'pi.unbacked_action_claim', { surface: 'morning_checkin', noteAppended });
+        }
+        const baseMessage = baseText !== message.text ? { ...message, text: baseText } : message;
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
           ? { ...baseMessage, text: told, actionIds: actions.map(action => action.id),
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
-          await (withActions
-            ? options.comms.send(withActions, outcome.run, signal).catch(() => options.comms.send(baseMessage, outcome.run, signal))
-            : options.comms.send(baseMessage, outcome.run, signal));
+          if (withActions) {
+            try {
+              await options.comms.send(withActions, outcome.run, signal);
+              rememberDelivered(actions);
+            } catch {
+              await options.comms.send(baseMessage, outcome.run, signal);
+            }
+          } else {
+            await options.comms.send(baseMessage, outcome.run, signal);
+          }
           morningMessageSent = true;
         } catch { morningFailure = 'morning_delivery_failed'; }
       } else morningFailure = 'morning_message_missing';

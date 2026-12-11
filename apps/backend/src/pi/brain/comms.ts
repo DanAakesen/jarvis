@@ -48,8 +48,50 @@ export function safeActionConfirmation(action: {
   if (!shouldRedact(action.confirmation)) return action.confirmation;
   if (action.certainty === 'reported') return 'A connected service reported a change I asked for, but sensitive details were withheld and I could not verify it. Please check.';
   if (action.certainty === 'unconfirmed') return 'I tried to make a change for you but could not confirm it, and sensitive details were withheld. It may have happened, so please check.';
-  if (action.certainty === 'failed') return 'I tried to make a change for you, but it did not work and sensitive details were withheld.';
+  if (action.certainty === 'failed') return 'I tried to make a change for you, but it reported an error and sensitive details were withheld.';
   return 'I made a change for you, but sensitive details were withheld.';
+}
+
+export interface DeliveredActionSnapshot {
+  readonly certainty: PiActionCertainty;
+  readonly confirmation: string;
+}
+
+/**
+ * Reconciles wake action receipts before delivering them:
+ * 1. Drops a `failed` receipt when a later call to the same tool in the same run succeeded (`confirmed` or `reported`).
+ * 2. Merges repeating identical `failed` receipts for the same tool (within the wake or continuing from the last delivered
+ *    receipt for that tool) so the owner is told once until the failure changes or recovers.
+ */
+export function reconcileWakeActions<T extends { readonly tool: string; readonly certainty: PiActionCertainty; readonly confirmation: string }>(
+  actions: readonly T[],
+  priorByTool?: ReadonlyMap<string, DeliveredActionSnapshot>,
+): { readonly kept: T[]; readonly dropped: T[] } {
+  const lastSuccessAt = new Map<string, number>();
+  actions.forEach((action, index) => {
+    if (action.certainty === 'confirmed' || action.certainty === 'reported') {
+      lastSuccessAt.set(action.tool, index);
+    }
+  });
+  const seen = new Map<string, DeliveredActionSnapshot>(priorByTool);
+  const kept: T[] = [];
+  const dropped: T[] = [];
+  actions.forEach((action, index) => {
+    if (action.certainty === 'failed') {
+      if ((lastSuccessAt.get(action.tool) ?? -1) > index) {
+        dropped.push(action);
+        return;
+      }
+      const previous = seen.get(action.tool);
+      if (previous?.certainty === 'failed' && previous.confirmation === action.confirmation) {
+        dropped.push(action);
+        return;
+      }
+    }
+    kept.push(action);
+    seen.set(action.tool, { certainty: action.certainty, confirmation: action.confirmation });
+  });
+  return { kept, dropped };
 }
 
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };

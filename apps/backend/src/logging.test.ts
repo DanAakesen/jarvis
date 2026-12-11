@@ -424,6 +424,23 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports only surface and noteAppended on pi.unbacked_action_claim', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.warn({ surface: 'message_dan', noteAppended: false, text: 'private message', tool: 'private' }, 'pi.unbacked_action_claim');
+    logger.warn({ surface: 'private', noteAppended: 'yes' }, 'pi.unbacked_action_claim');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+      surface: 'message_dan', noteAppended: false,
+    });
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it('exports only the bounded fields of a pi.mcp_tool and never arguments, results or the turn reference', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

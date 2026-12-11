@@ -41,11 +41,12 @@ export interface PiActionReceiptFailure {
 export interface PiActionReceiptStore {
   record(action: PiActionReceipt): Promise<void>;
   settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation'>): Promise<void>;
-  discard(owner: string, id: string): Promise<void>;
+  discard(owner: string, id: string, claimToken?: string): Promise<void>;
   ready(owner: string, runId: string): Promise<void>;
   touch(owner: string, runId: string): Promise<void>;
   claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
+  latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, Pick<PiActionReceipt, 'certainty' | 'confirmation'>>>;
 }
 
 interface ActionRow {
@@ -96,11 +97,38 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .query(`UPDATE dbo.pi_action_receipts SET certainty = @certainty, confirmation = @confirmation,
           updated_at = SYSUTCDATETIME() WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL;`);
     },
-    async discard(ownerInput, id) {
+    async discard(ownerInput, id, claimToken) {
       ownReceipt(ownerInput, id);
-      await pool.request().input('id', sql.UniqueIdentifier, canonical(id)).input('owner', sql.UniqueIdentifier, ownerId)
+      if (claimToken !== undefined && !validUuid(claimToken)) throw new TypeError('Invalid PI action receipt claim');
+      await pool.request()
+        .input('id', sql.UniqueIdentifier, canonical(id))
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('claim', sql.UniqueIdentifier, claimToken === undefined ? null : canonical(claimToken))
         .query(`DELETE dbo.pi_action_receipts WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL
-          AND lease_owner IS NULL;`);
+          AND ((@claim IS NULL AND lease_owner IS NULL) OR (@claim IS NOT NULL AND lease_owner = @claim));`);
+    },
+
+    async latestDelivered(ownerInput, tools) {
+      if (canonical(ownerInput) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
+      const uniqueTools = [...new Set(tools.filter(tool => /^[a-z][a-z0-9_]{0,127}$/u.test(tool)))].slice(0, 50);
+      if (uniqueTools.length === 0) return new Map();
+      const request = pool.request().input('owner', sql.UniqueIdentifier, ownerId);
+      const placeholders = uniqueTools.map((tool, index) => {
+        request.input(`tool${index}`, sql.VarChar(128), tool);
+        return `@tool${index}`;
+      });
+      const result = await request.query<Pick<ActionRow, 'tool' | 'certainty' | 'confirmation'>>(`WITH latest AS (
+        SELECT tool, certainty, confirmation,
+          ROW_NUMBER() OVER (PARTITION BY tool ORDER BY created_at DESC, id DESC) AS rn
+        FROM dbo.pi_action_receipts
+        WHERE owner_object_id = @owner AND message_id IS NOT NULL AND tool IN (${placeholders.join(', ')})
+      )
+      SELECT tool, certainty, confirmation FROM latest WHERE rn = 1;`);
+      const out = new Map<string, Pick<PiActionReceipt, 'certainty' | 'confirmation'>>();
+      for (const row of result.recordset ?? []) {
+        out.set(row.tool, { certainty: row.certainty, confirmation: row.confirmation });
+      }
+      return out;
     },
 
     async ready(ownerInput, runId) {

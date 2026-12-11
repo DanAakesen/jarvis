@@ -342,6 +342,21 @@ export function createPiMcpRoutes(options: {
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
       boundedConfirmation(safeActionConfirmation({ certainty, confirmation }));
+    const dropRecoveredFailures = async (settledId: string): Promise<void> => {
+      const stillCovered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
+      const superseded: string[] = [];
+      for (let index = (brain.actions?.length ?? 0) - 1; index >= 0; index -= 1) {
+        const candidate = brain.actions![index]!;
+        if (candidate.id === settledId) continue;
+        if (candidate.tool === tool && candidate.certainty === 'failed' && !stillCovered.has(candidate.id)) {
+          brain.actions!.splice(index, 1);
+          if (candidate.receiptPersisted && store) superseded.push(candidate.id);
+        }
+      }
+      if (superseded.length) {
+        await Promise.all(superseded.map(oldId => store!.discard(owner, oldId).catch(() => undefined)));
+      }
+    };
     const covered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
     const existing = brain.actions?.find(entry => entry.asked === asked && entry.certainty === 'unconfirmed' && !covered.has(entry.id));
     if (existing) {
@@ -358,6 +373,7 @@ export function createPiMcpRoutes(options: {
           const settled = { certainty, confirmation: line(certainty, confirmation) };
           replace(settled);
           if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+          if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
         },
         /** Reused receipts stay `unconfirmed` on an unchanged or refused retry because the first attempt may still have committed. */
         async discard(): Promise<void> { /* keep the earlier unconfirmed receipt */ },
@@ -389,6 +405,7 @@ export function createPiMcpRoutes(options: {
         const settled = { certainty, confirmation: line(certainty, confirmation) };
         replace(settled);
         if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+        if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
       },
       /** The tool did not change anything, so there is nothing to tell the owner. */
       async discard(): Promise<void> {
@@ -490,7 +507,7 @@ export function createPiMcpRoutes(options: {
       grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
       if (done.readOnly) grant.remote.unverified -= 1;
       grant.results.push({ tool: name, outcome: done.outcome });
-      if (done.outcome === 'ok' && remoteEffect !== 'read' && !done.readOnly) grant.actions.count += 1;
+      if (done.outcome === 'ok' && remoteEffect === 'action') grant.actions.count += 1;
       let actionReceiptId: string | undefined;
       if (ahead) {
         if (done.outcome === 'ok') {
@@ -505,7 +522,7 @@ export function createPiMcpRoutes(options: {
           actionReceiptId = ahead.id;
         }
       }
-      if (!grant.brain && !grant.smoke && remoteEffect !== 'read' && !done.readOnly &&
+      if (!grant.brain && !grant.smoke && remoteEffect === 'action' &&
           (done.outcome === 'ok' || (done.outcome === 'error' && !done.outcomeUnknown))) {
         grant.receipts.push({
           confirmation: done.outcome === 'ok'
@@ -817,13 +834,10 @@ export function createPiMcpRoutes(options: {
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
               !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
-            const unconfirmed = outcome === 'ok' && effect === 'action' && tool.receipt !== undefined &&
-              receiptOutcome(tool.receipt, input.arguments, parsed.result).kind !== 'changed';
             grant.receipts.push({
               confirmation: parsed.confirmation,
               action: effect === 'action',
               ...(outcome !== 'ok' ? { failed: true } : {}),
-              ...(unconfirmed ? { unconfirmed: true } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.

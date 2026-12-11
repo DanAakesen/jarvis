@@ -808,10 +808,32 @@ describe('background delivery after durable actions', () => {
       sent: true,
       push: 'refused',
       pushed: false,
-      pushNote: expect.stringContaining('refused'),
+      pushNote: expect.stringContaining('approval notification was already delivered'),
       unconfirmedActionClaim: true,
     });
+    expect(String((unbacked.result as { pushNote?: string }).pushNote)).toContain('Do not resend');
     expect(conversations.messages.at(-1)?.text).toContain('Note: no confirmed action receipt backs the change claimed above.');
+
+    // A Danish wake message gets the Danish note; a near-limit message is never clipped to make room for the note.
+    const danish = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Jeg har opdateret din kalender for udrulningen.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(danish.outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toContain('Bemærk: ingen bekræftet kvittering understøtter den ændring, der nævnes ovenfor.');
+
+    const nearLimit = `I updated the calendar for the deploy window. ${'a'.repeat(1_430)}`;
+    const unclipped = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: nearLimit,
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(unclipped.outcome).toBe('ok');
+    expect(unclipped.result).toMatchObject({ unconfirmedActionClaim: true });
+    expect(conversations.messages.at(-1)?.text).toBe(nearLimit);
 
     // Once a confirmed receipt exists on the wake, a similar claim is not flagged.
     grant.brain!.actions = [{
@@ -826,6 +848,29 @@ describe('background delivery after durable actions', () => {
     });
     expect(backed.outcome).toBe('ok');
     expect(backed.result).not.toHaveProperty('unconfirmedActionClaim');
-    expect(conversations.messages.at(-1)?.text).not.toContain('No confirmed action receipt');
+    expect(conversations.messages.at(-1)?.text).not.toContain('no confirmed action receipt');
+  }, 15_000);
+
+  it.each(['queued', 'failed'] as const)('tells the model not to resend message_dan when push state is %s', async (pushResult) => {
+    const { tool, wake } = setupWith({ pushResult }, []);
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-push-1', identity: 'github:workflow_run:43', label: 'Deploy 43',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.discovered.add('message_dan');
+    const answer = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Deploy 43 finished cleanly.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-push-1'],
+      },
+    });
+    expect(answer.outcome).toBe('ok');
+    expect(answer.result).toMatchObject({
+      sent: true,
+      push: pushResult,
+      pushed: false,
+      pushNote: expect.stringContaining('Do not resend'),
+    });
   }, 15_000);
 });

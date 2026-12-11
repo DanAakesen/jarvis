@@ -126,6 +126,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
+  'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.smoke_failed', 'pi.watches', 'pi.rehearsal', 'pi.rehearsal_failed', 'pi.rehearsal_listener_unavailable',
   'weather.phase',
@@ -739,6 +740,12 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       fields.activationId = input.activationId;
     }
     if (input.msg === 'pi.watches' && input.reason === 'watch_index_refresh_failed') fields.reason = input.reason;
+    return fields;
+  }
+  if (input.msg === 'pi.unbacked_action_claim') {
+    const fields: Record<string, unknown> = {};
+    if (input.surface === 'message_dan' || input.surface === 'morning_checkin') fields.surface = input.surface;
+    if (typeof input.noteAppended === 'boolean') fields.noteAppended = input.noteAppended;
     return fields;
   }
   if (input.msg === 'pi.conversation_cleanup_failed') {

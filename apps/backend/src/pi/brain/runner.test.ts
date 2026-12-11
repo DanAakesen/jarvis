@@ -1101,31 +1101,62 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
-  it('reports a failed wake action plainly to Dan instead of dropping it silently', async () => {
+  it('reports a failed wake action once and suppresses repeating identical failures until they change', async () => {
+    let errorMessage = 'I tried to update the meeting, but it reported an error: quota exceeded.';
+    let wakeNumber = 0;
     const t = setup({ decide: async ({ run }) => {
+      wakeNumber += 1;
       run.actions!.push({
-        id: 'action-failed', tool: 'calendar_update_event', certainty: 'failed',
-        confirmation: 'I tried to update the meeting, but it did not work: quota exceeded.',
+        id: `action-failed-${wakeNumber}`, tool: 'calendar_update_event', certainty: 'failed',
+        confirmation: errorMessage,
       });
       return { text: 'Reviewed.' };
     } });
     await t.enqueue(failedReminder);
     expect((await t.tick()).outcome).toBe('done');
     expect(sentToDan(t).map(message => message.text)).toEqual([
-      'I tried to update the meeting, but it did not work: quota exceeded.',
+      'I tried to update the meeting, but it reported an error: quota exceeded.',
     ]);
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence).toMatchObject({
       notificationTitle: 'A Jarvis action failed',
     });
+
+    // Same continuing failure on the next wake is merged so Dan is not pushed again.
+    t.advance(MIN_WAKE_GAP_MS + 60_000);
+    await t.enqueue(event(2));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t)).toHaveLength(1);
+
+    // Once the error changes, Dan is told about the new failure.
+    errorMessage = 'I tried to update the meeting, but it reported an error: auth expired.';
+    t.advance(MIN_WAKE_GAP_MS + 60_000);
+    await t.enqueue(event(3));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I tried to update the meeting, but it reported an error: quota exceeded.',
+      'I tried to update the meeting, but it reported an error: auth expired.',
+    ]);
   });
 
-  it('flags an unbacked action claim in a 07:00 check-in when no confirmed receipt backs it', async () => {
-    const t = setup({ decide: async () => ({
-      text: JSON.stringify({ title: 'Morning update', message: 'Good morning, Dan. I updated your calendar for today.' }),
+  it('flags an unbacked action claim in a 07:00 check-in without clipping near-limit text', async () => {
+    const logs = captureLogs();
+    const nearLimit = `Good morning, Dan. I updated your calendar for today. ${'a'.repeat(1_420)}`;
+    let message = 'Good morning, Dan. I updated your calendar for today.';
+    const t = setup({ logger: logs.logger, decide: async () => ({
+      text: JSON.stringify({ title: 'Morning update', message }),
     }) });
     await t.ready;
     await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
     expect(sentToDan(t)[0]?.text).toContain('Note: no confirmed action receipt backs the change claimed above.');
+
+    message = nearLimit;
+    t.advance(24 * 60 * 60_000);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-17T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t)[1]?.text).toBe(nearLimit);
+    expect(logs.named('pi.unbacked_action_claim').map(({ data }) => data)).toEqual([
+      { surface: 'morning_checkin', noteAppended: true },
+      { surface: 'morning_checkin', noteAppended: false },
+    ]);
   });
 
   it('fails the morning sweep when PI returns no message', async () => {

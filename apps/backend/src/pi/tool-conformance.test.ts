@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { MAX_CATALOGUE_BYTES, MAX_TOOL_DESCRIPTION_CHARACTERS, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool, type RegisteredTool } from '../core/tool-registry.js';
 import { readOnlyTools, writingTools } from '../core/tool-effects.js';
+import { isBrainOnlyTool } from './brain/policy.js';
 import { compactLargeSchema } from './compact-schema.js';
 import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js';
 import { coreGroup } from './conformance/groups/core.testkit.js';
@@ -137,31 +138,46 @@ describe('composition', () => {
   });
 
   it('requires every wake-reachable action tool to declare a receipt or refuse its writes in a wake', () => {
-    const brainOnly = new Set(['message_dan', 'pi_note', 'pi_record_inbox_trail', 'pi_memory_append']);
     const missing: string[] = [];
     for (const tool of tools) {
-      if (!isWakeTool(tool.name) || brainOnly.has(tool.name) || isSituationActivationTool(tool.name)) continue;
-      if (tool.execution === undefined) continue;
+      if (!isWakeTool(tool.name) || isBrainOnlyTool(tool.name) || isSituationActivationTool(tool.name)) continue;
       if (tool.receipt !== undefined) continue;
-      if (tool.execution.kind === 'action') {
-        if (!tool.wakeRefusal) missing.push(`${tool.name} (action)`);
-      } else if (tool.execution.kind === 'by_operation') {
-        const readOps = new Set(tool.execution.read);
-        const prop = (tool.inputSchema as { properties?: Record<string, { enum?: readonly unknown[] }> }).properties?.[tool.execution.field];
-        const ops = Array.isArray(prop?.enum) ? prop.enum.filter((v): v is string => typeof v === 'string') : [];
-        const writeOps = ops.filter((op) => !readOps.has(op));
-        if (writeOps.length === 0) {
-          if (!tool.wakeRefusal) missing.push(`${tool.name} (by_operation without enum or wakeRefusal)`);
-        } else {
-          for (const op of writeOps) {
-            if (!tool.wakeRefusal?.({ [tool.execution.field]: op })) {
-              missing.push(`${tool.name}.${op}`);
-            }
+      const meta = tool.execution;
+      if (!meta) continue;
+      const cases: { label: string; args: Record<string, unknown> }[] = [];
+      if (meta.operation) {
+        const { field, effects } = meta.operation;
+        for (const op of Object.keys(effects)) {
+          if (op === '*') {
+            cases.push({ label: `${field}=<default>`, args: {} });
+            cases.push({ label: `${field}=<other>`, args: { [field]: '__other__' } });
+          } else {
+            const value = op === 'true' ? true : op === 'false' ? false : op;
+            cases.push({ label: `${field}=${op}`, args: { [field]: value } });
           }
         }
+        if (!Object.hasOwn(effects, '*')) cases.push({ label: `${field}=<omitted>`, args: {} });
+      } else {
+        cases.push({ label: 'default', args: {} });
+      }
+      for (const { label, args } of cases) {
+        if (effectOf(tool, args) !== 'action') continue;
+        if (!tool.wakeRefusal?.(args)) missing.push(`${tool.name} (${label})`);
       }
     }
-    expect(missing, 'wake-reachable action tools without receipt or wakeRefusal').toEqual([]);
+    expect(missing, 'wake-reachable action tools without receipt or explicit wakeRefusal').toEqual([]);
+    const weather = tools.find((tool) => tool.name === 'weather');
+    expect(weather).toBeDefined();
+    expect(isWakeTool('weather')).toBe(true);
+    expect(effectOf(weather!, { report: false })).toBe('read');
+    expect(weather!.wakeRefusal?.({ report: false })).toBeUndefined();
+    expect(weather!.wakeRefusal?.({})).toContain('report: false');
+    for (const gymName of ['gym_lifts', 'gym_sessions']) {
+      const gym = tools.find((tool) => tool.name === gymName);
+      expect(gym).toBeDefined();
+      expect(effectOf(gym!, { operation: 'list' })).toBe('read');
+      expect(gym!.wakeRefusal?.({ operation: 'list' })).toBeUndefined();
+    }
   });
 });
 

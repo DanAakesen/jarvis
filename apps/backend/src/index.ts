@@ -1363,6 +1363,7 @@ try {
         inbox: inboxStore,
         ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist, liveXContext.textUnavailable) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
+        ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
         now: () => new Date(),
       }) : []),
       ...(brainComms && piStore ? [createProactiveMessageFeedbackTool(piStore, config.auth.ownerObjectId)] : []),
