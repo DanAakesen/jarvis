@@ -12,7 +12,7 @@ export interface AppearancePreferences {
   glow?: number;
   motion?: 'full' | 'calm' | 'reduced';
   radius?: number;
-  density?: 'compact' | 'comfortable';
+  density?: 'compact' | 'cosy' | 'standard' | 'spacious' | 'comfortable';
 }
 
 /** A partial appearance update; colours may be null to clear an override. */
