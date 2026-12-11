@@ -66,11 +66,11 @@ enum JarvisWheelEmphasis {
         faintestOpacity + (1 - faintestOpacity) * Double(closeness(rows: rows))
     }
 
-    /// How many rows a view's centre is from the selection line, `selection` points below the scroll view's top. The
-    /// frame in the scroll view's space always resolves while the view is in the wheel (`bounds(of:)` can be nil,
-    /// which left every title at the far size).
+    /// How many rows a view's centre is from the selection line. Both are on screen (global) coordinates: the wheel
+    /// records where its top is once, and `selection` is that top plus the line. The scroll view's own coordinate
+    /// space did not resolve inside the wheel's rows, which left every title at the far size.
     nonisolated static func rows(_ proxy: GeometryProxy, selection: CGFloat, row: CGFloat) -> CGFloat {
-        abs(proxy.frame(in: .scrollView).midY - selection) / max(1, row)
+        abs(proxy.frame(in: .global).midY - selection) / max(1, row)
     }
 }
 
@@ -375,6 +375,8 @@ struct JarvisMoreSheet: View {
     @State private var dragDown: CGFloat = 0
     /// The title on the selection line once the wheel settles.
     @State private var selected: JarvisDestination? = JarvisMorePages.opensOn
+    /// The wheel's top on screen; the selection line is measured from it (`JarvisWheelEmphasis.rows`).
+    @State private var wheelTop: CGFloat = 0
     /// When the last lift ended. A row's tap is ignored while a title is lifted and just after, so releasing a held
     /// title never also opens its page, whichever of the two gestures hears the finger leave first.
     @State private var liftEndedAt = Date.distantPast
@@ -448,6 +450,7 @@ struct JarvisMoreSheet: View {
                 .scrollTargetLayout()
             }
             .scrollIndicators(.hidden)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { wheelTop = $0 }
             .scrollTargetBehavior(.viewAligned)
             .scrollPosition(id: $selected, anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
             .scrollDisabled(shell?.lifted != nil)
@@ -467,7 +470,7 @@ struct JarvisMoreSheet: View {
         let isEnabled = destination.isNavigable
         let isHeld = shell?.lifted == destination
         let title = JarvisMorePages.title(destination, language: language)
-        let line = selectionY
+        let line = wheelTop + selectionY
         let row = JarvisShellMetrics.wheelRow
         // Reduce Motion: no size or light that moves with the scroll; the settled title is marked, the rest are not.
         let isStatic = reduceMotion

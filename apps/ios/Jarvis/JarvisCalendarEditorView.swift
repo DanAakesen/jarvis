@@ -299,32 +299,44 @@ struct JarvisCalendarEditorBox: View {
         case (.monthly, _): "Monthly"
         default: "Yearly"
         }
+        // The repeat summary is never cut short: when it and the reminder do not fit on one row, the reminder takes
+        // its own row (#2436).
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            fieldRow("Repeat") {
-                Menu {
-                    repeatOption("Never", .never)
-                    repeatOption("Daily", .daily)
-                    repeatOption("Weekly", .weekly)
-                    repeatOption("Monthly", .monthly)
-                    repeatOption("Yearly", .yearly)
-                    Button("Custom") {
-                        if rule.choice == .never {
-                            session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
-                        }
-                        session.customRepeatOpen = true
-                    }
-                    .accessibilityIdentifier("calendar.editor.repeat.custom")
-                } label: {
-                    JarvisCalendarChipLabel(title: summary, systemImage: "repeat", trailingImage: "chevron.down",
-                                            isOn: rule.choice != .never)
+            ViewThatFits(in: .horizontal) {
+                fieldRow("Repeat") {
+                    repeatMenu(summary: summary, rule: rule)
+                    Spacer(minLength: theme.spacing.small)
+                    reminderMenu
                 }
-                .menuIndicator(.hidden)
-                .accessibilityIdentifier("calendar.editor.repeat.menu")
-                Spacer(minLength: 0)
-                reminderMenu
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                    fieldRow("Repeat") { repeatMenu(summary: summary, rule: rule) }
+                    fieldRow("Remind") { reminderMenu }
+                }
             }
             if custom { repeatBox }
         }
+    }
+
+    private func repeatMenu(summary: String, rule: JarvisCalendarRecurrenceDraft) -> some View {
+        Menu {
+            repeatOption("Never", .never)
+            repeatOption("Daily", .daily)
+            repeatOption("Weekly", .weekly)
+            repeatOption("Monthly", .monthly)
+            repeatOption("Yearly", .yearly)
+            Button("Custom") {
+                if rule.choice == .never {
+                    session.updateRepeat { rule, start, calendar in rule.choose(.weekly, anchor: start, calendar: calendar) }
+                }
+                session.customRepeatOpen = true
+            }
+            .accessibilityIdentifier("calendar.editor.repeat.custom")
+        } label: {
+            JarvisCalendarChipLabel(title: summary, systemImage: "repeat", trailingImage: "chevron.down",
+                                    isOn: rule.choice != .never)
+        }
+        .menuIndicator(.hidden)
+        .accessibilityIdentifier("calendar.editor.repeat.menu")
     }
 
     private func repeatOption(_ title: String, _ choice: JarvisCalendarRecurrenceDraft.Choice) -> some View {
