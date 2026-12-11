@@ -294,6 +294,7 @@ struct ContentView: View {
                     }
                     .jarvisSwipeBack()
                 }
+                .id(JarvisCarryOver.stackIdentity(navigation.currentDestination))
                 // Every page, the root and each pushed page alike, reaches under the navigation (#2436) and keeps the
                 // navigation's height as bottom safe area (`jarvisDockClearance`), so its own bottom docks (the Home
                 // composer, floating bars, the note reader's Back and More) sit above it as ScreenPhoneApp and

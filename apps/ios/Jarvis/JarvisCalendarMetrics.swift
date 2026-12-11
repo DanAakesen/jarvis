@@ -7,7 +7,10 @@ enum JarvisCalendarMetrics {
     /// Week: one hour is 40 pt, so a half-hour event holds a line of the 12 pt title; the day scrolls.
     static let hourHeight: CGFloat = 40
     static let firstVisibleHour: CGFloat = 7
-    static let gutterWidth: CGFloat = 30
+    /// The hour gutter: wide enough for the one-line "all day" label at the 12 pt floor; it scales with the text.
+    static let gutterWidth: CGFloat = 42
+    /// Only a very large text size may shrink "all day" a little to keep it on one line.
+    static let allDayLabelLeastScale: CGFloat = 0.85
     static let allDayRowMinHeight: CGFloat = 24
     /// Room above the first hour line of the week grid, so the label centred on it is never cut (#2436).
     static let gridTopInset: CGFloat = 10
@@ -22,6 +25,16 @@ enum JarvisCalendarMetrics {
     static let minimumEventHeight: CGFloat = 21
     /// The text inset of every event block, on all sides (#2436).
     static let blockInset: (horizontal: CGFloat, vertical: CGFloat) = (5, 3)
+    /// A block narrower than this (overlapping events side by side) keeps `narrowBlockInset` at the sides and lets
+    /// its title wrap at any character, so it shows letters, never only an ellipsis (#2436).
+    static let narrowBlockWidth: CGFloat = 40
+    static let narrowBlockInset: CGFloat = 2
+
+    /// Sideways paging (`JarvisCalendarPaging`): a drag pages only when it is this much wider than tall; it commits
+    /// past this share of the width (or a fling twice as far); the next period enters one frame after the jump.
+    static let pagingAxisRatio: CGFloat = 1.2
+    static let pagingCommitShare: CGFloat = 0.25
+    static let pagingEntryDelayMilliseconds = 16
     /// The editor box is scrolled to start at least this share of the visible height below the top, so a long event
     /// above it never leaves the box too little room.
     static let editorLeadShare: CGFloat = 0.3

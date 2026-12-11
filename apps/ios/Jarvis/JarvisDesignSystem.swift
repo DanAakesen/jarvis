@@ -156,9 +156,12 @@ enum JarvisFont {
         weight.fontFaceName(mono: mono)
     }
 
-    static func font(_ role: Role) -> Font {
+    /// A role of the scale. `weight` and `mono` change the face only, never the size, so emphasis inside a role
+    /// (a bold row title, a monospaced code line) stays on the scale. System text styles (`.caption`, `.footnote`,
+    /// `.headline`) are not used on iPhone: they sit outside the scale and under the 12 pt floor (#2436).
+    static func font(_ role: Role, weight: JarvisFontWeight? = nil, mono: Bool? = nil) -> Font {
         let style = JarvisDesignTokens.typeStyle(role)
-        let font = Font.custom(name(style.weight, mono: style.isMono), size: CGFloat(style.size),
+        let font = Font.custom(name(weight ?? style.weight, mono: mono ?? style.isMono), size: CGFloat(style.size),
                                relativeTo: textStyle(role))
         return style.isNumeral ? font.monospacedDigit() : font
     }

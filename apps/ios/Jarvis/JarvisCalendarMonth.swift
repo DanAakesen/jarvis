@@ -22,12 +22,6 @@ struct JarvisCalendarMonth: View {
                         ForEach(grid, id: \.self) { day in cell(day) }
                     }
                 }
-                .gesture(
-                    DragGesture(minimumDistance: theme.spacing.xLarge).onEnded { value in
-                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                        model.shift(by: value.translation.width < 0 ? 1 : -1)
-                    }
-                )
                 selectedList
             }
             .padding(.horizontal, theme.spacing.small)

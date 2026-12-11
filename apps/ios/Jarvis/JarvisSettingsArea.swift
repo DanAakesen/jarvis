@@ -513,29 +513,22 @@ struct JarvisSettingsArea: View {
             JarvisSettingsNotificationsPage()
         case .savedMemories:
             JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         case .trainingTargets:
             JarvisTargetsSettingsView(
                 client: client, language: language, kind: .training, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
-            .toolbar(.visible, for: .navigationBar)
         case .nutritionTargets:
             JarvisTargetsSettingsView(
                 client: client, language: language, kind: .nutrition, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
-            .toolbar(.visible, for: .navigationBar)
         case .healthGoals:
             JarvisHealthGoalsSettingsView(language: language)
-                .toolbar(.visible, for: .navigationBar)
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         case .deployments:
             JarvisDeploymentsSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         case .newDeployment:
             JarvisNewDeploymentView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         }
     }
 

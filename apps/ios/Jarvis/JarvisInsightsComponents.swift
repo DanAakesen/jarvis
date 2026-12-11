@@ -56,7 +56,7 @@ struct JarvisInsightsDisclosure<Content: View>: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
-                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                Text(title).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
             }
             .tint(JarvisPalette.shared.primaryColor)
         }
@@ -151,9 +151,9 @@ struct JarvisStateView: View {
     var action: AnyView? = nil
     var spacing: CGFloat?
     var contentPadding: CGFloat?
-    var titleFont: Font = .subheadline.weight(.medium)
+    var titleFont: Font = JarvisFont.font(.bodySmall, weight: .medium)
     var titleColor: Color? = nil
-    var systemImageFont: Font = .title2
+    var systemImageFont: Font = JarvisFont.font(.title)
     var systemImageColor: Color? = nil
 
     var body: some View {
@@ -175,7 +175,7 @@ struct JarvisStateView: View {
             }
             if let detail {
                 Text(detail)
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -218,7 +218,7 @@ struct JarvisInsightsBadge: View {
             }
             Text(title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
         }
-        .font(.caption.weight(.medium))
+        .font(JarvisFont.font(.caption, weight: .medium))
         .foregroundStyle(tint)
         .padding(.horizontal, theme.spacing.medium + theme.spacing.xxSmall)
         .jarvisPadding(.vertical, .listRowVertical)

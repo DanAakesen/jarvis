@@ -97,7 +97,7 @@ struct JarvisNoteBodyView: View {
                 EmptyView()
             } else {
                 Text(block.text.isEmpty ? " " : block.text)
-                    .font(.callout.monospaced())
+                    .font(JarvisFont.font(.bodySmall, mono: true))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         } else if block.prefix.isEmpty && trimmed.isEmpty {
@@ -131,7 +131,7 @@ struct JarvisNoteBodyView: View {
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .jarvisPadding(.leading, .medium)
         } else {
-            Text(inline(block.text)).font(.body)
+            Text(inline(block.text)).font(JarvisFont.font(.body))
         }
     }
 }
@@ -190,16 +190,16 @@ struct JarvisNoteReaderView: View {
         ScrollView {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 Text(title)
-                    .font(.largeTitle.bold())
+                    .font(JarvisFont.font(.numXL, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("reader.title")
                 Label(location, systemImage: "folder")
-                    .font(.subheadline)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("reader.location")
                 if let message {
-                    Text(message).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("reader.message")
+                    Text(message).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("reader.message")
                 }
                 JarvisNoteBodyView(
                     markdown: parts.readableBody,
@@ -348,7 +348,7 @@ struct JarvisConnectionsSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(title).font(JarvisFont.font(.title, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy[.close], action: onClose)
             }
@@ -363,7 +363,7 @@ struct JarvisConnectionsSheet: View {
                         }
                     }
                     ForEach(sections.filter { !$0.nodes.isEmpty }) { section in
-                        Text(section.title).font(.headline).accessibilityAddTraits(.isHeader)
+                        Text(section.title).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
                         ForEach(section.nodes) { node in
                             JarvisRowGroup {
                                 JarvisDetailRow(

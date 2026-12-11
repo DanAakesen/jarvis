@@ -27,7 +27,7 @@ struct JarvisChatPhotoPreview: View {
                             .accessibilityLabel("\(copy(.photoUnavailable)), \(name)")
                     } else {
                         Label(copy(.photoUnavailable), systemImage: "photo.badge.exclamationmark")
-                            .font(.caption)
+                            .font(JarvisFont.font(.caption))
                     }
                     if loadData != nil {
                         JarvisLabelledButton(title: copy(.photoRetry)) { attempt += 1 }

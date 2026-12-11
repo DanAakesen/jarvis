@@ -146,6 +146,7 @@ struct JarvisCalendarPage: View {
                 case .month: JarvisCalendarMonth(model: model)
                 }
             }
+            .jarvisCalendarPaging(model)
             .jarvisStale(model.isStale)
         }
     }

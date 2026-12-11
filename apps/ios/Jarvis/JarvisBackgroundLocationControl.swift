@@ -43,10 +43,10 @@ struct JarvisBackgroundLocationControl: View {
             .disabled(!isLocationSourceEnabled)
             .accessibilityIdentifier("proactive.location.background.enabled")
             Text(text(.proactiveBackgroundLocationExplanation))
-                .font(.caption)
+                .font(JarvisFont.font(.caption))
                 .foregroundStyle(JarvisTextTone.secondary.style)
             Text(statusText)
-                .font(.caption)
+                .font(JarvisFont.font(.caption))
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityIdentifier("proactive.location.background.status")
             JarvisLabelledButton(

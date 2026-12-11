@@ -135,7 +135,7 @@ struct JarvisNoteEditorSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(isCreating ? copy.newNote : copy.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Text(isCreating ? copy.newNote : copy.title).font(JarvisFont.font(.numXL, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving, action: cancel)
                 JarvisIconButton(title: copy.done, systemImage: "checkmark", identifier: "sheet.confirm", isBusy: saving,
@@ -145,7 +145,7 @@ struct JarvisNoteEditorSheet: View {
             }
             HStack(alignment: .center) {
                 TextField(copy.titleField, text: titleBinding)
-                    .font(.title.bold()).focused($focus, equals: .title).submitLabel(.next)
+                    .font(JarvisFont.font(.numLG, weight: .semibold)).focused($focus, equals: JarvisFont.font(.numLG)).submitLabel(.next)
                     .onSubmit { focusBody() }.accessibilityIdentifier("editor.title")
                 Spacer(minLength: 4)
                 JarvisLabelledButton(title: location, systemImage: "folder", isCompact: true) { folderPickerPresented = true }
@@ -168,7 +168,7 @@ struct JarvisNoteEditorSheet: View {
                     }
                 }
             }.frame(maxHeight: .infinity)
-            if let blockedReason, !draftTitle.isEmpty { Text(blockedReason).font(.footnote) }
+            if let blockedReason, !draftTitle.isEmpty { Text(blockedReason).font(JarvisFont.font(.bodySmall)) }
             if let failure { banner(failure) }
         }
         .jarvisPadding(.horizontal, .large)
@@ -265,7 +265,7 @@ struct JarvisNoteEditorSheet: View {
                 VStack(alignment: .leading) {
                     if graph == nil { Text(copy[.graphUnavailable]) }
                     else if unique.isEmpty { Text(copy[.noConnections]) }
-                    if let linkError { Text(linkError).font(.caption) }
+                    if let linkError { Text(linkError).font(JarvisFont.font(.caption)) }
                     ForEach(unique) { node in
                         JarvisDetailRow(title: node.title, subtitle: node.path, identifier: "link." + node.path) {
                             Task {
@@ -543,7 +543,7 @@ struct JarvisNoteConflictSheet: View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(reviewing ? copy[.reviewChanges] : copy[.noteChangedTitle])
-                    .font(.title2.weight(.bold))
+                    .font(JarvisFont.font(.title, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy[.keepEditing], action: onKeepEditing)
@@ -571,7 +571,7 @@ struct JarvisNoteConflictSheet: View {
 
     private var summary: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            Text(copy[.noteChangedBody]).font(.body).foregroundStyle(JarvisTextTone.secondary.style)
+            Text(copy[.noteChangedBody]).font(JarvisFont.font(.body)).foregroundStyle(JarvisTextTone.secondary.style)
             card(copy[.yourDraft], excerpt(draft))
             card(copy.latestVersion, excerpt(latest.content))
             Spacer(minLength: 0)
@@ -586,9 +586,9 @@ struct JarvisNoteConflictSheet: View {
 
     private func card(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline.weight(.semibold))
+            Text(title).font(JarvisFont.font(.subheading))
             Text(text.isEmpty ? "—" : text)
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(5)
         }
@@ -608,12 +608,12 @@ struct JarvisNoteConflictSheet: View {
                     ForEach(rows) { row in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             JarvisIcon(row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill)
-                                .font(.caption2)
+                                .font(JarvisFont.font(.micro))
                                 .frame(width: JarvisNoteEditorLayout.scaledSpacing(14, theme))
                                 .foregroundStyle(row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary)
                                 .accessibilityHidden(true)
                             Text(row.text.isEmpty ? " " : row.text)
-                                .font(.footnote.monospaced())
+                                .font(JarvisFont.font(.bodySmall, mono: true))
                                 .foregroundStyle(row.kind == .same ? Color.secondary : Color.primary)
                                 .strikethrough(row.kind == .removed)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -637,7 +637,7 @@ struct JarvisNoteConflictSheet: View {
             }
         }
         Text("− \(copy[.onlyInLatest])    + \(copy[.onlyInDraft])")
-            .font(.caption)
+            .font(JarvisFont.font(.caption))
             .foregroundStyle(JarvisTextTone.secondary.style)
         JarvisThemeHStack(spacing: .medium) {
             JarvisLabelledButton(title: copy[.useLatest], identifier: "editor.conflict.useLatest", isFullWidth: true) {

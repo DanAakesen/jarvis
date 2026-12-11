@@ -64,7 +64,9 @@ enum JarvisCalendarBlockTone {
 /// The one event block (#2436): Week events and all-day chips, the new-event block, Month's pills and the blocks on
 /// Home's day line. The text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the
 /// block; the title is the `micro` role (12 pt) and a short block still holds one readable line
-/// (`minimumEventHeight`). `height` nil hugs the text.
+/// (`minimumEventHeight`). `height` nil hugs the text. A block narrower than `narrowBlockWidth` (events side by side)
+/// keeps only `narrowBlockInset` at the sides and wraps its title at any character, clipped by the block, so it shows
+/// the first letters and never only "…".
 struct JarvisCalendarEventBlock: View {
     let title: String
     var detail: String?
@@ -73,15 +75,29 @@ struct JarvisCalendarEventBlock: View {
     var titleLines = 1
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @State private var width: CGFloat = .infinity
+
+    private var isNarrow: Bool { width < JarvisCalendarMetrics.narrowBlockWidth }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            Text(title)
-                .jarvisType(.micro)
-                .foregroundStyle(ink)
-                .lineLimit(titleLines)
-            if let detail {
+            if isNarrow {
+                // A break opportunity after every character: the title fills the narrow block line by line and the
+                // block clips what does not fit, instead of truncating to an ellipsis.
+                Text(title.map(String.init).joined(separator: "\u{200B}"))
+                    .jarvisType(.micro)
+                    .foregroundStyle(ink)
+                    .lineLimit(height == nil ? titleLines : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(title)
+            } else {
+                Text(title)
+                    .jarvisType(.micro)
+                    .foregroundStyle(ink)
+                    .lineLimit(titleLines)
+            }
+            if let detail, !isNarrow {
                 Text(detail)
                     .font(JarvisFont.font(size: 11))
                     .monospacedDigit()
@@ -89,13 +105,14 @@ struct JarvisCalendarEventBlock: View {
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, JarvisCalendarMetrics.blockInset.horizontal)
+        .padding(.horizontal, isNarrow ? JarvisCalendarMetrics.narrowBlockInset : JarvisCalendarMetrics.blockInset.horizontal)
         .padding(.vertical, JarvisCalendarMetrics.blockInset.vertical)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .frame(height: height, alignment: .topLeading)
         .background(fill, in: shape)
         .overlay(shape.strokeBorder(ring.color, lineWidth: ring.width))
         .clipShape(shape)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
     private var ink: Color {

@@ -51,6 +51,16 @@ enum JarvisWheelEmphasis {
     static let lightRadius: CGFloat = 14
     /// How strongly the selected title takes the accent.
     static let tint: Double = 0.28
+    /// How many titles either side of the selected one draw the accent light. Two rows away the light is already
+    /// under 2 %, so titles further out skip its blurred copy (#2436).
+    static let lightReach = 2
+
+    /// Whether `item` is close enough to the selected title in `order` to draw the accent light.
+    static func isWithinLightReach<Item: Equatable>(_ item: Item, of selected: Item?, in order: [Item]) -> Bool {
+        guard let selected, let index = order.firstIndex(of: item),
+              let selectedIndex = order.firstIndex(of: selected) else { return false }
+        return abs(index - selectedIndex) <= lightReach
+    }
 
     /// 1 on the selection line, about 0.38 one row away and nearly 0 two rows away (a bell curve).
     nonisolated static func closeness(rows: CGFloat) -> CGFloat {
@@ -475,7 +485,9 @@ struct JarvisMoreSheet: View {
         // Reduce Motion: no size or light that moves with the scroll; the settled title is marked, the rest are not.
         let isStatic = reduceMotion
         let isSettled = selected == destination
-        let light = isEnabled ? min(1, max(0, design.glowStrength)) : 0
+        let isNearSelection = isStatic ? isSettled
+            : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: JarvisMorePages.order)
+        let light = isEnabled && isNearSelection ? min(1, max(0, design.glowStrength)) : 0
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
             ZStack(alignment: .leading) {
                 if light > 0 {

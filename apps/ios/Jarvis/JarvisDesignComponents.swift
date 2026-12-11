@@ -32,7 +32,7 @@ struct JarvisCount: View {
 
     var body: some View {
         Text(value, format: .number)
-            .font(JarvisFont.font(size: 11, weight: .semibold, relativeTo: .caption))
+            .font(JarvisFont.font(.tag, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(design.palette.inkMuted)
             .padding(.horizontal, 6)

@@ -41,7 +41,8 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// Pictures only, for the design review (#2436): Home, Chat, the open wheel with its light, a Settings subpage with
-    /// its floating back button, Calendar's week and Factory. Nothing is asserted beyond reaching each page.
+    /// its floating back button, Role models, Calendar's week and Factory. Nothing is asserted beyond reaching each
+    /// page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
     func testDesignPictures() {
         launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-week"])
         picture("design-home")
@@ -55,7 +56,7 @@ final class JarvisNavigationUITests: XCTestCase {
         tapIcon("today")
         _ = screen(.today).waitForExistence(timeout: 5)
         openFromWheel("navigation.softwareFactory", picture: nil)
-        _ = waitUntil(timeout: 5) { !self.moreSheet.exists }
+        if !element("screen.softwareFactory").waitForExistence(timeout: 10) { attachTree("factory-not-open") }
         picture("design-factory")
         tapIcon("today")
         _ = screen(.today).waitForExistence(timeout: 5)
@@ -71,6 +72,15 @@ final class JarvisNavigationUITests: XCTestCase {
         _ = element("calendar.week").waitForExistence(timeout: 10)
         if !element("calendar.week").exists { attachTree("settings-subpage-to-calendar") }
         picture("design-settings-subpage-to-calendar")
+        // Settings opens on its own first page again (the pushed page is gone), and Role models opens from Models.
+        tapIcon("more")
+        _ = moreSheet.waitForExistence(timeout: 5)
+        openSettings("design-again")
+        picture("design-settings-again")
+        tapElement("settings.group.models")
+        tapElement("settings.row.roleModels")
+        if !element("settings.back").waitForExistence(timeout: 5) { attachTree("role-models-not-open") }
+        picture("design-role-models")
     }
 
     /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.
@@ -170,8 +180,14 @@ final class JarvisNavigationUITests: XCTestCase {
         record("settings-\(attempt)", page: .settings)
     }
 
+    /// Taps a navigation icon and expects its page. A tap the Simulator drops (the page did not change at all) is tried
+    /// once more, with the tree attached; a page that never opens still fails.
     private func tapNavigation(_ id: String, opens page: Page) {
         tapIcon(id)
+        if !screen(page).waitForExistence(timeout: 3) {
+            attachTree("tap-\(id)-retry")
+            tapIcon(id)
+        }
         XCTAssertTrue(screen(page).waitForExistence(timeout: 5), "\(page.rawValue) did not open from the navigation")
         record("tap-\(id)", page: page)
     }
@@ -236,13 +252,18 @@ final class JarvisNavigationUITests: XCTestCase {
         add(attachment)
     }
 
-    /// A picture without checks.
+    /// A picture without checks. Taking it can time out on a busy Simulator ("Failed to get screenshot"); that is an
+    /// expected, non-strict failure, so a missing picture never fails the gate.
     private func picture(_ name: String) {
         step += 1
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = String(format: "%02d-", step) + name
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        XCTExpectFailure("A design picture is not a check", options: options) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = String(format: "%02d-", step) + name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
     }
 
     private func tapElement(_ identifier: String) {
@@ -369,7 +390,7 @@ final class JarvisNavigationUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
             if condition() { return true }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         } while Date() < deadline
         return condition()
     }

@@ -345,7 +345,7 @@ struct JarvisChatScreen: View {
                         if let error = model.historyError {
                             HStack {
                                 Text(error)
-                                    .font(.footnote)
+                                    .font(JarvisFont.font(.bodySmall))
                                     .foregroundStyle(JarvisStatusRole.failure.color)
                                 Spacer()
                                 JarvisLabelledButton(
@@ -508,7 +508,7 @@ struct JarvisChatScreen: View {
                         JarvisThemeHStack(spacing: .small) {
                             ForEach(files, id: \.id) { attachment in
                                 Label(attachment.name, systemImage: "doc")
-                                    .font(.caption)
+                                    .font(JarvisFont.font(.caption))
                                     .lineLimit(1)
                                     .accessibilityLabel(attachment.name)
                             }
@@ -657,7 +657,7 @@ struct JarvisChatScreen: View {
                         JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
                     }
                 }
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let feedback = model.actionError ?? model.turnNotice {
@@ -744,7 +744,7 @@ struct JarvisChatScreen: View {
                                     .lineLimit(1)
                                 attachmentRemoveButton(attachment)
                             }
-                            .font(.caption)
+                            .font(JarvisFont.font(.caption))
                             .jarvisPadding(.small)
                             .jarvisGlassSurface()
                         }

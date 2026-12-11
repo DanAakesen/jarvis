@@ -16,6 +16,7 @@ struct JarvisCalendarWeek: View {
     @State private var placed = false
     @ScaledMetric(relativeTo: .caption) private var allDayLane = JarvisCalendarMetrics.minimumEventHeight
     @ScaledMetric(relativeTo: .caption) private var gridTop = JarvisCalendarMetrics.gridTopInset
+    @ScaledMetric(relativeTo: .body) private var gutter = JarvisCalendarMetrics.gutterWidth
 
     private struct Hold: Equatable {
         let day: Date
@@ -42,7 +43,6 @@ struct JarvisCalendarWeek: View {
     private var format: JarvisCalendarFormat { model.format }
     private var days: [Date] { format.weekDays(of: model.selectedDay) }
     private var hour: CGFloat { JarvisCalendarMetrics.hourHeight }
-    private var gutter: CGFloat { JarvisCalendarMetrics.gutterWidth }
     private var gridHeight: CGFloat { 24 * hour }
 
     var body: some View {
@@ -75,6 +75,9 @@ struct JarvisCalendarWeek: View {
             }
         }
         .padding(.trailing, theme.spacing.small)
+        // Moving an event or holding a slot keeps the sideways paging out of the way.
+        .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
+        .onDisappear { model.isHandlingEvent = false }
         .accessibilityIdentifier("calendar.week")
     }
 
@@ -110,12 +113,6 @@ struct JarvisCalendarWeek: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, theme.spacing.xSmall)
-        .gesture(
-            DragGesture(minimumDistance: theme.spacing.xLarge).onEnded { value in
-                guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                model.shift(by: value.translation.width < 0 ? 1 : -1)
-            }
-        )
     }
 
     /// Every all-day event of the week once, spanning the columns it covers, packed into as few lanes as fit.
@@ -149,8 +146,8 @@ struct JarvisCalendarWeek: View {
             Text("all day")
                 .font(JarvisFont.font(size: 9.5))
                 .foregroundStyle(palette.inkFaint)
-                .multilineTextAlignment(.trailing)
-                .lineLimit(2)
+                .lineLimit(1)
+                .minimumScaleFactor(JarvisCalendarMetrics.allDayLabelLeastScale)
                 .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
             GeometryReader { proxy in
                 let column = max(1, proxy.size.width / 7)
