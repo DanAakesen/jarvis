@@ -59,7 +59,7 @@ final class JarvisNavigationUITests: XCTestCase {
     func testPagesOpenFromTheDeviceCache() {
         launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-device-data", "--ui-test-large-notes"])
         for round in ["first", "cached"] {
-            for page in [Page.usage, .proactive, .notes] {
+            for page in [Page.proactive, .notes, .usage] {
                 openFromMore(page, step: "\(round)-")
                 openFromMore(page, step: "\(round)-again-")
             }
@@ -101,17 +101,24 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     private func expectPageOpened(_ page: Page, name: String) {
+        let started = Date()
         let opened = screen(page).waitForExistence(timeout: 10) && pageContent(page).waitForExistence(timeout: 10)
-        // A page that loads after it appears can still crash: give it two seconds.
+        let openSeconds = Date().timeIntervalSince(started)
+        // A page that loads after it appears can still crash or block: give it two seconds, then time how long the
+        // app takes to answer one accessibility query, which needs its main thread.
         _ = waitUntil(timeout: 2) { self.app.state != .runningForeground }
         let running = app.state == .runningForeground
+        let asked = Date()
+        _ = running && navButton("more").exists
+        let busySeconds = Date().timeIntervalSince(asked)
+        print("[timing] \(name): opened \(opened) after \(String(format: "%.1f", openSeconds)) s; answered after \(String(format: "%.1f", busySeconds)) s")
         XCTAssertTrue(running, "[\(name)] the app stopped running after opening \(page.rawValue) (state \(app.state.rawValue))")
-        XCTAssertTrue(opened || !running, "[\(name)] \(page.rawValue) did not show \(Self.rootElement(of: page))")
-        if running {
-            if !opened { attachTree(name) }
-            snapshot(name)
-        } else {
-            // A crash: start again on Home so the remaining pages are still opened in this run.
+        XCTAssertTrue(opened || !running, "[\(name)] \(page.rawValue) did not show \(Self.rootElement(of: page)) within 10 s")
+        XCTAssertLessThan(busySeconds, 3, "[\(name)] the app did not answer for \(Int(busySeconds)) s after opening \(page.rawValue): its main thread was blocked")
+        snapshot(name)
+        if !running || !opened || busySeconds >= 3 {
+            // A crash or a blocked app: start again on Home so the remaining pages are still opened in this run.
+            app.terminate()
             launch(app.launchArguments)
         }
     }
