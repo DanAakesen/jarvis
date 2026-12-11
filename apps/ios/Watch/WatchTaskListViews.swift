@@ -178,7 +178,8 @@ struct WatchTasksView: View {
         defer { completing.remove(task.id) }
         do {
             // A stored attempt is only reused for the same version; a changed task is a new attempt.
-            let sent: Tick\n            if let stored = ticks[task.id], stored.version == task.version { sent = stored } else {
+            let sent: Tick
+            if let stored = ticks[task.id], stored.version == task.version { sent = stored } else {
                 sent = try Tick(
                     request: .init(action: .completeWatchTask, itemID: task.id, data: WatchCodec.encode(task), flag: true),
                     version: task.version
