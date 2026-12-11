@@ -15,22 +15,90 @@ export type ReceiptOutcome =
   | { readonly kind: 'unconfirmed'; readonly confirmation: string }
   | { readonly kind: 'unchanged' };
 
+/**
+ * Canonical categories for non-throwing tool result `status` strings.
+ * Every status returned by a backend tool must map to one of these seven categories.
+ */
+export type ResultStatusCategory =
+  | 'done_with_proof'
+  | 'unchanged'
+  | 'requested_or_queued'
+  | 'awaiting_confirmation'
+  | 'partial'
+  | 'unverified'
+  | 'not_done';
+
 /** A confirmation line is one bullet in a notification, so a single line always fits the 1,500-character message. */
 export const MAX_ACTION_CONFIRMATION_CHARACTERS = 600;
 
-/** Statuses a tool returns, without throwing, when it definitely did not make the change. */
-const NO_CHANGE_STATUSES: ReadonlySet<string> = new Set([
-  'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
-  'failed', 'failure', 'error', 'not_attempted', 'not_found', 'skipped', 'stale', 'mismatch',
-  'unchanged', 'no_change', 'noop', 'already_exists', 'already_applied', 'already_deleted', 'already_done', 'existing',
-  'duplicate', 'replayed', 'none', 'pending', 'queued', 'requested', 'needs_details', 'needs_confirmation',
+/** Positive completion statuses. A status string alone never proves a change without a tool-declared receipt or handler. */
+const DONE_STATUSES: ReadonlySet<string> = new Set([
+  'completed', 'complete', 'committed', 'saved', 'created', 'updated', 'deleted', 'written', 'closed', 'reopened',
+  'merged', 'commented', 'reviewed', 'archived', 'applied', 'added', 'sent', 'stored', 'uploaded', 'done', 'ok',
+  'approved', 'ready', 'ended', 'linked', 'changed', 'matched', 'available', 'claimed', 'answering',
 ]);
-/** Statuses that say a change was attempted and may have happened. */
-const UNCONFIRMED_STATUSES: ReadonlySet<string> = new Set(['partial', 'unverified', 'unknown']);
-const NO_CHANGE_PREFIX = /^(?:needs_|awaiting_|pending_|already_)/u;
+/** Statuses that say nothing changed because the target already matched or was already handled. */
+const UNCHANGED_STATUSES: ReadonlySet<string> = new Set([
+  'unchanged', 'no_change', 'noop', 'already_exists', 'already_applied', 'already_deleted', 'already_done',
+  'already_closed', 'already_open', 'existing', 'duplicate', 'replayed', 'skipped', 'none', 'ignored', 'no_offer', 'stale',
+]);
+/** Statuses that say work was requested, queued or started, not finished. */
+const REQUESTED_OR_QUEUED_STATUSES: ReadonlySet<string> = new Set([
+  'requested', 'queued', 'pending', 'dispatched', 'rerun_requested', 'accepted', 'running', 'building', 'pausing',
+]);
+/** Statuses that ask the owner for confirmation, consent, choice or more information before acting. */
+const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<string> = new Set([
+  'awaiting_confirmation', 'needs_confirmation', 'needs_consent', 'needs_details', 'needs_estimate',
+  'needs_label_or_estimate', 'needs_favorite_name', 'needs_clarification', 'needs_revised_estimate',
+  'choose_attachment', 'unanswered',
+]);
+/** Statuses that say only part of the work succeeded. */
+const PARTIAL_STATUSES: ReadonlySet<string> = new Set(['partial', 'degraded']);
+/** Statuses that say a change was attempted and may have happened without proof. */
+const UNVERIFIED_STATUSES: ReadonlySet<string> = new Set(['unverified', 'unknown', 'interrupted']);
+/** Statuses that say the action or read definitely did not succeed. */
+const NOT_DONE_STATUSES: ReadonlySet<string> = new Set([
+  'conflict', 'cancelled', 'canceled', 'declined', 'rejected', 'refused', 'blocked', 'unavailable',
+  'failed', 'failure', 'error', 'not_attempted', 'not_found', 'not_completed', 'mismatch', 'down',
+  'daily_limit', 'limit', 'invalid_range', 'session_missing', 'too_large', 'no_text', 'unreadable',
+  'unsupported', 'not_configured', 'unsafe_content', 'label_failed',
+]);
 
-const statusOf = (value: unknown): string | undefined =>
-  typeof value === 'string' ? value.trim().toLowerCase().replace(/[\s-]+/gu, '_') : undefined;
+const ALREADY_PREFIX = /^already_/u;
+const PENDING_PREFIX = /^pending_/u;
+const AWAITING_OR_NEEDS_PREFIX = /^(?:needs_|awaiting_)/u;
+
+export const normalizeResultStatus = (value: unknown): string | undefined =>
+  typeof value === 'string'
+    ? value.trim().replace(/([a-z0-9])([A-Z])/gu, '$1_$2').toLowerCase().replace(/[\s-]+/gu, '_')
+    : undefined;
+
+/** Maps a tool result `status` string to its canonical category, or undefined if unrecognized. */
+export function classifyResultStatus(value: unknown): ResultStatusCategory | undefined {
+  const status = normalizeResultStatus(value);
+  if (!status) return undefined;
+  if (PARTIAL_STATUSES.has(status)) return 'partial';
+  if (UNVERIFIED_STATUSES.has(status)) return 'unverified';
+  if (AWAITING_CONFIRMATION_STATUSES.has(status) || AWAITING_OR_NEEDS_PREFIX.test(status)) return 'awaiting_confirmation';
+  if (REQUESTED_OR_QUEUED_STATUSES.has(status) || PENDING_PREFIX.test(status)) return 'requested_or_queued';
+  if (UNCHANGED_STATUSES.has(status) || ALREADY_PREFIX.test(status)) return 'unchanged';
+  if (NOT_DONE_STATUSES.has(status)) return 'not_done';
+  if (DONE_STATUSES.has(status)) return 'done_with_proof';
+  return undefined;
+}
+
+/** True when a returned object carries an explicit flag saying no new write happened. */
+export function hasNoChangeFlag(result: Record<string, unknown>): boolean {
+  return result.changed === false || result.updated === false || result.saved === false ||
+    result.intakeLogged === false || result.unchanged === true || result.replayed === true ||
+    result.duplicate === true || result.noop === true || result.alreadyPosted === true ||
+    result.alreadyAdded === true || result.created === false || result.needsDetails === true;
+}
+
+const isUnconfirmedStatus = (value: unknown): boolean => {
+  const category = classifyResultStatus(value);
+  return category === 'partial' || category === 'unverified';
+};
 
 /** One line that fits a notification bullet, cut between grapheme clusters so no emoji or surrogate pair is split. */
 export function boundedConfirmation(text: string): string {
@@ -53,25 +121,23 @@ export function receiptOutcome(receipt: ToolReceipt, input: unknown, result: unk
   if (!isRecord(result)) return unchanged;
   const args = isRecord(input) ? input : {};
   const unconfirmed = (): ReceiptOutcome => unconfirmedOutcome(receipt, args);
-  if (result.changed === false || result.updated === false || result.unchanged === true ||
-      result.replayed === true || result.duplicate === true || result.noop === true ||
-      result.alreadyPosted === true || result.alreadyAdded === true || result.created === false ||
-      result.needsDetails === true) {
+  if (hasNoChangeFlag(result)) {
     return unchanged;
   }
   const items = Array.isArray(result.items) && result.items.length > 0 && result.items.every(isRecord)
     ? result.items as Record<string, unknown>[] : undefined;
   if (items) {
-    const completed = items.filter(item => statusOf(item.status) === 'completed');
+    const completed = items.filter(item => normalizeResultStatus(item.status) === 'completed');
     if (completed.length === 0) {
-      return items.some(item => UNCONFIRMED_STATUSES.has(statusOf(item.status) ?? '')) ? unconfirmed() : unchanged;
+      return items.some(item => isUnconfirmedStatus(item.status)) ? unconfirmed() : unchanged;
     }
     if (completed.length < items.length) return { kind: 'unconfirmed', confirmation: mixedBatchConfirmation(items, completed) };
   } else {
-    const status = statusOf(result.status);
-    if (status !== undefined) {
-      if (UNCONFIRMED_STATUSES.has(status)) return unconfirmed();
-      if (NO_CHANGE_STATUSES.has(status) || NO_CHANGE_PREFIX.test(status)) return unchanged;
+    const category = classifyResultStatus(result.status);
+    if (category === 'partial' || category === 'unverified') return unconfirmed();
+    if (category === 'unchanged' || category === 'requested_or_queued' ||
+        category === 'awaiting_confirmation' || category === 'not_done') {
+      return unchanged;
     }
   }
   // A vault write that produced no commit found the change already there.

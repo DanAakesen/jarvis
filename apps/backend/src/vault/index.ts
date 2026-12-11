@@ -2021,7 +2021,14 @@ export function createVaultModule(options: {
       }
       try {
         const result = await action(value, signal, actionSourceId);
-        if (wakeOwnTask && result.commit === null) return { ...result, confirmation: `Already in the tasks, nothing added: ${result.text}.` };
+        if (result.commit === null) {
+          const unchanged = definition.name === 'vault_task_create'
+            ? `Already in the tasks, nothing added: ${result.text}.`
+            : definition.name === 'vault_task_edit'
+              ? `Already matched the task, nothing changed: ${result.text}.`
+              : `Task was already ${result.done ? 'completed' : 'open'}, nothing changed: ${result.text}.`;
+          return { ...result, confirmation: unchanged };
+        }
         return { ...result, confirmation: `${definition.name === 'vault_task_create' ? 'Added' :
           definition.name === 'vault_task_edit' ? 'Updated' : result.done ? 'Completed' : 'Reopened'} task: ${result.text}.` };
       } catch (error) {

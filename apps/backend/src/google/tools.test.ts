@@ -6,6 +6,7 @@ import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
+import { confirmToolCall } from '../core/tool-calls.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import {
   recordWorkMirrorEmailChange,
@@ -48,7 +49,8 @@ function scriptedGoogle(options: {
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
       if (method === 'POST' && call.path === '/calendars/primary/events' && call.body && typeof call.body === 'object') {
-        const inserted = { ...(options.normalizeCalendarWrite?.(call.body as Json) ?? call.body as Json), etag: '"written-v1"' } as Json;
+        const normalized = options.normalizeCalendarWrite?.(call.body as Json) ?? { id: `created-${calls.length}`, ...(call.body as Json) };
+        const inserted = { ...normalized, etag: '"written-v1"' } as Json;
         if (typeof inserted.id === 'string') events.push(inserted);
         return inserted;
       }
@@ -279,14 +281,32 @@ describe('repeating a write', () => {
     expect(writes(calls)).toHaveLength(1);
   });
 
-  it('does not send again after it succeeded', async () => {
+  it('does not send again after it succeeded, and marks the replay', async () => {
     const { call, calls } = tools();
     const mail = { to: ['maria.jensen@example.com'], subject: 'Lunch', body: 'See you at one.' };
     const first = await call('mail_send', mail);
     expect(first).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(first.result).not.toHaveProperty('confirmationCode');
-    expect(await call('mail_send', mail)).toEqual(first);
+    const replay = await call('mail_send', mail);
+    expect(replay).toEqual({
+      outcome: 'ok',
+      result: { ...(first.result as Record<string, unknown>), replayed: true },
+    });
+    expect(confirmToolCall('mail_send', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
     expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('reports a 2xx calendar create with no id in the body as unverified, not completed', async () => {
+    const { call } = tools({ normalizeCalendarWrite: (body) => ({ ...body }) });
+    const response = await call('calendar_create_event', create);
+    expect(response).toMatchObject({
+      outcome: 'ok',
+      result: {
+        status: 'unverified',
+        detail: expect.stringContaining('did not return an event id'),
+      },
+    });
+    expect(confirmToolCall('calendar_create_event', 'ok', response.result)).toContain('did not return an event id');
   });
 
   it('tries a batch again when none of its events was created', async () => {
@@ -309,7 +329,12 @@ describe('repeating a write', () => {
     expect(first).toMatchObject({ result: { status: 'partial', items: [
       { status: 'unverified', detail: 'The result is unverified. Check the calendar before trying again.' }, { status: 'not_attempted' },
     ] } });
-    expect(await call('calendar_create_events', batch)).toEqual(first);
+    const replay = await call('calendar_create_events', batch);
+    expect(replay).toEqual({
+      outcome: 'ok',
+      result: { ...(first.result as Record<string, unknown>), replayed: true },
+    });
+    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
     expect(writes(calls)).toHaveLength(1);
   });
 
@@ -317,7 +342,12 @@ describe('repeating a write', () => {
     const { call, calls } = tools({ fail: (item, nth) => (item.method === 'POST' && nth === 2 ? throttled() : undefined) });
     const first = await call('calendar_create_events', batch);
     expect(first).toMatchObject({ result: { status: 'partial', items: [{ status: 'completed' }, { status: 'failed' }] } });
-    expect(await call('calendar_create_events', batch)).toEqual(first);
+    const replay = await call('calendar_create_events', batch);
+    expect(replay).toEqual({
+      outcome: 'ok',
+      result: { ...(first.result as Record<string, unknown>), replayed: true },
+    });
+    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
     expect(writes(calls)).toHaveLength(2);
   });
 

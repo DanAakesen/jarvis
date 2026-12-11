@@ -1483,7 +1483,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('find_tools', { turn: grant.turn, query: 'calendar_list_events' });
     const readback = await tool('call_tool', call(grant.turn, 'calendar_list_events', {}));
     expect(readback.body).toMatchObject({
-      outcome: 'ok', confirmation: 'Done: calendar_list_events succeeded. Result shortened.',
+      outcome: 'ok', confirmation: 'Looked it up. Result shortened.',
       result: { truncated: true, totalCharacters: JSON.stringify(value).length, receipt: value.receipt, confirmation: value.confirmation },
     });
     const result = readback.body?.result;
@@ -1580,5 +1580,55 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(thrown).not.toHaveProperty('resultBytes');
     expect(thrown.channel).toBe('chat');
     expect(logged()).not.toContain('bridge-secret-5d1e');
+  });
+
+  it('keeps refused and definitely failed calls beside ok ones in Chat turn receipts for a broken turn', async () => {
+    const okWrite: JarvisTool = {
+      name: 'probe_ok_write',
+      description: 'Write successfully',
+      inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' },
+      receipt: {
+        intent: () => 'save the item',
+        changed: () => 'Saved the item.',
+      },
+      execute: async () => ({ saved: true }),
+    };
+    const refusedWrite: JarvisTool = {
+      name: 'probe_refused_write',
+      description: 'Refuse a write',
+      inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' },
+      execute: async () => { throw new ToolRefusal('The target does not exist.'); },
+    };
+    const failedWrite: JarvisTool = {
+      name: 'probe_failed_write',
+      description: 'Fail a write cleanly',
+      inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' },
+      execute: async () => { throw new ToolFailure('The downstream service is unavailable.'); },
+    };
+    const uncertainWrite: JarvisTool = {
+      name: 'probe_uncertain_write',
+      description: 'Fail with unknown outcome',
+      inputSchema: { type: 'object' },
+      execution: { defaultEffect: 'action' },
+      execute: async () => { throw new ToolFailure('The save may have gone through.', { outcomeUnknown: true }); },
+    };
+    const { registry, tool } = setup([], { tools: [okWrite, refusedWrite, failedWrite, uncertainWrite] });
+    const grant = open(registry);
+    for (const name of ['probe_ok_write', 'probe_refused_write', 'probe_failed_write', 'probe_uncertain_write']) {
+      grant.discovered.add(name);
+    }
+    await tool('call_tool', call(grant.turn, 'probe_ok_write', {}), as('c-1'));
+    await tool('call_tool', call(grant.turn, 'probe_refused_write', {}), as('c-2'));
+    await tool('call_tool', call(grant.turn, 'probe_failed_write', {}), as('c-3'));
+    await tool('call_tool', call(grant.turn, 'probe_uncertain_write', {}), as('c-4'));
+
+    expect(grant.receipts).toEqual([
+      { confirmation: 'Saved the item.', action: true },
+      { confirmation: 'Not done. The target does not exist.', action: true },
+      { confirmation: 'Not done. The downstream service is unavailable.', action: true },
+    ]);
   });
 });
