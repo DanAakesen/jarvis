@@ -419,8 +419,8 @@ struct JarvisMoreSheet: View {
                 .opacity(1 - 0.72 * distance)
         }
         .contentShape(Rectangle())
-        .onTapGesture { if isEnabled { onNavigate(destination) } }
-        .gesture(lift(destination), including: isEnabled ? .all : .subviews)
+        .modifier(WheelDiagGestures(variant: Self.wheelDiagVariant, isEnabled: isEnabled,
+                                    onTap: { if isEnabled { onNavigate(destination) } }, lift: lift(destination)))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(JarvisMorePages.title(destination, language: language)
             + (note.map { ", " + $0.text } ?? ""))
@@ -463,6 +463,12 @@ struct JarvisMoreSheet: View {
                 }
                 resetLift()
             }
+    }
+
+    // TEMPORARY (#2395): which row gestures the wheel gets, to find what stops it scrolling.
+    static var wheelDiagVariant: Int {
+        ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--wheel-diag=") }
+            .flatMap { Int($0.dropFirst("--wheel-diag=".count)) } ?? 0
     }
 
     /// Puts the lift state back. It never pins, so running it before or after a drop, or on a cancel, is harmless.
@@ -852,6 +858,23 @@ struct JarvisHeaderSearchButton: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Search")
             .accessibilityIdentifier("search.open")
+        }
+    }
+}
+
+// TEMPORARY (#2395): 0 as shipped, 1 tap only, 2 no row gestures, 3 lift as a simultaneous gesture.
+private struct WheelDiagGestures<Lift: Gesture>: ViewModifier {
+    let variant: Int
+    let isEnabled: Bool
+    let onTap: () -> Void
+    let lift: Lift
+
+    @ViewBuilder func body(content: Content) -> some View {
+        switch variant {
+        case 1: content.onTapGesture(perform: onTap)
+        case 2: content
+        case 3: content.onTapGesture(perform: onTap).simultaneousGesture(lift, including: isEnabled ? .all : .subviews)
+        default: content.onTapGesture(perform: onTap).gesture(lift, including: isEnabled ? .all : .subviews)
         }
     }
 }

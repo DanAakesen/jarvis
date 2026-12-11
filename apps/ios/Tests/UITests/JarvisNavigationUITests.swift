@@ -33,6 +33,49 @@ final class JarvisNavigationUITests: XCTestCase {
         tapNavigation("today", opens: .today)
     }
 
+    // TEMPORARY (#2395): the same wheel drag on four sets of row gestures.
+    func testWheelVariants() {
+        var results = [String]()
+        for variant in 0...3 {
+            app = XCUIApplication()
+            app.launchArguments = ["--ui-test-navigation", "--ui-test-today", "--wheel-diag=\(variant)"]
+            app.launch()
+            guard navButton("more").waitForExistence(timeout: 30) else { results.append("v\(variant): no bar"); continue }
+            navButton("more").tap()
+            let row = element("navigation.notes")
+            guard row.waitForExistence(timeout: 5) else { results.append("v\(variant): no wheel"); continue }
+            let frame = row.frame
+            point(frame.minX + 60, frame.midY).press(forDuration: 0.05, thenDragTo: point(frame.minX + 60, frame.midY - 132),
+                                                     withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
+            _ = waitUntil(timeout: 2) { !row.exists || abs(row.frame.midY - frame.midY) > 20 }
+            let drag = row.exists ? String(format: "%.0f", row.frame.midY - frame.midY) : "gone"
+            let sheetAfterDrag = moreSheet.exists
+            var swipe = "-"
+            if sheetAfterDrag, let wheel = app.scrollViews.allElementsBoundByIndex.last(where: { $0.frame.minX > 20 }) {
+                let health = element("navigation.health")
+                let before = health.exists ? health.frame.midY : 0
+                wheel.swipeDown()
+                _ = waitUntil(timeout: 2) { !health.exists || abs(health.frame.midY - before) > 20 }
+                swipe = health.exists ? String(format: "%.0f", health.frame.midY - before) : "gone"
+            }
+            let line = "v\(variant): drag moved Notes \(drag), sheet open \(sheetAfterDrag), wheel swipeDown moved Health \(swipe), notes page \(screen(.notes).exists)"
+            results.append(line)
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "wheel-v\(variant)"
+            shot.lifetime = .keepAlways
+            add(shot)
+            app.terminate()
+        }
+        print("WHEELDIAG
+" + results.joined(separator: "
+"))
+        let summary = XCTAttachment(string: results.joined(separator: "
+"))
+        summary.name = "wheel-variants"
+        summary.lifetime = .keepAlways
+        add(summary)
+    }
+
     // MARK: Steps
 
     private func launch(_ arguments: [String]) {
@@ -80,7 +123,10 @@ final class JarvisNavigationUITests: XCTestCase {
             attachTree("settings-\(attempt)-no-gear")
             return XCTFail("[settings-\(attempt)] the Settings gear is not in the open More menu")
         }
-        tapPoint(gear.frame)
+        // The gear's accessibility frame is the whole header row; the gear itself is drawn at its trailing end (the
+        // last 44 pt, pushed 14 pt past the row), where a finger taps it.
+        let frame = gear.frame
+        point(frame.maxX + 14 - 22, frame.midY).tap()
         let opened = screen(.settings).waitForExistence(timeout: 5)
         if !opened { attachTree("settings-\(attempt)-not-opened") }
         XCTAssertTrue(opened, "[settings-\(attempt)] Settings did not open from More")
