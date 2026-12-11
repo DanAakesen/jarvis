@@ -145,7 +145,7 @@ struct JarvisNoteEditorSheet: View {
             }
             HStack(alignment: .center) {
                 TextField(copy.titleField, text: titleBinding)
-                    .font(JarvisFont.font(.numLG, weight: .semibold)).focused($focus, equals: JarvisFont.font(.numLG)).submitLabel(.next)
+                    .font(JarvisFont.font(.numLG, weight: .semibold)).focused($focus, equals: .title).submitLabel(.next)
                     .onSubmit { focusBody() }.accessibilityIdentifier("editor.title")
                 Spacer(minLength: 4)
                 JarvisLabelledButton(title: location, systemImage: "folder", isCompact: true) { folderPickerPresented = true }
