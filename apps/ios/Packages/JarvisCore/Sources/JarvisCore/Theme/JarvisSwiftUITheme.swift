@@ -314,7 +314,7 @@ public enum JarvisMotion {
 
     public static func duration(_ base: TimeInterval, profileScale: Double, reduceMotion: Bool) -> TimeInterval? {
         guard !reduceMotion, profileScale > 0 else { return nil }
-        return base * min(2, max(0, profileScale.isFinite ? profileScale : 1))
+        return base * JarvisDesignTokens.Motion.durationFactor(scale: profileScale.isFinite ? profileScale : 1)
     }
 
     public static func animate(_ animation: Animation?, profileScale: Double, reduceMotion: Bool,
@@ -327,7 +327,7 @@ public extension JarvisSwiftUITheme.Motion {
     /// OS Reduce Motion always disables optional animation. A zero profile scale does the same.
     func duration(_ base: TimeInterval, reduceMotion: Bool) -> TimeInterval? {
         guard !reduceMotion, scale > 0 else { return nil }
-        return base * scale
+        return base * JarvisDesignTokens.Motion.durationFactor(scale: scale)
     }
 }
 #endif

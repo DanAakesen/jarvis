@@ -110,8 +110,8 @@ struct JarvisDockSurface: ViewModifier {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .circular)
         content.background {
-            shape.fill(.ultraThinMaterial)
-                .overlay { shape.fill(palette.surfaceRaised.opacity(1 - design.glass * 0.58)) }
+            JarvisFrostFill(shape: shape)
+                .overlay { shape.fill(design.floating(palette.surfaceRaised, opacity: 0.72)) }
                 .overlay {
                     shape.strokeBorder(isFocused ? palette.focus : palette.lineStrong,
                                        lineWidth: JarvisControlMetrics.hairline)

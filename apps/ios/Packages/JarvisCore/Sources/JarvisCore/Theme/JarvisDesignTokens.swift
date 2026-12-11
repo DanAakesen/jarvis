@@ -345,10 +345,24 @@ public enum JarvisDesignTokens {
         /// The `motionScale` setting when nothing is stored.
         public static let defaultScale: Double = 1.1
 
+        /// Appearance > Motion as a `motionScale`: Full keeps the design's timing, Calm is slower and Reduced (0)
+        /// moves nothing, as the iOS Reduce Motion setting does.
+        public static let calmScale: Double = 0.6
+
+        /// How much longer a transition takes at `scale`. A scale below 1 is Calm: transitions take `1 / scale` as
+        /// long, while loops that divide their period by the scale run slower too. Above 1 the scale is the factor.
+        public static func durationFactor(scale: Double) -> Double {
+            guard scale.isFinite, scale > 0 else { return 0 }
+            return min(2, scale < 1 ? 1 / scale : scale)
+        }
+
+        /// Ambient drift (the dot grid) runs only at Full motion; Calm and Reduced hold it still.
+        public static func allowsAmbient(scale: Double) -> Bool { scale.isFinite && scale >= 1 }
+
         /// A duration scaled by `motionScale`, or nil when nothing may move (Reduce Motion, or a scale of 0).
         public static func duration(_ base: Double, scale: Double, reduceMotion: Bool) -> Double? {
             guard !reduceMotion, scale.isFinite, scale > 0 else { return nil }
-            return base * min(2, scale)
+            return base * durationFactor(scale: scale)
         }
     }
 

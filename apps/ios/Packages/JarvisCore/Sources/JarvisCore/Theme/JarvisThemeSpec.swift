@@ -273,8 +273,9 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
                      skeletonHeroHeight: spec.size.skeletonHeroHeight, compactChartHeight: spec.size.compactChartHeight)
         typography = spec.typography
         let motion = profile.motionScale
-        self.motion = .init(short: spec.motion.short * motion, standard: spec.motion.standard * motion,
-                            long: spec.motion.long * motion, scale: motion)
+        let factor = JarvisDesignTokens.Motion.durationFactor(scale: motion)
+        self.motion = .init(short: spec.motion.short * factor, standard: spec.motion.standard * factor,
+                            long: spec.motion.long * factor, scale: motion)
         material = spec.material
         colors = spec.colors
     }
