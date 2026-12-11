@@ -186,6 +186,7 @@ struct JarvisBottomNavigation: View {
     private var pins: [JarvisDestination] { JarvisNavigationPins.decode(pinsRaw) }
 
     var body: some View {
+        let _ = JarvisNavDiag.log("JarvisBottomNavigation.body current=\(current) more=\(isMoreOpen)")
         let palette = design.palette
         HStack(spacing: JarvisShellMetrics.navSpacing) {
             item(.today, title: JarvisDestination.today.localizedTitle(language: language))

@@ -1,6 +1,7 @@
 import JarvisCore
 import SwiftUI
 import UIKit
+import os
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -170,7 +171,9 @@ struct ContentView: View {
     }
 
     var body: some View {
+        let _ = JarvisNavDiag.log("ContentView.body current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
         GeometryReader { geometry in
+            let _ = JarvisNavDiag.log("GeometryReader closure current=\(navigation.currentDestination)")
             JarvisShellObservers(
                 navigation: navigation, voiceModel: voiceModel,
                 workspaceRuntime: workspaceRuntime, keyboard: keyboard
@@ -250,6 +253,7 @@ struct ContentView: View {
         safeAreaInsets: EdgeInsets
     ) -> some View {
             // The bottom navigation is hidden during Voice and while the keyboard is up; pages inset by its height.
+            let _ = JarvisNavDiag.log("sidebarShell current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
             let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {
@@ -395,6 +399,7 @@ struct ContentView: View {
                         bottomInset: safeAreaInsets.bottom,
                         onNavigate: { destination in navigate(to: destination) },
                         onMore: {
+                            JarvisNavDiag.log("onMore tapped more=\(navigation.isSidebarOpen) object=\(ObjectIdentifier(navigation))")
                             shell.dismissSearch()
                             if navigation.isSidebarOpen { navigation.closeSidebar() } else { navigation.openSidebar() }
                         }
@@ -687,6 +692,7 @@ struct ContentView: View {
 #endif
 
     private func navigate(to destination: JarvisDestination) {
+        JarvisNavDiag.log("navigate(to: \(destination)) object=\(ObjectIdentifier(navigation))")
         navigation.navigate(to: destination)
     }
 
@@ -913,7 +919,18 @@ private struct JarvisShellObservers<Content: View>: View {
     @ObservedObject var keyboard: JarvisKeyboardObserver
     @ViewBuilder let content: () -> Content
 
-    var body: some View { content() }
+    var body: some View {
+        let _ = JarvisNavDiag.log("JarvisShellObservers.body current=\(navigation.currentDestination)")
+        content()
+    }
+}
+
+/// TEMPORARY (#2395): which part of the shell re-renders after a navigation tap.
+enum JarvisNavDiag {
+    static let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "navdiag")
+    static func log(_ message: String) {
+        logger.notice("NAVDIAG \(message, privacy: .public)")
+    }
 }
 
 /// Renders the root screen for the root-owned destination. It observes the model directly: reads made inside
@@ -932,6 +949,7 @@ private struct JarvisDestinationHost<Content: View>: View {
 
     var body: some View {
         let current = navigation.currentDestination
+        let _ = JarvisNavDiag.log("JarvisDestinationHost.body current=\(current)")
         let carriesOver = JarvisCarryOver.applies(from: shown, to: current)
         content(current)
             .overlay(alignment: .topLeading) {
@@ -946,5 +964,8 @@ private struct JarvisDestinationHost<Content: View>: View {
                 $0.animation = carriesOver ? JarvisCarryOver.animation(reduceMotion: reduceMotion) : nil
             }
             .onChange(of: current) { _, destination in shown = destination }
+            .onReceive(navigation.$state) { state in
+                JarvisNavDiag.log("model published current=\(state.currentDestination) more=\(state.isSidebarOpen) object=\(ObjectIdentifier(navigation))")
+            }
     }
 }
