@@ -231,7 +231,7 @@ export function createGoogleChanges(options: {
     let { position, revision } = await store.read(stream);
     for (let page = 0; page < 4; page++) {
       const params = new URLSearchParams({ singleEvents: 'false', showDeleted: 'true', maxResults: '250',
-        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,eventType,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees,organizer(self),transparency,visibility,recurrence)' });
+        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,eventType,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees,organizer(self),transparency,visibility,recurrence,extendedProperties(private))' });
       if (position.token) params.set('syncToken', position.token);
       if (position.page) params.set('pageToken', position.page);
       let payload: Row;
