@@ -24,7 +24,7 @@ import {
   withSendUpdates,
   type MirrorEmails,
 } from './calendar-mirror.js';
-import { calendarIdPattern, eventsPath } from './calendar-series.js';
+import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
 import { PendingGoogleActions, type GoogleActionScope } from './pending-actions.js';
 import { classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
@@ -145,8 +145,29 @@ function explainDateTimes(input: unknown, names: readonly string[], prefix = '',
     : `${prefix}${name} needs a date and time with a UTC offset (time zone), for example ${example} or 2026-11-26T13:00:00Z.`;
 }
 
+const dateOnlySchema = { type: 'string', format: 'date', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
+
 function dateTimeBody(value: Date, timeZone = 'UTC') {
   return { dateTime: value.toISOString(), timeZone };
+}
+
+function patchTimedBody(value: Date, timeZone = 'UTC', clearDate = false) {
+  return clearDate ? { date: null, dateTime: value.toISOString(), timeZone } : dateTimeBody(value, timeZone);
+}
+
+function patchAllDayBody(value: string, clearDateTime = false) {
+  return clearDateTime ? { date: value, dateTime: null, timeZone: null } : { date: value };
+}
+
+function parseAllDayRange(startValue: unknown, endValue: unknown): { startDate: string; endDate: string } {
+  if (typeof startValue !== 'string' || typeof endValue !== 'string' ||
+      !validDateParts(startValue) || !validDateParts(endValue)) {
+    throw new ToolRefusal('startDate and endDate must both be valid ISO dates for an all-day event.');
+  }
+  const days = dateOrdinal(endValue) - dateOrdinal(startValue);
+  if (days < 1) throw new ToolRefusal('The all-day endDate must be after startDate (exclusive).');
+  if (days > 14) throw new ToolRefusal('The time window can be at most 14 days long.');
+  return { startDate: startValue, endDate: endValue };
 }
 
 function calendarLocalTime(value: Date, timeZone: string): string {
@@ -566,6 +587,7 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
     subject: event.summary,
     start: start.toISOString(),
     end: end.toISOString(),
+    allDay: false,
     startLocal: calendarLocalTime(start, timeZone),
     endLocal: calendarLocalTime(end, timeZone),
     ...(typeof event.location === 'string' && event.location ? { location: event.location } : {}),
@@ -1394,7 +1416,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_update_event',
-      description: 'Update a Google Calendar event or series. The eventId must identify the exact occurrence or master. For a recurring occurrence, scope defaults to that occurrence; use scope="series" to update its whole series. Pass recurrence lines to change a master series schedule; [] clears recurrence. Omitted fields and guests stay unchanged.',
+      description: 'Update a Google Calendar event or series. The eventId must identify the exact occurrence or master. For a recurring occurrence, scope defaults to that occurrence; use scope="series" to update its whole series. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Pass recurrence lines to change a master series schedule; [] clears recurrence. Omitted fields and guests stay unchanged.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1402,6 +1424,8 @@ export function createGoogleModule(
           title: { type: 'string', minLength: 1, maxLength: 200 },
           startDateTime: dateTimeSchema,
           endDateTime: dateTimeSchema,
+          startDate: dateOnlySchema,
+          endDate: dateOnlySchema,
           location: { type: 'string', maxLength: 500 },
           attendees: { type: 'array', maxItems: 10, items: { type: 'string', format: 'email', maxLength: 254 } },
           description: { type: 'string', maxLength: 8000 },
@@ -1426,20 +1450,32 @@ export function createGoogleModule(
           ? `I changed ${about('event', result.event)} on your calendar${changesText(result.changes ?? calendarChanges(undefined, {
             summary: input.title, location: input.location, description: input.description, recurrence: input.recurrence,
             ...(typeof input.startDateTime === 'string' && typeof input.endDateTime === 'string'
-              ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } } : {}),
+              ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
+              : typeof input.startDate === 'string' && typeof input.endDate === 'string'
+                ? { start: { date: input.startDate }, end: { date: input.endDate } } : {}),
           }, timeZone))}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const eventId = eventIdInput(input?.eventId, 'eventId');
-        const hasStart = input?.startDateTime !== undefined;
-        const hasEnd = input?.endDateTime !== undefined;
-        if (hasStart !== hasEnd) {
+        const hasStartTime = input?.startDateTime !== undefined;
+        const hasEndTime = input?.endDateTime !== undefined;
+        const hasStartDate = input?.startDate !== undefined;
+        const hasEndDate = input?.endDate !== undefined;
+        if ((hasStartTime || hasEndTime) && (hasStartDate || hasEndDate)) {
+          throw new ToolRefusal('Provide either startDateTime and endDateTime for a timed event, or startDate and endDate for an all-day event, not both.');
+        }
+        if (hasStartTime !== hasEndTime) {
           throw new ToolRefusal('startDateTime and endDateTime must be provided together.');
         }
-        const start = hasStart ? dateTime(input?.startDateTime, 'startDateTime') : undefined;
-        const end = hasEnd ? dateTime(input?.endDateTime, 'endDateTime') : undefined;
+        if (hasStartDate !== hasEndDate) {
+          throw new ToolRefusal('startDate and endDate must be provided together.');
+        }
+        const start = hasStartTime ? dateTime(input?.startDateTime, 'startDateTime') : undefined;
+        const end = hasEndTime ? dateTime(input?.endDateTime, 'endDateTime') : undefined;
         if (start && end) validateWindow(start, end, 14);
+        const allDayRange = hasStartDate ? parseAllDayRange(input?.startDate, input?.endDate) : undefined;
+        const hasTimeChange = Boolean((start && end) || allDayRange);
         const title = input?.title === undefined ? undefined : string(input.title, 'title', 1, 200);
         const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
         const description = input?.description === undefined
@@ -1450,7 +1486,7 @@ export function createGoogleModule(
           (Array.isArray(input.recurrence) && input.recurrence.length === 0 ? [] : recurrenceRules(input.recurrence));
         const scope = input?.scope === undefined ? undefined : input.scope;
         if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
-        if (title === undefined && !start && location === undefined && attendees === undefined &&
+        if (title === undefined && !hasTimeChange && location === undefined && attendees === undefined &&
             description === undefined && recurrence === undefined) {
           throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.');
         }
@@ -1469,7 +1505,7 @@ export function createGoogleModule(
           const target = await calendarTarget(google, eventId, scope, signal);
           const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const event = target.event;
-          if (start && end && target.selectedWasOccurrence) {
+          if (hasTimeChange && target.selectedWasOccurrence) {
             throw masterScheduleRequired(target.id, event, timeZone);
           }
           if (recurrence !== undefined && typeof event.recurringEventId === 'string') {
@@ -1479,11 +1515,15 @@ export function createGoogleModule(
           const hadRecurrence = Array.isArray(event.recurrence) && event.recurrence.length > 0;
           const startingSeries = recurrence !== undefined && recurrence.length > 0 && !hadRecurrence;
           const timedEvent = typeof object(event.start)?.dateTime === 'string' && typeof object(event.end)?.dateTime === 'string';
-          const rebaseLegacyTimeZone = startingSeries && timedEvent && (typeof eventZone !== 'string' || eventZone === 'UTC');
+          const wasAllDay = typeof object(event.start)?.date === 'string';
+          const rebaseLegacyTimeZone = startingSeries && timedEvent && !allDayRange && (typeof eventZone !== 'string' || eventZone === 'UTC');
           const timeZoneForEdit = rebaseLegacyTimeZone ? timeZone : typeof eventZone === 'string' ? eventZone : timeZone;
           if (start && end) {
-            patch.start = dateTimeBody(start, timeZoneForEdit);
-            patch.end = dateTimeBody(end, timeZoneForEdit);
+            patch.start = patchTimedBody(start, timeZoneForEdit, wasAllDay);
+            patch.end = patchTimedBody(end, timeZoneForEdit, wasAllDay);
+          } else if (allDayRange) {
+            patch.start = patchAllDayBody(allDayRange.startDate, !wasAllDay);
+            patch.end = patchAllDayBody(allDayRange.endDate, !wasAllDay);
           } else if (rebaseLegacyTimeZone) {
             const existingStart = googleDateTime(event.start, timeZone);
             const existingEnd = googleDateTime(event.end, timeZone);
@@ -1491,7 +1531,22 @@ export function createGoogleModule(
             patch.start = dateTimeBody(existingStart, timeZone);
             patch.end = dateTimeBody(existingEnd, timeZone);
           }
-          if (recurrence !== undefined) patch.recurrence = recurrence;
+          if (recurrence !== undefined) {
+            patch.recurrence = recurrence;
+          } else if (hasTimeChange && hadRecurrence && wasAllDay !== Boolean(allDayRange)) {
+            const existingRecurrence = (event.recurrence as unknown[]).filter((line): line is string => typeof line === 'string');
+            if (existingRecurrence.length) {
+              const alignZone = typeof eventZone === 'string' && eventZone !== 'UTC' ? eventZone : timeZone;
+              const existingTimedStart = typeof object(event.start)?.dateTime === 'string'
+                ? object(event.start)!.dateTime as string : undefined;
+              patch.recurrence = alignRecurrenceKind(
+                existingRecurrence,
+                Boolean(allDayRange),
+                allDayRange ? alignZone : timeZoneForEdit,
+                allDayRange ? existingTimedStart : start?.toISOString(),
+              );
+            }
+          }
           const alreadyMirrored = hasMirrorAttendee(event, mirrorEmail);
           const otherGuests = hasNonMirrorGuests(event, mirror.guardEmails);
           let addedMirror = false;
@@ -1520,7 +1575,9 @@ export function createGoogleModule(
           const currentTimes = eventTimes(event, timeZone);
           const requestedTimesMatch = start && end
             ? Boolean(timedEvent && currentTimes && currentTimes.start.getTime() === start.getTime() && currentTimes.end.getTime() === end.getTime())
-            : true;
+            : allDayRange
+              ? Boolean(wasAllDay && object(event.start)?.date === allDayRange.startDate && object(event.end)?.date === allDayRange.endDate)
+              : true;
           const requestedRecurrenceMatch = recurrence === undefined
             ? true
             : isDeepStrictEqual(Array.isArray(event.recurrence) ? event.recurrence : [], recurrence);
@@ -1532,7 +1589,9 @@ export function createGoogleModule(
           }
           const changes = [
             title === undefined ? undefined : `title to "${title}"`,
-            start && end ? `time to ${calendarLocalTime(start, timeZone)}–${calendarLocalTime(end, timeZone)} (${timeZone} local time)` : undefined,
+            start && end
+              ? `time to ${calendarLocalTime(start, timeZone)}–${calendarLocalTime(end, timeZone)} (${timeZone} local time)`
+              : allDayRange ? `time to ${whenText(patch, timeZone) ?? `${allDayRange.startDate}–${allDayRange.endDate} (all day)`}` : undefined,
             location === undefined ? undefined : `location to "${location}"`,
             attendees === undefined ? undefined : `attendees to ${attendees.length ? attendees.join(', ') : 'none'}`,
             description === undefined ? undefined : `description to ${JSON.stringify(description)}`,
@@ -1560,13 +1619,18 @@ export function createGoogleModule(
                   catch { throw new ToolFailure('The event update may have completed, but its result could not be checked. Check the calendar before retrying.', { outcomeUnknown: true }); }
                   const sameTimes = (value: Record<string, unknown> | undefined, expected: Record<string, unknown> | undefined) => {
                     if (!expected) return true;
-                    const actualStart = object(value?.start)?.dateTime;
-                    const actualEnd = object(value?.end)?.dateTime;
-                    const expectedStart = object(expected.start)?.dateTime;
-                    const expectedEnd = object(expected.end)?.dateTime;
-                    return typeof actualStart === 'string' && typeof actualEnd === 'string' &&
-                      new Date(actualStart).getTime() === new Date(String(expectedStart)).getTime() &&
-                      new Date(actualEnd).getTime() === new Date(String(expectedEnd)).getTime();
+                    const expectedStart = object(expected.start);
+                    const expectedEnd = object(expected.end);
+                    const actualStart = object(value?.start);
+                    const actualEnd = object(value?.end);
+                    if (typeof expectedStart?.date === 'string' && typeof expectedEnd?.date === 'string') {
+                      return actualStart?.date === expectedStart.date && actualEnd?.date === expectedEnd.date &&
+                        typeof actualStart?.dateTime !== 'string' && typeof actualEnd?.dateTime !== 'string';
+                    }
+                    return typeof actualStart?.dateTime === 'string' && typeof actualEnd?.dateTime === 'string' &&
+                      typeof actualStart?.date !== 'string' && typeof actualEnd?.date !== 'string' &&
+                      new Date(actualStart.dateTime).getTime() === new Date(String(expectedStart?.dateTime)).getTime() &&
+                      new Date(actualEnd.dateTime).getTime() === new Date(String(expectedEnd?.dateTime)).getTime();
                   };
                   const matches = readback !== undefined && readback.status !== 'cancelled' &&
                     (patch.summary === undefined || readback.summary === patch.summary) &&
@@ -1594,16 +1658,22 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_move_event',
-      description: 'Move one exact calendar occurrence, or set scope="series" to move every occurrence in its series. Use the actual occurrence/master id. Existing location, description, guests and repeat rules are preserved.',
+      description: 'Move one exact calendar occurrence, or set scope="series" to move every occurrence in its series. Use the actual occurrence/master id. For timed events use startDateTime and endDateTime; for all-day events use startDate and exclusive endDate. Existing location, description, guests and repeat rules are preserved.',
       inputSchema: {
         type: 'object',
         properties: {
           eventId: { type: 'string', minLength: 1, maxLength: 512 },
           startDateTime: dateTimeSchema,
           endDateTime: dateTimeSchema,
+          startDate: dateOnlySchema,
+          endDate: dateOnlySchema,
           scope: { type: 'string', enum: ['instance', 'series'] },
         },
-        required: ['eventId', 'startDateTime', 'endDateTime'],
+        required: ['eventId'],
+        anyOf: [
+          { required: ['startDateTime', 'endDateTime'], not: { anyOf: [{ required: ['startDate'] }, { required: ['endDate'] }] } },
+          { required: ['startDate', 'endDate'], not: { anyOf: [{ required: ['startDateTime'] }, { required: ['endDateTime'] }] } },
+        ],
         additionalProperties: false,
       },
       sensitive: true,
@@ -1618,9 +1688,15 @@ export function createGoogleModule(
         refuseInWake(request, 'A background check never moves events on Dan’s Google Calendar. Nothing was moved.');
         const input = object(raw);
         const eventId = eventIdInput(input?.eventId, 'eventId');
-        const start = dateTime(input?.startDateTime, 'startDateTime');
-        const end = dateTime(input?.endDateTime, 'endDateTime');
-        validateWindow(start, end, 14);
+        const hasDateTime = input?.startDateTime !== undefined || input?.endDateTime !== undefined;
+        const hasDate = input?.startDate !== undefined || input?.endDate !== undefined;
+        if (hasDateTime && hasDate) {
+          throw new ToolRefusal('Provide either startDateTime and endDateTime for a timed event, or startDate and endDate for an all-day event, not both.');
+        }
+        const allDayRange = hasDate ? parseAllDayRange(input?.startDate, input?.endDate) : undefined;
+        const start = allDayRange ? undefined : dateTime(input?.startDateTime, 'startDateTime');
+        const end = allDayRange ? undefined : dateTime(input?.endDateTime, 'endDateTime');
+        if (start && end) validateWindow(start, end, 14);
         const scope = input?.scope;
         if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
         const mirror = await mirrorSettingsFor(request);
@@ -1634,10 +1710,31 @@ export function createGoogleModule(
           }
           const targetPath = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const zone = object(event.start)?.timeZone;
-          const moveBody: Record<string, unknown> = {
-            start: dateTimeBody(start, typeof zone === 'string' ? zone : timeZone),
-            end: dateTimeBody(end, typeof zone === 'string' ? zone : timeZone),
-          };
+          const resolvedZone = typeof zone === 'string' ? zone : timeZone;
+          const wasAllDay = typeof object(event.start)?.date === 'string';
+          const moveBody: Record<string, unknown> = allDayRange
+            ? {
+              start: patchAllDayBody(allDayRange.startDate, !wasAllDay),
+              end: patchAllDayBody(allDayRange.endDate, !wasAllDay),
+            }
+            : {
+              start: patchTimedBody(start!, resolvedZone, wasAllDay),
+              end: patchTimedBody(end!, resolvedZone, wasAllDay),
+            };
+          if (Array.isArray(event.recurrence) && event.recurrence.length > 0 && wasAllDay !== Boolean(allDayRange)) {
+            const existingRecurrence = event.recurrence.filter((line): line is string => typeof line === 'string');
+            if (existingRecurrence.length) {
+              const alignZone = typeof zone === 'string' && zone !== 'UTC' ? zone : timeZone;
+              const existingTimedStart = typeof object(event.start)?.dateTime === 'string'
+                ? object(event.start)!.dateTime as string : undefined;
+              moveBody.recurrence = alignRecurrenceKind(
+                existingRecurrence,
+                Boolean(allDayRange),
+                allDayRange ? alignZone : resolvedZone,
+                allDayRange ? existingTimedStart : start?.toISOString(),
+              );
+            }
+          }
           const alreadyMirrored = hasMirrorAttendee(event, mirrorEmail);
           const shouldAddMirror = Boolean(mirrorEmail && !alreadyMirrored && canMirrorExistingEvent({ ...event, ...moveBody }, now(), timeZone));
           if (shouldAddMirror) {
@@ -1647,12 +1744,15 @@ export function createGoogleModule(
           const sendToWork = Boolean(mirrorEmail && (alreadyMirrored || shouldAddMirror));
           const movePath = withSendUpdates(targetPath, sendToWork ? 'all' : isPiWake(request) ? 'none' : undefined);
           const preview = eventSummary(event, timeZone);
+          const destinationText = allDayRange
+            ? whenText(moveBody, timeZone) ?? `${allDayRange.startDate}–${allDayRange.endDate} (all day)`
+            : `${calendarLocalTime(start!, timeZone)}–${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`;
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
             scope: 'calendar',
             sourceMessageId: source.id,
             sourceSessionId: source.sessionId,
-            summary: `Move "${preview.subject}" to ${calendarLocalTime(start, timeZone)}–${calendarLocalTime(end, timeZone)} (${timeZone} local time).`,
+            summary: `Move "${preview.subject}" to ${destinationText}.`,
             execute: async (confirmSignal) => {
               try {
                 await google.request('calendar', movePath, {
