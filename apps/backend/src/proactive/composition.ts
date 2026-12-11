@@ -49,6 +49,8 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   settingsStore?: SettingsStore;
   xSource?: import('./types.js').ProactiveSource;
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
+  /** The stream's own count of today's posts against the cap, once it has counted. */
+  xDailyPosts?: () => { utcDay: string; received: number; cap: number } | null;
   modelCatalogue?: ModelCatalogueReader;
   getCredentialToken?: (scope: string, signal?: AbortSignal) => Promise<string | undefined>;
   foundryProjectEndpoint?: string;
@@ -211,6 +213,10 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     ...(events ? { explainEvents: events.explain } : {}),
     ...(options.background ? { background: options.background } : {}),
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
+    ...(options.settingsStore ? {
+      xDailyPosts: async () => options.xDailyPosts?.() ??
+        { utcDay: now().toISOString().slice(0, 10), received: null, cap: (await readSettings(options.settingsStore!)).global.xDailyPostCap },
+    } : {}),
     ...(options.settingsStore ? {
       locationStatus: async () => {
         const location = (await readSettings(options.settingsStore!)).location;

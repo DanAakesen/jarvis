@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type XWatchlist } from '@jarvis/contracts';
-import { watchAlertText } from './x-watch-rules.js';
+import { personRule, watchAlertText } from './x-watch-rules.js';
 import { createTiboResetStream } from './tibo-reset-stream.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import { memoryConversations } from '../pi/brain/brain.testkit.js';
@@ -25,6 +25,30 @@ function start(options: Omit<Options, 'getWatchlist' | 'receive'> & Partial<Pick
   active.push(stream);
   stream.start();
   return stream;
+}
+/** A fake X provider that keeps the app's rules and opens one controllable stream per connection. */
+function fakeProvider() {
+  let remote: { id: string; value: string; tag: string }[] = [];
+  let next = 1;
+  const calls: { method: string; url: URL; body?: string }[] = [];
+  const feeds: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const fetcher = vi.fn(async (url: URL, init: RequestInit) => {
+    calls.push({ method: init.method ?? 'GET', url, body: init.body as string });
+    if (!url.pathname.endsWith('/rules')) return new Response(new ReadableStream({ start(controller) { feeds.push(controller); } }));
+    if (!init.body) return Response.json({ data: remote });
+    const body = JSON.parse(String(init.body));
+    if (body.delete) {
+      remote = remote.filter(rule => !body.delete.ids.includes(rule.id));
+      return Response.json({ meta: { summary: { deleted: body.delete.ids.length } } });
+    }
+    const data = body.add.map((item: { value: string; tag: string }) => ({ ...item, id: String(next++) }));
+    remote.push(...data);
+    return Response.json({ data });
+  });
+  const emit = (id: string, text: string) => feeds.at(-1)!.enqueue(new TextEncoder().encode(JSON.stringify({
+    ...post, data: { ...post.data, id, author_id: '44', text }, matching_rules: remote.map(rule => ({ id: rule.id })),
+  }) + '\n'));
+  return { fetcher: fetcher as unknown as typeof fetch, calls, feeds, emit, remote: () => remote };
 }
 afterEach(async () => {
   await Promise.all(active.splice(0).map(stream => stream.stop()));
@@ -164,46 +188,54 @@ describe('direct X reset watch', () => {
     const person = { id: 'person', handle: 'example', interest: 'Azure outages but not maintenance', enabled: true, delivery: 'inbox' as const };
     const topic = { ...person, id: 'topic', handle: null, delivery: 'push' as const };
     let settings: XWatchlist = { watches: [person, topic] };
-    let remote: { id: string; value: string; tag: string }[] = [];
-    const calls: { method: string; url: URL; body?: string }[] = [];
-    let feed!: ReadableStreamDefaultController<Uint8Array>;
-    const fetcher = vi.fn(async (url: URL, init: RequestInit) => {
-      calls.push({ method: init.method ?? 'GET', url, body: init.body as string });
-      if (!url.pathname.endsWith('/rules')) return new Response(new ReadableStream({ start(controller) { feed = controller; } }));
-      if (!init.body) return Response.json({ data: remote });
-      const body = JSON.parse(String(init.body));
-      if (body.delete) {
-        remote = remote.filter(rule => !body.delete.ids.includes(rule.id));
-        return Response.json({ meta: { summary: { deleted: body.delete.ids.length } } });
-      }
-      const data = body.add.map((item: { value: string; tag: string }, i: number) => ({ ...item, id: String(i + 1) }));
-      remote.push(...data);
-      return Response.json({ data });
-    });
+    const provider = fakeProvider();
     const log = vi.fn();
     const deliver = vi.fn();
     const onCandidate = vi.fn().mockResolvedValue(undefined);
-    const watcher = start({ getWatchlist: async () => settings, token: async () => 'test', fetcher: fetcher as typeof fetch, deliver, onCandidate, log });
+    const watcher = start({ getWatchlist: async () => settings, token: async () => 'test', fetcher: provider.fetcher, deliver, onCandidate, log });
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected'));
-    expect(remote).toHaveLength(2);
-    expect(remote.find(rule => rule.value.startsWith('from:example'))?.value).toContain('"azure"');
-    const matches = remote.map(({ id }) => ({ id }));
-    const emit = (id: string, text: string) => feed.enqueue(new TextEncoder().encode(JSON.stringify({
-      ...post, data: { ...post.data, id, author_id: '44', text }, matching_rules: matches,
-    }) + '\n'));
-    emit('103', 'Azure maintenance after an outage.');
-    emit('104', 'A regional Azure outage.');
+    expect(provider.remote().map(rule => rule.value)).toEqual([personRule('example'), expect.stringContaining('"azure"')]);
+    provider.emit('103', 'Azure maintenance after an outage.');
+    provider.emit('104', 'A regional Azure outage.');
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
     expect(onCandidate.mock.calls.map(([id, watches]) => [id, watches])).toEqual([
       ['103', ['person', 'topic']], ['104', ['person', 'topic']],
     ]);
-    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', title: 'Post from @example', push: true });
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', watchIds: ['topic'], push: true });
     await watcher.refresh();
-    expect(calls).toHaveLength(3);
+    expect(provider.calls).toHaveLength(3);
     settings = { watches: [] };
     await watcher.refresh();
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith('idle'));
-    expect(remote).toEqual([]);
-    expect(calls.filter(call => !call.url.pathname.endsWith('/rules'))).toHaveLength(1);
+    expect(provider.remote()).toEqual([]);
+    expect(provider.calls.filter(call => !call.url.pathname.endsWith('/rules'))).toHaveLength(1);
+  });
+
+  it('stops consuming at the daily cap, says so, and reconnects on the next UTC day', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-11T23:58:00Z'));
+    const provider = fakeProvider();
+    const log = vi.fn();
+    const deliver = vi.fn();
+    const receivedToday = vi.fn(async (day: string) => day === '2026-12-11' ? 1 : 0);
+    const watch = { id: 'person', handle: 'example', interest: 'Model launches', enabled: true, delivery: 'inbox' as const };
+    const stream = start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher,
+      dailyCap: { limit: async () => 2, receivedToday }, deliver, log });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(log).toHaveBeenCalledWith('connected');
+    provider.emit('201', 'First post.');
+    provider.emit('202', 'Second post.');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(deliver.mock.calls.map(([notice]) => notice.id)).toEqual(['201']);
+    expect(log).toHaveBeenCalledWith('daily_cap');
+    expect(stream.status()).toMatchObject({ state: 'unavailable', reason: 'daily_cap_reached' });
+    expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-11', received: 2, cap: 2 });
+    await vi.advanceTimersByTimeAsync(110_000);
+    expect(provider.feeds).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(provider.feeds).toHaveLength(2);
+    expect(receivedToday).toHaveBeenLastCalledWith('2026-12-12', expect.anything());
+    expect(stream.status()).toMatchObject({ state: 'ok' });
+    expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 0, cap: 2 });
   });
 });

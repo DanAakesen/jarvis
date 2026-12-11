@@ -6,6 +6,7 @@ import { withoutIdComment } from '../inbox/note.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS } from '../pi/brain/comms.js';
 import { watchAlertText, type WatchNotice } from './x-watch-rules.js';
 import type { ProactiveEventSink } from './events/types.js';
+import { groupKey } from './events/priority/signals.js';
 import type { PiProactiveEvidence } from '../pi/store.js';
 
 export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?: Pick<InboxIndex, 'complete'>,
@@ -60,9 +61,11 @@ export function createXWatchDelivery(
       itemDetail = { inboxId: id, path: item.path };
       delivery = notice.push ? 'already_notified' : 'inbox_only';
     }
+    // Posts of the same watch share a group, so a busy day folds into one summary item instead of one wake line each.
+    const group = notice.reset ? undefined : groupKey('x-watch', ...[...new Set(notice.watchIds ?? [])].sort());
     await review?.enqueue({
       source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + notice.id, material: notice.id,
-      occurredAt: new Date(notice.createdAt), summary: notice.title,
+      occurredAt: new Date(notice.createdAt), summary: notice.title, ...(group ? { signals: { group } } : {}),
       detail: { postId: notice.id, url, watchIds: notice.watchIds ?? [], delivery, ...itemDetail,
         ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) },
     });

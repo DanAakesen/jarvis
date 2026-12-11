@@ -234,7 +234,7 @@ import { registerProactive } from './proactive/composition.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSearchTool } from './pi/x-search-tool.js';
-import { createXSource, searchRecentX } from './proactive/sources/x.js';
+import { createXStreamSource, searchRecentX } from './proactive/sources/x.js';
 import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
@@ -1303,7 +1303,9 @@ try {
       throw error;
     }
   };
-  const xSource = createXSource(config.xBearerToken, vaultClient);
+  // The stream worker is created further down; until then, and without one, the X row reports no provider.
+  let xStream: ReturnType<typeof createTiboResetStream> | undefined;
+  const xSource = createXStreamSource(() => xStream?.status());
   piSources = buildSourceRegistry({
     xSource,
     ownerObjectId: config.auth.ownerObjectId,
@@ -2001,7 +2003,8 @@ try {
     }
     : undefined;
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
-  if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && xPosts) {
+  let xDailyPosts: ReturnType<typeof createTiboResetStream>['dailyPosts'] | undefined;
+  if (config.proactiveEnabled && inboxStore && settingsStore && readXWatchlist && chatDelivery && xPosts) {
     const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
@@ -2026,10 +2029,18 @@ try {
         if (notice) delivery.wake();
       },
       token: readXToken,
+      dailyCap: {
+        limit: async () => (await readSettings(settingsStore)).global.xDailyPostCap,
+        receivedToday: day => posts.readsOnDay(day),
+      },
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
-    if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) xStatus = stream.status;
+    if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) {
+      xStatus = stream.status;
+      xDailyPosts = stream.dailyPosts;
+      xStream = stream;
+    }
     app.addHook('onReady', async () => {
       delivery.start();
       if (xStatus) stream.start();
@@ -2099,6 +2110,7 @@ try {
   if (config.proactiveEnabled) registerProactive(app, {
     xSource,
     ...(xStatus ? { xStatus } : {}),
+    ...(xDailyPosts ? { xDailyPosts } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),
