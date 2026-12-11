@@ -54,7 +54,7 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   Thinking until audio starts or the wait expires. Chat refreshes stored rows
   on the existing `now` SSE message.
 - Reconnect: exponential backoff, up to 8 attempts, at most 10 seconds apart.
-- GPT-Live is audio-only; the presence of legacy camera or screen controls does not establish live visual input. Show unsupported capture honestly.
+- GPT-Live is audio-only; visual context never reaches the audio provider. When backend vision is configured, the relay accepts iPhone `jarvis.camera.state` (`on: true`/`false`) and `jarvis.screen.context` (photo handles and turn-scoped live camera handles uploaded via `POST /screen/frames` with `mode: "handle"`, or pre-captioned screen descriptions), captions handles via `ScreenVisionService` under the same owner auth, rate, daily frame and vision budget limits as Windows Voice, acknowledges with `jarvis.visual_context { visualPath: "caption" }`, and passes text-only visual context to PI on the delegated turn. When backend vision is unconfigured, the relay replies `jarvis.screen.context.unavailable { reason: "not_supported" }`.
 - Sources: [native Voice client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Voice), [backend Voice](../../apps/backend/src/voice).
 
 ## 4. Generated views
