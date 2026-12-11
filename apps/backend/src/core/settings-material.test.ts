@@ -113,16 +113,17 @@ it('shares appearance through the owner API, preserves concurrent edits, and rev
 
 describe('saved themes, theme-id, blue/violet compatibility, and four-step density', () => {
   const validThemes = [
-    { id: 'sunset_1', name: '  Warm Sunset  ', values: { accent: '#FFB45C', 'accent-secondary': '#5F9FF9', gradient: 85, frost: 60, glass: 48, radius: 24, 'surface-tint': null, 'app-icon': 'blue' } },
-    { id: 'blue', name: 'My Blue', values: { accent: '#4C8DF6', 'surface-card': '#102030', 'app-icon': 'violet' } },
+    { id: 'sunset_1', name: '  Warm Sunset  ', values: { accent: '#FFB45C', 'accent-secondary': '#5F9FF9', 'card-glow': 'custom', 'card-glow-color': null, gradient: 85, frost: 60, glass: 48, glow: 0.7, radius: 24, background: 'living-aurora', 'app-icon': 'blue' } },
+    { id: 'blue', name: 'My Blue', values: { accent: '#4C8DF6', 'app-icon': 'violet' } },
   ];
 
   it('validates appearance.themes entries, forbidden keys, limits, duplicates, and byte size', () => {
     expect(validateSettingsPatch({ appearance: { themes: validThemes } })).toEqual({ appearance: { themes: validThemes } });
-    // Behaviour keys and theme-management keys are rejected inside theme values.
+    // Behaviour keys, per-card surface tint keys, and theme-management keys are rejected inside theme values.
     for (const forbidden of [
       { theme: 'dark' }, { motion: 'calm' }, { density: 'cosy' }, { 'opening-screen': false },
-      { 'background-motion': false }, { themes: [] }, { 'theme-id': 'blue' }, { unknown: true },
+      { 'background-motion': false }, { 'surface-tint': '#102030' }, { 'surface-card': '#102030' },
+      { themes: [] }, { 'theme-id': 'blue' }, { unknown: true },
     ]) {
       expect(validateSettingsPatch({ appearance: { themes: [{ id: 'bad', name: 'Bad', values: forbidden }] } })).toBeNull();
     }

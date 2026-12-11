@@ -64,8 +64,7 @@ const surfaceLabels = {
 };
 export const appearanceSurfaceKeys = Object.freeze(Object.keys(surfaceLabels));
 export const appearanceThemeValueKeys = Object.freeze([
-  'accent', 'accent-secondary', 'card-glow', 'card-glow-color', 'surface-tint',
-  ...appearanceSurfaceKeys,
+  'accent', 'accent-secondary', 'card-glow', 'card-glow-color',
   'gradient', 'frost', 'glass', 'glow', 'radius', 'background', 'app-icon',
 ]);
 const appearanceThemeValueKeySet = new Set(appearanceThemeValueKeys);

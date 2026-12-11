@@ -22,8 +22,7 @@ export declare const appearanceThemesMaxCount: 24;
 export declare const appearanceThemesMaxBytes: 32768;
 export type AppearanceSurfaceKey = typeof appearanceSurfaceKeys[number];
 export type AppearanceThemeValueKey =
-  | 'accent' | 'accent-secondary' | 'card-glow' | 'card-glow-color' | 'surface-tint'
-  | AppearanceSurfaceKey
+  | 'accent' | 'accent-secondary' | 'card-glow' | 'card-glow-color'
   | 'gradient' | 'frost' | 'glass' | 'glow' | 'radius' | 'background' | 'app-icon';
 export declare const appearanceThemeValueKeys: readonly AppearanceThemeValueKey[];
 export type AppearanceThemeValues = {
@@ -31,7 +30,6 @@ export type AppearanceThemeValues = {
   'accent-secondary'?: string | null;
   'card-glow'?: 'primary' | 'secondary' | 'custom';
   'card-glow-color'?: string | null;
-  'surface-tint'?: string | null;
   gradient?: number;
   frost?: number;
   glass?: number;
@@ -39,7 +37,7 @@ export type AppearanceThemeValues = {
   radius?: number;
   background?: 'living-aurora' | 'daylight-studio';
   'app-icon'?: AppearanceAppIcon;
-} & Partial<Record<AppearanceSurfaceKey, string | null>>;
+};
 export interface AppearanceTheme {
   id: string;
   name: string;
