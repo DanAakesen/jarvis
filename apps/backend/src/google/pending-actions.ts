@@ -70,7 +70,13 @@ export class PendingGoogleActions {
     }
     const key = JSON.stringify([input.sourceSessionId, input.sourceMessageId, input.scope, input.requestKey, input.summary, input.items]);
     const prior = this.requested.get(key);
-    if (prior) return prior.result;
+    if (prior) {
+      return prior.result.then((value) => (
+        value !== null && typeof value === 'object' && !Array.isArray(value)
+          ? { ...(value as Record<string, unknown>), replayed: true }
+          : value
+      ));
+    }
     if (this.requested.size >= MAX_PENDING_ACTIONS) {
       throw new ToolRefusal(`Too many calendar and mail changes were requested in the last ${ACTION_TTL_MS / 60_000} minutes (the limit is ${MAX_PENDING_ACTIONS}). Wait a few minutes and try again.`);
     }

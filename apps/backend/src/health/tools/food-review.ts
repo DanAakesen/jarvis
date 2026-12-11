@@ -69,7 +69,16 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
         if (draft?.decision) {
           const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, draft.decision, signal);
-          if (!row) return { status: 'declined', intakeLogged: false };
+          if (!row) {
+            return draft.decision === 'approve'
+              ? {
+                status: 'stale',
+                intakeLogged: false,
+                reason: 'The food estimate is no longer pending.',
+                presentation: 'Meal not logged. That food estimate is no longer pending.',
+              }
+              : { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
+          }
           const origin = draft.meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string };
           return foodReceipt(row, draft.meal.idempotencyKey, origin.sourceFingerprint, origin.operation);
         }
@@ -85,7 +94,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           if (answer.status === 'revised' || answer.status === 'new') foodRequest = answer.status;
           if (answer.status === 'declined') {
             if (draft) await store.resolveEstimate(source.sessionId, draft.messageId, source.id, 'decline', signal);
-            return { status: 'declined', intakeLogged: false };
+            return { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
           }
           if (answer.status === 'approved') {
             const offer = history.messages.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
@@ -109,13 +118,25 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           }
           if (answer.status === 'revised') {
             revisedOccurrence = draft?.meal.occurredAt;
-            if (change.operation === 'confirm_estimate') return { status: 'needs_revised_estimate', intakeLogged: false,
-              next: 'Use log_estimate with the requested new portion or food, then show the revised quantities.' };
+            if (change.operation === 'confirm_estimate') return {
+              status: 'needs_revised_estimate',
+              intakeLogged: false,
+              presentation: 'Meal not logged. Propose a revised estimate and ask to confirm.',
+              next: 'Use log_estimate with the requested new portion or food, then show the revised quantities.',
+            };
           }
-          if (answer.status === 'unanswered') return { status: 'needs_clarification', intakeLogged: false,
-            next: 'Answer the owner’s question or clarify the estimate in context.' };
-          if (change.operation === 'confirm_estimate') return { status: 'needs_estimate', intakeLogged: false,
-            next: 'Use log_estimate for a new food estimate and show the quantities.' };
+          if (answer.status === 'unanswered') return {
+            status: 'needs_clarification',
+            intakeLogged: false,
+            presentation: 'Meal not logged. Clarify the estimate before logging.',
+            next: 'Answer the owner’s question or clarify the estimate in context.',
+          };
+          if (change.operation === 'confirm_estimate') return {
+            status: 'needs_estimate',
+            intakeLogged: false,
+            presentation: 'Meal not logged. Propose a new estimate and ask to confirm.',
+            next: 'Use log_estimate for a new food estimate and show the quantities.',
+          };
         } else if (change.operation === 'confirm_estimate') {
           return { status: 'awaiting_confirmation', intakeLogged: false, presentation: `Estimated ${draft.meal.mealName}\n${nutritionSummary(draft.meal)}\nSave this estimate?` };
         }
@@ -150,11 +171,22 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             summary: `${meal.mealName} · ${meal.mealDate}\n${nutritionSummary(meal)}`,
             ...(conversationContext ? { conversationContext } : {}),
           }, signal);
-          if (answer !== 'approve' && answer !== 'decline') return { status: 'needs_clarification', intakeLogged: false };
+          if (answer !== 'approve' && answer !== 'decline') {
+            return { status: 'needs_clarification', intakeLogged: false, presentation: 'Meal not logged. Clarify whether to save the estimate.' };
+          }
           verdict = answer;
         }
         const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal);
-        if (row === null) return { status: 'declined', intakeLogged: false };
+        if (row === null) {
+          return verdict === 'approve'
+            ? {
+              status: 'stale',
+              intakeLogged: false,
+              reason: 'The food estimate is no longer pending.',
+              presentation: 'Meal not logged. That food estimate is no longer pending.',
+            }
+            : { status: 'declined', intakeLogged: false, presentation: 'Meal not logged. The estimate was declined.' };
+        }
         const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
         return foodReceipt(row, meal.idempotencyKey, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
       }
@@ -219,8 +251,12 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         const { referenceComponents, mealDate, ...food } = change.food;
         const occurredAt = mealOccurrence(source.text, source.at, mealDate, food.occurredAt, previousOccurrence);
         if (referenceComponents) {
-          const fallback = { status: 'needs_estimate', intakeLogged: false,
-            next: 'Use the available description and photos to estimate totals for the portion. Retry log_estimate with those numbers and ask Dan to confirm.' };
+          const fallback = {
+            status: 'needs_estimate',
+            intakeLogged: false,
+            presentation: 'Meal not logged. Estimate the totals from the description and photos, then ask to confirm.',
+            next: 'Use the available description and photos to estimate totals for the portion. Retry log_estimate with those numbers and ask Dan to confirm.',
+          };
           if (!lookup) return fallback;
           if (food.energyKcal !== undefined || food.proteinGrams !== null || food.carbohydratesGrams !== null ||
               food.fatGrams !== null || food.fiberGrams !== null || food.components.length > 0) {

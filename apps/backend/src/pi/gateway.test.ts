@@ -597,6 +597,19 @@ describe('PI gateway', () => {
       start(controller) { controller.enqueue(new TextEncoder().encode(tool)); },
     }), { headers: { 'content-type': 'text/event-stream' } })], { turnTimeoutMs: 30 });
     await expect(afterTool.run('slow')).rejects.toMatchObject({ code: 'pi_timeout', kind: 'took_too_long', userMessage: failureCopy.took_too_long.chat });
+    // A refused receipt from an earlier call must not hide that a later in-flight call may have happened.
+    const afterRefusalAndTool = setup([call => {
+      const grant = afterRefusalAndTool.registry.resolve(turnOf(call))!;
+      grant.receipts.push({ confirmation: 'Not done. Need confirmation.', action: true, failed: true });
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode(tool)); },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    }], { turnTimeoutMs: 30 });
+    await expect(afterRefusalAndTool.run('slow')).rejects.toMatchObject({
+      code: 'pi_timeout',
+      kind: 'took_too_long',
+      receipt: `Not done. Need confirmation. ${failureCopy.took_too_long.chat} ${failureCopy.reply_not_written.chat}`,
+    });
   });
 
   it('forgets a conversation Foundry no longer knows, so the next message starts a new one', async () => {

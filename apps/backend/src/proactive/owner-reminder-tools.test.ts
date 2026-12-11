@@ -275,4 +275,36 @@ describe('owner_reminders delivery evidence', () => {
       recovery: 'The reminder is cancelled.',
     });
   });
+
+  it('still returns updated when the update succeeded and only the follow-up read fails', async () => {
+    const store = createMemoryOwnerReminderStore();
+    const tool = createOwnerReminderTool({
+      ownerObjectId: owner,
+      store,
+      vault: vault() as never,
+      now: () => now,
+    });
+    const created = await tool.execute({
+      operation: 'create',
+      task: taskTitle,
+      fireAt: '2026-11-20T10:05:00.000Z',
+    }, ownerRequest(), AbortSignal.timeout(1_000)) as { reminder: { id: string } };
+    const originalGet = store.get.bind(store);
+    let gets = 0;
+    store.get = async (id) => {
+      gets += 1;
+      if (gets === 2) throw new Error('transient read error');
+      return originalGet(id);
+    };
+    const updated = await tool.execute({
+      operation: 'snooze',
+      id: created.reminder.id,
+      task: taskTitle,
+      fireAt: '2026-11-20T11:15:00.000Z',
+    }, ownerRequest(), AbortSignal.timeout(1_000)) as { updated: boolean; confirmation: string };
+    expect(updated).toMatchObject({
+      updated: true,
+      confirmation: expect.stringContaining('Reminder moved to'),
+    });
+  });
 });

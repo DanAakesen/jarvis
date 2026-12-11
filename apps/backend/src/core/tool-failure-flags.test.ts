@@ -1,5 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { classifyResultStatus, type ResultStatusCategory } from '../pi/action-outcome.js';
+import { confirmToolCall } from './tool-calls.js';
 
 /**
  * A ToolFailure whose text says the work may have happened, or that only part of it did, must carry `outcomeUnknown`. Without it
@@ -94,5 +96,72 @@ describe('a ToolFailure that says the work may have happened', () => {
 
   it('is not marked when it says that nothing was done, because that is the tool’s own claim and "Not done." is true', () => {
     expect(show(calls.filter(({ call }) => marked.test(call) && saysNothingWasDone.test(call)))).toEqual([]);
+  });
+});
+
+const VALID_STATUS_CATEGORIES: ReadonlySet<ResultStatusCategory> = new Set([
+  'done_with_proof',
+  'unchanged',
+  'requested_or_queued',
+  'awaiting_confirmation',
+  'partial',
+  'unverified',
+  'not_done',
+]);
+
+/** Collects every `status: '...'` literal returned in backend source files (excluding tests, testkits and declarations). */
+function returnedStatusLiterals(): { where: string; status: string }[] {
+  const hits: { where: string; status: string }[] = [];
+  const pattern = /(?<![\w$.])status\s*:\s*(['"])([a-zA-Z0-9_-]+)\1/gu;
+  for (const file of readdirSync(root, { recursive: true }) as string[]) {
+    if (!file.endsWith('.ts') || /\.test\.ts$|testkit|\.d\.ts$/u.test(file)) continue;
+    const normalized = file.replace(/\\/gu, '/');
+    if (normalized === 'pi/action-outcome.ts') continue;
+    const source = readFileSync(new URL(file, root), 'utf8');
+    // Only inspect files that define or support tools (skip pure schema/route/DB files where `status` is an entity column or HTTP field).
+    if (!/execute\s*\(|execute\s*:/u.test(source) && !/tools\.ts$|tools\/|pending-actions\.ts$|lifts-store\.ts$/u.test(normalized)) {
+      continue;
+    }
+    const lines = source.split('\n');
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      if (/^\s*(?:\/\/|\*|type\b|interface\b|readonly\s+status\s*:)/u.test(line)) continue;
+      for (const match of line.matchAll(pattern)) {
+        hits.push({ where: `${normalized}:${index + 1}`, status: match[2]! });
+      }
+    }
+  }
+  return hits;
+}
+
+describe('tool result status conformance', () => {
+  const statuses = returnedStatusLiterals();
+
+  it('sees backend tool status literals and rejects unknown status strings', () => {
+    expect(statuses.length).toBeGreaterThan(40);
+    expect(classifyResultStatus('made_up_unclassified_status')).toBeUndefined();
+  });
+
+  it('classifies every tool result status literal into one of the seven agreed categories and never says Done without proof', () => {
+    const unknown = statuses.filter(({ status }) => {
+      const category = classifyResultStatus(status);
+      return category === undefined || !VALID_STATUS_CATEGORIES.has(category);
+    });
+    expect(
+      unknown.map(({ where, status }) => `${where} status='${status}'`),
+      'every tool status string must map via classifyResultStatus to one of the seven categories',
+    ).toEqual([]);
+
+    const unique = [...new Set(statuses.map(({ status }) => status))];
+    for (const status of unique) {
+      const category = classifyResultStatus(status)!;
+      const line = confirmToolCall('unreceipted_write_tool', 'ok', { status });
+      expect(line, `status='${status}' (${category}) must never claim Done without proof`).not.toMatch(/^Done\b/u);
+      if (category === 'done_with_proof') {
+        expect(line).toBe('unreceipted_write_tool answered.');
+      } else {
+        expect(line).not.toBe('unreceipted_write_tool answered.');
+      }
+    }
   });
 });
