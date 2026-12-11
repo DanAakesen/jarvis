@@ -34,11 +34,13 @@ import UIKit
     }
 
     var themeProfile: JarvisThemeProfile {
-        let values = state.values(fallback: [:])
-        // The approved design's defaults: Motion 1.1 and Cosy density when the owner has not picked one.
+        let values = state.rendered
+        // The approved design's defaults: Motion 1.1 and Cosy density when the owner has not picked one. Reduced
+        // moves nothing, as the iOS Reduce Motion setting does (which always wins); Calm is slower and holds the
+        // ambient drift still.
         let motionScale: Double = switch values["motion"] {
         case .string("reduced"): 0
-        case .string("calm"): 0.6
+        case .string("calm"): JarvisDesignTokens.Motion.calmScale
         case .integer(let value): Double(value)
         case .number(let value): value
         default: JarvisDesignTokens.Motion.defaultScale
@@ -49,7 +51,7 @@ import UIKit
         default: nil
         }
         return JarvisThemeProfile(
-            density: values["density"]?.stringValue.flatMap(JarvisThemeDensity.init(rawValue:)) ?? .cosy,
+            density: values["density"]?.stringValue.flatMap { JarvisThemeDensity(rawValue: $0 == "comfortable" ? "cosy" : $0) } ?? .cosy,
             radius: radius,
             motionScale: motionScale
         )
@@ -178,8 +180,7 @@ import UIKit
         let app = UIApplication.shared
         guard iconTask == nil, app.applicationState == .active, app.supportsAlternateIcons else { return }
         func desiredIcon() -> JarvisIconTheme? {
-            guard let setting = state.rendered["app-icon"]?.stringValue else { return nil }
-            return JarvisIconTheme.allCases.first { $0.setting == setting }
+            JarvisIconTheme(setting: state.rendered["app-icon"]?.stringValue)
         }
         guard let desired = desiredIcon(), app.alternateIconName != desired.iconName else { return }
         iconTask = Task { @MainActor in

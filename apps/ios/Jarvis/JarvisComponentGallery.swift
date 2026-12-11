@@ -99,7 +99,6 @@ struct JarvisComponentGallery: View {
             )
         }
         .environment(\.colorScheme, previewColorScheme ?? systemColorScheme)
-        .environment(\.jarvisReduceTransparencyPreview, previewReduceTransparency ?? false)
         .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
         .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
@@ -420,7 +419,7 @@ struct JarvisDesignGallery: View {
     @State private var filter = "All"
     @State private var composer = ""
     @State private var search = "leg"
-    @State private var theme = JarvisThemeID.orange
+    @State private var theme = "orange"
 
     var body: some View {
         NavigationStack {
@@ -555,7 +554,8 @@ struct JarvisDesignGallery: View {
                                 selection: $tab)
         }
         JarvisPanel(title: "Theme") {
-            JarvisThemePicker(selection: theme, onSelect: { theme = $0 }, onCustom: { theme = .custom })
+            JarvisThemePicker(swatches: JarvisThemeSwatch.builtIn + [JarvisThemeSwatch(id: "theme-1", title: "Night shift", hex: "#E0B341")],
+                              selection: theme, onSelect: { theme = $0 }, onAdd: {})
             JarvisAppearanceRow(title: "Glass", note: "How much the page shows through floating surfaces") {
                 JarvisSlider(title: "Glass", value: $slider)
             }

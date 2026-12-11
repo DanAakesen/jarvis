@@ -463,7 +463,7 @@ private struct JarvisDesignButtonBody: View {
 // MARK: - Panel
 
 /// The panel surface (`.jv-panel`): surface, a hairline, the card shadow, and the corner glow of Appearance (a
-/// radial wash at the top left and a short accent line along the top edge, both scaled by Gradient).
+/// radial wash at the top left and a short accent line along the top edge, both scaled by Gradient and Glow).
 struct JarvisPanelBackground<S: Shape>: View {
     let shape: S
     var showsGlow = true
@@ -474,16 +474,16 @@ struct JarvisPanelBackground<S: Shape>: View {
         let palette = design.palette
         shape.fill(palette.surface)
             .overlay {
-                if showsGlow && design.gradient > 0 {
+                if showsGlow && design.gradient > 0 && design.glowStrength > 0 {
                     GeometryReader { proxy in
                         ZStack(alignment: .topLeading) {
-                            EllipticalGradient(colors: [design.glowColor.opacity(design.gradient * 0.16), .clear],
+                            EllipticalGradient(colors: [design.glowColor.opacity(design.gradient * 0.16 * design.glowStrength), .clear],
                                                center: .center, startRadiusFraction: 0, endRadiusFraction: 0.5)
                                 .frame(width: 360, height: 144)
                                 .position(x: 0, y: 0)
                             LinearGradient(colors: [design.glowColor, .clear], startPoint: .leading, endPoint: .trailing)
                                 .frame(width: min(120, proxy.size.width), height: 1)
-                                .opacity(0.25 + design.gradient * 0.6)
+                                .opacity((0.25 + design.gradient * 0.6) * design.glowStrength)
                                 .offset(x: theme.radius.card)
                         }
                     }
@@ -1214,53 +1214,93 @@ struct JarvisLiveIcon: View {
 
 // MARK: - Theme picker and appearance
 
-/// The theme swatches (ThemePicker card): Orange, Red, Teal, Blue and Custom as 28 pt circles; the selected one has
-/// a surface ring and an ink ring. Custom shows a sliders icon and opens the colour choice through `onCustom`.
+/// One swatch of the theme picker: a built-in theme (its id is `orange`, `red`, `teal` or `blue`) or a theme the
+/// owner saved. `hex` is the colour the circle shows.
+struct JarvisThemeSwatch: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let hex: String?
+}
+
+extension JarvisThemeSwatch {
+    /// The four built-in themes with their design swatches.
+    static let builtIn: [JarvisThemeSwatch] = JarvisThemeLibrary.builtInIDs.map {
+        JarvisThemeSwatch(id: $0.rawValue, title: $0.title, hex: $0.swatchHex)
+    }
+}
+
+/// The theme swatches (ThemePicker card): the built-in themes, then the owner's saved themes, as 28 pt circles, and a
+/// "+" at the end that starts a new theme. The selected one has a surface ring and an ink ring. Pressing the selected
+/// swatch again calls `onEdit`. The row scrolls sideways when the saved themes do not fit.
 struct JarvisThemePicker: View {
-    let selection: JarvisThemeID
-    let onSelect: (JarvisThemeID) -> Void
-    var onCustom: (() -> Void)?
-    var customHex: String?
+    let swatches: [JarvisThemeSwatch]
+    let selection: String?
+    let onSelect: (String) -> Void
+    var onEdit: ((String) -> Void)?
+    var onAdd: (() -> Void)?
+    var isAdding = false
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        let palette = design.palette
-        HStack(spacing: 10) {
-            ForEach(JarvisThemeID.allCases, id: \.self) { theme in
-                let isSelected = theme == selection
-                Button {
-                    if theme == .custom, let onCustom { onCustom() } else { onSelect(theme) }
-                } label: {
-                    ZStack {
-                        if let hex = theme.swatchHex ?? (theme == .custom ? customHex : nil), let color = JarvisRGBA(hex: hex)?.color {
-                            Circle().fill(color)
-                        } else {
-                            Circle().fill(palette.fillControl).overlay { Circle().strokeBorder(palette.lineStrong, lineWidth: 1) }
-                        }
-                        if theme == .custom {
-                            Image(systemName: "slider.horizontal.3").font(JarvisFont.font(size: 12, weight: .medium))
-                                .foregroundStyle(customHex == nil ? palette.inkMuted : palette.onAccent)
+        ScrollView(.horizontal) {
+            HStack(spacing: theme.spacing.xSmall) {
+                ForEach(swatches) { swatch in
+                    let isSelected = swatch.id.lowercased() == selection?.lowercased()
+                    Button {
+                        if isSelected, let onEdit { onEdit(swatch.id) } else { onSelect(swatch.id) }
+                    } label: {
+                        circle(isSelected: isSelected) {
+                            if let color = swatch.hex.flatMap(JarvisRGBA.init(hex:))?.color {
+                                Circle().fill(color)
+                            } else {
+                                Circle().fill(design.palette.fillControl)
+                            }
                         }
                     }
-                    .frame(width: 28, height: 28)
-                    .padding(2)
-                    .overlay {
-                        if isSelected {
-                            Circle().strokeBorder(palette.surface, lineWidth: 2)
-                            Circle().strokeBorder(palette.ink, lineWidth: 1.5).padding(-1.5)
-                        }
-                    }
-                    .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget,
-                           height: JarvisSwiftUITheme.baseline.size.touchTarget)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(swatch.title)
+                    .accessibilityHint(isSelected && onEdit != nil ? "Edit this theme" : "")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("theme.\(swatch.id)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(theme.title)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .accessibilityIdentifier("theme.\(theme.rawValue)")
+                if let onAdd {
+                    Button(action: onAdd) {
+                        circle(isSelected: isAdding) {
+                            Circle().fill(design.palette.fillControl)
+                                .overlay { Circle().strokeBorder(design.palette.lineStrong, lineWidth: 1) }
+                                .overlay {
+                                    Image(systemName: "plus").font(JarvisFont.font(size: 12, weight: .medium))
+                                        .foregroundStyle(design.palette.inkMuted)
+                                }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("New theme")
+                    .accessibilityAddTraits(isAdding ? .isSelected : [])
+                    .accessibilityIdentifier("theme.add")
+                }
             }
         }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .accessibilityElement(children: .contain)
+    }
+
+    private func circle<Fill: View>(isSelected: Bool, @ViewBuilder fill: () -> Fill) -> some View {
+        let palette = design.palette
+        return fill()
+            .frame(width: 28, height: 28)
+            .padding(2)
+            .overlay {
+                if isSelected {
+                    Circle().strokeBorder(palette.surface, lineWidth: 2)
+                    Circle().strokeBorder(palette.ink, lineWidth: 1.5).padding(-1.5)
+                }
+            }
+            .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget,
+                   height: JarvisSwiftUITheme.baseline.size.touchTarget)
+            .contentShape(Rectangle())
     }
 }
 
