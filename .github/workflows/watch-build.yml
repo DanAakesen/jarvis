@@ -97,7 +97,7 @@ jobs:
         if: env.CAPTURE == 'true'
         # Screenshots are evidence, not a gate: a flaky simulator launch must not turn the build red.
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           source "$RUNNER_TEMP/sim-helpers.sh"
@@ -136,7 +136,21 @@ jobs:
           snap health 2 --watch-screen=health
           snap lifts 2 --watch-screen=lifts
           snap new-lift 2 --watch-screen=new-lift
-          snap reps-picker 2 --watch-screen=new-lift --watch-picker=reps
+          snap lift-capture 2 --watch-screen=log-lift
+          snap workouts 2 --watch-screen=workouts
+          snap agenda 2 --watch-screen=agenda
+          snap tasks 2 --watch-screen=tasks
+          snap task-detail 2 --watch-screen=task-detail
+          snap task-edit 2 --watch-screen=task-edit
+          snap task-auto 2 --watch-screen=task-auto
+          snap task-manual 2 --watch-screen=task-manual
+          snap notes 2 --watch-screen=notes
+          snap home-brief 2 --watch-screen=home
+          snap nutrition 2 --watch-screen=nutrition
+          snap body-fat 2 --watch-screen=body-fat
+          for state in loading offline signedout failed empty; do
+            snap "agenda-$state" 2 --watch-screen=agenda --watch-state=$state
+          done
           snap new-task 2 --watch-screen=new-task
           snap project-tasks 2 --watch-screen=project
       - name: Build paired iPhone bridge without signing

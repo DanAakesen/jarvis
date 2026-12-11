@@ -77,19 +77,9 @@ struct WatchRoot: View {
                     )
                     .watchCaptureReady("start-chat")
                 case .menu:
-                    menu.watchCaptureReady("actions")
+                    WatchMenuView().watchCaptureReady("actions")
                 case .health:
-                    let now = Date()
-                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
-                        WatchHealthView(entry: .init(date: now, health: connection.snapshot))
-                        if let health = connection.snapshot, Calendar.current.isDate(now, inSameDayAs: health.dayStart),
-                           !health.stepsAreCurrent(at: now) {
-                            WatchSnapshotAge(date: health.stepsAsOf)
-                        }
-                    }
-                    .frame(height: 100).navigationTitle("Health")
-                    .task { await connection.refresh() }
-                    .watchCaptureReady("health")
+                    WatchHealthPage()
                 case .tasks: WatchTasksView()
                 case .workouts: WatchHealthList(lifts: false)
                 case .lifts: WatchHealthList(lifts: true)
@@ -122,6 +112,8 @@ struct WatchRoot: View {
                 }
             }
         }
+        // A new identity on sign-out tears down every pushed view and sheet, so no screen can keep the last account's data.
+        .id(connection.signOutGeneration)
         .environment(\.jarvisThemeProfile, connection.themeProfile)
         .alert("Jarvis", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
@@ -149,6 +141,11 @@ struct WatchRoot: View {
             connection.sessionNeedsRecheck()
         }
         .onAppear { openPendingReplyNotification() }
+        .onChange(of: connection.signOutGeneration) { _, _ in
+            path = []
+            pendingDictation = false
+            WatchLiftCaptureModel.shared.reset()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
             openPendingReplyNotification()
         }
@@ -201,7 +198,7 @@ struct WatchRoot: View {
     /// (not yet read, or the read failed) the link is held and dropped after a minute; signed out, it is dropped at
     /// once. The screen already shows the signed-out state, and nothing starts.
     private var linkAccess: JarvisLinkAccess {
-        WatchLinkGate.access(isSignedOut: model.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
+        WatchLinkGate.access(isSignedOut: connection.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
     }
     private func applyHeld(_ outcome: JarvisHeldLinkOutcome<WatchAppLink>) {
         if case .open(let link) = outcome { open(link) }
@@ -245,55 +242,6 @@ struct WatchRoot: View {
         }
         path = [.chat]
         Task { await model.openReplyTarget(target) }
-    }
-
-    private var menu: some View {
-        ScrollView {
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                menuGroup("Daily") {
-                    menuLink("Agenda", "calendar", .agenda)
-                    menuLink("Tasks", "checklist", .tasks)
-                    menuLink("Notes", "note.text", .notes)
-                    menuLink("Home brief", "sunrise", .home)
-                }
-                menuGroup("Health") {
-                    menuLink("Log lift", "plus.circle", .logLift)
-                    menuLink("Workouts", "figure.run", .workouts)
-                    menuLink("Manage lifts", "dumbbell", .lifts)
-                    menuLink("Nutrition", "fork.knife", .nutrition)
-                    menuLink("Body Fat", "chart.line.uptrend.xyaxis", .bodyFat)
-                    menuLink("Health summary", "heart", .health)
-                }
-                menuLink("Factory", "chevron.left.forwardslash.chevron.right", .factory)
-            }.padding(.horizontal, 3)
-        }
-        .navigationTitle("Menu")
-    }
-
-    @Environment(\.dynamicTypeSize) private var menuTypeSize
-
-    private func menuGroup<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 44), spacing: 6, alignment: .topLeading),
-                                     count: menuTypeSize.isAccessibilitySize ? 1 : 2), spacing: 6) {
-                content()
-            }
-        }
-    }
-
-    private func menuLink(_ title: LocalizedStringKey, _ symbol: String, _ route: WatchRoute) -> some View {
-        NavigationLink(value: route) {
-            VStack(alignment: .leading, spacing: 5) {
-                Image(systemName: symbol)
-                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
-                Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .jarvisPadding(.compact)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-            .modifier(WatchSurface(radius: 14))
-        }.buttonStyle(.plain)
     }
 
     private func dictate() {

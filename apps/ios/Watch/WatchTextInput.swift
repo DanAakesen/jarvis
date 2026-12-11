@@ -2,31 +2,39 @@ import JarvisCore
 import SwiftUI
 import WatchKit
 
-/// Compact form row; native typing opens in its own editor instead of nesting field chrome in a List.
+/// A form row: the text on a raised row, with a Dictate ring beside it. Typing opens its own editor.
 struct WatchTextInput: View {
     var title: String
     @Binding var text: String
     var multiline = false
-    var alignment: VerticalAlignment = .center
-    var minimumMultilineHeight: CGFloat = 90
     @State private var editing = false
     @State private var failure: String?
+
     var body: some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-            HStack(alignment: alignment, spacing: 6) {
+        VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+            HStack(spacing: WatchDesignMetrics.gap) {
                 Button { editing = true } label: {
-                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
-                        if !text.isEmpty { Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
-                        Text(text.isEmpty ? title : text).font(.body).lineLimit(multiline ? nil : 2)
-                            .frame(maxWidth: .infinity, minHeight: multiline ? minimumMultilineHeight : 38, alignment: .topLeading)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(title)
-                    .accessibilityValue(text.isEmpty ? "Empty" : text)
+                    WatchRow {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !text.isEmpty {
+                                Text(title).watchType(.small).foregroundStyle(WatchColor.inkMuted)
+                            }
+                            Text(text.isEmpty ? title : text).watchType(.body)
+                                .foregroundStyle(text.isEmpty ? WatchColor.inkMuted : WatchColor.ink)
+                                .lineLimit(multiline ? 4 : 2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(text.isEmpty ? "Empty" : text)
                 WatchDictateButton(title: title, text: $text, failure: $failure)
             }
-            if let failure { Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
+            if let failure { WatchNote(text: failure, kind: .caution) }
         }
-        .sheet(isPresented: $editing) { NavigationStack { WatchTextEditor(title: title, text: $text, multiline: multiline) } }
+        .sheet(isPresented: $editing) {
+            NavigationStack { WatchTextEditor(title: title, text: $text, multiline: multiline) }
+        }
     }
 }
 
@@ -37,18 +45,27 @@ struct WatchTextEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var failure: String?
     @FocusState private var focused: Bool
+
     var body: some View {
-        JarvisThemeVStack(spacing: .small) {
-            JarvisThemeHStack(spacing: .compact) {
-                TextField(title, text: $text, axis: multiline ? .vertical : .horizontal)
-                    .lineLimit(multiline ? 3...8 : 1...1)
-                    .font(.body).focused($focused).accessibilityLabel(title)
-                WatchDictateButton(title: title, text: $text, failure: $failure)
+        ScrollView {
+            VStack(spacing: WatchDesignMetrics.gap) {
+                HStack(spacing: WatchDesignMetrics.gap) {
+                    TextField(title, text: $text, axis: multiline ? .vertical : .horizontal)
+                        .lineLimit(multiline ? 3...8 : 1...1)
+                        .watchType(.body)
+                        .focused($focused)
+                        .accessibilityLabel(title)
+                    WatchDictateButton(title: title, text: $text, failure: $failure)
+                }
+                if let failure { WatchNote(text: failure, kind: .caution) }
+                WatchPill(title: "Done", kind: .go) { dismiss() }
             }
-            if let failure { Text(failure).font(.caption) }
-            Button("Done") { dismiss() }
-        }.navigationTitle(title)
-            .task { await Task.yield(); focused = true }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle(title)
+        .watchDismissOnSignOut()
+        .task { await Task.yield(); focused = true }
     }
 }
 
@@ -57,12 +74,11 @@ private struct WatchDictateButton: View {
     @Binding var text: String
     @Binding var failure: String?
     @State private var presenting = false
+
     var body: some View {
-        Button { beginDictation() } label: {
-            JarvisIcon(.micFill).frame(width: 32, height: 38)
-        }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-            .disabled(presenting).accessibilityLabel("Dictate " + title)
+        WatchRingButton(icon: .micFill, label: "Dictate " + title, isEnabled: !presenting) { beginDictation() }
     }
+
     private func beginDictation() {
         guard !presenting, let controller = WKExtension.shared().visibleInterfaceController else {
             failure = "Tap the field to type or dictate."; return
@@ -78,93 +94,46 @@ private struct WatchDictateButton: View {
     }
 }
 
-struct WatchCountPicker: View {
-    var title: String
-    @Binding var value: Int
-    var range: ClosedRange<Int> = 1...100
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-        JarvisThemeVStack(spacing: .small) {
-            Picker(title, selection: $value) {
-                ForEach(range, id: \.self) { number in
-                    Text(number.formatted()).font(.title2).tag(number)
-                }
-            }.pickerStyle(.wheel).labelsHidden().frame(height: 110)
-                .accessibilityLabel(title)
-            Button("Done") { dismiss() }
-        }.navigationTitle(title)
-            .watchCaptureReady("new-lift")
-    }
-}
-
-struct WatchWeightEditor: View {
-    @Binding var kilograms: Double
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var focused: Bool
-    var body: some View {
-        JarvisThemeVStack(spacing: .small) {
-            TextField("Weight (kg)", value: $kilograms, format: .number)
-                .font(.body).focused($focused).accessibilityLabel("Weight in kilograms")
-            Button("Done") { dismiss() }
-        }.navigationTitle("Weight (kg)")
-            .task { await Task.yield(); focused = true }
-    }
-}
-
-struct WatchAddButton: View {
-    var title: String
-    var action: () -> Void
-    var body: some View {
-        Button(action: action) { JarvisIcon(.plus).font(.title3).frame(width: 44, height: 44) }
-            .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityLabel(title)
-    }
-}
-
+/// A row of choices, one selected: Today and Upcoming, Today and Tomorrow, the priorities. Each is a button at least
+/// 40 pt tall, and the selected one says so to VoiceOver as well as by its fill.
 struct WatchChoiceBar<Value: Hashable>: View {
-    @Environment(\.jarvisTheme) private var theme
     let choices: [(Value, String)]
     @Binding var selection: Value
     var compact = false
     var counts: [Value: String] = [:]
+
     var body: some View {
         if compact {
             ViewThatFits(in: .horizontal) {
-                JarvisThemeHStack(spacing: .xSmall) { buttons }
-                JarvisThemeVStack(spacing: .xSmall) { buttons }
+                HStack(spacing: WatchDesignMetrics.gap) { buttons }
+                VStack(spacing: WatchDesignMetrics.gap) { buttons }
             }
         } else {
-            JarvisThemeHStack(spacing: .xSmall) { buttons }
+            HStack(spacing: WatchDesignMetrics.gap) { buttons }
         }
     }
 
     private var buttons: some View {
         ForEach(choices.indices, id: \.self) { index in
             let (value, title) = choices[index]
+            let selected = selection == value
             Button { selection = value } label: {
-                JarvisThemeHStack(spacing: .xSmall) {
-                    if compact {
-                        Text(title).fixedSize(horizontal: true, vertical: false)
-                    } else {
-                        Text(title)
-                    }
+                HStack(spacing: WatchDesignMetrics.gap) {
+                    Text(title).watchType(.pill).lineLimit(1).minimumScaleFactor(0.7)
                     if let count = counts[value] {
-                        Text(count).font(.caption2).monospacedDigit()
-                            .padding(.horizontal, 5).jarvisPadding(.vertical, .xxSmall)
-                            .background(JarvisPalette.shared.primaryDarkColor.opacity(0.18), in: Capsule())
+                        Text(count).watchType(.label)
                     }
                 }
-                .font(.system(compact ? .caption : .body, design: .rounded, weight: .semibold))
-                .frame(maxWidth: .infinity, minHeight: compact ? 44 : 40)
-                .contentShape(Rectangle())
-                .background {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(selection == value ? theme.material.watchSolidFallback : .clear)
-                }
-            }.buttonStyle(.plain)
-                .foregroundStyle(selection == value ? JarvisPalette.shared.primaryDarkColor : JarvisPalette.shared.secondaryDarkColor)
-                .accessibilityLabel(title)
-                .accessibilityValue(counts[value].map { "\($0) open tasks" } ?? "")
-                .accessibilityAddTraits(selection == value ? .isSelected : [])
+                .foregroundStyle(selected ? WatchColor.onAccent : WatchColor.ink)
+                .padding(.horizontal, WatchDesignMetrics.rowPaddingHorizontal)
+                .frame(maxWidth: .infinity, minHeight: WatchDesignMetrics.pillHeight)
+                .background(selected ? WatchColor.accent : WatchColor.fillControl, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(counts[value].map { "\($0) open tasks" } ?? "")
+            .accessibilityAddTraits(selected ? .isSelected : [])
         }
     }
 }

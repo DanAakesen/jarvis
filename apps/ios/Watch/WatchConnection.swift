@@ -11,15 +11,21 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchConnection")
     @Published private(set) var reachable = false
     @Published private(set) var connecting = true
-    /// The iPhone answered a dashboard read since the Watch came to the front, so it is signed in. A widget link opens
-    /// only on this. A failed read, a lost connection and the app going to the background reset it.
+    /// The iPhone answered a request since the Watch came to the front, so it is signed in. A widget link opens only on
+    /// this. A failed dashboard read, a lost connection, a sign-out and the app going to the background reset it.
     @Published private(set) var sessionConfirmed = false
     @Published private(set) var themeProfile = JarvisSharedThemeProfile.load()
     @Published private(set) var snapshot: WatchHealthSnapshot?
     @Published private(set) var dashboard: WatchDashboardSnapshot?
     var dashboardSnapshot: WatchDashboardSnapshot? { dashboard }
     @Published private(set) var dashboardError: String?
+    /// Why the last health read failed, shown by the Health page; nil after a good read.
+    @Published private(set) var healthError: String?
     @Published private(set) var briefError: String?
+    /// Counts sign-outs. Screens that hold values of their own clear them when it changes.
+    @Published private(set) var signOutGeneration = 0
+    /// True from `signOut()` until a dashboard read succeeds. Read this, never the error text.
+    @Published private(set) var isSignedOut = false
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -62,6 +68,16 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         WCSession.default.delegate = self; WCSession.default.activate()
     }
     func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil) async throws -> WatchReply {
+        let epoch = cacheGeneration
+        do {
+            return try await send(request, waitForReadiness: waitForReadiness, timeout: timeout)
+        } catch let failure as WatchFailure where failure == .signInRequired {
+            // A sign-in failure from an earlier account (the epoch moved on) has already been handled.
+            if epoch == cacheGeneration && !isSignedOut { signOut() }
+            throw failure
+        }
+    }
+    private func send(_ request: WatchRequest, waitForReadiness: Bool, timeout: Duration?) async throws -> WatchReply {
         guard request.isValid else { throw WatchFailure.invalidRequest }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return try WatchPreview.reply(to: request) }
@@ -130,8 +146,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
                 guard data.count < WatchLimits.wireBytes,
                       let reply = try? JSONDecoder().decode(WatchReply.self, from: data),
                       reply.id == request.id, reply.version == 1 else { completion(.failure(WatchFailure.failed)); return }
-                if let failure = reply.failure { completion(.failure(failure)) }
-                else { completion(.success(())) }
+                if let failure = reply.failure {
+                    if failure == .signInRequired && !self.isSignedOut { self.signOut() }
+                    completion(.failure(failure))
+                } else { completion(.success(())) }
             }
         }, errorHandler: { _ in
             Task { @MainActor in completion(.failure(WatchFailure.unavailable)) }
@@ -199,8 +217,11 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             let value: WatchHealthSnapshot = try await load(.snapshot)
             guard epoch == cacheGeneration else { return }
             save(value)
+            healthError = nil
+        } catch {
+            guard epoch == cacheGeneration, !isSignedOut else { return }
+            healthError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
-        catch { _ = lostSignIn(error, epoch: epoch) /* Screens present their own explicit connection state; no fabricated values. */ }
     }
     func refreshDashboard() async {
         guard !dashboardRefreshing else { return }
@@ -210,24 +231,26 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         do {
             var value: WatchDashboardSnapshot = try await load(.dashboard)
             guard epoch == cacheGeneration else { return }
-            sessionConfirmed = true
             if let cachedBrief, value.brief == nil || cachedBrief.generatedAt > value.brief!.generatedAt {
                 value.brief = cachedBrief
             }
             saveDashboard(value)
             dashboardError = nil
+            // Only a dashboard read proves the iPhone's backend session: other replies (health, voice, dictation) can be
+            // answered from the iPhone alone. Nothing else sets sessionConfirmed or clears isSignedOut.
+            sessionConfirmed = true
+            isSignedOut = false
         } catch {
             sessionConfirmed = false
-            if lostSignIn(error, epoch: epoch) { return }
+            guard epoch == cacheGeneration else { return }
+            // signOut() already ran for a sign-in failure; any other failed attempt tells nothing while signed out.
+            if isSignedOut || (error as? WatchFailure) == .signInRequired { return }
             dashboardError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
-    /// The iPhone says it is signed out: drop the cached data and the complications' data at once, as the clear
-    /// message would, instead of waiting for it.
-    private func lostSignIn(_ error: Error, epoch: UUID) -> Bool {
-        guard (error as? WatchFailure) == .signInRequired else { return false }
-        if epoch == cacheGeneration { clearCachedData() }
-        return true
+    /// Asks the iPhone whether the session is good again, so a page leaves "Signed out" as soon as the iPhone signs in.
+    func recheckSession() async {
+        await refreshDashboard()
     }
     /// The Watch left the front: whether the iPhone is still signed in must be read again before a link may open.
     func sessionNeedsRecheck() { sessionConfirmed = false }
@@ -246,7 +269,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             saveDashboard(current)
             briefError = nil
         } catch {
-            if lostSignIn(error, epoch: epoch) { return }
+            if (error as? WatchFailure) == .signInRequired { return }
             briefError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
@@ -355,16 +378,26 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         } catch { NSLog("Watch dashboard snapshot could not be saved.") }
         WidgetCenter.shared.reloadAllTimelines()
     }
-    private func clearCachedData() {
+    /// The one place an account signing out is handled, whether the iPhone said so (cleared credentials) or answered
+    /// `signInRequired`. Call it, never clear a part of this by hand. It fails requests in flight, then drops every
+    /// cached value, the drafts on disk and the shared snapshots, and publishes `isSignedOut`. Drafts are also refused
+    /// by their writers while signed out, because a failed request resumes after this returns.
+    func signOut() {
         cacheGeneration = UUID()
+        isSignedOut = true
+        sessionConfirmed = false
+        dashboardError = WatchFailure.signInRequired.message
+        healthError = nil
+        briefError = nil
+        for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
+        WatchLocalDrafts.discardAll()
         WatchDirectDictation.clear()
         onSignOut?()
-        snapshot = nil; dashboard = nil; cachedBrief = nil; sessionConfirmed = false
-        dashboardError = WatchFailure.signInRequired.message
-        for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
+        snapshot = nil; dashboard = nil; cachedBrief = nil
         WatchSnapshotStore.appGroup()?.clear()
         JarvisSharedThemeProfile.clear()
         themeProfile = .init()
+        signOutGeneration += 1
         WidgetCenter.shared.reloadAllTimelines()
     }
     private func updateReachability() {
@@ -436,7 +469,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private func receiveCredentials(_ context: [String: Any]) -> Bool {
         guard credentialRevision.accept(context["credentialRevision"] as? Double, isEmpty: context.isEmpty) else { return false }
         if context.isEmpty || context["clearCredentials"] as? Bool == true {
-            clearCachedData()
+            signOut()
             return true
         } else if let data = context["dictationCredential"] as? Data {
             do { try WatchDirectDictation.store(data); credentialStorageFailed = false }

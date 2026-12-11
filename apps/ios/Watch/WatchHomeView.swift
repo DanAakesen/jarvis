@@ -54,6 +54,7 @@ struct WatchHomeView: View {
                     WatchChatButtonLabel()
                 }
                 .buttonStyle(.plain)
+                .disabled(connection.isSignedOut)
                 .accessibilityLabel(voiceActive ? "Resume voice" : "Start a chat")
                 .accessibilityIdentifier("watch.home.chat")
             }

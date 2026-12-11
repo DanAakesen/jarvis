@@ -2,97 +2,159 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+/// Workouts and Lifts: the latest rows the iPhone holds. A lift opens its editor; a workout opens its facts.
 struct WatchHealthList: View {
     var lifts: Bool
     @EnvironmentObject private var connection: WatchConnection
-    @Environment(\.locale) private var locale
-    @State private var rows: [[String: JSONValue]] = []
-    @State private var loading = true
-    @State private var failure: String?
+    @StateObject private var loader = WatchLoader<[[String: JSONValue]]>()
     @State private var showAdd = false
-    @State private var readID = UUID()
+
+    private var rows: [[String: JSONValue]] { loader.value ?? [] }
+    /// A row keeps its place by the id the iPhone gave it, so a reload that reorders the list cannot hand an open editor another lift.
+    private var keyedRows: [(key: String, row: [String: JSONValue])] {
+        rows.enumerated().map { index, row in (row["id"]?.stringValue ?? "row-\(index)", row) }
+    }
+
     var body: some View {
-        List {
-            if lifts {
-                HStack { Spacer(minLength: 0); WatchAddButton(title: "Add lift") { showAdd = true } }
-                    .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            }
-            if loading { JarvisProgressIndicator() }
-            if let failure {
-                JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                    Text(failure).font(.footnote)
-                    Button("Retry") { Task { await load() } }
-                }.listRowBackground(Color.clear)
-            }
-            else if !loading && rows.isEmpty { Text(lifts ? "No lifts recorded" : "No workouts in the last 7 days") }
-            ForEach(0..<rows.count, id: \.self) { index in
-                let row = rows[index]
+        WatchPage(
+            hasLoaded: loader.value != nil, isEmpty: rows.isEmpty, isLoading: loader.isLoading, failure: loader.failure,
+            empty: lifts
+                ? .empty("No lifts recorded", message: "Log a lift and it appears here.", icon: .dumbbell)
+                : .empty("No workouts this week", message: "Workouts from the last 7 days appear here.", icon: .figureRun),
+            reload: { await load() },
+            clear: { loader.clear(); showAdd = false }
+        ) {
+            ForEach(keyedRows, id: \.key) { keyed in
+                let row = keyed.row
                 if lifts {
                     NavigationLink {
                         WatchLiftEditor(row: row) { Task { await load() } }
-                    } label: { liftSummary(row) }
+                    } label: { liftRow(row) }
+                    .buttonStyle(.plain)
                 } else {
                     NavigationLink {
-                        List {
-                            Text(workoutName(row)).font(.headline)
-                            if let start = row["start_at"]?.stringValue ?? row["workout_date"]?.stringValue { Text(start) }
-                            if let seconds = row["duration_seconds"]?.numberValue { Text("\(Int(seconds / 60)) min") }
-                            if let kcal = row["active_energy_value"]?.numberValue { Text("\(Int(kcal)) active \(row["active_energy_unit"]?.stringValue ?? "")") }
-                            if let distance = row["distance_value"]?.numberValue { Text("\(distance, specifier: "%.1f") \(row["distance_unit"]?.stringValue ?? "")") }
-                        }.navigationTitle("Workout")
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(workoutName(row))
-                            if let seconds = row["duration_seconds"]?.numberValue { Text("\(Int(seconds / 60)) min").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
-                        }
-                    }
+                        WatchWorkoutDetail(row: row)
+                    } label: { workoutRow(row) }
+                    .buttonStyle(.plain)
                 }
             }
-            if rows.count == 30 { Text("Showing the latest 30. Open iPhone for full history.").font(.caption2) }
-        }.navigationTitle(lifts ? "Lifts" : "Workouts")
-        .task(id: connection.reachable) { await load() }.refreshable { await load() }
-        .sheet(isPresented: $showAdd) { NavigationStack { WatchLiftEditor { Task { await load() } } } }
+            if rows.count == 30 {
+                WatchNote(text: "Showing the latest 30. Open iPhone for full history.")
+            }
+            WatchFreshness(date: loader.readAt)
+        }
+        .navigationTitle(lifts ? "Lifts" : "Workouts")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if lifts {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showAdd = true } label: { WatchAddButtonLabel() }
+                        .buttonStyle(.plain).accessibilityLabel("Add lift")
+                        .disabled(connection.isSignedOut)
+                }
+            }
+        }
+        .sheet(isPresented: $showAdd) {
+            NavigationStack { WatchLiftEditor { Task { await load() } } }
+        }
         .task {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--watch-screen=new-lift") { showAdd = true }
             #endif
         }
     }
-    private func workoutName(_ row: [String: JSONValue]) -> String {
-        JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue,
-                                             language: .en)
-    }
-    private func liftSummary(_ row: [String: JSONValue]) -> some View {
-        VStack(alignment: .leading) {
-            Text(row["exerciseName"]?.stringValue ?? "Lift")
-            Text("\(row["weightKg"]?.numberValue.map { String(format: "%g", $0) } ?? "—") kg · \(row["reps"]?.numberValue.map { String(Int($0)) } ?? "—") × \(row["sets"]?.numberValue.map { String(Int($0)) } ?? "—")")
-                .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-            if let date = row["performedAt"]?.stringValue {
-                Text(JarvisHealthLocalization.formattedDateTime(date, language: .en)).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
+
+    private func workoutRow(_ row: [String: JSONValue]) -> some View {
+        WatchRow {
+            HStack(spacing: WatchDesignMetrics.gap) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(workoutName(row)).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
+                    if let seconds = row["duration_seconds"]?.numberValue {
+                        Text("\(Int(seconds / 60)) min").watchType(.small).foregroundStyle(WatchColor.inkMuted)
+                    }
+                }
+                Spacer(minLength: WatchDesignMetrics.gap)
+                JarvisIcon(.chevronRight).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.inkFaint)
+                    .accessibilityHidden(true)
             }
         }
     }
+
+    private func liftRow(_ row: [String: JSONValue]) -> some View {
+        WatchRow {
+            HStack(spacing: WatchDesignMetrics.gap) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row["exerciseName"]?.stringValue ?? "Lift")
+                        .watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(2)
+                    Text(liftSummary(row)).watchType(.small).foregroundStyle(WatchColor.inkMuted)
+                    if let date = row["performedAt"]?.stringValue {
+                        Text(JarvisHealthLocalization.formattedDateTime(date, language: .en))
+                            .watchType(.small).foregroundStyle(WatchColor.inkFaint)
+                    }
+                }
+                Spacer(minLength: WatchDesignMetrics.gap)
+                JarvisIcon(.chevronRight).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.inkFaint)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func liftSummary(_ row: [String: JSONValue]) -> String {
+        let weight = row["weightKg"]?.numberValue.map { String(format: "%g", $0) } ?? "—"
+        let reps = row["reps"]?.numberValue.map { String(Int($0)) } ?? "—"
+        let sets = row["sets"]?.numberValue.map { String(Int($0)) } ?? "—"
+        return "\(weight) kg · \(reps) × \(sets)"
+    }
+
+    private func workoutName(_ row: [String: JSONValue]) -> String {
+        JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en)
+    }
+
     private func load() async {
-        let read = UUID(); readID = read
-        loading = true; failure = nil
-        defer { if readID == read { loading = false } }
-        guard connection.reachable else { failure = WatchFailure.unavailable.message; return }
-        do {
+        await loader.load {
             let result: [[String: JSONValue]] = try await connection.load(lifts ? .lifts : .workouts)
-            guard readID == read, !Task.isCancelled else { return }
-            rows = result
             #if DEBUG
             WatchPreview.captureReady(lifts ? "lifts" : "workouts")
             #endif
-        } catch {
-            guard readID == read, !Task.isCancelled else { return }
-            failure = (error as? WatchFailure)?.message ?? "History unavailable"
+            return result
         }
     }
 }
 
+struct WatchWorkoutDetail: View {
+    let row: [String: JSONValue]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                Text(JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en))
+                    .watchType(.headline).foregroundStyle(WatchColor.ink)
+                if let start = row["start_at"]?.stringValue ?? row["workout_date"]?.stringValue {
+                    WatchFactRow(label: "Started", value: JarvisHealthLocalization.formattedDateTime(start, language: .en))
+                }
+                if let seconds = row["duration_seconds"]?.numberValue {
+                    WatchFactRow(label: "Duration", value: "\(Int(seconds / 60)) min")
+                }
+                if let kcal = row["active_energy_value"]?.numberValue {
+                    WatchFactRow(label: "Active energy",
+                                 value: "\(Int(kcal)) \(row["active_energy_unit"]?.stringValue ?? "")")
+                }
+                if let distance = row["distance_value"]?.numberValue {
+                    WatchFactRow(label: "Distance",
+                                 value: "\(String(format: "%.1f", distance)) \(row["distance_unit"]?.stringValue ?? "")")
+                }
+            }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle("Workout")
+        .navigationBarTitleDisplayMode(.inline)
+        .watchDismissOnSignOut()
+    }
+}
+
 struct WatchLiftEditor: View {
-    var row: [String: JSONValue] = [:]
     var saved: () -> Void
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.dismiss) private var dismiss
@@ -105,39 +167,56 @@ struct WatchLiftEditor: View {
     @State private var failure: String?
     @State private var initialized = false
     @State private var unsupportedRecord = false
-    @State private var previewReps = false
+    @State private var deleteID = UUID()
+    /// The lift this editor opened with. It never follows the list underneath it.
+    @State private var row: [String: JSONValue]
     private var id: String? { row["id"]?.stringValue }
     private var value: WatchLiftInput { .init(submissionID: submissionID, exercise: exercise, kilograms: kilograms, reps: reps, sets: sets) }
+    private var locked: Bool { busy || unsupportedRecord }
+
+    init(row: [String: JSONValue] = [:], saved: @escaping () -> Void) {
+        _row = State(initialValue: row)
+        self.saved = saved
+    }
+
     var body: some View {
-        Form {
-            WatchTextInput(title: "Exercise", text: $exercise).disabled(busy || unsupportedRecord)
-            NavigationLink {
-                WatchWeightEditor(kilograms: $kilograms)
-            } label: { LabeledContent("Weight", value: "\(kilograms.formatted()) kg") }
-                .disabled(busy || unsupportedRecord)
-            JarvisThemeHStack(spacing: .large) {
-                NavigationLink {
-                    WatchCountPicker(title: "Reps", value: $reps, range: 1...1000)
-                } label: {
-                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
-                        Text("Reps").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                        Text(reps.formatted()).font(.title3)
-                    }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
-                }.accessibilityLabel("Reps").accessibilityValue(reps.formatted())
-                NavigationLink {
-                    WatchCountPicker(title: "Sets", value: $sets)
-                } label: {
-                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
-                        Text("Sets").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                        Text(sets.formatted()).font(.title3)
-                    }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
-                }.accessibilityLabel("Sets").accessibilityValue(sets.formatted())
-            }.buttonStyle(.plain).disabled(busy || unsupportedRecord)
-            if let failure { Text(failure).font(.caption) }
-            Button(busy ? "Saving…" : "Save") { Task { await save() } }
-                .disabled(busy || unsupportedRecord || !value.isValid || !connection.reachable || (!row.isEmpty && id == nil))
-            if id != nil { Button("Delete lift", role: .destructive) { Task { await remove() } }.disabled(busy || !connection.reachable) }
-        }.navigationTitle(id == nil ? "New lift" : "Edit lift")
+        ScrollView {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                WatchTextInput(title: "Exercise", text: $exercise).disabled(locked)
+                WatchStepper(
+                    title: "kg", value: kilograms.formatted(), canDecrease: kilograms > 0,
+                    canIncrease: kilograms < 1000, isEnabled: !locked,
+                    decrease: { kilograms = Self.step(kilograms, by: -Self.weightStep) },
+                    increase: { kilograms = Self.step(kilograms, by: Self.weightStep) }
+                )
+                WatchStepper(
+                    title: "Reps", value: reps.formatted(), canDecrease: reps > 1, canIncrease: reps < 1000,
+                    isEnabled: !locked, decrease: { reps -= 1 }, increase: { reps += 1 }
+                )
+                WatchStepper(
+                    title: "Sets", value: sets.formatted(), canDecrease: sets > 1, canIncrease: sets < 100,
+                    isEnabled: !locked, decrease: { sets -= 1 }, increase: { sets += 1 }
+                )
+                if !connection.reachable { WatchNote(text: WatchFailure.unavailable.message, kind: .caution) }
+                if let failure { WatchNote(text: failure, kind: .critical) }
+                WatchPill(title: busy ? "Saving…" : "Save", kind: .go,
+                          isEnabled: !(locked || !value.isValid || !connection.reachable || (!row.isEmpty && id == nil))) {
+                    Task { await save() }
+                }
+                if id != nil {
+                    WatchPill(title: "Delete lift", kind: .stop, isEnabled: !(busy || !connection.reachable)) {
+                        Task { await remove() }
+                    }
+                }
+            }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle(id == nil ? "New lift" : "Edit lift")
+        .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(busy)
+        .watchDismissOnSignOut()
         .onAppear {
             guard !initialized else { return }; initialized = true
             if !row.isEmpty {
@@ -150,13 +229,19 @@ struct WatchLiftEditor: View {
                 reps = record.reps; sets = record.sets
             }
             #if DEBUG
-            previewReps = ProcessInfo.processInfo.arguments.contains("--watch-picker=reps")
-            if !previewReps { WatchPreview.captureReady("new-lift") }
+            WatchPreview.captureReady("new-lift")
             #endif
         }
-        .sheet(isPresented: $previewReps) { NavigationStack { WatchCountPicker(title: "Reps", value: $reps) } }
-
     }
+
+    private static let weightStep = 2.5
+
+    /// Keeps the weight within 0 to 1000 kg and on two decimals, as `JarvisLiftDraft.isValid` requires.
+    private static func step(_ weight: Double, by delta: Double) -> Double {
+        let next = ((weight + delta) * 100).rounded() / 100
+        return min(1000, max(0, next))
+    }
+
     private func save() async {
         guard !busy, !unsupportedRecord, value.isValid, connection.reachable else { return }
         busy = true; defer { busy = false }
@@ -165,108 +250,128 @@ struct WatchLiftEditor: View {
             saved(); dismiss()
         } catch { failure = (error as? WatchFailure)?.message ?? "Save failed. Your entry is kept for retry." }
     }
+
     private func remove() async {
         guard !busy, let id else { return }
         busy = true; defer { busy = false }
-        do { _ = try await connection.request(.init(action: .deleteLift, itemID: id)); saved(); dismiss() }
+        do { _ = try await connection.request(.init(action: .deleteLift, itemID: id, id: deleteID)); saved(); dismiss() }
         catch { failure = (error as? WatchFailure)?.message ?? "Delete failed" }
     }
 }
 
 struct WatchFactoryView: View {
     @EnvironmentObject private var connection: WatchConnection
-    @State private var projects: [FactoryProject] = []
+    @StateObject private var loader = WatchLoader<[FactoryProject]>()
     @State private var previewProject: FactoryProject?
     @State private var previewTasks = false
-    @State private var error: String?
-    @State private var loading = true
+
+    private var projects: [FactoryProject] { loader.value ?? [] }
+
     var body: some View {
-        List {
-            if loading { JarvisProgressIndicator() }
-            if let error { Text(error); Button("Retry") { Task { await load() } } }
-            else if !loading && projects.isEmpty { Text("No projects") }
+        WatchPage(
+            hasLoaded: loader.value != nil, isEmpty: projects.isEmpty, isLoading: loader.isLoading,
+            failure: loader.failure,
+            empty: .empty("No projects", message: "Projects from Software Factory appear here.", icon: .folder),
+            reload: { await load() },
+            clear: { loader.clear(); previewProject = nil; previewTasks = false }
+        ) {
             ForEach(projects) { project in
                 NavigationLink {
                     WatchFactoryTasks(project: project)
-                } label: {
-                    Label {
-                        Text(project.name).font(.system(.headline, design: .rounded))
-                    } icon: {
-                        JarvisIcon(.folder).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                    }
-                }
+                } label: { WatchNavRowLabel(title: project.name, icon: .folder) }
+                .buttonStyle(.plain)
             }
-        }.navigationTitle("Factory").task(id: connection.reachable) { await load() }
+            WatchFreshness(date: loader.readAt)
+        }
+        .navigationTitle("Factory")
+        .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $previewProject) { project in NavigationStack { WatchFactoryTaskEditor(project: project) {} } }
         .navigationDestination(isPresented: $previewTasks) {
             if let project = projects.first { WatchFactoryTasks(project: project) }
         }
     }
+
     private func load() async {
-        loading = true; error = nil; defer { loading = false }
-        do {
-            projects = try await connection.load(.projects)
+        await loader.load {
+            let result: [FactoryProject] = try await connection.load(.projects)
             #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--watch-screen=new-task") { previewProject = projects.first }
+            if ProcessInfo.processInfo.arguments.contains("--watch-screen=new-task") { previewProject = result.first }
             if ProcessInfo.processInfo.arguments.contains("--watch-screen=project") { previewTasks = true }
             #endif
+            return result
         }
-        catch { self.error = (error as? WatchFailure)?.message ?? "Factory unavailable" }
     }
 }
+
 struct WatchFactoryTasks: View {
     var project: FactoryProject
     @EnvironmentObject private var connection: WatchConnection
-    @State private var tasks: [WatchFactoryTask] = []
+    @StateObject private var loader = WatchLoader<[WatchFactoryTask]>()
     @State private var showCreate = false
-    @State private var error: String?
-    @State private var loading = true
+
+    private var tasks: [WatchFactoryTask] { loader.value ?? [] }
+
     var body: some View {
-        List {
-            WatchLabelledButton(title: "New task", systemName: "plus") { showCreate = true }
-                .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            if loading { JarvisProgressIndicator() }
-            if let error { Text(error); Button("Retry") { Task { await load() } } }
-            else if !loading && tasks.isEmpty { Text("No tasks") }
+        WatchPage(
+            hasLoaded: loader.value != nil, isEmpty: tasks.isEmpty, isLoading: loader.isLoading,
+            failure: loader.failure,
+            empty: .empty("No tasks", message: "Start one and it appears here.", icon: .checklist),
+            reload: { await load() },
+            clear: { loader.clear(); showCreate = false }
+        ) {
             let states = Dictionary(grouping: tasks, by: \.state)
             let stateOrder = tasks.map(\.state).reduce(into: [String]()) { order, state in
                 if !order.contains(state) { order.append(state) }
             }
             ForEach(stateOrder, id: \.self) { state in
-                Section {
-                    ForEach(states[state] ?? []) { task in
-                        NavigationLink {
-                            List {
-                                Text(task.title).font(.headline)
-                                Text(task.state)
-                                Text(task.request)
-                                if let activity = task.activity { Text(activity).foregroundStyle(JarvisTextTone.secondary.style) }
-                            }.navigationTitle("Task")
-                        } label: {
-                            Text(task.title).font(.system(.body, design: .rounded)).lineLimit(2)
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text(state)
-                        Spacer()
-                        Text((states[state]?.count ?? 0).formatted())
-                            .foregroundStyle(JarvisPalette.shared.primaryDarkColor).monospacedDigit()
-                    }
+                WatchSectionLabel(title: state, trailing: (states[state]?.count ?? 0).formatted())
+                ForEach(states[state] ?? []) { task in
+                    NavigationLink {
+                        WatchFactoryTaskDetail(task: task)
+                    } label: { WatchNavRowLabel(title: task.title) }
+                    .buttonStyle(.plain)
                 }
             }
-            if tasks.count == 10 { Text("Latest 10 tasks. Full board on iPhone.").font(.caption2) }
-        }.navigationTitle(project.name)
+            if tasks.count == 10 { WatchNote(text: "Latest 10 tasks. Full board on iPhone.") }
+            WatchFreshness(date: loader.readAt)
+        }
+        .navigationTitle(project.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showCreate = true } label: { WatchAddButtonLabel() }
+                    .buttonStyle(.plain).accessibilityLabel("New task")
+            }
+        }
         .watchCaptureReady("project")
-        .task(id: connection.reachable) { await load() }.refreshable { await load() }
         .sheet(isPresented: $showCreate) {
             NavigationStack { WatchFactoryTaskEditor(project: project) { Task { await load() } } }
         }
     }
+
     private func load() async {
-        loading = true; error = nil; defer { loading = false }
-        do { tasks = try await connection.load(.factoryTasks, id: project.id) }
-        catch { self.error = (error as? WatchFailure)?.message ?? "Tasks unavailable" }
+        await loader.load { try await connection.load(.factoryTasks, id: project.id) }
+    }
+}
+
+struct WatchFactoryTaskDetail: View {
+    let task: WatchFactoryTask
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                Text(task.title).watchType(.headline).foregroundStyle(WatchColor.ink)
+                WatchFactRow(label: "State", value: task.state)
+                WatchFactRow(label: "Request", value: task.request)
+                if let activity = task.activity { WatchFactRow(label: "Activity", value: activity) }
+            }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle("Task")
+        .navigationBarTitleDisplayMode(.inline)
+        .watchDismissOnSignOut()
     }
 }
 
