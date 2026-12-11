@@ -42,6 +42,13 @@ export function unconfirmedText(intent: string): string {
   return `I tried to ${intent}, but I could not confirm that it went through. It may have happened, so please check.`;
 }
 
+/** What Jarvis says when a wake action returned a definite failure instead of succeeding. */
+export function failedText(intent: string, reason?: unknown): string {
+  const detail = receiptName(reason, 180);
+  if (!detail) return `I tried to ${intent}, but it did not work.`;
+  return /[.!?]$/u.test(detail) ? `I tried to ${intent}, but it did not work: ${detail}` : `I tried to ${intent}, but it did not work: ${detail}.`;
+}
+
 /** The declared intent for arguments the tool has not validated yet; a declaration that cannot read them falls back to a generic phrase. */
 export function intentOf(receipt: ToolReceipt, input: unknown): string {
   try {

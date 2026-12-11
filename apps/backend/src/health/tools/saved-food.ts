@@ -56,6 +56,9 @@ export function healthSavedFoodTool(nutrition: InternalSavedNutrition, now: () =
     bodyLimit: 96 * 1024,
     sensitive: true,
     denyOnPhone: true,
+    wakeRefusal: (input) => (input?.operation === 'lookup_saved' || input?.operation === 'read_preferences'
+      ? undefined
+      : 'Saved foods and meal plans can only be changed when Dan asks directly in Chat. Nothing was changed.'),
     execute: async (raw, request, signal) => {
       signal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
       const operationSignal = signal;

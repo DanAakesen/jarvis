@@ -19,9 +19,10 @@ import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
+import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
 import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
-import { intentOf, type ToolReceipt } from '../core/tool-receipt.js';
+import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -323,18 +324,46 @@ export function createPiMcpRoutes(options: {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
 
+  const errorReason = (result: unknown): string | undefined =>
+    isRecord(result) && typeof result.error === 'string' ? result.error : undefined;
+
   /**
    * A receipt is written before the tool runs (certainty `unconfirmed`, a sentence that says the change may have happened) and then
    * settled to what the result showed, or discarded when nothing changed. A crash or a lost answer in between leaves the honest
    * "may have happened, please check" receipt, never a lost change and never an invented "done".
+   *
+   * When a wake retries an identical call whose earlier write-ahead receipt is still unsettled (`unconfirmed` and uncovered), we
+   * reuse that receipt instead of writing a second one and never discard it if the retry sees an already-applied or failed result.
    */
   async function writeAhead(
-    brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt, args: Record<string, unknown>,
+    brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt,
+    args: Record<string, unknown>, asked: string,
   ) {
-    const id = randomUUID();
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
       boundedConfirmation(safeActionConfirmation({ certainty, confirmation }));
+    const covered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
+    const existing = brain.actions?.find(entry => entry.asked === asked && entry.certainty === 'unconfirmed' && !covered.has(entry.id));
+    if (existing) {
+      const id = existing.id;
+      const persisted = existing.receiptPersisted === true;
+      const replace = (next: { certainty: PiActionCertainty; confirmation: string }) => {
+        const at = brain.actions?.findIndex(entry => entry.id === id) ?? -1;
+        if (at >= 0) brain.actions![at] = { ...brain.actions![at]!, ...next };
+      };
+      return {
+        id,
+        reused: true as const,
+        async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+          const settled = { certainty, confirmation: line(certainty, confirmation) };
+          replace(settled);
+          if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+        },
+        /** Reused receipts stay `unconfirmed` on an unchanged or refused retry because the first attempt may still have committed. */
+        async discard(): Promise<void> { /* keep the earlier unconfirmed receipt */ },
+      };
+    }
+    const id = randomUUID();
     const action = {
       id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
       confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
@@ -345,7 +374,7 @@ export function createPiMcpRoutes(options: {
       catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
     }
     brain.actions ??= [];
-    brain.actions.push({ ...action, receiptPersisted: persisted });
+    brain.actions.push({ ...action, receiptPersisted: persisted, asked });
     const replace = (next: { certainty: PiActionCertainty; confirmation: string } | undefined) => {
       const at = brain.actions?.findIndex(entry => entry.id === id) ?? -1;
       if (at < 0) return;
@@ -354,6 +383,7 @@ export function createPiMcpRoutes(options: {
     };
     return {
       id,
+      reused: false as const,
       /** The result showed the outcome. A store failure leaves the stored `unconfirmed` text, which is honest. */
       async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
         const settled = { certainty, confirmation: line(certainty, confirmation) };
@@ -418,7 +448,8 @@ export function createPiMcpRoutes(options: {
     return new Set(current.disabledSources);
   };
 
-  async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>, grant: NonNullable<ReturnType<PiTurnRegistry['resolve']>>, signal: AbortSignal): Promise<Settled> {
+  async function callRemote(bridge: RemoteMcpBridge, name: string, args: Record<string, unknown>, door: Door, signal: AbortSignal): Promise<Settled> {
+    const grant = door.grant!;
     if (grant.smoke === true && !smokeMayCall(name, args)) {
       grant.results.push({ tool: name, outcome: 'refused' });
       return say({ tool: name, outcome: 'refused', result: { refused: 'The smoke may only read one GitHub issue and list Azure resources. Nothing was done.' } });
@@ -427,33 +458,78 @@ export function createPiMcpRoutes(options: {
     const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
     // A rehearsal runs a remote tool only when its server marks it read-only.
     if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
-    grant.remote.unverified += 1;
-    const done = await bridge.call(name, args, signal);
-    grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
-    if (done.readOnly) grant.remote.unverified -= 1;
-    grant.results.push({ tool: name, outcome: done.outcome });
-    let actionReceiptId: string | undefined;
-    let result = done.result;
-    if (grant.brain && done.outcome === 'ok' && remoteEffect === 'action') {
-      actionReceiptId = randomUUID();
-      // A remote tool has no declaration Jarvis can read, so this is never an "I did X" claim: only that a service reported success.
-      const action = {
-        id: actionReceiptId, runId: grant.brain.runId, tool: name, certainty: 'reported' as const,
-        confirmation: `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`,
-      };
-      let receiptPersisted = false;
-      if (options.actionReceipts) {
-        try { await options.actionReceipts.record({ ...action, confirmation: safeActionConfirmation(action) }); receiptPersisted = true; }
-        catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+    const remoteReceipt: ToolReceipt = {
+      intent: () => `make a change in ${bridge.label}`,
+      changed: () => `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`,
+    };
+    const attachReceiptId = (value: unknown, actionReceiptId: string | undefined): unknown => {
+      if (!actionReceiptId) return value;
+      return typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? { ...(value as Record<string, unknown>), actionReceiptId }
+        : { data: value, actionReceiptId };
+    };
+    const run = async (): Promise<PiToolAnswer> => {
+      const ahead = grant.brain && remoteEffect === 'action'
+        ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
+        : undefined;
+      grant.remote.unverified += 1;
+      let done;
+      try {
+        done = await bridge.call(name, args, signal);
+      } catch {
+        grant.results.push({ tool: name, outcome: 'error' });
+        const unknown = remoteEffect !== 'read';
+        const errorResult = unknown
+          ? { error: `${bridge.label} did not answer in time, so it may or may not have gone through. Check before trying again.`, outcomeUnknown: true }
+          : { error: `${bridge.label} could not be reached. Nothing is confirmed as done.` };
+        return {
+          outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
+          text: JSON.stringify({ tool: name, outcome: 'error', result: attachReceiptId(errorResult, ahead?.id) }),
+        };
       }
-      result = typeof result === 'object' && result !== null && !Array.isArray(result)
-        ? { ...(result as Record<string, unknown>), actionReceiptId }
-        : { data: result, actionReceiptId };
-      grant.brain.actions ??= [];
-      grant.brain.actions.push({ ...action, receiptPersisted });
-    }
-    const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
-    return say({ tool: name, outcome: done.outcome, result: shortened ?? result }, done.outcome === 'error', { truncated: shortened !== undefined });
+      grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
+      if (done.readOnly) grant.remote.unverified -= 1;
+      grant.results.push({ tool: name, outcome: done.outcome });
+      if (done.outcome === 'ok' && remoteEffect !== 'read' && !done.readOnly) grant.actions.count += 1;
+      let actionReceiptId: string | undefined;
+      if (ahead) {
+        if (done.outcome === 'ok') {
+          await ahead.settle('reported', `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`);
+          actionReceiptId = ahead.id;
+        } else if (done.outcomeUnknown) {
+          actionReceiptId = ahead.id;
+        } else if (!ahead.reused) {
+          await ahead.settle('failed', failedText(intentOf(remoteReceipt, args), errorReason(done.result)));
+          actionReceiptId = ahead.id;
+        } else {
+          actionReceiptId = ahead.id;
+        }
+      }
+      if (!grant.brain && !grant.smoke && remoteEffect !== 'read' && !done.readOnly &&
+          (done.outcome === 'ok' || (done.outcome === 'error' && !done.outcomeUnknown))) {
+        grant.receipts.push({
+          confirmation: done.outcome === 'ok'
+            ? `${bridge.label} reported success for a change I asked for.`
+            : failedText(intentOf(remoteReceipt, args), errorReason(done.result)),
+          action: true,
+          ...(done.outcome !== 'ok' ? { failed: true } : {}),
+        });
+      }
+      const result = attachReceiptId(done.result, actionReceiptId);
+      const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
+      return {
+        outcome: done.outcome, isError: done.outcome === 'error', truncated: shortened !== undefined,
+        text: JSON.stringify({ tool: name, outcome: done.outcome, result: shortened ?? result }),
+        ...(done.outcomeUnknown ? { outcomeUnknown: true } : {}),
+      };
+    };
+    const { answer, duplicate, repeat } = remoteEffect !== 'read'
+      ? await runAction(grant, door, run)
+      : { answer: await run(), duplicate: false, repeat: false };
+    return {
+      reply: { ...(answer.isError ? { isError: true } : {}), content: [{ type: 'text', text: answer.text }] },
+      outcome: answer.outcome, truncated: answer.truncated, duplicate, sameArgsRepeat: repeat,
+    };
   }
 
   function buildServer(app: FastifyInstance, signal: AbortSignal, log: FastifyBaseLogger): McpServer {
@@ -618,7 +694,7 @@ export function createPiMcpRoutes(options: {
       if (azureRequested) grant.azure.attempts += 1;
       const bridge = bridges.find((candidate) => input.name.startsWith(candidate.prefix));
       if (bridge && grant.discovered.has(input.name)) {
-        return callRemote(bridge, input.name, input.arguments, grant, AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
+        return callRemote(bridge, input.name, input.arguments, door, AbortSignal.any([signal, grant.signal, ctx.mcpReq.signal]));
       }
       const tool = app.jarvisTools.get(input.name);
       const visible = tool && (grant.brain
@@ -640,6 +716,13 @@ export function createPiMcpRoutes(options: {
         rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note: wakeRefused });
         return say({ tool: tool.name, outcome: 'refused', result: { refused: wakeRefused } }, true);
       }
+      // An action tool reachable from a wake must declare a receipt; otherwise it is refused so no wake write can go silent (#2427).
+      if (grant.brain && effect === 'action' && !isBrainOnlyTool(tool.name) && !isSituationActivationTool(tool.name) && !tool.receipt) {
+        const note = 'This action cannot run in a background wake because it has no confirmation receipt. Nothing was done.';
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: note } }, true);
+      }
       // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
       // devices; message_dan runs its checks and delivers nothing itself.
       if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||
@@ -647,7 +730,7 @@ export function createPiMcpRoutes(options: {
         return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
       }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */
-      const failed = (mayHaveRun: boolean): PiToolAnswer => {
+      const failed = (mayHaveRun: boolean, actionReceiptId?: string): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
         return {
@@ -657,6 +740,7 @@ export function createPiMcpRoutes(options: {
             result: unknown
               ? { error: 'The tool did not answer, so it may or may not have gone through. Check before trying again.', outcomeUnknown: true }
               : { error: 'The tool could not run. Nothing is confirmed as done.' },
+            ...(actionReceiptId ? { actionReceiptId } : {}),
           }),
         };
       };
@@ -665,7 +749,7 @@ export function createPiMcpRoutes(options: {
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
         const ahead = declared && grant.brain
-          ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments)
+          ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked)
           : undefined;
         try {
           const response = await app.inject({
@@ -687,8 +771,15 @@ export function createPiMcpRoutes(options: {
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
           if (response.statusCode !== 200) {
             const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;
-            if (!mayHaveRun) await ahead?.discard();
-            return failed(mayHaveRun);
+            if (!mayHaveRun && ahead && declared) {
+              if (response.statusCode === 503 && !ahead.reused) {
+                await ahead.settle('failed', failedText(intentOf(declared, input.arguments), 'the service is unavailable'));
+                return failed(false, ahead.id);
+              }
+              await ahead.discard();
+              return failed(false, ahead.reused ? ahead.id : undefined);
+            }
+            return failed(mayHaveRun, ahead?.id);
           }
           const serialized = response.body;
           const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string };
@@ -698,26 +789,41 @@ export function createPiMcpRoutes(options: {
           grant.results.push({ tool: tool.name, outcome });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
-          // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, and an
-          // outcome that is unknown or only partly confirmed is reported as something that may have happened, never as done.
+          // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, an
+          // outcome that is unknown or only partly confirmed is reported as something that may have happened, and a definite failure
+          // leaves a plain failed receipt so the owner is told instead of hearing nothing (#2427).
           if (ahead && declared) {
             if (outcome === 'ok') {
               const settled = receiptOutcome(declared, input.arguments, parsed.result);
-              if (settled.kind === 'unchanged') await ahead.discard();
-              else {
+              if (settled.kind === 'unchanged') {
+                await ahead.discard();
+                if (ahead.reused) actionReceiptId = ahead.id;
+              } else {
                 await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation);
                 actionReceiptId = ahead.id;
               }
-            } else if (outcomeUnknown) actionReceiptId = ahead.id;
-            else await ahead.discard();
+            } else if (outcomeUnknown) {
+              actionReceiptId = ahead.id;
+            } else if (outcome === 'error') {
+              if (!ahead.reused) {
+                await ahead.settle('failed', failedText(intentOf(declared, input.arguments), errorReason(parsed.result)));
+              }
+              actionReceiptId = ahead.id;
+            } else {
+              await ahead.discard();
+              if (ahead.reused) actionReceiptId = ahead.id;
+            }
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&
               !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
+            const unconfirmed = outcome === 'ok' && effect === 'action' && tool.receipt !== undefined &&
+              receiptOutcome(tool.receipt, input.arguments, parsed.result).kind !== 'changed';
             grant.receipts.push({
               confirmation: parsed.confirmation,
               action: effect === 'action',
               ...(outcome !== 'ok' ? { failed: true } : {}),
+              ...(unconfirmed ? { unconfirmed: true } : {}),
             });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.
@@ -732,7 +838,7 @@ export function createPiMcpRoutes(options: {
             ...(outcomeUnknown ? { outcomeUnknown } : {}),
           };
         } catch {
-          return failed(true);
+          return failed(true, ahead?.id);
         }
       };
       // An action is run through the replay check; anything that reads, or whose effect is not classified, simply runs.

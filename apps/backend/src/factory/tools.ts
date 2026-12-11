@@ -6,7 +6,7 @@ import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { PendingAction } from '../core/pending-action.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
-import { about } from '../core/tool-receipt.js';
+import { about, isRecord as isReceiptRecord } from '../core/tool-receipt.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
@@ -1113,6 +1113,18 @@ export const factoryTools: readonly JarvisTool[] = [
   {
     name: 'start_issue',
     description: 'Start an open GitHub issue as a Factory task with the requested CLI worker and model. Execute the resolved owner request directly. Repeated starts reuse the active task without another approval.',
+    receipt: {
+      intent: (input) => (typeof input.issue === 'number' ? `start work on issue #${input.issue}` : 'start work on an issue'),
+      changed: (result, input) => {
+        const confirmation = typeof result.confirmation === 'string' ? result.confirmation : '';
+        if (confirmation.includes('already has active')) return undefined;
+        const task = isReceiptRecord(result.task) ? result.task : undefined;
+        const issue = isReceiptRecord(result.issue) ? result.issue : undefined;
+        const num = typeof issue?.number === 'number' ? issue.number : typeof input.issue === 'number' ? input.issue : undefined;
+        if (!task && typeof result.taskId !== 'string') return undefined;
+        return num ? `I started work on issue #${num}.` : `I started ${about('task', task?.title)}.`;
+      },
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -1178,6 +1190,10 @@ export const factoryTools: readonly JarvisTool[] = [
   {
     name: 'update_project',
     description: 'Update the name, description, or defaults of an active Software Factory project. Only supplied fields change.',
+    receipt: {
+      intent: (input) => `update ${about('project', input.name)}`,
+      changed: (result, input) => (typeof result.id === 'string' ? `I updated ${about('project', result.name ?? input.name)}.` : undefined),
+    },
     inputSchema: {
       type: 'object',
       properties: { projectId: idSchema, ...projectUpdateFields },
@@ -1203,6 +1219,10 @@ export const factoryTools: readonly JarvisTool[] = [
   {
     name: 'archive_project',
     description: 'Archive the active Software Factory project requested by the owner without another approval.',
+    receipt: {
+      intent: () => 'archive a project',
+      changed: (result) => (result.status === 'archived' ? `I archived ${about('project', result.name)}.` : undefined),
+    },
     inputSchema: {
       type: 'object',
       properties: { projectId: idSchema },
@@ -1349,6 +1369,13 @@ export const factoryTools: readonly JarvisTool[] = [
     name: 'create_task',
     description: 'Create a linked GitHub issue and Ready Factory task for requested non-code work. For my own repository and all project-code changes, use create_issue so owner-instruction verification, P11 allocation and executor handoff run.',
     execution: { defaultEffect: 'action' },
+    receipt: {
+      intent: () => 'create a Factory task',
+      changed: (result) => {
+        const task = isReceiptRecord(result.task) ? result.task : undefined;
+        return typeof task?.id === 'string' ? `I created ${about('task', task.title)}.` : undefined;
+      },
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -1426,6 +1453,10 @@ export const factoryTools: readonly JarvisTool[] = [
   {
     name: 'set_task_model',
     description: 'Set the coding agent, model, or reasoning for a Ready task; running tasks are not changed. Use when Dan asks to change a task’s model or agent.',
+    receipt: {
+      intent: () => 'change a task’s model settings',
+      changed: (result) => (typeof result.taskId === 'string' ? 'I updated the task’s model settings.' : undefined),
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -1485,6 +1516,10 @@ export const factoryTools: readonly JarvisTool[] = [
   {
     name: 'retry_task',
     description: 'Retry an eligible task that failed before sandbox work began; use Recover for tasks that ran.',
+    receipt: {
+      intent: () => 'retry a failed task',
+      changed: (result) => (typeof result.id === 'string' ? 'I queued a retry for the failed task.' : undefined),
+    },
     inputSchema: {
       type: 'object',
       properties: { taskId: idSchema },
@@ -1516,6 +1551,10 @@ export const factoryTools: readonly JarvisTool[] = [
   {
     name: 'steer_task',
     description: 'Send a correction to the current turn of a running task. Use when Dan wants to redirect a running worker.',
+    receipt: {
+      intent: () => 'send steering instructions to a running task',
+      changed: (result) => (result.status === 'queued' ? `I sent steering instructions to ${about('task', result.title)}.` : undefined),
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -1535,6 +1574,14 @@ export const factoryTools: readonly JarvisTool[] = [
     description: action === 'resume'
       ? 'Continue an existing Software Factory task. Resumes a paused worker or recovers from a crashed or expired sandbox using the same task and branch.'
       : `${action[0]!.toUpperCase()}${action.slice(1)} a Software Factory task when its lifecycle state permits.`,
+    receipt: {
+      intent: () => `${action} a Factory task`,
+      changed: (result: Record<string, unknown>) => {
+        if (typeof result.id !== 'string') return undefined;
+        const verb = action === 'pause' ? 'paused' : action === 'resume' ? 'resumed' : 'cancelled';
+        return `I ${verb} ${about('task', result.title)}.`;
+      },
+    },
     inputSchema: {
       type: 'object',
       properties: { taskId: idSchema },

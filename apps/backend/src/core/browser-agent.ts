@@ -1928,6 +1928,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
         },
         reflexSafe: true,
         sensitive: true,
+        wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Acting in the browser requires a live Chat or Voice turn. Nothing was done.'),
         execute: async (input, request, signal) => {
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||
@@ -1994,6 +1995,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
           additionalProperties: false,
         },
         sensitive: true,
+        wakeRefusal: (input) => (input?.mode === 'observe' ? undefined : 'Shared-screen browser actions require a live turn. Nothing was done.'),
         execute: async (input, request, signal) => {
           if (!isRecord(input) || typeof input.goal !== 'string' ||
               (input.mode !== undefined && input.mode !== 'act' && input.mode !== 'observe') ||

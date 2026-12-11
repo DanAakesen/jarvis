@@ -20,6 +20,8 @@ export class BrainCommsRefusal extends Error {
   }
 }
 
+export type BrainPushState = 'sent' | 'queued' | 'refused' | 'failed' | 'no_devices' | 'disabled' | 'existing';
+
 export interface BrainCommsOptions {
   readonly conversations: Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
     readonly addProactiveMessage?: ConversationStore['addProactiveMessage'];
@@ -27,7 +29,10 @@ export interface BrainCommsOptions {
   readonly ownerObjectId: string;
   readonly pushEnabled?: boolean;
   /** The one push path of a finished chat message (iOS push, mirrored to the Watch by the phone). Called exactly once per message. */
-  readonly push: (message: { sessionId: string; messageId: string; text: string }) => void;
+  readonly push: (
+    message: { sessionId: string; messageId: string; text: string },
+    signal?: AbortSignal,
+  ) => void | Promise<Exclude<BrainPushState, 'disabled' | 'existing'> | void>;
   /** Tells an open app to refresh its chat history. */
   readonly announce: () => void;
   readonly now: () => Date;
@@ -43,6 +48,7 @@ export function safeActionConfirmation(action: {
   if (!shouldRedact(action.confirmation)) return action.confirmation;
   if (action.certainty === 'reported') return 'A connected service reported a change I asked for, but sensitive details were withheld and I could not verify it. Please check.';
   if (action.certainty === 'unconfirmed') return 'I tried to make a change for you but could not confirm it, and sensitive details were withheld. It may have happened, so please check.';
+  if (action.certainty === 'failed') return 'I tried to make a change for you, but it did not work and sensitive details were withheld.';
   return 'I made a change for you, but sensitive details were withheld.';
 }
 
@@ -57,7 +63,9 @@ export function actionReceiptText(actions: readonly ActionReceiptLine[]): string
   if (lines.length === 1) return lines[0]!;
   const prefix = actions.every(action => action.certainty === 'confirmed')
     ? 'What I changed on my own:'
-    : 'What I did on my own. Please check the lines that say I could not confirm them:';
+    : actions.some(action => action.certainty === 'unconfirmed' || action.certainty === 'reported')
+      ? 'What I did on my own. Please check the lines that say I could not confirm them:'
+      : 'What I tried on my own:';
   return `${prefix}\n${lines.map(line => `• ${line}`).join('\n')}`;
 }
 
@@ -110,7 +118,7 @@ export function createBrainComms(options: BrainCommsOptions) {
   // Admission (the daily count and the repeat check) and recording must not interleave, or parallel sends would all pass.
   let admission: Promise<unknown> = Promise.resolve();
   async function admit(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<{
-    messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';
+    messageId: string; sessionId: string; delivery: BrainPushState;
   }> {
     const at = options.now();
     const text = input.text.trim();
@@ -142,8 +150,9 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (!session) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
+    let pushDeliveries: number | undefined;
     const pushAllowed = options.pushEnabled !== false && input.delivery?.push !== false;
-    let delivery: 'queued' | 'disabled' | 'existing' = pushAllowed ? 'queued' : 'disabled';
+    let delivery: BrainPushState = pushAllowed ? 'queued' : 'disabled';
     const baseNotificationEvidence: Readonly<Record<string, unknown>> | undefined =
       input.notificationEvidence ??
       (input.evidence !== undefined && !Array.isArray(input.evidence)
@@ -199,6 +208,7 @@ export function createBrainComms(options: BrainCommsOptions) {
       }
       message = atomic.message;
       newlyStored = atomic.status === 'stored';
+      if (atomic.status === 'stored') pushDeliveries = atomic.pushDeliveries;
       if (atomic.status === 'existing') delivery = 'existing';
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
@@ -210,14 +220,23 @@ export function createBrainComms(options: BrainCommsOptions) {
         ...(input.needs ? { needs: input.needs } : {}) });
       options.announce();
       if (pushAllowed) {
-        options.push({ sessionId: session.id, messageId: message.id, text });
+        if (pushDeliveries === 0) {
+          delivery = 'no_devices';
+        } else {
+          try {
+            const pushed = await options.push({ sessionId: session.id, messageId: message.id, text }, signal);
+            if (typeof pushed === 'string') delivery = pushed;
+          } catch {
+            delivery = 'failed';
+          }
+        }
       }
     }
     return { messageId: message.id, sessionId: session.id, delivery };
   }
   return {
     send(input: BrainCommsSend, run: PiBrainRun, signal: AbortSignal): Promise<{
-      messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';
+      messageId: string; sessionId: string; delivery: BrainPushState;
     }> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));
       admission = turn.catch(() => undefined);

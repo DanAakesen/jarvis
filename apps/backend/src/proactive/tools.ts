@@ -224,6 +224,9 @@ function preferencesTool(store: ProactiveStore, ownerObjectId: string): JarvisTo
       defaultEffect: 'unclassified',
       operation: { field: 'operation', effects: { help: 'read', read: 'read', update: 'action' } },
     },
+    wakeRefusal: (input) => (input?.operation === 'read' || input?.operation === 'help'
+      ? undefined
+      : 'Proactive preferences can only be changed when Dan asks directly in Chat or Voice. Nothing was changed.'),
     sensitive: true,
     validateInput: (input) => parsePreferenceInput(input) !== undefined,
     explainInvalidInput: () => 'Use operation help or read, or update one paused boolean, category boolean, suggestionScope all, personal or work, or eventPriority with its text or numbers.',

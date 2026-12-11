@@ -25,6 +25,10 @@ const live = () => new AbortController().signal;
 const calls: string[] = [];
 const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
   name, description: `Probe ${name}. Keyword: probe.`,
+  ...(name === 'create_issue' ? { receipt: {
+    intent: () => 'create a probe issue',
+    changed: (result: Record<string, unknown>) => result.ok === true ? 'I created a probe issue.' : undefined,
+  } } : {}),
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   execute: async (_input, request) => { calls.push(`${name}:${String(request.headers['x-jarvis-message-id'])}:${String(request.jarvisPi)}`); return { ok: true }; },
 }));
@@ -33,7 +37,10 @@ function setup(...bridges: RemoteMcpBridge[]) {
   return setupWith({}, bridges);
 }
 
-function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'] }, bridges: RemoteMcpBridge[]) {
+function setupWith(options: {
+  deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'];
+  pushResult?: 'sent' | 'queued' | 'refused' | 'failed' | 'no_devices' | 'disabled';
+}, bridges: RemoteMcpBridge[]) {
   calls.length = 0;
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -66,7 +73,13 @@ function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainToo
       return value;
     },
   } as never;
-  const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: config.auth.ownerObjectId, push: (m) => pushes.push(m), announce: () => {}, now: () => new Date('2026-11-16T10:00:00Z') });
+  const comms = createBrainComms({
+    conversations: conversations.store,
+    ownerObjectId: config.auth.ownerObjectId,
+    push: (m) => { pushes.push(m); return options.pushResult; },
+    announce: () => {},
+    now: () => new Date('2026-11-16T10:00:00Z'),
+  });
   const app = buildApp(config, undefined, {
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} },
       { id: 'pi', tools: createBrainTools({
@@ -774,5 +787,45 @@ describe('background delivery after durable actions', () => {
     expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
     expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1']);
     expect(result.result).not.toHaveProperty('changesListed');
+  }, 15_000);
+
+  it('reports the real push state and flags an unbacked action claim in message_dan', async () => {
+    const { tool, wake, conversations } = setupWith({ pushResult: 'refused' }, []);
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-claim-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.discovered.add('message_dan');
+    const unbacked = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I updated the calendar for the deploy window.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(unbacked.outcome).toBe('ok');
+    expect(unbacked.result).toMatchObject({
+      sent: true,
+      push: 'refused',
+      pushed: false,
+      pushNote: expect.stringContaining('refused'),
+      unconfirmedActionClaim: true,
+    });
+    expect(conversations.messages.at(-1)?.text).toContain('Note: no confirmed action receipt backs the change claimed above.');
+
+    // Once a confirmed receipt exists on the wake, a similar claim is not flagged.
+    grant.brain!.actions = [{
+      id: 'action-backed', tool: 'calendar_update_event', certainty: 'confirmed',
+      confirmation: 'I updated the deploy window on your calendar.',
+    }];
+    const backed = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I updated the calendar for the next deploy window.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(backed.outcome).toBe('ok');
+    expect(backed.result).not.toHaveProperty('unconfirmedActionClaim');
+    expect(conversations.messages.at(-1)?.text).not.toContain('No confirmed action receipt');
   }, 15_000);
 });

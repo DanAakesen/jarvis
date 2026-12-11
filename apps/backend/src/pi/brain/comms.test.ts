@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { memoryConversations } from './brain.testkit.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGES_PER_DAY, createBrainComms } from './comms.js';
+import {
+  BrainCommsRefusal,
+  MAX_BRAIN_MESSAGES_PER_DAY,
+  actionReceiptText,
+  createBrainComms,
+  type BrainPushState,
+} from './comms.js';
 
 const signal = new AbortController().signal;
 let runSequence = 0;
@@ -11,14 +17,27 @@ const run = (id = `r${++runSequence}`) => ({
   looked: [] as string[],
 });
 
-function setup(options: { empty?: boolean; announce?: () => void; pushEnabled?: boolean } = {}) {
+function setup(options: {
+  empty?: boolean;
+  announce?: () => void;
+  pushEnabled?: boolean;
+  pushDeliveries?: number;
+  pushResult?: BrainPushState;
+} = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
-  const conversations = memoryConversations(options.empty === true ? { empty: true } : {});
+  const conversations = memoryConversations({
+    ...(options.empty === true ? { empty: true } : {}),
+    ...(options.pushDeliveries !== undefined ? { pushDeliveries: options.pushDeliveries } : {}),
+  });
   const pushes: unknown[] = [];
   const comms = createBrainComms({
     conversations: conversations.store, ownerObjectId: 'o',
     pushEnabled: options.pushEnabled,
-    push: (message) => pushes.push(message), announce: options.announce ?? (() => {}), now,
+    push: async (message) => {
+      pushes.push(message);
+      return options.pushResult;
+    },
+    announce: options.announce ?? (() => {}), now,
   });
   return { comms, conversations, pushes };
 }
@@ -187,5 +206,29 @@ describe('the brain\'s chat message', () => {
     const deadlock = Object.assign(new Error('Transaction was deadlocked'), { number: 1205 });
     (conversations.store as { addProactiveMessage: unknown }).addProactiveMessage = async () => { throw deadlock; };
     await expect(comms.send({ text: 'Deadlocked.' }, run(), signal)).rejects.toBe(deadlock);
+  });
+
+  it.each(['sent', 'refused', 'failed'] as const)('reports the push worker outcome %s truthfully', async (pushResult) => {
+    const { comms } = setup({ pushResult });
+    const sent = await comms.send({ text: `Status ${pushResult}.` }, run(), signal);
+    expect(sent.delivery).toBe(pushResult);
+  });
+
+  it('reports no_devices without waking the push worker when no device was queued', async () => {
+    const { comms, pushes } = setup({ pushDeliveries: 0, pushResult: 'sent' });
+    const sent = await comms.send({ text: 'No devices.' }, run(), signal);
+    expect(sent.delivery).toBe('no_devices');
+    expect(pushes).toEqual([]);
+  });
+
+  it('formats failed wake action receipts plainly and redacts sensitive details', () => {
+    expect(actionReceiptText([{
+      certainty: 'failed',
+      confirmation: 'I tried to update the calendar, but it did not work: quota exceeded.',
+    }])).toBe('I tried to update the calendar, but it did not work: quota exceeded.');
+    expect(actionReceiptText([{
+      certainty: 'failed',
+      confirmation: 'Token ghp_' + 'A'.repeat(36),
+    }])).toBe('I tried to make a change for you, but it did not work and sensitive details were withheld.');
   });
 });

@@ -131,7 +131,7 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
  * one: the message, the reply outbox input and the coverage of `receipts` are all stored, or (a refused claim, `failBeforeCommit`)
  * none of them is.
  */
-export function memoryConversations(options: { empty?: boolean; receipts?: MemoryActionReceipts; failBeforeCommit?: () => boolean } = {}) {
+export function memoryConversations(options: { empty?: boolean; receipts?: MemoryActionReceipts; failBeforeCommit?: () => boolean; pushDeliveries?: number } = {}) {
   const messages: ConversationMessage[] = [];
   const addMessageInputs: Parameters<ConversationStore['addMessage']>[0][] = [];
   const proactiveReceipts = new Map<string, {
@@ -230,7 +230,11 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
       });
       if (options.failBeforeCommit?.()) throw new Error('chat store unavailable');
       cover(message.id);
-      return { status: 'stored' as const, message };
+      return {
+        status: 'stored' as const,
+        message,
+        ...(input.replyNotification && options.pushDeliveries !== undefined ? { pushDeliveries: options.pushDeliveries } : {}),
+      };
     } catch (error) {
       addMessageInputs.length = inputsBefore;
       messages.length = messagesBefore;

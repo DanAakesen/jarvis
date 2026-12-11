@@ -42,7 +42,7 @@ export interface ProactiveConversationEvidence {
 }
 
 export type AddProactiveMessageResult =
-  | { readonly status: 'stored'; readonly message: ConversationMessage }
+  | { readonly status: 'stored'; readonly message: ConversationMessage; readonly pushDeliveries?: number }
   | { readonly status: 'existing'; readonly message: ConversationMessage }
   | { readonly status: 'daily_limit' | 'duplicate' | 'session_missing'; readonly message: null };
 
@@ -68,6 +68,8 @@ export interface ConversationHistoryMessage extends ConversationMessage {
   readonly voiceMinutes: number | null;
   readonly toolCalls: readonly ConversationToolCall[];
   readonly attachments: readonly ConversationAttachmentReference[];
+  /** Present when every push delivery row for this Jarvis message ended in a terminal failure without delivery. */
+  readonly pushDelivery?: 'abandoned';
 }
 
 export interface ConversationSteeringMessage {

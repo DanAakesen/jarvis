@@ -24,6 +24,7 @@ import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { clipGraphemes } from '../../core/tool-receipt.js';
+import { UNCONFIRMED_ACTION_NOTE, claimsUnbackedAction } from '../claim-check.js';
 import { shouldRedact } from '../../vault/index.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
@@ -85,9 +86,11 @@ const allConfirmed = (actions: readonly ActionReceiptDetails[]) => actions.every
 /** A push shows on a locked screen. The title only says that something happened; the body names the change unless that is not safe to show. */
 function actionReceiptTitle(actions: readonly ActionReceiptDetails[]): string {
   const many = actions.length > 1;
-  return allConfirmed(actions)
-    ? many ? 'Jarvis made changes' : 'Jarvis made a change'
-    : many ? 'Check Jarvis actions' : 'Check a Jarvis action';
+  if (allConfirmed(actions)) return many ? 'Jarvis made changes' : 'Jarvis made a change';
+  if (actions.every(action => action.certainty === 'failed')) {
+    return many ? 'Jarvis actions failed' : 'A Jarvis action failed';
+  }
+  return many ? 'Check Jarvis actions' : 'Check a Jarvis action';
 }
 const genericReceiptPushBody = 'Open Chat for details.';
 const MAX_PUSH_BODY_CHARACTERS = 100;
@@ -1098,15 +1101,21 @@ export function createBrain(options: BrainOptions) {
         // What the look changed goes into the check-in, as message_dan does elsewhere: one message that covers the receipts. When
         // the two do not fit or cannot be sent together, the check-in goes alone and the receipts follow on their own.
         const actions = outcome.run.actions ?? [];
-        const told = actions.length ? `${message.text}\n\n${actionReceiptText(actions)}` : '';
+        const hasSucceededAction = actions.some(action => action.certainty === 'confirmed' || action.certainty === 'reported');
+        const unbackedClaim = !hasSucceededAction && claimsUnbackedAction(message.text);
+        const baseText = unbackedClaim
+          ? `${clipGraphemes(message.text.trim(), MAX_BRAIN_MESSAGE_CHARACTERS - UNCONFIRMED_ACTION_NOTE.length - 2)}\n\n${UNCONFIRMED_ACTION_NOTE}`
+          : message.text;
+        const baseMessage = unbackedClaim ? { ...message, text: baseText } : message;
+        const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
-          ? { ...message, text: told, actionIds: actions.map(action => action.id),
+          ? { ...baseMessage, text: told, actionIds: actions.map(action => action.id),
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
           await (withActions
-            ? options.comms.send(withActions, outcome.run, signal).catch(() => options.comms.send(message, outcome.run, signal))
-            : options.comms.send(message, outcome.run, signal));
+            ? options.comms.send(withActions, outcome.run, signal).catch(() => options.comms.send(baseMessage, outcome.run, signal))
+            : options.comms.send(baseMessage, outcome.run, signal));
           morningMessageSent = true;
         } catch { morningFailure = 'morning_delivery_failed'; }
       } else morningFailure = 'morning_message_missing';

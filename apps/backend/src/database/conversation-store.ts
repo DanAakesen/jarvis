@@ -715,6 +715,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             @at, @run, @session, @message, @hash,
             @owner, @text, @evidence, @followUps, @actionReceipt
           );`);
+        let pushDeliveries: number | undefined;
         if (delivery) {
           if (delivery.turnMessageId !== undefined) {
             activeRequest = new sql.Request(transaction)
@@ -741,12 +742,17 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
               replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
-          await activeRequest.query(insertReplyNotificationDeliveries);
+          const insertedDeliveries = await activeRequest.query(insertReplyNotificationDeliveries);
+          pushDeliveries = insertedDeliveries.rowsAffected[0] ?? 0;
         }
         await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();
         await transaction.commit();
-        return { status: 'stored', message: messageFromRow(message) };
+        return {
+          status: 'stored',
+          message: messageFromRow(message),
+          ...(pushDeliveries === undefined ? {} : { pushDeliveries }),
+        };
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the message write failure. */ }
         throw error;
@@ -920,10 +926,18 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             ca.id, ca.file_name AS name, ca.content_type AS contentType, ca.size_bytes AS size
           FROM dbo.conversation_attachments AS ca
           INNER JOIN @history AS h ON h.id = ca.message_id
-          ORDER BY ca.message_id, ca.created_at, ca.id;`);
+          ORDER BY ca.message_id, ca.created_at, ca.id;
+
+          SELECT CONVERT(varchar(20), d.message_id) AS message_id
+          FROM dbo.reply_notification_deliveries AS d
+          INNER JOIN @history AS h ON h.id = d.message_id AND h.role = N'jarvis'
+          GROUP BY d.message_id
+          HAVING COUNT(*) > 0
+            AND SUM(CASE WHEN d.state IN (N'failed', N'expired', N'invalid_token') THEN 0 ELSE 1 END) = 0;`);
       const messageRows = (result.recordsets[0] ?? []) as HistoryRow[];
       const toolCallRows = (result.recordsets[1] ?? []) as ToolCallRow[];
       const attachmentRows = (result.recordsets[2] ?? []) as HistoryAttachmentRow[];
+      const abandonedPushIds = new Set(((result.recordsets[3] ?? []) as Array<{ message_id: string }>).map((row) => row.message_id));
       const hasMore = messageRows.length > limit;
       const pageRows = hasMore ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();
@@ -950,6 +964,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         toolCalls: callsByMessage.get(row.id) ?? [],
         attachments: attachmentRows.filter((attachment) => attachment.message_id === row.id)
           .map(({ id, name, contentType, size }) => ({ id, name, contentType, size })),
+        ...(abandonedPushIds.has(row.id) ? { pushDelivery: 'abandoned' as const } : {}),
       }));
       return {
         messages,

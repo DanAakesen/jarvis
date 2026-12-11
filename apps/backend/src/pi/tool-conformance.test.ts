@@ -135,6 +135,34 @@ describe('composition', () => {
     expect(Object.entries(writingTools).filter(([name, effect]) => !isDeepStrictEqual(tools.find((tool) => tool.name === name)?.execution, effect)).map(([name]) => name),
       'a tool is in writingTools (core/tool-effects.ts) and its own execution metadata says something else: keep one of the two').toEqual([]);
   });
+
+  it('requires every wake-reachable action tool to declare a receipt or refuse its writes in a wake', () => {
+    const brainOnly = new Set(['message_dan', 'pi_note', 'pi_record_inbox_trail', 'pi_memory_append']);
+    const missing: string[] = [];
+    for (const tool of tools) {
+      if (!isWakeTool(tool.name) || brainOnly.has(tool.name) || isSituationActivationTool(tool.name)) continue;
+      if (tool.execution === undefined) continue;
+      if (tool.receipt !== undefined) continue;
+      if (tool.execution.kind === 'action') {
+        if (!tool.wakeRefusal) missing.push(`${tool.name} (action)`);
+      } else if (tool.execution.kind === 'by_operation') {
+        const readOps = new Set(tool.execution.read);
+        const prop = (tool.inputSchema as { properties?: Record<string, { enum?: readonly unknown[] }> }).properties?.[tool.execution.field];
+        const ops = Array.isArray(prop?.enum) ? prop.enum.filter((v): v is string => typeof v === 'string') : [];
+        const writeOps = ops.filter((op) => !readOps.has(op));
+        if (writeOps.length === 0) {
+          if (!tool.wakeRefusal) missing.push(`${tool.name} (by_operation without enum or wakeRefusal)`);
+        } else {
+          for (const op of writeOps) {
+            if (!tool.wakeRefusal?.({ [tool.execution.field]: op })) {
+              missing.push(`${tool.name}.${op}`);
+            }
+          }
+        }
+      }
+    }
+    expect(missing, 'wake-reachable action tools without receipt or wakeRefusal').toEqual([]);
+  });
 });
 
 describe('daily reads and writes through the existing MCP door', () => {

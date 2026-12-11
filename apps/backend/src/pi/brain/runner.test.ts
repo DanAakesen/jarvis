@@ -1101,6 +1101,33 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
+  it('reports a failed wake action plainly to Dan instead of dropping it silently', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push({
+        id: 'action-failed', tool: 'calendar_update_event', certainty: 'failed',
+        confirmation: 'I tried to update the meeting, but it did not work: quota exceeded.',
+      });
+      return { text: 'Reviewed.' };
+    } });
+    await t.enqueue(failedReminder);
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I tried to update the meeting, but it did not work: quota exceeded.',
+    ]);
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'A Jarvis action failed',
+    });
+  });
+
+  it('flags an unbacked action claim in a 07:00 check-in when no confirmed receipt backs it', async () => {
+    const t = setup({ decide: async () => ({
+      text: JSON.stringify({ title: 'Morning update', message: 'Good morning, Dan. I updated your calendar for today.' }),
+    }) });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t)[0]?.text).toContain('Note: no confirmed action receipt backs the change claimed above.');
+  });
+
   it('fails the morning sweep when PI returns no message', async () => {
     const t = setup({ decide: async () => ({ text: '' }) });
     await t.ready;

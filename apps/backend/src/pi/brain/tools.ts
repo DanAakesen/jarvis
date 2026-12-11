@@ -4,7 +4,9 @@ import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainPushState } from './comms.js';
+import { clipGraphemes } from '../../core/tool-receipt.js';
+import { UNCONFIRMED_ACTION_NOTE, claimsUnbackedAction } from '../claim-check.js';
 import { proactiveNotificationAlert, safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
   findingCategories,
@@ -115,6 +117,18 @@ function translate(error: unknown): never {
     throw new ToolRefusal(error.message.slice(0, 480));
   }
   throw error;
+}
+
+function pushStateNote(state: BrainPushState): string | undefined {
+  switch (state) {
+    case 'sent': return undefined;
+    case 'queued': return 'Stored in Chat; push notification is queued and not yet confirmed sent.';
+    case 'refused': return 'Stored in Chat; push notification was refused (quiet hours or disabled).';
+    case 'failed': return 'Stored in Chat; push notification failed to send.';
+    case 'no_devices': return 'Stored in Chat; no push-capable device is registered.';
+    case 'disabled': return 'Stored in Chat; push notifications are disabled for this message.';
+    case 'existing': return 'Message was already stored in Chat; no new push was sent.';
+  }
 }
 
 /**
@@ -448,6 +462,10 @@ export function createBrainTools(options: {
           brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
           return { delivery: 'inbox', pushed: false, ...sourceNote };
         }
+        const hasSucceededAction = (brain.actions ?? []).some(
+          action => action.certainty === 'confirmed' || action.certainty === 'reported',
+        );
+        const unbackedClaim = !watches.length && !hasSucceededAction && claimsUnbackedAction(text);
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
@@ -457,15 +475,21 @@ export function createBrainTools(options: {
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
-        } else if (pendingActions.length && text.trim()) {
-          // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
-          // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
-          const combined = `${text.trim()}\n\n${actionReceiptText(pendingActions)}`;
-          if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
-            body = combined;
-            coveredActions = pendingActions;
-            // The lock screen keeps the model's own message; what was changed stays in Chat.
-            notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
+        } else {
+          const baseText = unbackedClaim
+            ? `${clipGraphemes(text.trim(), MAX_BRAIN_MESSAGE_CHARACTERS - UNCONFIRMED_ACTION_NOTE.length - 2)}\n\n${UNCONFIRMED_ACTION_NOTE}`
+            : text.trim();
+          body = baseText;
+          if (pendingActions.length && baseText) {
+            // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
+            // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
+            const combined = `${baseText}\n\n${actionReceiptText(pendingActions)}`;
+            if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
+              body = combined;
+              coveredActions = pendingActions;
+              // The lock screen keeps the model's own message; what was changed stays in Chat.
+              notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
+            }
           }
         }
         if (brain.rehearsal) {
@@ -478,7 +502,14 @@ export function createBrainTools(options: {
           brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
           brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal',
             ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}), ...(needs ? { needs } : {}) });
-          return { sent: true, messageId: 'rehearsal', ...sourceNote };
+          return {
+            sent: true,
+            messageId: 'rehearsal',
+            push: 'disabled' as const,
+            pushed: false,
+            ...(unbackedClaim ? { unconfirmedActionClaim: true } : {}),
+            ...sourceNote,
+          };
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
@@ -498,9 +529,14 @@ export function createBrainTools(options: {
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
+        const pushNote = pushStateNote(sent.delivery);
         return {
           sent: true,
           messageId: sent.messageId,
+          push: sent.delivery,
+          pushed: sent.delivery === 'sent',
+          ...(pushNote ? { pushNote } : {}),
+          ...(unbackedClaim ? { unconfirmedActionClaim: true } : {}),
           ...sourceNote,
           ...(pendingActions.length && !watches.length
             ? { changesListed: coveredActions.length, changesSentSeparately: pendingActions.length - coveredActions.length } : {}),

@@ -65,6 +65,7 @@ export function healthNutritionTargetsTool(targets: NutritionTargetsAccess): Jar
     bodyLimit: 2 * 1024,
     sensitive: true,
     denyOnPhone: true,
+    wakeRefusal: (input) => (input?.operation === 'read' ? undefined : 'Nutrition targets can only be changed when Dan asks directly in Chat. Nothing was changed.'),
     execute: async (raw, request, signal) => {
       const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
       const owner = resolveHealthOwner(request);

@@ -1291,7 +1291,8 @@ try {
     ? createBrainComms({
       conversations: conversationStore, ownerObjectId: config.auth.ownerObjectId,
       pushEnabled: notifyReply !== undefined,
-      push: (message) => notifyReply?.(message), announce: () => announceSharedMessage(), now: () => new Date(),
+      push: (message, signal) => replyNotificationWorker?.deliverMessage?.(message.messageId, signal) ?? notifyReply?.(message),
+      announce: () => announceSharedMessage(), now: () => new Date(),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.

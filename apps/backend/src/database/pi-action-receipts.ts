@@ -3,8 +3,9 @@ import sql from 'mssql';
 /**
  * `confirmed`: the tool's own result showed the change. `reported`: a remote server said it succeeded and Jarvis cannot verify it.
  * `unconfirmed`: the intent was recorded before the write and the outcome was never confirmed (a crash, a timeout, a partial result).
+ * `failed`: the tool returned a definite failure before or without completing the change.
  */
-export type PiActionCertainty = 'confirmed' | 'reported' | 'unconfirmed';
+export type PiActionCertainty = 'confirmed' | 'reported' | 'unconfirmed' | 'failed';
 
 export interface PiActionReceipt {
   readonly id: string;
@@ -51,7 +52,7 @@ interface ActionRow {
   id: string; run_id: string; tool: string; certainty: PiActionCertainty; confirmation: string; delivery_attempts: number;
 }
 
-const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unconfirmed'];
+const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unconfirmed', 'failed'];
 const validUuid = (value: string): boolean =>
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(value);
 const validRunId = (value: string): boolean => validUuid(value);

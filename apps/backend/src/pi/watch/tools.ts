@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import type { MemoryStore } from '../../database/memory-store.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
+import { about } from '../../core/tool-receipt.js';
 import type { PiTurnGrant, PiTurnRegistry } from '../turns.js';
 import { MAX_QUOTE, WatchError } from './note.js';
 import type { Watches } from './store.js';
@@ -87,6 +88,10 @@ export function createWatchTools(options: {
         'In chat his current message is quoted in the watch. Report success only from the result.',
       ].join(' '),
       execution: { defaultEffect: 'action' },
+      receipt: {
+        intent: (input) => `start ${about('watch', input.title)}`,
+        changed: (result, input) => (result.created === true ? `I started ${about('watch', result.name ?? input.title)}.` : undefined),
+      },
       inputSchema: {
         type: 'object',
         properties: {
@@ -130,6 +135,10 @@ export function createWatchTools(options: {
         'Use watch_list first for the name. To end a watch use watch_stop.',
       ].join(' '),
       execution: { defaultEffect: 'action' },
+      receipt: {
+        intent: (input) => `update ${about('watch', input.name)}`,
+        changed: (result, input) => (result.updated === true ? `I updated ${about('watch', input.name)}.` : undefined),
+      },
       inputSchema: {
         type: 'object',
         properties: { name: { type: 'string', minLength: 1, maxLength: 100 }, change: { type: 'string', minLength: 1, maxLength: 600 }, nextLook: nextLookSchema },
@@ -154,6 +163,10 @@ export function createWatchTools(options: {
         'In a background wake it records the stop condition I found.',
       ].join(' '),
       execution: { defaultEffect: 'action' },
+      receipt: {
+        intent: (input) => `stop ${about('watch', input.name)}`,
+        changed: (result, input) => (result.stopped === true ? `I stopped ${about('watch', input.name)}.` : undefined),
+      },
       inputSchema: {
         type: 'object',
         properties: { name: { type: 'string', minLength: 1, maxLength: 100 }, reason: { type: 'string', minLength: 1, maxLength: 400 } },

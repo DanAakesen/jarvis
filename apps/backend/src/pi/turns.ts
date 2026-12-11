@@ -34,7 +34,15 @@ export interface PiBrainRun {
     readonly needs?: MessageNeed;
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
-  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
+  actions?: {
+    readonly id: string;
+    readonly tool: string;
+    readonly confirmation: string;
+    readonly certainty: PiActionCertainty;
+    readonly receiptPersisted?: boolean;
+    /** Replay key for the call that opened this receipt, used to reconcile retries of an unconfirmed wake write. */
+    readonly asked?: string;
+  }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */
@@ -122,7 +130,7 @@ export interface PiTurnGrant {
   /** What each tool this turn actually ran returned, recorded by the MCP server itself, never taken from model text. */
   readonly results: { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
   /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
-  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean }[];
+  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean; readonly unconfirmed?: boolean }[];
   /** Bridge calls which might have changed something but did not return a trusted, local confirmation. */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */

@@ -262,6 +262,7 @@ const historySchema = {
           model: { type: ['string', 'null'] },
           replyToTurnId: idSchema,
           reminderItemId: { type: 'string', format: 'uuid' },
+          pushDelivery: { type: 'string', enum: ['abandoned'] },
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
           metadata: {
