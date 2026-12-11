@@ -334,16 +334,22 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
     return { text: content, limits };
   }
 
-  /** The Jarvis folder, found by its app property and created once. Concurrent calls share one lookup. */
+  /** The Jarvis folder by its app property (the oldest, if a lost answer ever made two), or undefined before the first filing. */
+  async function findFolder(signal: AbortSignal): Promise<{ id: string; name: string } | undefined> {
+    const listing = await google.request('drive', `/files?${new URLSearchParams({
+      q: `appProperties has { key=${quoted(FOLDER_PROPERTY.key)} and value=${quoted(FOLDER_PROPERTY.value)} } and mimeType = '${FOLDER_MIME}' and trashed = false`,
+      orderBy: 'createdTime', pageSize: '1', spaces: 'drive', fields: 'files(id,name,mimeType)',
+    })}`, { signal });
+    const existing = driveFiles(listing)[0];
+    return existing ? { id: existing.id, name: existing.name } : undefined;
+  }
+
+  /** The Jarvis folder, created once. Concurrent calls share one lookup, so two filings cannot create two folders here. */
   function jarvisFolder(): Promise<{ id: string; name: string }> {
     folderLookup ??= (async () => {
       const signal = AbortSignal.timeout(30_000);
-      const listing = await google.request('drive', `/files?${new URLSearchParams({
-        q: `appProperties has { key=${quoted(FOLDER_PROPERTY.key)} and value=${quoted(FOLDER_PROPERTY.value)} } and mimeType = '${FOLDER_MIME}' and trashed = false`,
-        orderBy: 'createdTime', pageSize: '1', spaces: 'drive', fields: 'files(id,name,mimeType)',
-      })}`, { signal });
-      const existing = driveFiles(listing)[0];
-      if (existing) return { id: existing.id, name: existing.name };
+      const existing = await findFolder(signal);
+      if (existing) return existing;
       const created = driveFile(await google.request('drive', '/files?fields=id,name,mimeType', {
         method: 'POST', signal,
         body: { name: FOLDER_NAME, mimeType: FOLDER_MIME, appProperties: { [FOLDER_PROPERTY.key]: FOLDER_PROPERTY.value } },
@@ -495,8 +501,8 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
         const upload = google.uploadFile;
         if (!upload) throw new ToolFailure('Google Drive uploads are unavailable.');
         try {
-          // Drive first: without Drive access nothing is read from Gmail.
-          const folder = await jarvisFolder();
+          // Drive first: without Drive access nothing is read from Gmail. The folder itself is made only when a file is saved.
+          const found = await findFolder(signal);
           const message = await gmail(() => google.request('gmail', `/users/me/messages/${encodeURIComponent(messageId)}?format=full`, { signal }));
           const attachments = mailAttachments(message.payload);
           if (!attachments.length) throw new ToolRefusal('That mail has no attachments to save.');
@@ -517,14 +523,14 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
           const received = typeof message.internalDate === 'string' && /^\d{1,16}$/u.test(message.internalDate)
             ? new Date(Number(message.internalDate)).toISOString().slice(0, 10) : '';
           const key = createHash('sha256').update(`jarvis-mail-attachment:${messageId}:${chosen.partId}`).digest('hex').slice(0, 40);
-          const saved = (file: Json, changed: boolean) => {
+          const saved = (file: Json, changed: boolean, folder = found ?? { id: '', name: FOLDER_NAME }) => {
             const savedFile = driveFile({ mimeType: chosen.mimeType, ...file });
             return {
               status: 'saved', changed,
               detail: changed ? 'The attachment was saved to Google Drive.' : 'This attachment was already saved to Google Drive; nothing new was created.',
               fileName: savedFile.name, folderName: folder.name,
               file: { id: savedFile.id, name: savedFile.name, link: driveLink(savedFile.id) },
-              folder: { id: folder.id, name: folder.name, link: driveLink(folder.id) },
+              folder: { name: folder.name, ...(folder.id ? { id: folder.id, link: driveLink(folder.id) } : {}) },
               mail: { subject, ...(received ? { date: received } : {}) },
             };
           };
@@ -548,6 +554,7 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
                 return bytes;
               }, chosen.size || undefined);
               if (fetched.refused) return fetched.refused;
+              const folder = found ?? await jarvisFolder();
               const created = await upload(new URLSearchParams({ fields: 'id,name,mimeType' }).toString(), {
                 name: chosen.name,
                 parents: [folder.id],
@@ -555,7 +562,7 @@ export function createGoogleDriveModule(google: GoogleApiClient, options: Google
                 description: `Saved by Jarvis from the mail "${subject}"${received ? ` received ${received}` : ''}.`,
                 appProperties: { [MAIL_PART_PROPERTY]: key },
               }, { bytes: fetched.bytes, contentType: chosen.mimeType }, signal);
-              return saved(created, true);
+              return saved(created, true, folder);
             })().finally(() => { filing.delete(key); });
             filing.set(key, pending);
           }
