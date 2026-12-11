@@ -114,6 +114,12 @@ final class JarvisNavigationUITests: XCTestCase {
         attachment.name = String(format: "%02d-", step) + name
         attachment.lifetime = .keepAlways
         add(attachment)
+        // TEMPORARY (#2395): what each point of the tree believes the page is.
+        let probes = ["gate", "content", "contentsub", "shell", "shellsub"].map { id -> String in
+            let probe = element("diag.\(id)")
+            return "\(id)=" + (probe.exists ? probe.label : "missing")
+        }
+        print("DIAGPROBE [\(name)] " + probes.joined(separator: " "))
 
         if page != nil {
             for id in icons {

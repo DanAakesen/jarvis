@@ -47,7 +47,7 @@ jobs:
           xcrun simctl bootstatus "$SIM_ID" -b
           # TEMPORARY (#2395): three variants of the shell, each with the app's own log.
           STATUS=0
-          for variant in shell direct no-geometry; do
+          for variant in shell; do
             extra=""
             if [[ "$variant" != shell ]]; then extra="--diag-$variant"; fi
             echo "=== VARIANT $variant ===" | tee -a "$RUNNER_TEMP/navigation-test.log"
@@ -59,7 +59,9 @@ jobs:
               -derivedDataPath "$RUNNER_TEMP/PhoneBuild" -resultBundlePath "$RUNNER_TEMP/navigation-$variant.xcresult" \
               -only-testing:JarvisUITests/JarvisNavigationUITests/testBottomNavigation \
               CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/navigation-test-$variant.log" 2>&1 || STATUS=1
-            grep -E "error:|Test Case|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/navigation-test-$variant.log" | tee -a "$RUNNER_TEMP/navigation-test.log"
+            grep -E "DIAGPROBE|error:|Test Case|TEST (SUCCEEDED|FAILED)" "$RUNNER_TEMP/navigation-test-$variant.log" | tee -a "$RUNNER_TEMP/navigation-test.log"
+            DATA="$(xcrun simctl get_app_container "$SIM_ID" com.danaakesen.jarvis data 2>/dev/null || true)"
+            if [[ -n "$DATA" && -f "$DATA/tmp/jarvis-stderr.log" ]]; then cp "$DATA/tmp/jarvis-stderr.log" "$RUNNER_TEMP/navigation-app-stderr-$variant.log"; fi
             kill "$VLOG" 2>/dev/null || true
           done
           exit $STATUS

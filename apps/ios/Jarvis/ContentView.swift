@@ -212,6 +212,13 @@ struct ContentView: View {
     var body: some View {
         let _ = JarvisNavDiag.log("[\(diagID)] ContentView.body current=\(navigation.currentDestination) more=\(navigation.isSidebarOpen)")
         diagShell
+        .overlay(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                JarvisNavDiagLabel(id: "content", text: "\(navigation.currentDestination.rawValue)/\(navigation.isSidebarOpen)")
+                JarvisNavDiagProbe(id: "contentsub")
+            }
+            .padding(.top, 80)
+        }
         .onAppear { JarvisNavDiag.log("[\(diagID)] ContentView appeared") }
         .onDisappear { JarvisNavDiag.log("[\(diagID)] ContentView disappeared") }
         .ignoresSafeArea(.container)
@@ -287,6 +294,13 @@ struct ContentView: View {
             let showsNavigation = navigation.currentDestination != .voice && !keyboard.isVisible
             let navigationTop = size.height - safeAreaInsets.bottom - JarvisShellMetrics.navHeight
             return ZStack(alignment: .trailing) {
+                VStack(spacing: 0) {
+                    JarvisNavDiagLabel(id: "shell", text: "\(navigation.currentDestination.rawValue)/\(navigation.isSidebarOpen)")
+                    JarvisNavDiagProbe(id: "shellsub")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.top, 90)
+                .zIndex(100)
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
                 // to appear because a path push was dropped.
@@ -960,6 +974,38 @@ enum JarvisNavDiag {
     static let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "navdiag")
     static func log(_ message: String) {
         logger.notice("NAVDIAG \(message, privacy: .public)")
+    }
+
+    /// Sends the app's stderr (SwiftUI and AttributeGraph warnings) to a file CI collects.
+    static func captureStderr() {
+        guard ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") else { return }
+        freopen(NSTemporaryDirectory() + "jarvis-stderr.log", "w", stderr)
+        setvbuf(stderr, nil, _IONBF, 0)
+    }
+}
+
+/// TEMPORARY (#2395): an accessibility label the test reads, holding the page as this point of the tree sees it.
+struct JarvisNavDiagLabel: View {
+    let id: String
+    let text: String
+
+    var body: some View {
+        Color.clear
+            .frame(width: 2, height: 2) // design-guard: allow numericFrame — temporary probe
+            .accessibilityElement()
+            .accessibilityLabel(text)
+            .accessibilityIdentifier("diag.\(id)")
+            .allowsHitTesting(false)
+    }
+}
+
+/// TEMPORARY (#2395): the same label from a view that subscribes to the navigation model itself.
+struct JarvisNavDiagProbe: View {
+    let id: String
+    @EnvironmentObject private var navigation: JarvisNavigationModel
+
+    var body: some View {
+        JarvisNavDiagLabel(id: id, text: "\(navigation.currentDestination.rawValue)/\(navigation.isSidebarOpen)")
     }
 }
 
