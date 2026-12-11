@@ -413,7 +413,9 @@ Max lift write item (`POST`, `PATCH`, `DELETE`, and `/capture`): same fields as 
 }
 ```
 
-### One-time Gym log note import (`POST /health/training/import-gym-notes`)
+### Gym log note import (`POST /health/training/import-gym-notes`)
+
+The owner decided on [#2353](https://github.com/DanAakesen/jarvis/issues/2353) not to import the old notes, so no client calls this route and the notes stay untouched in the Vault.
 
 Owner-only endpoint (max 1 KB) to import legacy iPhone notes matching `Personal/Health/Gym log/<yyyy-MM-dd>-<HHmm>-<session>.md` into SQL workouts (with muscle groups) and linked max lifts. Read-only against the Vault: never modifies or deletes notes. Idempotent across repeated runs via deterministic SHA-256 UUID idempotency keys.
 
