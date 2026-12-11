@@ -50,5 +50,13 @@
     "source": "github",
     "kind": "release.published",
     "summary": "Jarvis v2.1.0 was published"
+  },
+  {
+    "name": "ten routine mails",
+    "messages": [0],
+    "source": "mail",
+    "kind": "message.new",
+    "summary": "Inbox new: Invented offers — Invented Shop",
+    "batchSize": 10
   }
 ]

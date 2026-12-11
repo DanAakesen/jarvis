@@ -33,6 +33,7 @@ import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-ac
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
+import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
   createPiBackgroundSlotService,
@@ -308,14 +309,29 @@ export function createBrain(options: BrainOptions) {
 
   type Prepared = Awaited<ReturnType<typeof prepareContext>>;
   async function wakeSources(settings: Settings, current: Date, signal: AbortSignal, prepared: Prepared,
-    events: readonly QueuedEvent[], recordPriority?: (evidence: PiProactiveEvidence) => void) {
+    events: readonly QueuedEvent[], recordPriority?: (evidence: PiProactiveEvidence) => void, mailSince?: Date) {
     const same = events.length === prepared.ids.length && events.every(event => prepared.ids.includes(event.id));
     const told = alreadyTold(current, signal);
     const sections = [...prepared.sections, ...(same ? prepared.related : await relatedContext(events, settings, signal))];
     if (!options.readWakeSources) return [...sections, ...await told];
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-    try { return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true }, recordPriority), ...await told]; }
+    try {
+      return [...sections, ...await options.readWakeSources({ settings, now: current, signal: timeout, admittedWake: true,
+        ...(mailSince ? { mailSince } : {}) }, recordPriority), ...await told];
+    }
     catch { return [...sections, 'Additional source context unavailable for this turn.', ...await told]; }
+  }
+  /**
+   * Where a scheduled look's list of quiet mail starts (#2412): the start of the previous 07:00 or 18:00 look that finished, never
+   * more than a day back. A Check now does not move it, so the next scheduled look still lists what arrived before it.
+   */
+  async function previousLookStart(current: Date, claimId: string): Promise<Date> {
+    const floor = current.getTime() - MAIL_SINCE_LOOK_MAX_HOURS * HOUR_MS;
+    const runs = await bounded(proactive.runs.list(20), diagnosticReadMs).catch(() => []);
+    const previous = runs.find(run => run.id !== claimId && run.status === 'done' && run.slot !== null && run.trigger !== 'manual' &&
+      Date.parse(run.startedAt) < current.getTime());
+    const at = previous ? Date.parse(previous.startedAt) : Number.NaN;
+    return new Date(Number.isFinite(at) && at > floor ? at : floor);
   }
   /** Every wake: what Dan was told in the last three days, so a finding seen in every wake is said once (#2261). */
   async function alreadyTold(current: Date, signal: AbortSignal): Promise<string[]> {
@@ -447,6 +463,16 @@ export function createBrain(options: BrainOptions) {
     if (held) return backgroundOutreachReceipt('held', held.reason, held.code);
     return backgroundOutreachReceipt('quiet');
   }
+
+  /**
+   * What a wake's log line needs to measure the mail rule (#2412): the new mails it was given, the changes it made (each told by
+   * receipt) and the messages that declared what they need from Dan. A mail wake that sent with neither should be rare.
+   */
+  const mailRuleFields = (events: readonly QueuedEvent[], outcome: PiBrainRunResult): LogFields => ({
+    mail: events.filter(event => event.source === 'mail' && event.kind === 'message.new').length,
+    actions: outcome.run.actions?.length ?? 0,
+    needs: outcome.run.sent.filter(message => message.needs).length,
+  });
 
   /** The refusal code of an outreach this wake held, for the run's log line. */
   function holdLogFields(outcome: PiBrainRunResult, finalMessageSent = false): LogFields {
@@ -943,7 +969,7 @@ export function createBrain(options: BrainOptions) {
     const failedReason: BrainLogReason = outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     log(outcome.ok ? 'info' : 'warn', {
       reason: outcome.ok ? 'done' : failedReason, events: survivors.length, sent: outcome.run.sent.length,
-      tools: outcome.toolResults.length, costDkk: Number(outcome.costDkk.toFixed(4)),
+      tools: outcome.toolResults.length, costDkk: Number(outcome.costDkk.toFixed(4)), ...mailRuleFields(survivors, outcome),
       ...(outcome.ok ? holdLogFields(outcome) : {}),
     });
     return result(outcome.ok ? 'done' : 'failed', claimed.length, runId);
@@ -1023,7 +1049,7 @@ export function createBrain(options: BrainOptions) {
         AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => '')
       : undefined;
     const [context, recentMorning, seed] = await Promise.all([
-      wakeSources(settings, current, signal, prepared, folded), previousCheckIns, profileSeed,
+      wakeSources(settings, current, signal, prepared, folded, undefined, await previousLookStart(current, claim.run.id)), previousCheckIns, profileSeed,
     ]);
     const morningHistory = morningCheckIn
       ? recentMorning === undefined
@@ -1133,6 +1159,7 @@ export function createBrain(options: BrainOptions) {
       sent: outcome.run.sent.length,
       tools: outcome.toolResults.length,
       costDkk: Number(outcome.costDkk.toFixed(4)),
+      ...mailRuleFields(folded, outcome),
       ...(succeeded ? holdLogFields(outcome, morningMessageSent) : {}),
     });
   }

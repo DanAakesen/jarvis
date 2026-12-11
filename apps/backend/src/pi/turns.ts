@@ -15,6 +15,10 @@ import type { PiActionCertainty } from '../database/pi-action-receipts.js';
  * message and session server-side; nothing the model sends can change either. A grant ends with its turn, so a
  * reference replayed later, forged, or lifted from another session resolves to nothing.
  */
+/** What a message from a wake asks of Dan, as `message_dan` declares it (#2412): a decision, an action, or PI was unsure whether to act. */
+export const messageNeeds = ['decision', 'action', 'unsure'] as const;
+export type MessageNeed = (typeof messageNeeds)[number];
+
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
   readonly runId: string;
@@ -26,6 +30,8 @@ export interface PiBrainRun {
     readonly eventRefs?: readonly string[];
     /** Server-created durable-action receipts included in this message. */
     readonly actionIds?: readonly string[];
+    /** What the message asks of Dan, when `message_dan` declared it. */
+    readonly needs?: MessageNeed;
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
   actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
