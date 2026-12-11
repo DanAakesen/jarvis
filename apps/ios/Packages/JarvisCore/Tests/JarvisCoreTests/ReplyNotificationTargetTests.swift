@@ -25,6 +25,22 @@ final class ReplyNotificationTargetTests: XCTestCase {
         XCTAssertNil(JarvisReplyNotificationTarget(sessionID: "41", messageID: "not-a-message"))
     }
 
+    func testEventAlertNamesTheEventItOpens() throws {
+        let target = try XCTUnwrap(JarvisCalendarEventTarget(userInfo: [
+            "proactiveItemID": "9a400b82-bb18-45a6-bb35-e6da757a3d27",
+            "calendarEventID": "abc123_20261211T090000Z",
+            "calendarID": "team@group.calendar.google.com",
+        ]))
+        XCTAssertEqual(target.eventID, "abc123_20261211T090000Z")
+        XCTAssertEqual(target.calendarID, "team@group.calendar.google.com")
+        XCTAssertNil(try XCTUnwrap(JarvisCalendarEventTarget(userInfo: ["calendarEventID": "abc123"])).calendarID)
+
+        XCTAssertNil(JarvisCalendarEventTarget(userInfo: ["proactiveItemID": "9a400b82-bb18-45a6-bb35-e6da757a3d27"]))
+        XCTAssertNil(JarvisCalendarEventTarget(userInfo: ["calendarEventID": "../events"]))
+        XCTAssertNil(JarvisCalendarEventTarget(userInfo: ["calendarEventID": "abc123", "calendarID": ".."]))
+        XCTAssertNil(JarvisCalendarEventTarget(userInfo: ["calendarEventID": "abc123", "calendarID": 7]))
+    }
+
     func testPersistsLatestExactTargetOnly() throws {
         let suiteName = "ReplyNotificationTargetTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

@@ -4,7 +4,7 @@ import { generatedViewSchema, isGeneratedView } from '@jarvis/contracts';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
@@ -366,7 +366,12 @@ export const coreModule: BackendModule = {
           }
           activity('tool-call-finished', outcome);
         }
-        return { tool: tool.name, outcome, result, confirmation: confirmToolCall(tool.name, outcome, result) };
+        const confirmation = confirmToolCall(tool.name, outcome, result, {
+          effect: declaredEffectOf(tool, request.body),
+          ...(tool.receipt ? { receipt: tool.receipt } : {}),
+          input: request.body,
+        });
+        return { tool: tool.name, outcome, result, confirmation };
       });
     }
   },

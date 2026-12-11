@@ -1,3 +1,6 @@
+import { classifyResultStatus, normalizeResultStatus, receiptOutcome } from '../pi/action-outcome.js';
+import { readOnlyTools } from './tool-effects.js';
+import type { ToolReceipt } from './tool-receipt.js';
 import type { ToolEffect } from './tool-registry.js';
 import type { AppleMapsReceipt } from './workspace-commands.js';
 
@@ -82,35 +85,114 @@ function confirmAppleMaps(result: unknown): string {
   return `${found} The map could not be shown.`;
 }
 
+export interface ToolConfirmationContext {
+  readonly effect?: ToolEffect;
+  readonly receipt?: ToolReceipt;
+  readonly input?: unknown;
+}
+
+function safeDetail(value: unknown, maxLength = 300): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > maxLength || /[\p{Cc}]/u.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function resultReason(record: Record<string, unknown>): string | undefined {
+  return safeDetail(record.reason) ?? safeDetail(record.message) ?? safeDetail(record.detail);
+}
+
+/** Classifies explicit non-completion statuses and no-change flags when no named handler or positive receipt matched. */
+function confirmFromSignals(tool: string, result: unknown): string | undefined {
+  if (result === null || typeof result !== 'object') return undefined;
+  const record = result as Record<string, unknown>;
+  const status = normalizeResultStatus(record.status);
+  const category = classifyResultStatus(status);
+  const reason = resultReason(record);
+  if (category === 'not_done') {
+    return reason ? `Not done. ${reason}` : 'Not done. Nothing was changed.';
+  }
+  if (category === 'partial') {
+    return reason ?? 'Only partly completed; check before retrying.';
+  }
+  if (category === 'unverified') {
+    return reason ?? 'Outcome is unverified; it may have happened, so check before retrying.';
+  }
+  if (category === 'awaiting_confirmation') {
+    if (record.intakeLogged === false) return reason ?? 'Meal not logged. More information is needed.';
+    return reason ?? 'Awaiting confirmation; nothing was changed.';
+  }
+  if (category === 'requested_or_queued') {
+    if (tool === 'steer_task') return 'Queued for the worker.';
+    if (status === 'queued') return 'Queued; not finished yet.';
+    return 'Requested; not finished yet.';
+  }
+  if (category === 'unchanged') {
+    if (status === 'replayed') return 'Already handled; nothing was changed.';
+    if (status === 'already_exists' || status?.startsWith('already_') || status === 'existing' || status === 'duplicate') {
+      return 'Already there; nothing was changed.';
+    }
+    return 'Nothing was changed.';
+  }
+  if (record.replayed === true) return 'Already handled; nothing was changed.';
+  if ((record.created === false && record.changed !== true) ||
+      record.alreadyPosted === true || record.alreadyAdded === true || record.duplicate === true) {
+    return 'Already there; nothing was changed.';
+  }
+  if (record.needsDetails === true) return 'Awaiting details; nothing was changed.';
+  if (record.intakeLogged === false) return reason ?? 'Meal not logged; nothing was changed.';
+  if (record.changed === false || record.updated === false || record.saved === false ||
+      record.unchanged === true || record.noop === true || record.commit === null) {
+    return 'Nothing was changed.';
+  }
+  return undefined;
+}
+
 /**
  * The confirmation Jarvis relays about an action (L16). It is derived only from the
  * recorded outcome and result, never from the model's own wording.
  */
-export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: unknown): string {
+export function confirmToolCall(
+  tool: string,
+  outcome: ToolCallOutcome,
+  result: unknown,
+  context?: ToolConfirmationContext,
+): string {
   if (outcome === 'ok') {
     if (tool === 'apple_maps') return confirmAppleMaps(result);
     if (tool === 'get_work_status') return 'I got the work status.';
     if (tool === 'gym_lifts') {
-      const saved = result as { entry?: unknown; replayed?: unknown } | null;
-      if (saved && typeof saved === 'object' && 'entry' in saved) {
-        const entry = saved.entry as {
-          exerciseName?: unknown; weightKg?: unknown; reps?: unknown; sets?: unknown; deletedAt?: unknown; vault?: unknown;
-        } | null;
-        if (typeof entry?.exerciseName !== 'string' || entry.exerciseName.trim().length === 0 || entry.exerciseName.length > 80 ||
-            /[\p{Cc}\p{Cf}]/u.test(entry.exerciseName) || typeof entry.weightKg !== 'number' ||
-            !Number.isFinite(entry.weightKg) || entry.weightKg < 0 || entry.weightKg > 1000 ||
-            typeof entry.reps !== 'number' || !Number.isSafeInteger(entry.reps) || entry.reps < 1 || entry.reps > 1000 ||
-            typeof entry.sets !== 'number' || !Number.isSafeInteger(entry.sets) || entry.sets < 1 || entry.sets > 100) {
-          return 'The lift result could not be verified. Check history before retrying.';
+      const saved = result as {
+        status?: unknown; reason?: unknown; phoneLogs?: { status?: unknown; reason?: unknown } | null;
+        entry?: unknown; replayed?: unknown;
+      } | null;
+      if (saved && typeof saved === 'object') {
+        if (saved.status === 'unavailable') {
+          return `Not done. ${safeDetail(saved.reason) ?? 'Max lift history is unavailable right now.'}`;
         }
-        if (entry.deletedAt !== null && entry.deletedAt !== undefined) {
-          return saved.replayed === true
-            ? 'This lift was deleted; it was not saved again.'
-            : `Deleted lift: ${entry.exerciseName}.`;
+        if ('entry' in saved) {
+          const entry = saved.entry as {
+            exerciseName?: unknown; weightKg?: unknown; reps?: unknown; sets?: unknown; deletedAt?: unknown; vault?: unknown;
+          } | null;
+          if (typeof entry?.exerciseName !== 'string' || entry.exerciseName.trim().length === 0 || entry.exerciseName.length > 80 ||
+              /[\p{Cc}\p{Cf}]/u.test(entry.exerciseName) || typeof entry.weightKg !== 'number' ||
+              !Number.isFinite(entry.weightKg) || entry.weightKg < 0 || entry.weightKg > 1000 ||
+              typeof entry.reps !== 'number' || !Number.isSafeInteger(entry.reps) || entry.reps < 1 || entry.reps > 1000 ||
+              typeof entry.sets !== 'number' || !Number.isSafeInteger(entry.sets) || entry.sets < 1 || entry.sets > 100) {
+            return 'The lift result could not be verified. Check history before retrying.';
+          }
+          if (entry.deletedAt !== null && entry.deletedAt !== undefined) {
+            return saved.replayed === true
+              ? 'This lift was deleted; it was not saved again.'
+              : `Deleted lift: ${entry.exerciseName}.`;
+          }
+          return `${saved.replayed === true ? 'Already saved lift' : 'Saved lift'}: ${entry.exerciseName}, ${entry.weightKg} kg, ` +
+            `${entry.reps} ${entry.reps === 1 ? 'rep' : 'reps'}, ${entry.sets} ${entry.sets === 1 ? 'set' : 'sets'}.` +
+            (entry.vault === 'pending' ? ' Vault copy is pending.' : '');
         }
-        return `${saved.replayed === true ? 'Already saved lift' : 'Saved lift'}: ${entry.exerciseName}, ${entry.weightKg} kg, ` +
-          `${entry.reps} ${entry.reps === 1 ? 'rep' : 'reps'}, ${entry.sets} ${entry.sets === 1 ? 'set' : 'sets'}.` +
-          (entry.vault === 'pending' ? ' Vault copy is pending.' : '');
+        if (saved.phoneLogs?.status === 'unavailable') {
+          return 'Read SQL gym lifts, but legacy phone gym logs are unavailable right now.';
+        }
       }
     }
     if (tool === 'health_food' || tool === 'health_food_review' || tool === 'health_food_lookup') {
@@ -118,7 +200,8 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
       if (typeof presentation === 'string' && presentation.length <= 2000) return presentation;
     }
     if (tool.startsWith('mail_')) {
-      const action = result as { status?: unknown; summary?: unknown; detail?: unknown } | null;
+      const action = result as { status?: unknown; summary?: unknown; detail?: unknown; replayed?: unknown } | null;
+      if (action?.replayed === true) return 'Already handled; nothing was changed.';
       if (action?.status === 'awaiting_confirmation') {
         return 'Awaiting your approval; no Gmail change has been made.';
       }
@@ -129,7 +212,8 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
       if (action?.status === 'cancelled') return 'Cancelled. No Gmail change was made.';
     }
     if (tool.startsWith('calendar_')) {
-      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown } | null;
+      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown } | null;
+      if (change?.replayed === true) return 'Already handled; nothing was changed.';
       if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
       if (change?.status === 'completed' && change.changed === false &&
           typeof change.detail === 'string' && change.detail.length <= 1_000) {
@@ -172,8 +256,7 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
     if (tool.startsWith('drive_')) {
       const drive = result as { status?: unknown; message?: unknown } | null;
       if (drive?.status !== 'ok' && drive?.status !== 'saved') {
-        const message = typeof drive?.message === 'string' && drive.message.length > 0 && drive.message.length <= 300 &&
-          !/[\p{Cc}]/u.test(drive.message) ? drive.message : undefined;
+        const message = safeDetail(drive?.message);
         return `Not done. ${message ?? (tool === 'drive_save_attachment' ? 'Nothing was saved to Google Drive.' : 'Nothing was read from Google Drive.')}`;
       }
     }
@@ -190,7 +273,31 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
           : `Completed the browser task in ${target}.`;
       }
     }
-    return `Done: ${tool} succeeded.`;
+    if (tool === 'show_in_chat' || tool === 'folio_open' || tool === 'workspaces_open' || tool === 'pin_restore') {
+      return safeDetail(confirmation) ?? 'Shown.';
+    }
+    const effect = context?.effect ?? (readOnlyTools.has(tool) ? 'read' : undefined);
+    if (effect === 'read') {
+      const record = result !== null && typeof result === 'object' ? result as Record<string, unknown> : undefined;
+      const status = record ? normalizeResultStatus(record.status) : undefined;
+      if (status === 'unavailable') {
+        const reason = resultReason(record!);
+        return reason ? `Not done. ${reason}` : 'Not done. That source is unavailable right now.';
+      }
+      if (status === 'failed' || status === 'failure' || status === 'timeout' || status === 'error') {
+        const reason = resultReason(record!);
+        return reason ? `Could not look it up. ${reason}` : 'Could not look it up.';
+      }
+      return 'Looked it up.';
+    }
+    if (context?.receipt) {
+      const settled = receiptOutcome(context.receipt, context.input, result);
+      if (settled.kind === 'changed' || settled.kind === 'unconfirmed') return settled.confirmation;
+      return confirmFromSignals(tool, result) ?? 'Nothing was changed.';
+    }
+    const fromSignals = confirmFromSignals(tool, result);
+    if (fromSignals !== undefined) return fromSignals;
+    return `${tool} answered.`;
   }
   if (outcome === 'refused') {
     const reason = (result as { refused?: unknown } | null)?.refused;

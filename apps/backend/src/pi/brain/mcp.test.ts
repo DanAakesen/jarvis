@@ -94,7 +94,7 @@ function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainToo
     });
     const line = response.body.split('\n').find((candidate) => candidate.startsWith('data:'))!;
     const text = JSON.parse(line.slice(5)).result.content[0].text as string;
-    return JSON.parse(text) as { outcome: string; result: Record<string, unknown> };
+    return JSON.parse(text) as { outcome: string; confirmation?: string; result: Record<string, unknown> };
   }
   const wake = (slotKey?: string) => registry.open({
     ownerObjectId: config.auth.ownerObjectId,
@@ -203,9 +203,15 @@ describe('a brain wake over the Jarvis MCP server', () => {
     expect(conversations.messages.at(-1)).toMatchObject({ role: 'jarvis', model: 'pi' });
     const noted = await tool('call_tool', { turn: grant.turn, name: 'pi_note', arguments: { name: 'Deploys', text: 'Waiting for the next green run.' } });
     expect(noted.outcome).toBe('ok');
+    expect(noted.result).toEqual({ path: 'PI/Notes/Deploys.md', created: true, changed: true });
+    const appended = await tool('call_tool', { turn: grant.turn, name: 'pi_note', arguments: { name: 'Deploys', text: 'Run 43 turned green.' } });
+    expect(appended.outcome).toBe('ok');
+    expect(appended.result).toEqual({ path: 'PI/Notes/Deploys.md', created: false, changed: true });
+    expect(appended.confirmation).toBe('pi_note answered.');
     expect(vault.files.get('PI/Notes/Deploys.md')).toContain('Waiting for the next green run.');
+    expect(vault.files.get('PI/Notes/Deploys.md')).toContain('Run 43 turned green.');
     expect(grant.brain!.sent.map(({ text }) => text)).toEqual(['The deploy failed.']);
-    expect(grant.brain!.wrote).toEqual(['PI/Notes/Deploys.md']);
+    expect(grant.brain!.wrote).toEqual(['PI/Notes/Deploys.md', 'PI/Notes/Deploys.md']);
   });
 
   it('refuses a background message that violates disabled categories or scope before pushing', async () => {

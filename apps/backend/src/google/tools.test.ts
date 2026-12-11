@@ -6,6 +6,7 @@ import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { receiptOutcome } from '../pi/action-outcome.js';
+import { confirmToolCall } from '../core/tool-calls.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import {
   recordWorkMirrorEmailChange,
@@ -48,7 +49,8 @@ function scriptedGoogle(options: {
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
       if (method === 'POST' && call.path === '/calendars/primary/events' && call.body && typeof call.body === 'object') {
-        const inserted = { ...(options.normalizeCalendarWrite?.(call.body as Json) ?? call.body as Json), etag: '"written-v1"' } as Json;
+        const normalized = options.normalizeCalendarWrite?.(call.body as Json) ?? { id: `created-${calls.length}`, ...(call.body as Json) };
+        const inserted = { ...normalized, etag: '"written-v1"' } as Json;
         if (typeof inserted.id === 'string') events.push(inserted);
         return inserted;
       }
@@ -279,14 +281,32 @@ describe('repeating a write', () => {
     expect(writes(calls)).toHaveLength(1);
   });
 
-  it('does not send again after it succeeded', async () => {
+  it('does not send again after it succeeded, and marks the replay', async () => {
     const { call, calls } = tools();
     const mail = { to: ['maria.jensen@example.com'], subject: 'Lunch', body: 'See you at one.' };
     const first = await call('mail_send', mail);
     expect(first).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(first.result).not.toHaveProperty('confirmationCode');
-    expect(await call('mail_send', mail)).toEqual(first);
+    const replay = await call('mail_send', mail);
+    expect(replay).toEqual({
+      outcome: 'ok',
+      result: { ...(first.result as Record<string, unknown>), replayed: true },
+    });
+    expect(confirmToolCall('mail_send', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
     expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('reports a 2xx calendar create with no id in the body as unverified, not completed', async () => {
+    const { call } = tools({ normalizeCalendarWrite: (body) => ({ ...body }) });
+    const response = await call('calendar_create_event', create);
+    expect(response).toMatchObject({
+      outcome: 'ok',
+      result: {
+        status: 'unverified',
+        detail: expect.stringContaining('did not return an event id'),
+      },
+    });
+    expect(confirmToolCall('calendar_create_event', 'ok', response.result)).toContain('did not return an event id');
   });
 
   it('tries a batch again when none of its events was created', async () => {
@@ -309,7 +329,12 @@ describe('repeating a write', () => {
     expect(first).toMatchObject({ result: { status: 'partial', items: [
       { status: 'unverified', detail: 'The result is unverified. Check the calendar before trying again.' }, { status: 'not_attempted' },
     ] } });
-    expect(await call('calendar_create_events', batch)).toEqual(first);
+    const replay = await call('calendar_create_events', batch);
+    expect(replay).toEqual({
+      outcome: 'ok',
+      result: { ...(first.result as Record<string, unknown>), replayed: true },
+    });
+    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
     expect(writes(calls)).toHaveLength(1);
   });
 
@@ -317,7 +342,12 @@ describe('repeating a write', () => {
     const { call, calls } = tools({ fail: (item, nth) => (item.method === 'POST' && nth === 2 ? throttled() : undefined) });
     const first = await call('calendar_create_events', batch);
     expect(first).toMatchObject({ result: { status: 'partial', items: [{ status: 'completed' }, { status: 'failed' }] } });
-    expect(await call('calendar_create_events', batch)).toEqual(first);
+    const replay = await call('calendar_create_events', batch);
+    expect(replay).toEqual({
+      outcome: 'ok',
+      result: { ...(first.result as Record<string, unknown>), replayed: true },
+    });
+    expect(confirmToolCall('calendar_create_events', 'ok', replay.result)).toBe('Already handled; nothing was changed.');
     expect(writes(calls)).toHaveLength(2);
   });
 
@@ -631,7 +661,7 @@ describe('recurring calendar events', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({
         timeZone: 'Europe/Copenhagen',
-        event: { id: 'weekly-instance', recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' }, etag: '"instance-v3"' },
+        event: { id: 'weekly-instance', allDay: false, recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' }, etag: '"instance-v3"' },
       });
     } finally { await app.close(); }
   });
@@ -843,7 +873,7 @@ describe('several calendars and splitting a series', () => {
   it('merges named calendars in time order and marks the read-only ones', async () => {
     const response = await app.inject({ method: 'GET', url: '/calendar/events' + day + '&q=holi&calendarIds=primary,holidays%23x', headers: owner });
     expect(response.json()).toMatchObject({ events: [
-      { id: 'p1', calendarId: 'primary', readOnly: false }, { id: 'h1', calendarId: 'holidays#x', readOnly: true, transparency: 'free' },
+      { id: 'p1', calendarId: 'primary', readOnly: false, allDay: false }, { id: 'h1', calendarId: 'holidays#x', readOnly: true, allDay: true, transparency: 'free' },
     ] });
     expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=bad/id', headers: owner })).statusCode).toBe(400);
   });
@@ -902,6 +932,334 @@ describe('several calendars and splitting a series', () => {
   it('rejects calendar ids made only of dots', async () => {
     expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=..', headers: owner })).statusCode).toBe(400);
     expect((await app.inject({ method: 'GET', url: '/calendar/events/lesson?calendarId=..', headers: owner })).statusCode).toBe(400);
+  });
+});
+
+describe('all-day and timed calendar event switching (#2422)', () => {
+  const config = loadConfig({});
+  const owner = { authorization: 'Bearer test.owner.fixture' };
+
+  /** Mirrors Google Calendar RFC 7396 merge-patch rules: PATCH merges start/end unless the opposite key is explicitly null. */
+  function mergeGoogleEventTime(existing: unknown, patch: unknown): Record<string, unknown> {
+    const merged: Record<string, unknown> = {
+      ...(existing && typeof existing === 'object' ? existing as Record<string, unknown> : {}),
+      ...(patch && typeof patch === 'object' ? patch as Record<string, unknown> : {}),
+    };
+    for (const [key, value] of Object.entries(merged)) {
+      if (value === null) delete merged[key];
+    }
+    return merged;
+  }
+
+  it('clears the opposite start/end field on PATCH for single events and whole series in both directions', async () => {
+    const allDaySingle = {
+      id: 'allday-single', etag: '"a1"', summary: 'Offsite',
+      start: { date: '2026-11-24' }, end: { date: '2026-11-25' },
+    };
+    const timedSingle = {
+      id: 'timed-single', etag: '"t1"', summary: 'Review',
+      start: { dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const allDaySeries = {
+      id: 'allday-series', etag: '"as1"', summary: 'Sprint Day',
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261231', 'EXDATE;VALUE=DATE:20261201'],
+      start: { date: '2026-11-24' }, end: { date: '2026-11-25' },
+    };
+    const timedSeries = {
+      id: 'timed-series', etag: '"ts1"', summary: 'Standup',
+      // 2026-12-30T23:30:00Z and 2026-11-30T23:30:00Z are 00:30 local on Dec 31 and Dec 1 in Europe/Copenhagen (+01:00).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261230T233000Z', 'EXDATE:20261130T233000Z'],
+      start: { dateTime: '2026-11-24T00:30:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-24T01:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const google = scriptedGoogle({ events: [allDaySingle, timedSingle, allDaySeries, timedSeries] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      // Single event: all-day -> timed
+      const toTimed = await app.inject({
+        method: 'PATCH', url: '/calendar/events/allday-single', headers: { ...owner, 'if-match': '"a1"' },
+        payload: { subject: 'Offsite', start: '2026-11-24T09:00:00+01:00', end: '2026-11-24T10:30:00+01:00', allDay: false },
+      });
+      expect(toTimed.statusCode).toBe(204);
+      const toTimedBody = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(toTimedBody.start).toEqual({ date: null, dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(toTimedBody.end).toEqual({ date: null, dateTime: '2026-11-24T10:30:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(mergeGoogleEventTime(allDaySingle.start, toTimedBody.start)).toEqual({ dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+
+      // Single event: timed -> all-day (exclusive end date)
+      const toAllDay = await app.inject({
+        method: 'PATCH', url: '/calendar/events/timed-single', headers: { ...owner, 'if-match': '"t1"' },
+        payload: { subject: 'Review', start: '2026-11-24', end: '2026-11-25', allDay: true },
+      });
+      expect(toAllDay.statusCode).toBe(204);
+      const toAllDayBody = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(toAllDayBody.start).toEqual({ date: '2026-11-24', dateTime: null, timeZone: null });
+      expect(toAllDayBody.end).toEqual({ date: '2026-11-25', dateTime: null, timeZone: null });
+      expect(mergeGoogleEventTime(timedSingle.start, toAllDayBody.start)).toEqual({ date: '2026-11-24' });
+      expect(mergeGoogleEventTime(timedSingle.end, toAllDayBody.end)).toEqual({ date: '2026-11-25' });
+
+      // Whole series: all-day -> timed
+      const seriesToTimed = await app.inject({
+        method: 'PATCH', url: '/calendar/events/allday-series', headers: { ...owner, 'if-match': '"as1"' },
+        payload: { subject: 'Sprint Day', start: '2026-11-24T10:00:00+01:00', end: '2026-11-24T11:00:00+01:00', allDay: false },
+      });
+      expect(seriesToTimed.statusCode).toBe(204);
+      const seriesToTimedBody = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(seriesToTimedBody.start).toEqual({ date: null, dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(seriesToTimedBody.end).toEqual({ date: null, dateTime: '2026-11-24T11:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(seriesToTimedBody.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231T225959Z', 'EXDATE;TZID=Europe/Copenhagen:20261201T100000']);
+
+      // Whole series: timed -> all-day
+      const seriesToAllDay = await app.inject({
+        method: 'PATCH', url: '/calendar/events/timed-series', headers: { ...owner, 'if-match': '"ts1"' },
+        payload: { subject: 'Standup', start: '2026-11-24', end: '2026-11-25', allDay: true },
+      });
+      expect(seriesToAllDay.statusCode).toBe(204);
+      const seriesToAllDayBody = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(seriesToAllDayBody.start).toEqual({ date: '2026-11-24', dateTime: null, timeZone: null });
+      expect(seriesToAllDayBody.end).toEqual({ date: '2026-11-25', dateTime: null, timeZone: null });
+      expect(seriesToAllDayBody.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231', 'EXDATE;VALUE=DATE:20261201']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('subtracts one day from UNTIL when switching a split timed series to all-day and preserves end-of-local-day UNTIL east and west of UTC', async () => {
+    const splitEast = {
+      id: 'split-east', etag: '"se1"', summary: 'Weekly Sync',
+      // Series split at 2026-03-02 09:00 Europe/Copenhagen (+01:00) -> untilBefore = 20260302T075959Z (08:59:59 local).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260302T075959Z'],
+      start: { dateTime: '2026-02-09T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-02-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const endOfDayEast = {
+      id: 'eod-east', etag: '"ee1"', summary: 'East EOD',
+      // 2026-03-01 23:59:59 Europe/Copenhagen (+01:00) = 20260301T225959Z.
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260301T225959Z'],
+      start: { dateTime: '2026-02-09T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-02-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const splitWest = {
+      id: 'split-west', etag: '"sw1"', summary: 'West Split',
+      // Series split at 2026-03-02 09:00 America/New_York (-05:00) -> untilBefore = 20260302T135959Z (08:59:59 local).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260302T135959Z'],
+      start: { dateTime: '2026-02-09T09:00:00-05:00', timeZone: 'America/New_York' },
+      end: { dateTime: '2026-02-09T10:00:00-05:00', timeZone: 'America/New_York' },
+    };
+    const endOfDayWest = {
+      id: 'eod-west', etag: '"ew1"', summary: 'West EOD',
+      // 2026-03-01 23:59:59 America/New_York (-05:00) = 20260302T045959Z (next UTC day, still March 1 local).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260302T045959Z'],
+      start: { dateTime: '2026-02-09T09:00:00-05:00', timeZone: 'America/New_York' },
+      end: { dateTime: '2026-02-09T10:00:00-05:00', timeZone: 'America/New_York' },
+    };
+    const google = scriptedGoogle({ events: [splitEast, endOfDayEast, splitWest, endOfDayWest] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      for (const [id, etag, summary] of [
+        ['split-east', '"se1"', 'Weekly Sync'],
+        ['eod-east', '"ee1"', 'East EOD'],
+        ['split-west', '"sw1"', 'West Split'],
+        ['eod-west', '"ew1"', 'West EOD'],
+      ] as const) {
+        const res = await app.inject({
+          method: 'PATCH', url: `/calendar/events/${id}`, headers: { ...owner, 'if-match': etag },
+          payload: { subject: summary, start: '2026-02-09', end: '2026-02-10', allDay: true },
+        });
+        expect(res.statusCode).toBe(204);
+        const body = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+        expect(body.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20260301']);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('switches a following series split cleanly between all-day and timed in both directions', async () => {
+    const timedMaster = {
+      id: 'tm', iCalUID: 'tm@x', etag: '"tm1"', summary: 'Check-in',
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261231T225959Z'],
+      start: { dateTime: '2026-11-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-09T11:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const timedOcc = {
+      id: 'tm_20261123', etag: '"to1"', summary: 'Check-in', recurringEventId: 'tm',
+      start: { dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-23T11:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      originalStartTime: { dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const allDayMaster = {
+      id: 'am', iCalUID: 'am@x', etag: '"am1"', summary: 'Focus Day',
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261231'],
+      start: { date: '2026-11-09' }, end: { date: '2026-11-10' },
+    };
+    const allDayOcc = {
+      id: 'am_20261123', etag: '"ao1"', summary: 'Focus Day', recurringEventId: 'am',
+      start: { date: '2026-11-23' }, end: { date: '2026-11-24' },
+      originalStartTime: { date: '2026-11-23' },
+    };
+    const calls: Call[] = [];
+    const client: GoogleApiClient = {
+      async request(_api, path, { method = 'GET', ifMatch, body }) {
+        const [pathname, query = ''] = path.split('?');
+        calls.push({ method, path: pathname!, ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) });
+        if (method === 'GET' && query.includes('iCalUID=tm%40x')) {
+          return { items: [{ id: 'tm_20261130', status: 'cancelled', recurringEventId: 'tm', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' } }] };
+        }
+        if (method === 'GET' && query.includes('iCalUID=am%40x')) {
+          return { items: [{ id: 'am_20261130', status: 'cancelled', recurringEventId: 'am', originalStartTime: { date: '2026-11-30' } }] };
+        }
+        if (pathname?.endsWith('/tm')) return timedMaster;
+        if (pathname?.endsWith('/tm_20261123')) return timedOcc;
+        if (pathname?.endsWith('/am')) return allDayMaster;
+        if (pathname?.endsWith('/am_20261123')) return allDayOcc;
+        return { id: 'written' };
+      },
+    };
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      // Timed -> all-day (scope: following)
+      const timedToAllDay = await app.inject({
+        method: 'PATCH', url: '/calendar/events/tm_20261123', headers: { ...owner, 'if-match': '"to1"' },
+        payload: { subject: 'Check-in', start: '2026-11-23', end: '2026-11-24', allDay: true, scope: 'following' },
+      });
+      expect(timedToAllDay.statusCode).toBe(200);
+      const postedAllDay = calls.filter((c) => c.method === 'POST').at(-1)!.body as Json;
+      expect(postedAllDay.start).toEqual({ date: '2026-11-23' });
+      expect(postedAllDay.end).toEqual({ date: '2026-11-24' });
+      expect(postedAllDay.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231', 'EXDATE;VALUE=DATE:20261130']);
+
+      // All-day -> timed (scope: following)
+      const allDayToTimed = await app.inject({
+        method: 'PATCH', url: '/calendar/events/am_20261123', headers: { ...owner, 'if-match': '"ao1"' },
+        payload: { subject: 'Focus Day', start: '2026-11-23T09:00:00+01:00', end: '2026-11-23T10:00:00+01:00', allDay: false, scope: 'following' },
+      });
+      expect(allDayToTimed.statusCode).toBe(200);
+      const postedTimed = calls.filter((c) => c.method === 'POST').at(-1)!.body as Json;
+      expect(postedTimed.start).toEqual({ dateTime: '2026-11-23T09:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(postedTimed.end).toEqual({ dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(postedTimed.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20261231T225959Z', 'EXDATE;TZID=Europe/Copenhagen:20261130T090000']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('sends no null start/end fields on ordinary timed and all-day edits when the kind does not change', async () => {
+    const timedEvent = {
+      id: 'ord-timed', etag: '"ot1"', summary: 'Review',
+      start: { dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const allDayEvent = {
+      id: 'ord-allday', etag: '"oa1"', summary: 'Offsite',
+      start: { date: '2026-11-24', timeZone: 'Europe/Copenhagen' },
+      end: { date: '2026-11-25', timeZone: 'Europe/Copenhagen' },
+    };
+    const google = scriptedGoogle({ events: [timedEvent, allDayEvent] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      expect((await app.inject({
+        method: 'PATCH', url: '/calendar/events/ord-timed', headers: { ...owner, 'if-match': '"ot1"' },
+        payload: { subject: 'Review', start: '2026-11-24T10:00:00+01:00', end: '2026-11-24T11:00:00+01:00', allDay: false },
+      })).statusCode).toBe(204);
+      const routeTimed = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(routeTimed.start).toEqual({ dateTime: '2026-11-24T10:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+      expect(routeTimed.end).toEqual({ dateTime: '2026-11-24T11:00:00+01:00', timeZone: 'Europe/Copenhagen' });
+
+      expect((await app.inject({
+        method: 'PATCH', url: '/calendar/events/ord-allday', headers: { ...owner, 'if-match': '"oa1"' },
+        payload: { subject: 'Offsite', start: '2026-11-25', end: '2026-11-26', allDay: true },
+      })).statusCode).toBe(204);
+      const routeAllDay = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+      expect(routeAllDay.start).toEqual({ date: '2026-11-25' });
+      expect(routeAllDay.end).toEqual({ date: '2026-11-26' });
+    } finally {
+      await app.close();
+    }
+
+    const { call, calls } = tools({ events: [timedEvent, allDayEvent] });
+    expect(await call('calendar_update_event', {
+      eventId: 'ord-timed', startDateTime: '2026-11-24T11:00:00+01:00', endDateTime: '2026-11-24T12:00:00+01:00',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const toolTimed = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(toolTimed.start).toEqual({ dateTime: '2026-11-24T10:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+    expect(toolTimed.end).toEqual({ dateTime: '2026-11-24T11:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+
+    expect(await call('calendar_move_event', {
+      eventId: 'ord-allday', startDate: '2026-11-26', endDate: '2026-11-27',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const toolAllDay = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(toolAllDay.start).toEqual({ date: '2026-11-26' });
+    expect(toolAllDay.end).toEqual({ date: '2026-11-27' });
+  });
+
+  it('switches events between all-day and timed via calendar_update_event and calendar_move_event', async () => {
+    const allDayEvent = {
+      id: 'chat-allday', etag: '"ca1"', summary: 'Conference',
+      start: { date: '2026-11-24' }, end: { date: '2026-11-25' },
+    };
+    const timedEvent = {
+      id: 'chat-timed', etag: '"ct1"', summary: 'Workshop',
+      start: { dateTime: '2026-11-24T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-24T11:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const { call, calls } = tools({ events: [allDayEvent, timedEvent] });
+
+    // calendar_update_event: all-day -> timed
+    const updTimed = await call('calendar_update_event', {
+      eventId: 'chat-allday',
+      startDateTime: '2026-11-24T13:00:00+01:00',
+      endDateTime: '2026-11-24T14:30:00+01:00',
+    });
+    expect(updTimed).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const updTimedPatch = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(updTimedPatch.start).toEqual({ date: null, dateTime: '2026-11-24T12:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+    expect(updTimedPatch.end).toEqual({ date: null, dateTime: '2026-11-24T13:30:00.000Z', timeZone: 'Europe/Copenhagen' });
+
+    // calendar_update_event: timed -> all-day (exclusive end date)
+    const updAllDay = await call('calendar_update_event', {
+      eventId: 'chat-timed',
+      startDate: '2026-11-24',
+      endDate: '2026-11-26',
+    });
+    expect(updAllDay).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const updAllDayPatch = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(updAllDayPatch.start).toEqual({ date: '2026-11-24', dateTime: null, timeZone: null });
+    expect(updAllDayPatch.end).toEqual({ date: '2026-11-26', dateTime: null, timeZone: null });
+
+    // calendar_move_event: all-day -> timed and timed -> all-day
+    const moveTimed = await call('calendar_move_event', {
+      eventId: 'chat-timed',
+      startDateTime: '2026-11-25T10:00:00+01:00',
+      endDateTime: '2026-11-25T11:00:00+01:00',
+    });
+    expect(moveTimed).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const moveTimedPatch = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(moveTimedPatch.start).toEqual({ date: null, dateTime: '2026-11-25T09:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+    expect(moveTimedPatch.end).toEqual({ date: null, dateTime: '2026-11-25T10:00:00.000Z', timeZone: 'Europe/Copenhagen' });
+
+    const moveAllDay = await call('calendar_move_event', {
+      eventId: 'chat-allday',
+      startDate: '2026-11-27',
+      endDate: '2026-11-28',
+    });
+    expect(moveAllDay).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const moveAllDayPatch = calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+    expect(moveAllDayPatch.start).toEqual({ date: '2026-11-27', dateTime: null, timeZone: null });
+    expect(moveAllDayPatch.end).toEqual({ date: '2026-11-28', dateTime: null, timeZone: null });
   });
 });
 

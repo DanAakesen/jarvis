@@ -371,6 +371,8 @@ export const memorySettingsSchema: Readonly<{
 export interface CalendarSettings {
   workMirrorEmail: string;
   workMirrorPrivate: boolean;
+  /** Jarvis sends the alert before a calendar event itself (#2413). Off by default, so the phone's calendar app does not alert twice. */
+  eventAlerts: boolean;
 }
 export const calendarSettingsSchema: Readonly<{
   type: 'object';

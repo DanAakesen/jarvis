@@ -163,7 +163,7 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
     captureHealthAndFinance: false,
   },
-  calendar: { workMirrorEmail: '', workMirrorPrivate: true },
+  calendar: { workMirrorEmail: '', workMirrorPrivate: true, eventAlerts: false },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
   copilot: { model: defaultRoleModels.copilot },
@@ -250,6 +250,7 @@ const settingKeys = {
   calendar: {
     workMirrorEmail: WORK_MIRROR_EMAIL_KEY,
     workMirrorPrivate: WORK_MIRROR_PRIVATE_KEY,
+    eventAlerts: 'calendar.event_alerts',
   },
   location: {
     city: 'location.home_city',
@@ -376,7 +377,7 @@ function validSetting(
   }
   if (area === 'calendar') {
     if (key === 'workMirrorEmail') return validWorkMirrorEmail(value);
-    if (key === 'workMirrorPrivate') return typeof value === 'boolean';
+    if (key === 'workMirrorPrivate' || key === 'eventAlerts') return typeof value === 'boolean';
   }
   if (area === 'location') {
     if (key === 'city') {
@@ -1295,6 +1296,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       } | undefined)?.settings?.presentation;
       if (presentation && typeof presentation === 'object' && !Array.isArray(presentation) &&
           presentation.showWork !== undefined && typeof presentation.showWork !== 'boolean') {
+        return reply.code(400).send({ error: 'Invalid setting value' });
+      }
+      const calendar = (request.body as {
+        settings?: { calendar?: Record<string, unknown> };
+      } | undefined)?.settings?.calendar;
+      // AJV would otherwise coerce a string such as "false" to a boolean.
+      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) &&
+          calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const budget = (request.body as {

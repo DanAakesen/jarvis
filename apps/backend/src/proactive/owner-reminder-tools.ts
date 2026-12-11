@@ -400,21 +400,22 @@ export function createOwnerReminderTool(options: {
           }),
           ...(input.untilTaskDone === undefined ? {} : { untilTaskDone: input.untilTaskDone }),
         };
+      let updated: boolean;
       try {
-        const updated = await options.store.updateScheduled(schedule.id, update);
-        if (!updated) throw new ToolRefusal('That reminder is no longer scheduled.');
-        options.onScheduled?.(intent.fireAt);
-        const saved = await options.store.get(schedule.id);
-        return {
-          operation: input.operation,
-          updated: true,
-          reminder: saved ? scheduleResult(saved, now) : scheduleResult({ ...schedule, ...update }, now),
-          confirmation: `Reminder moved to ${dayKey(intent.fireAt)} at ${localTimeLabel(intent.fireAt)} Copenhagen time. The task deadline is unchanged.`,
-        };
+        updated = await options.store.updateScheduled(schedule.id, update);
       } catch (error) {
         if (error instanceof ToolRefusal) throw error;
         throw new ToolFailure('The reminder could not be updated. Nothing was confirmed.');
       }
+      if (!updated) throw new ToolRefusal('That reminder is no longer scheduled.');
+      options.onScheduled?.(intent.fireAt);
+      const saved = await options.store.get(schedule.id).catch(() => null);
+      return {
+        operation: input.operation,
+        updated: true,
+        reminder: saved ? scheduleResult(saved, now) : scheduleResult({ ...schedule, ...update }, now),
+        confirmation: `Reminder moved to ${dayKey(intent.fireAt)} at ${localTimeLabel(intent.fireAt)} Copenhagen time. The task deadline is unchanged.`,
+      };
     },
   };
 }

@@ -552,7 +552,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             const occurrenceId = id.toLowerCase();
             const result = await query<{ stored: number }>(new sql.Request(transaction)
               .input('source', sql.NVarChar(128), 'task-reminder:' + occurrenceId)
-              .input('text', sql.NVarChar(sql.MAX), 'Reminder: ' + input.title)
+              .input('text', sql.NVarChar(sql.MAX), input.reminderChatText ?? 'Reminder: ' + input.title)
               .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ reminderItemId: occurrenceId })),
             `IF NOT EXISTS (SELECT 1 FROM dbo.messages WHERE source_item_id = @source AND role = N'jarvis')
               BEGIN

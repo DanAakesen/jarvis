@@ -487,7 +487,8 @@ function actionUnverified(turn: ResponseTurn): boolean {
 /** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
   if (!turn) return error;
-  const uncertain = actionUnverified(turn);
+  const hasSuccessfulReceipt = turn.grant.receipts.some(receipt => !receipt.failed);
+  const uncertain = actionUnverified(turn) || (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const actions = turn.grant.receipts.filter(receipt => receipt.action);
   // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
   const receipts = actions.length > 0 ? actions : turn.grant.receipts.slice(-1);
@@ -1278,8 +1279,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
     const deadlineFailure = () => {
+      const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
-        (turn.grant.receipts.length === 0 && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
+        (!hasSuccessfulReceipt && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
       return timeoutFailure ??= withRecordedOutcome(new PiGatewayError('pi_timeout', actionPossible ? 'took_too_long' : 'took_too_long_clean', {
         cause: deadline.reason, detail: 'turn_deadline',
       }), turn);

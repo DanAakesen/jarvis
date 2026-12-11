@@ -1527,7 +1527,7 @@ export const factoryTools: readonly JarvisTool[] = [
     },
     execute: async (input, request) => {
       const { taskId, message } = input as { taskId: string; message: string };
-      return controlTask(taskId, 'steer', request, message);
+      return { ...(await controlTask(taskId, 'steer', request, message)), status: 'queued' as const };
     },
   },
   ...(['pause', 'resume', 'cancel'] as const).map((action) => ({

@@ -296,6 +296,7 @@ export const calendarSettingsSchema = Object.freeze({
   properties: Object.freeze({
     workMirrorEmail: Object.freeze({ type: 'string', maxLength: 254 }),
     workMirrorPrivate: Object.freeze({ type: 'boolean' }),
+    eventAlerts: Object.freeze({ type: 'boolean' }),
   }),
 });
 export const homeLocationSettingsSchema = Object.freeze({
