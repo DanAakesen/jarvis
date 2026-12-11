@@ -19,6 +19,9 @@ struct ContentView: View {
     @State private var replyOpenRevision = 0
     @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
     @State private var shell = JarvisShellModel()
+    /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
+    /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
+    @State private var windowInsets: EdgeInsets?
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private let chatClient: JarvisClient?
     private let startupError: String?
@@ -172,16 +175,12 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            JarvisShellObservers(
-                navigation: navigation, voiceModel: voiceModel,
-                workspaceRuntime: workspaceRuntime, keyboard: keyboard
-            ) {
-                sidebarShell(
-                    size: geometry.size,
-                    safeAreaInsets: Self.resolvedSafeAreaInsets(fallback: geometry.safeAreaInsets)
-                )
-            }
+            sidebarShell(
+                size: geometry.size,
+                safeAreaInsets: Self.resolvedSafeAreaInsets(geometry.safeAreaInsets, window: windowInsets)
+            )
         }
+        .background { JarvisWindowInsetsReader { windowInsets = $0 } }
         .ignoresSafeArea(.container)
         .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .preferredColorScheme(themeColorScheme)
@@ -604,23 +603,15 @@ struct ContentView: View {
         }
     }
 
-    static var keyWindow: UIWindow? {
-        UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-    }
-
-    static func resolvedSafeAreaInsets(fallback: EdgeInsets) -> EdgeInsets {
-        guard let window = keyWindow else {
-            return fallback
-        }
-        let insets = window.safeAreaInsets
+    /// The shell ignores the container safe area, so its own geometry reports none; the window's insets come from
+    /// `JarvisWindowInsetsReader` once UIKit has laid it out.
+    static func resolvedSafeAreaInsets(_ geometry: EdgeInsets, window: EdgeInsets?) -> EdgeInsets {
+        guard let window else { return geometry }
         return EdgeInsets(
-            top: max(fallback.top, insets.top),
-            leading: max(fallback.leading, insets.left),
-            bottom: max(fallback.bottom, insets.bottom),
-            trailing: max(fallback.trailing, insets.right)
+            top: max(geometry.top, window.top),
+            leading: max(geometry.leading, window.leading),
+            bottom: max(geometry.bottom, window.bottom),
+            trailing: max(geometry.trailing, window.trailing)
         )
     }
 
@@ -911,21 +902,59 @@ private struct JarvisPlaceholderView: View {
     }
 }
 
-/// Re-evaluates the shell whenever a model it reads changes. The shell is built inside ContentView's GeometryReader
-/// closure, which captures the same model objects on every pass, so SwiftUI can skip it when a model publishes: the
-/// bottom navigation then kept a stale active icon and More never opened. Observing here subscribes the shell itself.
-private struct JarvisShellObservers<Content: View>: View {
-    @ObservedObject var navigation: JarvisNavigationModel
-    @ObservedObject var voiceModel: VoiceScreenModel
-    @ObservedObject var workspaceRuntime: WorkspaceRuntime
-    @ObservedObject var keyboard: JarvisKeyboardObserver
-    @ViewBuilder let content: () -> Content
+/// Reports the window's safe area from UIKit after layout, outside any SwiftUI view update. Reading
+/// `UIWindow.safeAreaInsets` while a body is evaluated can lay the window out on the spot, which re-enters SwiftUI's
+/// update: AttributeGraph then breaks the cycle and the shell stops re-evaluating, so the bottom navigation kept its
+/// first active icon and More never opened (#2395).
+private struct JarvisWindowInsetsReader: UIViewRepresentable {
+    let onChange: (EdgeInsets) -> Void
 
-    var body: some View { content() }
+    func makeUIView(context: Context) -> InsetsView {
+        let view = InsetsView()
+        view.isUserInteractionEnabled = false
+        view.onChange = onChange
+        return view
+    }
+
+    func updateUIView(_ view: InsetsView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class InsetsView: UIView {
+        var onChange: ((EdgeInsets) -> Void)?
+        private var reported: UIEdgeInsets?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            report()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            report()
+        }
+
+        /// Rotation and window resizes lay the view out again; `report` drops a value it has already sent.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            report()
+        }
+
+        /// Read and delivered on the next turn of the main queue, so neither the read nor the state change lands
+        /// inside a layout pass or a view update.
+        private func report() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let insets = self.window?.safeAreaInsets, insets != self.reported else { return }
+                self.reported = insets
+                self.onChange?(EdgeInsets(top: insets.top, leading: insets.left,
+                                          bottom: insets.bottom, trailing: insets.right))
+            }
+        }
+    }
 }
 
-/// Renders the root screen for the root-owned destination. It observes the model directly: reads made inside
-/// ContentView's GeometryReader closure are not a reliable subscription, so the screen could stay on Chat.
+/// Renders the root screen for the root-owned destination, observing the model directly, and gives Today, Chat and
+/// Voice their continuity transition.
 private struct JarvisDestinationHost<Content: View>: View {
     @ObservedObject var navigation: JarvisNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

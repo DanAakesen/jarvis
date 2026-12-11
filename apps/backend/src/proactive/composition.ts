@@ -48,6 +48,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   googleApiClient?: GoogleApiClient;
   vaultClient?: GitHubVaultClient;
   settingsStore?: SettingsStore;
+  timeZone?: string;
   xSource?: import('./types.js').ProactiveSource;
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
   /** The stream's own count of today's posts against the cap, once it has counted. */
@@ -135,6 +136,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     enabled: options.eventsEnabled === true,
     settingsStore: options.settingsStore,
     googleApiClient: options.googleApiClient,
+    ...(options.timeZone ? { timeZone: options.timeZone } : {}),
     brain: brain && ((queue) => brain(queue, afterScheduledWake)),
     ownerObjectId: options.ownerObjectId,
     pool: options.pool,

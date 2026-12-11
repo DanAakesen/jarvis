@@ -97,6 +97,8 @@ export interface ProactiveSettings {
 
 export interface SourceContext {
   admittedWake?: boolean;
+  /** A scheduled look: where its list of the mail that arrived since the previous look starts (#2412). */
+  mailSince?: Date;
   calendarFacts?: readonly SourceFact[];
   now: Date;
   signal: AbortSignal;

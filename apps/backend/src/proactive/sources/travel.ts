@@ -1,4 +1,6 @@
+import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
+import { readWorkMirrorSettingsSafe } from '../../google/calendar-mirror.js';
 import type { ProactiveSource, SourceContext, SourceResult } from '../types.js';
 import { readCalendarEvents } from './calendar-reader.js';
 import { CALENDAR_WINDOW_HOURS } from './calendar.js';
@@ -21,7 +23,7 @@ function isTrip(title: string, location: string): boolean {
   return TRAVEL_ROUTE_PATTERN.test(text) || keywordPatterns.some((pattern) => pattern.test(text));
 }
 
-export function createTravelSource(google?: GoogleApiClient): ProactiveSource {
+export function createTravelSource(google?: GoogleApiClient, settingsStore?: SettingsStore): ProactiveSource {
   return {
     id: 'travel',
     label: 'Travel',
@@ -30,11 +32,13 @@ export function createTravelSource(google?: GoogleApiClient): ProactiveSource {
       if (!google) return { source: 'travel', state: 'unavailable', reason: 'not_connected', facts: [], observedAt };
       const signal = sourceSignal(context.signal);
       try {
+        const mirror = await readWorkMirrorSettingsSafe(settingsStore);
         const travelStart = context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000;
         const events = await readCalendarEvents(google, {
           from: new Date(travelStart),
           to: new Date(context.now.getTime() + TRAVEL_WINDOW_DAYS * 24 * 60 * 60_000),
           signal,
+          ...(mirror.guardEmails.length ? { mirrorEmail: mirror.guardEmails } : {}),
         });
         const selected = events.filter((event) =>
           event.startsAt.getTime() >= travelStart && isTrip(event.title, event.location));

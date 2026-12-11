@@ -168,6 +168,15 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
     if (tool === 'search_web' && (result as { status?: unknown } | null)?.status === 'unavailable') {
       return 'Web search is unavailable right now. Nothing was looked up.';
     }
+    // A Drive answer other than `ok` or `saved` (needs_consent, choose_attachment, too_large, daily cap, no_text…) did not do the work.
+    if (tool.startsWith('drive_')) {
+      const drive = result as { status?: unknown; message?: unknown } | null;
+      if (drive?.status !== 'ok' && drive?.status !== 'saved') {
+        const message = typeof drive?.message === 'string' && drive.message.length > 0 && drive.message.length <= 300 &&
+          !/[\p{Cc}]/u.test(drive.message) ? drive.message : undefined;
+        return `Not done. ${message ?? (tool === 'drive_save_attachment' ? 'Nothing was saved to Google Drive.' : 'Nothing was read from Google Drive.')}`;
+      }
+    }
     if (tool === 'browser_do' || tool === 'browser_do_shared') {
       const browserResult = result as { status?: unknown; browser?: unknown; acted?: unknown } | null;
       const browser = browserResult?.browser;

@@ -57,3 +57,18 @@ it('finishes a short page with the same query and authorization, and caps proces
   await source.read(context());
   expect(calls[0]?.auth).toBe('Bearer second');
 });
+
+it('excludes the owner work mirror address from attendeeCount while keeping real guests counted', async () => {
+  const mirrorEmail = 'work@example.com';
+  const seed = googleSeed();
+  seed.events = [
+    { ...event('solo', 'Dentist', 1, 2), attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }] },
+    { ...event('with-guest', 'Lunch', 3, 4), attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }, { email: 'colleague@example.com', responseStatus: 'accepted' }] },
+  ];
+  const google = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE, owner: OWNER });
+  const settingsStore = { read: async () => ({ 'calendar.work_mirror_email': JSON.stringify(mirrorEmail) }), write: async () => {} };
+  const result = await createCalendarSource(google.client, settingsStore).read(context());
+  expect(result.facts.map((fact) => fact.ref)).toEqual(['calendar-event:solo', 'calendar-event:with-guest']);
+  expect(result.facts[0]?.text).not.toContain('attendees');
+  expect(result.facts[1]?.text).toContain('1 attendees');
+});

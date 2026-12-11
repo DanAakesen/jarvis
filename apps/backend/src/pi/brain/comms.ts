@@ -3,7 +3,7 @@ import type { ConversationStore } from '../../core/conversation-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
 import { shouldRedact } from '../../vault/index.js';
-import type { PiBrainRun } from '../turns.js';
+import type { MessageNeed, PiBrainRun } from '../turns.js';
 import type { PiActionCertainty } from '../../database/pi-action-receipts.js';
 import { boundedConfirmation } from '../action-outcome.js';
 import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
@@ -96,6 +96,8 @@ export interface BrainCommsSend {
   readonly actionReceipt?: boolean;
   /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
   readonly delivery?: { readonly push: boolean };
+  /** What the message asks of Dan, recorded on the run so a wake's messages can be counted by it (#2412). */
+  readonly needs?: MessageNeed;
 }
 
 /**
@@ -204,7 +206,8 @@ export function createBrainComms(options: BrainCommsOptions) {
       const eventRefs = [...new Set(evidence.flatMap(entry =>
         entry.origin === 'event' && entry.ref ? [entry.ref] : []))];
       run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id,
-        ...(eventRefs.length ? { eventRefs } : {}), ...(input.actionIds?.length ? { actionIds: [...input.actionIds] } : {}) });
+        ...(eventRefs.length ? { eventRefs } : {}), ...(input.actionIds?.length ? { actionIds: [...input.actionIds] } : {}),
+        ...(input.needs ? { needs: input.needs } : {}) });
       options.announce();
       if (pushAllowed) {
         options.push({ sessionId: session.id, messageId: message.id, text });

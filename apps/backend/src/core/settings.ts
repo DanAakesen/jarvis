@@ -6,13 +6,14 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import {
   appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
-  appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceSurfaceKeys as mobileSurfaceKeys, calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, CalendarSettings, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
+import { recordWorkMirrorEmailChange, validWorkMirrorEmail, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../google/calendar-mirror.js';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
 } from './model-catalog.js';
@@ -33,10 +34,6 @@ export interface Settings {
   aboutMe: { text: string; interview: boolean };
   presentation: {
     showWork: boolean;
-  };
-  calendar: {
-    /** Jarvis sends the alert before a calendar event itself (#2413). Off by default, so the phone's calendar app does not alert twice. */
-    eventAlerts: boolean;
   };
   homeBrief: {
     instruction: string;
@@ -61,6 +58,7 @@ export interface Settings {
   research: ResearchSettings;
   timeouts: TimeoutSettings;
   memory: MemorySettings;
+  calendar: CalendarSettings;
   location: HomeLocationSettings;
   codex: {
     model: string;
@@ -112,6 +110,8 @@ export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'openin
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  readInternal?(key: string): Promise<string | undefined>;
+  writeInternal?(key: string, value: string): Promise<void>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
@@ -136,7 +136,6 @@ export const defaultSettings: Settings = {
   identity: { description: '' },
   aboutMe: { text: '', interview: true },
   presentation: { showWork: true },
-  calendar: { eventAlerts: false },
   homeBrief: {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
     maxVisibleLines: 3,
@@ -164,6 +163,7 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
     captureHealthAndFinance: false,
   },
+  calendar: { workMirrorEmail: '', workMirrorPrivate: true, eventAlerts: false },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
   copilot: { model: defaultRoleModels.copilot },
@@ -214,7 +214,6 @@ const settingKeys = {
   identity: { description: 'identity.description' },
   aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
-  calendar: { eventAlerts: 'calendar.event_alerts' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
   appearance: Object.fromEntries(Object.keys(appearanceFieldRegistry).map(key =>
@@ -247,6 +246,11 @@ const settingKeys = {
     graphTextSimilarityThreshold: 'memory.graph_text_similarity_threshold',
     automaticCapture: 'memory.automatic_capture',
     captureHealthAndFinance: 'memory.capture_health_and_finance',
+  },
+  calendar: {
+    workMirrorEmail: WORK_MIRROR_EMAIL_KEY,
+    workMirrorPrivate: WORK_MIRROR_PRIVATE_KEY,
+    eventAlerts: 'calendar.event_alerts',
   },
   location: {
     city: 'location.home_city',
@@ -320,7 +324,6 @@ function validSetting(
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
   }
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
-  if (area === 'calendar') return key === 'eventAlerts' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
   if (area === 'appearance') return isAppearanceFieldValue(key, value);
   if (area === 'jarvis') {
@@ -371,6 +374,10 @@ function validSetting(
         value <= memorySettingsBounds.searchTopK.maximum;
     }
     if (key === 'automaticCapture' || key === 'captureHealthAndFinance') return typeof value === 'boolean';
+  }
+  if (area === 'calendar') {
+    if (key === 'workMirrorEmail') return validWorkMirrorEmail(value);
+    if (key === 'workMirrorPrivate' || key === 'eventAlerts') return typeof value === 'boolean';
   }
   if (area === 'location') {
     if (key === 'city') {
@@ -494,10 +501,6 @@ const settingsPatchSchema = {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { showWork: { type: 'boolean' } },
         },
-        calendar: {
-          type: 'object', minProperties: 1, additionalProperties: true,
-          properties: { eventAlerts: { type: 'boolean' } },
-        },
         decisions: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { provider: selectSchema(settingsOptions.decisionProviders) },
@@ -544,6 +547,7 @@ const settingsPatchSchema = {
           properties: timeoutSettingsSchema.properties,
         },
         memory: memorySettingsSchema,
+        calendar: calendarSettingsSchema,
         location: homeLocationSettingsSchema,
         codex: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1326,8 +1330,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
       throw error;
     }
+    const workMirrorChanged = patch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(app.settingsStore, current.calendar.workMirrorEmail, patch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
+    if (workMirrorChanged) await app.onCalendarWorkMirrorChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];
     return {
       settings: await readSettings(app.settingsStore, catalogue),

@@ -652,6 +652,24 @@ describe('07:00 morning delivery', () => {
 });
 
 describe('background delivery after durable actions', () => {
+  it('delivers through POST /tools/message_dan whatever needs holds, and records only a known value (#2412)', async () => {
+    const { tool, wake, pushes } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-needs-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.discovered.add('message_dan');
+    const args = { category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-needs-1'] };
+    // The door posts to the tool route, whose schema check runs before the tool: an odd needs must not refuse the message.
+    for (const [n, needs] of (['none', '', null, 'unsure'] as const).entries()) {
+      const result = await tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: { ...args, text: `Invented deploy note ${n}.`, needs } });
+      expect(result).toMatchObject({ outcome: 'ok', result: { sent: true } });
+    }
+    expect(pushes).toHaveLength(4);
+    expect(grant.brain!.sent.map(message => message.needs)).toEqual([undefined, undefined, undefined, 'unsure']);
+  }, 15_000);
+
   it('never clips the message to make room: when the changes do not fit, it stays whole and the changes are left for their own message', async () => {
     const { tool, wake, pushes, conversations } = setup();
     const grant = wake();

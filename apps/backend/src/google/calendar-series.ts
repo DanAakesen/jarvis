@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { hasNonMirrorGuests, withSendUpdates, type MirrorEmails } from './calendar-mirror.js';
 
 type Json = Record<string, unknown>;
 
@@ -68,6 +69,7 @@ export interface SeriesSplit {
 /** Reads the occurrence and its series and checks the occurrence still has the version the owner saw. */
 export async function readSplit(
   google: GoogleApiClient, calendarId: string, id: string, ifMatch: string, signal: AbortSignal,
+  mirrorEmails?: MirrorEmails,
 ): Promise<SeriesSplit> {
   const path = eventsPath(calendarId);
   const instance = await google.request('calendar', `${path}/${encodeURIComponent(id)}`, { signal });
@@ -78,8 +80,9 @@ export async function readSplit(
   const master = await google.request('calendar', `${path}/${encodeURIComponent(instance.recurringEventId)}`, { signal });
   const recurrence = Array.isArray(master.recurrence) ? master.recurrence.filter((line): line is string => typeof line === 'string') : [];
   if (!recurrence.length) throw new SeriesRefusal('Calendar has no repeat rule for this series. Refresh and try again.');
-  const guests = (event: Json) => Array.isArray(event.attendees) && event.attendees.some((guest) => record(guest)?.self !== true);
-  if (guests(master) || guests(instance)) throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
+  if (hasNonMirrorGuests(master, mirrorEmails) || hasNonMirrorGuests(instance, mirrorEmails)) {
+    throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
+  }
   const split = instantOf(original);
   const day = (typeof original!.date === 'string' ? original!.date : String(original!.dateTime).slice(0, 10)).replaceAll('-', '');
   // Google keeps a deleted or moved single occurrence as an exception event of the series, not as a date on the master.
@@ -115,8 +118,14 @@ export async function readSplit(
 }
 
 /** Closes the old series just before the occurrence, or deletes it when that occurrence was its first. */
-export async function endSeries(google: GoogleApiClient, calendarId: string, split: SeriesSplit, signal: AbortSignal): Promise<void> {
-  const path = `${eventsPath(calendarId)}/${encodeURIComponent(String(split.master.id))}`;
+export async function endSeries(
+  google: GoogleApiClient,
+  calendarId: string,
+  split: SeriesSplit,
+  signal: AbortSignal,
+  options?: { sendUpdates?: 'all' | 'none' },
+): Promise<void> {
+  const path = withSendUpdates(`${eventsPath(calendarId)}/${encodeURIComponent(String(split.master.id))}`, options?.sendUpdates);
   const ifMatch = typeof split.master.etag === 'string' ? split.master.etag : undefined;
   if (split.first) {
     await google.request('calendar', path, { method: 'DELETE', ...(ifMatch ? { ifMatch } : {}), signal });

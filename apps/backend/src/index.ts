@@ -174,8 +174,10 @@ import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
 import { createGoogleApiClient } from './google/api-client.js';
+import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
+import { createGoogleDriveModule } from './google/drive-tools.js';
 import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
 import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
@@ -450,8 +452,12 @@ try {
     ? withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning())
     : undefined;
   const googleModule = googleApiClient
-    ? createGoogleModule(googleApiClient, { timeZone: config.googleTimeZone! })
+    ? createGoogleModule(googleApiClient, {
+      timeZone: config.googleTimeZone!,
+      ...(settingsStore ? { settingsStore } : {}),
+    })
     : undefined;
+  const googleDriveModule = googleApiClient ? createGoogleDriveModule(googleApiClient, config.googleDrive) : undefined;
   const getGitHubAppPrivateKey = async () => {
     if (!githubAppKeyVault) throw new Error('GitHub App private key is unavailable');
     const secret = await githubAppKeyVault.getSecret('github-app-private-key');
@@ -1404,6 +1410,7 @@ try {
     webSearch: webSearchModule,
     htmlResearch: htmlResearchModule,
     google: googleModule,
+    googleDrive: googleDriveModule,
     githubWebhook: githubWebhookModule,
     pc: pcModule,
     phoneCall: undefined,
@@ -1472,6 +1479,15 @@ try {
     })
     : undefined;
   let activeEmbeddingReindex: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;
+  const workMirrorRunner = googleApiClient && settingsStore
+    ? createWorkCalendarMirrorRunner({
+      google: googleApiClient,
+      settingsStore,
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      log: logger,
+      onError: (error) => logger.warn(safeErrorFields(error), 'calendar.work_mirror_backfill_failed'),
+    })
+    : undefined;
   const foundryCapabilityStatus = async (
     configured: boolean,
     capability: 'chat' | 'realtime' | 'embeddings',
@@ -1774,6 +1790,11 @@ try {
         void pending.then(clearActive, clearActive);
       },
     } : {}),
+    ...(workMirrorRunner ? {
+      onCalendarWorkMirrorChanged: async () => {
+        workMirrorRunner.trigger();
+      },
+    } : {}),
     ...(credentialStatusStore ? { credentialStatusStore } : {}),
     ...(credentialStatusStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName ? {
       renewCodexCredential: () => runCodexRenewalOnce(
@@ -2069,7 +2090,7 @@ try {
   }
   // The brain's context readers and scorer, shared by the real brain and the PI rehearsal (#2249), so a rehearsed wake reads what a real one would.
   const brainContext: BrainContextReaders = {
-    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient),
+    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore),
     takeLiveSourceContext: liveXContext.take,
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
@@ -2127,6 +2148,7 @@ try {
     ...(googleApiClient ? { googleApiClient } : {}),
     ...(vaultClient ? { vaultClient } : {}),
     ...(settingsStore ? { settingsStore } : {}),
+    ...(config.googleTimeZone ? { timeZone: config.googleTimeZone } : {}),
     modelCatalogue,
     ...(credential ? {
       getCredentialToken: async (scope: string, signal?: AbortSignal) => {
@@ -2187,6 +2209,8 @@ try {
       ...(vaultClient ? { vaultClient } : {}),
       settingsStore,
     }),
+    // The brief names mail waiting for a reply only while the owner's Proactive Mail switch is on (#2412).
+    ...(proactiveStore ? { mailEnabled: async () => (await proactiveStore.settings.read()).sources.mail } : {}),
     ...(approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
       model: createFoundryJsonCompletion({
         endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE,
@@ -2218,6 +2242,9 @@ try {
     app.addHook('onReady', async () => { projectPolicyEvaluator.start(); });
   }
   if (dispatcher) app.addHook('onClose', async () => { await dispatcher.stop(); });
+  app.addHook('onClose', async () => {
+    await workMirrorRunner?.stop();
+  });
   if (database) registerDatabase(app, database);
   else logger.info('database.not_configured');
   app.addHook('onClose', () => systemStatusReader.flush());
@@ -2329,6 +2356,12 @@ try {
               msg: 'vault.index', outcome: 'error', added: 0, changed: 0, removed: 0,
             }, 'vault.index');
           });
+        }
+      }
+      if (googleApiClient && settingsStore && app.onCalendarWorkMirrorChanged) {
+        const check = await workMirrorNeedsBackfill(settingsStore).catch(() => ({ needed: false }));
+        if (check.needed) {
+          await app.onCalendarWorkMirrorChanged(app.backgroundJobs);
         }
       }
       void checksLoop?.start();

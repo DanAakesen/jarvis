@@ -195,6 +195,16 @@ export const memorySettingsSchema = Object.freeze({
     captureHealthAndFinance: Object.freeze({ type: 'boolean' }),
   }),
 });
+export const calendarSettingsSchema = Object.freeze({
+  type: 'object',
+  minProperties: 1,
+  additionalProperties: false,
+  properties: Object.freeze({
+    workMirrorEmail: Object.freeze({ type: 'string', maxLength: 254 }),
+    workMirrorPrivate: Object.freeze({ type: 'boolean' }),
+    eventAlerts: Object.freeze({ type: 'boolean' }),
+  }),
+});
 export const homeLocationSettingsSchema = Object.freeze({
   type: 'object',
   minProperties: 1,
