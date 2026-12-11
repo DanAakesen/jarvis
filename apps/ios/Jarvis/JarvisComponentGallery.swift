@@ -612,6 +612,22 @@ struct JarvisDesignGallery: View {
                 JarvisLegendItem(id: "protein", title: "Protein", value: "17%", color: design.palette.data3),
             ])
         }
+        JarvisPanel(title: "Week forms") {
+            JarvisStatusTag(tone: .warn, title: "Sample behind")
+            JarvisProgressTrack(fraction: 0.47, leadingLabel: "start", trailingLabel: "goal", middleLabel: "halfway",
+                                summary: "Sample track, about half way")
+            JarvisSessionStrip(days: ["M", "T", "W", "T", "F", "S", "S"].enumerated().map { index, label -> JarvisSessionStrip.Day in
+                JarvisSessionStrip.Day(
+                    id: "\(index)", label: label, isToday: index == 4,
+                    blocks: index % 2 == 0 ? [JarvisSessionStrip.Block(id: "b\(index)", title: "Gym", color: design.palette.accent)] : []
+                )
+            }, summary: "Sample week of sessions")
+            HStack(spacing: 12) {
+                JarvisRing(progress: 0.6, value: "820", caption: "left", diameter: 96, summary: "Sample ring")
+                JarvisDotWeek(values: [6.5, 7.1, nil, 7.8, 6.9, nil, nil], labels: ["M", "T", "W", "T", "F", "S", "S"],
+                              todayIndex: 4, target: 7.5, targetLabel: "target", summary: "Sample nights")
+            }
+        }
         JarvisPanel(title: "Sleep by hour") {
             JarvisHeatmap(rows: Self.sleepGrid, rowLabels: ["Mon", "Tue", "Wed", "Thu"],
                           columnLabels: ["22", "", "", "01", "", "", "04", "", "", "07", "", ""])

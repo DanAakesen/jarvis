@@ -1502,6 +1502,27 @@ struct JarvisInlineTag: View {
     }
 }
 
+/// A passive status pill (Health overview): a status dot and the words in ink, in a capsule outlined by the line
+/// colour. The words always say the status, so colour never carries it alone.
+struct JarvisStatusTag: View {
+    let tone: JarvisStatusDot.Tone
+    let title: String
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        HStack(spacing: 5) {
+            JarvisStatusDot(tone: tone)
+            Text(title).font(JarvisFont.font(size: 12.5, weight: .semibold, relativeTo: .caption)).foregroundStyle(palette.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .overlay { Capsule().strokeBorder(palette.line, lineWidth: 1) }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// In-place expanded operational detail card (`.jv-po-open` on Proactive & Status): subtle accent tint over surface,
 /// crisp 1 pt accent border, bold title + close button, and body content.
 struct JarvisOpsOpenCard<Content: View>: View {

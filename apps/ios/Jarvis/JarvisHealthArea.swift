@@ -303,8 +303,6 @@ struct JarvisHealthArea: View {
         JarvisHealthPeriod.make(periodPreset, now: now)
     }
 
-    // Body measurements are intermittent: Today must not hide a valid recent weight.
-    private var bodyPeriod: JarvisHealthPeriod { JarvisHealthPeriod.make(.thirtyDays, now: now) }
 
     private var currentDashboard: JarvisHealthDashboardData {
         guard dashboardPeriod == period, let dashboard else {
@@ -647,11 +645,11 @@ struct JarvisHealthArea: View {
         if let savedRead { savedWorkouts = savedRead }
     }
 
-    /// The first day any session of Health's 26 calendar weeks can have: 25 weeks before the current one starts, and
-    /// that is at most 181 days back, which one `days=182` read covers.
+    /// The first day any session of the Training tab's longest period (52 calendar weeks) can have: 51 weeks before
+    /// the current one starts, and that is at most 363 days back, which one `days=365` read covers.
     private var trainingWindowStart: Date {
         let calendar = JarvisHealthSyncWindow.calendar
-        return calendar.date(byAdding: .day, value: -181, to: calendar.startOfDay(for: now)) ?? now
+        return calendar.date(byAdding: .day, value: -363, to: calendar.startOfDay(for: now)) ?? now
     }
 
     /// The first day from which saved workouts (their muscle groups, edit and delete) are all here, or nil when the
@@ -920,11 +918,11 @@ struct JarvisHealthArea: View {
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
         async let sleep: Void = publishRead(
-            \.sleep, source: .sleep, queryPeriod: bodyPeriod, limit: 500,
+            \.sleep, source: .sleep, queryPeriod: historyPeriod, limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
         async let catalog: Void = publishRead(
-            \.metricCatalog, source: .metricCatalog, queryPeriod: bodyPeriod, limit: 500,
+            \.metricCatalog, source: .metricCatalog, queryPeriod: historyPeriod, limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
         async let sync: Void = publishRead(
@@ -993,7 +991,7 @@ struct JarvisHealthArea: View {
         }
         if source == .metricCatalog {
             await loadBodyMetrics(
-                catalog: result, period: bodyPeriod, capabilities: dashboard?.capabilities,
+                catalog: result, period: historyPeriod, capabilities: dashboard?.capabilities,
                 client: client, mode: mode, selectedPeriod: selectedPeriod, loadID: loadID
             )
         }
@@ -1111,10 +1109,11 @@ struct JarvisHealthArea: View {
         }
     }
 
-    /// The Training and Steps tabs look back half a year, so those reads reach that far whatever the dashboard period.
+    /// Every tab's period menu reaches back a year (365 days, today included; `/health/query` allows 366), so the
+    /// workouts, steps, sleep, nutrition and body reads cover that whatever the dashboard period.
     private var historyPeriod: JarvisHealthPeriod {
         let end = period.endDate
-        guard let start = JarvisHealthDays.adding(-181, to: end),
+        guard let start = JarvisHealthDays.adding(-364, to: end),
               let window = JarvisHealthPeriod(startDate: start, endDate: end) else { return period }
         return window
     }

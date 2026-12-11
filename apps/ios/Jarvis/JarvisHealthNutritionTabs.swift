@@ -9,6 +9,7 @@ struct JarvisHealthStepsTab: View {
     let snapshot: JarvisHealthSnapshot
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
+    let span: JarvisHealthSpan
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -21,7 +22,7 @@ struct JarvisHealthStepsTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.large) {
-            thisWeek
+            if span == .week { thisWeek } else { period }
             if let target = dailyTarget { earlierWeeks(target: target) }
             JarvisPanel(title: "When you walk") {
                 JarvisHealthUnavailable(
@@ -30,6 +31,56 @@ struct JarvisHealthStepsTab: View {
                 )
             }
         }
+    }
+
+    /// Month, 3 months or year: the average a day per bar (days, weeks or months), against the daily target.
+    private var period: some View {
+        let palette = design.palette
+        let window = snapshot.windowPeriod(span: span)
+        let inWindow = values.filter { $0.key >= window.startDate && $0.key <= window.endDate }
+        let buckets = snapshot.buckets(span: span)
+        let average = inWindow.isEmpty ? nil : inWindow.values.reduce(0, +) / Double(inWindow.count)
+        return JarvisPanel(title: "Steps", subtitle: span.title) {
+            if inWindow.isEmpty {
+                JarvisHealthReadStatus(read: read, emptyText: "No steps recorded in this period.", language: snapshot.language,
+                                       retry: actions.retry)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                    Text(format.number(average ?? 0)).jarvisType(.numLG).foregroundStyle(palette.ink)
+                    Text("a day on average").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
+                }
+                JarvisStackedBarChart(
+                    buckets: buckets.map { bucket in
+                        JarvisStackedBarBucket(
+                            id: bucket.id, label: format.bucket(bucket, grain: span.grain),
+                            segments: JarvisHealthBuckets.average(values, in: bucket).map {
+                                [JarvisStackedBarSegment(id: "steps", value: $0, color: palette.data1)]
+                            } ?? []
+                        )
+                    },
+                    height: JarvisHealthLayout.weekBarHeight,
+                    topAxisLabel: buckets.compactMap { JarvisHealthBuckets.average(values, in: $0) }.max().map { format.thousands($0) },
+                    goal: dailyTarget
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(format.number(average ?? 0)) steps a day on average over \(inWindow.count) recorded days")
+                JarvisLegend(items: [JarvisLegendItem(id: "average", title: "Average a day", value: nil, color: palette.data1)]
+                    + (dailyTarget.map { [JarvisLegendItem(id: "target", title: "Target \(format.number($0))", value: nil,
+                                                           color: palette.inkMuted)] } ?? []))
+                JarvisHealthFacts(facts: periodFacts(inWindow, dayCount: window.dayCount))
+            }
+        }
+    }
+
+    private func periodFacts(_ inWindow: [String: Double], dayCount: Int) -> [JarvisHealthFact] {
+        var facts = [
+            JarvisHealthFact(label: "Total", value: format.number(inWindow.values.reduce(0, +))),
+            JarvisHealthFact(label: "Days recorded", value: "\(inWindow.count)", unit: "of \(dayCount)"),
+        ]
+        if let target = dailyTarget {
+            facts.append(JarvisHealthFact(label: "At target", value: "\(inWindow.values.filter { $0 >= target }.count)", unit: "days"))
+        }
+        return facts
     }
 
     private var thisWeek: some View {
@@ -49,13 +100,16 @@ struct JarvisHealthStepsTab: View {
                     Text("\(format.number(catchUp.neededPerDay)) a day needed")
                         .jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                 }
-                JarvisWeekCatchUpChart(catchUp: catchUp, format: format)
+                JarvisWeekCatchUpChart(catchUp: catchUp, format: format, dailyTarget: target)
                 JarvisLegend(items: catchUp.isReached
-                    ? [JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1)]
+                    ? [
+                        JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1),
+                        JarvisLegendItem(id: "target", title: "Target \(format.number(target))", value: nil, color: palette.inkMuted),
+                    ]
                     : [
                         JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1),
                         JarvisLegendItem(id: "needed", title: "Needed", value: nil, color: palette.inkFaint),
-                        JarvisLegendItem(id: "target", title: "Target \(format.number(target))", value: nil, color: palette.ink),
+                        JarvisLegendItem(id: "target", title: "Target \(format.number(target))", value: nil, color: palette.inkMuted),
                     ])
             } else {
                 JarvisHealthNote(text: "No daily step target is set, so there is nothing to catch up on. Set one in Settings.")
@@ -74,7 +128,9 @@ struct JarvisHealthStepsTab: View {
 
     private func earlierWeeks(target: Double) -> some View {
         let palette = design.palette
-        let weeks = JarvisWeekTotal.earlierWeeks(values: values, today: snapshot.today, count: 10, weeklyTarget: target * 7)
+        // The finished weeks of the period; the week itself shows the four before it.
+        let weeks = JarvisWeekTotal.earlierWeeks(values: values, today: snapshot.today, count: max(4, span.weeks - 1),
+                                                 weeklyTarget: target * 7)
         let reached = weeks.filter(\.reached).count
         let scale = max(weeks.flatMap { $0.days.compactMap { $0 } }.max() ?? 0, target, 1)
         return JarvisPanel(title: "Earlier weeks, against \(format.number(target * 7))") {
@@ -112,6 +168,7 @@ struct JarvisHealthSleepTab: View {
     let snapshot: JarvisHealthSnapshot
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
+    let span: JarvisHealthSpan
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -143,12 +200,10 @@ struct JarvisHealthSleepTab: View {
                     JarvisHealthFact(label: "Woke", value: format.clock(last.end)),
                 ])
                 JarvisHypnogram(timeline: snapshot.night, format: format)
-                JarvisLegend(items: [
-                    JarvisLegendItem(id: "awake", title: "Awake", value: format.hours(stageHours("awake")), color: palette.data4),
-                    JarvisLegendItem(id: "rem", title: "REM", value: format.hours(stageHours("rem")), color: palette.data3),
-                    JarvisLegendItem(id: "core", title: "Core", value: format.hours(stageHours("core")), color: palette.data2),
-                    JarvisLegendItem(id: "deep", title: "Deep", value: format.hours(stageHours("deep")), color: palette.data1),
-                ])
+                JarvisLegend(items: JarvisSleepStage.allCases.map { stage in
+                    JarvisLegendItem(id: stage.rawValue, title: stage.title, value: format.hours(stageHours(stage.rawValue)),
+                                     color: stage.color(palette))
+                })
             } else if let latest, let total = latest.total {
                 JarvisHealthFacts(facts: [
                     JarvisHealthFact(label: "Asleep", value: format.hours(total)),
@@ -165,20 +220,20 @@ struct JarvisHealthSleepTab: View {
         }
     }
 
+    /// Every night of the period: one column a night for a week or a month, the average night per week or month
+    /// for 3 months and a year, stages stacked deep at the bottom.
     private var everyNight: some View {
         let palette = design.palette
         let target = snapshot.goals.sleepHours
-        let days = (0..<30).compactMap { JarvisHealthDays.adding(-29 + $0, to: snapshot.today) }
-        let columns = days.map { day -> JarvisStackedNightsChart.Night in
-            let night = nights[day]
-            return .init(day: day, deep: night?.deep ?? 0, core: night?.light ?? 0, rem: night?.rem ?? 0, awake: night?.awake ?? 0)
-        }
-        let totals = days.compactMap { nights[$0]?.total }
+        let window = snapshot.windowPeriod(span: span)
+        let inWindow = nights.filter { $0.key >= window.startDate && $0.key <= window.endDate }
+        let totals = inWindow.values.compactMap(\.total)
         let average = totals.isEmpty ? nil : totals.reduce(0, +) / Double(totals.count)
         let onTarget = totals.filter { $0 >= target }.count
-        return JarvisPanel(title: "Every night") {
+        return JarvisPanel(title: span.grain == .day ? "Every night" : "Average night", subtitle: span.title) {
             if totals.isEmpty {
-                JarvisHealthReadStatus(read: read, emptyText: "No nights recorded in the last 30 days.", language: snapshot.language, retry: actions.retry)
+                JarvisHealthReadStatus(read: read, emptyText: "No nights recorded in this period.", language: snapshot.language,
+                                       retry: actions.retry)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
                     if let average {
@@ -186,16 +241,50 @@ struct JarvisHealthSleepTab: View {
                     }
                     Text("\(onTarget) of \(totals.count) on target").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                 }
-                JarvisStackedNightsChart(nights: columns, target: target)
-                JarvisLegend(items: [
-                    JarvisLegendItem(id: "deep", title: "Deep", value: nil, color: palette.data1),
-                    JarvisLegendItem(id: "core", title: "Core", value: nil, color: palette.data2),
-                    JarvisLegendItem(id: "rem", title: "REM", value: nil, color: palette.data3),
-                    JarvisLegendItem(id: "awake", title: "Awake", value: nil, color: palette.data4),
-                    JarvisLegendItem(id: "target", title: "Target \(format.hours(target))", value: nil, color: palette.ink),
-                ])
+                if span.grain == .day {
+                    JarvisStackedNightsChart(nights: dayColumns(window), target: target)
+                } else {
+                    JarvisStackedBarChart(
+                        buckets: snapshot.buckets(span: span).map { averageColumn($0, palette: palette) },
+                        height: JarvisHealthLayout.nightsHeight,
+                        topAxisLabel: nil, goal: target
+                    )
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Average night per \(span.grain == .week ? "week" : "month") over \(span.title.lowercased())"
+                        + (average.map { ", \(format.hours($0)) overall" } ?? ""))
+                }
+                JarvisLegend(items: JarvisSleepStage.allCases.reversed().map { stage in
+                    JarvisLegendItem(id: stage.rawValue, title: stage.title, value: nil, color: stage.color(palette))
+                } + [JarvisLegendItem(id: "target", title: "Target \(format.hours(target))", value: nil, color: palette.inkMuted)])
             }
         }
+    }
+
+    private func dayColumns(_ window: JarvisHealthPeriod) -> [JarvisStackedNightsChart.Night] {
+        let count = window.dayCount
+        return (0..<count).compactMap { JarvisHealthDays.adding($0, to: window.startDate) }.map { day in
+            let night = nights[day]
+            return .init(day: day, deep: night?.deep ?? 0, core: night?.light ?? 0, rem: night?.rem ?? 0, awake: night?.awake ?? 0)
+        }
+    }
+
+    /// The bucket's average recorded night, stage by stage; empty when no night in it is recorded.
+    private func averageColumn(_ bucket: JarvisHealthBucket, palette: JarvisDesignPalette) -> JarvisStackedBarBucket {
+        let recorded = nights.filter { bucket.contains($0.key) && $0.value.total != nil }.map(\.value)
+        let label = format.bucket(bucket, grain: span.grain)
+        guard !recorded.isEmpty else { return JarvisStackedBarBucket(id: bucket.id, label: label, segments: []) }
+        func mean(_ value: (JarvisHealthSleepNight) -> Double?) -> Double {
+            recorded.map { value($0) ?? 0 }.reduce(0, +) / Double(recorded.count)
+        }
+        let deep = mean(\.deep), core = mean(\.light), rem = mean(\.rem), awake = mean(\.awake)
+        // A night without stages still counts by its total, drawn as core.
+        let unstaged = max(0, mean(\.total) - deep - core - rem)
+        return JarvisStackedBarBucket(id: bucket.id, label: label, segments: [
+            JarvisStackedBarSegment(id: "deep", value: deep, color: JarvisSleepStage.deep.color(palette)),
+            JarvisStackedBarSegment(id: "core", value: core + unstaged, color: JarvisSleepStage.core.color(palette)),
+            JarvisStackedBarSegment(id: "rem", value: rem, color: JarvisSleepStage.rem.color(palette)),
+            JarvisStackedBarSegment(id: "awake", value: awake, color: JarvisSleepStage.awake.color(palette)),
+        ])
     }
 }
 
@@ -205,6 +294,7 @@ struct JarvisHealthNutritionTab: View {
     let snapshot: JarvisHealthSnapshot
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
+    let span: JarvisHealthSpan
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @State private var showingCamera = false
@@ -358,20 +448,20 @@ struct JarvisHealthNutritionTab: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// The period's logged days, and what a logged day held on average. Days without a meal are not counted.
     private var loggedDays: some View {
         let palette = design.palette
-        let weeks = 26
-        let windowDays = weeks * 7
+        let windowDays = span.days ?? 365
         let logged = JarvisHealthSeries.loggedDays(snapshot.data.nutritionDays.items)
         let stats = JarvisLoggedDays(logged: logged, today: snapshot.today, windowDays: windowDays)
-        return JarvisPanel(title: "Logged days") {
+        return JarvisPanel(title: "Logged days", subtitle: span.title) {
             if snapshot.data.nutritionDays.items.isEmpty {
                 JarvisHealthReadStatus(
                     read: snapshot.data.nutritionDays, emptyText: "No meals logged yet.",
                     language: snapshot.language, retry: actions.retry
                 )
             } else {
-                JarvisLoggedSquares(logged: logged, today: snapshot.today, weeks: weeks)
+                JarvisLoggedSquares(logged: logged, today: snapshot.today, weeks: span.weeks)
                 JarvisLegend(items: [
                     JarvisLegendItem(id: "logged", title: "Logged", value: nil, color: palette.accent),
                     JarvisLegendItem(id: "none", title: "Not logged", value: nil, color: palette.track),
@@ -380,13 +470,27 @@ struct JarvisHealthNutritionTab: View {
                 if stats.currentStretch > 0 {
                     Text("Logging, day \(stats.currentStretch)").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                 }
-                JarvisHealthFacts(facts: [
-                    JarvisHealthFact(label: "Logged", value: "\(stats.loggedCount)", unit: "of \(stats.windowDays) days"),
-                    JarvisHealthFact(label: "Longest stretch", value: "\(stats.longestStretch)", unit: "days"),
-                    JarvisHealthFact(label: "Before this", value: "\(stats.previousStretch)", unit: "days"),
-                ])
+                JarvisHealthFacts(facts: loggedFacts(stats))
             }
         }
+    }
+
+    private func loggedFacts(_ stats: JarvisLoggedDays) -> [JarvisHealthFact] {
+        let window = snapshot.windowPeriod(span: span)
+        func average(_ nutrient: JarvisHealthNutrient) -> Double? {
+            let values = JarvisHealthNutritionDays.values(from: snapshot.data.nutritionDays.items, nutrient: nutrient)
+                .filter { $0.key >= window.startDate && $0.key <= window.endDate }.map(\.value)
+            return values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
+        }
+        var facts = [JarvisHealthFact(label: "Logged", value: "\(stats.loggedCount)", unit: "of \(stats.windowDays) days")]
+        if let kcal = average(.kcal) {
+            facts.append(JarvisHealthFact(label: "Per logged day", value: format.number(kcal), unit: "kcal"))
+        }
+        if let protein = average(.protein) {
+            facts.append(JarvisHealthFact(label: "Protein a day", value: format.number(protein), unit: "g"))
+        }
+        facts.append(JarvisHealthFact(label: "Longest stretch", value: "\(stats.longestStretch)", unit: "days"))
+        return facts
     }
 
     @MainActor private func openCamera() async {

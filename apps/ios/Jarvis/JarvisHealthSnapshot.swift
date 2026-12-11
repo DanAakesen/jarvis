@@ -241,6 +241,12 @@ extension JarvisHealthSnapshot {
         return JarvisHealthPeriod(startDate: start, endDate: today) ?? JarvisHealthPeriod.make(.thirtyDays, now: now)
     }
 
+    /// The bars of a tab's period chart, oldest first.
+    func buckets(span: JarvisHealthSpan) -> [JarvisHealthBucket] {
+        let window = windowPeriod(span: span)
+        return JarvisHealthBuckets.make(from: window.startDate, to: window.endDate, grain: span.grain)
+    }
+
     var syncKind: JarvisFreshnessState {
         if data.hasFailure && data.latestUpdatedAt == nil { return .failed }
         if scaleRefreshFailed { return .failed }

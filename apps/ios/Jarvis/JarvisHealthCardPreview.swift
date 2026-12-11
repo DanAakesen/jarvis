@@ -7,7 +7,7 @@ import SwiftUI
 /// real builds contain none of it. Launch arguments:
 /// - `--health-preview` opens it instead of the app.
 /// - `--health-tab=overview|training|steps|sleep|nutrition|body` (default `overview`).
-/// - `--health-span=day|week|month` for Body (default `month`).
+/// - `--health-span=week|month|threeMonths|year|all` (default `month`; All is offered on Body only).
 /// - `--health-state=loaded|empty|loading|offline|stale|sync` (default `loaded`); `sync` also opens the sync panel.
 struct JarvisHealthCardPreviewScreen: View {
     private let tab: JarvisHealthTab

@@ -99,39 +99,69 @@ struct JarvisHealthPage: View {
 
     // MARK: Tab bar
 
+    /// The period this tab shows: a choice the tab does not offer (All outside Body) falls back to its longest one.
+    private var tabSpan: JarvisHealthSpan { span.resolved(for: tab) }
+
     private var bar: some View {
-        JarvisFloatingBar(showsSearch: false) {
-            JarvisHealthTabBar(
-                title: copy.text(.title),
-                items: JarvisHealthTab.allCases.map {
-                    JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
-                },
-                selection: $tab
-            )
-            JarvisFloatingBarSeparator()
-            JarvisMenuButton(
-                title: "Period", systemImage: "calendar", identifier: "health.span", text: span.title,
-                isDisabled: tab != .body,
-                hint: tab == .body ? "" : "The period applies to Body.", value: span.title,
-                showsBackground: false
-            ) {
-                ForEach(JarvisHealthSpan.allCases) { option in
-                    Button {
-                        span = option
-                    } label: {
-                        if option == span {
-                            Label(option.title, systemImage: "checkmark")
-                        } else {
-                            Text(option.title)
+        let options = JarvisHealthSpan.options(for: tab)
+        return VStack(spacing: theme.spacing.small) {
+            if tab == .overview { logDock }
+            JarvisFloatingBar(showsSearch: false) {
+                JarvisHealthTabBar(
+                    title: copy.text(.title),
+                    items: JarvisHealthTab.allCases.map {
+                        JarvisTabItem(tag: $0, title: $0.title, identifier: "health.tab.\($0.rawValue)")
+                    },
+                    selection: $tab
+                )
+                // The Overview is always this week, so it has no period to choose.
+                if !options.isEmpty {
+                    JarvisFloatingBarSeparator()
+                    JarvisMenuButton(
+                        title: "Period", systemImage: "calendar", identifier: "health.span", text: tabSpan.title,
+                        hint: "The period of this tab's charts and totals.", value: tabSpan.title,
+                        showsBackground: false
+                    ) {
+                        ForEach(options) { option in
+                            Button {
+                                span = option
+                            } label: {
+                                if option == tabSpan {
+                                    Label(option.title, systemImage: "checkmark")
+                                } else {
+                                    Text(option.title)
+                                }
+                            }
+                            .accessibilityIdentifier("health.span.\(option.rawValue)")
                         }
                     }
-                    .accessibilityIdentifier("health.span.\(option.rawValue)")
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
-            .layoutPriority(1)
         }
         .padding(.vertical, theme.spacing.small)
+    }
+
+    /// The Overview's log buttons, floating above the tabs within thumb reach. They open the same sheets as Home.
+    private var logDock: some View {
+        JarvisFloatingBar(showsSearch: false) {
+            JarvisFloatingBarButton(
+                title: "Log meal", systemImage: "fork.knife", showsTitle: true, isDisabled: !snapshot.canLogMeal,
+                identifier: "health.overview.logMeal", action: actions.logMeal
+            )
+            .frame(maxWidth: .infinity)
+            JarvisFloatingBarButton(
+                title: "Log lift", systemImage: "dumbbell", showsTitle: true, isDisabled: !snapshot.canLog,
+                identifier: "health.overview.logLift", action: actions.logLift
+            )
+            .frame(maxWidth: .infinity)
+            JarvisFloatingBarButton(
+                title: "Log workout", systemImage: "figure.run", showsTitle: true, isDisabled: !snapshot.canLog,
+                identifier: "health.overview.logWorkout", action: actions.logWorkout
+            )
+            .frame(maxWidth: .infinity)
+        }
     }
 
     // MARK: Content
@@ -183,12 +213,14 @@ struct JarvisHealthPage: View {
 
     @ViewBuilder private var tabContent: some View {
         switch tab {
-        case .overview: JarvisHealthOverviewTab(snapshot: snapshot, actions: actions, format: format)
-        case .training: JarvisHealthTrainingTab(snapshot: snapshot, actions: actions, format: format, state: $training)
-        case .steps: JarvisHealthStepsTab(snapshot: snapshot, actions: actions, format: format)
-        case .sleep: JarvisHealthSleepTab(snapshot: snapshot, actions: actions, format: format)
-        case .nutrition: JarvisHealthNutritionTab(snapshot: snapshot, actions: actions, format: format)
-        case .body: JarvisHealthBodyTab(snapshot: snapshot, actions: actions, format: format, span: span)
+        case .overview:
+            JarvisHealthOverviewTab(snapshot: snapshot, actions: actions, format: format) { tab = $0 }
+        case .training:
+            JarvisHealthTrainingTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan, state: $training)
+        case .steps: JarvisHealthStepsTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
+        case .sleep: JarvisHealthSleepTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
+        case .nutrition: JarvisHealthNutritionTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
+        case .body: JarvisHealthBodyTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
         }
     }
 }
