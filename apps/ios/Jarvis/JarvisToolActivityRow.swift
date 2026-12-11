@@ -144,12 +144,12 @@ struct JarvisToolActivityRow: View {
             JarvisToolActivityLabel(title: title, status: status, statusText: statusText)
             if let isExpanded {
                 JarvisIcon(isExpanded ? .chevronDown : .chevronRight)
-                    .font(.caption2.weight(.semibold))
+                    .font(JarvisFont.font(.micro))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)
         }
-        .font(.caption)
+        .font(JarvisFont.font(.caption))
     }
 }

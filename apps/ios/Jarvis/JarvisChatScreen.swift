@@ -455,11 +455,15 @@ struct JarvisChatScreen: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
         let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
+        // A reply with its own Tool activity row carries its time at the end of that row (#2436).
+        let timeInTools = !singleResult && !row.replyTools.isEmpty && row.message.role == .jarvis
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
             if hasText && !textBesideMenu {
                 messageText(row)
             }
-            if !singleResult && !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
+            if !singleResult && !row.replyTools.isEmpty {
+                completedTools(row.replyTools, messageID: row.id, time: timeInTools ? row.message.at : nil)
+            }
             if !row.message.blocks.isEmpty {
                 JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     ForEach(row.message.blocks) { block in
@@ -513,11 +517,9 @@ struct JarvisChatScreen: View {
                 }
                 .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
             }
-            if row.message.role == .jarvis || selectedTimestampID == row.id {
-                JarvisChatMeta(text: timeString(row.message.at))
+            if !timeInTools && (row.message.role == .jarvis || selectedTimestampID == row.id) {
+                messageTime(row.message.at, messageID: row.id)
                     .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-                    .accessibilityLabel("Message time, \(timeString(row.message.at))")
-                    .accessibilityIdentifier("chat.timestamp.\(row.id)")
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
@@ -534,22 +536,36 @@ struct JarvisChatScreen: View {
         selectedTimestampID = selectedTimestampID == id ? nil : id
     }
 
-    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String) -> some View {
+    private func messageTime(_ at: String, messageID: String) -> some View {
+        JarvisChatMeta(text: timeString(at))
+            .accessibilityLabel("Message time, \(timeString(at))")
+            .accessibilityIdentifier("chat.timestamp.\(messageID)")
+    }
+
+    /// The Tool activity row of a reply. With `time` the reply's time sits at the end of the same row, on its
+    /// baseline, and the expanded list opens below the row, so the time never moves.
+    private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
         let expanded = expandedTools.contains(messageID)
         return JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            JarvisRowButton(identifier: "chat.tools.\(messageID)", action: {
-                if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
-            }) {
-                JarvisThemeHStack(spacing: .small) {
-                    JarvisIcon(.wrenchAndScrewdriver)
-                    Text(copy(.toolActivity))
-                    JarvisIcon(expanded ? .chevronDown : .chevronRight)
-                        .accessibilityHidden(true)
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                JarvisRowButton(identifier: "chat.tools.\(messageID)", action: {
+                    if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
+                }) {
+                    JarvisThemeHStack(spacing: .small) {
+                        JarvisIcon(.wrenchAndScrewdriver)
+                        Text(copy(.toolActivity))
+                        JarvisIcon(expanded ? .chevronDown : .chevronRight)
+                            .accessibilityHidden(true)
+                    }
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(design.palette.inkFaint)
                 }
-                .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
-                .foregroundStyle(design.palette.inkFaint)
+                .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
+                if let time {
+                    Spacer(minLength: theme.spacing.small)
+                    messageTime(time, messageID: messageID)
+                }
             }
-            .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
             if expanded {
                 JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(tools),
                                           language: appLanguage, identifierPrefix: "chat.\(messageID)")
