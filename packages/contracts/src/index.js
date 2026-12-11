@@ -16,13 +16,26 @@ export {
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
-// Orb presets change the primary accent and app icon. The secondary accent is an independent preference.
+export const appearanceBuiltInThemeIds = Object.freeze(['orange', 'red', 'teal', 'blue']);
+export const appearanceBuiltInThemeAccents = Object.freeze({
+  orange: Object.freeze({ accent: '#FFB45C', 'accent-secondary': '#5F9FF9' }),
+  red: Object.freeze({ accent: '#F66E5D', 'accent-secondary': '#5F9FF9' }),
+  teal: Object.freeze({ accent: '#14CBA5', 'accent-secondary': '#F0B24F' }),
+  blue: Object.freeze({ accent: '#629DFD', 'accent-secondary': '#FFB45C' }),
+});
+// Built-in theme presets pair the orb/app icon with primary and secondary accent colours.
 export const appearanceOrbPresets = Object.freeze([
-  { id: 'orange', label: 'Orange', primary: '#FFB45C' },
-  { id: 'red', label: 'Red', primary: '#FF0000' },
-  { id: 'teal', label: 'Teal', primary: '#14CBA5' },
-  { id: 'violet', label: 'Violet', primary: '#AA65F4' },
+  Object.freeze({ id: 'orange', label: 'Orange', primary: appearanceBuiltInThemeAccents.orange.accent, secondary: appearanceBuiltInThemeAccents.orange['accent-secondary'] }),
+  Object.freeze({ id: 'red', label: 'Red', primary: appearanceBuiltInThemeAccents.red.accent, secondary: appearanceBuiltInThemeAccents.red['accent-secondary'] }),
+  Object.freeze({ id: 'teal', label: 'Teal', primary: appearanceBuiltInThemeAccents.teal.accent, secondary: appearanceBuiltInThemeAccents.teal['accent-secondary'] }),
+  Object.freeze({ id: 'blue', label: 'Blue', primary: appearanceBuiltInThemeAccents.blue.accent, secondary: appearanceBuiltInThemeAccents.blue['accent-secondary'] }),
 ]);
+export const appearanceThemesMaxCount = 24;
+export const appearanceThemesMaxBytes = 32 * 1024;
+const appearanceThemeIdPattern = '^[A-Za-z0-9_-]{1,40}$';
+const appearanceThemeIdRegex = /^[A-Za-z0-9_-]{1,40}$/u;
+const appearanceThemeControlCharRegex = /\p{Cc}/u;
+const appearanceThemeEncoder = new TextEncoder();
 const appearanceLabels = (en, da) => ({ en, da });
 const choice = (group, en, da, defaultValue, values) => ({
   group, label: appearanceLabels(en, da), default: defaultValue, schema: { type: 'string', enum: values },
@@ -56,15 +69,20 @@ const surfaceLabels = {
   'surface-agenda': ['Agenda', 'Dagsorden'],
 };
 export const appearanceSurfaceKeys = Object.freeze(Object.keys(surfaceLabels));
+export const appearanceThemeValueKeys = Object.freeze([
+  'accent', 'accent-secondary', 'card-glow', 'card-glow-color',
+  'gradient', 'frost', 'glass', 'glow', 'radius', 'background', 'app-icon',
+]);
+const appearanceThemeValueKeySet = new Set(appearanceThemeValueKeys);
 
-export const appearanceFieldRegistry = Object.freeze({
-  theme: choice('basic', 'Theme', 'Tema', 'light', ['light', 'dark', 'system']),
-  'app-icon': choice('basic', 'Orb and icon', 'Kugle og ikon', 'orange', appearanceOrbPresets.map(preset => preset.id)),
-  accent: color('basic', 'Primary colour', 'Primær farve', '#FFB45C'),
-  'accent-secondary': color('basic', 'Secondary colour', 'Sekundær farve', '#52DCFA'),
-  gradient: scalar('basic', 'Gradient', 'Farveovergang', 50, 0, 100, true),
-  frost: scalar('basic', 'Frost', 'Frost', 20, 0, 100, true),
-  glass: scalar('basic', 'Glass', 'Glas', 65, 0, 100, true),
+const baseAppearanceFields = {
+  theme: choice('basic', 'Theme', 'Tema', 'system', ['light', 'dark', 'system']),
+  'app-icon': choice('basic', 'Orb and icon', 'Kugle og ikon', 'orange', [...appearanceBuiltInThemeIds, 'violet']),
+  accent: color('basic', 'Primary colour', 'Primær farve', appearanceBuiltInThemeAccents.orange.accent),
+  'accent-secondary': color('basic', 'Secondary colour', 'Sekundær farve', appearanceBuiltInThemeAccents.orange['accent-secondary']),
+  gradient: scalar('basic', 'Gradient', 'Farveovergang', 85, 0, 100, true),
+  frost: scalar('basic', 'Frost', 'Frost', 60, 0, 100, true),
+  glass: scalar('basic', 'Glass', 'Glas', 48, 0, 100, true),
   'card-glow': choice('basic', 'Card glow', 'Kortglød', 'primary', ['primary', 'secondary', 'custom']),
   'card-glow-color': color('basic', 'Card glow colour', 'Kortglødens farve', '#FFB45C'),
   'opening-screen': toggle('basic', 'Opening screen', 'Startskærm', true),
@@ -73,9 +91,41 @@ export const appearanceFieldRegistry = Object.freeze({
   ...Object.fromEntries(Object.entries(surfaceLabels).map(([key, labels]) => [key, color('advanced', ...labels)])),
   background: choice('advanced', 'Background', 'Baggrund', 'living-aurora', ['living-aurora', 'daylight-studio']),
   glow: scalar('advanced', 'Glow', 'Glød', 1, 0, 1),
-  density: { ...choice('advanced', 'Density', 'Tæthed', 'comfortable', ['compact', 'comfortable']), nativeEditor: true },
+  density: { ...choice('advanced', 'Density', 'Tæthed', 'cosy', ['compact', 'cosy', 'standard', 'spacious', 'comfortable']), nativeEditor: true },
   motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
-  radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 18, 0, 48), nativeEditor: true },
+  radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 24, 0, 48), nativeEditor: true },
+};
+const appearanceThemeValueSchemas = Object.freeze(Object.fromEntries(
+  appearanceThemeValueKeys.map(key => [key, baseAppearanceFields[key].schema]),
+));
+const appearanceClearableColorKeySet = new Set(
+  appearanceThemeValueKeys.filter(key => Array.isArray(baseAppearanceFields[key].schema.type)),
+);
+const appearanceThemeSchema = Object.freeze({
+  type: 'object',
+  properties: {
+    id: { type: 'string', minLength: 1, maxLength: 40, pattern: appearanceThemeIdPattern },
+    name: { type: 'string', minLength: 1, maxLength: 40 },
+    values: { type: 'object', additionalProperties: false, properties: appearanceThemeValueSchemas },
+  },
+  required: ['id', 'name', 'values'],
+  additionalProperties: false,
+});
+
+export const appearanceFieldRegistry = Object.freeze({
+  ...baseAppearanceFields,
+  themes: {
+    group: 'basic',
+    label: appearanceLabels('Saved themes', 'Gemte temaer'),
+    default: Object.freeze([]),
+    schema: { type: 'array', maxItems: appearanceThemesMaxCount, items: appearanceThemeSchema },
+  },
+  'theme-id': {
+    group: 'basic',
+    label: appearanceLabels('Selected theme', 'Valgt tema'),
+    default: null,
+    schema: { type: ['string', 'null'], minLength: 1, maxLength: 40, pattern: appearanceThemeIdPattern },
+  },
 });
 
 export const appearanceDefaults = Object.freeze(Object.fromEntries(
@@ -89,8 +139,52 @@ export const appearanceClearableKeys = Object.freeze(Object.keys(appearanceField
   Array.isArray(appearanceFieldSchemas[key].type),
 ));
 
+export function isAppearanceThemeId(value) {
+  return typeof value === 'string' && appearanceThemeIdRegex.test(value);
+}
+
+export function isAppearanceTheme(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 3 || !Object.hasOwn(value, 'id') || !Object.hasOwn(value, 'name') || !Object.hasOwn(value, 'values')) return false;
+  if (!isAppearanceThemeId(value.id)) return false;
+  if (typeof value.name !== 'string' || appearanceThemeControlCharRegex.test(value.name)) return false;
+  if ([...value.name].length > 40) return false;
+  const trimmedNameLength = [...value.name.trim()].length;
+  if (trimmedNameLength < 1 || trimmedNameLength > 40) return false;
+  if (typeof value.values !== 'object' || value.values === null || Array.isArray(value.values)) return false;
+  for (const [key, entry] of Object.entries(value.values)) {
+    if (!appearanceThemeValueKeySet.has(key)) return false;
+    if (entry === null && appearanceClearableColorKeySet.has(key)) continue;
+    if (!isAppearanceFieldValue(key, entry)) return false;
+  }
+  return true;
+}
+
+export function isAppearanceThemes(value) {
+  if (!Array.isArray(value) || value.length > appearanceThemesMaxCount) return false;
+  const seen = new Set();
+  for (const entry of value) {
+    if (!isAppearanceTheme(entry)) return false;
+    const normalizedId = entry.id.toLowerCase();
+    if (seen.has(normalizedId)) return false;
+    seen.add(normalizedId);
+  }
+  return appearanceThemeEncoder.encode(JSON.stringify(value)).length <= appearanceThemesMaxBytes;
+}
+
+export function isValidAppearanceThemeId(themeId, themes = []) {
+  if (themeId === null) return true;
+  if (!isAppearanceThemeId(themeId)) return false;
+  const normalizedId = themeId.toLowerCase();
+  return appearanceBuiltInThemeIds.includes(normalizedId) ||
+    (Array.isArray(themes) && themes.some(entry => typeof entry === 'object' && entry !== null && typeof entry.id === 'string' && entry.id.toLowerCase() === normalizedId));
+}
+
 export function isAppearanceFieldValue(key, value) {
   if (!Object.hasOwn(appearanceFieldSchemas, key)) return false;
+  if (key === 'themes') return isAppearanceThemes(value);
+  if (key === 'theme-id') return value === null || isAppearanceThemeId(value);
   const schema = appearanceFieldSchemas[key];
   if (Array.isArray(schema.type)) return typeof value === 'string' && /^#[0-9a-f]{6}$/iu.test(value);
   if (schema.type === 'boolean') return typeof value === 'boolean';

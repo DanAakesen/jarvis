@@ -21,7 +21,7 @@ function isAppearancePreferences(value: unknown): value is AppearancePreferences
   if ('glow' in value && (typeof value.glow !== 'number' || !Number.isFinite(value.glow) || value.glow < 0 || value.glow > 1)) return false;
   if ('motion' in value && value.motion !== 'full' && value.motion !== 'calm' && value.motion !== 'reduced') return false;
   if ('radius' in value && (typeof value.radius !== 'number' || !Number.isFinite(value.radius) || value.radius < 0 || value.radius > 24)) return false;
-  if ('density' in value && value.density !== 'compact' && value.density !== 'comfortable') return false;
+  if ('density' in value && value.density !== 'compact' && value.density !== 'cosy' && value.density !== 'standard' && value.density !== 'spacious' && value.density !== 'comfortable') return false;
   return true;
 }
 
