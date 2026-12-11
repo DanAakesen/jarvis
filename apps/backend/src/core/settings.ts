@@ -1,11 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
-import { defaultAwayModeState, presenceModes } from './away-mode.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
-import { builtInModeInstructions } from './presence-instructions.js';
 import {
   appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
   appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
@@ -120,6 +118,12 @@ export class XWatchlistConflict extends Error {}
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
   app.nowEventHub.publish({ type: 'settings_changed' });
 }
+
+export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_the_move', string>> = Object.freeze({
+  present: 'I give normal, richer answers and may point Dan to windows and reports. I summarise queued work on return. I fetch needed content with my tools; I may offer manual sharing, never insist.',
+  away: 'I carry out Dan\'s requests with my tools without another approval, including while he is away. I queue only work that genuinely requires his screen and explain what is needed.',
+  on_the_move: 'I am voice-first while Dan is driving or walking: one very short sentence unless clarity needs more. I never ask him to paste, type, copy, open or read anything, or look at a screen. I fetch issues, notes, files and calendar with my tools and tell him the result. I offer to save details to a note or the board for later, never claim I saved them without tool success. I act on Dan\'s requests without asking for another approval, using conversation context. I defer long output: "I\'ll put the details in your notes/board, say \'read it\' if you want it now."',
+});
 
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
@@ -980,12 +984,11 @@ export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
 }
 
 export async function buildAgentSettingsPayload(
-  app: Pick<FastifyInstance, 'settingsStore' | 'modelCatalogue' | 'awayModeStore' | 'projectStore' | 'jarvisTools' | 'backendLogsConfigured'>,
+  app: Pick<FastifyInstance, 'settingsStore' | 'modelCatalogue' | 'projectStore' | 'jarvisTools' | 'backendLogsConfigured'>,
 ) {
   if (!app.settingsStore) throw new Error('Settings unavailable');
   const catalogue = await app.modelCatalogue.read();
   const settings = await readSettings(app.settingsStore, catalogue);
-  const presence = await app.awayModeStore?.read() ?? defaultAwayModeState;
   return {
     model: settings.jarvis.model,
     reasoningEffort: settings.jarvis.reasoning,
@@ -1005,10 +1008,7 @@ export async function buildAgentSettingsPayload(
       capabilityIndex(app.jarvisTools),
     ),
     timeouts: settings.timeouts,
-    personality: settings.personality,
-    awayMode: presence.mode !== 'present',
-    mode: presence.mode,
-    changedAt: presence.changedAt,
+    personality: { responseStyle: settings.personality.responseStyle },
     jarvisRepository: JARVIS_REPOSITORY,
     projects: await projectContext(app),
   };
@@ -1157,23 +1157,10 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
               type: 'object',
               properties: {
                 responseStyle: selectSchema(settingsOptions.personalityResponseStyles),
-                modeInstructions: {
-                  type: 'object',
-                  properties: {
-                    present: { type: 'string', maxLength: 2_000 },
-                    away: { type: 'string', maxLength: 2_000 },
-                    on_the_move: { type: 'string', maxLength: 2_000 },
-                  },
-                  required: ['present', 'away', 'on_the_move'],
-                  additionalProperties: false,
-                },
               },
-              required: ['responseStyle', 'modeInstructions'],
+              required: ['responseStyle'],
               additionalProperties: false,
             },
-            awayMode: { type: 'boolean' },
-            mode: { type: 'string', enum: [...presenceModes] },
-            changedAt: { type: ['string', 'null'] },
             jarvisRepository: { type: 'string' },
             projects: {
               type: 'array',
@@ -1189,7 +1176,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
           required: [
             'model', 'reasoningEffort', 'roles', 'identity', 'aboutMe', 'identityContractVersion',
             'compositionRevision', 'memory', 'research', 'timeouts',
-            'personality', 'awayMode', 'mode', 'changedAt', 'capabilityInstructions',
+            'personality', 'capabilityInstructions',
           ],
           additionalProperties: false,
         },

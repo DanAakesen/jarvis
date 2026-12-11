@@ -17,7 +17,6 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -43,9 +42,6 @@ current_smoke_tool_calls: contextvars.ContextVar[list[dict[str, Any]] | None] = 
 # Single source of truth for the shared-instruction budget; the backend tests read the same file.
 LIMITS = json.loads((Path(__file__).parent / "limits.json").read_text(encoding="utf-8"))
 CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS: int = LIMITS["capabilityInstructionsMaxCodePoints"]
-BUILT_IN_MODE_INSTRUCTIONS: dict[str, str] = json.loads(
-    (Path(__file__).parent / "presence-instructions.json").read_text(encoding="utf-8")
-)
 IDENTITY_CONTRACT: dict[str, Any] = json.loads(
     (Path(__file__).parent / "identity-contract.json").read_text(encoding="utf-8")
 )
@@ -214,28 +210,10 @@ def _model_settings(value: Any) -> ModelSettings:
                 raise ValueError("invalid Jarvis settings")
         model = roles["chat"]["model"]
         reasoning_effort = roles["chat"]["reasoningEffort"]
-    mode = value.get("mode")
-    if mode is None:
-        mode = "away" if value.get("awayMode", False) else "present"
-    changed_at = value.get("changedAt")
-    away_mode = value.get("awayMode", mode != "present")
-    valid_changed_at = changed_at is None
-    if isinstance(changed_at, str):
-        try:
-            datetime.fromisoformat(changed_at.replace("Z", "+00:00"))
-            valid_changed_at = len(changed_at) <= 100 and not any(
-                ord(character) < 32 for character in changed_at
-            )
-        except ValueError:
-            pass
     personality = value.get("personality", {})
-    expected_personality_keys = {"responseStyle", "modeInstructions"}
-    if not isinstance(personality, dict) or set(personality) != expected_personality_keys:
+    if not isinstance(personality, dict) or set(personality) != {"responseStyle"}:
         raise ValueError("invalid Jarvis settings")
     response_style = personality.get("responseStyle", "concise")
-    mode_instructions = personality.get(
-        "modeInstructions", {"present": "", "away": "", "on_the_move": ""}
-    )
     identity = value.get("identity", {"description": ""})
     identity_description = identity.get("description") if isinstance(identity, dict) else None
     identity_contract_version = value.get("identityContractVersion", IDENTITY_CONTRACT["version"])
@@ -277,21 +255,8 @@ def _model_settings(value: Any) -> ModelSettings:
         or any(ord(character) < 32 or ord(character) == 127 for character in model)
         or not isinstance(reasoning_effort, str)
         or reasoning_effort not in {"none", "minimal", "low", "medium", "high", "xhigh"}
-        or not isinstance(mode, str)
-        or mode not in {"present", "away", "on_the_move"}
-        or not isinstance(away_mode, bool)
-        or away_mode != (mode != "present")
-        or not valid_changed_at
         or not isinstance(response_style, str)
         or response_style not in {"concise", "balanced", "detailed"}
-        or not isinstance(mode_instructions, dict)
-        or set(mode_instructions) != {"present", "away", "on_the_move"}
-        or any(
-            not isinstance(instruction, str)
-            or len(instruction) > 2_000
-            or any(ord(character) < 32 and character not in "\n\r\t" for character in instruction)
-            for instruction in mode_instructions.values()
-        )
         or not isinstance(identity, dict)
         or set(identity) != {"description"}
         or not isinstance(identity_description, str)
@@ -323,10 +288,7 @@ def _model_settings(value: Any) -> ModelSettings:
             "identity": {"description": identity_description},
             "personality": {
                 "responseStyle": response_style,
-                "modeInstructions": mode_instructions,
             },
-            "mode": mode,
-            "changedAt": changed_at,
         }
         composition_revision = hashlib.sha256(
             json.dumps(revision_input, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -335,9 +297,6 @@ def _model_settings(value: Any) -> ModelSettings:
         model=model,
         reasoning_effort=reasoning_effort,
         response_style=response_style,
-        mode=mode,
-        changed_at=changed_at,
-        mode_instructions=mode_instructions,
         jarvis_repository=_jarvis_repository(value.get("jarvisRepository")),
         projects=_projects(value.get("projects", [])),
         tool_timeout_seconds=timeout_values["toolTimeoutSeconds"][0],

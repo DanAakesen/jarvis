@@ -54,24 +54,10 @@ function validAgentSettings(value: unknown): boolean {
       hasControlCharacters(model, false) ||
       !reasoningEfforts.includes(chat.reasoningEffort as typeof reasoningEfforts[number])) return false;
 
-  const mode = value.mode;
-  if (!['present', 'away', 'on_the_move'].includes(mode as string) ||
-      typeof value.awayMode !== 'boolean' || value.awayMode !== (mode !== 'present')) return false;
-  if (value.changedAt !== null &&
-      (typeof value.changedAt !== 'string' || value.changedAt.length > 100 ||
-       hasControlCharacters(value.changedAt, false) || !Number.isFinite(Date.parse(value.changedAt)))) {
-    return false;
-  }
-
   const personality = value.personality;
-  const modeInstructions = isRecord(personality) ? personality.modeInstructions : undefined;
   if (!isRecord(personality) ||
-      Object.keys(personality).sort().join(',') !== 'modeInstructions,responseStyle' ||
-      !['concise', 'balanced', 'detailed'].includes(personality.responseStyle as string) ||
-      !isRecord(modeInstructions) ||
-      Object.keys(modeInstructions).length !== 3 ||
-      ['present', 'away', 'on_the_move'].some((key) =>
-        !safeText(modeInstructions[key], 2_000))) return false;
+      Object.keys(personality).join(',') !== 'responseStyle' ||
+      !['concise', 'balanced', 'detailed'].includes(personality.responseStyle as string)) return false;
 
   const identity = value.identity;
   if (identity !== undefined &&

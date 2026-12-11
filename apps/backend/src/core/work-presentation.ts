@@ -283,10 +283,8 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const enabled = Promise.race([
-    Promise.all([
-      app.settingsStore ? readSettings(app.settingsStore) : Promise.resolve(undefined),
-      app.awayModeStore?.read() ?? Promise.resolve(undefined),
-    ]).then(([settings, presence]) => settings?.presentation.showWork !== false && presence?.mode !== 'on_the_move'),
+    (app.settingsStore ? readSettings(app.settingsStore) : Promise.resolve(undefined))
+      .then((settings) => settings?.presentation.showWork !== false),
     new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 250); }),
   ]).catch(() => false).finally(() => { clearTimeout(timer); });
   const subject = safeText(input.query ?? input.path ?? input.taskId, 45);

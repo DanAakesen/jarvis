@@ -802,7 +802,6 @@ export const factoryModule: BackendModule = {
       let closed = false;
       let replaying = true;
       let pending: TaskEventMessage[] = [];
-      let eventDelivery = Promise.resolve();
       let unregisterSessionConnection = () => {};
       const replayedIds = new Set<string>();
       const cleanup = () => {
@@ -835,15 +834,7 @@ export const factoryModule: BackendModule = {
           pending.push(event);
           return;
         }
-        eventDelivery = eventDelivery.then(async () => {
-          try {
-            if (((await app.awayModeStore?.read())?.mode ?? 'present') !== 'present') return;
-            if (closed) return;
-            writeEvent(event);
-          } catch {
-            end();
-          }
-        });
+        writeEvent(event);
       });
       reply.hijack();
       if (request.ownerSession) {
@@ -878,14 +869,11 @@ export const factoryModule: BackendModule = {
         }
         if (closed) return;
         while (pending.length) {
-          const away = ((await app.awayModeStore?.read())?.mode ?? 'present') !== 'present';
           const buffered = pending.sort((left, right) =>
             BigInt(left.id) < BigInt(right.id) ? -1 : BigInt(left.id) > BigInt(right.id) ? 1 : 0);
           pending = [];
-          if (!away) {
-            for (const event of buffered) {
-              if (!writeEvent(event)) return;
-            }
+          for (const event of buffered) {
+            if (!writeEvent(event)) return;
           }
         }
         replaying = false;
