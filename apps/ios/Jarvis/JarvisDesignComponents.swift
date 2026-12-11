@@ -1247,6 +1247,7 @@ struct JarvisThemePicker: View {
             HStack(spacing: theme.spacing.xSmall) {
                 ForEach(swatches) { swatch in
                     let isSelected = swatch.id.lowercased() == selection?.lowercased()
+                    let hint: String = isSelected && onEdit != nil ? "Edit this theme" : ""
                     Button {
                         if isSelected, let onEdit { onEdit(swatch.id) } else { onSelect(swatch.id) }
                     } label: {
@@ -1260,7 +1261,7 @@ struct JarvisThemePicker: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(swatch.title)
-                    .accessibilityHint(isSelected && onEdit != nil ? "Edit this theme" : "")
+                    .accessibilityHint(hint)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                     .accessibilityIdentifier("theme.\(swatch.id)")
                 }

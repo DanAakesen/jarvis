@@ -65,7 +65,7 @@ public enum JarvisThemeLibrary {
     public static func normalizedIcon(_ value: String?) -> String? {
         guard let value = value?.lowercased() else { return nil }
         if value == "violet" { return "blue" }
-        return builtIn(value)?.rawValue
+        return Self.builtIn(value)?.rawValue
     }
 
     /// Reads `appearance.themes`, skipping malformed entries and anything past the limit.
@@ -98,7 +98,7 @@ public enum JarvisThemeLibrary {
     /// theme carries. Nil when the id is neither built in nor in the list.
     public static func selectionFields(_ id: String, themes: [JarvisSavedTheme]) -> [String: JarvisSettingsValue]? {
         let saved = entry(id, in: themes)
-        let builtIn = builtIn(id)
+        let builtIn = Self.builtIn(id)
         guard saved != nil || builtIn != nil else { return nil }
         var fields: [String: JarvisSettingsValue] = [:]
         if let builtIn, let pair = builtIn.storedPair {
@@ -126,12 +126,12 @@ public enum JarvisThemeLibrary {
         }
         let first = primary.flatMap(JarvisRGBA.init(hex:))?.hex
         let second = secondary.flatMap(JarvisRGBA.init(hex:))?.hex
-        if let builtIn = builtIn(themeID), let pair = builtIn.storedPair {
+        if let builtIn = Self.builtIn(themeID), let pair = builtIn.storedPair {
             if first == nil || (first == pair.primary && (second == nil || second == pair.secondary)) {
                 return JarvisThemeSelection(id: builtIn)
             }
         }
-        guard let first else { return JarvisThemeSelection(id: builtIn(themeID) ?? .orange) }
+        guard let first else { return JarvisThemeSelection(id: Self.builtIn(themeID) ?? .orange) }
         return JarvisThemeSelection(customPrimary: first, secondary: second ?? JarvisThemeSelection.standard.secondaryHex)
     }
 
@@ -139,7 +139,7 @@ public enum JarvisThemeLibrary {
     public static func selectedID(themeID: String?, primary: String?, secondary: String?, themes: [JarvisSavedTheme]) -> String? {
         if let themeID, !themeID.isEmpty {
             if let saved = entry(themeID, in: themes) { return saved.builtIn?.rawValue ?? saved.id }
-            return builtIn(themeID)?.rawValue
+            return Self.builtIn(themeID)?.rawValue
         }
         let guess = JarvisThemeSelection(storedPrimary: primary, storedSecondary: secondary)
         return guess.id == .custom ? nil : guess.id.rawValue
