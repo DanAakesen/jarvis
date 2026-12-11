@@ -1,17 +1,28 @@
 import JarvisCore
 import SwiftUI
 
+/// A tapped event alert asks Calendar to open one event. Each value opens once.
+struct JarvisCalendarOpenRequest: Equatable {
+    let id = UUID()
+    let target: JarvisCalendarEventTarget
+}
+
 /// Calendar: Agenda, Week and Month over the owner's Google calendars, with create, edit, move and delete in place.
 /// The title, view switch, Today, calendars and search sit in the page chrome; the plus floats above the bar.
 struct JarvisCalendarPage: View {
     let language: JarvisAppLanguage
 
     @State private var model: JarvisCalendarModel
+    /// A tapped event alert waiting to open its event; cleared once it has been opened.
+    @Binding private var openRequest: JarvisCalendarOpenRequest?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
-    init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage, onChanged: @escaping () async -> Void) {
+    init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage,
+         openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
+         onChanged: @escaping () async -> Void) {
         self.language = language
+        _openRequest = openRequest
         let created = JarvisCalendarModel(
             source: source, language: language, calendar: JarvisHealthSyncWindow.calendar, onChanged: onChanged
         )
@@ -42,6 +53,11 @@ struct JarvisCalendarPage: View {
 #endif
         }
         .task(id: model.searchText) { await model.runSearch() }
+        .task(id: openRequest?.id) {
+            guard let request = openRequest else { return }
+            await model.openEvent(request.target)
+            if openRequest?.id == request.id { openRequest = nil }
+        }
         .task { await keepNowCurrent() }
         .onDisappear { Task { await model.closeEditor() } }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
