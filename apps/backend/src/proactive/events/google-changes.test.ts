@@ -9,7 +9,7 @@ import { groupKey } from './priority/signals.js';
 import { isOwnerEvent, type ProactiveEventInput } from './types.js';
 import type { SettingsStore } from '../../core/settings.js';
 import { WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
-import { actionRule } from '../../pi/brain/wake.js';
+import { workDeclinedRule } from '../../pi/brain/wake.js';
 
 function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
   const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
@@ -353,8 +353,8 @@ describe('Google proactive synchronization', () => {
     expect(events[0]).toMatchObject({ source: 'calendar', kind: 'event.work_declined' });
     expect(isOwnerEvent({ source: events[0]!.source, kind: events[0]!.kind })).toBe(true);
     expect(JSON.stringify(events[0])).not.toContain(mirrorEmail);
-    expect(actionRule).toContain('Work calendar declined');
-    expect(actionRule).toContain('never move it yourself');
+    expect(workDeclinedRule).toContain('Work calendar declined');
+    expect(workDeclinedRule).toContain('never move it yourself');
 
     // Repeated sync while still declined does not emit another work_declined event.
     events.length = 0;

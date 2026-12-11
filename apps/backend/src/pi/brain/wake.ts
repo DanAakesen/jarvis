@@ -61,7 +61,10 @@ export const mailCalendarCheck = 'Compare Coming up in mail with the calendar fo
  * or with the same title at that time, a travel block without two known ends, adds a task once per wording, and tells Dan what was
  * added or changed, from what to what (the action receipts).
  */
-export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s own booking or appointment the calendar shows in no form: calendar_create_event. Any entry of his in another town than home with no travel to or from it: calendar_add_travel_buffer there and back (from/to towns; stated time, else door-to-door estimate titled so); home unknown: no travel, say why. A task for Dan no open task covers: vault_task_create. Work calendar declined a personal entry: tell Dan which entry clashes with work and offer to move it; never move it yourself. Offer, quote, request, open invitation, reminder to book, others’ booking, cancellation, past date or doubt: change nothing; tell Dan in a line if Already told lacks it. The server tells Dan each change.';
+export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s own booking or appointment the calendar shows in no form: calendar_create_event. Any entry of his in another town than home with no travel to or from it: calendar_add_travel_buffer there and back (from/to towns; stated time, else door-to-door estimate titled so); home unknown: no travel, say why. A task for Dan no open task covers: vault_task_create. Offer, quote, request, open invitation, reminder to book, others’ booking, cancellation, past date or doubt: change nothing; tell Dan in a line if Already told lacks it. The server tells Dan each change.';
+
+/** Printed next to a work-calendar decline event only, so ordinary wakes stay unchanged. */
+export const workDeclinedRule = 'Work calendar declined this personal entry: tell Dan which entry clashes with work and offer to move it; never move it yourself.';
 
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
@@ -138,7 +141,8 @@ export function formatWake(input: WakeInput): string {
       // An event given back because an earlier wake's message about it was held (#2263): say which check held it.
       const hold = returnedHold(event.heldOutreach);
       const held = hold ? ` | an earlier wake's message about this event was held by ${hold.code ?? hold.reason}: ${hold.label} Correct it and call message_dan again; if on reflection no message is needed, say so in your closing statement and call nothing (try ${event.attempts} of ${MAX_EVENT_ATTEMPTS}; if message_dan is still refused after that, the server tells the owner itself)` : '';
-      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${said}${detail}`);
+      const workDeclined = event.source === 'calendar' && event.kind === 'event.work_declined' ? ` | ${workDeclinedRule}` : '';
+      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${held}${workDeclined}${said}${detail}`);
     }
   }
   if (events.some(isDigestChange)) {

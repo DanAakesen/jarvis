@@ -28,7 +28,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck } from './wake.js';
+import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
@@ -1897,7 +1897,22 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(t.gateway.wakes[0]!.body).toContain('Activation: type=event source=mixed.');
     expect(t.gateway.wakes[0]!.body).toContain('github:release.published');
     expect(t.gateway.wakes[0]!.body).toContain('calendar:calendar.clash');
+    expect(t.gateway.wakes[0]!.body).not.toContain(workDeclinedRule);
     expect(t.gateway.wakes[0]!.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
+  });
+
+  it('prints the work-decline rule only next to a calendar event.work_declined entry', async () => {
+    const t = setup();
+    await t.enqueue({
+      source: 'calendar',
+      kind: 'event.work_declined',
+      dedupeKey: 'calendar:work-declined:1',
+      summary: 'Work calendar declined "Dentist"',
+      occurredAt: t.now(),
+    });
+    expect((await t.tick()).outcome).toBe('done');
+    const eventLine = t.gateway.wakes[0]!.body.split('\n').find(line => line.includes('calendar:event.work_declined'));
+    expect(eventLine).toContain(workDeclinedRule);
   });
 });
 
