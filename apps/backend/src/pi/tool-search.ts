@@ -68,6 +68,9 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: [], phrases: ['change my draft', 'edit my draft', 'ret mit udkast', 'rediger udkastet', 'rediger min kladde'], terms: ['mail', 'draft', 'update'] },
   { stems: [], phrases: ['as read', 'som læst', 'tag this mail', 'tag the mail', 'tag this email', 'mærk mailen', 'mærk denne mail'], terms: ['mail', 'label'] },
   { stems: ['svar*', 'reply', 'replying', 'besvar*'], terms: ['reply'] },
+  // Google Drive: Danish Google calls it "Drev". Filing a mail attachment there is a save, not a mail search.
+  { stems: ['drev', 'drevet', 'gdrive'], phrases: ['google drive', 'google drev', 'my drive', 'mit drev'], terms: ['drive'] },
+  { stems: ['vedhæft*', 'vedhaeft*', 'attachment*', 'bilag*'], also: ['drive', 'drev', 'drevet', 'gdrive'], terms: ['drive', 'save', 'attachment'] },
   { stems: ['task', 'tasks', '*opgave*', 'grocer*', '*liste', '*listen'], phrases: ['shopping list', 'grocery list'], terms: ['task'] },
   { stems: ['todo*', 'dos', 'huskeliste*', 'checklist*'], phrases: ['to-do', 'to do'], terms: ['task', 'vault', 'search'] },
   { stems: ['due', 'overdue', 'deadline*', 'forfald*'],
