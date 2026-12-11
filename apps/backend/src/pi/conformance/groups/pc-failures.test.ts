@@ -165,8 +165,11 @@ describe('the camera watch tools reach the vision model', () => {
     expect(seen.speak).toBe('A parcel just arrived at the door.');
 
     expect((await run('stop_watching_for', { source: 'camera' })).outcome).toBe('ok');
-    await watchFrame();
-    expect(vision.calls.at(-1)?.watch?.instructions).toEqual([]);
+    const callsBeforeStop = vision.calls.length;
+    const afterStop = await watchFrame();
+    expect(vision.calls).toHaveLength(callsBeforeStop);
+    expect(afterStop.summary).toBe('');
+    expect(afterStop.speak).toBeNull();
   });
 });
 

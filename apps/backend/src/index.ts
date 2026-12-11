@@ -59,6 +59,7 @@ import type { BackendModule } from './modules.js';
 import {
   createVoiceRelayModule,
 } from './voice/relay.js';
+import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
 import {
   createFoundryVoiceAgentConnector,
   normalizeFoundryProjectEndpoint,
@@ -1225,8 +1226,23 @@ try {
     visionWatch = new VisionWatchService(screenVisionModel, visionUsage, createConversationStore(database.pool));
     visionWatchModule = createVisionWatchModule(visionWatch);
   }
+  const voiceVision = screenVision && settingsStore
+    ? createVoiceFrameCaptioner({
+      frameStore,
+      screenVision,
+      readVisionSettings: async () => {
+        const settings = await readSettings(settingsStore, await modelCatalogue.read());
+        return {
+          model: settings.roles.vision.model,
+          reasoningEffort: settings.roles.vision.reasoningEffort,
+          limitUsd: settings.global.visionDailyBudgetUsd,
+        };
+      },
+    })
+    : undefined;
   const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceAgentName && credential
     ? createVoiceRelayModule({
+      ...(voiceVision ? { vision: voiceVision } : {}),
       ...(visionWatch ? { visionWatch } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
