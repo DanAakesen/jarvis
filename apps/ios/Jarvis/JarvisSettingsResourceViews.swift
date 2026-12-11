@@ -141,10 +141,10 @@ struct JarvisMemorySettingsView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         Text(memory.title)
-                            .font(JarvisFont.font(.heading))
+                            .font(.body.weight(.medium))
                             .foregroundStyle(JarvisTextTone.primary.style)
                         Text(memory.text)
-                            .font(JarvisFont.font(.bodySmall))
+                            .font(.subheadline)
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(2)
                     }
@@ -871,7 +871,7 @@ struct JarvisCredentialsSettingsView: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack {
                         Text(credentialTitle(credential.name))
-                            .font(JarvisFont.font(.heading))
+                            .font(.body.weight(.medium))
                         Spacer()
                         Text(statusTitle(credential.status))
                             .foregroundStyle(JarvisTextTone.secondary.style)

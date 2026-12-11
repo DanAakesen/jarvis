@@ -76,7 +76,7 @@ struct JarvisTaskRowContent: View {
             )
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(JarvisTaskTitle.formatted(task.text))
-                    .font(JarvisFont.font(.body))
+                    .font(.body)
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -181,7 +181,7 @@ struct JarvisTaskDetailSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.taskTitle]).font(JarvisFont.font(.title)).accessibilityAddTraits(.isHeader)
+                Text(copy[.taskTitle]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisMenuButton(title: copy[.more], systemImage: "ellipsis", identifier: "task.more", isDisabled: busy || dirty || needsReload || client == nil) {
                     Button(role: .destructive) { deletePresented = true } label: {
@@ -213,7 +213,7 @@ struct JarvisTaskDetailSheet: View {
                                 Text(needsReload ? title : JarvisTaskTitle.plain(task.text))
                             }
                         }
-                        .font(JarvisFont.font(.title))
+                        .font(.title2)
                         .jarvisPadding(.top, .compact)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("task.title")
@@ -273,7 +273,7 @@ struct JarvisTaskDetailSheet: View {
                     }
                     if let notes = task.notes, !notes.isEmpty {
                         Text(notes)
-                            .font(JarvisFont.font(.body))
+                            .font(.body)
                             .jarvisPadding(.medium)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
@@ -480,12 +480,12 @@ struct JarvisTaskEditorSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy.newTask).font(JarvisFont.font(.title)).accessibilityAddTraits(.isHeader)
+                Text(copy.newTask).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving) { cancel() }
             }
             TextField(copy.titleField, text: $title, axis: .vertical)
-                .font(JarvisFont.font(.title))
+                .font(.title3)
                 .lineLimit(1...4)
                 .focused($titleFocused)
                 .submitLabel(.done)
@@ -613,7 +613,7 @@ struct JarvisTaskScheduleSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.dateAndTime]).font(JarvisFont.font(.title)).accessibilityAddTraits(.isHeader)
+                Text(copy[.dateAndTime]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onDone)
             }
@@ -671,11 +671,11 @@ struct JarvisTaskOptionsSheet: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
-                Text(copy[.taskOptions]).font(JarvisFont.font(.title)).accessibilityAddTraits(.isHeader)
+                Text(copy[.taskOptions]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onDone)
             }
-            Text(copy.scope).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
+            Text(copy.scope).font(.headline).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {
                 JarvisChoiceRow(
                     title: copy.work, systemImage: "briefcase", isSelected: scope == .work,
@@ -687,7 +687,7 @@ struct JarvisTaskOptionsSheet: View {
                     identifier: "options.scope.personal"
                 ) { scope = .personal }
             }
-            Text(copy.priority).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
+            Text(copy.priority).font(.headline).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {
                 JarvisChoiceRow(title: copy.priorityNormal, isSelected: priority == .normal, identifier: "options.priority.normal") { priority = .normal }
                 Divider().jarvisPadding(.leading, .large)

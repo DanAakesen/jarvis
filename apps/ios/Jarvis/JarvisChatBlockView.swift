@@ -55,7 +55,7 @@ struct JarvisChatBlockView<Lead: View>: View {
             }
             if showsHeading {
                 HStack {
-                    Text(heading).font(JarvisFont.font(.heading)).accessibilityAddTraits(.isHeader)
+                    Text(heading).font(.headline).accessibilityAddTraits(.isHeader)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     expandButton
                 }
@@ -74,7 +74,7 @@ struct JarvisChatBlockView<Lead: View>: View {
             }
             if let notice {
                 Text(notice)
-                    .font(JarvisFont.font(.caption))
+                    .font(.caption)
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
@@ -89,7 +89,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     private var expandedWindow: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(heading).font(JarvisFont.font(.heading)).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Text(heading).font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: text(.close), action: toggleWindow)
                     .accessibilityIdentifier("chat.block.close.\(block.id)")
@@ -173,7 +173,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     private var unsupported: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(block.summary)
-                .font(JarvisFont.font(.body))
+                .font(.body)
                 .foregroundStyle(JarvisTextTone.primary.style)
             Label(text(.blockUnsupported), systemImage: "exclamationmark.circle")
                 .font(JarvisFont.font(.bodySmall))
@@ -313,20 +313,20 @@ private struct ChatBlockForecastView: View {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 if forecast.hasTemperature {
                     Text(forecast.highLowText(locale: locale))
-                        .font(JarvisFont.font(.title))
+                        .font(.title.weight(.semibold))
                 } else {
                     Text(text(.blockNotAvailable))
-                        .font(JarvisFont.font(.title))
+                        .font(.title3)
                         .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Text(forecast.conditions)
-                    .font(JarvisFont.font(.body))
+                    .font(.body)
                 if let chance = forecast.rainChancePercent {
                     Text(String(
                         format: text(.blockRainChance),
                         ChatBlockFormatting.value(chance, unit: "%", locale: locale)
                     ))
-                    .font(JarvisFont.font(.bodySmall))
+                    .font(.subheadline)
                     .foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
@@ -356,14 +356,14 @@ private struct ChatBlockDataTable: View {
                 GridRow {
                     ForEach(Array(table.header.enumerated()), id: \.offset) { _, title in
                         Text(title)
-                            .font(JarvisFont.font(.caption))
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
                         ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                            Text(cell).font(JarvisFont.font(.caption))
+                            Text(cell).font(.caption)
                         }
                     }
                 }
@@ -417,7 +417,7 @@ private struct ChatBlockChartView: View {
 
     private var readout: some View {
         Text(readoutText)
-            .font(JarvisFont.font(.caption))
+            .font(.caption)
             .foregroundStyle(selectedLabel == nil ? .secondary : .primary)
             .accessibilityHidden(true)
     }
@@ -467,7 +467,7 @@ private struct ChatBlockChartPanelView: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text("\(panel.title) (\(panel.unit))")
-                .font(JarvisFont.font(.subheading))
+                .font(.subheadline.weight(.semibold))
             if panel.series.count > 1 || panel.series.first?.name != panel.title {
                 legend
             }
@@ -485,7 +485,7 @@ private struct ChatBlockChartPanelView: View {
         JarvisThemeHStack(spacing: .medium) {
             ForEach(Array(panel.series.enumerated()), id: \.offset) { index, series in
                 Label(series.name, systemImage: Self.legendSymbols[index % Self.legendSymbols.count])
-                    .font(JarvisFont.font(.caption))
+                    .font(.caption)
                     .foregroundStyle(color(index))
                     .labelStyle(.titleAndIcon)
             }
@@ -538,7 +538,7 @@ private struct ChatBlockChartPanelView: View {
             .position(by: .value(JarvisChatLocalization.string(.blockSeries, language: language), point.seriesName))
             .foregroundStyle(color(point.seriesIndex))
             .annotation(position: .top) {
-                if showsPointValues { Text(valueText(point.value)).font(JarvisFont.font(.micro)) }
+                if showsPointValues { Text(valueText(point.value)).font(.caption2) }
             }
         } else {
             if panel.kind == .area {
@@ -563,7 +563,7 @@ private struct ChatBlockChartPanelView: View {
             .symbol(Self.symbols[point.seriesIndex % Self.symbols.count])
             .foregroundStyle(color(point.seriesIndex))
             .annotation(position: .top) {
-                if showsPointValues { Text(valueText(point.value)).font(JarvisFont.font(.micro)) }
+                if showsPointValues { Text(valueText(point.value)).font(.caption2) }
             }
         }
     }

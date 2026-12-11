@@ -88,9 +88,9 @@ struct JarvisXWatchView: View {
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(watch.handle.map { "@\($0)" } ?? interestPreview(watch))
-                        .font(JarvisFont.font(.heading)).lineLimit(2)
+                        .font(.headline).lineLimit(2)
                     if watch.handle != nil {
-                        Text(interestPreview(watch)).font(JarvisFont.font(.bodySmall)).lineLimit(2)
+                        Text(interestPreview(watch)).font(.subheadline).lineLimit(2)
                     }
                     Label(watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused",
                         systemImage: watch.enabled ? (watch.delivery == .push ? "bell" : "tray") : "pause.circle")
@@ -120,7 +120,7 @@ struct JarvisXWatchView: View {
                 let cost = (entry?.estimatedUsd ?? 0).formatted(.currency(code: "USD").precision(.fractionLength(2...5)))
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(watch.handle.map { "@\($0)" } ?? interestPreview(watch))
-                        .font(JarvisFont.font(.bodySmall)).lineLimit(2)
+                        .font(.subheadline).lineLimit(2)
                     Text(reads == 1 ? "1 post read · \(cost) estimated" : "\(reads) post reads · \(cost) estimated")
                         .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
@@ -270,7 +270,7 @@ private struct JarvisXWatchEditor: View {
                 items: [.init(tag: true, title: "Person"), .init(tag: false, title: "Topic")], selection: $person)
             if person {
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    Text("X handle").font(JarvisFont.font(.subheading))
+                    Text("X handle").font(.subheadline.weight(.semibold))
                     TextField("X handle", text: $handle, prompt: Text("@handle"))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -284,7 +284,7 @@ private struct JarvisXWatchEditor: View {
             }
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 JarvisThemeHStack(spacing: .small) {
-                    Text("What matters").font(JarvisFont.font(.subheading)).accessibilityHidden(true)
+                    Text("What matters").font(.subheadline.weight(.semibold)).accessibilityHidden(true)
                     Spacer(minLength: 0)
                     JarvisIconButton(title: expandsInterest ? "Collapse What matters" : "Expand What matters",
                         systemImage: expandsInterest ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
