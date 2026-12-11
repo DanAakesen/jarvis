@@ -259,6 +259,7 @@ export function createProactiveMessageFeedbackTool(
     description: 'Record Dan’s useful or wrong feedback on one proactive PI chat message. Use the exact messageId from the recent proactive context when he says that alert was useful or wrong. Only use this for feedback from Dan, not merely because he opened or acted on an alert.',
     denyOnPhone: true,
     execution: { defaultEffect: 'action' },
+    wakeRefusal: () => 'Proactive message feedback needs a current owner chat or voice turn, not a background wake. Nothing was saved.',
     inputSchema: {
       type: 'object',
       properties: { messageId: { type: 'string', pattern: messageIdPattern.source }, rating: { type: 'string', enum: ['useful', 'wrong'] } },

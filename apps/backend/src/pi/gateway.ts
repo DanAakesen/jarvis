@@ -1401,7 +1401,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           if (segment.trim() && Array.from(segment).length <= 500) {
             yield { type: boundaries === 0 ? 'acknowledgment' : 'commentary', text: segment };
             boundaries += 1;
-          } else if (segment.trim()) retainedReply = true;
+          } else if (segment.trim()) {
+            retainedReply = true;
+          }
           segment = '';
         } else if (event.kind === 'round_calls') {
           nativeCalls += event.native;

@@ -34,6 +34,8 @@ export interface GithubCallResult {
   readonly result: unknown;
   /** Only an explicitly annotated read may have its result shortened. */
   readonly readOnly?: true;
+  /** Set when a non-read remote call timed out or disconnected so it may or may not have gone through. */
+  readonly outcomeUnknown?: true;
 }
 
 export type RemoteMcpStatus =
@@ -238,7 +240,17 @@ export function createRemoteMcpBridge(options: {
         return { outcome: 'ok', result: value, ...(readOnly ? { readOnly: true } : {}) };
       } catch (error) {
         if (signal.aborted) throw error;
-        return { outcome: 'error', result: { error: `${options.label} could not be reached. Nothing is confirmed as done.` } };
+        if (readOnly) {
+          return { outcome: 'error', result: { error: `${options.label} could not be reached. Nothing is confirmed as done.` } };
+        }
+        return {
+          outcome: 'error',
+          outcomeUnknown: true,
+          result: {
+            error: `${options.label} did not answer in time, so it may or may not have gone through. Check before trying again.`,
+            outcomeUnknown: true,
+          },
+        };
       }
     },
   };

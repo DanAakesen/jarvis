@@ -3,8 +3,9 @@ import sql from 'mssql';
 /**
  * `confirmed`: the tool's own result showed the change. `reported`: a remote server said it succeeded and Jarvis cannot verify it.
  * `unconfirmed`: the intent was recorded before the write and the outcome was never confirmed (a crash, a timeout, a partial result).
+ * `failed`: the tool returned a definite failure before or without completing the change.
  */
-export type PiActionCertainty = 'confirmed' | 'reported' | 'unconfirmed';
+export type PiActionCertainty = 'confirmed' | 'reported' | 'unconfirmed' | 'failed';
 
 export interface PiActionReceipt {
   readonly id: string;
@@ -28,6 +29,12 @@ export interface PiActionReceiptFailure {
   readonly abandon: boolean;
 }
 
+export interface DeliveredPiActionReceipt {
+  readonly certainty: PiActionCertainty;
+  readonly confirmation: string;
+  readonly createdAt: Date;
+}
+
 /**
  * A receipt is written ahead of the external write (`record`, certainty `unconfirmed`) and then settled (`settle`) or removed
  * (`discard`) when the write is known to have changed or not changed anything. A crash in between leaves the `unconfirmed` row, which
@@ -40,18 +47,20 @@ export interface PiActionReceiptFailure {
 export interface PiActionReceiptStore {
   record(action: PiActionReceipt): Promise<void>;
   settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation'>): Promise<void>;
-  discard(owner: string, id: string): Promise<void>;
+  discard(owner: string, id: string, claimToken?: string): Promise<void>;
   ready(owner: string, runId: string): Promise<void>;
   touch(owner: string, runId: string): Promise<void>;
   claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
   release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
+  latestDelivered?(owner: string, tools: readonly string[]): Promise<ReadonlyMap<string, DeliveredPiActionReceipt>>;
+  hasRecentSucceeded?(owner: string, since: Date): Promise<boolean>;
 }
 
 interface ActionRow {
   id: string; run_id: string; tool: string; certainty: PiActionCertainty; confirmation: string; delivery_attempts: number;
 }
 
-const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unconfirmed'];
+const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unconfirmed', 'failed'];
 const validUuid = (value: string): boolean =>
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(value);
 const validRunId = (value: string): boolean => validUuid(value);
@@ -95,11 +104,51 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .query(`UPDATE dbo.pi_action_receipts SET certainty = @certainty, confirmation = @confirmation,
           updated_at = SYSUTCDATETIME() WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL;`);
     },
-    async discard(ownerInput, id) {
+    async discard(ownerInput, id, claimToken) {
       ownReceipt(ownerInput, id);
-      await pool.request().input('id', sql.UniqueIdentifier, canonical(id)).input('owner', sql.UniqueIdentifier, ownerId)
+      if (claimToken !== undefined && !validUuid(claimToken)) throw new TypeError('Invalid PI action receipt claim');
+      await pool.request()
+        .input('id', sql.UniqueIdentifier, canonical(id))
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('claim', sql.UniqueIdentifier, claimToken === undefined ? null : canonical(claimToken))
         .query(`DELETE dbo.pi_action_receipts WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL
-          AND lease_owner IS NULL;`);
+          AND ((@claim IS NULL AND lease_owner IS NULL) OR (@claim IS NOT NULL AND lease_owner = @claim));`);
+    },
+
+    async latestDelivered(ownerInput, tools) {
+      if (canonical(ownerInput) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
+      const uniqueTools = [...new Set(tools.filter(tool => /^[a-z][a-z0-9_]{0,127}$/u.test(tool)))].slice(0, 50);
+      if (uniqueTools.length === 0) return new Map();
+      const request = pool.request().input('owner', sql.UniqueIdentifier, ownerId);
+      const placeholders = uniqueTools.map((tool, index) => {
+        request.input(`tool${index}`, sql.VarChar(128), tool);
+        return `@tool${index}`;
+      });
+      const result = await request.query<Pick<ActionRow, 'tool' | 'certainty' | 'confirmation'> & { created_at: Date | string }>(`WITH latest AS (
+        SELECT tool, certainty, confirmation, created_at,
+          ROW_NUMBER() OVER (PARTITION BY tool ORDER BY created_at DESC, id DESC) AS rn
+        FROM dbo.pi_action_receipts
+        WHERE owner_object_id = @owner AND message_id IS NOT NULL AND tool IN (${placeholders.join(', ')})
+      )
+      SELECT tool, certainty, confirmation, created_at FROM latest WHERE rn = 1;`);
+      const out = new Map<string, DeliveredPiActionReceipt>();
+      for (const row of result.recordset ?? []) {
+        const createdAt = row.created_at instanceof Date ? row.created_at : new Date(row.created_at);
+        out.set(row.tool, { certainty: row.certainty, confirmation: row.confirmation, createdAt });
+      }
+      return out;
+    },
+
+    async hasRecentSucceeded(ownerInput, since) {
+      if (canonical(ownerInput) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
+      const result = await pool.request()
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('since', sql.DateTime2, since)
+        .query<{ ok: number }>(`SELECT TOP (1) 1 AS ok
+          FROM dbo.pi_action_receipts
+          WHERE owner_object_id = @owner AND message_id IS NOT NULL
+            AND certainty IN ('confirmed', 'reported') AND created_at > @since;`);
+      return (result.recordset?.length ?? 0) > 0;
     },
 
     async ready(ownerInput, runId) {

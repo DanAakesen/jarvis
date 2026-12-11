@@ -25,6 +25,10 @@ const live = () => new AbortController().signal;
 const calls: string[] = [];
 const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
   name, description: `Probe ${name}. Keyword: probe.`,
+  ...(name === 'create_issue' ? { receipt: {
+    intent: () => 'create a probe issue',
+    changed: (result: Record<string, unknown>) => result.ok === true ? 'I created a probe issue.' : undefined,
+  } } : {}),
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   execute: async (_input, request) => { calls.push(`${name}:${String(request.headers['x-jarvis-message-id'])}:${String(request.jarvisPi)}`); return { ok: true }; },
 }));
@@ -33,7 +37,11 @@ function setup(...bridges: RemoteMcpBridge[]) {
   return setupWith({}, bridges);
 }
 
-function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'] }, bridges: RemoteMcpBridge[]) {
+function setupWith(options: {
+  deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'];
+  actionReceipts?: Parameters<typeof createBrainTools>[0]['actionReceipts'];
+  pushResult?: 'sent' | 'queued' | 'refused' | 'failed' | 'no_devices' | 'disabled';
+}, bridges: RemoteMcpBridge[]) {
   calls.length = 0;
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -66,12 +74,19 @@ function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainToo
       return value;
     },
   } as never;
-  const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: config.auth.ownerObjectId, push: (m) => pushes.push(m), announce: () => {}, now: () => new Date('2026-11-16T10:00:00Z') });
+  const comms = createBrainComms({
+    conversations: conversations.store,
+    ownerObjectId: config.auth.ownerObjectId,
+    push: (m) => { pushes.push(m); return options.pushResult; },
+    announce: () => {},
+    now: () => new Date('2026-11-16T10:00:00Z'),
+  });
   const app = buildApp(config, undefined, {
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} },
       { id: 'pi', tools: createBrainTools({
         registry, comms, proactive, situation,
         ...(options.deliverXFinding ? { deliverXFinding: options.deliverXFinding } : {}),
+        ...(options.actionReceipts ? { actionReceipts: options.actionReceipts } : {}),
         area: createPiArea({ vault }), now: () => new Date('2026-11-16T10:00:00Z'),
       }),
         registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges }) }],
@@ -774,5 +789,110 @@ describe('background delivery after durable actions', () => {
     expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
     expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1']);
     expect(result.result).not.toHaveProperty('changesListed');
+  }, 15_000);
+
+  it('reports the real push state and flags an unbacked action claim in message_dan', async () => {
+    let hasPriorReceipt = false;
+    const { tool, wake, conversations } = setupWith({
+      pushResult: 'refused',
+      actionReceipts: {
+        discard: async () => {},
+        hasRecentSucceeded: async () => hasPriorReceipt,
+      },
+    }, []);
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-claim-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.discovered.add('message_dan');
+    const unbacked = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I updated the calendar for the deploy window.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(unbacked.outcome).toBe('ok');
+    expect(unbacked.result).toMatchObject({
+      sent: true,
+      push: 'refused',
+      pushed: false,
+      pushNote: expect.stringContaining('approval notification was already delivered'),
+      unconfirmedActionClaim: true,
+    });
+    expect(String((unbacked.result as { pushNote?: string }).pushNote)).toContain('Do not resend');
+    expect(conversations.messages.at(-1)?.text).toContain('Note: no confirmed action receipt backs the change claimed above.');
+
+    // A Danish wake message gets the Danish note; a near-limit message is never clipped to make room for the note.
+    const danish = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Jeg har opdateret din kalender for udrulningen.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(danish.outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toContain('Bemærk: ingen bekræftet kvittering understøtter den ændring, der nævnes ovenfor.');
+
+    const nearLimit = `I updated the calendar for the deploy window. ${'a'.repeat(1_430)}`;
+    const unclipped = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: nearLimit,
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(unclipped.outcome).toBe('ok');
+    expect(unclipped.result).toMatchObject({ unconfirmedActionClaim: true });
+    expect(conversations.messages.at(-1)?.text).toBe(nearLimit);
+
+    // Once a confirmed receipt exists on the wake, a similar claim is not flagged.
+    grant.brain!.actions = [{
+      id: 'action-backed', tool: 'calendar_update_event', certainty: 'confirmed',
+      confirmation: 'I updated the deploy window on your calendar.',
+    }];
+    const backed = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I updated the calendar for the next deploy window.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(backed.outcome).toBe('ok');
+    expect(backed.result).not.toHaveProperty('unconfirmedActionClaim');
+
+    // A confirmed receipt delivered by an earlier wake within 24 hours also backs a later wake's message_dan.
+    grant.brain!.actions = [];
+    hasPriorReceipt = true;
+    const backedByPrior = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: "I've added your appointment and the travel time.",
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-claim-1'],
+      },
+    });
+    expect(backedByPrior.outcome).toBe('ok');
+    expect(backedByPrior.result).not.toHaveProperty('unconfirmedActionClaim');
+    expect(conversations.messages.at(-1)?.text).toBe("I've added your appointment and the travel time.");
+    expect(conversations.messages.at(-1)?.text).not.toContain('no confirmed action receipt');
+  }, 15_000);
+
+  it.each(['queued', 'failed'] as const)('tells the model not to resend message_dan when push state is %s', async (pushResult) => {
+    const { tool, wake } = setupWith({ pushResult }, []);
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-push-1', identity: 'github:workflow_run:43', label: 'Deploy 43',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.discovered.add('message_dan');
+    const answer = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Deploy 43 finished cleanly.',
+        category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-push-1'],
+      },
+    });
+    expect(answer.outcome).toBe('ok');
+    expect(answer.result).toMatchObject({
+      sent: true,
+      push: pushResult,
+      pushed: false,
+      pushNote: expect.stringContaining('Do not resend'),
+    });
   }, 15_000);
 });

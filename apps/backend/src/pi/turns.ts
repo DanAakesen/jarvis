@@ -34,7 +34,15 @@ export interface PiBrainRun {
     readonly needs?: MessageNeed;
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
-  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
+  actions?: {
+    readonly id: string;
+    readonly tool: string;
+    readonly confirmation: string;
+    readonly certainty: PiActionCertainty;
+    readonly receiptPersisted?: boolean;
+    /** Replay key for the call that opened this receipt, used to reconcile retries of an unconfirmed wake write. */
+    readonly asked?: string;
+  }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */

@@ -162,5 +162,43 @@ describe('a server that scales from zero', () => {
     expect((await bridge.tools(signal(), 2_000)).map(({ name }) => name)).toEqual(['az_issue_write']);
     expect(bridge.status()).toEqual({ state: 'ready' });
   });
+
+  it('marks a non-read remote call failure as outcomeUnknown while keeping a read failure clean', async () => {
+    const bridge = createRemoteMcpBridge({
+      url: 'https://gh.example', prefix: 'gh_', label: 'GitHub', token: async () => 't',
+      fetch: (async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { method?: string };
+        if (body.method === 'initialize') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26' } }), {
+            headers: { 'content-type': 'application/json', 'mcp-session-id': 's1' },
+          });
+        }
+        if (body.method === 'notifications/initialized') {
+          return new Response('', { status: 202 });
+        }
+        if (body.method === 'tools/list') {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0', id: 2, result: {
+              tools: [
+                { name: 'issue_write', description: 'Write issue', inputSchema: { type: 'object' } },
+                { name: 'issue_read', description: 'Read issue', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+              ],
+            },
+          }), { headers: { 'content-type': 'application/json' } });
+        }
+        throw new Error('socket timeout');
+      }) as unknown as typeof fetch,
+    });
+    await bridge.tools(signal());
+    const write = await bridge.call('gh_issue_write', {}, signal());
+    expect(write).toMatchObject({
+      outcome: 'error',
+      outcomeUnknown: true,
+      result: { outcomeUnknown: true, error: expect.stringContaining('did not answer in time') },
+    });
+    const read = await bridge.call('gh_issue_read', {}, signal());
+    expect(read).toMatchObject({ outcome: 'error' });
+    expect(read.outcomeUnknown).toBeUndefined();
+  });
 });
 

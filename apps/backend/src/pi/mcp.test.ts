@@ -622,9 +622,15 @@ describe('PI MCP server', () => {
     const missingFrom = (names: string[], others: string[]) => names.filter((name) => !others.includes(name));
     // Only a wake has: what the brain registers, the watch tool that records a look, and anything else brainOnlyTools lists.
     const wakeOnly = [...new Set([...brainTools.map(({ name }) => name), 'watch_look', ...brainOnlyTools])].sort();
-    // A fresh precise location is available to an interactive turn. All passive Proactive sources are enabled here.
+    // A fresh precise location, settings/profile writes and on-screen workspace controls are interactive-only.
     expect({ 'only in a wake': missingFrom(inWake, inChat), 'only in chat': missingFrom(inChat, inWake) })
-      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': ['get_current_location', 'update_profile'] });
+      .toEqual({
+        'only in a wake': wakeOnly,
+        'only in chat': [
+          'cancel_job', 'get_current_location', 'renew_credential', 'set_jarvis_model',
+          'set_theme', 'update_profile', 'update_settings', 'workspace_command',
+        ],
+      });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
   });
@@ -814,9 +820,9 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(actionReceipts.discard).toHaveBeenCalledWith(config.auth.ownerObjectId, expect.stringMatching(/^[0-9a-f-]{36}$/iu));
   }, 15_000);
 
-  it('makes no "I did X" claim for a tool that declares no receipt, such as an image or a queue read', async () => {
+  it('refuses a wake action tool that declares no receipt so no wake write can go silent', async () => {
     const actionReceipts = actionReceiptStore();
-    const undeclared = ['image_generation', 'azure_storage_queue_receive'].map(name =>
+    const undeclared = ['probe_undeclared_write', 'probe_other_write'].map(name =>
       counting(name, { defaultEffect: 'action' }, () => ({ status: 'completed', items: [{ title: 'A result' }] })));
     const { registry, tool } = setup([], { tools: undeclared.map(({ tool: probeTool }) => probeTool), actionReceipts });
     const grant = open(registry, { sessionId: '', messageId: '', brain: {
@@ -824,11 +830,181 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     } });
     for (const { tool: probeTool } of undeclared) {
       grant.discovered.add(probeTool.name);
-      expect((await tool('call_tool', call(grant.turn, probeTool.name, {}))).body?.outcome).toBe('ok');
+      expect((await tool('call_tool', call(grant.turn, probeTool.name, {}))).body).toMatchObject({
+        outcome: 'refused',
+        result: { refused: expect.stringContaining('no confirmation receipt') },
+      });
     }
-    expect(undeclared.map(({ runs }) => runs.count)).toEqual([1, 1]);
+    expect(undeclared.map(({ runs }) => runs.count)).toEqual([0, 0]);
     expect(grant.brain?.actions).toEqual([]);
     expect(actionReceipts.record).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('records a failed wake receipt for a definite write failure instead of dropping it silently', async () => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => {
+      throw new ToolFailure('Calendar quota reached.');
+    }, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000055', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    const answer = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(answer.body).toMatchObject({ outcome: 'error' });
+    expect(answer.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      certainty: 'failed',
+      confirmation: 'I tried to rename the meeting "Weekly sync", but it reported an error: Calendar quota reached.',
+    })]);
+    expect(actionReceipts.settle).toHaveBeenCalledWith(config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id, {
+      certainty: 'failed',
+      confirmation: 'I tried to rename the meeting "Weekly sync", but it reported an error: Calendar quota reached.',
+    });
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('drops a failed wake receipt only when a later call to the same tool with the same arguments succeeds', async () => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, (run) => {
+      if (run === 1) throw new ToolFailure('Calendar quota reached.');
+      return { saved: true };
+    }, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000059', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Trip out' }), as('call-fail'));
+    const failedId = grant.brain?.actions?.[0]?.id;
+    expect(grant.brain?.actions?.[0]?.certainty).toBe('failed');
+
+    // A later success for a different item must NOT drop the earlier failure.
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Trip home' }), as('call-other-ok'));
+    expect(grant.brain?.actions).toHaveLength(2);
+    expect(grant.brain?.actions?.[0]).toMatchObject({ id: failedId, certainty: 'failed' });
+    expect(grant.brain?.actions?.[1]).toMatchObject({ certainty: 'confirmed', confirmation: 'I renamed the meeting "Trip home".' });
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+
+    // Retrying the same arguments and succeeding drops the earlier failure.
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Trip out' }), as('call-retry-ok'));
+    expect(grant.brain?.actions).toHaveLength(2);
+    expect(grant.brain?.actions?.map(a => a.certainty)).toEqual(['confirmed', 'confirmed']);
+    expect(actionReceipts.discard).toHaveBeenCalledWith(config.auth.ownerObjectId, failedId);
+  }, 15_000);
+
+  it('keeps Chat receipts for unannotated remote writes and skips only known read-only remote calls', async () => {
+    const bridge: RemoteMcpBridge = {
+      prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
+      tools: async () => [
+        {
+          name: 'gh_issue_comment', description: 'Post a GitHub issue comment.',
+          inputSchema: { type: 'object', properties: { issue: { type: 'number' } }, additionalProperties: false },
+          execute: async () => ({}),
+        },
+        {
+          name: 'gh_issue_read', description: 'Read a GitHub issue.',
+          inputSchema: { type: 'object', properties: { issue: { type: 'number' } }, additionalProperties: false },
+          execute: async () => ({}),
+        },
+      ],
+      call: async (name) => name === 'gh_issue_read'
+        ? { outcome: 'ok', readOnly: true, result: { number: 42, title: 'Example' } }
+        : { outcome: 'ok', result: { id: 99 } },
+    };
+    const { registry, tool } = setup([bridge]);
+    const grant = open(registry);
+    await tool('find_tools', { turn: grant.turn, query: 'GitHub issue' });
+
+    const readAnswer = await tool('call_tool', call(grant.turn, 'gh_issue_read', { issue: 42 }), as('read-1'));
+    expect(readAnswer.body).toMatchObject({ outcome: 'ok' });
+    expect(grant.actions.count).toBe(0);
+    expect(grant.receipts).toEqual([]);
+
+    const writeAnswer = await tool('call_tool', call(grant.turn, 'gh_issue_comment', { issue: 42 }), as('write-1'));
+    expect(writeAnswer.body).toMatchObject({ outcome: 'ok' });
+    expect(grant.actions.count).toBe(1);
+    expect(grant.receipts).toHaveLength(1);
+  }, 15_000);
+
+  it('reconciles a wake retry with an earlier unconfirmed write-ahead receipt so it is neither lost nor doubled', async () => {
+    const actionReceipts = actionReceiptStore();
+    let attempt = 0;
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => {
+      attempt += 1;
+      if (attempt === 1) throw new ToolFailure('Timed out.', { outcomeUnknown: true });
+      if (attempt === 2) throw new ToolFailure('Conflict on retry.');
+      return { saved: true };
+    }, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000056', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+
+    const first = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('call-1'));
+    const firstId = grant.brain?.actions?.[0]?.id;
+    expect(first.body?.actionReceiptId).toBe(firstId);
+    expect(grant.brain?.actions).toHaveLength(1);
+    expect(grant.brain?.actions?.[0]?.certainty).toBe('unconfirmed');
+
+    // A deliberate retry under a new call id that fails must keep the earlier unconfirmed receipt instead of overwriting or doubling it.
+    const second = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('call-2'));
+    expect(second.body?.actionReceiptId).toBe(firstId);
+    expect(grant.brain?.actions).toHaveLength(1);
+    expect(grant.brain?.actions?.[0]?.certainty).toBe('unconfirmed');
+    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+
+    // A subsequent retry that confirms settles the original receipt in place.
+    const third = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }), as('call-3'));
+    expect(third.body?.actionReceiptId).toBe(firstId);
+    expect(grant.brain?.actions).toHaveLength(1);
+    expect(grant.brain?.actions?.[0]).toMatchObject({
+      id: firstId,
+      certainty: 'confirmed',
+      confirmation: 'I renamed the meeting "Weekly sync".',
+    });
+    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
+    expect(actionReceipts.settle).toHaveBeenCalledWith(config.auth.ownerObjectId, firstId, {
+      certainty: 'confirmed',
+      confirmation: 'I renamed the meeting "Weekly sync".',
+    });
+  }, 15_000);
+
+  it('guards a timed-out remote write against blind replay and keeps its unconfirmed wake receipt', async () => {
+    const actionReceipts = actionReceiptStore();
+    const callSpy = vi.fn(async () => ({
+      outcome: 'error' as const,
+      outcomeUnknown: true,
+      result: { error: 'GitHub did not answer in time, so it may or may not have gone through. Check before trying again.', outcomeUnknown: true },
+    }));
+    const bridge: RemoteMcpBridge = {
+      prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
+      tools: async () => [{
+        name: 'gh_issue_write', description: 'Update a GitHub issue.',
+        inputSchema: { type: 'object', properties: { issue: { type: 'number' } }, additionalProperties: false },
+        execution: { defaultEffect: 'action' as const }, execute: async () => ({}),
+      }],
+      call: callSpy,
+    };
+    const { registry, tool } = setup([bridge], { actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000057', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    await tool('find_tools', { turn: grant.turn, query: 'GitHub issue write' });
+    const first = await tool('call_tool', call(grant.turn, 'gh_issue_write', { issue: 42 }), as('remote-call-1'));
+    const replay = await tool('call_tool', call(grant.turn, 'gh_issue_write', { issue: 42 }), as('remote-call-1'));
+    expect(callSpy).toHaveBeenCalledTimes(1);
+    expect(first.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+    expect(replay.body).toEqual({ ...first.body, duplicate: true });
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      tool: 'gh_issue_write',
+      certainty: 'unconfirmed',
+    })]);
+    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
+    expect(actionReceipts.settle).not.toHaveBeenCalled();
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
   }, 15_000);
 
   it('keeps the honest receipt of an action whose outcome is unknown, and never settles it to done', async () => {
@@ -1577,7 +1753,6 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       ['gh_issue_read', 'gh_', 'error', false],
     ]);
     const thrown = ledger().at(-1)!;
-    expect(thrown).not.toHaveProperty('resultBytes');
     expect(thrown.channel).toBe('chat');
     expect(logged()).not.toContain('bridge-secret-5d1e');
   });

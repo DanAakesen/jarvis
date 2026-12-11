@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { MAX_CATALOGUE_BYTES, MAX_TOOL_DESCRIPTION_CHARACTERS, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool, type RegisteredTool } from '../core/tool-registry.js';
 import { readOnlyTools, writingTools } from '../core/tool-effects.js';
+import { isBrainOnlyTool } from './brain/policy.js';
 import { compactLargeSchema } from './compact-schema.js';
 import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js';
 import { coreGroup } from './conformance/groups/core.testkit.js';
@@ -134,6 +135,49 @@ describe('composition', () => {
     // merged value, so an identical second declaration passes: that is harmless, it repeats the row.
     expect(Object.entries(writingTools).filter(([name, effect]) => !isDeepStrictEqual(tools.find((tool) => tool.name === name)?.execution, effect)).map(([name]) => name),
       'a tool is in writingTools (core/tool-effects.ts) and its own execution metadata says something else: keep one of the two').toEqual([]);
+  });
+
+  it('requires every wake-reachable action tool to declare a receipt or refuse its writes in a wake', () => {
+    const missing: string[] = [];
+    for (const tool of tools) {
+      if (!isWakeTool(tool.name) || isBrainOnlyTool(tool.name) || isSituationActivationTool(tool.name)) continue;
+      if (tool.receipt !== undefined) continue;
+      const meta = tool.execution;
+      if (!meta) continue;
+      const cases: { label: string; args: Record<string, unknown> }[] = [];
+      if (meta.operation) {
+        const { field, effects } = meta.operation;
+        for (const op of Object.keys(effects)) {
+          if (op === '*') {
+            cases.push({ label: `${field}=<default>`, args: {} });
+            cases.push({ label: `${field}=<other>`, args: { [field]: '__other__' } });
+          } else {
+            const value = op === 'true' ? true : op === 'false' ? false : op;
+            cases.push({ label: `${field}=${op}`, args: { [field]: value } });
+          }
+        }
+        if (!Object.hasOwn(effects, '*')) cases.push({ label: `${field}=<omitted>`, args: {} });
+      } else {
+        cases.push({ label: 'default', args: {} });
+      }
+      for (const { label, args } of cases) {
+        if (effectOf(tool, args) !== 'action') continue;
+        if (!tool.wakeRefusal?.(args)) missing.push(`${tool.name} (${label})`);
+      }
+    }
+    expect(missing, 'wake-reachable action tools without receipt or explicit wakeRefusal').toEqual([]);
+    const weather = tools.find((tool) => tool.name === 'weather');
+    expect(weather).toBeDefined();
+    expect(isWakeTool('weather')).toBe(true);
+    expect(effectOf(weather!, { report: false })).toBe('read');
+    expect(weather!.wakeRefusal?.({ report: false })).toBeUndefined();
+    expect(weather!.wakeRefusal?.({})).toContain('report: false');
+    for (const gymName of ['gym_lifts', 'gym_sessions']) {
+      const gym = tools.find((tool) => tool.name === gymName);
+      expect(gym).toBeDefined();
+      expect(effectOf(gym!, { operation: 'list' })).toBe('read');
+      expect(gym!.wakeRefusal?.({ operation: 'list' })).toBeUndefined();
+    }
   });
 });
 
