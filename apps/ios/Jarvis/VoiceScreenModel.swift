@@ -50,7 +50,6 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var captionEntries: [VoiceCaptionEntry] { captions.entries }
     private(set) var errorMessage: String?
     private(set) var camera: VoiceCameraCapture?
-    private(set) var photoIsReady = false
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
     /// True while Jarvis runs a tool for the current turn, so the orb can act. The voice socket reports no tool
@@ -88,8 +87,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var voiceSessionID: String?
     private var liveStreamTask: Task<Void, Never>?
     private var activeResponseID: String?
-    /// The picture taken in the camera screen; it goes to Jarvis with the next question and is shown until then.
-    private(set) var photoForNextTurn: Data?
+    /// The picture taken in the camera screen, shown in the window slot while and after it goes to Jarvis.
+    private(set) var sharedPhoto: Data?
+    private(set) var photoIsSent = false
     private var sessionGeneration = 0
     private var isStarting = false
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
@@ -182,8 +182,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 }
             }
             if arguments.contains("--screenshot-voice-photo") {
-                photoForNextTurn = JarvisStandInPicture.jpegData()
-                photoIsReady = true
+                sharedPhoto = JarvisStandInPicture.jpegData()
+                photoIsSent = true
             }
 #endif
         }
@@ -584,8 +584,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         isScreenSharing = false
         visualInputUnavailable = false
         updateLiveStream()
-        photoForNextTurn = nil
-        photoIsReady = false
+        closePhoto()
         sentMedia = []
         if let endingClient {
             do {
@@ -735,20 +734,50 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
 
-    /// Takes a picture from the camera screen to go with the next question; `JarvisPhotoEncoder` brings it down to the
-    /// size the upload accepts.
+    /// Sends a picture from the camera screen to Jarvis at once; `JarvisPhotoEncoder` brings it down to the size the
+    /// upload accepts. The voice relay may refuse it (`not_supported`), which `disableVisualInput` reports.
     func attachPhoto(_ jpeg: Data) {
         guard let frame = JarvisPhotoEncoder.voiceFrame(from: jpeg) else {
             errorMessage = JarvisVoiceLocalization.string(.frameUnavailable)
             return
         }
-        photoForNextTurn = frame
-        photoIsReady = true
+        guard !visualInputUnavailable else {
+            errorMessage = JarvisVoiceLocalization.string(.visualUnavailable)
+            return
+        }
+        guard let sessionClient, let httpClient, let voiceSessionID else {
+            errorMessage = JarvisVoiceLocalization.string(.unavailable)
+            return
+        }
+        sharedPhoto = frame
+        photoIsSent = false
+        let generation = sessionGeneration
+        let itemID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let question = JarvisVoiceLocalization.string(.photoQuestion)
+        Task { @MainActor in
+            do {
+                let uploaded = try await httpClient.uploadVoiceFrame(
+                    sessionId: voiceSessionID, jpeg: frame, question: question, turnId: itemID
+                )
+                guard self.sessionGeneration == generation else { return }
+                try await sessionClient.sendScreenContext(try VoiceScreenContext(
+                    source: .camera, capturedAt: uploaded.capturedAt, question: question,
+                    frameId: uploaded.frameId, itemId: itemID
+                ))
+                guard self.sessionGeneration == generation else { return }
+                record(media: .photo, jpeg: frame)
+                if sharedPhoto == frame { photoIsSent = true }
+            } catch {
+                guard self.sessionGeneration == generation else { return }
+                errorMessage = JarvisVoiceLocalization.string(.frameUnavailable)
+                if sharedPhoto == frame { closePhoto() }
+            }
+        }
     }
 
-    func discardPhoto() {
-        photoForNextTurn = nil
-        photoIsReady = false
+    func closePhoto() {
+        sharedPhoto = nil
+        photoIsSent = false
     }
 
     func setScreenSharing(_ enabled: Bool) async {
@@ -853,7 +882,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             }
         case .transcriptionCompleted(let transcript, let itemID):
             captions.receive(message)
-            if isCameraEnabled || photoForNextTurn != nil { inspectCameraTurn(transcript, itemID: itemID) }
+            if isCameraEnabled { inspectCameraTurn(transcript, itemID: itemID) }
             else if isScreenSharing { inspectScreenTurn() }
         case .audioDelta(_, let base64, let responseID, _):
             mapSpeech.stop()
@@ -1164,8 +1193,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         voiceSessionID = nil
         activeResponseID = nil
         isMuted = false
-        photoForNextTurn = nil
-        photoIsReady = false
+        closePhoto()
         if errorMessage == nil { errorMessage = JarvisVoiceLocalization.string(.unavailable) }
         stopAudio()
         await liveActivity.end()
@@ -1174,16 +1202,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func inspectCameraTurn(_ question: String, itemID: String) {
         guard let sessionClient, let httpClient, let voiceSessionID,
-              let jpeg = photoForNextTurn ?? camera?.latestFrame() else {
+              let jpeg = camera?.latestFrame() else {
             Task { try? await sessionClient?.sendScreenContextUnavailable(
                 itemID: itemID,
                 reason: .captureFailed
             ) }
             return
         }
-        record(media: photoForNextTurn == nil ? .video : .photo, jpeg: jpeg)
-        photoForNextTurn = nil
-        photoIsReady = false
+        record(media: .video, jpeg: jpeg)
         let generation = sessionGeneration
         Task { @MainActor in
             do {
@@ -1283,8 +1309,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         camera?.stop()
         camera = nil
         isCameraEnabled = false
-        photoForNextTurn = nil
-        photoIsReady = false
+        closePhoto()
+        sentMedia = []
         isScreenSharing = false
         screenShareBridge.requestStop()
         updateLiveStream()

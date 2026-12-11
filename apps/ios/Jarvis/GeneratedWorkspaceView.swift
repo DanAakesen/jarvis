@@ -439,10 +439,14 @@ private struct ChartRenderer: View {
         .chartXScale(domain: xDomain)
         .chartYScale(domain: yDomain)
         .chartXAxis {
-            AxisMarks(values: xAxisValues(maxLabels: fitsVoiceWindow ? max(2, Int(width / 76)) : 6)) { value in
-                AxisValueLabel {
-                    if let number = value.as(Double.self) {
+            let values = xAxisValues(maxLabels: fitsVoiceWindow ? max(2, Int(width / 76)) : 6)
+            AxisMarks(values: values) { value in
+                let number = value.as(Double.self)
+                // The last label ends at its tick, so it stays inside the plot instead of being cut at the edge.
+                AxisValueLabel(anchor: number != nil && number == values.last ? .topTrailing : .top) {
+                    if let number {
                         Text(xLabel(number))
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }

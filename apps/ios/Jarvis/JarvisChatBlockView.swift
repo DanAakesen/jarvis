@@ -582,8 +582,14 @@ private struct ChatBlockChartPanelView: View {
         .chartYScale(domain: panel.domain)
         .chartXSelection(value: $selectedLabel)
         .chartXAxis {
-            AxisMarks(values: axisLabels) { _ in
-                AxisValueLabel()
+            AxisMarks(values: axisLabels) { value in
+                // The last label ends at its tick, so it stays inside the plot instead of being cut at the edge.
+                AxisValueLabel(anchor: value.as(String.self) == axisLabels.last ? .topTrailing : .top) {
+                    if let label = value.as(String.self) {
+                        Text(label)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
             }
         }
         .chartYAxis {
