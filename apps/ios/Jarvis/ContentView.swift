@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
+    @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
     @State private var shell = JarvisShellModel()
     /// The window's safe area, reported by UIKit after layout (`JarvisWindowInsetsReader`). Never read from the
     /// window while a body is evaluated: that re-enters SwiftUI's update and freezes the shell (#2395).
@@ -493,7 +494,10 @@ struct ContentView: View {
                 onSyncAppleHealth: refreshAppleHealth
             )
         } else if destination == .calendar {
-            JarvisCalendarPage(source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language) {
+            JarvisCalendarPage(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                openRequest: $calendarOpenRequest
+            ) {
                 await todayModel.refresh(force: true)
             }
         } else if destination == .chat {
@@ -620,6 +624,10 @@ struct ContentView: View {
             openingReplyTarget = replyTarget
             replyOpenRevision += 1
             navigate(to: .chat)
+        case .calendarEvent(let event):
+            openingProactiveItemID = nil
+            calendarOpenRequest = JarvisCalendarOpenRequest(target: event)
+            navigate(to: .calendar)
         }
     }
 

@@ -66,6 +66,8 @@ export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | '
 export interface FindingInput {
   /** Set by the reminder ticker for an occurrence that is due for delivery. */
   shareReminderInChat?: true;
+  /** The Chat line in place of `Reminder: <title>`; an event alert that was not delivered says so (#2413). */
+  reminderChatText?: string;
   dedupeKey: string;
   /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
   adoptDatedInboxKey?: true;
