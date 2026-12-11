@@ -23,6 +23,12 @@ public struct JarvisSwiftUITheme: Sendable {
         public let card: CGFloat
         public let surface: CGFloat
         public let pill: CGFloat
+        /// The Corners setting as a multiplier on the radii as drawn: 1 at the default, 2 at the top, 0 at square.
+        public let scale: CGFloat
+
+        /// A radius the design draws at `value` points that has no token of its own, scaled with the Corners setting.
+        /// `RoundedRectangle` stops at half its shortest side, so a large setting makes a pill, not a broken shape.
+        public func scaled(_ value: CGFloat) -> CGFloat { value * scale }
     }
 
     public struct Size: Sendable {
@@ -90,8 +96,10 @@ public struct JarvisSwiftUITheme: Sendable {
             xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical),
             watchCardInset: CGFloat(spec.spacing.watchCardInset)
         )
+        let baselineSurface = JarvisThemeSpec.baseline.radius.surface
         radius = .init(tiny: CGFloat(spec.radius.tiny), control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
-                       surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill))
+                       surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill),
+                       scale: baselineSurface > 0 ? CGFloat(spec.radius.surface / baselineSurface) : 1)
         size = .init(touchTarget: CGFloat(spec.size.touchTarget), icon: CGFloat(spec.size.icon),
                      statMinimumWidth: CGFloat(spec.size.statMinimumWidth),
                      skeletonLineHeight: CGFloat(spec.size.skeletonLineHeight),

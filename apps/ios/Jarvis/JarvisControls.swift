@@ -48,9 +48,7 @@ struct JarvisGlassBackground: ViewModifier {
         if let customShape { return customShape }
         if isCircle { return AnyShape(Circle()) }
         if let cornerRadius {
-            let baseline = JarvisSwiftUITheme.baseline.radius.surface
-            let scale = baseline > 0 ? theme.radius.surface / baseline : 1
-            return AnyShape(RoundedRectangle(cornerRadius: cornerRadius * scale, style: .continuous))
+            return AnyShape(RoundedRectangle(cornerRadius: theme.radius.scaled(cornerRadius), style: .continuous))
         }
         return AnyShape(Capsule())
     }

@@ -34,8 +34,18 @@ final class JarvisThemeSpecTests: XCTestCase {
 
         let outOfRange = Data("{\"density\":\"compact\",\"radius\":90,\"motionScale\":4}".utf8)
         let decoded = try JSONDecoder().decode(JarvisThemeProfile.self, from: outOfRange)
-        XCTAssertEqual(decoded.radius, 24)
+        XCTAssertEqual(decoded.radius, 48)
         XCTAssertEqual(decoded.motionScale, 2)
+    }
+
+    func testCornersSettingScalesEveryRadiusLinearlyAndKeepsThePill() {
+        for (setting, factor) in [(0.0, 0.0), (24, 1), (48, 2)] {
+            let radius = JarvisResolvedTheme(spec: .baseline, profile: .init(radius: setting)).radius
+            XCTAssertEqual([radius.tiny, radius.control, radius.card, radius.surface], [3, 6, 10, 12].map { $0 * factor })
+            XCTAssertEqual(radius.pill, 999)
+        }
+        XCTAssertEqual(JarvisResolvedTheme(spec: .baseline, profile: .init(radius: 36)).radius.surface, 18)
+        XCTAssertEqual(JarvisThemeProfile(radius: 80).radius, 48)
     }
 
     func testStoredAccentsSelectTheThemeAndDropTheOldCyanSecondary() {
