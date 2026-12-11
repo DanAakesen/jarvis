@@ -82,9 +82,16 @@
 "settings.dark" = "Dark";
 "settings.system" = "System";
 "settings.tone" = "Tone";
-"settings.responseStyle" = "Response style";
+"settings.responseStyle" = "Response length";
 "settings.instructions" = "Custom instructions";
-"settings.identityDescription" = "Description";
+"settings.soul" = "Soul";
+"settings.aboutMe" = "About me";
+"settings.profileHistory" = "History and undo";
+"settings.currentProfileRevision" = "Current";
+"settings.profileHistoryEmpty" = "Profile changes will appear here.";
+"settings.profileSources" = "Dan messages";
+"settings.restore" = "Restore";
+"settings.revision" = "revision";
 "settings.showWork" = "Show work";
 "settings.voice.minimizeWindows" = "Minimise windows when Voice starts";
 "settings.researchDepth" = "Research depth";
@@ -98,10 +105,6 @@
 "settings.low" = "Low";
 "settings.medium" = "Medium";
 "settings.high" = "High";
-"settings.personality.warm" = "Warm";
-"settings.personality.direct" = "Direct";
-"settings.personality.playful" = "Playful";
-"settings.personality.butler" = "British butler";
 "settings.concise" = "Concise";
 "settings.balanced" = "Balanced";
 "settings.detailed" = "Detailed";
@@ -194,4 +197,3 @@
 "settings.primaryColour" = "Primary colour";
 "settings.secondaryColour" = "Secondary colour";
 "settings.restoreColours" = "Restore default colours";
-"settings.row.xWatchlist" = "People and topics on X";

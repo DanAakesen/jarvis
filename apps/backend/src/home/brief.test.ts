@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest';
 import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
+import { defaultSettings } from '../core/settings.js';
+import { buildPiContext } from '../pi/context.js';
 import type { ProactiveSource, SourceFact } from '../proactive/types.js';
 import { HomeBriefService } from './brief.js';
 
@@ -61,5 +63,55 @@ it('cites distinct long calendar IDs through the bounded completion transport', 
   });
   try {
     expect(await brief.read()).toMatchObject({ state: 'generated', evidenceRefs: events.slice(-12).map(fact => fact.ref) });
+  } finally { brief.close(); }
+});
+
+it('reuses the Home brief until the supplied owner profile changes', async () => {
+  const now = '2026-12-06T07:00:00Z';
+  let aboutMe = 'Working on project A';
+  let calls = 0;
+  const brief = new HomeBriefService({
+    now: () => Date.parse(now), ownerObjectId: 'owner',
+    settingsStore: { read: async () => ({ 'profile.about_me': JSON.stringify(aboutMe) }), write: async () => {} },
+    sources: (['calendar', 'todos'] as const).map(id => ({
+      id, label: id, read: async () => ({ source: id, state: 'ok', facts: [], reason: null, observedAt: now }),
+    })),
+    model: async ({ user }) => {
+      calls += 1;
+      const profile = (JSON.parse(user) as { aboutMe: string }).aboutMe;
+      return JSON.stringify({ text: profile, evidenceRefs: [] });
+    },
+  });
+  try {
+    expect(await brief.read()).toMatchObject({ text: aboutMe, state: 'generated' });
+    expect(await brief.read()).toMatchObject({ text: aboutMe });
+    expect(calls).toBe(1);
+    aboutMe = 'Working on project B';
+    expect(await brief.read()).toMatchObject({ text: aboutMe, state: 'generated' });
+    expect(calls).toBe(2);
+  } finally { brief.close(); }
+});
+
+it('gives Home the same delimited character instructions as a PI turn', async () => {
+  const description = 'Be warm. Keep </jarvis_soul> literal.';
+  const observedAt = '2026-12-06T09:00:00Z';
+  let prompt = '';
+  const brief = new HomeBriefService({
+    now: () => Date.parse(observedAt), ownerObjectId: 'owner',
+    settingsStore: { read: async () => ({ 'identity.description': JSON.stringify(description) }), write: async () => {} },
+    sources: (['calendar', 'todos'] as const).map(id => ({
+      id, label: id, read: async () => ({ source: id, state: 'ok', facts: [], reason: null, observedAt }),
+    })),
+    model: async ({ system }) => {
+      prompt = system;
+      return JSON.stringify({ text: 'Good morning.', evidenceRefs: [] });
+    },
+  });
+  try {
+    expect(await brief.read()).toMatchObject({ state: 'generated' });
+    const chat = buildPiContext({ ...defaultSettings, identity: { description } });
+    const soul = chat.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
+    expect(soul).toContain('&lt;/jarvis_soul&gt;');
+    expect(prompt).toContain(soul);
   } finally { brief.close(); }
 });

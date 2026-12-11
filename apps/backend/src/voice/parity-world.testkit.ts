@@ -4,13 +4,13 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { createConversationModule } from '../core/conversation.js';
 import { coreModule } from '../core/index.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { defaultSettings } from '../core/settings.js';
+import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
 import type { GoogleApiClient } from '../google/api-client.js';
@@ -263,7 +263,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     async failed() {},
   };
 
-  const persona = buildPiContext(defaultSettings, defaultAwayModeState, buildPiEnvironment({}));
+  const persona = buildPiContext(defaultSettings, buildPiEnvironment({}));
   const foundry = createScriptedFoundry<ParityWorld>({ world: () => world, callMcp: (tool, args) => world.mcp(tool, args) });
   const gateway = createPiGateway({
     projectEndpoint: 'https://foundry.example/api/projects/jarvis', agentName: 'jarvis-pi', owner: parityOwner,
@@ -352,6 +352,8 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
 
   const toolCallStore = { record: async (call: ToolCallRecord) => { store.toolCalls.push(call); } };
   const app = buildApp(config, logger, {
+    approvalInterpreter: createApprovalInterpreter({ model: async () =>
+      JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     proactiveConversationContext: createProactiveConversationContext(

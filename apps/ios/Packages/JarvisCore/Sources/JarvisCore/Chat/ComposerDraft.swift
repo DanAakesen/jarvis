@@ -11,6 +11,12 @@ public struct ComposerDraft: Equatable, Sendable {
 
     public mutating func replace(with text: String) { self.text = text }
 
+    public mutating func appendDictation(_ transcript: String) {
+        guard !transcript.isEmpty else { return }
+        if let last = text.last, !last.isWhitespace { text.append(" ") }
+        text.append(transcript)
+    }
+
     public mutating func edit(_ text: String, revision: UUID) {
         guard revision == self.revision else { return }
         self.text = text

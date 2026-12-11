@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
@@ -16,7 +16,12 @@ import {
   noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
+import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
+import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
+import { safeActionConfirmation } from './brain/comms.js';
+import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { intentOf, type ToolReceipt } from '../core/tool-receipt.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -24,7 +29,7 @@ const maxResultCharacters = 24_000;
 const resultShortenedNote = 'Result shortened; narrow the query by limit, date range or path and call again.';
 const firstItemOmittedNote = 'Result shortened; the first array item did not fit, so narrow the query.';
 const resultMetadataKeys = new Set([
-  'confirmation', 'receipt', 'receipts', 'verifiedRef',
+  'confirmation', 'receipt', 'receipts', 'verifiedRef', 'evidence',
   'next', 'nextCursor', 'nextPageToken', 'nextOffset', 'nextLink', 'hasMore', 'pageInfo', 'page', 'perPage', 'offset', 'limit',
   'coverage', 'incompleteResults', 'partial', 'status', 'truncated', 'warning', 'warnings',
 ]);
@@ -32,8 +37,10 @@ const resultMetadataKeys = new Set([
 const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
 const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
+/** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
+const turnWhere = 'Pass as turn the jt- value of the [Turn jt-... | local time] line that opens the latest message, also when context and notes follow that line.';
 
-const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value from the current message.');
+const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value of the [Turn jt-... | local time] line that opens the latest message.');
 const findSchema = z.object({ turn, query: z.string().min(2).max(100) }).strict();
 const callSchema = z.object({
   turn,
@@ -75,6 +82,57 @@ function text(value: unknown, isError = false): CallToolResult {
 
 function say(body: { readonly outcome: Outcome } & Record<string, unknown>, isError = false, extra: Pick<Settled, 'provider' | 'truncated'> = {}): Settled {
   return { reply: text(body, isError), outcome: body.outcome, ...extra };
+}
+
+const searchedFor = (where: string) => (args: Record<string, unknown>) =>
+  `would have searched ${where} for ${JSON.stringify(typeof args.query === 'string' ? args.query : '')} (paid per call)`;
+const would = (what: string) => () => `would have tried to ${what}`;
+
+/**
+ * Tools that only read, but that a rehearsed wake still does not run: they cost money per call, show something to the owner or
+ * reach one of his devices. The registry has no mark for either, so they are listed here, in one place.
+ */
+export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, unknown>) => string>> = {
+  search_x: searchedFor('X'),
+  search_web: searchedFor('the web'),
+  apple_maps: would('look up Apple Maps on the iPhone or the server'),
+  show_in_chat: would('show a block in Chat'),
+  health_show: would('show Health data on screen'),
+  show_knowledge: would('open the knowledge graph on screen'),
+  pin_restore: would('restore a pinned window on screen'),
+  workspaces_open: would('open a saved item on screen'),
+  folio_open: would('open a saved item on screen'),
+  pc_active_window: would('read the active window on the PC'),
+  pc_browser_snapshot: would('read the browser page on the PC'),
+  pc_browser_tabs: would('read the browser tabs on the PC'),
+  pc_clipboard_read: would('read the clipboard on the PC'),
+};
+
+/**
+ * A rehearsed wake's answer for a tool that would have changed something: the tool does not run, the rehearsal log says what it would
+ * have tried, and the model is told it succeeded so the wake goes on as it would have.
+ */
+function rehearsalStub(grant: PiTurnGrant, tool: string, args: Record<string, unknown>, receipt: ToolReceipt | undefined): Settled {
+  const held = Object.hasOwn(rehearsalHeldReads, tool) ? rehearsalHeldReads[tool] : undefined;
+  const note = held ? held(args) : `would have tried to ${receipt ? intentOf(receipt, args) : `run ${tool}`}`;
+  const calls = grant.brain!.rehearsal!.calls;
+  calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note });
+  grant.results.push({ tool, outcome: 'ok' });
+  // A would-be event gets a stand-in id, so a later call that refers to it, such as a travel block to it, can be rehearsed too.
+  const eventId = tool === 'calendar_create_event' ? { eventId: `rehearsal-event-${calls.length}` } : {};
+  // A would-be change is told as a real one is: its receipt joins the wake's actions, so the rehearsal shows the would-be notice.
+  const told = receipt ? receiptOutcome(receipt, args, { ...args, status: 'completed', commit: 'rehearsal' }) : undefined;
+  if (told?.kind === 'changed') grant.brain!.actions?.push({ id: randomUUID(), tool, certainty: 'confirmed', confirmation: told.confirmation });
+  return say({ tool, outcome: 'ok', result: { done: true, ...eventId }, confirmation: 'Done.' });
+}
+
+/** What a rehearsed wake's read or message_dan call ended with, for the rehearsal log: the refusal or error text, never logged. */
+function rehearsalNote(text: string): string | undefined {
+  try {
+    const parsed = JSON.parse(text) as { result?: { refused?: unknown; error?: unknown } };
+    const note = parsed.result?.refused ?? parsed.result?.error;
+    return typeof note === 'string' ? note : undefined;
+  } catch { return undefined; }
 }
 
 /** JSON carried in `preview` is itself escaped as a string. Its two outer quotes are already budgeted. */
@@ -260,9 +318,55 @@ export function createPiMcpRoutes(options: {
   readonly auth: PiAuth;
   readonly situation?: PiSituationService | undefined;
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
+
+  /**
+   * A receipt is written before the tool runs (certainty `unconfirmed`, a sentence that says the change may have happened) and then
+   * settled to what the result showed, or discarded when nothing changed. A crash or a lost answer in between leaves the honest
+   * "may have happened, please check" receipt, never a lost change and never an invented "done".
+   */
+  async function writeAhead(
+    brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt, args: Record<string, unknown>,
+  ) {
+    const id = randomUUID();
+    const store = options.actionReceipts;
+    const line = (certainty: PiActionCertainty, confirmation: string) =>
+      boundedConfirmation(safeActionConfirmation({ certainty, confirmation }));
+    const action = {
+      id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
+      confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
+    };
+    let persisted = false;
+    if (store) {
+      try { await store.record(action); persisted = true; }
+      catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+    }
+    brain.actions ??= [];
+    brain.actions.push({ ...action, receiptPersisted: persisted });
+    const replace = (next: { certainty: PiActionCertainty; confirmation: string } | undefined) => {
+      const at = brain.actions?.findIndex(entry => entry.id === id) ?? -1;
+      if (at < 0) return;
+      if (next) brain.actions![at] = { ...brain.actions![at]!, ...next };
+      else brain.actions!.splice(at, 1);
+    };
+    return {
+      id,
+      /** The result showed the outcome. A store failure leaves the stored `unconfirmed` text, which is honest. */
+      async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+        const settled = { certainty, confirmation: line(certainty, confirmation) };
+        replace(settled);
+        if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+      },
+      /** The tool did not change anything, so there is nothing to tell the owner. */
+      async discard(): Promise<void> {
+        replace(undefined);
+        if (persisted) await store!.discard(owner, id).catch(() => undefined);
+      },
+    };
+  }
 
   /** The Deploy smoke may read one GitHub issue and list Azure resources, as the old smoke role did, and nothing else. */
   function smokeMayCall(name: string, args: Record<string, unknown>): boolean {
@@ -273,6 +377,8 @@ export function createPiMcpRoutes(options: {
   function automaticSources(name: string, args: Record<string, unknown>): readonly SourceId[] {
     if (name.startsWith('calendar_')) return ['calendar'];
     if (name.startsWith('mail_')) return ['mail'];
+    if (name === 'search_x') return ['x'];
+    if (name === 'search_web') return ['news'];
     if (name === 'weather') return ['weather'];
     if (name === 'get_settings' && args.area === 'location') return ['location'];
     if (name.startsWith('memory_')) return ['memory'];
@@ -317,12 +423,37 @@ export function createPiMcpRoutes(options: {
       grant.results.push({ tool: name, outcome: 'refused' });
       return say({ tool: name, outcome: 'refused', result: { refused: 'The smoke may only read one GitHub issue and list Azure resources. Nothing was done.' } });
     }
+    const remoteExecution = grant.remoteTools.get(name);
+    const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
+    // A rehearsal runs a remote tool only when its server marks it read-only.
+    if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
     grant.remote.unverified += 1;
     const done = await bridge.call(name, args, signal);
+    grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
     if (done.readOnly) grant.remote.unverified -= 1;
     grant.results.push({ tool: name, outcome: done.outcome });
+    let actionReceiptId: string | undefined;
+    let result = done.result;
+    if (grant.brain && done.outcome === 'ok' && remoteEffect === 'action') {
+      actionReceiptId = randomUUID();
+      // A remote tool has no declaration Jarvis can read, so this is never an "I did X" claim: only that a service reported success.
+      const action = {
+        id: actionReceiptId, runId: grant.brain.runId, tool: name, certainty: 'reported' as const,
+        confirmation: `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`,
+      };
+      let receiptPersisted = false;
+      if (options.actionReceipts) {
+        try { await options.actionReceipts.record({ ...action, confirmation: safeActionConfirmation(action) }); receiptPersisted = true; }
+        catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+      }
+      result = typeof result === 'object' && result !== null && !Array.isArray(result)
+        ? { ...(result as Record<string, unknown>), actionReceiptId }
+        : { data: result, actionReceiptId };
+      grant.brain.actions ??= [];
+      grant.brain.actions.push({ ...action, receiptPersisted });
+    }
     const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
-    return say({ tool: name, outcome: done.outcome, result: shortened ?? done.result }, done.outcome === 'error', { truncated: shortened !== undefined });
+    return say({ tool: name, outcome: done.outcome, result: shortened ?? result }, done.outcome === 'error', { truncated: shortened !== undefined });
   }
 
   function buildServer(app: FastifyInstance, signal: AbortSignal, log: FastifyBaseLogger): McpServer {
@@ -342,6 +473,9 @@ export function createPiMcpRoutes(options: {
       const started = performance.now();
       const { tool, question } = asks(input);
       const grant = registry.resolve(input.turn);
+      if (grant?.brain?.actions?.length) {
+        await options.actionReceipts?.touch(grant.ownerObjectId, grant.brain.runId).catch(() => undefined);
+      }
       const metaKeys = metaKeysOf(ctx.mcpReq._meta);
       let door: Door | undefined;
       let settled: Settled | undefined;
@@ -372,7 +506,7 @@ export function createPiMcpRoutes(options: {
     };
     server.registerTool('find_tools', {
       title: 'Find Jarvis tools',
-      description: 'Look up Jarvis tools using English or Danish keywords (azure resource, github issue, calendar, kalender, note, vejr), then use call_tool. Use this for weather, calendar_list_events and owner_reminders too. Exact names rank first; compact otherMatches can also be called by name. GitHub and Azure tools load only when named (github, repo, issue, azure, resource) and may need a second search. Use Dan’s PC tools (pc_, browser_do) when he asks you to use his PC. Pass the turn reference from the current message.',
+      description: 'Look up Jarvis tools using English or Danish keywords (azure resource, github issue, calendar, kalender, note, vejr), then use call_tool. Use this for weather, calendar_list_events and owner_reminders too. Exact names rank first; compact otherMatches can also be called by name. GitHub and Azure tools load only when named (github, repo, issue, azure, resource) and may need a second search. Use Dan’s PC tools (pc_, browser_do) when he asks to use his PC, open a site or work on a page; on Windows desktop Chat turns browser_do uses the internal browser by default and Chrome only when asked. ' + turnWhere,
       inputSchema: findSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, ledgered<z.infer<typeof findSchema>>((input) => ({ tool: 'find_tools', question: { query: input.query } }), async (input, ctx, { grant }) => {
@@ -412,6 +546,7 @@ export function createPiMcpRoutes(options: {
         grant.azure.catalogue = 'not_configured';
       }
       const remoteTools = catalogues.flatMap(({ tools }) => tools);
+      for (const remoteTool of remoteTools) grant.remoteTools.set(remoteTool.name, remoteTool.execution);
       const catalogue: ToolRegistry = remoteTools.length === 0 ? app.jarvisTools : {
         list: () => [...app.jarvisTools.list(), ...remoteTools],
         get: (name) => app.jarvisTools.get(name) ?? remoteTools.find((tool) => tool.name === name),
@@ -448,7 +583,7 @@ export function createPiMcpRoutes(options: {
     }));
     server.registerTool('call_tool', {
       title: 'Run a Jarvis tool',
-      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. Pass the turn reference from the current message. Report what the result says, never more.',
+      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. ' + turnWhere + ' Report what the result says, never more.',
       inputSchema: callSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, ledgered<z.infer<typeof callSchema>>((input) => ({ tool: input.name, question: input.arguments }), async (input, ctx, door) => {
@@ -497,6 +632,20 @@ export function createPiMcpRoutes(options: {
       // What this call does: the operation it names, not the tool's default (a gym list reads), and a writer that declares nothing
       // is still a writer (see tool-effects.ts).
       const effect = effectOf(tool, input.arguments);
+      const rehearsal = grant.brain?.rehearsal;
+      // What a wake may not do with these arguments is refused here, before the call runs or a rehearsal stubs it.
+      const wakeRefused = grant.brain ? tool.wakeRefusal?.(input.arguments) : undefined;
+      if (wakeRefused) {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note: wakeRefused });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: wakeRefused } }, true);
+      }
+      // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
+      // devices; message_dan runs its checks and delivers nothing itself.
+      if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||
+        (effect !== 'read' && !(tool.execution === undefined && readOnlyTools.has(tool.name))))) {
+        return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
+      }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */
       const failed = (mayHaveRun: boolean): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
@@ -511,7 +660,13 @@ export function createPiMcpRoutes(options: {
           }),
         };
       };
+      const declared = grant.brain && effect === 'action' ? tool.receipt : undefined;
       const run = async (): Promise<PiToolAnswer> => {
+        let actionReceiptId: string | undefined;
+        // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
+        const ahead = declared && grant.brain
+          ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments)
+          : undefined;
         try {
           const response = await app.inject({
             method: 'POST',
@@ -530,7 +685,11 @@ export function createPiMcpRoutes(options: {
             signal: abort,
           });
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
-          if (response.statusCode !== 200) return failed(response.statusCode >= 500 && response.statusCode !== 503);
+          if (response.statusCode !== 200) {
+            const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;
+            if (!mayHaveRun) await ahead?.discard();
+            return failed(mayHaveRun);
+          }
           const serialized = response.body;
           const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string };
           const outcome = parsed.outcome === 'ok' || parsed.outcome === 'refused' ? parsed.outcome : 'error';
@@ -538,15 +697,33 @@ export function createPiMcpRoutes(options: {
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
+          // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
+          // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, and an
+          // outcome that is unknown or only partly confirmed is reported as something that may have happened, never as done.
+          if (ahead && declared) {
+            if (outcome === 'ok') {
+              const settled = receiptOutcome(declared, input.arguments, parsed.result);
+              if (settled.kind === 'unchanged') await ahead.discard();
+              else {
+                await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation);
+                actionReceiptId = ahead.id;
+              }
+            } else if (outcomeUnknown) actionReceiptId = ahead.id;
+            else await ahead.discard();
+          }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if (outcome === 'ok' && !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
             grant.receipts.push({ confirmation: parsed.confirmation, action: effect === 'action' });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.
-          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(parsed.result) : undefined;
+          const result = grant.brain && outcome === 'ok' && readOnly
+            ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
+          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(result) : undefined;
+          const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
+            : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });
           return {
             outcome, isError: parsed.outcome === 'error', truncated: shortened !== undefined,
-            text: shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` }) : serialized,
+            text: actionReceiptId ? JSON.stringify({ ...JSON.parse(answerText), actionReceiptId }) : answerText,
             ...(outcomeUnknown ? { outcomeUnknown } : {}),
           };
         } catch {
@@ -557,6 +734,13 @@ export function createPiMcpRoutes(options: {
       const { answer, duplicate, repeat } = effect === 'action'
         ? await runAction(grant, door, run)
         : { answer: await run(), duplicate: false, repeat: false };
+      if (rehearsal) {
+        const note = answer.outcome === 'ok' ? undefined : rehearsalNote(answer.text);
+        rehearsal.calls.push({
+          tool: tool.name, arguments: input.arguments, handling: tool.name === 'message_dan' ? 'message' : 'ran', outcome: answer.outcome,
+          ...(note === undefined ? {} : { note }),
+        });
+      }
       return {
         reply: { ...(answer.isError ? { isError: true } : {}), content: [{ type: 'text', text: answer.text }] },
         outcome: answer.outcome, truncated: answer.truncated, duplicate, sameArgsRepeat: repeat,

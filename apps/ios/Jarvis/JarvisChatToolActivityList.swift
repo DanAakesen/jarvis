@@ -8,9 +8,10 @@ struct JarvisChatToolActivityList: View {
     let identifierPrefix: String
     @State private var expanded: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
             ForEach(groups) { group in
                 if group.calls.count == 1, let call = group.calls.first {
                     callRow(call, title: displayName(group.toolName))
@@ -28,7 +29,7 @@ struct JarvisChatToolActivityList: View {
         let title = displayName(group.toolName)
         return VStack(alignment: .leading, spacing: 0) {
             JarvisRowButton(identifier: "\(identifierPrefix).toolGroup.\(group.id)", action: {
-                withAnimation(reduceMotion ? nil : .default) {
+                JarvisMotion.animate(.default, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                     if isExpanded { expanded.remove(group.id) } else { expanded.insert(group.id) }
                 }
             }) {
@@ -38,13 +39,13 @@ struct JarvisChatToolActivityList: View {
             .accessibilityLabel(accessibilityLabel(title, group.status))
             .accessibilityValue(copy(isExpanded ? .menuExpanded : .menuCollapsed))
             if isExpanded {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                     ForEach(Array(group.calls.enumerated()), id: \.element.id) { index, call in
                         callRow(call, title: "\(copy(.toolCall)) \(index + 1)")
                             .accessibilityIdentifier("\(identifierPrefix).toolCall.\(call.id)")
                     }
                 }
-                .padding(.leading, JarvisDesignTokens.chatHorizontalInset)
+                .jarvisPadding(.leading, .large)
             }
         }
     }

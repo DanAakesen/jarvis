@@ -4,36 +4,38 @@ Append reviewed files as `NNNN_name.sql`, for example `0001_core_tables.sql`.
 Use four unique digits and lowercase letters/underscores in the name. Each file
 is one executable SQL Server batch without `GO`, at most 1 MiB. The backend reads
 at most 1,000 migration files, in ordinal sequence order. `0001_core_tables.sql`
-creates data-model groups 1–3 (issue #15); `0002_sandbox_operations.sql` creates
-groups 4 and 6 (issue #27); `0009_github_release_records.sql` creates group 5
-(issue #42). `0010_idle_expired_sessions.sql` adds the `idle_expired`
-session end reason (P2-14, #226).
-`0011_alert_deduplication.sql` adds unique alert activity keys (P6-02, #63).
+creates the `dbo` tables `settings`, `jarvis_sessions`, `messages`, `activity`,
+`projects`, `tasks`, `tool_calls` and `task_events`;
+`0002_sandbox_operations.sql` creates `sandbox_sessions`, `sandbox_turns`,
+`artifacts`, `webhook_deliveries` and `credential_status`;
+`0009_github_release_records.sql` creates `pull_requests`, `releases`,
+`workflow_runs` and `deployments`. `0010_idle_expired_sessions.sql` adds the
+`idle_expired` session end reason.
+`0011_alert_deduplication.sql` adds unique alert activity keys.
 `0014_teams_notifications.sql` adds the personal Teams conversation and
-expiring confirmation records (P7-03, #201).
-`0015_screen_frame_usage.sql` adds the screen-frame usage metric and index
-(P7-05, #203).
+expiring confirmation records.
+`0015_screen_frame_usage.sql` adds the screen-frame usage metric and index.
 `0017_phone_call_sessions.sql` adds persistent session and confirmation
-references for P7-01 phone calls.
+references for phone calls.
 `0018_tool_call_refused_outcome.sql` records refused Jarvis tool calls so daily
 usage counts include all outcomes. Its down migration refuses to remove the
 constraint while refused rows exist, preserving their truthful outcomes.
-`0019_workspace_artifacts.sql` adds owner-scoped image artifact metadata for
-P7-15; private image bytes remain in the existing `artifacts` Blob container.
+`0019_workspace_artifacts.sql` adds owner-scoped image artifact metadata;
+private image bytes remain in the existing `artifacts` Blob container.
 `0020_chat_message_steering.sql` adds per-message language overrides and the
-persisted interrupted-reply marker (P8-35).
+persisted interrupted-reply marker.
 `0024_dismiss_board_deployment_failures.sql` adds deployment failure receipts
 for permanent replay protection, including collapsed failures without a release,
 and dismisses historical board-sync
-deployment failure activity (P6-20). It retains rows and existing owner dismissal
+deployment failure activity. It retains rows and existing owner dismissal
 timestamps. Its down batch drops the receipts but never resurrects dismissals;
 restoring pre-cleanup visibility requires a reviewed backup restore.
 `0027_vault_knowledge_graph.sql` adds index timestamps to vault chunks and
-persists parsed note-link targets for the P7-43 knowledge graph.
+persists parsed note-link targets for the vault knowledge graph.
 `0028_json_embeddings_without_vector.sql` stores nullable JSON embeddings for
 memories and vault chunks only when SQL Server does not expose the `vector` type.
 `0030_foundry_usage_cost_coverage.sql` adds model/role attribution and USD cost
-estimates to usage rows; migration 0029 is reserved for P9-14.
+estimates to usage rows.
 `0031_embedding_model_identity.sql` records the deployment name for memory and
 vault embeddings and permits durable embedding-reindex background jobs.
 `0032_conversation_search.sql` indexes conversation message timestamps for
@@ -60,13 +62,15 @@ approval first, and the backend revision that expects the reverted schema must
 not be running.
 
 `setup/*.sql` contains idempotent, non-ledger setup batches that run after the
-numbered migrations commit. For example, P7-13's `setup/0016_long_term_memory.sql`
-creates the optional full-text catalog/index when supported. This must run outside
-the migration transaction because Azure SQL does not allow `CREATE FULLTEXT INDEX`
-inside an explicit user transaction. Reverting P7-13 drops the memory table and its
-index; the now-empty full-text catalog remains available for a later setup run.
+numbered migrations commit. For example, `setup/0016_long_term_memory.sql`
+creates the optional full-text catalog and index on `dbo.memories` when
+full-text search is installed. This must run outside the migration transaction
+because Azure SQL does not allow `CREATE FULLTEXT INDEX` inside an explicit user
+transaction. Reverting `0016_long_term_memory.sql` drops the memory tables,
+which removes that index; the now-empty full-text catalog remains available for
+a later setup run.
 
-`0036_folio_lowercase_ids.sql` lower-cases Folio item ids that 0035 built from upper-case uniqueidentifier text (L124); its down script is a no-op.
+`0036_folio_lowercase_ids.sql` lower-cases Folio item ids that 0035 built from upper-case uniqueidentifier text; its down script is a no-op.
 
 `0040_message_visual_context.sql` adds nullable, size-bounded JSON metadata to
 messages for visual observations (source, capture time, bounded answered
@@ -170,3 +174,41 @@ Roll back the dependent backend before running it.
 `0115_model_role_assignments.sql` moves stale global Chat, Vision, Research, Codex and Copilot choices to their current role defaults. Historical usage, existing tasks and unrelated preferences retain their original values. The down batch preserves subsequent model selections.
 
 `0116_factory_issue_workers.sql` stores an explicit Factory CLI, model and reasoning selection by repository and issue before its Jarvis label is applied. Existing issues use their ordinary worker defaults.
+
+`0118_factory_delivery_phases.sql` supports per-task chat and push receipts for delivery milestones.
+
+`0119_profile_history.sql` stores dated Soul and About me snapshots for review and restore. Profile writes append a revision in the same SQL transaction as the settings update; optional message provenance links PI edits to the owner's source message. The down batch drops the history table and therefore loses undo history.
+
+`0120_proactive_digest_windows.sql` adds a durable owner-scoped reservation for each proactive digest window.
+
+`0121_proactive_guidance_profile.sql` copies saved Proactive preferences into an empty About me profile and records a revision. It retains the previous column and preserves the profile on rollback.
+
+`0122_freeform_memory_categories.sql` widens Personal Memory category labels from the original four values to bounded free-form text. It preserves current and historical rows. Its down batch refuses to revert while any free-form category remains.
+
+`0123_profile_reflection.sql` stores the durable last-processed Dan message ID and latest completed review for daily profile reflection. It links each profile revision to all contributing Dan messages. The reverse migration refuses to discard an advanced cursor or source links beyond the previous schema.
+
+`0124_google_change_cursors.sql` checkpoints Inbox history and the primary Google Calendar by owner, account and source generation. Minimal item snapshots preserve inbox membership and prior event times for archived messages, moved events and cancellations. A compare-and-set transaction saves each page and its snapshots together. Expired provider cursors establish a fresh baseline without replaying old items as new. The reverse migration refuses to discard populated checkpoints.
+
+`0125_pi_batch_evidence.sql` keeps the full verified source references for a finding that connects several events. The down migration preserves existing receipts and refuses to reinstate the former size limit if a receipt exceeds it.
+
+`0126_proactive_turn_allowance.sql` allows 1–30 combined background turns per day. Existing settings and the default of 12 are preserved. Before rolling back, reduce any saved allowance above 12.
+
+`0127_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.
+
+`0128_retire_legacy_soul_style.sql` folds explicitly saved legacy tone and Style notes into Soul, then removes those obsolete settings. An unstored built-in tone is not treated as an owner preference. It retains a migration-only snapshot so the down batch can restore exact previous key values and remove only the unchanged folded text, preserving later Soul edits. The migration refuses to truncate guidance that exceeds the new Soul limit.
+
+`0129_retire_proactive_guidance.sql` removes the former preference from Proactive settings after the backend has stopped selecting the column. Its migration-only snapshot preserves each nonempty original value for rollback. Neither migration changes the owner’s current About me or its history. Restore the column before rolling back to a backend that reads it.
+
+`0130_pi_action_receipts.sql` stores each background PI write under a stable server receipt ID. The dispatcher writes the row ahead of the external write with certainty `unconfirmed`, then settles it to `confirmed` or `reported` when the tool's declaration finds a change, or discards it when nothing changed. A read, a conflict, a failed write, a replay and an idempotent no-op end with no row. A crash or an unknown outcome keeps the `unconfirmed` row, and its message tells Dan to check the action instead of saying it is done. A finished wake makes its group immediately claimable; after a process restart, inactive receipts become recoverable after six minutes. The existing brain ticker writes Chat messages and the ordinary reply outbox, and links the receipt rows to a message in the same transaction, so a failure leaves the receipts, the message and the outbox row all untouched. A failed delivery increments `delivery_attempts` and sets `retry_after`; after four attempts `abandoned_at` is set, which ends retries and is the queryable final state. Recovery leases the group and writes only from the stored receipts; it never repeats the external action or starts a model turn. The migration also adds `pi_message.action_receipt` (default 0), which keeps receipt messages out of the daily proactive message count. IDs are stored in canonical lowercase and the store returns them that way, because SQL Server renders `uniqueidentifier` in uppercase. The migration is not deployed yet, so it was changed in place. The down script refuses to drop the table while a receipt is neither linked to a message nor abandoned, then drops the `pi_message.action_receipt` column and the table.
+
+`0131_pi_event_priority.sql` (#2229) adds event signals (including a neutral grouping key), score, reason codes, policy version, scoring method, burst count, a `collapsed_into` link to the summary item and a `priority_protected` flag to `proactive_events`, a `kind` column on `proactive_spend` (existing rows become `turn`), the append-only `proactive_priority_policies` table (text and numbers; one row per version) and the view `proactive_event_priority`. It also creates the filtered index `IX_proactive_events_pending_rank` over unprocessed rows. It marks every row that is still unprocessed when the migration runs as protected: those rows are scored and ordered but the floor never closes or folds them, so the first tick after deploy drops nothing. It adds no policy row: with none the backend uses its built-in default as version 1, and an event without a model score is ordered by the deterministic fallback and never closed. It follows 0130 (action receipts). The down migration refuses to run while any policy version above 1 exists, because those are the owner's own edits; export or delete them on purpose first. When it runs it drops the view, the table, the index and the added columns, so scores, reasons, collapse links and policy versions are lost, and a backend that predates the change must run before it.
+
+`0132_proactive_turn_allowance_40.sql` (#2247) replaces `CK_proactive_settings_background_turns_per_day` with `BETWEEN 1 AND 40`. It changes no stored value and the default stays 12. It follows 0131. The down migration refuses to run while any saved allowance is above 30; reduce it first, then it restores `BETWEEN 1 AND 30`. The constraint stays at 40 but the application reads a stored value above 30 as 30 (`backgroundTurnAllowance.maximum`), so the settings API, the revision and the turn reservation never see more than 30 ([#2251](https://github.com/DanAakesen/jarvis/issues/2251)).
+
+`0133_proactive_spend_rehearsal.sql` (#2249) adds `rehearsal` to `CK_proactive_spend_kind`, so the model calls of a PI rehearsal (`node dist/pi/brain/rehearsal-cli.js`) are stored apart from turns and scoring while still counting toward the monthly cap. It changes no stored row. It follows 0132. The down migration refuses to run while a `rehearsal` row exists, then restores `IN ('turn', 'scoring')`.
+
+`0134_pi_event_wake_score.sql` (#2251) adds `wake_score` (`int NOT NULL`, default 50, `BETWEEN 0 AND 100`) to `proactive_priority_policies`. Existing versions get 50 in place: no new version, the owner's text and other numbers are unchanged. It follows 0133 (the rehearsal spend kind). The down migration drops the column and its constraints, so every stored wake score is lost and a backend that reads it must not be running.
+
+`0135_web_search_calls.sql` (#2328) creates `dbo.web_search_calls`: one row per `search_web` call that reached Tavily (outcome, provider credits, result count, duration; no query, no result text, no key). The sum of credits since the UTC month start is the monthly cap's count and the usage report's `search_web` count. It follows 0134. The down migration drops the table, so the month's count restarts at zero and a backend that writes it must not be running.
+
+`0136_training_log_muscle_groups.sql` (#2353) creates `daily.workout_entry_muscle_groups`: one row per trained muscle group linked to `daily.workout_entries(id)`, constrained to the fixed 12-group vocabulary and indexed by `(muscle_group, workout_id)`. It changes no existing rows in `daily.workout_entries`; reads fall back to `session_type` when a workout has no join rows. It follows 0135. The down migration drops the join table, so per-muscle-group selections stored beyond `session_type` are lost and a backend that reads or writes it must not be running.

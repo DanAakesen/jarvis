@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
@@ -17,6 +18,7 @@ import {
 } from '../proactive/types.js';
 import { findingAllowed, itemAllowed } from '../proactive/policy.js';
 import { proactiveSettingsRevision, ProactiveSettingsConflictError } from '../proactive/preferences.js';
+import { createSqlPriorityPolicyStore } from './proactive-priority-store.js';
 
 interface ItemRow {
   id: string;
@@ -134,7 +136,6 @@ export interface ProactiveSettingsRow {
   categories_json: string | null;
   suggestion_scope: ProactiveSettings['suggestionScope'] | null;
   news_feeds_json: string;
-  guidance: string;
   brain_instructions: string | null;
 }
 
@@ -142,16 +143,18 @@ export function proactiveSettingsFromRow(
   row: ProactiveSettingsRow,
   defaults: ProactiveSettings = defaultProactiveSettings(),
 ): ProactiveSettings {
+  const { github, ...stored } = parseJson<Partial<ProactiveSettings['sources']> & { github?: unknown }>(row.sources_json, {});
   return {
     paused: row.paused,
     monthlyBudgetDkk: row.monthly_budget_dkk,
-    backgroundTurnsPerDay: row.background_turns_per_day,
-    sources: { ...defaults.sources, ...parseJson<Partial<ProactiveSettings['sources']>>(row.sources_json, {}) },
+    // The database allows more than the contract; every reader sees at most the contract maximum.
+    backgroundTurnsPerDay: Math.min(row.background_turns_per_day, backgroundTurnAllowance.maximum),
+    sources: { ...defaults.sources, ...stored },
+    ...(github === true ? { repositoryEvents: true } : {}),
     categories: parseCategories(row.categories_json, defaults.categories),
     suggestionScope: row.suggestion_scope === 'personal' || row.suggestion_scope === 'work' || row.suggestion_scope === 'all'
       ? row.suggestion_scope : defaults.suggestionScope,
     newsFeeds: parseJson<string[]>(row.news_feeds_json, [...defaults.newsFeeds]),
-    guidance: row.guidance,
     ...(row.brain_instructions == null ? {} : { brainInstructions: row.brain_instructions }),
   };
 }
@@ -164,6 +167,20 @@ function itemSelect(prefix = ''): string {
   return itemColumns.map((column) => prefix ? `${prefix}.${column}` : column).join(', ');
 }
 
+/** The month's spend before `dayStart`, and wake and scoring spend since; the reservation passes its transaction's request. */
+export async function readDayTotals(request: sql.Request, owner: string, month: string, dayStart: Date) {
+  const { recordset } = await request
+    .input('owner', sql.UniqueIdentifier, owner)
+    .input('month', sql.Char(7), month)
+    .input('dayStart', sql.DateTime2, dayStart)
+    .query<{ before_day: number | null; day: number | null }>(`SELECT
+        SUM(CASE WHEN created_at < @dayStart THEN estimated_dkk END) AS before_day,
+        SUM(CASE WHEN created_at >= @dayStart AND kind IN ('turn', 'scoring') THEN estimated_dkk END) AS day
+      FROM dbo.proactive_spend
+      WHERE owner_object_id = @owner AND month_key = @month;`);
+  return { beforeDay: Number(recordset[0]?.before_day ?? 0), day: Number(recordset[0]?.day ?? 0) };
+}
+
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
   const defaults = defaultProactiveSettings();
@@ -172,7 +189,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
     const { recordset } = await databaseReadRequest(pool)
       .input('owner', sql.UniqueIdentifier, owner)
       .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
-          news_feeds_json, guidance, brain_instructions
+          news_feeds_json, brain_instructions
         FROM dbo.proactive_settings WHERE owner_object_id = @owner;`);
     return recordset[0] ? proactiveSettingsFromRow(recordset[0], defaults) : {
       ...defaults,
@@ -211,7 +228,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           const read = await new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, owner)
             .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
-                news_feeds_json, guidance, brain_instructions
+                news_feeds_json, brain_instructions
               FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner;`);
           const row = read.recordset[0];
           const current: ProactiveSettings = row ? proactiveSettingsFromRow(row, defaults) : defaults;
@@ -233,11 +250,13 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('paused', sql.Bit, updated.paused)
             .input('budget', sql.Int, updated.monthlyBudgetDkk)
             .input('backgroundTurns', sql.Int, updated.backgroundTurnsPerDay)
-            .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(updated.sources))
+            .input('sources', sql.NVarChar(sql.MAX), JSON.stringify({
+              ...updated.sources,
+              ...(updated.repositoryEvents === undefined ? {} : { github: updated.repositoryEvents }),
+            }))
             .input('categories', sql.NVarChar(sql.MAX), JSON.stringify(updated.categories))
             .input('suggestionScope', sql.NVarChar(16), updated.suggestionScope)
             .input('feeds', sql.NVarChar(sql.MAX), JSON.stringify(updated.newsFeeds))
-            .input('guidance', sql.NVarChar(1000), updated.guidance)
             .input('brain', sql.NVarChar(sql.MAX), updated.brainInstructions ?? null)
             .query(`MERGE dbo.proactive_settings WITH (HOLDLOCK) AS target
               USING (SELECT @owner AS owner_object_id) AS source
@@ -245,12 +264,12 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
               WHEN MATCHED THEN UPDATE SET paused = @paused, monthly_budget_dkk = @budget,
                 background_turns_per_day = @backgroundTurns,
                 sources_json = @sources, categories_json = @categories, suggestion_scope = @suggestionScope,
-                news_feeds_json = @feeds, guidance = @guidance, brain_instructions = @brain,
+                news_feeds_json = @feeds, brain_instructions = @brain,
                 updated_at = SYSUTCDATETIME()
               WHEN NOT MATCHED THEN INSERT
                 (owner_object_id, paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
-                 news_feeds_json, guidance, brain_instructions)
-                VALUES (@owner, @paused, @budget, @backgroundTurns, @sources, @categories, @suggestionScope, @feeds, @guidance, @brain);`);
+                 news_feeds_json, brain_instructions)
+                VALUES (@owner, @paused, @budget, @backgroundTurns, @sources, @categories, @suggestionScope, @feeds, @brain);`);
           if (disabledSources.length > 0) {
             await new sql.Request(transaction)
               .input('owner', sql.UniqueIdentifier, owner)
@@ -292,6 +311,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           await transaction.commit();
           if (current.paused !== updated.paused ||
               current.backgroundTurnsPerDay !== updated.backgroundTurnsPerDay ||
+              (current.repositoryEvents === true) !== (updated.repositoryEvents === true) ||
               sourceIds.some((source) => current.sources[source] !== updated.sources[source]) ||
               current.suggestionScope !== updated.suggestionScope ||
               Object.keys(updated.categories).some((category) =>
@@ -442,12 +462,11 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             categories_json: string | null;
             suggestion_scope: ProactiveSettings['suggestionScope'] | null;
             news_feeds_json: string;
-            guidance: string;
             brain_instructions: string | null;
           }>(new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, owner),
           `SELECT paused, monthly_budget_dkk, background_turns_per_day, sources_json, categories_json, suggestion_scope,
-              news_feeds_json, guidance, brain_instructions
+              news_feeds_json, brain_instructions
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner;`);
           const latest = currentSettings.recordset[0]
             ? proactiveSettingsFromRow(currentSettings.recordset[0], defaults) : defaults;
@@ -777,6 +796,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('outputTokens', sql.Int, input.outputTokens)
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
             .input('createdAt', sql.DateTime2, input.createdAt)
+            .input('kind', sql.VarChar(16), input.kind ?? 'turn')
             .query(`DECLARE @lockResult int;
               DECLARE @resource nvarchar(255) = CONCAT(
                 N'jarvis.proactive.spend:', LOWER(CONVERT(nvarchar(36), @owner)), N':',
@@ -793,8 +813,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 WHERE owner_object_id = @owner AND run_id = @run
               )
                 INSERT dbo.proactive_spend (
-                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at
-                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt);
+                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind
+                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind);
 
               DECLARE @actual decimal(9,4);
               SELECT TOP (1) @actual = estimated_dkk FROM dbo.proactive_spend
@@ -816,6 +836,17 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             WHERE owner_object_id = @owner AND month_key = @month;`);
         return recordset[0]?.total ?? 0;
       },
+      async monthTotalOfKind(month, kind) {
+        const { recordset } = await databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('month', sql.Char(7), month)
+          .input('kind', sql.VarChar(16), kind)
+          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+            WHERE owner_object_id = @owner AND month_key = @month AND kind = @kind;`);
+        return recordset[0]?.total ?? 0;
+      },
+      dayTotals: (month, dayStart) => readDayTotals(databaseReadRequest(pool), owner, month, dayStart),
     },
+    priorities: createSqlPriorityPolicyStore(pool, owner),
   };
 }

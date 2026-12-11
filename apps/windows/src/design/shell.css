@@ -1,0 +1,70 @@
+/* The desktop window frame of the Jarvis design system: title bar, navigation rail, page backdrop and the slim page
+   header. Pages other than Home keep their own styles and sit inside it, so the design tokens (.jv) are put only on
+   the frame's own parts, never on an element that holds a page. */
+.full-chat-app { --shell-font: "Geist Variable", "Geist", ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+.full-app-body { position: relative; isolation: isolate; }
+
+/* Navigation rail: icons only, the name as a tooltip. The current page has the selected fill and no side mark. */
+.jv-rail { position: relative; z-index: 3; display: flex; flex-direction: column; align-items: center; gap: 2px; flex: none; width: var(--size-rail); padding: var(--space-2) 0; background: var(--surface-sunken); border-right: 1px solid var(--line); }
+.jv-rail__sep { flex: none; width: 20px; height: 1px; margin: 6px 0; background: var(--line); }
+.jv-rail__item { position: relative; display: grid; place-items: center; flex: none; width: 36px; height: 36px; padding: 0; border: 0; border-radius: var(--jv-r-control); background: transparent; color: var(--ink-muted); transition: background var(--jv-fast), color var(--jv-fast); }
+.jv-rail__item:hover { background: var(--fill-control); color: var(--ink); }
+.jv-rail__item[aria-current="page"] { background: var(--fill-selected); color: var(--ink); }
+.jv-rail .jv-grow { flex: 1; min-height: 0; }
+@media (max-height: 560px) { .jv-rail__item { height: 30px; } .jv-rail__sep { margin: 3px 0; } }
+
+/* The page colour and the slow dot grid behind every page. Background motion in Appearance turns the grid off. */
+.jv-window-backdrop { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: var(--page); }
+.jv-window-backdrop::before { content: ""; position: absolute; inset: -24px; opacity: calc(.11 * var(--jv-bgmotion)); background: radial-gradient(circle, var(--ink) .8px, transparent 1.3px) 0 0 / 24px 24px; animation: jv-drift calc(60s / max(var(--jv-motion), .01)) linear infinite; }
+@keyframes jv-drift { to { transform: translate(24px, 24px); } }
+html[data-motion=reduced] .jv-window-backdrop::before { animation: none; }
+@media (prefers-reduced-motion: reduce) { .jv-window-backdrop::before { animation: none; } }
+
+/* Title bar: the app's menus, back and forward, the command palette and the window buttons. */
+.full-chat-app .window-titlebar.jv { background: var(--surface-sunken); border-bottom: 1px solid var(--line); font-size: 12px; line-height: 16px; }
+.window-titlebar.jv .window-app-title { padding: 0 var(--space-3) 0 var(--space-4); color: var(--ink-muted); font-size: 12px; font-weight: 500; }
+.window-titlebar.jv .desktop-commands { display: flex; align-items: center; gap: 2px; -webkit-app-region: no-drag; }
+.window-titlebar.jv .desktop-commands > button { width: 28px; height: 28px; min-height: 0; border-radius: var(--jv-r-control); color: var(--ink-muted); }
+.window-titlebar.jv .desktop-commands > button:enabled:hover { background: var(--fill-control); color: var(--ink); }
+.window-titlebar.jv .window-menu-bar { margin-left: var(--space-2); align-items: center; gap: 1px; }
+.window-titlebar.jv .window-menu-anchor > button { height: 26px; padding: 0 var(--space-2); border-radius: var(--jv-r-control); color: var(--ink-muted); font-size: 12px; }
+.window-titlebar.jv .window-menu-anchor > button:not(:disabled):hover, .window-titlebar.jv .window-menu-anchor > button[aria-expanded="true"] { background: var(--fill-control); color: var(--ink); }
+.window-titlebar.jv .window-menu { top: calc(100% + 4px); min-width: 200px; padding: 6px; border: 1px solid var(--line); border-radius: var(--jv-r-surface); background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .62) * 100%), transparent); -webkit-backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2); backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2); box-shadow: var(--shadow-float); }
+.window-titlebar.jv .window-menu button { display: flex; align-items: center; height: 32px; padding: 0 var(--space-2); border-radius: var(--jv-r-control); color: var(--ink); font-size: 13px; }
+.window-titlebar.jv .window-menu button:hover, .window-titlebar.jv .window-menu button:focus-visible { background: var(--fill-selected); }
+.window-titlebar.jv .window-caption-controls > button { color: var(--ink-muted); }
+.window-titlebar.jv .window-caption-controls > button:hover { background: var(--fill-control); color: var(--ink); }
+.window-titlebar.jv .window-caption-controls > button.window-close:hover { background: var(--critical); color: #fff; }
+html[data-transparency=solid] .window-titlebar.jv .window-menu { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
+@media (max-width: 650px) { .window-titlebar.jv .desktop-commands > button:not(:last-of-type) { display: none; } }
+
+/* Command palette: a floating layer, so Glass and Frost apply. */
+dialog.jv-palette { inset: auto; margin: 0; padding: 6px; max-width: 520px; border: 1px solid var(--line); color: var(--ink); font-size: 13px; line-height: 18px; overflow: hidden; }
+dialog.jv-palette[open] { display: flex; flex-direction: column; }
+dialog.jv-palette::backdrop { background: #0000003d; }
+.jv-palette__field { flex: none; height: 36px; border: 0; background: transparent; }
+.jv-palette__field:focus-within { border: 0; box-shadow: none; }
+.jv-palette__field input:focus-visible { outline: 0; }
+.jv-palette button.jv-kbd { cursor: pointer; }
+.jv-palette__rows { min-height: 0; max-height: min(60vh, 460px); overflow: auto; border-top: 1px solid var(--line); margin-top: 4px; padding-top: 2px; scrollbar-width: thin; }
+.jv-palette .jv-menu-row .jv-faint { flex: none; max-width: 45%; font-size: 12px; }
+.jv-palette__none { padding: var(--space-4) var(--space-2); color: var(--ink-muted); }
+html[data-transparency=solid] dialog.jv-palette { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
+
+/* The slim page header. Home draws its own (.jv-pagehead); the other pages get the same type and height here. */
+.desktop-columns .full-chat-main { --heading-room: 60px; --heading-inset: 20px; }
+.full-chat-main > .full-chat-heading { min-height: 60px; padding-block: 16px 12px; }
+.full-chat-main > .full-chat-heading h1 { font: 600 20px/26px var(--shell-font); letter-spacing: -.01em; white-space: nowrap; }
+/* A rebuilt page fills the main area and draws its own header; the shell's actions lie over the right end of that header. */
+.full-chat-main[data-own=true] { position: relative; padding: 0; }
+.full-chat-main[data-own=true] .desktop-page-content { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.full-chat-main[data-own=true] > .full-heading-actions { position: absolute; top: 16px; right: 20px; z-index: 4; height: 32px; }
+.full-chat-main[data-home=true] > .full-heading-actions { position: absolute; top: 16px; right: 20px; z-index: 4; height: 32px; }
+.window-titlebar.jv .window-update { height: 24px; margin: 0 var(--space-2) 0 auto; font-size: 12px; -webkit-app-region: no-drag; }
+.window-titlebar.jv .window-update + .window-caption-controls { margin-left: 0; }
+/* The expanded navigation: the same items with their names. */
+.jv-rail--wide { width: 176px; align-items: stretch; padding: var(--space-2); }
+.jv-rail--wide .jv-rail__item { display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: auto; height: 32px; padding: 0 10px; font-size: 13px; text-align: left; white-space: nowrap; }
+.jv-rail--wide .jv-rail__item[aria-current="page"] { font-weight: 600; } .jv-rail--wide .jv-rail__sep { width: auto; margin: 6px 4px; }
+.jv-proactive-page__body { display: flex; flex-direction: column; gap: var(--space-5); width: 100%; max-width: 960px; margin: 0 auto; }
+.jv-proactive-page__body h4 { margin: 0 0 var(--space-2); font-size: 13px; } .jv-proactive-page .jv-proactive__runs { max-height: none; }

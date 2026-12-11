@@ -36,7 +36,7 @@ function build() {
     },
     ownerObjectId: OWNER, store, sources: [], now: () => NOW,
   })!;
-  return { sink: path.sink, store, wake, queue: queue! };
+  return { sink: path.sink, path, store, wake, queue: queue! };
 }
 
 describe('the event queue entrance and the Proactive source switches', () => {
@@ -57,9 +57,32 @@ describe('the event queue entrance and the Proactive source switches', () => {
     expect(wake).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps GitHub context-only when Factory is on and wakes for a calendar change', async () => {
+  it('keeps repository events off the queue until Dan switches them on, and closes those already waiting', async () => {
+    const { sink, path, store, wake, queue } = build();
+    await queue.enqueue({ ...release, dedupeKey: 'github:release:old', identity: 'github:release:old' }, NOW);
+    await queue.enqueue(clash, NOW);
+
+    await sink.enqueue(release);
+    expect(wake).not.toHaveBeenCalled();
+    try {
+      await path.start();
+      await path.start();
+      expect(await queue.recovery(NOW)).toMatchObject({ pending: 1 });
+      expect((await queue.claim(NOW, 10, 60_000)).map(({ source }) => source)).toEqual(['calendar']);
+    } finally {
+      await path.stop();
+    }
+
+    await store.settings.patch({ repositoryEvents: true });
+    wake.mockClear();
+    await sink.enqueue(release);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect((await queue.claim(NOW, 10, 60_000)).map(({ source }) => source)).toEqual(['github']);
+  });
+
+  it('reviews GitHub changes as ordinary events when Factory is on, while suppressing duplicate event sources', async () => {
     const { sink, store, wake, queue } = build();
-    await store.settings.patch({ sources: { factory: false, calendar: false } });
+    await store.settings.patch({ repositoryEvents: true, sources: { factory: false, calendar: false } });
     await sink.enqueue(release);
     await store.settings.patch({ sources: { factory: true, calendar: true } });
     wake.mockClear();
@@ -68,10 +91,10 @@ describe('the event queue entrance and the Proactive source switches', () => {
     await sink.enqueue(clash);
     await sink.enqueue({ ...release, source: 'alert', kind: 'deployment_failure' });
     await sink.enqueue({ ...workerDone, kind: 'task.pull_request_opened' });
-    expect(await queue.hasSource('github')).toBe(false);
+    expect(await queue.hasSource('github')).toBe(true);
     expect(await queue.hasSource('calendar')).toBe(true);
-    expect(wake).toHaveBeenCalledTimes(1);
-    expect((await queue.claim(NOW, 10, 60_000)).map(({ kind }) => kind).sort()).toEqual(['calendar.clash']);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect((await queue.claim(NOW, 10, 60_000)).map(({ kind }) => kind).sort()).toEqual(['calendar.clash', 'release.published']);
   });
 
   it('treats a source an event declares as evidence like its own: a failed reminder follows Todos, nothing else does', async () => {

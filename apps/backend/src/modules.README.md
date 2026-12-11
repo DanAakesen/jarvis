@@ -1,11 +1,17 @@
 # Backend modules
 
-[`index.ts`](index.ts) owns production composition and passes the selected
-[`BackendModule`](modules.ts) instances to [`buildApp`](app.ts). The app
-installs global authentication, CORS, safe logging and error handling before
-registering the modules as isolated Fastify plugins. Each module declares its
-routes and tools. An explicit `modules` option replaces the default composition;
-include [core](core/index.ts) when the app needs health probes or tool dispatch.
+[`production-modules.ts`](production-modules.ts) lists the production modules
+and their order. [`index.ts`](index.ts) builds each module with its dependencies
+and passes the list to [`buildApp`](app.ts). The app installs global
+authentication, CORS, safe logging and error handling before registering the
+[`BackendModule`](modules.ts) instances as isolated Fastify plugins. Each module
+declares its routes and tools. An explicit `modules` option replaces the default
+composition; include [core](core/index.ts) when the app needs health probes or
+tool dispatch.
+
+This file covers only the modules with a written contract. For every other
+module, `production-modules.ts` is the list and its source and tests are the
+contract.
 
 - [Core](core/index.ts) owns `GET /tools` and schema-validated `POST /tools/:name`.
   The dispatcher returns the outcome and attempts to persist it for calls with a

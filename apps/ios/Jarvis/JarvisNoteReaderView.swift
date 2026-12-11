@@ -5,6 +5,8 @@ import SwiftUI
 /// Renders a note's Markdown body as readable native text: headings, checklists, bullets, quotes, code and
 /// clickable internal links. Properties (frontmatter) never reach this view.
 struct JarvisNoteBodyView: View {
+    private static let blankLineHeight: CGFloat = 6
+
     let markdown: String
     let titleForTarget: (String) -> String?
     let onOpenTarget: (String) -> Void
@@ -34,7 +36,7 @@ struct JarvisNoteBodyView: View {
         let delimiter = Character(marker)
         for index in value.characters.indices where value.characters[index] == delimiter {
             var segment = AttributedString(value[start..<index])
-            if highlighted { segment.backgroundColor = JarvisDesignTokens.notesHighlight }
+            if highlighted { segment.backgroundColor = JarvisNotesMetrics.highlight }
             result += segment
             highlighted.toggle()
             start = value.characters.index(after: index)
@@ -62,7 +64,7 @@ struct JarvisNoteBodyView: View {
                                     ForEach(table.rows[index].indices, id: \.self) { column in
                                         Text(inline(table.rows[index][column]))
                                             .fontWeight(index == 0 ? .semibold : .regular)
-                                            .padding(8)
+                                            .jarvisPadding(.small)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .background(Color.primary.opacity(index == 0 ? 0.15 : 0.075))
                                     }
@@ -77,7 +79,7 @@ struct JarvisNoteBodyView: View {
                 }
             }
         }
-        .tint(JarvisDesignTokens.ambientCool)
+        .tint(JarvisPalette.shared.secondaryColor)
         .environment(\.openURL, OpenURLAction { url in
             if let target = JarvisNoteLinks.target(of: url) {
                 onOpenTarget(target)
@@ -96,19 +98,19 @@ struct JarvisNoteBodyView: View {
             } else {
                 Text(block.text.isEmpty ? " " : block.text)
                     .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         } else if block.prefix.isEmpty && trimmed.isEmpty {
-            Color.clear.frame(height: 6).accessibilityHidden(true)
+            Color.clear.frame(height: Self.blankLineHeight).accessibilityHidden(true)
         } else if block.headingLevel > 0 {
             Text(inline(block.text))
                 .font(headingFont(block.headingLevel))
-                .padding(.top, 8)
+                .jarvisPadding(.top, .small)
                 .accessibilityAddTraits(.isHeader)
         } else if block.isChecklist {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Image(systemName: block.isChecked ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(JarvisDesignTokens.notesTaskRing)
+                JarvisIcon(block.isChecked ? .checkmarkSquareFill : .square)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
                     .strikethrough(block.isChecked)
@@ -119,15 +121,15 @@ struct JarvisNoteBodyView: View {
         } else if block.isBullet {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(block.prefix.trimmingCharacters(in: .whitespaces).first.map { $0.isNumber ? block.prefix.trimmingCharacters(in: .whitespaces) : "•" } ?? "•")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
             }
         } else if block.prefix.trimmingCharacters(in: .whitespaces) == ">" {
             Text(inline(block.text))
                 .italic()
-                .foregroundStyle(.secondary)
-                .padding(.leading, 12)
+                .foregroundStyle(JarvisTextTone.secondary.style)
+                .jarvisPadding(.leading, .medium)
         } else {
             Text(inline(block.text)).font(.body)
         }
@@ -186,7 +188,7 @@ struct JarvisNoteReaderView: View {
         let titles = Dictionary((graph?.nodes ?? []).map { ($0.path, $0.title) }, uniquingKeysWith: { first, _ in first })
         let paths = Set(titles.keys)
         ScrollView {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 Text(title)
                     .font(.largeTitle.bold())
                     .fixedSize(horizontal: false, vertical: true)
@@ -194,10 +196,10 @@ struct JarvisNoteReaderView: View {
                     .accessibilityIdentifier("reader.title")
                 Label(location, systemImage: "folder")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("reader.location")
                 if let message {
-                    Text(message).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("reader.message")
+                    Text(message).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("reader.message")
                 }
                 JarvisNoteBodyView(
                     markdown: parts.readableBody,
@@ -206,17 +208,17 @@ struct JarvisNoteReaderView: View {
                     },
                     onOpenTarget: openTarget
                 )
-                .padding(.top, 4)
+                .jarvisPadding(.top, .xSmall)
                 JarvisRowGroup {
                     JarvisDetailRow(
                         title: copy[.linkedNotes], identifier: "reader.linked",
                         action: { connectionsPresented = true }
                     )
                 }
-                .padding(.top, JarvisDesignTokens.notesSectionSpacing)
+                .jarvisPadding(.top, .medium)
             }
-            .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.bottom, JarvisDesignTokens.notesSectionSpacing)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.bottom, .medium)
         }
         .jarvisPageHeader {
             JarvisPageHeader(
@@ -237,15 +239,15 @@ struct JarvisNoteReaderView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisLabelledButton(title: copy[.close], identifier: "reader.close", isDisabled: deleting, isFullWidth: true, action: onClose)
                 JarvisLabelledButton(
                     title: copy.edit, identifier: "reader.edit", isBusy: deleting, isDisabled: client == nil,
                     isFullWidth: true, isEmphasised: true
                 ) { editing = true }
             }
-            .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.vertical, JarvisDesignTokens.notesSectionSpacing)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .medium)
         }
         .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
@@ -332,6 +334,8 @@ struct JarvisConnectionsSection: Identifiable {
 
 /// The accessible list of linked notes, also used by the graph's List command. Each row shows its real path.
 struct JarvisConnectionsSheet: View {
+    @Environment(\.jarvisTheme) private var theme
+
     let copy: JarvisNotesCopy
     let title: String
     let sections: [JarvisConnectionsSection]
@@ -342,17 +346,17 @@ struct JarvisConnectionsSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy[.close], action: onClose)
             }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                     if sections.isEmpty || showsEmptyForAll {
-                        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
-                            Text(emptyText).foregroundStyle(.secondary)
+                        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                            Text(emptyText).foregroundStyle(JarvisTextTone.secondary.style)
                             if let onRetry {
                                 JarvisLabelledButton(title: copy.retry, identifier: "connections.retry", isEmphasised: true, action: onRetry)
                             }
@@ -373,10 +377,9 @@ struct JarvisConnectionsSheet: View {
             }
             JarvisLabelledButton(title: copy.done, identifier: "connections.done", isFullWidth: true, isEmphasised: true, action: onClose)
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("connections.sheet")
     }
 }

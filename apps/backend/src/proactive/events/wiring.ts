@@ -2,6 +2,7 @@ import type sql from 'mssql';
 import type { FastifyBaseLogger } from 'fastify';
 import type { ActivityAlert } from '../../alerts.js';
 import type { ModelCatalogueReader } from '../../core/model-catalog.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { UsageStore } from '../../core/usage.js';
 import { createProactiveEventStore } from '../../database/proactive-event-store.js';
 import { createProactiveOutreachStore } from '../../database/proactive-outreach-store.js';
@@ -13,11 +14,16 @@ import { createMemoryEventQueueStore } from './event-queue.js';
 import { createMemoryOutreachStore, type OutreachStore } from './outreach-store.js';
 import { createEventPipeline } from './pipeline.js';
 import { createFoundryEventReasoner } from './reasoner.js';
-import { createSourceChangePoller, createTimerProducer } from './scheduled-producers.js';
+import { createCostSpikeProducer, createSourceChangePoller } from './scheduled-producers.js';
 import { ConfigurationError } from '../../configuration-error.js';
 import type { EventQueueStore } from './event-queue.js';
 import { eventSourceSwitches, contextOnlyReason, type OutreachChannel, type ProactiveEventSink } from './types.js';
 import type { PiSituationService } from '../../pi/situation.js';
+import type { GoogleApiClient } from '../../google/api-client.js';
+import { createGoogleChangeStore } from '../../database/google-change-store.js';
+import { createGoogleChanges } from './google-changes.js';
+import { explainEvents, type DecisionExplanation } from './priority/explain.js';
+import type { EventExplainQuery } from './priority/types.js';
 
 /** What reads the queue: the old one-shot pipeline, or the PI brain. */
 export interface EventConsumer {
@@ -29,6 +35,7 @@ export interface EventConsumer {
     claim: { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number },
     signal?: AbortSignal,
   ): Promise<void>;
+  deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
 }
 
 export interface EventPathOptions {
@@ -37,6 +44,8 @@ export interface EventPathOptions {
   /** The PI brain reads the queue instead. It cannot run together with the old pipeline: two readers would split the events. */
   brain?: ((queue: EventQueueStore) => EventConsumer) | undefined;
   ownerObjectId: string;
+  googleApiClient?: GoogleApiClient | undefined;
+  settingsStore?: SettingsStore | undefined;
   pool?: sql.ConnectionPool | undefined;
   store: ProactiveStore;
   sources: readonly ProactiveSource[];
@@ -59,6 +68,9 @@ export interface EventPath {
   start(): Promise<void>;
   stop(): Promise<void>;
   runScheduled?: EventConsumer['runScheduled'];
+  deferScheduledSlot?: EventConsumer['deferScheduledSlot'];
+  /** Why events were late or dropped, from their stored scores. */
+  explain: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
 }
 
 /** The queue, rules, reasoner, tiers and producers, assembled. Undefined when switched off or not configured. */
@@ -86,7 +98,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       ...(options.systemPushSender ? [createPushChannel(options.systemPushSender)] : []),
     ];
     pipeline = createEventPipeline({
-      queue, outreach, store: options.store,
+      queue, outreach, store: options.store, settingsStore: options.settingsStore,
       reasoner: createFoundryEventReasoner({
         modelCatalogue: options.modelCatalogue,
         foundryProjectEndpoint: options.foundryProjectEndpoint,
@@ -111,46 +123,79 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     async enqueue(event) {
       if (contextOnlyReason(event)) return;
       const resting = eventSourceSwitches(event);
-      if (resting.length > 0) {
-        const { sources } = await options.store.settings.read();
+      if (resting.length > 0 || event.source === 'github') {
+        const { sources, repositoryEvents } = await options.store.settings.read();
         if (resting.some((source) => !sources[source])) return;
+        // Repository events wake nothing unless the owner switched them on (#2238).
+        if (event.source === 'github' && repositoryEvents !== true) return;
       }
       const result = await queue.enqueue(event, options.now());
       if (result.inserted && event.baseline !== true) pipeline.wake();
     },
   };
-  const timer = createTimerProducer({
-    sink, now: options.now, ...(options.usageStore ? { usageStore: options.usageStore } : {}),
+  // Repository events already queued when they are off (a deploy, or the owner switching them off) are closed unread.
+  // Idempotent: it reads the switch each time and closes only what is still pending.
+  let closeRepositoryEventsDue = true;
+  const closeRepositoryEvents = async () => {
+    try {
+      const { repositoryEvents } = await options.store.settings.read();
+      if (repositoryEvents !== true) {
+        const closed = await queue.closePending('github', options.now(), 'rule: repository_events_off');
+        if (closed > 0) options.logger?.info({ closed }, 'proactive.repository_events_closed');
+      }
+      closeRepositoryEventsDue = false;
+    } catch {
+      options.logger?.warn({ reason: 'repository_events_close_failed' }, 'proactive.events');
+    }
+  };
+  const totalCostDkk = options.usageStore?.totalCostDkk?.bind(options.usageStore);
+  const costSpikes = totalCostDkk ? createCostSpikeProducer({
+    sink, now: options.now, usageStore: { totalCostDkk },
     ...(options.logger ? { logger: options.logger } : {}),
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
-  });
+  }) : undefined;
   const poller = createSourceChangePoller({
     sources: options.sources,
     sink, queue, now: options.now,
     settings: () => options.store.settings.read(),
+    ...(options.googleApiClient && options.pool ? {
+      googleChanges: createGoogleChanges({ google: options.googleApiClient, store: createGoogleChangeStore(options.pool, options.ownerObjectId),
+        sink, now: options.now, warn: (source, reason) => options.logger?.warn({ source, reason }, 'proactive.event_source') }),
+      googleSourceStatuses: () => options.store.sources.list(),
+    } : {}),
     ...(options.situation ? {
       observe: (source, result, signal) => options.situation!.observe(source, result, signal),
     } : {}),
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
-  const unsubscribe = options.store.settings.subscribePreferencesChanged(() => pipeline.wake());
+  const unsubscribe = options.store.settings.subscribePreferencesChanged(() => {
+    closeRepositoryEventsDue = true;
+    pipeline.wake();
+  });
   return {
-    sink, outreach, runScheduled: pipeline.runScheduled,
+    sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
+    explain: (query) => explainEvents(queue, options.store.priorities, query, options.now()),
     tick: async (signal) => {
-      const reconciled = await options.situation?.synchronizeFollowUps(signal);
-      if (reconciled?.changed) pipeline.wake();
+      if (closeRepositoryEventsDue) await closeRepositoryEvents();
+      try {
+        const reconciled = await options.situation?.synchronizeFollowUps(AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
+        if (reconciled?.changed) pipeline.wake();
+      } catch {
+        if (signal.aborted) return;
+        options.logger?.warn({ reason: 'follow_up_sync_failed' }, 'proactive.events');
+      }
       return pipeline.tick(signal);
     },
     async start() {
-      await options.situation?.synchronizeFollowUps(AbortSignal.timeout(30_000));
+      await closeRepositoryEvents();
       await pipeline.start();
-      timer.start();
+      costSpikes?.start();
       poller.start();
     },
     async stop() {
       unsubscribe();
-      timer.stop();
+      costSpikes?.stop();
       await poller.stop();
     },
   };

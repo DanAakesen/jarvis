@@ -1,3 +1,5 @@
+import type { GithubWebhookMapping } from './github/webhook-mapping.js';
+import { readFactoryDelivery } from './factory/delivery-summary.js';
 import type { BackendLogAuthorizationProbe } from './operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
 import Fastify, { LogController } from 'fastify';
@@ -58,6 +60,7 @@ import type { TaskStatusNotificationStore } from './database/task-status-notific
 import type { GitHubIssueClient } from './github/issues.js';
 import { recordIssueTaskProgress } from './factory/issues.js';
 import { WorkspaceCommandBroker } from './core/workspace-commands.js';
+import type { AppleMapsServer } from './core/apple-maps-server.js';
 import type { WorkspaceHtmlArtifactStore } from './database/workspace-html-artifact-store.js';
 import type { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import type { ConversationSummaryStore } from './database/conversation-summary-store.js';
@@ -161,6 +164,8 @@ export interface BuildAppOptions {
   readonly phoneSessionStore?: PhoneSessionStore | null;
   readonly taskStatusNotificationStore?: TaskStatusNotificationStore | null;
   readonly workspaceCommands?: WorkspaceCommandBroker;
+  /** Apple Maps Server API; production supplies it only when the APPLE_MAPS_* settings are present. */
+  readonly appleMapsServer?: AppleMapsServer;
   readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
   readonly systemStatusReader?: SystemStatusReader;
   readonly vaultMirrorStatusReader?: import('./vault-mirror-status.js').VaultMirrorStatusReader;
@@ -189,7 +194,7 @@ declare module 'fastify' {
     githubIssueClient: GitHubIssueClient | null;
     factoryBoardReader: FactoryBoardReader;
     factoryBoardCache: FactoryBoardCache;
-    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook', reqId?: string): void;
+    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action', reqId?: string): void;
     githubRepositoryCatalog: GitHubRepositoryCatalog | null;
     taskController: TaskController | null;
     eventHub: TaskEventHub;
@@ -225,7 +230,9 @@ declare module 'fastify' {
     awayModeStore: AwayModeStore | null;
     phoneSessionStore: PhoneSessionStore | null;
     taskStatusNotificationStore: TaskStatusNotificationStore | null;
+    reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
     workspaceCommands: WorkspaceCommandBroker;
+    appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
@@ -368,7 +375,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   const factoryBoardVersions = new Map<string, number>();
   app.decorate('publishFactoryBoardChange', (
     projectId: string,
-    origin: 'task_event' | 'github_webhook',
+    origin: 'task_event' | 'github_webhook' | 'factory_action',
     reqId?: string,
   ) => {
     const version = (factoryBoardVersions.get(projectId) ?? 0) + 1;
@@ -396,7 +403,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('backgroundJobs', backgroundJobs);
   app.decorate('onEmbeddingModelChanged', options.onEmbeddingModelChanged ?? null);
   app.addHook('onReady', async () => { await backgroundJobs.initialize(); });
-  registerActivityKitRoutes(app, options.activityKit);
+  const refreshFactoryActivity = registerActivityKitRoutes(app, options.activityKit);
   registerApprovalNotificationRoutes(app, options.approvalNotifications);
   if (options.replyNotificationWorker) {
     app.addHook('onReady', async () => { options.replyNotificationWorker!.start(); });
@@ -405,6 +412,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('onConversationSessionEnded', options.onConversationSessionEnded ?? (() => {}));
   const workspaceCommands = options.workspaceCommands ?? new WorkspaceCommandBroker();
   app.decorate('workspaceCommands', workspaceCommands);
+  app.decorate('appleMapsServer', options.appleMapsServer ?? null);
   app.decorate('workspaceHtmlArtifacts', options.workspaceHtmlArtifacts ?? null);
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
@@ -450,9 +458,13 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
       tasks: app.taskStore,
       conversations: app.conversationStore,
       notifications: app.taskStatusNotificationStore,
+      onMessage: () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' }),
       onError: () => app.log.warn('task_status_notification.failed'),
     })
     : undefined;
+  app.decorate('reconcileFactoryDelivery', async (mapping: GithubWebhookMapping) => {
+    await notifyTaskStatus?.webhook(mapping, (id) => readFactoryDelivery(app, id), refreshFactoryActivity);
+  });
   const issueProgressQueues = new Map<string, Promise<void>>();
   const unsubscribeTaskEvents = app.eventHub.subscribe((event) => {
     const tasks = app.taskStore;
@@ -484,7 +496,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
         away = false;
       }
 
-      const handled = await notifyTaskStatus?.(event) ?? false;
+      const handled = await notifyTaskStatus?.taskEvent(event) ?? false;
       if (!away || handled) return;
 
       const payload = event.payload;

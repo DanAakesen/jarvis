@@ -91,16 +91,17 @@ export function createSituationTools(options: {
         additionalProperties: false,
       },
       execute: async (input, request, signal) => {
-        grant(options.registry, request);
+        const live = grant(options.registry, request);
         if (!isRecord(input) || typeof input.source !== 'string' || typeof input.ref !== 'string' ||
             !sourceIds.includes(input.source as SourceId)) {
           throw new ToolRefusal('The source reference is invalid. Nothing was read.');
         }
         try {
+          // A rehearsed wake reads the record for real but stores no authority receipt.
           const result = await options.service.lookup({
             source: input.source as SourceId,
             ref: input.ref,
-          }, signal);
+          }, signal, live.brain?.rehearsal ? { recordAuthority: false } : undefined);
           return result;
         } catch (error) { return failure(error); }
       },

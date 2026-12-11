@@ -4,10 +4,10 @@ import type { InboxStore } from './store.js';
 
 export type InboxFeedback = 'up' | 'down';
 
-/** The only facts the database keeps about an item; everything else is the note in the vault. */
+/** Follow-up state and the last confirmed location of an Inbox item. SQL stores the item body separately. */
 export interface InboxIndexRow {
   readonly itemId: string;
-  /** Null while a capture is reserved and the vault write has not been confirmed. */
+  /** Null while a capture is reserved and the item write has not been confirmed. */
   readonly path: string | null;
   readonly sha: string | null;
   readonly lastNudgedAt: Date | null;
@@ -56,10 +56,8 @@ const reservationLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 const readConcurrency = 6;
 
 /**
- * The small, rebuildable index. The vault is the truth: this keeps only when an item
- * was last nudged and the owner's last thumb, plus a reservation row while a capture
- * is being written. Losing the table costs at most a conservative restart of the
- * nudge clock.
+ * Reconciles pending captures and live record versions with the Inbox.
+ * The existing feedback and nudge clocks survive operational-document imports.
  */
 export function createInboxIndex(options: {
   readonly store: InboxIndexStore;

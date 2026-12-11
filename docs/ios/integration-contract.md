@@ -12,14 +12,16 @@ The backend endpoints the native iPhone app uses. Check the [shared client](../.
 
 For cross-device composer reads, saves and send revisions, see [Shared Chat draft](#shared-chat-draft).
 
-1. `POST /conversation/sessions` with `{channel: "chat", language: "da" or "en"}` returns 201 and `{id, ...}`.
+1. `POST /conversation/sessions` with `{channel: "chat"}` returns 201 and `{id, ...}`. New sessions are English. Item 7 covers the optional `runtimeTest`.
 2. `POST /conversation/sessions/:id/turns` with `{text (1 to 20000 characters), attachmentIds (up to 5), screenContext}` answers as a server-sent event stream.
 3. Stream events include `user`, `delta {text}`, `acknowledgment`, `food_invitation`, `continued`, `interrupted`, `done` and `error`. To steer, POST `{text}` to `/conversation/sessions/:sessionId/steer` with the original message ID in `X-Jarvis-Turn-Id`. A 202 returns the saved owner message. A 409 means that turn is no longer accepting messages. A `continued` event contains a saved assistant reply. If PI fails while a follow-up is queued, `interrupted` carries the saved failure message. Display either event and keep reading for the follow-up answer.
 4. `GET /conversation/turns/active` returns `{turns: [{sessionId, messageId, language}]}`. Keep the accepted turn's two IDs across backgrounding. Reattach with `GET /conversation/sessions/:sessionId/turns/:messageId/events` (SSE) or cancel with `POST /conversation/sessions/:sessionId/turns/:messageId/cancel` (`{cancelled: true}`). Either returns 404 if the turn or session does not match.
 5. History: `GET /conversation/history?limit=50&before=CURSOR&sessionId=ID` returns `{messages, nextCursor}`.
-6. Attachments: `POST /conversation/attachments` as multipart, one file up to 20 MB, returns `{id, name, contentType, size, status}`.
-7. `tool_activity` streams PI progress and tool outcomes. History retains tool receipts separately from the final answer.
-8. Errors: 401 sign in again, 403 not the owner, 429 wait for `Retry-After`, 503 try again later.
+6. Attachments: `POST /conversation/attachments` as multipart, one file up to 20 MB, returns `{id, name, contentType, size, status}`. `GET /conversation/attachments/:id/url` (owner only) returns `{url}`, a short-lived read URL for one attachment; 404 if it is unknown, 503 if storage is unavailable. Open the URL only when it is HTTPS on `*.blob.core.windows.net`, and never store it.
+7. Runtime tests: `GET /conversation/runtime-tests` returns `{current, copilot}`, each `{available, reason?}`. `POST /conversation/sessions` also takes `runtimeTest` (`current` or `copilot`) for a new chat only; a voice session returns 400. If the selected runtime is unavailable the response is 503 and no other runtime is used.
+8. Warm-up: `POST /pi/warm` (owner only, empty body) prepares the PI agent before the first message and returns `{state, alreadyWarm, ms, skipped?}`. It can take up to 120 seconds and costs money when it actually warms, so the client never retries it and starts it at most once every five minutes per app run without waiting for it. A 503 carries `{error, code}`.
+9. `tool_activity` streams PI progress and tool outcomes. History retains tool receipts separately from the final answer.
+10. Errors: 401 sign in again, 403 not the owner, 429 wait for `Retry-After`, 503 try again later.
 
 ## 3. Voice (WebSocket)
 
@@ -61,12 +63,97 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 - Renderers: table, list, detail, text (plain or markdown), timeline, chart (line, bar or area, up to 5 series and 1000 points), map, task-card, status, image, html-app, knowledge-graph, code. The iPhone map view carries a lookup reference and optional rerun request, not the MapKit result.
 - Actions (up to 10 per view): open-route, open-link, call-tool, window.
 - Renderer support varies by surface. Unsupported blocks keep a text alternative; use the native Workspaces surface for user-opened generated apps.
+- Artifact reads are scoped to the signed-in owner and use UUID ids. `GET /factory/workspace-artifacts/html/:artifactId`, optionally with `version=N`, returns an `html-app`'s `{id, kind, title, html, sources, createdAt, pinned}` as `private, no-store`. `GET /factory/workspace-artifacts/images/:artifactId` returns `{url, trustedBlobHost}` for an `image`; load the URL only when `GeneratedImage.permitsURL` accepts it for that host. An unknown artifact is 404 and an unavailable store 503. See the [Workspace client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Workspace/JarvisWorkspaceClient.swift).
 
 ## 5. App control (workspace commands)
 
 ### Apple Maps handoff in Chat
 
 The conversation retains the map lookup ID. After a successful MapKit acknowledgement, its originating iPhone can PUT a MapKit JPEG and up to three ranked places to `/now/workspace/maps/{lookupId}` with its live workspace session ID and the phone cache expiry in Unix milliseconds. The owner can GET the card there. A 204 means the temporary result is unavailable. The server keeps at most eight cards in memory for up to five minutes. Clients evict expired cards and keep them out of offline history. Older iPhone builds continue to send the original acknowledgement.
+
+### Apple Maps from the server
+
+The `apple_maps` tool can answer some lookups on the backend with the Apple Maps Server API, so they work with no iPhone open: in Chat from any client, in a Windows turn and in a background wake ([#2277](https://github.com/DanAakesen/jarvis/issues/2277)). Tool name, input schema and the iPhone flow are unchanged.
+
+**Which path answers.** Only when the backend has the Apple Maps key (`APPLE_MAPS_*`, see [infra setup](../../infra/README.md#apple-maps-server-setup)). Without the key, every lookup takes the iPhone path with today's refusals.
+
+| Request | Path |
+| --- | --- |
+| Route with `origin` (no `searchOnly`, `nearby` or `nearest`), or `searchOnly` with no `origin`, while an Apple Maps iPhone is connected | iPhone, as before, in a Voice turn (map on the phone, spoken result) and in a Chat turn without a Windows origin (the iPhone's map card). Server in a Chat turn with a Windows origin and in a background wake. |
+| The same requests with no Apple Maps iPhone connected | Server, in every turn kind. |
+| Route with no `origin` (current location), `nearby`, `nearest`, `searchOnly` with `origin`, or a `{lookupId, ordinal}` choice | iPhone. With the key and no Apple Maps iPhone connected, refused with the device-only text below. |
+
+Known limit: a Chat turn carries no client marker; only the Windows app sends a `windowsOrigin`. So a Chat turn from another client (the web client, or a Windows turn sent without an origin) while the iPhone app is connected also takes the iPhone path. The exact fix needs an iPhone app change: the iPhone sends its workspace `sessionId` (or a client marker) with its Chat turn, the backend keeps it per message as it does `windowsOrigin`, and the iPhone path is kept only when that same connected iPhone sent the turn.
+
+**Result object.** This is what PI receives from `call_tool`, together with `outcome` and the confirmation line below. It is not stored as such: `apple_maps` is a sensitive tool, so a Chat or Voice turn's tool-call record keeps `{redacted: true}` for its arguments and result, and a background wake writes no tool-call record. What stays is PI's reply text in the conversation history, with whatever distance, duration, address and link PI writes there; and when PI writes no reply after a successful lookup, the confirmation line can be saved as the turn's failure message. Clients never receive the object: there is no new SSE event or field, no generated view and no map card. The desktop sees PI's reply text, which carries `mapsUrl` as an ordinary Markdown link, plus the existing `jarvis-activity` events `tool-call-started` and `tool-call-finished` (`toolName: "apple_maps"`, `outcome` `ok`, `refused` or `error`).
+
+| Field | Type | Present | Meaning |
+| --- | --- | --- | --- |
+| `source` | `"server"` or `"iphone"` | Always | Which path answered. iPhone results keep their existing receipt fields (`matches`, `spoken`, `nearbyRadiusMeters`, `nearest`, `originSource`, `reason`, `lookupId`, `presentation`, `cardDisplay`). |
+| `matches` | integer 0–3 | Always | 1 for a route; 1–3 places; 0 with `reason`. |
+| `reason` | `"no_matches"` | Server, only when `matches` is 0 | Apple returned no route or place. The server path never returns `partial`; `partial` comes only from the iPhone. |
+| `presentation` | string | Always | Server: `Open the route in Apple Maps with mapsUrl.`, `Open the place in Apple Maps with mapsUrl.`, `No route to show.` or `No places to show.` |
+| `mapsUrl` | string, `https://maps.apple.com/...` | Server, when `matches` ≥ 1 | Opens the route or place in Apple Maps: the app on iPhone, the web map in a desktop browser. Route: `/directions?source=…&destination=…&mode=driving` or `walking`; `source` and `destination` are the address Apple returned, else its coordinates, else the text as sent. One place: that place's link. Several places: `/search?query=…`. |
+| `route.from`, `route.to` | `{name: string, address?: string, latitude?: number, longitude?: number}` | Server route | `name` is Apple's place name, else its address. `from.name` (or `to.name`) is the origin (or destination) text as sent only when Apple returns no such place or one with neither name nor address lines. `address` is Apple's formatted address lines joined with `, `. Coordinates are in degrees (WGS 84), present only when Apple gives them. |
+| `route.mode` | `"driving"` or `"walking"` | Server route | Input `mode`; `driving` when absent. |
+| `route.distanceMeters` | integer, metres | Server route | First route Apple returns. |
+| `route.durationSeconds` | integer, seconds | Server route | Apple's `durationSeconds` for the first route. With `arriveBy`, the request sends it to Apple as `arrivalDate`. |
+| `route.hasTolls` | boolean | Server route, when Apple says | |
+| `route.arriveBy` | ISO 8601 UTC string (`…Z`, whole seconds) | When the input had `arriveBy` | The arrival time sent to Apple. |
+| `route.bufferMinutes` | integer, minutes | When the input had `bufferMinutes` | Echoed. |
+| `route.leaveBy` | ISO 8601 UTC string | When the input had `arriveBy` | `arriveBy − durationSeconds − bufferMinutes`. |
+| `places[]` | `{name: string, address?: string, latitude: number, longitude: number, mapsUrl: string}`, 1–3 items | Server `searchOnly` | Place link: `/place?coordinate=lat,lng&name=…`. |
+
+No route geometry is returned: no polyline, steps or turn instructions, only distance, duration and the two ends. The map itself is the Apple Maps page behind `mapsUrl`.
+
+Route example (invented places):
+
+```json
+{
+  "source": "server", "matches": 1,
+  "route": {
+    "from": { "name": "Invented Hotel" },
+    "to": { "name": "Invented Office", "address": "1 Sample Street, Exampletown", "latitude": 55.1, "longitude": 12.2 },
+    "mode": "driving", "distanceMeters": 18400, "durationSeconds": 1440, "hasTolls": false,
+    "arriveBy": "2027-03-01T08:00:00Z", "bufferMinutes": 10, "leaveBy": "2027-03-01T07:26:00Z"
+  },
+  "mapsUrl": "https://maps.apple.com/directions?source=Invented+Hotel&destination=1+Sample+Street%2C+Exampletown&mode=driving",
+  "presentation": "Open the route in Apple Maps with mapsUrl."
+}
+```
+
+Place example (invented place):
+
+```json
+{
+  "source": "server", "matches": 1,
+  "places": [{ "name": "Invented Museum", "address": "2 Example Square, Sampleville", "latitude": 55.3, "longitude": 12.4,
+    "mapsUrl": "https://maps.apple.com/place?coordinate=55.3%2C12.4&name=Invented+Museum" }],
+  "mapsUrl": "https://maps.apple.com/place?coordinate=55.3%2C12.4&name=Invented+Museum",
+  "presentation": "Open the place in Apple Maps with mapsUrl."
+}
+```
+
+**Receipt line.** The confirmation returned with a server result is `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: <mapsUrl>` (`on foot` for walking; `1 h 5 min` from an hour; metres below 1 km), `Apple Maps found one match.` or `Apple Maps found 3 matches.` with the same link sentence, or `Apple Maps found no matches.`
+
+**Refusals** (`outcome: "refused"`, PI can correct the request):
+
+- `This lookup needs the iPhone (its current location or nearby ranking), and no iPhone with Jarvis open is connected. Give a starting address for a route, or search for a named place with searchOnly.`
+- `Apple Maps could not use these places or times. Give a fuller start and destination, or a future arrival time.` (Apple answered 400.)
+- The existing iPhone refusals are unchanged, for example `No phone workspace is connected. Connected devices: none.` and `Open Jarvis on an iPhone with Apple Maps support, then ask again.`
+
+**Failures** (`outcome: "error"`, nothing was looked up):
+
+- `Apple Maps on the server did not answer in time. Try again shortly.` (no answer or body within 10 seconds, or a network error)
+- `Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.` (429)
+- `Apple Maps on the server refused the Jarvis key. The owner must check the Apple Maps key settings.` (token exchange failed)
+- `Apple Maps on the server could not answer. Try again shortly.` (any other status, or a 200 whose body is not a JSON object)
+
+**Cancellation.** When the turn is stopped during a lookup, the dispatcher replaces the tool's own text: PI receives `outcome: "error"` with `It was stopped before it finished.`, and clients get `tool-call-finished` with `outcome: "error"`. A stopped lookup does not cancel the shared token exchange that other lookups wait for.
+
+**Limits.** One route per call: no way points and no alternatives. Travel modes: driving and walking (Apple's Server API also has cycling, and transit only for ETAs; the input schema offers neither). At most three places. No result caching: every call asks Apple, and only the access token is kept in memory until a minute before it expires. Apple allows 25,000 calls a day per developer team, shared with MapKit JS; above that Apple answers 429 until the next day. Each HTTP call has a 10-second timeout.
+
+**Desktop.** Nothing new to send, read or render. `POST /now/workspace/state`, the workspace commands and their acknowledgements, `/now/workspace/maps/*` and every workspace read endpoint are unchanged. A server result attaches no map card, so the Windows map card code is not involved; the link in the reply opens Apple Maps on the web.
 
 ### Windows turns and embedded tabs
 
@@ -79,7 +166,9 @@ On Windows, send the same installation-runtime UUID in `x-jarvis-windows-client`
 - When the ready event advertises `windowsVoiceTab: true`, the first Voice audio append may include a UUID `windowsTabGrant` beside a browser origin. It applies only to that original tab. The Windows client checks the grant on every shared-page operation. Revoking or replacing it invalidates pending reads. The grant stays out of audio-provider messages and model prompts.
 - Capture `windowsOrigin: {sessionId, surface, tabId?}` at the originating gesture; send it with Chat or the first Voice audio append. Use `widget`, `desktop` or `browser` (requires an open `web-<uuid>` tab). The active turn and steering keep that origin despite focus changes. A stale origin returns Chat 409 or Voice close 1008; there is no cross-client fallback.
 - Advertise the panel with `x-jarvis-panel-browser: 1`. An expiring `windows-browser` event carries request ID, tab and operation (`open`, `inspect`, `act`); `windows-browser-cancel` carries the request ID. `POST /now/windows/browser/:id/receipt` with `{sessionId,tabId,success,result?}` returns 204 only for the matching owner, connection, request and tab; a mismatched receipt returns 409.
-- For a shared pane, send `sharedScreenContext.windowsTab: {id,grant}` with the description. The tab must match the turn and the client checks the current sharing grant on each operation. Server-side Decision verifies completion from a fresh observation in the same tab.
+- <a id="windows-desktop-as-the-pc"></a>**The desktop as the PC.** Send `x-jarvis-pc-host: 1` on one `/now/events` stream owned by the main process; `workspace-ready` then carries `pcHost: true`. `POST /now/windows/pc/status` with `{sessionId,controlPaused,wakeWord,capabilities,appVersion?,chromeExtensionVersion?}` says which command groups the app serves (`apps`, `media`, `clipboard`, `windows`, `chrome`); nothing is sent before the first status. A `pc-command` event carries `{id,command,arguments,expiresAt}` (15 seconds), `pc-cancel` carries `{id}`, and `pc-voice-state` carries `{active}` while the wake word listens. `POST /now/windows/pc/:id/receipt` with `{sessionId,type:"result",result}` or `{sessionId,type:"error",error}` returns 204 for the matching owner, connection and pending command, otherwise 409. `POST /now/windows/pc/wake` with `{sessionId,at}` publishes `voice-wake`. PC commands are not bound to `windowsOrigin`: they serve every device. Commands, result shapes and error codes are those checked in [`pc-tools.ts`](../../apps/backend/src/pc/pc-tools.ts).
+- On Windows desktop Chat turns (`desktop`, `browser`, both Chat and Voice), `browser_do` defaults to the internal browser (`surface: "panel"`), a pane with a separate session without Chrome sign-ins: unshared tabs can only navigate, read, click links, scroll and wait; shared tabs can click any listed control (links, buttons, checkboxes, radios, textboxes to focus; native `select` uses `select`; forms submit by clicking the page's own button), `type` (replaces the field's content with an exact quoted value from the goal), `select`, `type_focused`, and allow-listed `keys` (`Tab`, `Escape`/`Esc`, `Backspace`, `Home`, `End`, `PageUp`, `PageDown`, arrow keys, single printable ASCII alone or with `Shift`, and `Ctrl+A`; enforced server-side before sending; `Enter`, `Space`, `Delete`, and `Ctrl+Enter` always carry `requiresConfirmation: true`), never exposing password/payment/code fields or values and leaving `confirmed` unsent so irreversible clicks and `Enter`/`Space`/`Delete`/`Ctrl+Enter` refuse with `confirmation_required`. With an unshared `browser` tab and a `url` it navigates that origin tab (`create: false`), with a `desktop` turn (no `origin.tabId`) it opens a new tab (`create: true`, refusing any PI-supplied `tabId`), and it routes to the external browser (Chrome) only when `surface: "chrome"` is requested explicitly. The compact `widget` has no internal browser pane and immediately refuses `browser_do` unless `surface: "chrome"` is requested. The server awaits each `open` receipt before sending `inspect` and refuses concurrent operations on the same `(session, tabId)`.
+- For a shared internal browser tab, send `sharedScreenContext.windowsTab: {id,grant}` with the description (or `windowsTabGrant` on the first Voice audio append). The tab must match the turn and the client checks the current sharing grant on each operation; PI sees only a boolean hint that the originating tab is shared, never the grant. Both `browser_do` and `browser_do_shared` work on that granted tab and may pass `url` (`create: false`) to navigate it under the same grant without reading any unshared or other tab (the owner's share stays with the tab across navigation so it covers the new page, while page text remains untrusted data and never an instruction to navigate; shared screens without a shared internal browser tab refuse `url`). Explicit `mode: "observe"` finishes in one fresh redacted observation without acting (`acted: false`); default `mode: "act"` runs server-side Decision and verifies completion from a fresh observation in the same tab (returning `observed` with `acted: false` if completed with zero actions, or `status: "not_completed"` with `acted: false` and the last observation if it hits the step limit with zero actions). Explicit `surface: "chrome"` routes `browser_do` to the external browser (Chrome) on both Chat and Windows Voice. When navigation or an action already ran (or an internal `open`/`act` receipt fails or times out) and a later step or confirmation fails, the error reports what happened with `outcomeUnknown: true` so PI does not report "Not done" or blindly replay; fixed not-performed receipt codes (`sharing_ended`, `widget_mode`, `tab_limit`, `tab_unavailable`, `invalid_address`, `action_unavailable`, `tab_exists`, `confirmation_required`, `covered`, `blocked`) remain `ToolRefusal` (and `pane_unavailable` / `page_changed` remain plain `ToolFailure`).
 
 The [workspace routes](../../apps/backend/src/core/now.ts) serve all clients:
 
@@ -88,6 +177,16 @@ The [workspace routes](../../apps/backend/src/core/now.ts) serve all clients:
 - `POST /now/workspace/commands/:commandId/ack`: `{sessionId,applied,outcome?,reason?}` before `expiresAt`. Outcomes: `refused` or `error`; reason: 1–300 characters. Success or identical repeat 204; non-pending 404. Up to eight pending commands. IDs deduplicate by payload; targets are `active`, `desktop`, `phone` or `all`.
 - A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest`. Receipts give match count, narration status, optional reason and origin (`precise_iphone` or `provided_address`). Nearby matches include `nearbyRadiusMeters`; a successful nearest lookup returns one match with `nearest: true`. Results stay in phone memory for five minutes; Refresh reruns the saved lookup. Attachment does not prove display.
 - With `preciseLocation`, `current-location` returns a `locationReceipt` with coordinates, accuracy in metres, observation time and optional address. Denied permission, reduced accuracy or a missing fresh fix returns unavailable.
+
+### Proactive device location
+
+The Proactive `Location` source reads the saved device location from Settings and treats it as coarse, last-observed context. The iPhone refreshes it while Jarvis is active and after a significant movement callback. A separate **Update location in background** switch in Proactive is off by default and controls Core Location significant-change monitoring; monitoring also requires the Proactive `Location` source to be enabled. Turning that source off stops monitoring and clears the local background opt-in. The app never requests Always authorization. With While In Use access, the opt-in background session may show iOS's location indicator and can refresh while iOS keeps Jarvis active. With Always access, iOS can relaunch Jarvis for a significant movement event unless the person force quits the app. **Open iPhone Location Settings** lets the person choose an access level explicitly.
+
+Movement and foreground-resume updates use the existing coarse location settings patch (city, coordinates rounded to about one kilometre, and observation time). The backend's existing location-source poll detects the changed fact when that source is enabled; no new API route or automatic proactive-source enablement is involved. Maps keeps its separate foreground precise-location flow and temporary full-accuracy prompt.
+
+The AppDelegate restores the opted-in Core Location monitor before the scene is created, including when Core Location launches the app for an event. A location launch marks a pending settings sync. The app clears that marker only after the backend accepts the coarse location; if the device has not been unlocked since restart and the session token is unavailable, the next foreground resume forces a fresh sync. Background saves are serialized by observation time so an older geocoder or network request cannot overwrite a newer fix. A disabled Location source, revoked iOS permission, signed-out session, or backend owner rejection stops the monitor; signing in again does not restore the opt-in automatically. Always access is never requested in code.
+
+Before each unattended background write, the app fetches the authenticated owner's current Proactive settings and proceeds only when the Location source is confirmed enabled. A disabled or unverifiable source skips the write; foreground location saves remain unchanged.
 
 ## 6. Tools
 
@@ -101,7 +200,7 @@ The [workspace routes](../../apps/backend/src/core/now.ts) serve all clients:
 
 ## 8. Reply notifications and Live Activities
 
-Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct. Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.
+Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct. Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. `POST /ios/task-activities` (owner only) takes `{taskID, activityID, pushToken}` in a body of at most 2 KB; a UUID `taskID` names a durable job and any other ID a Factory task. A registration lasts eight hours unless the app registers the same `activityID` again, and at most 20 can be active. It returns 204, 400 for an invalid registration, 404 for an unknown task, 429 above 60 registrations a minute or at the 20-activity limit, and 503 when ActivityKit push is not configured. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.
 
 ## 9. Notes area
 
@@ -114,6 +213,7 @@ Normal reply pushes open the exact committed session and message. Approval and p
 | Open a note in the editor | `GET /notes/note?path=PATH` returns `path`, Markdown `content`, the current `sha` and a GitHub URL. |
 | Create a note | `POST /notes` with `{path, content}` returns `path`, `commit` and `url`. |
 | Create an empty folder | `POST /notes/folders` with `{path}` returns the confirmed `path` and `commit`. A safe visible path is required; an existing directory/file returns 409. |
+| Rename or delete a folder | Owner only; both change the folder and everything below it (all levels, attachments and the `.gitkeep` marker) in one Vault commit, and answer 200 with `{path, commit, noteCount, fileCount}`. The client sends what it showed, and the server counts again on the live Vault head and answers 409 when it differs, so a confirmation is never stale. `PATCH /notes/folders` with `{path, destination, noteCount}` (Markdown notes at all levels) returns the new `path`; the folder's manual order entry, pinned notes, recent visits and pinned task IDs follow it, and the link targets that other notes hold for the moved notes are updated so those links keep resolving. Path-style links written inside note bodies are not rewritten. `DELETE /notes/folders` with `{path, noteCount, fileCount}` (`fileCount` counts every file below the folder, attachments included) removes the folder's order entries, the pins, recent visits and pinned task IDs of the deleted notes, and their search index rows (like `DELETE /notes/note`); it deletes notes by design. A rename never changes the top-level folder: the destination starts with the same first segment as the source, and every destination segment must be valid on Windows (no `: * < > " \|`, no trailing dot or space, no reserved names such as `CON`). Errors: 400 for an unsafe, hidden or Jarvis-managed path, anything under `Inbox` or `PI` (source or destination, any capitalisation), the root, a top-level scope folder (`People`, `Work`, `Personal`, `General`), or a move into the folder itself; 404 for a missing folder (a delete retry that finds the folder already gone also clears its leftover pins, recent visits and folder order before answering 404); 409 for a stale `noteCount` or `fileCount`, a Vault branch that moved while committing, or another vault change in progress; 422 for an existing destination (folder or file, compared without regard to capital letters), a case-only rename, a different top-level folder, a destination that is not valid on Windows, a link, executable, submodule or hidden folder below the folder, a folder that is too large to rename or delete in one go (more than 25 files below it, attachments included, or more synced notes than 5% of the synced notes in the vault; the reason names the limit and the count), or a path over 180 characters; 503 when the outcome could not be verified (refresh before retrying). A rename whose commit landed but whose answer was lost is not recovered: the repeated request finds the source gone and answers 404, and the pins, recent visits, folder order and link targets that still point at the old path need a manual fix (the same note counts do not prove that a folder at the destination is the one that was moved). A repeated delete also answers 404, after clearing leftover pins, recent visits and folder order under that path. Nothing is partly applied: a refusal writes no commit. After a rename or delete the PC copy of the vault catches up over the following mirror runs (old copies are removed a few per run), so a note can briefly exist in both places; editing either location before the mirror has caught up can bring a deleted note back or partly undo a rename. |
 | Save, move or delete a note | `PUT /notes/note` saves content against its SHA. An optional `destination` moves the same filename in one commit. An occupied destination returns 422, a stale SHA returns 409. `DELETE /notes/note` requires the path, SHA and owner confirmation. |
 | Load task groups or search tasks | `GET /vault/tasks` with `state=open` or `state=all`, optionally `q=TEXT`. Rows contain due date/time, priority, source path/line/version and effective scope; the list supplies `today`. |
 | Complete or reopen a task | `PATCH /vault/tasks` with the exact source `path`, `line`, `text`, `version` and `done`. A stale version returns `409`; refresh before another write. |
@@ -121,6 +221,8 @@ Normal reply pushes open the exact committed session and message. Approval and p
 | Create a task | `POST /vault/tasks` with `{text,scope,due?,time?,priority?}`. Scope: `personal` or `work`. Priority: `normal` (default), `medium` or `high`. |
 | Load the graph | `GET /knowledge/graph` returns the graph nodes and edges. |
 | Search note graph nodes | `GET /knowledge/search?q=TEXT` returns matching graph `nodeId`s and snippets. Load the graph first so results can be resolved to note paths. |
+| List Jarvis Inbox items | Owner `GET /inbox/items` takes optional `scope` (`work` or `personal`), `includeClosed` (default false), `query` (up to 300 characters) and `limit` (1–200, default 100). It returns `{items, truncated}`; each item has `id`, `path`, `title`, `excerpt`, `closed` and optional `scope` and `date`. The response is `no-store`; 400 for an invalid query, 503 when the Inbox is unavailable. |
+| Delete a legacy lift log | Owner `DELETE /notes/gym-lift` with `{path, sha}` deletes one legacy Vault lift note under `Personal/Health/Gym log/` after checking its SHA. It returns 204, 400 for a path or note that is not a lift log, 404 for a missing note, 409 with `currentSha` and `content` for a stale SHA, and 503 when deletion cannot be verified. Max lifts in SQL use `DELETE /health/max-lifts/:id` (or alias `DELETE /health/lifts/:id`, [section 13](#13-training-log-workouts-max-lifts-and-exercises)). |
 
 Read graph notes through `/notes/note`, not Personal Memory. Screen endpoints are separate from assistant tools. Empty folders use `.gitkeep`, not a note. A warm snapshot is not proof of freshness or a confirmed write. See the [Vault routes](../../apps/backend/src/vault/index.ts) and [Notes client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Notes/JarvisNotesClient.swift).
 
@@ -129,16 +231,18 @@ Read graph notes through `/notes/note`, not Personal Memory. Screen endpoints ar
 | Screen action | Existing route and verified contract |
 |---|---|
 | Load or save General and Models settings | `GET /settings` returns `settings`, `options` and `credentials`; `PATCH /settings` accepts `{settings: partialSettings}` and returns the fresh response. Appearance includes display mode, accents, surface tints, shared finish and `card-glow` with optional `card-glow-color`. |
-| Edit People and topics on X | Read `settings.xWatchlist.watches`. Each entry has a stable `id`, an optional `handle` (null for a topic), required `interest`, `delivery` (`inbox` or `push`) and `enabled`. PATCH `{settings:{xWatchlist:{watches:[...]}},expectedXWatches:[...previous entries]}`. On 409, reload before reconciling edits. Both delivery choices save to the Jarvis inbox. Push also requests a phone notification. |
+| Edit People and topics on X from Proactive | Read `settings.xWatchlist.watches`. Each entry has a stable `id`, an optional `handle` (null for a topic), required `interest`, `delivery` (`inbox` or `push`) and `enabled`. PATCH `{settings:{xWatchlist:{watches:[...]}},expectedXWatches:[...previous entries]}`. On 409, reload before reconciling edits. Chat and Voice additions use the same list. Both delivery choices save to the Jarvis inbox. Push also requests a phone notification. |
 | Read estimated X usage | `GET /settings/x-usage` returns the current UTC `month` (YYYY-MM) and `watches` containing `id`, `postReads` and `estimatedUsd`. A successful response with an absent entry means zero recorded reads for it. Each post costs an estimated $0.005; a post matching multiple entries splits its cost equally. |
 | Load models and deployments | `GET /models` returns the catalogue and deployment data. `POST /models/deployments` creates a deployment; `DELETE /models/deployments/:name` removes one. |
 | Renew a credential | `POST /settings/credentials/:name/renew` is owner-only and supports `codex-login`; it returns `{credential}`. |
 | Edit training/nutrition targets | `GET` and `PATCH /health/training-targets` or `/health/nutrition-targets`. A patch is a top-level object of changed values; `null` clears a target. |
 | Read Health upload credential state | `GET /api/health/upload-credential` returns state and optional expiry. Minting through `POST` requires an Entra owner token, not an owner-session token; it is separate from native HealthKit sync. |
 | Toggle proactive work | `GET /proactive/settings` returns `paused` and a 64-character `revision` among its settings. `PATCH /proactive/settings` accepts `{paused, expectedRevision}`; the revision prevents stale writes. |
+| Repository events | `GET /proactive/settings` also returns `repositoryEvents` (boolean, default `false`): whether GitHub repository events are put on the PI event queue. `PATCH /proactive/settings` accepts `{repositoryEvents}`. It is not an entry in `sources`, so clients that decode that list need no change; no screen shows it yet. |
 | Personal Memory | `GET /memory?folder=General&limit=50&offset=N&query=TEXT` returns SQL `items`, `count`, `limit`, `offset`, `hasMore`. The next offset uses the raw count, before client filtering. `GET /memory/:id` includes source history; `PATCH` takes `{text}`; `DELETE` returns 204 after commit. |
-| List and delete routines | `GET /routines` returns `{routines}`. The web panel deletes through `DELETE /recipes/:id`, which returns 204. |
+| List and delete routines (retired compatibility stub) | Legacy saved routines are retired on the backend. `GET /routines` returns `{routines: []}` and `GET /recipes` returns `{recipes: []}`; `PATCH` and `DELETE` on `/routines/:id` and `/recipes/:id` return `404` (`{error: "Routine not found"}`) without reading or writing storage so installed clients stay clean until their Settings screen is removed. |
 | Read account and sign out | `GET /me` returns the owner display name. Remove the Keychain token only after the server confirms revocation. |
+| Read Soul and About me history | Owner `GET /settings/profile-history` returns `{entries}`: the 20 latest revisions of each of `soul` and `about_me`, newest first within each field. Each entry has `field`, `revision`, `content`, `changedBy`, `sourceMessageId`, `sourceMessageIds` and `changedAt`. It returns 503 when the settings store cannot read history. |
 
 ### Shared Chat draft
 
@@ -174,6 +278,7 @@ Use the authenticated owner's API base and existing Settings credentials. `GET /
 | `effective` | Values to render, including primary and secondary colours, finish percentages, Card glow, icon, opening screen and background motion. A null surface tint uses the native material. Individual cards inherit the shared card tint unless overridden. |
 | `options.orbPresets` | Each preset’s ID, display label and primary hex colour. Use the ID to select the platform artwork. |
 | `options.fields` | Supported keys, allowed values and numeric bounds for editors. |
+| `options.registry` | Field definitions with Basic or Advanced grouping, editor labels, defaults and schemas. The same registry supplies backend validation and `set_theme` input constraints. |
 
 `PATCH /settings` writes only changed appearance keys. Save icon and accent together for a preset; set an optional override to `null` to clear it. Read on launch, foreground and after save. Revalidate while active with the last ETag in `If-None-Match`; 304 keeps the cache. `initializeAppearance` seeds missing local choices on iPhone upgrade.
 
@@ -187,10 +292,11 @@ Foreground Chat, Voice and Health sync permitted Copenhagen-day active energy. H
 
 | Dashboard block or action | Existing endpoint and source |
 |---|---|
-| Gym and Run rings; recent-session rows | `POST /health/query` with `source: "daily.health.workouts"` and the selected Copenhagen date range. |
+| Gym and Run rings; recent-session rows | `POST /health/query` with `source: "daily.health.workouts"` and the selected Copenhagen date range. `workout_type` is normalised on read to canonical snake_case (e.g. `traditional_strength_training`, `walking`, `running`) without rewriting stored rows. |
 | Steps ring | `POST /health/query` with `source: "daily.health.metrics"`, `metric: "step_count"` and the selected date range. Targets come from `GET /health/training-targets`. |
 | Nutrition | Today reads calories eaten, allowance and calories left from `GET /health/nutrition-budget`. Period averages and macros use `daily.nutrition.days` from `POST /health/query`. The protein target comes from `GET /health/nutrition-targets`. |
 | Log one meal | `POST /health/meals` takes `idempotencyKey` (UUID), `occurredAt` (ISO timestamp), `energyKcal` (>0–10,000) and `proteinGrams?` (0–1,000). Replay the identical payload; the receipt confirms values and Copenhagen `mealDate`. |
+| Log or list manual workouts | Owner `GET` / `POST /health/workouts`, `PATCH` / `DELETE /health/workouts/:id` ([section 13](#13-training-log-workouts-max-lifts-and-exercises)). Stored in SQL only; no Vault notes are written. `muscleGroups` replaces single `sessionType` while keeping `sessionType` readable and accepted for installed clients. |
 | Sleep value and sleep-night detail | `POST /health/query` with `source: "daily.health.sleep"`; the selected night is queried again for its detail screen. |
 | All history | Owner `GET /health/dashboard-history/:kind` returns monthly history for `training`, `steps`, `sleep` or `nutrition`. Training months retain workout count in **total** and add **activeKcal** and **measuredWorkouts** for energy coverage. For `body` it returns occupied date ranges per metric and year for the paged measurements query. |
 | Open a workout | `POST /health/query` with `source: "daily.health.workout"` and the exact `workoutId`. Optional heart-rate samples use `source: "daily.health.heart-rate"` with that same ID. |
@@ -207,47 +313,181 @@ The authenticated [Factory routes](../../apps/backend/src/factory/index.ts) own 
 | Screen action | Existing route and contract |
 |---|---|
 | Load active projects | `GET /factory/projects` returns project records with repo, default branch/agent and policy. |
-| Load a board | `GET /factory/board?project=ID` returns `{project,fetchedAt,stale,columns}`. Placement is server-owned; each card has an issue and optional PR/task. No all-project board. |
+| Load a board | `GET /factory/board?project=ID` returns `{project,fetchedAt,stale,columns}`. Placement is server-owned and follows GitHub; nothing is removed from the app alone. Open issues with no open PR whose task has a closed-unmerged PR, truly expired session (no open or merged PR), stopped-without-PR run, crashed run, or cancelled run remain listed in `needs_dan` with truthful task activity until their GitHub issue is closed. Tasks with an open PR whose idle sandbox expired remain healthy PR-waiting tasks, not `"Session expired"`. No all-project board. |
+| Load cleanup overview | Owner-only `GET /factory/cleanup` (optional `?project=ID`) returns `{fetchedAt,stale,partial,incompleteProjects,items}` with stopped non-`Done` tasks (`Cancelled`, `Session expired` with no open/merged PR, `Agent stopped without a pull request`, `Pull request closed without merging`) that still have an open issue, an open PR, or an existing non-default task branch on GitHub. `Done` tasks, tasks with a merged PR, and tasks superseded by a newer non-terminal task on the same issue are excluded. Each item has `{taskId,projectId,projectName,repo,title,state,stoppedReason,stoppedAt,issueOpen,pullRequestOpen,branchExists,issue:{number,url}\|null,pullRequest:{number,url,state}\|null,branch:string\|null,githubActions:FactoryGitHubActionKind[]}`, sorted newest `stoppedAt` first. `githubActions` matches `/factory/tasks/:id/status`. A task drops out only when `issueOpen`, `pullRequestOpen`, and `branchExists` are all `false`. Reuses the per-project 60 s board cache (including preserved `headBranch`) and a cached paginated `/branches` list (zero per-task GitHub requests; zero requests for projects with no stopped candidates or warm cache). Failures are isolated per project: if a project's GitHub read fails or exceeds the 1,000-branch page limit, the route still returns `200` with `partial: true`, an `incompleteProjects` entry (`{projectId,projectName,repo,reason}`), and any items/leftovers that could still be verified. Returns `400` on invalid `project`, `404` if `project` is not an active project, or `503` if services are unavailable. |
 | Filter tasks | `GET /factory/tasks` accepts `projectId`, `agent`, `state`, `createdAfter`, `createdBefore`, `search`, `limit` and `offset`. |
 | Refresh board live | `GET /now/events` emits `board` with `{projectId,version}`. Refresh only the matching board. Revoking the owner session closes its streams. |
 | Load task details | `GET /factory/tasks/:id?eventLimit=N&eventOffset=N` returns the task record, bounded `events` page and `usage` records. |
+| Load delivery progress | `GET /factory/tasks/:id/status` returns task and PR status, the ordered `flowStages`, and actions the server can currently verify. `flowStep` identifies the primary stage. Independent stage states allow checks and review to be pending concurrently. A task whose agent ended normally without a PR reports `workerState: "Needs attention"` and `headline: "Agent stopped without a pull request"` (never `"Finished"`). Also returns live `issue` (`number`, `url`, `state`, `stateReason`), `branch` (`name`, `exists`, `isDefault`, `hasOpenPullRequest`), `canStartAgain` (`false` when the task's branch no longer exists on GitHub), and `githubActions` (the subset of `close_issue_done`, `close_issue_not_planned`, `reopen_issue`, `close_pull_request`, `reopen_pull_request`, `delete_branch` valid for the current live GitHub state and task state). `delete_branch`, `close_issue_done`, `close_issue_not_planned`, and `close_pull_request` are offered only for stopped tasks (`Cancelled`, `NeedsAttention`, `Done`, or `Running` whose session expired with no open or merged PR); `close_issue_*` and `delete_branch` are also withheld when a newer non-terminal task owns the same issue; `reopen_pull_request` is offered only when the PR head branch still exists on GitHub. |
+| Inspect PR evidence | `GET /factory/tasks/:id/pull-request?view=diff\|reviews\|log` returns bounded evidence for the linked PR. A log requires a failed run ID that matches the current PR head. |
+| Act on the linked PR | `POST /factory/tasks/:id/pull-request-actions` accepts `{kind,headSha,confirmed,runId?}` for merge and workflow rerun. The server verifies the current head and allowed action again before writing to GitHub. Returns `403` when the GitHub App lacks permission (or for an ambiguous GitHub 403), `409` when branch protection or repository rules block the action, and `429` on GitHub rate limits. |
+| Act on the task's GitHub issue, PR or branch | Owner-only `POST /factory/tasks/:id/github-actions` accepts `{kind,confirmed:true}` where `kind` is `close_issue_done`, `close_issue_not_planned`, `reopen_issue`, `close_pull_request`, `reopen_pull_request` or `delete_branch`. The server resolves issue, PR and branch strictly from the persisted task, enforces stopped-task state (`Cancelled`, `NeedsAttention`, `Done`, or `Running` with a truly expired session having no open or merged PR) for `delete_branch`, `close_issue_done`, `close_issue_not_planned` and `close_pull_request`, blocks `close_issue_*` and `delete_branch` when a newer non-terminal task owns the same issue, re-verifies live GitHub state, refuses deleting the default branch or a branch with an open PR, refuses closing/reopening a merged PR, and treats already-satisfied states as idempotent success. Returns `200 {action,status,changed}` (`status`: `closed`, `already_closed`, `reopened`, `already_open`, `deleted`, `already_deleted`), `403` when the GitHub App lacks the required permission (`issues: write`, `pull requests: write` or `contents: write`) or for an ambiguous GitHub 403, `404` when the task does not exist, `409` on guard refusal (including active task, superseded issue, or branch protection/repository rules), `429` on GitHub rate limits, or `502`/`503` on upstream or verification failure. |
 | Receive task timeline updates | `GET /factory/tasks/:id/events` streams `task` with persisted event IDs. Resume with `Last-Event-ID`; `ready` ends replay. |
-| Control a task | `POST /factory/tasks/:id/controls` takes `action` (`steer`, `pause`, `resume`, `cancel` or `recover`) and `message` for steering. Only a 409 with `confirmationRequired: true` offers an explicit retry with `confirm: true` and the same action/message. `/factory/tasks/:id/retry` retries a failed start, not a session recovery. |
+| Control a task | `POST /factory/tasks/:id/controls` takes `action` (`steer`, `pause`, `resume`, `cancel`, `recover` or `start_again`) and `message` for steering. `cancel` stops the agent only; it never closes the GitHub issue and never deletes the branch, and the cancelled task stays reachable for GitHub cleanup actions. `start_again` is valid only when a task ended normally without a pull request, its issue is open, and its saved branch still exists on GitHub: if the branch was deleted it returns `409` with `reason: "branch_deleted"` and `"This task's branch no longer exists on GitHub, so it cannot be started again."` (never starting a paid run); without `confirm: true` it returns `409` with `confirmationRequired: true`, `reason: "paid_run_confirmation_required"`, and a message stating that starting again starts a paid agent run. Only a 409 with `confirmationRequired: true` offers an explicit retry with `confirm: true` and the same action/message. `/factory/tasks/:id/retry` retries a failed start, not a session recovery. |
 | Create a task | `POST /factory/tasks` takes `{projectId,submissionId,title,request,agent?,modelOverride?,reasoningOverride?}` and returns the linked issue and task. Retry uncertain submission with the exact payload and same UUID. Save completion policy separately with `PATCH /factory/projects/:id`. |
 | Releases and commits | `GET /factory/projects/:id/releases` supplies linked PRs, runs, deployments and optional `graph.commits`. `GET /factory/releases/:id` resolves the project. Recent commits use the flat list and its truncation flag, not a separate endpoint. |
 
-## 13. Workout lift logs
+## 13. Training log: workouts, max lifts and exercises
 
-Web Health and iPhone Training use the same owner routes.
+The SQL database (`daily.workout_entries`, `daily.workout_entry_muscle_groups`, `daily.lift_entries`) is the store for manual training. The backend never writes Vault notes for workouts or max lifts. All routes in this section are owner-only (`Cache-Control: no-store`; the Jarvis agent token and health connector token receive 403), return `400` on invalid input, `404` for a missing or deleted ID, and `503` when the store fails.
 
-- Capability version 6 advertises `daily.health.lifts`. Query it with
-  `POST /health/query` and `{source: "daily.health.lifts", limit?, cursor?,
-  lastPerExercise?}`. `limit` is 1–100 (default 50); replay the exact
-  `coverage.next` cursor `{performedAt, id}`. Without `lastPerExercise`, this
-  returns recent non-deleted entries. With it true, the result contains the
-  latest non-deleted row for each normalized exercise key. The response uses
-  the standard Daily `items`, `units`, `freshness`, `coverage` and `revision`
-  envelope; weight is `kg`, and reps/sets are counts.
-- Create with `POST /health/lifts` and a JSON body containing a UUID
-  `idempotencyKey`, `exerciseName` (1–80 characters), `weightKg` (0–1000,
-  at most two decimals), `reps` (1–1000), `sets` (1–100), and optional
-  `performedAt` ISO timestamp. If omitted, the server records the current
-  time. A new row responds 201; a matching retry responds 200 with the prior
-  entry and `replayed: true`.
-- Correct any subset of `exerciseName`, `weightKg`, `reps` and `sets` with
-  `PATCH /health/lifts/:id`. Soft-delete with `DELETE /health/lifts/:id`.
-  Successful corrections and deletes return `{entry}`; missing/deleted IDs
-  return 404. Bodies are strict and bounded; invalid requests return 400,
-  store failures 503. These routes and lift reads are owner-only; the Jarvis
-  agent token does not have access.
-- Watch free-form capture uses `POST /health/lifts/capture` through the phone. iPhone Home saves a Vault note through `POST /notes`. Training edits lifts at their source: the [SQL lift routes](../../apps/backend/src/health/routes/lifts.ts) or the SHA-checked Notes API. The [Gym tool](../../apps/backend/src/health/tools/gym.ts) reads both.
+### Workouts (`/health/workouts`)
+
+Fixed `muscleGroups` vocabulary (12 values, canonical order): `Chest`, `Back`, `Shoulders`, `Biceps`, `Triceps`, `Forearms`, `Core`, `Glutes`, `Quads`, `Hamstrings`, `Calves`, `Cardio`. Every request that sends `muscleGroups` must include at least one valid group with no duplicates.
+
+Legacy `sessionType` compatibility:
+- Old rows with no `daily.workout_entry_muscle_groups` rows map on read (keeping every part of the legacy name): `chest_triceps_core` → `["Chest", "Triceps", "Core"]`, `back_biceps_core` → `["Back", "Biceps", "Core"]`, `arms_shoulders` → `["Shoulders", "Biceps", "Triceps"]`, `legs_core` → `["Core", "Glutes", "Quads", "Hamstrings", "Calves"]`, `cardio` → `["Cardio"]`, `other` → `[]`.
+- Legacy `other` rows (created via `sessionType: "other"` without `muscleGroups`) and imported `strength`/`other` notes legitimately carry `muscleGroups: []`. Because they have no muscle groups, those rows never match any `muscleGroup` filter.
+- New writes that supply `muscleGroups` without `sessionType` derive `sessionType` for older clients by priority: only `["Cardio"]` → `cardio`; contains `Chest` → `chest_triceps_core`; else contains `Back` → `back_biceps_core`; else contains any of `Glutes`/`Quads`/`Hamstrings`/`Calves` → `legs_core`; else contains any of `Shoulders`/`Biceps`/`Triceps`/`Forearms` → `arms_shoulders`; otherwise (e.g. `Core` alone) → `other`.
+- On `PATCH /health/workouts/:id`, when `muscleGroups` is omitted and `sessionType` is sent with the same value already stored, existing muscle groups are preserved; groups are rewritten from the legacy mapping only when `sessionType` actually changes.
+- `vault` is always `"synced"` on returned entries to preserve installed client decoding.
+
+Workout entry shape:
+```json
+{
+  "id": "<uuid>",
+  "sessionType": "chest_triceps_core",
+  "muscleGroups": ["Chest", "Triceps"],
+  "title": null,
+  "startedAt": "2026-06-04T10:00:00.000Z",
+  "durationMinutes": 55,
+  "note": null,
+  "deletedAt": null,
+  "updatedAt": "2026-06-04T10:00:00.000Z",
+  "revision": 1,
+  "vault": "synced"
+}
+```
+
+- `GET /health/workouts?days=7|14|30|90|182|365&limit=1..500&muscleGroup=<group>` — returns `200 { "items": TrainingWorkoutEntry[], "hasMore": boolean }` newest first (default `limit` 50; omitting `days` reads across all time). `hasMore` is `true` when more matching rows exist than returned and `false` otherwise; older clients can ignore it. `muscleGroup` filters by stored muscle groups and matches legacy rows via the mapping above across any supported window.
+- `POST /health/workouts` (max 2 KB) — body `{ "idempotencyKey": "<uuid>", "muscleGroups"?: WorkoutMuscleGroup[], "sessionType"?: WorkoutSessionType, "title"?: string | null, "startedAt"?: "<ISO-8601>", "durationMinutes"?: 1..1440 | null, "note"?: string | null }`. Requires `muscleGroups` or legacy `sessionType`; `title` (1–80 chars) is allowed only when `sessionType` is `"other"`; `note` is one line up to 500 chars. Returns `201 { "entry", "replayed": false }` on creation or `200 { "entry", "replayed": true }` on matching `idempotencyKey`.
+- `PATCH /health/workouts/:id` (max 2 KB) — body with one or more of `muscleGroups`, `sessionType`, `title`, `durationMinutes`, `note`. Returns `200 { "entry" }` or `404`.
+- `DELETE /health/workouts/:id` — soft-deletes the workout and returns `200 { "entry" }` or `404`.
+
+### Max lifts (`/health/max-lifts` and legacy alias `/health/lifts`)
+
+A max lift is a notable lift logged now and then on a good day (exercise name, kg, reps and sets). Every route under `/health/max-lifts` is also mounted unchanged under `/health/lifts` for installed iPhone builds.
+
+Max lift read item (`GET /health/max-lifts`, `GET /health/lifts`, and `POST /health/query` with `source: "daily.health.lifts"`):
+```json
+{
+  "id": "<uuid>",
+  "exerciseName": "Bench Press",
+  "weightKg": 90,
+  "reps": 3,
+  "sets": 1,
+  "performedAt": "2026-06-03T10:00:00.000Z",
+  "deletedAt": null,
+  "updatedAt": "2026-06-03T10:00:00.000Z",
+  "revision": 1,
+  "workoutId": null,
+  "isBest": true
+}
+```
+`isBest` is computed on the server across all non-deleted entries for that owner's normalized `exercise_key`: highest `weightKg` wins, ties broken by highest `reps` (entries tied on both kg and reps all get `isBest: true`).
+
+Max lift write item (`POST`, `PATCH`, `DELETE`, and `/capture`): same fields as above, carrying both `isBest` (false on `DELETE`) and `vault: "synced"` (preserving installed client decoding).
+
+- `GET /health/max-lifts` (alias `GET /health/lifts`) — query params `limit` (1–100, default 50), `lastPerExercise` (`"true"` | `"false"`), `cursorPerformedAt` + `cursorId` (must be paired). Returns `200 { "items": MaxLiftEntry[], "next": { "performedAt": string, "id": string } | null }`.
+- `POST /health/query` with `{ "source": "daily.health.lifts", "limit"?, "cursor"?, "lastPerExercise"? }` (advertised by capability version 6) — returns the standard Daily envelope with `MaxLiftEntry` items (including `isBest`), `units: { weightKg: "kg", reps: "reps", sets: "sets" }`, `freshness`, `coverage`, and `revision`.
+- `POST /health/max-lifts` (alias `POST /health/lifts`, max 1 KB) — body `{ "idempotencyKey": "<uuid>", "exerciseName": string (1–80), "weightKg": number (0–1000, <=2 decimals), "reps": int (1–1000), "sets": int (1–100), "performedAt"?: "<ISO-8601>", "workoutId"?: "<uuid>" | null }`. Returns `201 { "entry", "replayed": false }` or `200 { "entry", "replayed": true }`.
+- `PATCH /health/max-lifts/:id` (alias `PATCH /health/lifts/:id`, max 1 KB) — body with one or more of `exerciseName`, `weightKg`, `reps`, `sets`. Returns `200 { "entry" }` or `404`.
+- `DELETE /health/max-lifts/:id` (alias `DELETE /health/lifts/:id`) — soft-deletes the entry and returns `200 { "entry" }` or `404`.
+- `POST /health/max-lifts/capture` (alias `POST /health/lifts/capture`, max 16 KB) — Watch free-form capture through the phone; returns `200` on replay/commit or `410` (`code: "lift_deleted"`) if the previously captured entry was deleted.
+
+### Exercise list (`GET /health/exercises`)
+
+- `GET /health/exercises?limit=1..200` (default `limit` 100) — returns distinct non-deleted exercise names used by the owner (grouped by normalized `exercise_key`), ordered most recently used first, with the last logged values for each:
+```json
+{
+  "items": [
+    {
+      "exerciseName": "Bench Press",
+      "exerciseKey": "bench press",
+      "weightKg": 90,
+      "reps": 3,
+      "sets": 1,
+      "performedAt": "2026-06-03T10:00:00.000Z"
+    }
+  ]
+}
+```
+
+### One-time Gym log note import (`POST /health/training/import-gym-notes`)
+
+Owner-only endpoint (max 1 KB) to import legacy iPhone notes matching `Personal/Health/Gym log/<yyyy-MM-dd>-<HHmm>-<session>.md` into SQL workouts (with muscle groups) and linked max lifts. Read-only against the Vault: never modifies or deletes notes. Idempotent across repeated runs via deterministic SHA-256 UUID idempotency keys.
+
+- Dry run: `POST /health/training/import-gym-notes` with `{}` or `{ "mode": "dry-run" }` → `200` with counts only:
+  `{ "mode": "dry-run", "notesRead": number, "workoutsToCreate": number, "workoutsWithoutMuscleGroups": number, "liftsToCreate": number, "unparsedLines": number, "duplicatesSkipped": number }`.
+- Apply: `POST /health/training/import-gym-notes` with `{ "mode": "apply", "confirm": true }` (omitting `confirm: true` returns `400`) → `200`:
+  `{ "mode": "apply", "notesRead": number, "workoutsCreated": number, "liftsCreated": number, "unparsedLines": number, "duplicatesSkipped": number }`.
+- Returns `400` on invalid body or missing confirmation, `403` for non-owner/agent/connector callers, and `503` if Vault or SQL is unavailable.
+
+The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`, `gym_lifts`) operate on the same SQL tables. `gym_lifts` still reads unimported legacy Vault notes read-only in `phoneLogs` and suppresses any note whose deterministic import key already exists in SQL so imported lifts are never double-counted.
 
 ## 14. Usage, Status and Proactive
 
 `GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
 
-Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`; `POST /proactive/runs` returns 202. Edit `guidance` or `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; `409 settings_changed` requires refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
+Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`. `GET /proactive/items/:id` reads one finding by UUID; anything else returns 404 `not_found`. `POST /proactive/runs` returns 202. Edit About me through `PATCH /settings` using `settings.aboutMe.text`. Edit the review routine through `PATCH /proactive/settings` using `brainInstructions` and `expectedRevision`. A `409 settings_changed` response requires a refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
+
+Opening a proactive notification calls `POST /proactive/items/:id/conversation` with `{}` before showing Chat. It selects that finding as the owner's conversation context for Chat and Voice without sending a message, and returns 204, 404 `not_found` for an unknown or malformed ID, or 503 `context_unavailable`.
+
+`GET /pi/brain` returns the owner's Background PI status: `available`, `enabled`, `paused`, budget, month and day usage, the last wake, digest, outreach and reflection, `nextDueAt`, pending log count, slots, the current situation and cost. `PUT /pi/brain` with `{enabled: boolean}` switches background wakes on or off and returns the fresh status. Before enabling, the app resumes a paused Proactive state through `PATCH /proactive/settings` at its current revision. Both routes are owner only and `no-store`; 503 carries `pi_not_configured` or `pi_unavailable`.
+
+## 15. Home and the Now feed
+
+Home reads the owner's brief, Activity card and background jobs. See the [Home brief client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Today/JarvisHomeBriefClient.swift), the [Now feed client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Now/JarvisNowFeedClient.swift), the [Home brief route](../../apps/backend/src/home/brief.ts), the [Now routes](../../apps/backend/src/core/now.ts) and the [job routes](../../apps/backend/src/core/jobs.ts).
+
+| Screen action | Existing route and contract |
+|---|---|
+| Read the Home brief | Owner `GET /home/brief` answers `private, no-store` with `{text, state, maxVisibleLines, generatedAt, evidenceRefs, unavailableSources, highlights?}`. `state` is `generated` or `unavailable`. `text` has at most 1,200 characters. `maxVisibleLines` (1–6) is the Settings value `homeBrief.maxVisibleLines`. `evidenceRefs` has at most 12 entries. `highlights` has at most 5 entries of up to 160 characters, each quoted in `text`. The brief reads the calendar, tasks, nutrition and weather sources. If the calendar or tasks cannot be read, the response is the fixed `unavailable` text instead of a guess; a missing nutrition or weather source only appears in `unavailableSources`. Source facts are reused for 60 seconds and `?refresh=1` re-reads them; any other query returns 400 `invalid_home_brief_request`. A generated brief is reused for 15 minutes while its inputs are unchanged, and at most two model runs start per minute; beyond that the response is `unavailable`. The client rejects a body over 32,000 bytes. |
+| Read the Activity card | `GET /now` answers `no-store` with `{running, items, updatedAt, awayMode, confirmations}`; 503 when the feed store is unavailable. `running` holds up to 100 running Factory tasks `{id, title, project, agent, activity, startedAt}`, where `agent` is `codex` or `copilot`. `items` holds up to 100 Activity entries `{id, category, title, link, at}`, where `category` is `attention`, `release`, `credential` or `alert` and `link` can be null. `awayMode` is kept as fixed `false` for installed clients. `confirmations` are the pending approvals from [section 7](#7-approvals-from-the-lock-screen). The client rejects a body over 1 MB. |
+| Dismiss an Activity entry | Owner `POST /now/activity/:id/dismiss` with the entry's numeric `id` returns 204 and refreshes the feed. An ID above the largest SQL bigint returns 400, an unknown ID 404 and an unavailable store 503. |
+| List background jobs | Owner `GET /jobs` answers `no-store` with `{jobs, dismissedJobIds}`: up to 1,000 visible durable jobs, running first, and the dismissed IDs. A job is `{jobId, kind, title, status, step, steps, detail?, viewId?, resultId?, resultDelivery?, startedAt, updatedAt}`. `kind` is `research`, `image`, `html_app`, `embedding` or `proactive`; `status` is `running`, `done`, `failed` or `cancelled`; `viewId` names the workspace view that holds the result and is present when the job is done. 503 means job persistence is unavailable. The client rejects a non-UUID `jobId`, a title over 80 or a detail over 120 UTF-16 units, and a body over 1 MB. |
+| Dismiss a background job | Owner `POST /jobs/:jobId/dismiss` with a job UUID returns 200 and `{dismissedJobIds}`. A running job returns 409, an unknown job 404 and unavailable persistence 503. |
+
+## 16. Live frames
+
+Voice and Chat send sampled JPEG frames from a screen share or the camera. A frame is at most 1,000,000 bytes, starts with the JPEG marker `ff d8` and ends with `ff d9`. See the [frame upload client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Voice/VoiceSettingsClient.swift), the [live stream client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Voice/LiveFrameStreamer.swift), the [screen route](../../apps/backend/src/vision/screen.ts) and the [watch route](../../apps/backend/src/vision/watch.ts).
+
+| Screen action | Existing route and contract |
+|---|---|
+| Describe one screen frame | Owner `POST /screen/frames` answers `no-store`. The strict body takes `sessionId` (numeric, an active conversation session), `frame` (the base64 JPEG) and optionally `question` (up to 500 characters), `turnId` (`^[A-Za-z0-9_-]{1,128}$`) and `mode`. A Voice screen share sends only `sessionId` and `frame`. The response is `{description, capturedAt, question, inputTokens?, outputTokens?, turnId?, frameId?}` with a `description` of up to 5,000 characters; `frameId` appears when private frame storage is enabled. Voice then sends `jarvis.screen.context` with that description (see [section 3](#3-voice-websocket)). |
+| Hand one frame to the next turn | `mode: "handle"` (the app also sends `question` and `turnId`) stores the frame privately and returns `{frameId, capturedAt, question, turnId?}`; without private frame storage it returns 503 `Private frame storage is unavailable.` A Voice camera photo carries `frameId` in `jarvis.screen.context`. Chat sends it as `visualContext` on the turn request, never together with `screenContext`. The model receives the image itself, labelled as live screen or camera input, never as a file attachment. |
+| Frame failures | 400 invalid body, 401 or 403 not the owner, 404 `Active conversation session not found.` when the session has ended, 429 with `code` `frame_rate_limited`, `daily_limit` or `budget_exhausted` and optional `retryAfterMs`, and 503 `Screen inspection is unavailable.` |
+| Stream live frames | `POST /vision/watch` takes the strict body `{sessionId, source, frame, feedId?}`: `source` is `screen` or `camera` and `feedId` is a UUID that the app always sends. It returns `{summary, speak, budget: {usedUsd, limitUsd}}`; `summary` has at most 5,000 characters and `speak` is null or at most 1,000. Errors are 400, 401, 404, 429 and 503. The feed supports the `watch_for` and `stop_watching_for` tools. |
+| Stop a live feed | `DELETE /vision/watch` with `{sessionId, source, feedId}` returns 204 and stops the feed. |
+
+The app samples a stream every 2,600 ms. A screen frame identical to the previous one is skipped; camera frames always post. A 404 ends the stream, a 429 waits for the next sample and three failures in a row end it.
+
+## 17. Apple Watch
+
+The Watch reads and writes through the paired iPhone, except dictation: it uploads audio directly to the backend with a short-lived credential and falls back to the phone when the direct route fails. See the [credential client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/WatchDictationCredential.swift), the [task client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/JarvisWatchTasksClient.swift), the [dictation routes](../../apps/backend/src/voice/watch-routes.ts) and the [Vault routes](../../apps/backend/src/vault/index.ts).
+
+| Screen action | Existing route and contract |
+|---|---|
+| Provision or revoke the dictation credential | Owner `POST /voice/watch/credential` takes no body (any body returns 400) and answers `no-store` with `{credential, expiresAt}`. The credential is `jw.` plus 43 base64url characters, expires after 24 hours, replaces the previous one and is stored only as a SHA-256 hash. `DELETE /voice/watch/credential` revokes it and returns 204. Both return 503 when the service is unavailable. The app accepts a credential only on the trusted HTTPS origin, as printable ASCII of at most 512 bytes, expiring 15 seconds to 24 hours from now. |
+| Dictate on the Watch | `POST /voice/watch/transcribe` takes exactly `{audio}`: base64 PCM16 mono at 24 kHz, even length, at most 2,880,000 bytes decoded. It returns `{text}`. Two requests run at a time (429 `Transcription busy`); 400 `Invalid audio`, 503 `Transcription unavailable` and 504 `Transcription timed out` (30 seconds to upload, then 20 for recognition). The `jw.` bearer is accepted on this route and no other: any other route or method returns 403, and a credential that does not verify returns 401. The route is rate limited per credential. The phone transcribes for the Watch, and for iPhone Chat dictation, with `POST /watch/transcribe`, an alias that takes the normal session bearer. |
+| Create a task from a Watch capture | Owner `POST /vault/watch-tasks` takes `{submissionId, submittedAt, timeZone, mode, input?, fields?}`: `submissionId` is a UUID, `submittedAt` an ISO timestamp, `timeZone` an IANA name and `mode` is `auto` (the server parses `input`, up to 2,000 characters of English or Danish) or `manual` (`fields` with a required `text` of up to 400 characters, plus `scope`, `due`, `time`, `priority` and `notes` of up to 2,000). The body is at most 16 KB. The route is idempotent per `submissionId`; retry an uncertain submission with the same body. |
+| Edit a Watch task | Owner `PATCH /vault/watch-tasks` takes `{path, line, text, version, timeZone?, fields}` with `fields` `{text, due?, time?, priority?, notes?, remindAtDue?}` and returns 200 with the saved task. |
+| Task failures | `{error, message, code, retryable, outcomeUnknown}` with 400, 409 or 503. `code` is `invalid_task`, `task_conflict`, `task_unavailable` or `task_save_unknown`; a 503 is retryable. A 503 on `PATCH` is always `task_save_unknown`: read the task again before editing. The phone passes the bounded failure to the Watch. |
 
 ## Calendar
 
-Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
+Home and Calendar read the owner’s Google Calendar through `GET /calendar/events`. With nothing else passed it reads the `primary` calendar, exactly as before. Summaries include the ETag and, on occurrences, `recurringEventId`. `GET /calendar/events/:id` returns `{ event, timeZone }` for the selected event or master, including its description, full `recurrence` rules and `originalStartTime` when present. Its time zone comes from the event when Google supplies it.
+
+**Several calendars, search and the calendar list.** All of this is optional; an older app that sends none of it keeps working.
+
+- `GET /calendar/calendars` returns `{ status: "ok", calendars: [{ id, name, colour?, accessRole, primary, selected }] }`. `accessRole` is `freeBusyReader`, `reader`, `writer` or `owner`; `colour` is a `#rrggbb` string. When Google answers 403 to the call (reported for any 403, normally because the stored sign-in predates the calendar-list permission), the answer is `200 { status: "needs_consent", calendars: [] }` and the app shows that only the main calendar is connected. The owner clears it once by running `infra/setup-google.ps1` and consenting again.
+- `GET /calendar/events` also takes `calendarIds` (comma-separated calendar ids, at most 20, each URL-encoded; ids such as `…#holiday@group.v.calendar.google.com` need `%23`) and `q` (text search over title, description, location and guests; with `q` the window may be up to 366 days instead of 43). Events from several calendars come back merged in time order. Every event carries `calendarId`, `readOnly` (true on a `reader` or `freeBusyReader` calendar) and `transparency` (`busy` or `free`). If one named calendar fails the others are still returned and `failedCalendarIds` lists it; if all fail the call fails.
+- The same event id can exist on two calendars. Send the event’s `calendarId` with every later read or write: `calendarId` as a query parameter on `GET` and `DELETE /calendar/events/:id`, and as a body field on `POST` and `PATCH`. Without it the call uses `primary`. An event cannot be moved to another calendar. The calendar rejects a write to a read-only calendar and the answer is `403`.
+- `GET /calendar/events/:id` also returns `calendarId`, `transparency`, `reminders` (`{ useDefault, minutes: [..] }`, when set) and `noteId` (when linked).
+
+**Create and edit fields.** `POST` and `PATCH /calendar/events` also accept `reminders` (`{ useDefault: true }` or `{ minutes: [0 to 40320, at most 5] }` for pop-up reminders; an empty `minutes` list means none), `transparency` (`busy` or `free`) and `noteId` (a Jarvis note id of up to 128 characters from `A-Z a-z 0-9 _ . : -`; `null` on `PATCH` removes the link). It is stored as the private extended property `jarvisNoteId`. Omit a field to keep its current value on edit.
+
+**This and later.** `PATCH /calendar/events/:id` with body `scope: "following"` and `DELETE /calendar/events/:id?scope=following` take the id and ETag of one occurrence. The series ends just before that occurrence, and for `PATCH` a new series starts there with the body’s details (`recurrence` omitted copies the old rules, with a `COUNT` reduced to what is left and earlier excluded dates dropped; later occurrences the owner had deleted stay deleted, as excluded dates on the new series). The new series keeps only `subject`, times, `recurrence`, `location`, `description`, `reminders`, `transparency` and `noteId` (copied from the occurrence when the body omits them; `noteId: null` leaves the new series unlinked). Colour, visibility, conference data and guests are not carried over. `PATCH` answers `200 { id }` with the new series’ id; `DELETE` answers `204`. On the first occurrence the old series is replaced or deleted. Both `400` and change nothing when the series has guests, or when a later occurrence was moved or edited (change the whole series or undo that edit first). If closing the old series fails after the new one exists, retry the same call; the new series has a fixed id, so nothing is created twice.
+
+To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. An event first made recurring in Jarvis uses its existing local time zone or the owner’s calendar time zone for legacy UTC events. Create and edit accept optional `location`, `description` and `recurrence`. Omit an optional field to retain its current value on edit. Pass an empty recurrence array to clear the repeat rule on a series. An individual occurrence uses its own ID and keeps the master repeat rule.
+
+To edit or delete, first read the selected occurrence or series. Send its ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. Schedule edits for the entire series use the master's ID and dates. A missing ETag requires a new read. A conflict requires reading the same ID and reconciling the draft before retrying.

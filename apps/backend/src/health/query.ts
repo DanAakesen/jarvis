@@ -28,9 +28,8 @@ import type { LiftEntriesAccess } from './lifts/lifts-store.js';
 import { WorkoutEntriesStore } from './gym/workouts-store.js';
 import type { WorkoutEntriesAccess } from './gym/workouts-store.js';
 import { SqlDeviceSyncStore, type DeviceSyncAccess } from './sync/device-sync-store.js';
-import { createGymLogWriter } from './gym/gym-log.js';
-import { createGymVaultSync, type GymSyncLogger } from './gym/gym-sync.js';
-import type { createGitHubVaultClient } from '../vault/github-client.js';
+import { runGymNoteImport, type ReadOnlyGymVault } from './gym/gym-import.js';
+import type { GymNoteImportRunner } from './routes/training-import.js';
 import { name as healthName } from './health/value.js';
 export { projectNutritionRecord, healthResultByteLimit } from './records.js';
 
@@ -237,10 +236,9 @@ export class HealthQueryService {
 
 export type HealthFoodLookup = (input: readonly LookupComponent[], request: FastifyRequest, signal: AbortSignal) => Promise<FridaLookup>;
 
-/** Explicit inactive composition: no timer, automatic provider request, route or production registration. */
+/** Read-only vault access used for reading legacy iPhone Gym log notes and running the one-time import. Never writes. */
 export interface HealthGymVault {
-  readonly vault: Pick<ReturnType<typeof createGitHubVaultClient>, 'read' | 'write' | 'tree'>;
-  readonly logger?: GymSyncLogger;
+  readonly vault: ReadOnlyGymVault;
 }
 
 export function createHealthData(pool: sql.ConnectionPool, owner: string, now: () => number = Date.now, frida?: Pick<FridaLookupAdapter, 'lookup'>, gymVault?: HealthGymVault) {
@@ -256,20 +254,23 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
     checkOwner(request);
     return TrainingTargetsStore.forRequest(pool, request);
   };
-  const gymSync = gymVault ? createGymVaultSync({
-    writer: createGymLogWriter({ vault: gymVault.vault }),
-    workouts: WorkoutEntriesStore.forOwner(pool, owner, changes),
-    lifts: LiftEntriesStore.forOwner(pool, owner, changes),
-    ...(gymVault.logger ? { logger: gymVault.logger } : {}),
-    now,
-  }) : undefined;
   const lifts: LiftEntriesAccess = request => {
     checkOwner(request);
-    return LiftEntriesStore.forRequest(pool, request, changes, gymSync);
+    return LiftEntriesStore.forRequest(pool, request, changes);
   };
   const workouts: WorkoutEntriesAccess = request => {
     checkOwner(request);
-    return WorkoutEntriesStore.forRequest(pool, request, changes, gymSync);
+    return WorkoutEntriesStore.forRequest(pool, request, changes);
+  };
+  const importGymNotes: GymNoteImportRunner = async (request, input, signal) => {
+    checkOwner(request);
+    if (!gymVault) throw new ToolFailure('Vault access is unavailable for Gym log import.');
+    return runGymNoteImport({
+      owner,
+      vault: gymVault.vault,
+      workouts: WorkoutEntriesStore.forRequest(pool, request, changes),
+      lifts: LiftEntriesStore.forRequest(pool, request, changes),
+    }, input, signal);
   };
   const deviceSync: DeviceSyncAccess = request => {
     checkOwner(request);
@@ -286,7 +287,7 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
     ? async (input, request, signal) => { checkOwner(request); return frida.lookup(input, signal); }
     : undefined;
   return {
-    query: new HealthQueryService(readers, now), changes, trainingTargets, lifts, workouts, deviceSync,
+    query: new HealthQueryService(readers, now), changes, trainingTargets, lifts, workouts, importGymNotes, deviceSync,
     mealLog: (request: FastifyRequest, range: Parameters<ReadMealLog>[1], signal: AbortSignal) => {
       checkOwner(request);
       return HealthReadModel.forRequest(pool, request).mealLog(range, signal);
@@ -296,11 +297,10 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
       return HealthReadModel.forRequest(pool, request).dashboardHistory(kind, signal);
     },
     gymTools: {
-      lifts: (request: FastifyRequest) => { checkOwner(request); return LiftEntriesStore.forConversation(pool, request, changes, gymSync); },
-      workouts: (request: FastifyRequest) => { checkOwner(request); return WorkoutEntriesStore.forConversation(pool, request, changes, gymSync); },
+      lifts: (request: FastifyRequest) => { checkOwner(request); return LiftEntriesStore.forConversation(pool, request, changes); },
+      workouts: (request: FastifyRequest) => { checkOwner(request); return WorkoutEntriesStore.forConversation(pool, request, changes); },
       ...(gymVault ? { phoneNotes: gymVault.vault } : {}),
     },
-    ...(gymSync ? { retryGymVault: (signal: AbortSignal) => gymSync.retryPending(signal) } : {}),
     health: (request: FastifyRequest) => { checkOwner(request); return readers.health(request); },
     nutrition,
     coach: (request: FastifyRequest) => { checkOwner(request); return SqlHealthCoachStore.forRequest(pool, request); },
@@ -317,9 +317,9 @@ export interface HealthData {
   trainingTargets?: TrainingTargetsAccess;
   lifts?: LiftEntriesAccess;
   workouts?: WorkoutEntriesAccess;
-  gymTools?: { lifts: LiftEntriesAccess; workouts: WorkoutEntriesAccess; phoneNotes?: Pick<HealthGymVault['vault'], 'tree' | 'read'> };
+  importGymNotes?: GymNoteImportRunner;
+  gymTools?: { lifts: LiftEntriesAccess; workouts: WorkoutEntriesAccess; phoneNotes?: ReadOnlyGymVault };
   deviceSync?: DeviceSyncAccess;
-  retryGymVault?: (signal: AbortSignal) => Promise<{ synced: number; pending: number }>;
   health?: (request: FastifyRequest) => Pick<HealthReadModel, 'history' | 'sync'>;
   nutrition?: (request: FastifyRequest) => Pick<NutritionStore, 'history' | 'days' | 'feedback' | 'preferences'>;
   coach?: (request: FastifyRequest) => HealthCoachStore;

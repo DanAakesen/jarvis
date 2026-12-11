@@ -15,6 +15,30 @@ export interface VaultTreeFile {
   readonly size?: number;
 }
 
+/** One entry of the full Git tree at the branch head: every type and mode, so a rewrite can see symlinks and submodules. */
+export interface VaultTreeEntry {
+  readonly path: string;
+  readonly type: string;
+  readonly mode: string;
+  readonly sha: string;
+}
+
+/** A file a tree rewrite creates (sha) or removes (null). The blob already exists, so no content is read or sent. */
+export interface VaultTreeChange {
+  readonly path: string;
+  readonly sha: string | null;
+}
+
+export interface VaultTreeRewrite<T> {
+  readonly changes: readonly VaultTreeChange[];
+  readonly result: T;
+}
+
+export interface VaultTreeSnapshot {
+  readonly treeSha: string;
+  readonly files: readonly VaultTreeFile[];
+}
+
 export interface VaultFile {
   readonly path: string;
   readonly sha: string;
@@ -103,7 +127,7 @@ async function responseBody(response: Response, limit: number): Promise<unknown>
   }
 }
 
-function decodeContent(value: unknown): string {
+function decodeContent(value: unknown, preserveByteOrderMark = false): string {
   if (typeof value !== 'string') throw new Error('GitHub file content is invalid');
   const encoded = value.replace(/\s/gu, '');
   if (encoded.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(encoded)) {
@@ -115,7 +139,7 @@ function decodeContent(value: unknown): string {
     throw new Error('GitHub file content is not a bounded text note');
   }
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes);
   } catch {
     throw new Error('GitHub file content is not valid UTF-8');
   }
@@ -218,6 +242,14 @@ export function createGitHubVaultClient(options: {
 
     read,
 
+    async readBlob(sha: string, signal: AbortSignal): Promise<string> {
+      if (!/^[\da-f]{40}$/u.test(sha)) throw new Error('Invalid Vault blob identifier');
+      const { response, value } = await request(`/repos/${VAULT_REPOSITORY}/git/blobs/${sha}`, signal);
+      const blob = object(value);
+      if (!response.ok || blob?.sha !== sha || blob.encoding !== 'base64') throw new Error('Could not read the previous Vault revision');
+      return decodeContent(blob.content);
+    },
+
     async history(path: string, limit: number, signal: AbortSignal): Promise<VaultCommit[]> {
       const query = new URLSearchParams({ path, sha: VAULT_BRANCH, per_page: String(limit) });
       const { response, value } = await request(
@@ -312,6 +344,61 @@ export function createGitHubVaultClient(options: {
       return commitSha;
     },
 
+    /**
+     * Rewrites many files as ONE commit. plan sees the complete tree at the branch head and either throws (nothing is written) or
+     * returns the changes; the branch moves only if it is still at that head (fast-forward, never forced), so a change made
+     * meanwhile makes the whole rewrite a conflict instead of a partial one.
+     */
+    async rewriteTree<T>(
+      plan: (entries: readonly VaultTreeEntry[]) => VaultTreeRewrite<T>,
+      message: string,
+      signal: AbortSignal,
+    ): Promise<{ readonly commit: string; readonly result: T }> {
+      const repository = `/repos/${VAULT_REPOSITORY}/git`;
+      const sha = (value: unknown): string => {
+        const found = object(value)?.sha;
+        if (typeof found !== 'string' || !/^[\da-f]{40}$/iu.test(found)) throw new Error('GitHub Git data response is invalid');
+        return found.toLowerCase();
+      };
+      const ref = await request(`${repository}/ref/heads/${VAULT_BRANCH}`, signal);
+      if (!ref.response.ok) throw new Error('Could not read the vault branch');
+      const head = sha(object(ref.value)?.object);
+      const parent = await request(`${repository}/commits/${head}`, signal);
+      if (!parent.response.ok) throw new Error('Could not read the vault commit');
+      const baseTree = sha(object(parent.value)?.tree);
+      const listing = await request(`${repository}/trees/${baseTree}?recursive=1`, signal, undefined, maxTreeResponseBytes);
+      if (!listing.response.ok) throw new Error('Could not read the vault Git tree');
+      const listed = object(listing.value);
+      if (listed?.truncated === true || !Array.isArray(listed?.tree) || listed.tree.length > 100_000) {
+        throw new Error('The vault Git tree is incomplete or too large');
+      }
+      const entries = listed.tree.flatMap((entry): VaultTreeEntry[] => {
+        const item = object(entry);
+        return typeof item?.path === 'string' && typeof item.type === 'string' && typeof item.mode === 'string' &&
+          typeof item.sha === 'string' && /^[\da-f]{40}$/iu.test(item.sha)
+          ? [{ path: item.path, type: item.type, mode: item.mode, sha: item.sha.toLowerCase() }]
+          : [];
+      });
+      if (entries.length !== listed.tree.length) throw new Error('The vault Git tree has an unreadable entry');
+      const { changes, result } = plan(entries);
+      if (changes.length === 0) throw new Error('A vault rewrite needs at least one change');
+      const tree = await request(`${repository}/trees`, signal, {
+        base_tree: baseTree,
+        tree: changes.map((change) => ({ path: change.path, mode: '100644', type: 'blob', sha: change.sha })),
+      }, maxTreeResponseBytes, 'POST');
+      if (!tree.response.ok) throw new Error('Could not prepare the vault rewrite');
+      const commit = await request(`${repository}/commits`, signal, {
+        message, tree: sha(tree.value), parents: [head],
+      }, maxContentsResponseBytes, 'POST');
+      if (!commit.response.ok) throw new Error('Could not prepare the vault rewrite');
+      const commitSha = sha(commit.value);
+      const update = await request(`${repository}/refs/heads/${VAULT_BRANCH}`, signal,
+        { sha: commitSha, force: false }, maxContentsResponseBytes, 'PATCH');
+      if (update.response.status === 409 || update.response.status === 422) throw new VaultWriteConflictError();
+      if (!update.response.ok) throw new Error('Could not commit the vault rewrite');
+      return { commit: commitSha, result };
+    },
+
     async delete(path: string, sha: string, message: string, signal: AbortSignal): Promise<string> {
       if (!/^[\da-f]{40}$/iu.test(sha)) throw new TypeError('Invalid vault note version');
       const { response, value } = await request(
@@ -328,6 +415,95 @@ export function createGitHubVaultClient(options: {
         throw new Error('GitHub commit response is invalid');
       }
       return commitSha.toLowerCase();
+    },
+  };
+}
+
+/** A read-only view of the configured Vault. It cannot issue Contents write tokens or perform writes. */
+export function createGitHubVaultReadClient(options: {
+  readonly tokenIssuer: Pick<GitHubAppTokenIssuer, 'issueForContents'>;
+  readonly fetcher?: typeof fetch;
+  readonly now?: () => number;
+}) {
+  const fetcher = options.fetcher ?? fetch;
+  const now = options.now ?? Date.now;
+  let token: string | undefined;
+  let tokenExpiresAt = 0;
+  let tokenRequest: Promise<string> | undefined;
+
+  async function getToken(): Promise<string> {
+    if (token && tokenExpiresAt > now()) return token;
+    tokenRequest ??= options.tokenIssuer.issueForContents(VAULT_REPOSITORY)
+      .catch((error: unknown) => {
+        if (object(error)?.status === 404) throw new VaultAppNotInstalledError();
+        throw new VaultTokenError(error);
+      })
+      .then((value) => {
+        token = value;
+        tokenExpiresAt = now() + tokenLifetimeMs;
+        return value;
+      })
+      .finally(() => { tokenRequest = undefined; });
+    return tokenRequest;
+  }
+
+  async function request(path: string, signal: AbortSignal, limit: number): Promise<{ response: Response; value?: unknown }> {
+    const accessToken = await getToken();
+    const response = await fetcher(`${apiOrigin}${path}`, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        Authorization: `${['Bear', 'er'].join('')} ${accessToken}`,
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      redirect: 'error',
+    });
+    if (!response.ok) return { response };
+    return { response, value: await responseBody(response, limit) };
+  }
+
+  return {
+    async snapshot(signal: AbortSignal): Promise<VaultTreeSnapshot> {
+      const { response, value } = await request(
+        `/repos/${VAULT_REPOSITORY}/git/trees/${VAULT_BRANCH}?recursive=1`, signal, maxTreeResponseBytes,
+      );
+      if (!response.ok) throw new Error('Could not read the vault Git tree');
+      const tree = object(value);
+      if (typeof tree?.sha !== 'string' || !/^[\da-f]{40}$/iu.test(tree.sha) ||
+          tree.truncated !== false || !Array.isArray(tree.tree) || tree.tree.length > 100_000) {
+        throw new Error('The vault Git tree is incomplete or invalid');
+      }
+      const files = tree.tree.flatMap((entry): VaultTreeFile[] => {
+        const item = object(entry);
+        if (typeof item?.path !== 'string' || typeof item.type !== 'string' ||
+            typeof item.sha !== 'string' || !/^[\da-f]{40}$/iu.test(item.sha)) {
+          throw new Error('The vault Git tree has an incomplete entry');
+        }
+        if ((item.path.startsWith('Inbox/') || item.path.startsWith('PI/')) &&
+            (item.type !== 'tree' && (item.type !== 'blob' || item.mode !== '100644'))) {
+          throw new Error('The vault Git tree has a non-regular operational file');
+        }
+        return typeof item?.path === 'string' && typeof item.sha === 'string' &&
+          /^[\da-f]{40}$/iu.test(item.sha) && item.type === 'blob' && item.mode === '100644'
+          ? [{
+            path: item.path,
+            sha: item.sha.toLowerCase(),
+            ...(Number.isSafeInteger(item.size) && (item.size as number) >= 0 ? { size: item.size as number } : {}),
+          }]
+          : [];
+      });
+      return { treeSha: tree.sha.toLowerCase(), files };
+    },
+
+    async readBlob(sha: string, signal: AbortSignal): Promise<string> {
+      if (!/^[\da-f]{40}$/iu.test(sha)) throw new Error('Invalid Vault blob identifier');
+      const { response, value } = await request(`/repos/${VAULT_REPOSITORY}/git/blobs/${sha.toLowerCase()}`, signal, maxContentsResponseBytes);
+      const blob = object(value);
+      if (!response.ok || blob?.sha !== sha.toLowerCase() || blob.encoding !== 'base64') {
+        throw new Error('Could not read the previous Vault revision');
+      }
+      return decodeContent(blob.content, true);
     },
   };
 }

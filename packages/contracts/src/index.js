@@ -1,4 +1,8 @@
-export { healthViewIds, healthModuleId, healthContractVersion } from './health.js';
+export {
+  healthViewIds, healthModuleId, healthContractVersion,
+  workoutMuscleGroups, isWorkoutMuscleGroup, workoutSessionTypes,
+  workoutHistoryDays, isWorkoutHistoryDays, workoutHistoryDefaultLimit, workoutHistoryMaxLimit,
+} from './health.js';
 export { healthQuerySources, healthQuerySourcesV1, healthQuerySourcesV2, healthQuerySourcesV3, healthQuerySourcesV5, healthQuerySourcesV6, healthQuerySourcesV6WithoutTrainingTargets, healthCapabilitiesVersion, healthCapabilitiesAccept, healthQuerySchema, isHealthQuery } from './health.js';
 export { vaultMirrorStatusSchema, vaultMirrorStatusViewSchema } from './vault-mirror.js';
 export { failureCopy, clientFailureCopy } from './failure-copy.js';
@@ -12,7 +16,6 @@ export {
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
-export const appearanceSurfaceKeys = Object.freeze(['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda']);
 // Orb presets change the primary accent and app icon. The secondary accent is an independent preference.
 export const appearanceOrbPresets = Object.freeze([
   { id: 'orange', label: 'Orange', primary: '#FFB45C' },
@@ -20,12 +23,82 @@ export const appearanceOrbPresets = Object.freeze([
   { id: 'teal', label: 'Teal', primary: '#14CBA5' },
   { id: 'violet', label: 'Violet', primary: '#AA65F4' },
 ]);
-export const appearanceDefaults = Object.freeze({
-  theme: 'light', accent: '#FFB45C', 'accent-secondary': '#52DCFA', 'card-glow': 'primary',
-  'card-glow-color': '#FFB45C', gradient: 50, frost: 20, glass: 65,
-  'app-icon': 'orange', 'opening-screen': true, 'background-motion': true,
-  background: 'living-aurora', glow: 1, motion: 'full', radius: 18, density: 'comfortable',
+const appearanceLabels = (en, da) => ({ en, da });
+const choice = (group, en, da, defaultValue, values) => ({
+  group, label: appearanceLabels(en, da), default: defaultValue, schema: { type: 'string', enum: values },
 });
+const color = (group, en, da, defaultValue = null) => ({
+  group, label: appearanceLabels(en, da), default: defaultValue,
+  schema: { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
+});
+const scalar = (group, en, da, defaultValue, minimum, maximum, integer = false) => ({
+  group, label: appearanceLabels(en, da), default: defaultValue,
+  schema: { type: integer ? 'integer' : 'number', minimum, maximum },
+});
+const toggle = (group, en, da, defaultValue) => ({
+  group, label: appearanceLabels(en, da), default: defaultValue, schema: { type: 'boolean' },
+});
+
+const surfaceLabels = {
+  'surface-page': ['Page', 'Side'],
+  'surface-card': ['Cards', 'Kort'],
+  'surface-control': ['Controls', 'Betjening'],
+  'surface-selected': ['Selection', 'Valg'],
+  'surface-field': ['Fields', 'Felter'],
+  'surface-next': ['Up next', 'Næste'],
+  'surface-activity': ['Activity', 'Aktivitet'],
+  'surface-schedule': ['Schedule', 'Tidsplan'],
+  'surface-training': ['Training', 'Træning'],
+  'surface-steps': ['Steps', 'Skridt'],
+  'surface-sleep': ['Sleep', 'Søvn'],
+  'surface-nutrition': ['Nutrition', 'Ernæring'],
+  'surface-calendar': ['Calendar', 'Kalender'],
+  'surface-agenda': ['Agenda', 'Dagsorden'],
+};
+export const appearanceSurfaceKeys = Object.freeze(Object.keys(surfaceLabels));
+
+export const appearanceFieldRegistry = Object.freeze({
+  theme: choice('basic', 'Theme', 'Tema', 'light', ['light', 'dark', 'system']),
+  'app-icon': choice('basic', 'Orb and icon', 'Kugle og ikon', 'orange', appearanceOrbPresets.map(preset => preset.id)),
+  accent: color('basic', 'Primary colour', 'Primær farve', '#FFB45C'),
+  'accent-secondary': color('basic', 'Secondary colour', 'Sekundær farve', '#52DCFA'),
+  gradient: scalar('basic', 'Gradient', 'Farveovergang', 50, 0, 100, true),
+  frost: scalar('basic', 'Frost', 'Frost', 20, 0, 100, true),
+  glass: scalar('basic', 'Glass', 'Glas', 65, 0, 100, true),
+  'card-glow': choice('basic', 'Card glow', 'Kortglød', 'primary', ['primary', 'secondary', 'custom']),
+  'card-glow-color': color('basic', 'Card glow colour', 'Kortglødens farve', '#FFB45C'),
+  'opening-screen': toggle('basic', 'Opening screen', 'Startskærm', true),
+  'background-motion': toggle('basic', 'Background motion', 'Bevægelse i baggrunden', true),
+  'surface-tint': color('advanced', 'Surface tint', 'Fladefarve'),
+  ...Object.fromEntries(Object.entries(surfaceLabels).map(([key, labels]) => [key, color('advanced', ...labels)])),
+  background: choice('advanced', 'Background', 'Baggrund', 'living-aurora', ['living-aurora', 'daylight-studio']),
+  glow: scalar('advanced', 'Glow', 'Glød', 1, 0, 1),
+  density: { ...choice('advanced', 'Density', 'Tæthed', 'comfortable', ['compact', 'comfortable']), nativeEditor: true },
+  motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
+  radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 18, 0, 24), nativeEditor: true },
+});
+
+export const appearanceDefaults = Object.freeze(Object.fromEntries(
+  Object.entries(appearanceFieldRegistry).filter(([, field]) => field.default !== null)
+    .map(([key, field]) => [key, field.default]),
+));
+export const appearanceFieldSchemas = Object.freeze(Object.fromEntries(
+  Object.entries(appearanceFieldRegistry).map(([key, field]) => [key, field.schema]),
+));
+export const appearanceClearableKeys = Object.freeze(Object.keys(appearanceFieldRegistry).filter(key =>
+  Array.isArray(appearanceFieldSchemas[key].type),
+));
+
+export function isAppearanceFieldValue(key, value) {
+  if (!Object.hasOwn(appearanceFieldSchemas, key)) return false;
+  const schema = appearanceFieldSchemas[key];
+  if (Array.isArray(schema.type)) return typeof value === 'string' && /^#[0-9a-f]{6}$/iu.test(value);
+  if (schema.type === 'boolean') return typeof value === 'boolean';
+  if (schema.type === 'string') return typeof value === 'string' && schema.enum.includes(value);
+  return typeof value === 'number' && Number.isFinite(value) &&
+    (schema.type !== 'integer' || Number.isInteger(value)) && value >= schema.minimum && value <= schema.maximum;
+}
+
 export const generatedViewVersion = 1;
 export const systemSmokeCheckIds = Object.freeze([
   'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',
@@ -119,6 +192,7 @@ export const memorySettingsSchema = Object.freeze({
       type: 'number', ...memorySettingsBounds.graphTextSimilarityThreshold,
     }),
     automaticCapture: Object.freeze({ type: 'boolean' }),
+    captureHealthAndFinance: Object.freeze({ type: 'boolean' }),
   }),
 });
 export const homeLocationSettingsSchema = Object.freeze({
@@ -1693,6 +1767,7 @@ export function isJarvisVoiceWakeEvent(value) {
     Number.isFinite(Date.parse(value.at)) && new Date(value.at).toISOString() === value.at;
 }
 
+export const backgroundTurnAllowance = Object.freeze({ minimum: 1, maximum: 30, defaultValue: 12 });
 export const backgroundJobKinds = Object.freeze(['research', 'image', 'html_app', 'embedding', 'proactive']);
 export const backgroundJobStatuses = Object.freeze(['running', 'done', 'failed', 'cancelled']);
 const jobIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1960,12 +2035,11 @@ export function normalizeXWatches(value) {
         Object.keys(entry).some(key => !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
         typeof entry.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(entry.id) ||
         typeof entry.enabled !== 'boolean' || !['inbox', 'push'].includes(entry.delivery) ||
-        typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest)) return null;
+        typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest.replace(/[\t\r\n]/gu, ''))) return null;
     const id = entry.id.toLowerCase();
     const handle = entry.handle === null ? null : normalizeXWatchHandle(entry.handle);
-    const interest = entry.interest.trim().replace(/\s+/gu, ' ');
-    if (ids.has(id) || (entry.handle !== null && !handle) ||
-        !/[\p{L}\p{N}]/u.test(interest) || Array.from(interest).length > 240) return null;
+    const interest = entry.interest.replace(/\r\n?/gu, '\n').trim().replace(/[^\S\n]+/gu, ' ');
+    if (ids.has(id) || (entry.handle !== null && !handle) || !/[\p{L}\p{N}]/u.test(interest)) return null;
     ids.add(id);
     watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled });
   }

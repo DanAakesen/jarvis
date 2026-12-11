@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createGymLogWriter } from '../health/gym/gym-log.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryProactiveTodoReceiptStore } from '../proactive/todo-store.js';
 import { createProactiveTodoWriter } from '../proactive/todo-writer.js';
@@ -26,14 +25,6 @@ describe('vault paths', () => {
     expect((await writer.create({ text: 'Buy milk' }, signal)).path).toBe('Personal/Task inbox.md');
     expect((await writer.create({ text: 'Plan sprint', scope: 'work' }, signal)).path).toBe('Work/Task inbox.md');
     expect([...vault.files.keys()].sort()).toEqual(['Personal/Task inbox.md', 'Work/Task inbox.md']);
-  });
-
-  it('writes the gym log under Personal/Health/Gym log', async () => {
-    const vault = memoryVault({});
-    await createGymLogWriter({ vault: vault as never }).apply('2026-11-15', {
-      type: 'upsert-lift', lift: { id: '11111111-1111-4111-8111-111111111111', workoutId: null, exerciseName: 'Squat', weightKg: 80, reps: 5, sets: 3 },
-    }, signal);
-    expect([...vault.files.keys()]).toEqual(['Personal/Health/Gym log/2026-11-15.md']);
   });
 
   it('adds proactive todos to the existing Task inbox', async () => {

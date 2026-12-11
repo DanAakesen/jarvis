@@ -387,6 +387,25 @@ describe('structured log export', () => {
     expect(JSON.parse(records[5]!)).toMatchObject({ reason: 'client_tool_round_limit' });
   });
 
+  it('exports only the context attachment and resend bits and an opaque conversation prefix on pi.turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    logger.info({
+      channel: 'chat', outcome: 'ok', contextAttached: true, contextResent: false, sessionPrefix: 'a1b2c3d4',
+      context: 'private owner context', text: 'private user text', invalidPrefix: 'private-id',
+    }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'chat', outcome: 'ok', contextAttached: true, contextResent: false, sessionPrefix: 'a1b2c3d4',
+    });
+    logger.info({ channel: 'chat', outcome: 'ok', contextAttached: 'yes', contextResent: 'yes', sessionPrefix: 'not-safe' }, 'pi.turn');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
+    });
+    expect(records.join('')).not.toContain('private');
+  });
+
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -495,15 +514,22 @@ describe('structured log export', () => {
 
   it.each([
     ['pi.brain_tick', { outcome: 'daily_cap', queued: 7, wakesToday: 12, nextDueInSec: 129_600, spendMonthDkk: 14.2 }],
+    ['pi.brain_tick', { outcome: 'daily_budget', refusedBy: 'daily_allowance', spendTodayDkk: 2.4, allowanceTodayDkk: 2.8 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
+    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
+    ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
+    ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
+    ['pi.brain', { reason: 'action_receipt_stored', actions: 2, notification: 'queued' }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
+    ['pi.brain', { reason: 'done', events: 1, sent: 0, tools: 2, holdCode: 'no_match' }],
     ['pi.brain_run', {
       outcome: 'ok', firstTextMs: 900, totalMs: 4000, inputTokens: 12_000, cachedTokens: 9_000, outputTokens: 300, estimated: false, costDkk: 0.12,
       tools: 3, activationId: '11111111-1111-4111-8111-111111111111', activationType: 'event', activationSource: 'watch', stateRevision: 7,
       staleSourceCount: 0, actionCount: 1, pushCount: 1,
     }],
+    ['pi.brain_run', { outcome: 'ok', tools: 2, holdCode: 'no_match', refusalCodes: 'no_match,text_invalid' }],
   ])('exports only the fixed words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -519,6 +545,7 @@ describe('structured log export', () => {
       nextDueInSec: Infinity, spendMonthDkk: Number.NaN, events: -1, sent: 1.5, tools: 'many', pending: -2, costDkk: Infinity,
       firstTextMs: -1, totalMs: Number.NaN, inputTokens: 1.5, cachedTokens: -1, outputTokens: 'x', estimated: 'no', activationId: 'private id',
       activationType: 'private', activationSource: 'Private Source!', stateRevision: -1, staleSourceCount: 1e9, actionCount: 1.5, pushCount: -1,
+      holdCode: 'private code', refusalCodes: 'no_match,private',
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
@@ -542,7 +569,10 @@ describe('structured log export', () => {
     ['proactive.events_disabled', { reason: 'model_not_configured' }],
     ['proactive.event_model_failed', { reason: 'invalid_json', outputTokens: 120 }],
     ['proactive.event_producer', { reason: 'source_poll_failed', source: 'weather' }],
+    ['proactive.event_producer', { reason: 'source_observe_failed', source: 'todos', stage: 'observe', sqlNumber: 547 }],
     ['proactive.event_source', { reason: 'timeout', source: 'mail' }],
+    ['pi.priority', { reason: 'scorer_failed', failure: 'unavailable' }],
+    ['pi.priority', { policyVersion: 3, waiting: 12, closed: 4, collapsed: 2, model: 6, fallback: 0, deferred: 0 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected' }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
@@ -574,6 +604,17 @@ describe('structured log export', () => {
     expect(safeHistoricalLogFields({
       msg: 'pi.brain', reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2, text: 'private',
     })).toEqual({ reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2 });
+    expect(safeHistoricalLogFields({ msg: 'pi.brain', reason: 'action_receipt_stored', actions: 2, notification: 'queued', text: 'private' }))
+      .toEqual({ reason: 'action_receipt_stored', actions: 2, notification: 'queued' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain', reason: 'done', holdCode: 'no_match', text: 'private',
+    })).toEqual({ reason: 'done', holdCode: 'no_match' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain_run', outcome: 'ok', holdCode: 'text_invalid', refusalCodes: 'no_match,text_invalid',
+    })).toEqual({ outcome: 'ok', holdCode: 'text_invalid', refusalCodes: 'no_match,text_invalid' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain_run', outcome: 'ok', holdCode: 'Dan was told about the mail', refusalCodes: 'no_match,anything else',
+    })).toEqual({ outcome: 'ok' });
     expect(safeHistoricalLogFields({
       msg: 'pi.brain_run', outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch', text: 'private',
     })).toEqual({ outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch' });
@@ -1030,7 +1071,7 @@ describe('structured log export', () => {
   it.each([
     'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing',
     'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
-    'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc_bridge.status_update_failed',
+    'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
     'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
     'google.calendar_batch_item_failed',
     'telemetry.close_failed',
@@ -1516,19 +1557,6 @@ describe('structured log export', () => {
     });
     expect(records.join('') + JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
   });
-  it('exports recipe timing through P5-14 without recipe content', () => {
-    const records: string[] = [];
-    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
-    const logger = createLogger({ logLevel: 'info' }, sdk, output);
-    const phases = ['recipe_select', 'recipe_verify', 'recipe_plan', 'recipe_run'];
-    for (const phase of phases) {
-      logger.info({ phase, durationMs: 12.5, goal: 'private-content', target: 'private-content', text: 'private-content' }, 'chat.latency');
-    }
-    expect(records.map(record => JSON.parse(record).phase)).toEqual(phases);
-    expect(records.map(record => JSON.parse(record).durationMs)).toEqual(phases.map(() => 12.5));
-    expect(records.join('')).not.toContain('private-content');
-    expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('private-content');
-  });
   it('exports bounded chat and voice failure diagnostics', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1593,7 +1621,7 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
   });
-  it('exports only allowlisted voice-turn and PC-bridge timing metadata', () => {
+  it('exports only allowlisted voice-turn and PC command timing metadata', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
@@ -1610,7 +1638,7 @@ describe('structured log export', () => {
     logger.info({
       command: 'browser_act', outcome: 'refused', roundTripMs: 42,
       arguments: 'arguments-secret', url: 'url-secret',
-    }, 'pc_bridge.command_timing');
+    }, 'pc.command_timing');
 
     expect(JSON.parse(records[0]!)).toMatchObject({
       ...turn,
@@ -1621,10 +1649,10 @@ describe('structured log export', () => {
       { name: 'pc_open', startedMs: 36, finishedMs: 52, outcome: 'ok' },
     ]);
     expect(JSON.parse(records[1]!)).toMatchObject({
-      command: 'browser_act', outcome: 'refused', roundTripMs: 42, msg: 'pc_bridge.command_timing',
+      command: 'browser_act', outcome: 'refused', roundTripMs: 42, msg: 'pc.command_timing',
     });
     expect(sink.trackTrace.mock.calls.map(([trace]) => trace.message))
-      .toEqual(['voice.turn_timing', 'pc_bridge.command_timing']);
+      .toEqual(['voice.turn_timing', 'pc.command_timing']);
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });

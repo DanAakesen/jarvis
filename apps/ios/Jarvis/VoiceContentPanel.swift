@@ -7,7 +7,8 @@ struct VoiceContentSlot: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
     let maximumHeight: CGFloat
-    @Binding var height: CGFloat
+    /// True while a window is on screen, so the stage can move the orb behind it.
+    @Binding var isPresent: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var isExpanded: Bool
@@ -22,18 +23,16 @@ struct VoiceContentSlot: View {
                     setExpanded(!isExpanded)
                 }
                 // A single short text result leaves room for captions above the panel.
-                .frame(height: isExpanded ? maximumHeight : min(maximumHeight, summaryHeight ?? maximumHeight))
+                .frame(height: isExpanded ? maximumHeight
+                       : min(maximumHeight, summaryHeight.map { $0 + VoiceDesign.pagerHeight } ?? maximumHeight))
                 .onPreferenceChange(VoiceSummaryHeight.self) { summaryHeight = $0 }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: hasVisuals)
+        .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: hasVisuals)
         .onChange(of: hasVisuals, initial: true) { _, visible in
-            if !visible {
-                height = 0
-                setExpanded(false)
-            }
+            isPresent = visible
+            if !visible { setExpanded(false) }
 #if DEBUG && targetEnvironment(simulator)
             if visible, ProcessInfo.processInfo.arguments.contains("--screenshot-voice-fullscreen") {
                 setExpanded(true)
@@ -64,31 +63,6 @@ struct VoiceWindowBand: PreferenceKey {
     }
 }
 
-struct VoiceWindowMenu: View {
-    @ObservedObject var runtime: WorkspaceRuntime
-    let language: JarvisAppLanguage
-
-    var body: some View {
-        Menu {
-            let windows = runtime.voiceVisuals?.windows ?? []
-            if windows.isEmpty {
-                Text(JarvisWorkspaceLocalization.string(.voiceWindowsEmpty, language: language))
-            }
-            ForEach(windows) { window in
-                Button {
-                    runtime.reopenVoiceVisual(window)
-                } label: {
-                    Label(window.view.workspaceTitle(language: language),
-                          systemImage: window.id == runtime.voiceVisuals?.selectedID ? "checkmark" : "macwindow")
-                }
-            }
-        } label: {
-            Label(JarvisWorkspaceLocalization.string(.voiceWindows, language: language),
-                  systemImage: "rectangle.on.rectangle")
-        }
-    }
-}
-
 private struct VoiceVisualCarousel: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
@@ -96,17 +70,39 @@ private struct VoiceVisualCarousel: View {
     let toggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var horizontalDrag: CGFloat = 0
 
     private var entries: [PresentedWorkspaceView] { runtime.voiceVisuals?.entries ?? [] }
     private var selectedID: String? { runtime.voiceVisuals?.selectedID }
-    private var inset: CGFloat { JarvisDesignTokens.rowSpacing + JarvisDesignTokens.compactSpacing }
+    private var inset: CGFloat { theme.spacing.large }
 
     var body: some View {
+        VStack(spacing: 0) {
+            pages
+            VoiceWindowPager(
+                count: entries.count,
+                selectedIndex: entries.firstIndex { $0.id == selectedID } ?? 0,
+                closeTitle: text(.voicePanelClose),
+                onClose: { runtime.closeSelectedVoiceVisual() }
+            )
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAdjustableAction { direction in
+            guard let index = entries.firstIndex(where: { $0.id == selectedID }) else { return }
+            let next = index + (direction == .increment ? 1 : -1)
+            if entries.indices.contains(next) { runtime.selectVoiceVisual(entries[next].id) }
+        }
+        .accessibilityAction(named: Text(text(isExpanded ? .voicePanelCollapse : .voicePanelExpand)), toggleExpanded)
+        .accessibilityIdentifier("voice.panel")
+    }
+
+    /// The windows are frameless (no card, no border): content on the page, one in view, the others fading out as
+    /// they pass. Swiping sideways pages; swiping up or down resizes.
+    private var pages: some View {
         GeometryReader { geometry in
-            let peek = entries.count > 1 ? min(geometry.size.width * 0.09, 38) : 0
-            let width = max(1, geometry.size.width - 2 * peek)
-            let stride = width + JarvisDesignTokens.compactSpacing
+            let width = max(1, geometry.size.width)
+            let stride = width
             let index = entries.firstIndex { $0.id == selectedID } ?? 0
             let frame = geometry.frame(in: .named(VoiceWindowBand.coordinateSpace))
             let drag = max(index == entries.count - 1 ? 0 : -stride,
@@ -114,34 +110,27 @@ private struct VoiceVisualCarousel: View {
 
             ZStack(alignment: .leading) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { position, visual in
-                    if abs(position - index) <= 2 {
+                    if abs(position - index) <= 1 {
                         let distance = CGFloat(position - index) + drag / stride
                         let fraction = reduceMotion ? 0 : min(1, abs(distance))
                         page(visual, selected: position == index)
                             .frame(width: width, height: geometry.size.height)
-                            .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-                            // A material over the card softens its contents without rasterizing WebKit.
-                            .overlay {
-                                RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius)
-                                    .fill(.ultraThinMaterial)
-                                    .opacity(0.55 * Double(fraction))
-                                    .allowsHitTesting(false)
-                            }
-                            .scaleEffect(1 - 0.06 * fraction)
-                            .offset(x: peek + distance * stride)
+                            .opacity(1 - Double(fraction))
+                            .offset(x: distance * stride)
                     }
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
             .contentShape(Rectangle())
             .clipped()
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: selectedID)
+            .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: selectedID)
             .gesture(VoiceWindowPan(
                 canPage: entries.count > 1, isExpanded: isExpanded,
                 drag: { horizontalDrag = $0 },
                 finish: { projected in
                     let next = index + (projected < 0 ? 1 : -1)
-                    withAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion) {
+                    JarvisMotion.animate(VoiceScreenMetrics.panelMotion, profileScale: theme.motion.scale,
+                                         reduceMotion: reduceMotion) {
                         horizontalDrag = 0
                         if abs(projected) > stride * 0.2, entries.indices.contains(next) {
                             runtime.selectVoiceVisual(entries[next].id)
@@ -156,41 +145,17 @@ private struct VoiceVisualCarousel: View {
                 AccessibilityNotification.Announcement(visual.view.workspaceTitle(language: language)).post()
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityAdjustableAction { direction in
-            guard let index = entries.firstIndex(where: { $0.id == selectedID }) else { return }
-            let next = index + (direction == .increment ? 1 : -1)
-            if entries.indices.contains(next) { runtime.selectVoiceVisual(entries[next].id) }
-        }
-        .accessibilityIdentifier("voice.panel")
     }
 
     private func page(_ visual: PresentedWorkspaceView, selected: Bool) -> some View {
         VoiceVisualPage(presented: visual, runtime: runtime, language: language,
                         inset: inset, measuresSummary: !isExpanded && entries.count == 1)
-            .overlay(alignment: .top) { if selected { resizeControl } }
-            .overlay(alignment: .topTrailing) {
-                if selected {
-                    JarvisIconButton(title: text(.voicePanelClose), systemImage: "xmark",
-                                     identifier: "voice.panel.close", showsBackground: false) {
-                        runtime.closeSelectedVoiceVisual()
-                    }
-                }
-            }
             .overlay {
                 if !selected {
                     Color.clear.contentShape(Rectangle()).onTapGesture { runtime.selectVoiceVisual(visual.id) }
                 }
             }
             .accessibilityHidden(!selected)
-    }
-
-    private var resizeControl: some View {
-        JarvisPanelGrabber(title: text(isExpanded ? .voicePanelCollapse : .voicePanelExpand), action: toggleExpanded)
-            .frame(width: JarvisDesignTokens.controlMinimumHeight * 1.5)
-            .offset(y: -JarvisDesignTokens.voicePanelEdgeInset)
-            .onTapGesture(perform: toggleExpanded)
-
     }
 
     private func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
@@ -230,7 +195,7 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
             coordinator.whenWindowOwnsDrag { finish(projected) }
         case .ended where !coordinator.horizontal:
             let direction = VoiceVerticalSwipe(translation: CGSize(width: delta.x, height: delta.y),
-                                               minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance)
+                                               minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
             if (!isExpanded && direction == .up) || (isExpanded && coordinator.startedAtTop && direction == .down) {
                 coordinator.whenWindowOwnsDrag { resize() }
             }
@@ -350,7 +315,7 @@ private struct VoiceVisualPage: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let height = max(JarvisDesignTokens.controlMinimumHeight, geometry.size.height)
+            let height = max(JarvisSwiftUITheme.baseline.size.touchTarget, geometry.size.height)
             if usesWebScrolling {
                 content(htmlHeight: height)
             } else {
@@ -362,12 +327,11 @@ private struct VoiceVisualPage: View {
     }
 
     private func content(htmlHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let title, !title.isEmpty {
                 Text(title)
-                    .padding(.trailing, JarvisDesignTokens.controlMinimumHeight)
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .accessibilityAddTraits(.isHeader)
             }
             sourceNote
@@ -382,13 +346,13 @@ private struct VoiceVisualPage: View {
             if let notice {
                 Text(notice)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, inset)
-        .padding(.vertical, usesWebScrolling ? 0 : JarvisDesignTokens.voicePanelEdgeInset)
+        .padding(.vertical, usesWebScrolling ? 0 : VoiceScreenMetrics.voicePanelEdgeInset)
         .background {
             if fitsSummary {
                 GeometryReader { proxy in
@@ -408,16 +372,15 @@ private struct VoiceVisualPage: View {
         let source = presented.view.workspaceSource
         switch source?.status {
         case .running:
-            ProgressView(text(.voicePanelUpdating))
-                .controlSize(.small)
+            JarvisProgressIndicator(title: Text(text(.voicePanelUpdating)), controlSize: .small)
         case .partial:
             Label(source?.reason ?? text(.voicePanelPartial), systemImage: "exclamationmark.triangle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         case .unavailable:
             Label(source?.reason ?? text(.voicePanelUnavailable), systemImage: "exclamationmark.circle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         default:
             EmptyView()
         }

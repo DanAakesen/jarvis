@@ -9,6 +9,8 @@ export function fitPanelBounds(rect, size, zoom=1) {
   return right>x && bottom>y ? {x,y,width:right-x,height:bottom-y} : null;
 }
 
+/** The user agent without the Electron and app tokens: what the same Chromium sends in a browser. */
+export const plainUserAgent=agent=>agent.replace(/\s(?:Electron|Jarvis[^\s/]*|@jarvis[^\s/]*|jarvis[^\s/]*)\/\S+/g,"");
 export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsView,session,profile=()=>null}) {
   const tabs=new Map();
   const awaitingView=new Map();
@@ -18,6 +20,9 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if(partition)return partition;
     const key=profile();
     partition=session.fromPartition(key?"persist:jarvis-"+key:"jarvis-browsing-"+randomUUID());
+    // The panel is a browser the owner signs in to himself, so it names itself as the Chromium it is. With the
+    // Electron and app names in the user agent, sites offer a reduced page or refuse to sign in.
+    partition.setUserAgent(plainUserAgent(partition.getUserAgent()));
     partition.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false));
     partition.setPermissionCheckHandler(()=>false);
     partition.on("will-download",event=>event.preventDefault());

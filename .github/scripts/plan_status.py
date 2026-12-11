@@ -16,7 +16,7 @@ DEPENDENCY_RANGE = re.compile(
     r"\b(P\d{1,2})-(\d{2,})\s*(?:…|\.{3}|–|-)\s*(?:P\d{1,2}-)?(\d{2,})\b"
 )
 MAX_DEPENDENCY_RANGE_SIZE = 1000
-WORKER_LABELS = {"Codex", "Copilot", "Dan", "Jarvis"}
+WORKER_LABELS = {"Codex", "Copilot", "CopilotLocal", "Dan", "Jarvis"}
 
 
 def flatten_pages(value: Any) -> list[dict[str, Any]]:
@@ -182,14 +182,13 @@ def issue_body(task: dict[str, Any], repository: str) -> str:
 Source of truth: [PLAN.md](https://github.com/{repository}/blob/main/PLAN.md). Follow the [development workflow](https://github.com/{repository}/blob/main/docs/agent-context.md#development-workflow).
 
 ### Before you start
-Claim this issue first by setting your worker label (`Codex`, `Copilot`, `Dan`, or `Jarvis`); see step 1 of [Start a task](https://github.com/{repository}/blob/main/docs/agent-context.md#start-a-task). If it already has another worker's label, the task is taken: stop.
+Claim this issue first by setting your own worker label (`Codex`, `CopilotLocal` for a local GitHub Copilot session, `Dan`, or `Jarvis`); see step 1 of [Start a task](https://github.com/{repository}/blob/main/docs/agent-context.md#start-a-task). `Copilot` belongs to the GitHub-hosted cloud agent and its automation; never set it by hand. If the issue already has a worker label that is not yours, the task is taken: stop. A label an Orchestrator applied when it delegated the issue to you is your claim.
 
 ### Definition of done
 - [ ] PR title is exactly `{issue_title(task)}` (ID, colon, space; no brackets); PR body contains `Fixes #<n>`
 - [ ] Acceptance criteria met; the commands you ran and their results are in the PR body, plus what remains unverified
-- [ ] `PLAN.md`: this task's Status set to Complete; Current focus updated
+- [ ] The PR body has a "Decision" section and says which `PLAN.md` task status or new task follows; do not edit `PLAN.md` or `docs/decisions.md` yourself, the Orchestrator does after the merge
 - [ ] Update every document required by the [finish table](https://github.com/{repository}/blob/main/docs/agent-context.md#finish-a-task)
-- [ ] New or changed tasks added to `PLAN.md`, and their issues and "Blocked by" links updated (or listed in the PR body)
 - [ ] Mark the PR ready for review when done
 """
 

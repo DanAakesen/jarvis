@@ -25,6 +25,7 @@ function setup(reasonerResult: (ids: string[]) => Partial<ReasonerResult> = () =
   const queue = createMemoryEventQueueStore();
   const outreach = createMemoryOutreachStore();
   const store = createMemoryProactiveStore(OWNER);
+  const readProfile = vi.fn(async () => ({ 'profile.about_me': JSON.stringify('I work outdoors.') }));
   const reason = vi.fn(async (input: { events: { id: string }[] }): Promise<ReasonerResult> => ({
     decisions: [], quiet: [], usage: { model: 'gpt-6.1-terra', inputTokens: 5_000, outputTokens: 500 },
     ...reasonerResult(input.events.map(({ id }) => id)),
@@ -39,32 +40,35 @@ function setup(reasonerResult: (ids: string[]) => Partial<ReasonerResult> = () =
   };
   const pipeline = createEventPipeline({
     queue, outreach, store, reasoner, contextSources: [contextSource], channels, now: () => clock,
+    settingsStore: { read: readProfile, write: async () => {} },
   });
   const enqueue = async (input: ProactiveEventInput) => {
     const result = await queue.enqueue(input, clock);
     pipeline.wake();
     return result.id;
   };
-  return { queue, outreach, store, reason, record, send, pipeline, enqueue, advance: (ms: number) => { clock = new Date(clock.getTime() + ms); } };
+  return { queue, outreach, store, reason, readProfile, record, send, pipeline, enqueue, advance: (ms: number) => { clock = new Date(clock.getTime() + ms); } };
 }
 
 describe('event pipeline', () => {
   it('stays idle and reads nothing while nothing is queued', async () => {
-    const { pipeline, queue } = setup();
+    const { pipeline, queue, readProfile } = setup();
     const hasWork = vi.spyOn(queue, 'hasWork');
     const claim = vi.spyOn(queue, 'claim');
     expect((await pipeline.tick(signal)).outcome).toBe('idle');
     expect(hasWork).not.toHaveBeenCalled();
     expect(claim).not.toHaveBeenCalled();
+    expect(readProfile).not.toHaveBeenCalled();
   });
 
-  it('filters routine events without a model call', async () => {
+  it('sends GitHub events to the reasoner while filtering a duplicate deployment alert', async () => {
     const { pipeline, enqueue, reason, queue } = setup();
     await enqueue(event({ source: 'github', kind: 'workflow_run.success' }));
     await enqueue(event({ source: 'alert', kind: 'deployment_failure' }));
     const result = await pipeline.tick(signal);
-    expect(result).toMatchObject({ outcome: 'filtered', claimed: 2, dropped: 2 });
-    expect(reason).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ outcome: 'done', claimed: 2, dropped: 1 });
+    expect(reason).toHaveBeenCalledTimes(1);
+    expect(reason).toHaveBeenCalledWith(expect.objectContaining({ aboutMe: 'I work outdoors.' }), expect.anything());
     expect(await queue.hasWork(NOW)).toBe(false);
   });
 
@@ -151,29 +155,6 @@ describe('event pipeline', () => {
     await enqueue(event());
     expect((await pipeline.tick(signal)).outcome).toBe('daily_cap');
     expect(reason).toHaveBeenCalledTimes(MAX_MODEL_BATCHES_PER_DAY);
-  });
-
-  it('skips a timer review when the context has not changed', async () => {
-    const { pipeline, enqueue, reason, advance } = setup();
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't1', occurredAt: NOW }));
-    expect((await pipeline.tick(signal)).outcome).toBe('done');
-    advance(6 * 60 * 60_000);
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't2', occurredAt: new Date(NOW.getTime() + 6 * 60 * 60_000) }));
-    expect((await pipeline.tick(signal)).outcome).toBe('filtered');
-    expect(reason).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not remember a timer review that failed, so its retry still reaches the model', async () => {
-    const { pipeline, enqueue, reason, advance } = setup();
-    reason.mockResolvedValueOnce({ decisions: [], quiet: [], reason: 'model_unavailable' });
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't1', occurredAt: NOW }));
-    expect((await pipeline.tick(signal)).outcome).toBe('model_unavailable');
-    advance(6 * 60_000);
-    expect((await pipeline.tick(signal)).outcome).toBe('done');
-    expect(reason).toHaveBeenCalledTimes(2);
-    advance(60_000);
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't2', occurredAt: new Date(NOW.getTime() + 6 * 60_000) }));
-    expect((await pipeline.tick(signal)).outcome).toBe('filtered');
   });
 
   it('keeps a deferred retry when a newer event wakes the pipeline first', async () => {
@@ -282,10 +263,10 @@ describe('switch', () => {
     outboxWake!();
     expect(wake).toHaveBeenCalledTimes(1);
     await path.start();
-    expect(synchronize).toHaveBeenCalledTimes(1);
+    expect(synchronize).not.toHaveBeenCalled();
     expect(start).toHaveBeenCalledTimes(1);
     await path.tick(new AbortController().signal);
-    expect(synchronize).toHaveBeenCalledTimes(2);
+    expect(synchronize).toHaveBeenCalledTimes(1);
     await path.stop();
   });
 });

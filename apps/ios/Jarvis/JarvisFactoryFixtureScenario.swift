@@ -1,6 +1,7 @@
 import Foundation
 import JarvisCore
 
+#if DEBUG
 struct JarvisFactoryScreenshotConfiguration {
     let state: JarvisFactoryPreviewState
 
@@ -40,7 +41,8 @@ enum JarvisFactoryFixtureScenario {
 #endif
         let transport = try TaskHistoryFixtureTransport(
             base: FixtureTransport(scenario: scenario),
-            history: history
+            history: history,
+            mergeable: state == .merge
         )
         let client = try JarvisClient(
             configuration: JarvisClientConfiguration(
@@ -140,8 +142,48 @@ enum JarvisFactoryFixtureScenario {
               "attemptCount":1,"branch":"factory/synthetic","startedAt":"2026-10-30T08:00:00Z",
               "latestSessionEndReason":null
             }
+          },{
+            "issue":{
+              "number":12,"url":"https://github.com/example/example/issues/12","title":"Synthetic layout task",
+              "taskCode":null,"labels":["factory"],"worker":"Codex","state":"open",
+              "updatedAt":"2026-10-30T08:10:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,
+            "task":{
+              "id":"23","state":"Running","agent":"codex","activity":"Editing a synthetic file",
+              "attemptCount":1,"branch":"factory/synthetic-layout","startedAt":"2026-10-30T08:10:00Z",
+              "latestSessionEndReason":null
+            }
           }],
-          "in_review":[],"ready":[],"backlog":[],
+          "in_review":[{
+            "issue":{
+              "number":13,"url":"https://github.com/example/example/issues/13","title":"Synthetic review example",
+              "taskCode":null,"labels":["factory"],"worker":"Codex","state":"open",
+              "updatedAt":"2026-10-30T08:20:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":{"number":20,"url":"https://github.com/example/example/pull/20","draft":false,"checks":"success"},
+            "task":{
+              "id":"24","state":"Running","agent":"codex","activity":null,
+              "attemptCount":1,"branch":"factory/synthetic-review","startedAt":"2026-10-30T08:20:00Z",
+              "latestSessionEndReason":null
+            }
+          }],
+          "ready":[{
+            "issue":{
+              "number":14,"url":"https://github.com/example/example/issues/14","title":"Synthetic ready issue",
+              "taskCode":null,"labels":["usage"],"worker":null,"state":"open",
+              "updatedAt":"2026-10-30T08:25:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,"task":null
+          }],
+          "backlog":[{
+            "issue":{
+              "number":15,"url":"https://github.com/example/example/issues/15","title":"Synthetic backlog issue",
+              "taskCode":null,"labels":[],"worker":null,"state":"open",
+              "updatedAt":"2026-10-30T08:26:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,"task":null
+          }],
           "needs_dan":[{
             "issue":{
               "number":10,"url":"https://github.com/example/example/issues/10","title":"Synthetic decision",
@@ -381,8 +423,42 @@ enum JarvisFactoryFixtureScenario {
 private struct TaskHistoryFixtureTransport: HTTPTransport {
     let base: FixtureTransport
     let history: Data
-
+    var mergeable = false
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method == .get, request.url.path == "/api/factory/tasks/21/status" {
+            let scenario = Data(#"{"version":1,"interactions":[\#(deliveryStatusResponse)]}"#.utf8)
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
+        if request.method == .get, request.url.path == "/api/factory/tasks/21/pull-request" {
+            var query: [String: String] = [:]
+            for item in URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+                guard let value = item.value, query[item.name] == nil else {
+                    throw FixtureTransportError.requestMismatch
+                }
+                query[item.name] = value
+            }
+            let body: [String: Any]
+            switch query["view"] {
+            case "diff": body = ["pullRequest": 19, "files": [["path": "README.md", "additions": 2, "deletions": 1, "patch": "Synthetic fixture diff"]]]
+            case "reviews": body = ["pullRequest": 19, "reviews": [["author": "fixture-reviewer", "state": "COMMENTED", "body": "Synthetic review evidence"]]]
+            case "log": body = ["runId": query["runId"] ?? "0", "jobs": [["name": "Synthetic iOS checks", "steps": ["Checkout", "Build"]]]]
+            default: throw FixtureTransportError.requestMismatch
+            }
+            let interaction: [String: Any] = [
+                "method": "GET", "path": request.url.path, "query": query,
+                "response": ["statusCode": 200, "body": body],
+            ]
+            let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
+        if request.method == .post, request.url.path == "/api/factory/tasks/21/pull-request-actions" {
+            let interaction: [String: Any] = [
+                "method": "POST", "path": request.url.path,
+                "response": ["statusCode": 200, "body": ["status": "accepted"]],
+            ]
+            let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
         if request.url.path == "/api/factory/tasks/21" {
             guard let scenario = try JSONSerialization.jsonObject(with: history) as? [String: Any],
                   let interactions = scenario["interactions"] as? [[String: Any]] else {
@@ -408,6 +484,34 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             return try await FixtureTransport(scenario: page).send(request)
         }
         return try await base.send(request)
+    }
+
+    private var deliveryStatusResponse: String {
+        #"""
+        {
+          "method":"GET","path":"/api/factory/tasks/21/status",
+          "response":{"statusCode":200,"body":{
+            "taskId":"21","flowStep":"review","projectName":"Example project",
+            "flowStages":[
+              {"id":"queued","label":"Queued","state":"complete"},
+              {"id":"working","label":"Working","state":"complete"},
+              {"id":"pull_request","label":"Pull request","state":"complete","url":"https://github.com/example/example/pull/19"},
+              {"id":"checks","label":"Checks","state":"complete","detail":"All required checks passed."},
+              {"id":"review","label":"Review","state":"current","detail":"The worker is verifying the review outcome."},
+              {"id":"merge_queue","label":"Merge queue","state":"pending"},
+              {"id":"merged","label":"Merged","state":"pending"}
+            ],
+            "workerState":"Running","headline":"Review changes",
+            "explanation":"CI passed. Jarvis is still verifying that the worker finished.",
+            "checkedAt":"2026-10-30T09:15:00Z","baseBranch":"main","rulesVerified":true,
+            "pullRequest":{"number":19,"url":"https://github.com/example/example/pull/19","state":"open",
+              "headSha":"abcdef0123456789abcdef0123456789abcdef01","checks":"passed","checkRuns":[
+                {"name":"Synthetic iOS checks","state":"passed","conclusion":"success","url":null,"runId":52}
+              ]},
+            "deployment":null,"canMerge":\#(mergeable),"canRerun":false
+          }}
+        }
+        """#
     }
 
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
@@ -492,3 +596,19 @@ private struct FactoryScreenshotTokenProvider: AccessTokenProvider {
     func currentToken(for request: HTTPRequest) async throws -> String { "fixture.entra.token" }
     func requestSignIn() async {}
 }
+#else
+/// Fixture data and screenshot launch arguments exist only in Debug builds; a Release build has none of them.
+struct JarvisFactoryScreenshotConfiguration {
+    let state: JarvisFactoryPreviewState
+
+    static func parse(arguments: [String]) -> JarvisFactoryScreenshotConfiguration? { nil }
+}
+
+enum JarvisFactoryFixtureScenario {
+    static var taskDetailLiveUpdatesEnabled: Bool { false }
+
+    static func makeClient(state: JarvisFactoryPreviewState) throws -> JarvisFactoryClient {
+        throw URLError(.unsupportedURL)
+    }
+}
+#endif

@@ -3,16 +3,29 @@ import type { WatchNotice } from '../proactive/x-watch-rules.js';
 import type { PendingXPost, XPostDeliveryStore } from '../proactive/x-watch-delivery.js';
 
 export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore & {
+  recordResearchReads(ids: string[], at: Date): Promise<void>;
   receive(postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null): Promise<void>;
 } {
   function byPost(post: PendingXPost) {
     return pool.request().input('day', sql.Char(10), post.day).input('post', sql.VarChar(20), post.notice.id);
   }
   return {
+    async recordResearchReads(ids, at) {
+      // Attribute each unique daily read to the first consumer, including posts also seen by the stream.
+      await pool.request().input('day', sql.Char(10), at.toISOString().slice(0, 10))
+        .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+        .query(`MERGE dbo.x_watch_reads WITH (HOLDLOCK) AS target
+          USING (SELECT DISTINCT CONVERT(date,@day,23) AS utc_day, value AS post_id FROM OPENJSON(@ids)) AS source
+          ON target.utc_day=source.utc_day AND target.post_id=source.post_id
+          WHEN NOT MATCHED THEN INSERT (utc_day,post_id,watch_ids,matched)
+            VALUES (source.utc_day,source.post_id,'["research:recent"]',0);`);
+    },
     async receive(postId, watchIds, receivedAt, notice) {
       const ids = [...new Set(watchIds)];
       if (!ids.length) return;
-      const payload = notice && { title: notice.title, text: notice.text, createdAt: notice.createdAt, push: notice.push };
+      const payload = notice && { title: notice.title, author: notice.author, createdAt: notice.createdAt, push: notice.push,
+        watchIds: notice.watchIds, reset: notice.reset,
+        ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) };
       await pool.request().input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
         .input('post', sql.VarChar(20), postId).input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
         .input('notice', sql.NVarChar(sql.MAX), payload && JSON.stringify(payload))
@@ -32,7 +45,11 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
           CASE WHEN retry_at>@now THEN DATEDIFF(millisecond,@now,retry_at) ELSE 0 END AS waitMs
          FROM dbo.x_watch_reads WHERE retry_at IS NOT NULL ORDER BY retry_at,utc_day,post_id;`);
       const row = result.recordset[0];
-      return row ? { day: row.day, waitMs: row.waitMs, notice: { ...JSON.parse(row.payload), id: row.id } } : null;
+      if (!row) return null;
+      const { title, author, createdAt, push, watchIds, reset, semanticReviewCandidate } = JSON.parse(row.payload);
+      return { day: row.day, waitMs: row.waitMs, notice: { id: row.id, title, author, createdAt, push, watchIds,
+        reset: reset ?? /^Codex reset(?: update| ·)/u.test(title),
+        ...(semanticReviewCandidate === true ? { semanticReviewCandidate: true } : {}) } };
     },
     async acknowledge(post) {
       await byPost(post).query(`UPDATE dbo.x_watch_reads SET pending_notice=NULL,retry_at=NULL

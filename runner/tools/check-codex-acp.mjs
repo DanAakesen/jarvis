@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -9,6 +9,12 @@ import { createInterface } from 'node:readline';
 
 // Run in the directory containing the runner's installed CLI packages.
 const require = createRequire(resolve('package.json'));
+const codex = require.resolve('@openai/codex/bin/codex.js');
+const codexVersion = execFileSync(process.execPath, [codex, '--version'], { encoding: 'utf8' }).trim();
+const version = /^codex-cli (\d+)\.(\d+)\.\d+/.exec(codexVersion);
+assert.ok(version && (Number(version[1]) > 0 || Number(version[2]) >= 166),
+  `The standalone Codex CLI must support GPT-6.2: ${codexVersion}`);
+console.log(`Standalone ${codexVersion} meets the GPT-6.2 CLI requirement`);
 const adapter = require.resolve('@agentclientprotocol/codex-acp');
 const home = await mkdtemp(join(tmpdir(), 'jarvis-acp-check-'));
 try {

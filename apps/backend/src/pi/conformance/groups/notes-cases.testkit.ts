@@ -120,26 +120,30 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
     ],
     vault_write: [
       {
-        label: 'creates a note', arguments: { ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nA first draft.\n' },
+        label: 'creates a note at the destination Dan requested',
+        ownerMessage: 'Save a note named Conformance note in my Personal folder with the text: A first draft.',
+        arguments: { ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nA first draft.\n', automaticCapture: false },
         check: (result) => { expect(record(result).path).toBe('Personal/Conformance note.md'); expect(vault.files.get('Personal/Conformance note.md')).toContain('first draft'); },
       },
       {
-        label: 'appends to the note', arguments: { ...note('Personal/Conformance note.md'), append: '\nA second line.\n' },
+        label: 'appends to the note when Dan requests it', ownerMessage: 'Append A second line to Personal/Conformance note.md',
+        arguments: { ...note('Personal/Conformance note.md'), append: '\nA second line.\n', automaticCapture: false },
         check: () => { expect(vault.files.get('Personal/Conformance note.md')).toContain('second line'); },
       },
       {
-        label: 'replaces the note with the sha it has now',
-        arguments: live(() => ({ ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nRewritten.\n', expectedSha: vault.shaOf('Personal/Conformance note.md') })),
+        label: 'replaces the note when Dan requests it with the sha it has now',
+        ownerMessage: 'Replace Personal/Conformance note.md with the text Rewritten.',
+        arguments: live(() => ({ ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nRewritten.\n', expectedSha: vault.shaOf('Personal/Conformance note.md'), automaticCapture: false })),
         check: () => { expect(vault.files.get('Personal/Conformance note.md')).toBe('# Conformance note\n\nRewritten.'); },
       },
       {
-        label: 'saves a clearly stated fact without being asked', ownerMessage: 'I prefer window seats on trains',
-        arguments: { path: 'General/Preferences.md', append: 'Dan prefers window seats on trains.\n', reason: 'Dan stated a preference', automaticCapture: true },
+        label: 'saves a preference to the requested note', ownerMessage: 'Add my train window seat preference to General/Preferences.md',
+        arguments: { path: 'General/Preferences.md', append: 'Dan prefers window seats on trains.\n', reason: 'Dan requested this preference be saved', automaticCapture: false },
       },
       {
-        label: 'a background wake saves a note without an owner message', turn: 'wake',
-        arguments: { path: 'Work/Morning digest.md', append: 'Nothing urgent today.\n', reason: 'The brain wrote its digest', automaticCapture: false },
-        check: () => { expect(vault.files.get('Work/Morning digest.md')).toContain('Nothing urgent'); },
+        label: 'a preference statement alone does not authorize an automatic Vault write', ownerMessage: 'I prefer window seats on trains', expect: 'refused',
+        arguments: { path: 'General/Unrequested preference.md', append: 'Dan prefers window seats on trains.\n', reason: 'Dan stated a preference', automaticCapture: true },
+        check: () => { expect(vault.files.has('General/Unrequested preference.md')).toBe(false); },
       },
     ],
     vault_delete: [
@@ -152,17 +156,14 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
     // ---- Vault tasks ----------------------------------------------------------------------------------------------------------
     vault_task_create: [
       {
-        label: 'adds a plain task to the personal inbox', arguments: { text: 'Pick up the parcel' },
+        label: 'adds a plain task to the personal inbox', ownerMessage: 'Please add a task to pick up the parcel.', arguments: { text: 'Pick up the parcel' },
         check: (result) => { expect(record(result)).toMatchObject({ text: 'Pick up the parcel', path: personalTasks }); },
       },
       {
         label: 'adds a work task with a day, a time and an exact-time reminder',
+        ownerMessage: 'Please add a work task to join the Jarvis demo call on the specified day and time.',
         arguments: { text: 'Join the Jarvis demo call', scope: 'work', due: calendarDay(2), time: '10:00', priority: 'high', remindAtDue: true },
         check: (result) => { expect(record(result)).toMatchObject({ path: workTasks, dueDate: calendarDay(2), dueTime: '10:00', remindAtDue: true }); },
-      },
-      {
-        label: 'a background wake adds a task without an owner message', turn: 'wake', arguments: { text: 'Review the weekly report', scope: 'work' },
-        check: (result) => { expect(record(result)).toMatchObject({ text: 'Review the weekly report', path: workTasks }); },
       },
     ],
     vault_task_complete: [
@@ -237,6 +238,12 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
       { label: 'turns it on again', arguments: { operation: 'update', categories: { news: true } } },
       { label: 'limits suggestions to work', arguments: { operation: 'update', suggestionScope: 'work' } },
       { label: 'allows suggestions about everything again', arguments: { operation: 'update', suggestionScope: 'all' } },
+      {
+        label: 'changes how events are prioritised when Dan asks',
+        ownerMessage: 'Let events score lower before they are dropped',
+        arguments: { operation: 'update', eventPriority: { floorScore: 15 } },
+        check: (result) => { expect(record(result)).toMatchObject({ saved: true, eventPriority: { floorScore: 15 } }); },
+      },
     ],
     proactive_item_feedback: [
       {

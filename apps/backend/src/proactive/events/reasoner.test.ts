@@ -42,7 +42,7 @@ describe('Foundry event reasoner', () => {
   } as unknown as ModelCatalogue);
   const endpoint = 'https://acct.services.ai.azure.com/api/projects/jarvis';
   const input = {
-    now: NOW, guidance: '', facts: [], feedback: [],
+    now: NOW, aboutMe: '', facts: [], feedback: [],
     events: [{ id: 'e1', source: 'github', kind: 'workflow_run.failure', dedupeKey: 'k', summary: 'Deploy failed', detail: {}, occurredAt: NOW, receivedAt: NOW, attempts: 1 }],
   } satisfies Parameters<ReturnType<typeof createFoundryEventReasoner>['reason']>[0];
   const answer = (content: unknown) => new Response(JSON.stringify({
@@ -100,16 +100,16 @@ describe('cheap rules', () => {
   });
   const base = { now: NOW, sourceEnabled: true, escalatedLastHour: 0 };
 
-  it('keeps worker and budget events and filters all GitHub activity', () => {
+  it('keeps GitHub events for ordinary review and suppresses duplicate alert and worker mirrors', () => {
     expect(applyRules(event({}), base).keep).toBe(true);
     expect(applyRules(event({ source: 'alert', kind: 'budget_threshold' }), base).keep).toBe(true);
-    expect(applyRules(event({ source: 'github', kind: 'workflow_run.failure' }), base)).toEqual({ keep: false, reason: 'github_context_only' });
+    expect(applyRules(event({ source: 'github', kind: 'workflow_run.failure' }), base).keep).toBe(true);
     expect(applyRules(event({ source: 'alert', kind: 'deployment_failure' }), base).reason).toBe('github_context_only');
+    expect(applyRules(event({ source: 'worker', kind: 'task.pull_request_opened' }), base).reason).toBe('github_context_only');
   });
 
   it('drops stale events, disabled sources, over-rate sources and exhausted retries', () => {
     expect(applyRules(event({ occurredAt: new Date(NOW.getTime() - 25 * 3_600_000) }), base).reason).toBe('stale');
-    expect(applyRules(event({ source: 'timer', kind: 'review', occurredAt: new Date(NOW.getTime() - 2 * 3_600_000) }), base).reason).toBe('stale');
     expect(applyRules(event({}), { ...base, sourceEnabled: false }).reason).toBe('source_disabled');
     expect(applyRules(event({}), { ...base, escalatedLastHour: 20 }).reason).toBe('source_rate_limited');
     expect(applyRules(event({ attempts: 5 }), base).reason).toBe('gave_up_after_retries');

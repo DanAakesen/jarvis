@@ -2,6 +2,9 @@ import { randomBytes } from 'node:crypto';
 import type { RemoteMcpStatus } from './remote-mcp.js';
 import type { PiActivationType } from './situation.js';
 import type { PiProactiveEvidence } from './store.js';
+import type { OutreachHoldReason, OutreachRefusalCode } from '../proactive/events/event-queue.js';
+import type { ToolExecutionMetadata } from '../core/tool-registry.js';
+import type { PiActionCertainty } from '../database/pi-action-receipts.js';
 
 /**
  * Per-turn authority for the PI agent.
@@ -16,13 +19,54 @@ import type { PiProactiveEvidence } from './store.js';
 export interface PiBrainRun {
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
-  readonly sent: { readonly title: string | null; readonly text: string; readonly messageId: string }[];
+  readonly sent: {
+    readonly title: string | null;
+    readonly text: string;
+    readonly messageId: string;
+    readonly eventRefs?: readonly string[];
+    /** Server-created durable-action receipts included in this message. */
+    readonly actionIds?: readonly string[];
+  }[];
+  /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
+  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */
   readonly looked: string[];
   /** Server-derived wake and fresh-state evidence the background tools may cite. */
   evidence?: PiProactiveEvidence[];
+  /** Why the latest `message_dan` call was refused, as its hold reason and the refusal code; both are cleared when a later call succeeds. */
+  outreachHeld?: OutreachHoldReason;
+  holdCode?: OutreachRefusalCode;
+  /** The wake's event IDs the latest refused call was about (named, cited by tuple or cited by the server); empty when it named none. */
+  heldEventIds?: string[];
+  /** Every wake event a refused call was about, with the code that held it, kept across the wake's calls; a later refusal PI cannot correct drops it. */
+  heldEvents?: Record<string, OutreachRefusalCode>;
+  /** Every refusal code of this wake in order, kept for the run log after a retry has cleared the hold. */
+  refusalCodes?: OutreachRefusalCode[];
+  /**
+   * Set only by the gateway's rehearsal path (`rehearseBrain`), never by a real wake. The MCP door then runs only tools that are
+   * positively read-only and stubs every other one, and `message_dan` runs its checks but delivers nothing; both record here instead.
+   */
+  readonly rehearsal?: PiRehearsalLog;
+}
+
+/** What a rehearsed wake did instead of acting. It holds arguments and message text: it goes to the rehearsal's own terminal only. */
+export interface PiRehearsalLog {
+  readonly calls: {
+    readonly tool: string;
+    readonly arguments: unknown;
+    /** `ran`: a read-only tool ran for real; `stubbed`: it would have changed something and did not run; `message`: message_dan. */
+    readonly handling: 'ran' | 'stubbed' | 'message';
+    readonly outcome: 'ok' | 'refused' | 'error';
+    readonly note?: string;
+  }[];
+  readonly messages: {
+    readonly channel: 'chat' | 'x_watch';
+    readonly text: string;
+    readonly pushTitle: string | null;
+    readonly pushBody: string | null;
+  }[];
 }
 
 /** What one call of a tool gave the model: how it ended, the exact text, and whether that text was cut short. */
@@ -98,6 +142,8 @@ export interface PiTurnGrant {
   readonly actions: { count: number };
   /** The action calls of this turn that went to their tool, in order. mcp.ts tells a replayed request from a repeated action with them. */
   readonly actionRuns: PiActionRun[];
+  /** Execution semantics from the remote catalogue already loaded for this turn. */
+  readonly remoteTools: Map<string, ToolExecutionMetadata | undefined>;
   /**
    * What each door request of this turn asked for (SHA-256 of the tool name and canonical arguments), by the call id the harness
    * gave it. A call id that ever asks for something else does not identify requests: `reused` is set and from then on no request
@@ -111,7 +157,7 @@ export interface PiTurnGrant {
 }
 
 export interface PiTurnRegistry {
-  open(input: Omit<PiTurnGrant, 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
+  open(input: Omit<PiTurnGrant, 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
   resolve(turn: unknown): PiTurnGrant | undefined;
   resolveActivation(id: unknown): PiTurnGrant | undefined;
   /** The live grant of a brain wake, by run id. Brain-only tools prove they run inside a real wake with it. */
@@ -147,7 +193,7 @@ export function createPiTurnRegistry(): PiTurnRegistry {
       const grant: PiTurnGrant = {
         ...input, turn, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
-        actions: { count: 0 }, actionRuns: [], identities: { asked: new Map(), reused: false },
+        actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
         pushes: { count: 0 }, requests: { count: 0 },
       };
       grants.set(turn, grant);

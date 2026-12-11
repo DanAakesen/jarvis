@@ -15,10 +15,14 @@ extension JarvisSettingsResponse {
     }
 
     @MainActor
-    func applyNativePalette() {
+    func applyNativePalette(profileChanged: Bool) {
         guard case .object? = settings["appearance"] else { return }
-        let primary = string(area: "appearance", key: "accent") ?? JarvisPalette.defaultPrimaryHex
-        let secondary = string(area: "appearance", key: "accent-secondary") ?? JarvisPalette.defaultSecondaryHex
+        // A built-in theme keeps the design's canonical pair (the old cyan second accent is dropped); any other
+        // pair is the owner's Custom theme and stays as stored.
+        let theme = JarvisThemeSelection(storedPrimary: string(area: "appearance", key: "accent"),
+                                         storedSecondary: string(area: "appearance", key: "accent-secondary"))
+        let primary = theme.primaryHex
+        let secondary = theme.secondaryHex
         JarvisSurfacePalette.shared.apply(self)
         let material = JarvisMaterialPreferences.shared
         let previousMaterial = material.current
@@ -26,92 +30,104 @@ extension JarvisSettingsResponse {
         let palette = JarvisPalette.shared
         let previous = (palette.primaryHex, palette.secondaryHex)
         palette.set(primaryHex: primary, secondaryHex: secondary)
-        guard previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
+        guard profileChanged || previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
         WidgetCenter.shared.reloadAllTimelines()
         JarvisWatchBridge.shared.syncPalette()
     }
 }
 
-private enum JarvisSettingsSection: String, CaseIterable, Identifiable {
-    case general
-    case models
-    case health
-    case account
+/// The six groups of the Settings list.
+private enum JarvisSettingsGroupID: String, CaseIterable, Identifiable {
+    case jarvis, models, factory, health, phone, account
 
     var id: String { rawValue }
 
-    func title(language: JarvisAppLanguage) -> String {
-        let key: JarvisSettingsLocalizationKey = switch self {
-        case .general: .general
-        case .models: .models
-        case .health: .health
-        case .account: .account
+    var title: String {
+        switch self {
+        case .jarvis: JarvisSettingsCopy.groupJarvis
+        case .models: JarvisSettingsCopy.groupModels
+        case .factory: JarvisSettingsCopy.groupFactory
+        case .health: JarvisSettingsCopy.groupHealth
+        case .phone: JarvisSettingsCopy.groupPhone
+        case .account: JarvisSettingsCopy.groupAccount
         }
-        return JarvisSettingsLocalization.string(key, language: language)
+    }
+
+    var note: String {
+        switch self {
+        case .jarvis: JarvisSettingsCopy.groupJarvisNote
+        case .models: JarvisSettingsCopy.groupModelsNote
+        case .factory: JarvisSettingsCopy.groupFactoryNote
+        case .health: JarvisSettingsCopy.groupHealthNote
+        case .phone: JarvisSettingsCopy.groupPhoneNote
+        case .account: ""
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .jarvis: "sparkles"
+        case .models: "bolt"
+        case .factory: "arrow.triangle.branch"
+        case .health: "heart"
+        case .phone: "iphone"
+        case .account: "person.crop.circle"
+        }
     }
 }
 
-enum JarvisSettingsDetail: String, Hashable {
-    case appearance
-    case personality
-    case identity
-    case instructions
-    case voice
-    case research
-    case xWatchlist
-    case routines
-    case memory
-    case jarvisModel
-    case decisions
-    case roleModels
-    case codingAgents
-    case limits
-    case projectDefaults
-    case deployments
-    case newDeployment
-    case trainingTargets
-    case nutritionTargets
-    case healthGoals
-    case healthCredential
-    case owner
-    case credentials
-}
+/// One row inside an open group.
+private struct JarvisSettingsEntry: Identifiable {
+    enum Action {
+        case page(JarvisSettingsPageID)
+        case memory
+        case minimiseWindows
+        case unavailable
+    }
 
-private struct JarvisSettingsRow: Identifiable {
-    let id: String
-    let title: JarvisSettingsLocalizationKey
-    let detail: JarvisSettingsDetail?
-    var value: String? = nil
-    var disabledHint: JarvisSettingsLocalizationKey? = nil
-}
-
-private struct JarvisSettingsGroup: Identifiable {
     let id: String
     let title: String
-    let rowIDs: [String]
+    var note: String?
+    var value: String?
+    let action: Action
+    var needsSettings = false
 }
 
 struct JarvisSettingsArea: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
-    @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
 
     let client: JarvisSettingsClient?
     var proactiveClient: JarvisProactiveClient?
+    @Binding var initialPage: JarvisSettingsPageID?
     let onSignedOut: () -> Void
 
+    @State private var model: JarvisSettingsSaveModel
     @State private var search = ""
-    @State private var selectedSection: JarvisSettingsSection = .general
-    @State private var path: [JarvisSettingsDetail] = []
-    @State private var response: JarvisSettingsResponse?
+    @State private var openGroup: JarvisSettingsGroupID?
+    @State private var memoryOpen = false
+    @State private var path: [JarvisSettingsPageID] = []
     @State private var loading = true
     @State private var loadError: JarvisSettingsClientError?
-    @State private var readOnly = false
+    @State private var syncedAt: Date?
     @State private var signOutError: String?
     @State private var signingOut = false
-    @State private var confirmCurrentSignOut = false
-    @State private var confirmAllSignOut = false
     @State private var loadGeneration = 0
+    @State private var debugState: String?
+
+    init(
+        client: JarvisSettingsClient?,
+        proactiveClient: JarvisProactiveClient? = nil,
+        initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
+        onSignedOut: @escaping () -> Void
+    ) {
+        self.client = client
+        self.proactiveClient = proactiveClient
+        self._initialPage = initialPage
+        self.onSignedOut = onSignedOut
+        _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
+    }
 
     private var language: JarvisAppLanguage {
         .default
@@ -121,500 +137,410 @@ struct JarvisSettingsArea: View {
         JarvisSettingsLocalization.string(key, language: language)
     }
 
+    private var isSearching: Bool {
+        !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
-            settingsList
-            .jarvisSwipeBack()
-            .jarvisPageHeader { header }
-            .environment(\.locale, language.locale)
-            .tint(JarvisDesignTokens.settingsAccent)
-            .jarvisPageFooter {
-                bottomBar
-            }
-            .jarvisPageBackground()
+            JarvisPageChromeScaffold(
+                hidesNavigationBar: false,
+                header: { JarvisPageHeader(title: JarvisSettingsCopy.settings, language: language) },
+                content: { settingsList.jarvisSwipeBack() },
+                decorate: { page in
+                    page.environment(\.locale, language.locale).tint(JarvisPalette.shared.primaryColor)
+                },
+                footer: { bottomBar }
+            )
             .task {
-                if response == nil { await reload() }
-                #if DEBUG
-                if path.isEmpty && ProcessInfo.processInfo.arguments.contains("--screenshot-surface-appearance") {
-                    path = [.appearance]
+                if let target = initialPage {
+                    path = [target]
+                    initialPage = nil
                 }
+                if model.response == nil { await reload() }
+                #if DEBUG
+                applyDebugState()
                 #endif
             }
+            .onChange(of: initialPage) { _, target in
+                guard let target else { return }
+                path = [target]
+                initialPage = nil
+            }
             .onDisappear {
+                model.flush()
                 loadGeneration += 1
                 loading = false
             }
-            .navigationDestination(for: JarvisSettingsDetail.self) { detail in
-                detailView(for: detail)
-                    .id(detail)
-                    .toolbar(.visible, for: .navigationBar)
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { model.flush() }
+            }
+            .navigationDestination(for: JarvisSettingsPageID.self) { id in
+                page(id)
             }
             .toolbar(.hidden, for: .navigationBar)
-            .confirmationDialog(
-                copy(.signOutConfirm),
-                isPresented: $confirmCurrentSignOut,
-                titleVisibility: .visible
-            ) {
-                Button(copy(.signOut), role: .destructive) {
-                    Task { await signOut(allDevices: false) }
+        }
+        .accessibilityLabel(JarvisSettingsCopy.settings)
+    }
+
+    // MARK: List
+
+    private var settingsList: some View {
+        ScrollView {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                statusLine
+                saveStatus
+                if isSearching {
+                    searchResults
+                } else {
+                    ForEach(JarvisSettingsGroupID.allCases) { group in
+                        groupPanel(group)
+                    }
+                    Text(JarvisSettingsCopy.footnote)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(JarvisTextTone.secondary.style)
+                        .jarvisPadding(.horizontal, .xSmall)
                 }
-                Button(copy(.cancel), role: .cancel) {}
             }
-            .confirmationDialog(
-                copy(.signOutAllConfirm),
-                isPresented: $confirmAllSignOut,
-                titleVisibility: .visible
-            ) {
-                Button(copy(.signOutAll), role: .destructive) {
-                    Task { await signOut(allDevices: true) }
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.bottom, .large)
+            Color.clear.frame(height: theme.size.touchTarget * 2)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .refreshable { await reload(force: true) }
+        .jarvisMotion(.fast, value: openGroup)
+        .jarvisMotion(.fast, value: memoryOpen)
+    }
+
+    /// A change made in a row on this list that is not saved shows here with Retry, like on the pages.
+    @ViewBuilder private var saveStatus: some View {
+        switch model.status {
+        case .unsaved:
+            JarvisSettingsStatusLine(model: model)
+        case .failed(let failure) where failure != .readOnly:
+            JarvisSettingsStatusLine(model: model)
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder private var statusLine: some View {
+        if loading && model.response == nil {
+            JarvisLoadingView(title: JarvisSettingsCopy.loading, size: .inline)
+        } else if let loadError {
+            HStack(spacing: theme.spacing.small) {
+                JarvisStatusMark(kind: loadError == .offline || loadError == .timedOut ? .caution : .critical,
+                                 title: message(for: loadError))
+                Spacer(minLength: 0)
+                if model.response == nil {
+                    Button(JarvisSettingsCopy.retry) { Task { await reload(force: true) } }
+                        .buttonStyle(JarvisDesignButtonStyle(.ghost, isSmall: true))
+                        .disabled(loading)
                 }
-                Button(copy(.cancel), role: .cancel) {}
             }
-        }
-        .accessibilityLabel(copy(.title))
-    }
-
-    private var header: some View {
-        JarvisPageHeader(title: copy(.title), language: language)
-    }
-
-    private var sectionItems: [JarvisTabItem<JarvisSettingsSection>] {
-        JarvisSettingsSection.allCases.map {
-            JarvisTabItem(tag: $0, title: $0.title(language: language), identifier: "settings.section.\($0.rawValue)")
+            .font(JarvisFont.font(size: 12))
+            .accessibilityAddTraits(.updatesFrequently)
+        } else if model.readOnly {
+            JarvisStatusMark(kind: .caution, title: JarvisSettingsCopy.readOnly)
+                .font(JarvisFont.font(size: 12))
+        } else if let syncedAt {
+            JarvisStatusMark(kind: .positive, title: "\(JarvisSettingsCopy.synced) \(syncedAt.formatted(date: .omitted, time: .shortened))")
+                .font(JarvisFont.font(size: 12))
+                .accessibilityIdentifier("settings.synced")
         }
     }
 
-    @ViewBuilder
-    private var sectionPicker: some View {
-        Group {
-            if dynamicTypeSize > .large {
-                JarvisTabStrip(title: copy(.title), identifierPrefix: "settings.section",
-                               items: sectionItems, selection: $selectedSection)
-            } else {
-                JarvisSegmentedBar(title: copy(.title), identifierPrefix: "settings.section",
-                                   items: sectionItems, selection: $selectedSection)
-            }
-        }
-        .padding(.horizontal, JarvisPageHeaderMetrics.inset)
-        .padding(.bottom, JarvisPageHeaderMetrics.actionSpacing)
-    }
-
-    private var visibleSections: [JarvisSettingsSection] {
-        search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? [selectedSection] : JarvisSettingsSection.allCases
-    }
-
-    private func groups(for section: JarvisSettingsSection) -> [JarvisSettingsGroup] {
-        switch section {
-        case .general:
+    private func entries(_ group: JarvisSettingsGroupID) -> [JarvisSettingsEntry] {
+        switch group {
+        case .jarvis:
             [
-                .init(id: "appearance", title: copy(.appearanceRow), rowIDs: ["appearance"]),
-                .init(id: "jarvis", title: "Jarvis", rowIDs: ["instructions", "voice", "research"]),
-                .init(id: "behaviour", title: copy(.behaviour), rowIDs: ["proactive", "xWatchlist", "notifications", "routines"]),
-                .init(id: "memory", title: copy(.memoryRow), rowIDs: ["memory"]),
+                .init(id: "instructions", title: JarvisSettingsCopy.instructions, note: JarvisSettingsCopy.instructionsNote,
+                      action: .page(.instructions), needsSettings: true),
+                .init(id: "minimise", title: JarvisSettingsCopy.minimiseWindows, note: JarvisSettingsCopy.minimiseWindowsNote,
+                      action: .minimiseWindows),
+                .init(id: "memory", title: JarvisSettingsCopy.memory, note: JarvisSettingsCopy.memoryNote,
+                      action: .memory, needsSettings: true),
+                .init(id: "proactive", title: JarvisSettingsCopy.proactive, note: JarvisSettingsCopy.proactiveNote,
+                      action: .page(.proactive)),
+                .init(id: "savedMemories", title: JarvisSettingsCopy.savedMemories, note: JarvisSettingsCopy.savedMemoriesNote,
+                      action: .page(.savedMemories)),
+                .init(id: "routines", title: JarvisSettingsCopy.routines, note: JarvisSettingsCopy.routinesNote,
+                      action: .page(.routines)),
             ]
         case .models:
             [
-                .init(id: "model", title: "Jarvis", rowIDs: ["jarvis", "decisions", "roles"]),
-                .init(id: "deployments", title: copy(.deploymentsRow), rowIDs: ["deployments", "projectDefaults"]),
-                .init(id: "agents", title: copy(.codingAgentsRow), rowIDs: ["codingAgents", "limits"]),
+                .init(id: "models", title: JarvisSettingsCopy.groupModels, note: JarvisSettingsCopy.modelsNote,
+                      value: model.string("jarvis.model"), action: .page(.models), needsSettings: true),
+                .init(id: "roleModels", title: JarvisSettingsCopy.roleModels, note: JarvisSettingsCopy.roleModelsNote,
+                      action: .page(.roleModels), needsSettings: true),
+                .init(id: "deployments", title: JarvisSettingsCopy.modelDeployments, note: JarvisSettingsCopy.deploymentsNote,
+                      action: .page(.deployments)),
+                .init(id: "limits", title: JarvisSettingsCopy.limits, note: JarvisSettingsCopy.limitsNote,
+                      action: .page(.limits), needsSettings: true),
+            ]
+        case .factory:
+            [
+                .init(id: "newProjects", title: JarvisSettingsCopy.newProjects, note: JarvisSettingsCopy.factoryNote,
+                      action: .page(.factory), needsSettings: true),
             ]
         case .health:
             [
-                .init(id: "targets", title: copy(.goals), rowIDs: ["training", "nutrition", "healthGoals"]),
-                .init(id: "upload", title: copy(.upload), rowIDs: ["healthCredential"]),
+                .init(id: "training", title: JarvisSettingsCopy.trainingTargets, note: JarvisSettingsCopy.trainingTargetsNote,
+                      action: .page(.trainingTargets)),
+                .init(id: "nutrition", title: JarvisSettingsCopy.nutritionTargets, note: JarvisSettingsCopy.nutritionTargetsNote,
+                      action: .page(.nutritionTargets)),
+                .init(id: "bodyGoals", title: JarvisSettingsCopy.bodyGoals, note: JarvisSettingsCopy.bodyGoalsNote,
+                      value: JarvisSettingsCopy.unavailable, action: .unavailable),
+                .init(id: "chartGoals", title: JarvisSettingsCopy.chartGoals, note: JarvisSettingsCopy.chartGoalsNote,
+                      value: JarvisSettingsCopy.thisIPhone, action: .page(.healthGoals)),
+            ]
+        case .phone:
+            [
+                .init(id: "appearance", title: JarvisSettingsCopy.appearance, note: JarvisSettingsCopy.appearanceNote,
+                      action: .page(.appearance), needsSettings: true),
+                .init(id: "notifications", title: JarvisSettingsCopy.notifications, note: JarvisSettingsCopy.notificationsNote,
+                      action: .page(.notifications)),
+                .init(id: "location", title: JarvisSettingsCopy.location, note: JarvisSettingsCopy.locationNote,
+                      action: .page(.location)),
+                .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
+                      action: .page(.healthCredential)),
             ]
         case .account:
-            [
-                .init(id: "owner", title: copy(.ownerRow), rowIDs: ["owner"]),
-                .init(id: "credentials", title: copy(.credentialsRow), rowIDs: ["credentials"]),
-            ]
+            []
         }
     }
 
-    private var settingsList: some View {
-        JarvisList {
-            if let error = loadError {
-                Text(message(for: error))
-                    .foregroundStyle(error == .offline ? Color.secondary : Color.red)
-                    .listRowBackground(Color.clear)
-                JarvisLabelledButton(title: copy(.retry), isDisabled: loading) {
-                    Task { await reload(force: true) }
-                }
-            }
-            ForEach(visibleSections) { section in
-                ForEach(groups(for: section)) { group in
-                    let rows = visibleRows(in: section).filter { group.rowIDs.contains($0.id) }
-                    if !rows.isEmpty {
-                        Section {
-                            ForEach(rows) { row in
-                                Group {
-                                    if row.id == "proactive" {
-                                        JarvisProactiveSettingsRow(client: proactiveClient, language: language,
-                                            readOnly: readOnly, onFailure: noteResourceFailure)
-                                    } else if let detail = row.detail {
-                                        NavigationLink(value: detail) { rowContent(row) }
-                                            .disabled(needsSettings(detail) && response == nil)
-                                            .accessibilityHint(needsSettings(detail) && response == nil
-                                                ? copy(loading ? .loading : .unavailable) : "")
-                                    } else {
-                                        rowContent(row)
-                                            .accessibilityHint(row.disabledHint.map(copy) ?? "")
-                                            .disabled(true)
-                                    }
-                                }
-                                .accessibilityIdentifier("settings.row.\(row.id)")
-                                .listRowInsets(EdgeInsets(
-                                    top: JarvisPageHeaderMetrics.rowVerticalInset,
-                                    leading: JarvisPageHeaderMetrics.rowInset,
-                                    bottom: JarvisPageHeaderMetrics.rowVerticalInset,
-                                    trailing: JarvisPageHeaderMetrics.rowInset
-                                ))
-                            }
-                        } header: {
-                            JarvisSectionHeadline(group.title)
+    private var credentials: [JarvisCredential] { model.response?.credentials ?? [] }
+    private var toRenewCount: Int { credentials.filter { $0.status != "ok" }.count }
+
+    private var accountNote: String {
+        let count = credentials.count
+        guard model.response != nil else { return JarvisSettingsCopy.signedIn }
+        return "\(JarvisSettingsCopy.signedIn), \(count) \(count == 1 ? JarvisSettingsCopy.connectionOne : JarvisSettingsCopy.connectionsCount)"
+    }
+
+    private func groupPanel(_ group: JarvisSettingsGroupID) -> some View {
+        let items = entries(group)
+        let isOpen = openGroup == group
+        return JarvisPanel(isFlush: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                if group == .account {
+                    groupHeader(group, note: accountNote, count: nil, isOpen: false,
+                                value: toRenewCount > 0 ? "\(toRenewCount) \(JarvisSettingsCopy.toRenew)" : nil,
+                                showsWarning: toRenewCount > 0) { path.append(.account) }
+                } else {
+                    groupHeader(group, note: group.note, count: items.count, isOpen: isOpen, value: nil, showsWarning: false) {
+                        openGroup = isOpen ? nil : group
+                        if isOpen { memoryOpen = false }
+                    }
+                    if isOpen {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                            entryRow(entry, showsDivider: true, isFirst: index == 0)
                         }
-                        .textCase(nil)
                     }
-                }
-                if section == .general && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Section {
-                        Toggle(copy(.openingScreen), isOn: appearanceToggle("opening-screen", current: openingEnabled))
-                            .tint(JarvisDesignTokens.primaryAccent)
-                            .disabled(readOnly || client == nil)
-                            .accessibilityIdentifier("settings.openingScreen")
-                    } footer: {
-                        Text(copy(.openingScreenHint))
-                    }
-                    .textCase(nil)
-                    Section {
-                        Toggle(copy(.backgroundMotion), isOn: appearanceToggle("background-motion", current: backgroundMotion))
-                            .tint(JarvisDesignTokens.primaryAccent)
-                            .disabled(readOnly || client == nil)
-                            .accessibilityIdentifier("settings.backgroundMotion")
-                    } footer: {
-                        Text(copy(.backgroundMotionHint))
-                    }
-                    .textCase(nil)
-                }
-                if section == .account && !visibleAccountActions.isEmpty {
-                    Section { accountActions }
-                        .textCase(nil)
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .contentMargins(.top, 0, for: .scrollContent)
-        .listSectionSpacing(JarvisPageHeaderMetrics.spacing)
-        .id(selectedSection)
-        .overlay {
-            if !hasVisibleContent {
-                Text(copy(search.isEmpty ? .noItems : .noResults))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.updatesFrequently)
-            }
-        }
-        .refreshable { await reload(force: true) }
     }
 
-    @ViewBuilder
-    private var accountActions: some View {
-        if let signOutError {
-            Text(signOutError)
-                .foregroundStyle(.red)
-        }
-        if visibleAccountActions.contains("signOut") {
-            Button {
-                confirmCurrentSignOut = true
-            } label: {
-                rowContent(JarvisSettingsRow(id: "signOut", title: .signOut, detail: nil))
+    private func groupHeader(
+        _ group: JarvisSettingsGroupID, note: String, count: Int?, isOpen: Bool, value: String?, showsWarning: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let palette = design.palette
+        return Button(action: action) {
+            HStack(spacing: theme.spacing.medium) {
+                JarvisIcon(systemName: group.icon)
+                    .font(JarvisFont.font(size: 16, weight: .medium))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: theme.size.icon)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(group.title)
+                        .font(JarvisFont.font(size: 15, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                    if !note.isEmpty {
+                        Text(note)
+                            .font(JarvisFont.font(size: 12))
+                            .foregroundStyle(palette.inkMuted)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: theme.spacing.xSmall)
+                if let count {
+                    Text("\(count)")
+                        .font(JarvisFont.font(size: 12, weight: .semibold, mono: true))
+                        .foregroundStyle(palette.inkMuted)
+                        .jarvisPadding(.horizontal, .xSmall)
+                        .jarvisPadding(.vertical, .xxSmall)
+                        .background(palette.fillControl, in: Capsule())
+                        .accessibilityHidden(true)
+                }
+                if let value {
+                    HStack(spacing: theme.spacing.xSmall) {
+                        if showsWarning {
+                            Circle().fill(palette.caution)
+                                .frame(width: JarvisSettingsLayout.dot, height: JarvisSettingsLayout.dot)
+                        }
+                        Text(value).font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkMuted)
+                    }
+                }
+                JarvisIcon(count == nil ? .chevronRight : .chevronDown)
+                    .font(JarvisFont.font(size: 12, weight: .medium))
+                    .foregroundStyle(palette.inkFaint)
+                    .rotationEffect(isOpen ? .degrees(180) : .zero)
+                    .accessibilityHidden(true)
             }
-            .disabled(signingOut || client == nil)
-            .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
-            .accessibilityIdentifier("settings.signOut")
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .small)
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        if visibleAccountActions.contains("signOutAll") {
-            Button {
-                confirmAllSignOut = true
-            } label: {
-                rowContent(JarvisSettingsRow(id: "signOutAll", title: .signOutAll, detail: nil))
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(count == nil ? [] : .isHeader)
+        .accessibilityValue(count == nil ? (value ?? "") : (isOpen ? "Expanded" : "Collapsed"))
+        .accessibilityIdentifier("settings.group.\(group.rawValue)")
+    }
+
+    @ViewBuilder private func entryRow(_ entry: JarvisSettingsEntry, showsDivider: Bool, isFirst: Bool) -> some View {
+        let blocked = entry.needsSettings && model.response == nil
+        switch entry.action {
+        case .page(let id):
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, value: entry.value, isDisabled: blocked, showsDivider: showsDivider,
+                identifier: "settings.row.\(entry.id)"
+            ) { path.append(id) }
+        case .memory:
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, isDisabled: blocked, showsChevron: false, showsDivider: showsDivider,
+                identifier: "settings.row.memory"
+            ) { memoryOpen.toggle() }
+            .accessibilityValue(memoryOpen ? "Expanded" : "Collapsed")
+            if memoryOpen {
+                JarvisSettingsInPlaceBox {
+                    JarvisSettingsMemoryRows(model: model, language: language)
+                }
+                .jarvisPadding(.horizontal, .medium)
+                .jarvisPadding(.bottom, .medium)
             }
-            .disabled(signingOut || client == nil)
-            .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
-            .accessibilityIdentifier("settings.signOutAll")
+        case .minimiseWindows:
+            JarvisSettingsFields(model: model, language: language)
+                .toggle(entry.title, note: entry.note, path: "voice.minimizeWindowsOnVoiceStart", divider: showsDivider)
+        case .unavailable:
+            JarvisSettingsNavRow(
+                title: entry.title, note: entry.note, value: entry.value, isDisabled: true, showsChevron: false,
+                showsDivider: showsDivider, identifier: "settings.row.\(entry.id)"
+            ) {}
+            .accessibilityHint(JarvisSettingsCopy.unavailable)
+        }
+    }
+
+    @ViewBuilder private var searchResults: some View {
+        let all = JarvisSettingsGroupID.allCases.flatMap { entries($0) }
+            + [JarvisSettingsEntry(id: "account", title: JarvisSettingsCopy.groupAccount, note: accountNote, action: .page(.account))]
+        let ids = JarvisSettingsLogic.filter(
+            all.map(\.id),
+            labels: Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0.title) }),
+            query: search,
+            language: language
+        )
+        let matches = ids.compactMap { id in all.first(where: { $0.id == id }) }
+        if matches.isEmpty {
+            Text(JarvisSettingsCopy.noMatch)
+                .font(JarvisFont.font(size: 14))
+                .foregroundStyle(JarvisTextTone.secondary.style)
+                .accessibilityAddTraits(.updatesFrequently)
+        } else {
+            JarvisPanel(isFlush: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(matches.enumerated()), id: \.element.id) { index, entry in
+                        entryRow(entry, showsDivider: index > 0, isFirst: index == 0)
+                    }
+                }
+            }
         }
     }
 
     private var bottomBar: some View {
-        VStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
-            sectionPicker
-            HStack(spacing: JarvisDesignTokens.settingsSectionSpacing) {
-                JarvisSearchField(
-                    placeholder: copy(.search), text: $search,
-                    identifier: "settings.search", clearTitle: copy(.cancel)
-                )
-                JarvisIconButton(
-                    title: copy(.addDeployment), systemImage: "plus",
-                    identifier: "settings.addDeployment",
-                    isDisabled: client == nil || readOnly
-                ) { path.append(.newDeployment) }
-                .accessibilityHint(client == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
-            }
-            .padding(.horizontal, JarvisPageHeaderMetrics.inset)
+        JarvisThemeHStack(spacing: .medium) {
+            JarvisSearchField(
+                placeholder: JarvisSettingsCopy.findSetting, text: $search,
+                identifier: "settings.search", clearTitle: JarvisSettingsCopy.cancel
+            )
+            JarvisIconButton(
+                title: JarvisSettingsCopy.refresh, systemImage: "arrow.clockwise", identifier: "settings.refresh",
+                isBusy: loading, isDisabled: client == nil
+            ) { Task { await reload(force: true) } }
         }
-        .padding(.vertical, JarvisPageHeaderMetrics.actionSpacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .small)
     }
 
-    private func appearanceToggle(_ key: String, current: Bool) -> Binding<Bool> {
-        Binding(get: { current }, set: { enabled in
-            guard let client, !readOnly else { return }
-            do {
-                try JarvisNativeAppearance.shared.edit([key: .boolean(enabled)], base: response)
-                Task {
-                    do { try await JarvisNativeAppearance.shared.sync(client) }
-                    catch { noteFailure(error) }
-                }
-            } catch { noteFailure(error) }
-        })
-    }
+    // MARK: Pages
 
-    private func needsSettings(_ detail: JarvisSettingsDetail) -> Bool {
-        switch detail {
-        case .appearance:
-            JarvisNativeAppearance.shared.editorResponse(response) == nil
-        case .xWatchlist, .routines, .memory, .deployments, .newDeployment,
-             .trainingTargets, .nutritionTargets, .healthGoals, .healthCredential, .owner:
-            false
-        default:
-            true
-        }
-    }
-
-    private var hasVisibleContent: Bool {
-        visibleSections.contains { !visibleRows(in: $0).isEmpty } ||
-            (visibleSections.contains(.account) && !visibleAccountActions.isEmpty)
-    }
-
-    private func visibleRows(in section: JarvisSettingsSection) -> [JarvisSettingsRow] {
-        let rows = rows(for: section)
-        return JarvisSettingsLogic.filter(
-            rows.map(\.id),
-            labels: Dictionary(uniqueKeysWithValues: rows.map { ($0.id, copy($0.title)) }),
-            query: search,
-            language: language
-        ).compactMap { id in rows.first(where: { $0.id == id }) }
-    }
-
-    private var visibleAccountActions: Set<String> {
-        Set(JarvisSettingsLogic.filter(
-            ["signOut", "signOutAll"],
-            labels: ["signOut": copy(.signOut), "signOutAll": copy(.signOutAll)],
-            query: search,
-            language: language
-        ))
-    }
-
-    private func rows(for section: JarvisSettingsSection) -> [JarvisSettingsRow] {
-        switch section {
-        case .general:
-            return [
-                row("appearance", .appearanceRow, .appearance, setting: "appearance", key: "theme"),
-                row("instructions", .instructionsRow, .instructions),
-                row("voice", .voiceRow, .voice),
-                row("research", .researchRow, .research, setting: "research", key: "depth"),
-                row("proactive", .proactiveSuggestions, nil),
-                row("xWatchlist", .xWatchlistRow, .xWatchlist),
-                row(
-                    "notifications", .notificationsRow, nil,
-                    value: copy(.unavailable), disabledHint: .notificationsUnavailable
-                ),
-                row("routines", .routinesRow, .routines),
-                row("memory", .memoryRow, .memory),
-            ]
-        case .models:
-            return [
-                row("jarvis", .jarvisModelRow, .jarvisModel, setting: "jarvis", key: "model"),
-                row("decisions", .decisionsRow, .decisions, setting: "decisions", key: "provider"),
-                row("roles", .rolesRow, .roleModels),
-                row("codingAgents", .codingAgentsRow, .codingAgents),
-                row("limits", .limitsRow, .limits),
-                row("projectDefaults", .projectDefaultsRow, .projectDefaults),
-                row("deployments", .deploymentsRow, .deployments),
-            ]
-        case .health:
-            return [
-                row("training", .trainingTargetsRow, .trainingTargets),
-                row("nutrition", .nutritionTargetsRow, .nutritionTargets),
-                row("healthGoals", .healthGoalsRow, .healthGoals),
-                row("healthCredential", .uploadCredentialRow, .healthCredential),
-            ]
-        case .account:
-            return [
-                row("owner", .ownerRow, .owner),
-                row("credentials", .credentialsRow, .credentials, value: credentialCount),
-            ]
-        }
-    }
-
-    private var credentialCount: String? {
-        guard let count = response?.credentials.count else { return nil }
-        return String(count)
-    }
-
-    private func row(
-        _ id: String,
-        _ title: JarvisSettingsLocalizationKey,
-        _ detail: JarvisSettingsDetail?,
-        setting area: String? = nil,
-        key: String? = nil,
-        value: String? = nil,
-        disabledHint: JarvisSettingsLocalizationKey? = nil
-    ) -> JarvisSettingsRow {
-        let settingValue: String?
-        if let area, let key {
-            let source = area == "appearance" ? JarvisNativeAppearance.shared.editorResponse(response) : response
-            settingValue = source?.value(area: area, key: key).flatMap(displayValue)
-        } else {
-            settingValue = value
-        }
-        return JarvisSettingsRow(
-            id: id,
-            title: title,
-            detail: detail,
-            value: settingValue,
-            disabledHint: disabledHint
-        )
-    }
-
-    @ViewBuilder
-    private func rowContent(_ row: JarvisSettingsRow) -> some View {
-        let stacksValue = dynamicTypeSize.isAccessibilitySize || row.disabledHint != nil
-        let layout = stacksValue
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing))
-            : AnyLayout(HStackLayout(spacing: JarvisDesignTokens.settingsSectionSpacing))
-        HStack(spacing: JarvisPageHeaderMetrics.spacing) {
-            Image(systemName: symbol(for: row.id))
-                .font(.system(size: JarvisDesignTokens.settingsIconSize))
-                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisDesignTokens.primaryAccent)
-                .frame(width: JarvisDesignTokens.settingsIconSize)
-                .accessibilityHidden(true)
-            layout {
-                Text(copy(row.title))
-                    .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : (row.disabledHint == nil ? Color.primary : Color.secondary))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .layoutPriority(1)
-                if !stacksValue {
-                    Spacer(minLength: JarvisDesignTokens.settingsSectionSpacing)
-                }
-                if let value = row.value, !value.isEmpty {
-                    Text(value)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(stacksValue ? nil : 1)
-                        .truncationMode(.middle)
-                } else if response == nil && loading && ["appearance", "voice", "research", "jarvis", "decisions", "credentials"].contains(row.id) {
-                    JarvisLoadingView(title: copy(.loading))
-                }
-            }
-        }
-        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight - JarvisPageHeaderMetrics.rowVerticalInset * 2)
-        .contentShape(Rectangle())
-    }
-
-    private func symbol(for id: String) -> String {
+    @ViewBuilder private func page(_ id: JarvisSettingsPageID) -> some View {
         switch id {
-        case "appearance": "slider.horizontal.3"
-        case "instructions": "text.alignleft"
-        case "personality": "face.smiling"
-        case "identity", "owner": "person"
-        case "voice": "waveform"
-        case "research": "magnifyingglass"
-        case "proactive": "bolt"
-        case "xWatchlist": "at"
-        case "notifications": "bell"
-        case "routines": "calendar"
-        case "memory": "brain"
-        case "jarvis", "deployments": "cloud"
-        case "decisions", "credentials", "healthCredential": "key"
-        case "roles": "person.2"
-        case "codingAgents", "projectDefaults": "chevron.left.forwardslash.chevron.right"
-        case "limits": "gauge.with.dots.needle.50percent"
-        case "training": "dumbbell"
-        case "nutrition": "fork.knife"
-        case "healthGoals": "heart"
-        case "signOut", "signOutAll": "rectangle.portrait.and.arrow.right"
-        default: "gearshape"
-        }
-    }
-
-    @ViewBuilder
-    private func detailView(for detail: JarvisSettingsDetail) -> some View {
-        switch detail {
-        case .xWatchlist:
-            JarvisXWatchSettingsView(client: client, readOnly: readOnly, onSaved: acceptSettings, onFailure: noteResourceFailure)
+        case .instructions:
+            JarvisSettingsInstructionsPage(model: model, language: language)
+        case .models:
+            JarvisSettingsModelsPage(model: model, language: language) { path.append($0) }
+        case .roleModels:
+            JarvisSettingsRoleModelsPage(model: model, language: language)
+        case .limits:
+            JarvisSettingsLimitsPage(model: model, language: language)
+        case .factory:
+            JarvisSettingsFactoryPage(model: model, language: language) { path.append($0) }
+        case .appearance:
+            JarvisSettingsAppearancePage(
+                model: model, language: language, startsCustom: debugState == "appearance-custom",
+                onFailure: noteResourceFailure
+            )
+        case .proactive:
+            JarvisSettingsProactivePage(
+                client: proactiveClient, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure
+            )
+        case .account:
+            JarvisSettingsAccountPage(
+                model: model, language: language, signingOut: signingOut, signOutError: signOutError,
+                startsConfirming: debugState == "signout-confirm"
+            ) { allDevices in Task { await signOut(allDevices: allDevices) } }
+        case .location:
+            JarvisSettingsLocationPage(proactiveClient: proactiveClient, language: language)
+        case .notifications:
+            JarvisSettingsNotificationsPage()
+        case .savedMemories:
+            JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+                .toolbar(.visible, for: .navigationBar)
         case .routines:
-            JarvisRoutinesSettingsView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
-        case .memory:
-            JarvisMemorySettingsView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
+            JarvisRoutinesSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+                .toolbar(.visible, for: .navigationBar)
         case .trainingTargets:
             JarvisTargetsSettingsView(
-                client: client, language: language, kind: .training, readOnly: readOnly, onFailure: noteResourceFailure
+                client: client, language: language, kind: .training, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
+            .toolbar(.visible, for: .navigationBar)
         case .nutritionTargets:
             JarvisTargetsSettingsView(
-                client: client, language: language, kind: .nutrition, readOnly: readOnly, onFailure: noteResourceFailure
+                client: client, language: language, kind: .nutrition, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
+            .toolbar(.visible, for: .navigationBar)
         case .healthGoals:
             JarvisHealthGoalsSettingsView(language: language)
+                .toolbar(.visible, for: .navigationBar)
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
-        case .owner:
-            JarvisOwnerSettingsView(client: client, language: language, onFailure: noteResourceFailure)
-        case .credentials:
-            JarvisCredentialsSettingsView(
-                client: client,
-                credentials: response?.credentials ?? [],
-                language: language,
-                readOnly: readOnly,
-                onCredentialChanged: { credential in
-                    guard let current = response,
-                          let index = current.credentials.firstIndex(where: { $0.name == credential.name }) else { return }
-                    var credentials = current.credentials
-                    credentials[index] = credential
-                    response = JarvisSettingsResponse(
-                        settings: current.settings,
-                        options: current.options,
-                        credentials: credentials
-                    )
-                    Task { await JarvisAppCache.invalidate(.settings) }
-                },
-                onFailure: noteResourceFailure
-            )
+                .toolbar(.visible, for: .navigationBar)
         case .deployments:
-            JarvisDeploymentsSettingsView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
+            JarvisDeploymentsSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+                .toolbar(.visible, for: .navigationBar)
         case .newDeployment:
-            JarvisNewDeploymentView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
-        default:
-            JarvisSettingsEditorView(
-                detail: detail == .personality || detail == .identity ? .instructions : detail,
-                response: detail == .appearance ? JarvisNativeAppearance.shared.editorResponse(response) : response,
-                client: client,
-                language: language,
-                readOnly: readOnly,
-                onSaved: acceptSettings,
-                onFailure: noteResourceFailure
-            )
+            JarvisNewDeploymentView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
+                .toolbar(.visible, for: .navigationBar)
         }
     }
 
-    private func acceptSettings(_ fresh: JarvisSettingsResponse) {
-        loadGeneration += 1
-        loading = false
-        response = fresh
-        Task { await JarvisAppCache.invalidate(.settings) }
-    }
+    // MARK: Loading
 
     /// Reads through the repository: the cached settings show at once, a stale entry refreshes in the background
     /// and a failed refresh keeps what is on screen.
@@ -627,6 +553,8 @@ struct JarvisSettingsArea: View {
             return
         }
         loading = true
+        // A read that started before a save finished is thrown away by the model.
+        let ticket = model.beginRead()
         let repository: JarvisRepository<JarvisSettingsResponse> = await JarvisAppCache.repository(.settings) {
             try await client.fetchSettings(validator: $0)
         }
@@ -634,10 +562,15 @@ struct JarvisSettingsArea: View {
         for await update in repository.updates(force: force) {
             guard !Task.isCancelled, loadGeneration == generation else { return }
             switch update {
-            case .cached(let fresh, _), .fresh(let fresh):
-                response = fresh
+            case .cached(let fresh, _):
+                model.receive(fresh, since: ticket)
                 loadError = nil
-                readOnly = false
+                model.clearReadOnly()
+            case .fresh(let fresh):
+                model.receive(fresh, since: ticket)
+                loadError = nil
+                model.clearReadOnly()
+                syncedAt = Date()
             case .refreshing:
                 break
             case .failed(let error, _):
@@ -650,9 +583,7 @@ struct JarvisSettingsArea: View {
     private func noteFailure(_ error: Error) {
         let mapped = error as? JarvisSettingsClientError ?? .offline
         loadError = mapped
-        if mapped == .notOwner || mapped == .signInRequired || mapped == .httpStatus(403) {
-            readOnly = true
-        }
+        model.noteDenied(mapped)
     }
 
     private func noteResourceFailure(_ error: Error) {
@@ -690,59 +621,32 @@ struct JarvisSettingsArea: View {
         return copy(key)
     }
 
-    private func displayValue(_ value: JarvisSettingsValue) -> String? {
-        switch value {
-        case .string(let value): return localizedValue(value)
-        case .integer(let value): return String(value)
-        case .number(let value): return String(value)
-        case .boolean(let value): return copy(value ? .booleanOn : .booleanOff)
-        case .null: return nil
-        case .object, .array: return nil
+    #if DEBUG
+    /// Screenshot launch arguments (`--screenshot-settings-state=<state>`) open the area in a known state. Debug
+    /// builds only; they never write anything.
+    private func applyDebugState() {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard path.isEmpty else { return }
+        if arguments.contains("--screenshot-surface-appearance") {
+            path = [.appearance]
+            return
+        }
+        let prefix = "--screenshot-settings-state="
+        guard let argument = arguments.first(where: { $0.hasPrefix(prefix) }) else { return }
+        let state = String(argument.dropFirst(prefix.count))
+        debugState = state
+        switch state {
+        case "list": openGroup = .health
+        case "memory":
+            openGroup = .jarvis
+            memoryOpen = true
+        case "proactive": path = [.proactive]
+        case "appearance", "appearance-custom": path = [.appearance]
+        case "models": path = [.models]
+        case "instructions": path = [.instructions]
+        case "account", "signout-confirm": path = [.account]
+        default: break
         }
     }
-
-    private func localizedValue(_ value: String) -> String {
-        let key: JarvisSettingsLocalizationKey? = switch value {
-        case "light": .light
-        case "dark": .dark
-        case "system": .system
-        case "british_butler": .personalityButler
-        case "warm": .personalityWarm
-        case "direct": .personalityDirect
-        case "playful": .personalityPlayful
-        case "concise": .concise
-        case "balanced": .balanced
-        case "detailed": .detailed
-        case "quick": .quick
-        case "standard": .standard
-        case "deep": .thorough
-        case "jev": .decisionJev
-        case "microsoft": .decisionMicrosoft
-        case "codex": .codex
-        case "copilot": .copilot
-        case "default": .providerDefault
-        case "none": .none
-        case "low": .low
-        case "medium": .medium
-        case "high": .high
-        case "private": .privateVisibility
-        case "public": .publicVisibility
-        case "deliver_pr": .deliverPullRequest
-        case "complete_without_deployment": .completeWithoutDeployment
-        default: nil
-        }
-        return key.map(copy) ?? value
-    }
-}
-
-private extension JarvisSettingsValue {
-    var arrayValues: [String] {
-        guard case .array(let values) = self else { return [] }
-        return values.compactMap(\.stringValue)
-    }
-
-    var objectValues: [String: JarvisSettingsValue] {
-        guard case .object(let values) = self else { return [:] }
-        return values
-    }
+    #endif
 }

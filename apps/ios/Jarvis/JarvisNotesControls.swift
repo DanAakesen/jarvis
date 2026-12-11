@@ -21,9 +21,9 @@ struct JarvisAccessoryToolButton: View {
                 if let glyph { Text(glyph).fontWeight(.semibold) }
                 else { Image(systemName: systemImage) }
             }
-                .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
                 .foregroundStyle(Color.primary.opacity(isDisabled ? 0.4 : 1))
-                .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -44,9 +44,9 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
             content()
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
-                .foregroundStyle(.primary)
-                .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
+                .foregroundStyle(JarvisTextTone.primary.style)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .tint(Color.primary)
@@ -75,8 +75,8 @@ struct JarvisEditorAccessory<Tools: View>: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(Color.primary.opacity(isCancelDisabled ? 0.4 : 1))
                     .lineLimit(1)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                    .jarvisPadding(.horizontal, .medium)
+                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -93,13 +93,13 @@ struct JarvisEditorAccessory<Tools: View>: View {
                         Text(saveTitle)
                             .font(.body.weight(.semibold))
                             .foregroundStyle(
-                                isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisDesignTokens.primaryAccent
+                                isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisPalette.shared.primaryColor
                             )
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 12)
-                .frame(minWidth: JarvisDesignTokens.chatMinimumTapTarget, minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .jarvisPadding(.horizontal, .medium)
+                .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -108,10 +108,10 @@ struct JarvisEditorAccessory<Tools: View>: View {
             .accessibilityHint(saveHint)
             .accessibilityIdentifier("editor.save")
         }
-        .padding(.horizontal, 8)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-        .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.vertical, 6)
+        .jarvisPadding(.horizontal, .small)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .compact)
     }
 }
 
@@ -126,17 +126,17 @@ struct JarvisInlineBanner<Actions: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: systemImage).foregroundStyle(.red).accessibilityHidden(true)
+                Image(systemName: systemImage).foregroundStyle(JarvisStatusRole.failure.color).accessibilityHidden(true)
                 Text(message)
                     .font(.subheadline)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) { actions() }
         }
-        .padding(JarvisDesignTokens.notesSectionSpacing)
+        .jarvisPadding(.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
     }
@@ -144,6 +144,8 @@ struct JarvisInlineBanner<Actions: View>: View {
 
 /// A row on a quiet surface: leading symbol, title, optional detail line and value, chevron when it opens something.
 struct JarvisDetailRow: View {
+    private static let leadingSymbolWidth: CGFloat = 24
+
     let title: String
     var subtitle: String?
     var value: String?
@@ -157,30 +159,30 @@ struct JarvisDetailRow: View {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.body)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
-                    .frame(width: 24)
+                    .foregroundStyle(JarvisPalette.shared.secondaryColor)
+                    .frame(width: Self.leadingSymbolWidth)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).fixedSize(horizontal: false, vertical: true)
                 if let subtitle {
-                    Text(subtitle).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
             if let value {
-                Text(value).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                Text(value).font(.body).foregroundStyle(JarvisTextTone.secondary.style).multilineTextAlignment(.trailing)
             }
             if action != nil {
-                Image(systemName: "chevron.right")
+                JarvisIcon(.chevronRight)
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-        .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
-        .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .listRowVertical)
+        .frame(maxWidth: .infinity, minHeight: JarvisNotesMetrics.rowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
 
@@ -214,22 +216,22 @@ struct JarvisChoiceRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
                     .font(.title3)
-                    .foregroundStyle(isSelected ? JarvisDesignTokens.notesTaskRing : Color.secondary)
+                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 if let systemImage {
-                    Image(systemName: systemImage).foregroundStyle(JarvisDesignTokens.secondaryAccent).accessibilityHidden(true)
+                    Image(systemName: systemImage).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body).foregroundStyle(.primary)
-                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
+                    Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style)
+                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .listRowVertical)
+            .frame(maxWidth: .infinity, minHeight: JarvisNotesMetrics.rowMinimumHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -255,11 +257,11 @@ struct JarvisTaskRing: View {
             if isBusy {
                 JarvisLoadingView(size: .inline)
             } else if isDone {
-                Image(systemName: "checkmark.circle.fill")
+                JarvisIconName.checkmarkCircleFill.image
                     .resizable().scaledToFit()
-                    .foregroundStyle(JarvisDesignTokens.notesTaskRing)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             } else {
-                Circle().strokeBorder(JarvisDesignTokens.notesTaskRing, lineWidth: 2.5)
+                Circle().strokeBorder(JarvisPalette.shared.primaryColor, lineWidth: 2.5)
             }
         }
         .frame(width: diameter, height: diameter)
@@ -270,7 +272,7 @@ struct JarvisTaskRing: View {
         if let action {
             Button(action: action) {
                 glyph
-                    .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -294,13 +296,11 @@ extension View {
     }
 }
 
-/// A row with the approved swipe: short left swipe pins, long left swipe deletes. On a pinned row (`isPinned`) the
-/// swipe only unpins, however far it goes. Pin and Delete are also named accessibility actions, so nothing depends
-/// on the gesture. The owner confirms deletion; this row only asks.
-struct JarvisPinDeleteSwipeRow<Content: View>: View {
+/// Notes and task rows share the same open, pin and confirmed-delete interactions.
+struct JarvisNoteActionRow<Content: View>: View {
     let title: String
     var accessibilityValue = ""
-    var identifier: String
+    let identifier: String
     let pinTitle: String
     let pinImage: String
     let deleteTitle: String
@@ -312,63 +312,22 @@ struct JarvisPinDeleteSwipeRow<Content: View>: View {
     let onPin: () -> Void
     let onDelete: () -> Void
     @ViewBuilder let content: () -> Content
-    @GestureState private var offset: CGFloat = 0
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    private let pinWidth = CGFloat(JarvisNotesLogic.pinSwipeDistance)
-    private let deleteWidth = CGFloat(JarvisNotesLogic.deleteSwipeDistance)
 
-    private var isDeleting: Bool { !isPinned && -offset >= deleteWidth }
+    private var actions: [JarvisSwipeAction] {
+        let pin = JarvisSwipeAction(id: identifier + ".pin", title: pinTitle, systemImage: pinImage, perform: onPin)
+        if isPinned { return [pin] }
+        return [pin, .init(id: identifier + ".delete", title: deleteTitle, systemImage: "trash",
+                            isDestructive: true, perform: onDelete)]
+    }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            VStack(spacing: 2) {
-                Image(systemName: isDeleting ? "trash" : pinImage).font(.system(size: 20, weight: .medium))
-                Text(isDeleting ? deleteTitle : pinTitle).font(.caption2.weight(.semibold)).lineLimit(1)
-            }
-            .foregroundStyle(isDeleting ? Color.white : Color.primary)
-            .frame(width: pinWidth)
-            .frame(maxHeight: .infinity)
-            .background(isDeleting ? Color.red : (reduceTransparency ? JarvisDesignTokens.glassSolid : Color.primary.opacity(0.16)))
-            .frame(width: max(0, -offset), alignment: .trailing)
-            .clipped()
-            .accessibilityHidden(true)
-
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { if !isDisabled && offset == 0 { onOpen() } }
-                .offset(x: offset)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(title)
-                .accessibilityValue(accessibilityValue)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { if !isDisabled { onOpen() } }
-                .accessibilityAction(named: Text(pinTitle)) { if !isDisabled { onPin() } }
-                .accessibilityAction(named: Text(deleteTitle)) { if !isDisabled { onDelete() } }
-                .modifier(JarvisOptionalAccessibilityAction(title: extraActionTitle, action: isDisabled ? nil : onExtra))
-                .accessibilityIdentifier(identifier)
-                .disabled(isDisabled)
-        }
-        .frame(maxWidth: .infinity)
-        .clipShape(Rectangle())
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .updating($offset) { value, state, _ in
-                    guard !isDisabled, abs(value.translation.width) > abs(value.translation.height) else {
-                        state = 0
-                        return
-                    }
-                    state = min(0, max(isPinned ? -pinWidth : -deleteWidth, value.translation.width))
-                }
-                .onEnded { value in
-                    guard !isDisabled, abs(value.translation.width) > abs(value.translation.height) else { return }
-                    switch JarvisNotesLogic.swipeAction(distance: Double(-value.translation.width), allowsDelete: !isPinned) {
-                    case .delete: onDelete()
-                    case .pin: onPin()
-                    case .none: break
-                    }
-                }
-        )
+        JarvisRowButton(identifier: identifier, action: onOpen, content: content)
+            .accessibilityLabel(title)
+            .accessibilityValue(accessibilityValue)
+            .modifier(JarvisOptionalAccessibilityAction(title: isPinned ? deleteTitle : nil, action: isDisabled ? nil : onDelete))
+            .modifier(JarvisOptionalAccessibilityAction(title: extraActionTitle, action: isDisabled ? nil : onExtra))
+            .disabled(isDisabled)
+            .jarvisSwipeRow(trailing: actions, isEnabled: !isDisabled)
     }
 }
 
@@ -390,6 +349,6 @@ private struct JarvisOptionalAccessibilityAction: ViewModifier {
 /// A horizontal hairline for row separators drawn in an overlay, where `Divider` would pick the wrong axis.
 struct JarvisHairline: View {
     var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 0.5).accessibilityHidden(true)
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: JarvisNotesMetrics.hairlineThickness).accessibilityHidden(true)
     }
 }

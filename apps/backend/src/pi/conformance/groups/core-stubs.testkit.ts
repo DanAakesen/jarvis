@@ -8,7 +8,6 @@ import { fallbackModelCatalogue, type ModelCatalogueReader } from '../../../core
 import { createModelDeploymentWorkflow, type ModelDeploymentClient, type ModelDeploymentWorkflow } from '../../../core/model-deployments.js';
 import type { NowFeedStore } from '../../../core/now.js';
 import { createOwnerInteractionService, type OwnerInteractionService } from '../../../core/owner-interactions.js';
-import { recipeId, type RecipeDraft, type RecipeStore, type TaskRecipe } from '../../../core/task-recipes.js';
 import { flattenSettings, type SettingsStore } from '../../../core/settings.js';
 import type { UsageStore } from '../../../core/usage.js';
 import { WorkspaceCommandBroker } from '../../../core/workspace-commands.js';
@@ -28,7 +27,7 @@ import type { ConformanceContext } from '../types.testkit.js';
 
 /**
  * In-memory stand-ins for everything the core group's tools read and write: settings, usage, jobs, presence, the Now feed, the
- * model catalogue and deployments, credential status, attachments, routines, the logs query and a fake browser tab. They behave
+ * model catalogue and deployments, credential status, attachments, the logs query and a fake browser tab. They behave
  * like the production stores with healthy dependencies and keep the state a tool changes, so a later call sees it.
  */
 
@@ -517,53 +516,8 @@ export function createNotesFolderOrderFake(): NotesFolderOrderStore {
   return {
     async read() { return structuredClone([...orders.values()]); },
     async replace(_owner, parent, folders) { orders.set(parent, { parent, folders: [...folders] }); },
-  };
-}
-
-// ---- Routines ---------------------------------------------------------------------------------------------------------------
-
-export const routineIds = (() => {
-  const make = (kind: 'pc' | 'browser', key: string, goal: string) => recipeId({ kind, key, goal });
-  return {
-    pcRename: make('pc', 'spotify', 'play my daily mix'),
-    pcDelete: make('pc', 'notepad', 'open a new note'),
-    legacyRename: make('browser', 'https://www.dr.dk', 'open the weather forecast'),
-    legacyDelete: make('browser', 'https://www.bilka.dk', 'open my shopping list'),
-  };
-})();
-
-/** The saved PC and browser routines: ids are the content hash the real store uses. */
-export function createRecipeFake(): RecipeStore {
-  const draft = (id: string, kind: 'pc' | 'browser', key: string, goal: string, name: string): TaskRecipe => ({
-    id, name, kind, key, goal,
-    steps: [{ operation: 'click', target: { role: 'button', name: 'Play' } }, { operation: 'done' }],
-  });
-  const routines: TaskRecipe[] = [
-    draft(routineIds.pcRename, 'pc', 'spotify', 'play my daily mix', 'Daily mix'),
-    draft(routineIds.pcDelete, 'pc', 'notepad', 'open a new note', 'New note'),
-    draft(routineIds.legacyRename, 'browser', 'https://www.dr.dk', 'open the weather forecast', 'Weather forecast'),
-    draft(routineIds.legacyDelete, 'browser', 'https://www.bilka.dk', 'open my shopping list', 'Shopping list'),
-  ];
-  return {
-    async list(filter) { return structuredClone(routines.filter((routine) => !filter || (routine.kind === filter.kind && routine.key === filter.key))); },
-    async save(recipe: RecipeDraft) {
-      const id = recipeId(recipe);
-      const index = routines.findIndex((routine) => routine.id === id);
-      if (index >= 0) routines[index] = { ...recipe, id };
-      else routines.push({ ...recipe, id });
-    },
-    async rename(id, name) {
-      const routine = routines.find((candidate) => candidate.id === id);
-      if (!routine) return false;
-      routines[routines.indexOf(routine)] = { ...routine, name };
-      return true;
-    },
-    async delete(id) {
-      const index = routines.findIndex((candidate) => candidate.id === id);
-      if (index < 0) return false;
-      routines.splice(index, 1);
-      return true;
-    },
+    async moveFolder() {},
+    async removeFolder() {},
   };
 }
 

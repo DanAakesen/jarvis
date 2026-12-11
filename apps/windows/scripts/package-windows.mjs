@@ -19,7 +19,7 @@ try{
       rolldownOptions:{output:{entryFileNames:"main.mjs"}}}
   });
   await mkdir(join(stage,"public"));
-  await cp("public/jarvis.ico",join(stage,"public/jarvis.ico"));
+  for(const icon of ["jarvis.ico","jarvis-tray-on-dark.ico","jarvis-tray-on-light.ico"])await cp("public/"+icon,join(stage,"public",icon));
   await cp("electron/preload.cjs",join(stage,"electron/preload.cjs"));
   await cp("dist",join(stage,"dist"),{recursive:true});
   await writeFile(join(stage,"package.json"),JSON.stringify({
@@ -28,7 +28,7 @@ try{
   const paths=await packager({
     tmpdir:false,dir:stage,out:output,platform:"win32",arch,
     name:"Jarvis",electronVersion:pkg.devDependencies.electron,icon:resolve("public/jarvis.ico"),
-    appVersion:pkg.version,asar:{unpack:"**/*.exe"},prune:false,overwrite:true,
+    appVersion:pkg.version,asar:{unpack:"{**/*.exe,**/native/pc-host/**}"},prune:false,overwrite:true,
     win32metadata:{CompanyName:"Jarvis",ProductName:"Jarvis",FileDescription:"Jarvis for Windows"}
   });
   // Windows can hold the staged binary open across the final directory

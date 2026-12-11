@@ -11,6 +11,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchConnection")
     @Published private(set) var reachable = false
     @Published private(set) var connecting = true
+    /// The iPhone answered a dashboard read since the Watch came to the front, so it is signed in. A widget link opens
+    /// only on this. A failed read, a lost connection and the app going to the background reset it.
+    @Published private(set) var sessionConfirmed = false
+    @Published private(set) var themeProfile = JarvisSharedThemeProfile.load()
     @Published private(set) var snapshot: WatchHealthSnapshot?
     @Published private(set) var dashboard: WatchDashboardSnapshot?
     var dashboardSnapshot: WatchDashboardSnapshot? { dashboard }
@@ -32,7 +36,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         super.init()
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
-            reachable = true
+            reachable = true; connecting = false; sessionConfirmed = true
             var sample = WatchHealthSnapshot()
             sample.steps = 6420; sample.stepGoal = 8000
             sample.hourlySteps = [0, 0, 0, 0, 0, 100, 500, 600, 300, 100, 200, 400, 700, 500, 400, 300, 600, 700, 420, 600]
@@ -196,7 +200,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             guard epoch == cacheGeneration else { return }
             save(value)
         }
-        catch { /* Screens present their own explicit connection state; no fabricated values. */ }
+        catch { _ = lostSignIn(error, epoch: epoch) /* Screens present their own explicit connection state; no fabricated values. */ }
     }
     func refreshDashboard() async {
         guard !dashboardRefreshing else { return }
@@ -206,15 +210,27 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         do {
             var value: WatchDashboardSnapshot = try await load(.dashboard)
             guard epoch == cacheGeneration else { return }
+            sessionConfirmed = true
             if let cachedBrief, value.brief == nil || cachedBrief.generatedAt > value.brief!.generatedAt {
                 value.brief = cachedBrief
             }
             saveDashboard(value)
             dashboardError = nil
         } catch {
+            sessionConfirmed = false
+            if lostSignIn(error, epoch: epoch) { return }
             dashboardError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
+    /// The iPhone says it is signed out: drop the cached data and the complications' data at once, as the clear
+    /// message would, instead of waiting for it.
+    private func lostSignIn(_ error: Error, epoch: UUID) -> Bool {
+        guard (error as? WatchFailure) == .signInRequired else { return false }
+        if epoch == cacheGeneration { clearCachedData() }
+        return true
+    }
+    /// The Watch left the front: whether the iPhone is still signed in must be read again before a link may open.
+    func sessionNeedsRecheck() { sessionConfirmed = false }
     func refreshBrief(force: Bool = false) async {
         guard !briefRefreshing else { return }
         if !force, let cachedBrief, cachedBrief.isCurrent(at: Date()) { return }
@@ -230,6 +246,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             saveDashboard(current)
             briefError = nil
         } catch {
+            if lostSignIn(error, epoch: epoch) { return }
             briefError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
@@ -342,9 +359,12 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         cacheGeneration = UUID()
         WatchDirectDictation.clear()
         onSignOut?()
-        snapshot = nil; dashboard = nil; cachedBrief = nil
+        snapshot = nil; dashboard = nil; cachedBrief = nil; sessionConfirmed = false
+        dashboardError = WatchFailure.signInRequired.message
         for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
         WatchSnapshotStore.appGroup()?.clear()
+        JarvisSharedThemeProfile.clear()
+        themeProfile = .init()
         WidgetCenter.shared.reloadAllTimelines()
     }
     private func updateReachability() {
@@ -353,7 +373,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         if reachable != wasReachable {
             logger.info("Reachability changed: reachable=\(self.reachable) activation=\(WCSession.default.activationState.rawValue)")
         }
-        if reachable { connecting = false }
+        if reachable { connecting = false } else { sessionConfirmed = false }
         UserDefaults(suiteName: "group.com.danaakesen.jarvis")?.set(reachable, forKey: "watch.reachable")
         WidgetCenter.shared.reloadAllTimelines()
         if reachable {
@@ -387,6 +407,14 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         Task { @MainActor in self.receiveCredentials(message) }
     }
     private func receivePalette(_ context: [String: Any]) {
+        var profileChanged = false
+        if let data = context["themeProfile"] as? Data,
+           let profile = try? JSONDecoder().decode(JarvisThemeProfile.self, from: data),
+           profile != themeProfile {
+            JarvisSharedThemeProfile.save(profile)
+            themeProfile = profile
+            profileChanged = true
+        }
         if let values = context["surfaceMaterial"] as? [String: Int] {
             let colors = context["appearancePalette"] as? [String: String]
             JarvisMaterialPreferences.shared.apply(JarvisMaterialSettings(values,
@@ -394,11 +422,14 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
                 customHex: colors?["customGlow"] ?? JarvisPalette.defaultPrimaryHex))
         }
         guard let colors = context["appearancePalette"] as? [String: String],
-              let primary = colors["primary"], let secondary = colors["secondary"] else { return }
+              let primary = colors["primary"], let secondary = colors["secondary"] else {
+            if profileChanged { WidgetCenter.shared.reloadAllTimelines() }
+            return
+        }
         let palette = JarvisPalette.shared
-        guard primary != palette.primaryHex || secondary != palette.secondaryHex else { return }
-        palette.set(primaryHex: primary, secondaryHex: secondary)
-        WidgetCenter.shared.reloadAllTimelines()
+        let paletteChanged = primary != palette.primaryHex || secondary != palette.secondaryHex
+        if paletteChanged { palette.set(primaryHex: primary, secondaryHex: secondary) }
+        if paletteChanged || profileChanged { WidgetCenter.shared.reloadAllTimelines() }
     }
 
     @discardableResult

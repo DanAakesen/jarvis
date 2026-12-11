@@ -1,19 +1,31 @@
 export type Project={id:string;name:string;repo:string;default_branch:string;default_agent:string;policy:string};
-export type Job={id:string;projectId:string;title:string;request:string;state:string;agent:string;activity?:string;branch?:string;attemptCount:number;createdAt:string;issueNumber?:number;latestSessionEndReason?:string;checks?:string;checkConclusion?:string;pullRequest?:{number:number;state?:string}};
+export type Job={id:string;projectId:string;title:string;request:string;state:string;agent:string;activity?:string;branch?:string;attemptCount:number;createdAt:string;startedAt?:string|null;finishedAt?:string|null;issueNumber?:number;latestSessionEndReason?:string;checks?:string|null;checkConclusion?:string|null;pullRequest?:{number:number;url?:string;state?:string|null}|null;usageSummary?:{inputTokens:number|null;outputTokens:number|null;costDkk:number|null}|null};
 export type JobDetail=Job&{events:{id:string;type:string;at:string;summary?:string;source:string}[];usage:{id?:string;at:string;source:string;metric:string;quantity:number;costDkk?:number;estimated:boolean}[]};
 export type BoardCard={issue:{number:number;title:string;labels:string[];state:string;updatedAt:string;blockedBy:number[];worker?:string};pr?:{number:number;draft:boolean;checks:string}|null;task?:{id:string;agent:string;state:string;activity?:string}|null};
 export type Board={project:{id:string;repo:string};fetchedAt:string;stale:boolean;columns:{id:string;cards:BoardCard[]}[]};
 export type Releases={project:{id:string};releases:{id:string;version:string;sha:string;status:string;createdAt:string}[];pullRequests:{id:string;number:number;branch:string;headSha:string;state:string;checks:string;taskId?:string}[];workflowRuns:{id:string;workflow:string;headSha:string;startedAt?:string;completedAt?:string;status:string;conclusion?:string;releaseId?:string;pullRequestNumber?:number;taskId?:string}[];deployments:{id:string;releaseId:string;environment:string;status:string;at:string}[];graph?:{truncated:boolean;commits:{sha:string;message:string;author:string;committedAt:string;parents?:string[]}[]}};
 export const columns:Record<string,string>={backlog:"Backlog",needs_dan:"Needs you",in_progress:"In progress",in_review:"In review",ready:"Ready",done:"Done"};
 export const states=["Ready","Running","PauseRequested","Paused","NeedsAttention","Done","Cancelled"];
+export const validProjects=(p:Project[])=>Array.isArray(p)&&p.every(row=>row.id&&row.name&&row.repo);
+export const validTasks=(p:{tasks:Job[]})=>Array.isArray(p?.tasks)&&p.tasks.every(row=>row.id&&row.title);
+export const validReleases=(p:Releases)=>!!p?.project&&[p.releases,p.workflowRuns,p.pullRequests,p.deployments].every(Array.isArray);
 export const titleCase=(v:string)=>v.replaceAll("_"," ").replace(/([a-z])([A-Z])/g,"$1 $2").replace(/^./,c=>c.toUpperCase());
 const iso=new Date().toISOString();
 const projects:Project[]=[{id:"1",name:"Jarvis",repo:"example/jarvis",default_branch:"main",default_agent:"codex",policy:"deliver_pr"}];
+const ago=(minutes:number)=>new Date(Date.now()-minutes*60000).toISOString();
+// Each sample pull request number matches the delivery preview of the same task.
+const pulls:Record<string,{number:number;state:string;checks:string}>={"31":{number:37,state:"open",checks:"pending"},"32":{number:42,state:"open",checks:"failed"},"33":{number:29,state:"merged",checks:"passed"}};
 const jobs:Job[]=[
   ["31","37","Restore keyboard focus","Running","codex"],
   ["32","42","Polish the calendar transition","NeedsAttention","copilot"],
   ["33","29","Align the compact header","Done","codex"],
-].map(([id,issue,title,state,agent])=>({id,projectId:"1",issueNumber:Number(issue),title,request:title+". Verify the change in the desktop app.",state,agent,attemptCount:1,createdAt:iso}));
+  ["34","51","Remember the side panel width","Running","codex"],
+  ["35","53","Group notifications by project","Ready","copilot"],
+].map(([id,issue,title,state,agent],i)=>({id,projectId:"1",issueNumber:Number(issue),title,request:title+". Verify the change in the desktop app.",state,agent,attemptCount:state==="Ready"?0:1,createdAt:iso,
+  ...(state!=="Ready"&&{startedAt:ago(50-i*9),branch:"factory/"+issue+"-"+title.toLowerCase().split(" ").slice(0,3).join("-")}),
+  ...(state==="Done"&&{finishedAt:ago(12)}),
+  ...(id==="34"&&{activity:"Reading the panel layout"}),
+  ...(pulls[id]&&{pullRequest:{number:pulls[id].number,state:pulls[id].state},checks:pulls[id].checks})}));
 const events=new Map<string,JobDetail["events"]>();
 export const sampleProjects=()=>projects.map(p=>({...p}));
 export const sampleJobs=()=>({tasks:jobs.map(j=>({...j})),limit:50,offset:0});

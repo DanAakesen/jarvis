@@ -151,7 +151,7 @@ public final class JarvisClient: Sendable {
     }
 
     /// Transcribes PCM16 mono audio at 24 kHz without creating a chat or voice turn.
-    public func transcribeWatchAudio(_ audio: Data) async throws -> String {
+    public func transcribeDictationAudio(_ audio: Data) async throws -> String {
         guard !audio.isEmpty, audio.count <= WatchLimits.dictationBytes,
               audio.count.isMultiple(of: 2) else { throw JarvisClientError.invalidRequest }
         let response = try await send(
@@ -399,6 +399,7 @@ public final class JarvisClient: Sendable {
                 throw JarvisClientError.invalidBaseURL
             }
             components.queryItems = queryItems
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let queryURL = components.url else { throw JarvisClientError.invalidBaseURL }
             url = queryURL
         }

@@ -7,7 +7,8 @@ type Response=Draft|{conflict:Draft};
 
 export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
   const local=useRef(""), baseline=useRef<Draft|null>(null), collision=useRef<Draft|null>(null);
-  useExitGuard(() => !!owner && (!!collision.current || local.current !== (baseline.current?.text ?? "")));
+  // The text in the message box is kept on this PC as it is typed and comes back the next time, so closing loses it only when that copy could not be written.
+  useExitGuard(() => !!owner && local.current !== (baseline.current?.text ?? "") && lastSaved.current !== JSON.stringify({text:local.current,base:baseline.current}) && "The message you are writing in Chat");
   const consumed=useRef<number|null>(null);
   const [conflict,setConflict]=useState<Draft|null>(null),[error,setError]=useState("");
   const life=useRef(0),queue=useRef<Promise<unknown>>(Promise.resolve()),timer=useRef(0);

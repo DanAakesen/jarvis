@@ -1,13 +1,13 @@
 # Vault mirror runner
 
-P14-27 adds a one-run runner around the pure P14-26 planner. It uses Obsidian
-Headless Sync, GitHub's Git Data API and Azure Key Vault/Blob Storage. In
-production it runs as a Container Apps job every ten minutes and has been
-connected to the live vault since 20 October 2026. Writing back to Obsidian has
-been `on` since 22 October 2026, and the scheduled task on the owner's computer
-was unregistered on 21 October 2026, so this runner is the only vault sync route.
-Whether an upload reached a second device is visible only on that device. The
-timeline, caps and recovery steps are in `docs/decisions.md`.
+This runner performs one reconcile run around the pure planner in `src/engine`.
+It uses Obsidian Headless Sync, GitHub's Git Data API and Azure Key
+Vault/Blob Storage. In production it runs as a Container Apps job every ten
+minutes and has been connected to the live vault since 20 October 2026. Writing
+back to Obsidian has been `on` since 22 October 2026, and the scheduled task on
+the owner's computer was unregistered on 21 October 2026, so this runner is the
+only vault sync route. Whether an upload reached a second device is visible only
+on that device.
 
 ## Run the checks
 
@@ -29,7 +29,9 @@ an existing application or the Azure job.
 
 When production enables the job, Deploy fails closed if the digest cannot be
 built or the mirror configuration is incomplete. Deterministic readiness then
-runs `.github/scripts/vault_mirror_probe.py`: it verifies the ten-minute
+runs `.github/scripts/vault_mirror_probe.py` when that deploy applied
+infrastructure or the previous release was not accepted (a backend-only deploy
+after an accepted release skips it with a notice): it verifies the ten-minute
 schedule, waits for a fresh terminal execution and prints only the runner's
 fixed-count terminal JSON. An ordinary `needs-attention` is a warning, but
 `guard-tripped` is a readiness failure because the all-or-nothing plan applied
@@ -49,8 +51,10 @@ Each run reads `obsidian-auth-token`, `obsidian-vault`,
 `obsidian-vault-password` (optional), `vault-mirror-policy`, and
 `github-app-private-key` from Key Vault using the job's managed identity. The
 GitHub App installation token is restricted to the vault repository and
-`contents:write`. No credentials, Key Vault references or owner policy are part
-of the image or repository.
+`contents:write`. Before it takes the state lease, every run verifies that
+`DanAakesen/vault` is private and that its default branch is `master`; otherwise
+it reports `repo-not-private`. No credentials, Key Vault references or owner
+policy are part of the image or repository.
 
 The state container is `vault-mirror-state`; its `state.zip` blob holds the
 working copy, Headless Sync configuration, common-base content and pending
@@ -199,8 +203,11 @@ attention window.
 The runner applies GitHub actions as one atomic commit and only then applies
 planned Obsidian writes. It records a common base only after the required side
 writes succeed. A failed write never advances or forgets its base. GitHub's
-non-force ref update rejects a moved branch; the runner reads and replans once.
-After a crash, the next run reads fresh snapshots and replans rather than
+non-force ref update rejects a moved branch; the runner reads and replans once,
+and a second rejection ends the run as `push-rejected`. The commit message is
+the fixed text `Update vault mirror`, and the request sets no author or
+committer, so GitHub uses the App installation's identity. After a crash, the
+next run reads fresh snapshots and replans rather than
 resuming a stale plan. Engine tests exhaust 216 synthetic O/G/B states; runner
 tests cover retries and partial completion.
 
@@ -259,19 +266,27 @@ spread a plan into it. Tests use synthetic fixtures only.
 
 ## Obsidian CLI assumptions
 
-The tools lock pins `obsidian-headless` 0.0.14, whose binary is `ob`. Source and
-README findings, including command names, environment authentication, global
-configuration location, and mode settings, are recorded in
-`docs/decisions.md`. The production job has run these interactions against the
-live service since 20 October 2026 (environment authentication, setup, pull-only
-mode) and, since 22 October 2026, the upload with the bidirectional mode switch.
+The tools lock pins `obsidian-headless` 0.0.14, whose binary is `ob`. The wrapper
+invokes it with an argument array and gives the child only `PATH`, `HOME`,
+`XDG_CONFIG_HOME` (below the run's configuration home) and
+`OBSIDIAN_AUTH_TOKEN`. It uses three commands: `sync-setup` (the vault name and
+device name `jarvis-vault-mirror`), `sync-config --mode pull-only|bidirectional`
+(policy excluded folders, synced vault settings cleared) and `sync`, each bound
+to the working copy with `--path`. The CLI keeps one `config.json` per vault
+below `$XDG_CONFIG_HOME/obsidian-headless/sync/<vault id>/`; the runner edits
+only the one whose `vaultPath` is the working copy and fails the run unless
+exactly one matches. The runner requests no machine-readable output from
+`ob sync`, so its exit code decides success. The production job has run these
+interactions against the live service since 20 October 2026 (environment
+authentication, setup, pull-only mode) and, since 22 October 2026, the upload
+with the bidirectional mode switch.
 Delivery of an upload to a second device and the timeout recovery path are not
 separately verified. The wrapper captures bounded output for internal
 classification but never logs it; `ob sync` output may contain local paths.
 The pinned README says a password is needed only for end-to-end encrypted vaults,
 but the inspected CLI source appears to reject `sync-setup --json` without one
 unless the service response supplies it. First setup without the optional
-password secret may fail; verify this discrepancy before live use.
+password secret may fail; this is unverified.
 
 The purity test scans every engine source import using the TypeScript AST,
 allowing only engine-local imports, Zod and the named SHA-256 `createHash`

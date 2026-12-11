@@ -8,16 +8,19 @@ import WatchKit
 struct JarvisWatchApp: App {
     @WKApplicationDelegateAdaptor(WatchAppDelegate.self) private var delegate
     @StateObject private var model = WatchModel()
+
+    init() { WatchFonts.register() }
+
     var body: some Scene {
         WindowGroup {
             WatchRoot().environmentObject(model).environmentObject(model.connection)
-                .tint(WatchStyle.accent)
+                .tint(JarvisPalette.shared.primaryDarkColor)
         }
     }
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, nutrition, logLift
+    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, nutrition, logLift
     #if DEBUG
     case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, project, factoryNewTask, newLift
     #endif
@@ -28,12 +31,14 @@ struct WatchRoot: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [WatchRoute] = []
     @State private var pendingDictation = false
+    @State private var heldLink = JarvisHeldLink<WatchAppLink>()
     init() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("--watch-fixture") else { return }
         var path: [WatchRoute] = []
         if arguments.contains("--watch-screen=chat") { path = [.chat] }
+        if arguments.contains("--watch-screen=start-chat") { path = [.startChat] }
         if arguments.contains("--watch-screen=actions") { path = [.menu] }
         if arguments.contains("--watch-screen=health") { path = [.health] }
         if arguments.contains("--watch-screen=tasks") { path = [.tasks] }
@@ -60,16 +65,22 @@ struct WatchRoot: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            WatchDashboardView(voiceActive: model.voiceID != nil)
-                .navigationTitle("Jarvis")
+            WatchHomeView(voiceActive: model.voiceID != nil)
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
                 case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
+                case .startChat:
+                    WatchStartChatView(
+                        talk: { path = [.chat]; Task { await model.startVoice() } },
+                        dictate: { path = [.chat]; pendingDictation = true },
+                        write: { path = [.chat] }
+                    )
+                    .watchCaptureReady("start-chat")
                 case .menu:
                     menu.watchCaptureReady("actions")
                 case .health:
                     let now = Date()
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         WatchHealthView(entry: .init(date: now, health: connection.snapshot))
                         if let health = connection.snapshot, Calendar.current.isDate(now, inSameDayAs: health.dayStart),
                            !health.stepsAreCurrent(at: now) {
@@ -111,31 +122,31 @@ struct WatchRoot: View {
                 }
             }
         }
+        .environment(\.jarvisThemeProfile, connection.themeProfile)
         .alert("Jarvis", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
         } message: { Text(model.error ?? "") }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "jarvis-watch" else { return }
-            guard let link = WatchAppLink(url: url) else { path = [.menu]; return }
-            switch link {
-            case .dictate: path = [.chat]; pendingDictation = true
-            case .voice: path = [.chat]; Task { await model.startVoice() }
-            case .tasks: path = [.tasks]
-            case .health: path = [.health]
-            case .agenda: path = [.agenda]
-            case .bodyFat: path = [.bodyFat]
-            case .notes: path = [.notes]
-            case .home: path = [.home]
-            case .nutrition: path = [.nutrition]
-            case .dashboard: path = []
-            case .logLift: path = [.logLift]
-            case .chat: path = [.chat]
-            case .menu: path = [.menu]
-            case .endVoice: Task { await model.endVoice() }
-            }
+            // An unknown address opens the Menu, and goes through the same gate as every other link.
+            let link = WatchAppLink(url: url) ?? .menu
             #if DEBUG
             WatchPreview.openedURL(url)
             #endif
+            guard WatchLinkGate.needsGate(link) else { open(link); return }
+            applyHeld(heldLink.receive(link, access: linkAccess, now: Date()))
+            if heldLink.link != nil {
+                Task {
+                    try? await Task.sleep(for: .seconds(JarvisHeldLink<WatchAppLink>.lifetime + 1))
+                    applyHeld(heldLink.expire(now: Date()))
+                }
+            }
+        }
+        .onChange(of: linkAccess) { _, access in applyHeld(heldLink.accessChanged(access, now: Date())) }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background else { return }
+            applyHeld(heldLink.movedToBackground())
+            connection.sessionNeedsRecheck()
         }
         .onAppear { openPendingReplyNotification() }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
@@ -186,6 +197,33 @@ struct WatchRoot: View {
             }
         }
     }
+    /// A widget or complication link waits here until the iPhone has confirmed it is signed in. While that is unknown
+    /// (not yet read, or the read failed) the link is held and dropped after a minute; signed out, it is dropped at
+    /// once. The screen already shows the signed-out state, and nothing starts.
+    private var linkAccess: JarvisLinkAccess {
+        WatchLinkGate.access(isSignedOut: model.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
+    }
+    private func applyHeld(_ outcome: JarvisHeldLinkOutcome<WatchAppLink>) {
+        if case .open(let link) = outcome { open(link) }
+    }
+    private func open(_ link: WatchAppLink) {
+        switch link {
+        case .dictate: path = [.chat]; pendingDictation = true
+        case .voice: path = [.chat]; Task { await model.startVoice() }
+        case .tasks: path = [.tasks]
+        case .health: path = [.health]
+        case .agenda: path = [.agenda]
+        case .bodyFat: path = [.bodyFat]
+        case .notes: path = [.notes]
+        case .home: path = [.home]
+        case .nutrition: path = [.nutrition]
+        case .dashboard: path = []
+        case .logLift: path = [.logLift]
+        case .chat: path = [.chat]
+        case .menu: path = [.menu]
+        case .endVoice: Task { await model.endVoice() }
+        }
+    }
     private var audioRouteChanges: some Publisher<Notification, Never> {
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .merge(with: NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange))
@@ -211,7 +249,7 @@ struct WatchRoot: View {
 
     private var menu: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 menuGroup("Daily") {
                     menuLink("Agenda", "calendar", .agenda)
                     menuLink("Tasks", "checklist", .tasks)
@@ -248,11 +286,11 @@ struct WatchRoot: View {
         NavigationLink(value: route) {
             VStack(alignment: .leading, spacing: 5) {
                 Image(systemName: symbol)
-                    .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
                 Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(6)
+            .jarvisPadding(.compact)
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .modifier(WatchSurface(radius: 14))
         }.buttonStyle(.plain)

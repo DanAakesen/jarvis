@@ -18,7 +18,8 @@ const bearer = (value: string) => `${['Bear', 'er'].join('')} ${value}`;
 const apps: ReturnType<typeof buildApp>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: BrainTickOutcome }; nextDueAt?: Date } = {}) {
+function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: BrainTickOutcome }; nextDueAt?: Date;
+  lastOutreach?: { at: Date; outcome: 'sent' | 'quiet' | 'held'; reason?: string } } = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
   const piStore = createMemoryPiStore(now);
   const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
@@ -37,11 +38,12 @@ function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: Brain
       wake: () => { woken += 1; },
       pendingLogs: 2,
       lastTick: options.lastTick ?? null,
+      ...(options.lastOutreach ? { lastOutreach: async () => options.lastOutreach! } : {}),
       nextDueAt: options.nextDueAt ?? null,
       async status() {
         return {
           used: 0, allowed: 12, remaining: 12, lastAt: null, lastActivationType: null,
-          lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
+          nextAllowedAt: null, quiet: false,
           queue: { pending: 0, leased: 0, retrying: 0 },
         };
       },
@@ -62,7 +64,7 @@ function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: Brain
   const call = (method: 'GET' | 'PUT', token: string, payload?: unknown) => app.inject({
     method, url: '/pi/brain', headers: { authorization: bearer(token), 'content-type': 'application/json' }, ...(payload === undefined ? {} : { payload: payload as object }),
   });
-  return { call, piStore, proactive, woken: () => woken };
+  return { call, control, piStore, proactive, woken: () => woken };
 }
 
 describe('the brain test switch', () => {
@@ -88,7 +90,25 @@ describe('the brain test switch', () => {
       enabled: false, lastTick: { at: '2026-11-16T09:59:30.000Z', outcome: 'off' }, nextDueAt: '2026-11-16T10:05:00.000Z',
     });
     const unwired = setup({ wired: false });
-    expect((await unwired.call('GET', ownerToken)).json()).toMatchObject({ available: false, lastTick: null, nextDueAt: null });
+    await unwired.proactive.settings.patch({ backgroundTurnsPerDay: 30 });
+    expect((await unwired.call('GET', ownerToken)).json()).toMatchObject({
+      available: false, lastTick: null, nextDueAt: null, today: { allowedTurns: 30 }, slots: { allowed: 30 },
+    });
+  });
+
+  it('shows only a safe outreach outcome at least as recent as the last Background PI turn', async () => {
+    const now = new Date('2026-11-16T10:00:00Z');
+    const current = setup({ lastOutreach: { at: now, outcome: 'held', reason: 'The source evidence could not be verified.' } });
+    await current.piStore.recordTurn({ kind: 'brain', messageId: null, model: 'm', inputTokens: 1, outputTokens: 1,
+      costDkk: 0.01, firstTextMs: 1, totalMs: 2, outcome: 'ok' }, new AbortController().signal);
+    expect(await current.control.read(new AbortController().signal)).toMatchObject({
+      lastOutreach: { at: now.toISOString(), outcome: 'held', reason: 'The source evidence could not be verified.' },
+    });
+
+    const stale = setup({ lastOutreach: { at: new Date(now.getTime() - 1), outcome: 'held', reason: 'The source evidence could not be verified.' } });
+    await stale.piStore.recordTurn({ kind: 'brain', messageId: null, model: 'm', inputTokens: 1, outputTokens: 1,
+      costDkk: 0.01, firstTextMs: 1, totalMs: 2, outcome: 'ok' }, new AbortController().signal);
+    expect(await stale.control.read(new AbortController().signal)).toMatchObject({ lastOutreach: null });
   });
 
   it('saves the switch, wakes the brain when it goes on, and is the owner\'s alone', async () => {

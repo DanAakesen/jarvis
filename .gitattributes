@@ -1,2 +1,6 @@
 * text=auto eol=lf
 *.png binary
+
+# Additions from both sides are kept; see Documentation rules in .github/copilot-instructions.md
+docs/decisions.md merge=union
+PLAN.md merge=union

@@ -32,7 +32,7 @@ describe('the brain\'s chat message', () => {
       text: '  The deploy failed.  ',
       evidence: { category: 'technical', evidenceSources: ['factory'] },
     }, r, signal);
-    expect(sent).toEqual({ messageId: '2', sessionId: '7' });
+    expect(sent).toEqual({ messageId: '2', sessionId: '7', delivery: 'queued' });
     expect(conversations.messages.at(-1)).toMatchObject({ role: 'jarvis', model: 'pi', text: 'The deploy failed.' });
     expect(pushes).toEqual([{ sessionId: '7', messageId: '2', text: 'The deploy failed.' }]);
     expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toEqual({
@@ -42,6 +42,16 @@ describe('the brain\'s chat message', () => {
     expect(announced).toBe(1);
     expect(r.sent).toHaveLength(1);
     expect(conversations.proactiveReceipts.size).toBe(1);
+  });
+
+  it('stores the bounded contextual title in the same notification evidence envelope', async () => {
+    const { comms, conversations } = setup();
+    const r = run();
+    await comms.send({ text: 'A train delay affects your trip.', notificationTitle: '  Train delay\nCopenhagen  ' }, r, signal);
+    expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'Train delay Copenhagen',
+    });
+    expect(r.sent[0]?.title).toBe('Train delay Copenhagen');
   });
 
   it('opens a chat session when the owner has none yet', async () => {
@@ -132,7 +142,7 @@ describe('the brain\'s chat message', () => {
       comms.send({ text: 'Check the build.', evidence: [], followUpIds: [] }, retry, signal),
       comms.send({ text: 'Check the build.', evidence: [], followUpIds: [] }, retry, signal),
     ]);
-    expect(second).toEqual(first);
+    expect(second).toEqual({ ...first, delivery: 'existing' });
     expect(conversations.messages.filter(({ role }) => role === 'jarvis')).toHaveLength(1);
     expect(conversations.proactiveReceipts.size).toBe(1);
     expect(pushes).toHaveLength(1);

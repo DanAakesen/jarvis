@@ -1,305 +1,341 @@
 import JarvisCore
 import SwiftUI
 
+/// Calendar: Agenda, Week and Month over the owner's Google calendars, with create, edit, move and delete in place.
+/// The title, view switch, Today, calendars and search sit in the page chrome; the plus floats above the bar.
 struct JarvisCalendarPage: View {
-    enum Period: String, CaseIterable { case day = "Day", week = "Week", month = "Month" }
-
-    let source: JarvisBackendCalendarSource?
     let language: JarvisAppLanguage
-    let onChanged: () async -> Void
-    private let calendar = JarvisHealthSyncWindow.calendar
-    @State private var date = Date()
-#if targetEnvironment(simulator)
-    @State private var period: Period = ProcessInfo.processInfo.arguments.contains("--screenshot-calendar-week") ? .week : .day
-#else
-    @State private var period = Period.day
+
+    @State private var model: JarvisCalendarModel
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage, onChanged: @escaping () async -> Void) {
+        self.language = language
+        let created = JarvisCalendarModel(
+            source: source, language: language, calendar: JarvisHealthSyncWindow.calendar, onChanged: onChanged
+        )
+#if DEBUG && targetEnvironment(simulator)
+        created.applyLaunchMode(ProcessInfo.processInfo.arguments)
 #endif
-    @State private var events: [JarvisTodayCalendarEntry] = []
-    @State private var search = ""
-    @State private var draft: CalendarDraft?
-    @State private var conflict: JarvisTodayCalendarEntry?
-    @State private var pendingDeletion = false
-    @State private var busy = false
-    @State private var loading = false
-    @State private var truncated = false
-    @State private var error: String?
-    @State private var refresh = UUID()
-
-    private var interval: DateInterval {
-        let component: Calendar.Component = period == .week ? .weekOfYear : period == .month ? .month : .day
-        return calendar.dateInterval(of: component, for: date)!
-    }
-    private var days: [Date] {
-        (0..<(period == .week ? 7 : 1)).compactMap { calendar.date(byAdding: .day, value: $0, to: interval.start) }
-    }
-    private var listed: [JarvisTodayCalendarEntry] {
-        events.filter { entry in
-            if !search.isEmpty {
-                return entry.title.localizedCaseInsensitiveContains(search) || entry.location?.localizedCaseInsensitiveContains(search) == true
-            }
-            guard period != .day else { return true }
-            let day = calendar.dateInterval(of: .day, for: date)!
-            return entry.start < day.end && entry.end > day.start
-        }
-    }
-    private func label(_ date: Date, _ format: Date.FormatStyle) -> String {
-        var local = format
-        local.locale = language.locale
-        local.calendar = calendar
-        local.timeZone = calendar.timeZone
-        return date.formatted(local)
+        _model = State(initialValue: created)
     }
 
-    private func clock(_ date: Date) -> String {
-        JarvisTodayGreeting.timeText(date, language: language, calendar: calendar)
-    }
-
-    private var periodTitle: String {
-        switch period {
-        case .day: return label(date, .dateTime.weekday(.abbreviated).day().month(.wide))
-        case .week: return label(interval.start, .dateTime.day().month(.abbreviated)) + " – " +
-                label(days.last!, .dateTime.day().month(.abbreviated))
-        case .month: return label(date, .dateTime.month(.wide).year())
-        }
-    }
+    private var palette: JarvisDesignPalette { design.palette }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            page
-                .onChange(of: draft?.id) { _, id in
-                    conflict = nil
-                    guard let id else { return }
-                    Task { @MainActor in
-                        await Task.yield()
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                }
+        VStack(spacing: 0) {
+            banners
+            content
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .bottom) { toast }
+        .jarvisPageBackground()
+        .jarvisPageHeader { JarvisCalendarHeader(model: model, language: language) }
+        .toolbar(.hidden, for: .navigationBar)
+        .environment(\.calendar, model.calendar)
+        .environment(\.timeZone, model.calendar.timeZone)
+        .task(id: model.loadKey) {
+            await model.load()
+#if DEBUG && targetEnvironment(simulator)
+            await model.applyLaunchActions(ProcessInfo.processInfo.arguments)
+#endif
+        }
+        .task(id: model.searchText) { await model.runSearch() }
+        .task { await keepNowCurrent() }
+        .onDisappear { Task { await model.closeEditor() } }
+        .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
+        .confirmationDialog(
+            unsavedTitle, isPresented: unsavedBinding, titleVisibility: .visible, presenting: model.unsavedPrompt
+        ) { _ in
+            Button("Save") { model.answerUnsaved(.save) }
+            Button("Discard", role: .destructive) { model.answerUnsaved(.discard) }
+            Button("Keep editing", role: .cancel) { model.answerUnsaved(.keepEditing) }
+        } message: { prompt in
+            Text(prompt.isNew
+                 ? "This event has not been created yet."
+                 : "This change to this and later events has not been applied yet.")
+        }
+        .confirmationDialog(
+            "Move a repeating event", isPresented: pendingMoveBinding, titleVisibility: .visible,
+            presenting: model.pendingMove
+        ) { pending in
+            Button("This one") { Task { await model.move(pending.entry, to: pending.start, scope: .occurrence) } }
+            Button("All") { Task { await model.move(pending.entry, to: pending.start, scope: .all) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Move only this one, or every event of the series?")
+        }
+        .accessibilityIdentifier("calendar.page")
+    }
+
+    private var pendingMoveBinding: Binding<Bool> {
+        Binding(get: { model.pendingMove != nil }, set: { if !$0 { model.pendingMove = nil } })
+    }
+
+    private var unsavedTitle: String {
+        model.unsavedPrompt.map { $0.isNew ? "Save this new event?" : "Apply this change?" } ?? "Unsaved changes"
+    }
+
+    /// Dismissing without a choice keeps editing; the hop lets a tapped button answer first.
+    private var unsavedBinding: Binding<Bool> {
+        Binding(
+            get: { model.unsavedPrompt != nil },
+            set: { if !$0 { Task { @MainActor in model.answerUnsaved(.keepEditing) } } }
+        )
+    }
+
+    private func keepNowCurrent() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(60))
+            model.now = Date()
         }
     }
 
-    private var page: some View {
-        JarvisPageScaffold(title: "Calendar", language: language, actions: {}, headline: {}, hero: {
-            VStack(spacing: 12) {
-                HStack {
-                    Text(periodTitle).font(.headline)
-                    Spacer()
-                    arrow("Previous", -1)
-                    arrow("Next", 1)
+    // MARK: Content
+
+    @ViewBuilder private var content: some View {
+        if model.isSearching {
+            JarvisCalendarSearchResults(model: model)
+        } else if model.lastSynced == nil, model.state == .failed || model.state == .offline {
+            ScrollView {
+                JarvisFailureNotice(
+                    title: model.state == .offline ? "You are offline" : "The calendar did not load",
+                    message: model.state == .offline
+                        ? "Connect to the internet and try again."
+                        : "Nothing was changed. Try again in a moment.",
+                    actionTitle: "Try again"
+                ) { model.refresh() }
+                .padding(.horizontal, theme.spacing.large)
+            }
+        } else if model.lastSynced == nil {
+            JarvisLoadingView(title: "Loading calendar", size: .area)
+        } else {
+            Group {
+                switch model.mode {
+                case .agenda: JarvisCalendarAgenda(model: model)
+                case .week: JarvisCalendarWeek(model: model)
+                case .month: JarvisCalendarMonth(model: model)
                 }
-                if period == .month {
-                    DatePicker("Selected day", selection: $date, displayedComponents: .date)
-                        .datePickerStyle(.graphical).tint(JarvisDesignTokens.primaryAccent)
+            }
+            .jarvisStale(model.isStale)
+        }
+    }
+
+    @ViewBuilder private var banners: some View {
+        VStack(spacing: theme.spacing.xSmall) {
+            if model.isStale {
+                let since = model.lastSynced.map { model.format.time($0) } ?? ""
+                if model.state == .offline {
+                    JarvisStatusBanner(
+                        systemImage: "wifi.slash", title: "Offline.",
+                        message: "Showing what was here at \(since). Changes cannot be saved until you are back."
+                    )
                 } else {
-                    JarvisCalendarTimeline(days: days, events: events, calendar: calendar, selectedDay: $date,
-                                           onSelect: { date = max(interval.start, $0.start); draft = CalendarDraft($0) }, onMove: move,
-                                           onCreate: startDraft)
-                }
-            }.padding().jarvisDashboardSurface().environment(\.jarvisCardRole, "calendar")
-        }, sections: {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(search.isEmpty ? label(date, .dateTime.weekday(.wide).day().month(.wide)) : "Search results").font(.headline)
-                if loading { ProgressView() }
-                if let error {
-                    Text(error).font(.footnote)
-                    JarvisLabelledButton(title: "Refresh", systemImage: "arrow.clockwise") { refresh = UUID() }
-                }
-                if truncated { Text("Showing the first 200 appointments. Select a shorter period to see more.").font(.footnote) }
-                if let draft, draft.isNew || !listed.contains(where: { $0.id == draft.id }) {
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
-                        Text(draft.isNew ? "New event" : draft.title).font(.headline)
-                        Divider()
-                        editor(draft)
-                    }
-                    .padding()
-                    .jarvisDashboardSurface()
-                    .environment(\.jarvisCardRole, "agenda")
-                    .id(draft.id)
-                }
-                if listed.isEmpty && !loading && error == nil {
-                    Text(search.isEmpty ? "No appointments" : "No matching appointments").foregroundStyle(.secondary)
-                }
-                ForEach(listed) { event in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            draft = draft?.id == event.id ? nil : CalendarDraft(event)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    if period != .day { Text(event.start, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated)).font(.caption) }
-                                    Text(event.allDay == true ? "All day" : clock(event.start) + " – " + clock(event.end))
-                                        .font(.subheadline).foregroundStyle(JarvisDesignTokens.primaryAccent)
-                                }
-                                Text(event.title).font(.body.weight(.semibold)).multilineTextAlignment(.leading)
-                                Spacer()
-                                Image(systemName: draft?.id == event.id ? "chevron.down" : "chevron.right").font(.caption)
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        if let draft, !draft.isNew, draft.id == event.id { Divider(); editor(draft) }
-                    }.padding().jarvisDashboardSurface().environment(\.jarvisCardRole, "agenda").id(event.id)
+                    JarvisStatusBanner(
+                        systemImage: "exclamationmark.circle", title: "Could not refresh.",
+                        message: "Showing what was here at \(since).", isBad: true,
+                        actionTitle: "Try again"
+                    ) { model.refresh() }
                 }
             }
-        })
-        .jarvisPageFooter {
-            VStack(spacing: 6) {
-                HStack {
-                    JarvisSegmentedBar(title: "Calendar period", identifierPrefix: "calendar.period", items: Period.allCases.map { JarvisTabItem(tag: $0, title: $0.rawValue, identifier: "calendar." + $0.rawValue) }, selection: $period)
-                    JarvisLabelledButton(title: "Today", isEmphasised: true) { date = Date() }
-                }
-                HStack {
-                    JarvisSearchField(placeholder: "Search calendar", text: $search, identifier: "calendar.search", clearTitle: "Clear")
-                    JarvisIconButton(title: "New event", systemImage: "plus", identifier: "calendar.add", tint: JarvisDesignTokens.primaryAccent) {
-                        startDraft(at: calendar.date(bySettingHour: 9, minute: 0, second: 0, of: date) ?? date)
-                    }
-                }
-            }.padding(.horizontal).padding(.vertical, 4)
-        }
-        .disabled(busy)
-        .environment(\.calendar, calendar).environment(\.timeZone, calendar.timeZone)
-        .task(id: CalendarQuery(interval: interval, refresh: refresh)) { await load() }
-        .confirmationDialog("Delete this appointment?", isPresented: $pendingDeletion) {
-            Button("Delete", role: .destructive) { if let draft { Task { await persist(draft, delete: true) } } }
-        }
-    }
-
-    private func startDraft(at start: Date) {
-        search = ""
-        date = start
-        draft = CalendarDraft(start: start)
-    }
-
-    private func arrow(_ label: String, _ direction: Int) -> some View {
-        JarvisIconButton(title: label, systemImage: direction < 0 ? "chevron.left" : "chevron.right",
-                         identifier: "calendar." + label, tint: JarvisDesignTokens.primaryAccent) {
-            let unit: Calendar.Component = period == .month ? .month : .day
-            date = calendar.date(byAdding: unit, value: direction * (period == .week ? 7 : 1), to: date) ?? date
-        }
-    }
-
-    private func editor(_ value: CalendarDraft) -> some View {
-        let binding = Binding(get: { draft ?? value }, set: { draft = $0 })
-        return VStack(alignment: .leading, spacing: value.isNew ? JarvisDesignTokens.contentSpacing : 10) {
-            if let current = conflict, current.id == value.id {
-                Text("Google Calendar has a newer version.").font(.subheadline.bold())
-                Text(current.title + " · " + label(current.start, .dateTime.day().month().year().hour().minute()) + " – " + label(current.end, .dateTime.day().month().year().hour().minute()))
-                    .font(.footnote).foregroundStyle(.secondary)
-                Button("Use calendar version") { draft = CalendarDraft(current); conflict = nil }
-                Button("Keep my changes") {
-                    var updated = CalendarDraft(current)
-                    updated.title = value.title
-                    updated.start = value.start
-                    updated.end = value.end
-                    updated.allDay = value.allDay
-                    draft = updated
-                    conflict = nil
-                }
+            if model.needsConsent, model.calendarsLoaded {
+                JarvisStatusBanner(
+                    systemImage: "calendar", title: "Only your main calendar is connected.",
+                    message: "Other calendars need one more permission."
+                )
             }
-            TextField("Title", text: binding.title).textFieldStyle(.roundedBorder)
-            Toggle("All day", isOn: binding.allDay)
-                .onChange(of: value.allDay) { _, enabled in
-                    if enabled, calendar.isDate(value.start, inSameDayAs: value.end),
-                       let next = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: value.start)) {
-                        draft?.end = next
-                    }
-                }
-            DatePicker("Starts", selection: binding.start, displayedComponents: value.allDay ? [.date] : [.date, .hourAndMinute])
-            DatePicker(value.allDay ? "Ends before" : "Ends", selection: binding.end, displayedComponents: value.allDay ? [.date] : [.date, .hourAndMinute])
-            HStack {
-                if !value.isNew {
-                    JarvisLabelledButton(title: "Delete", systemImage: "trash", isCompact: true) { pendingDeletion = true }
-                }
-                Spacer()
-                JarvisLabelledButton(title: "Cancel", systemImage: "xmark", isCompact: true) { draft = nil }
-                JarvisLabelledButton(title: "Save", systemImage: "checkmark", isDisabled: !value.valid(calendar) || conflict?.id == value.id,
-                                     isEmphasised: true, isCompact: true) { Task { await persist(value) } }
+            if model.calendarsFailed, model.calendarsLoaded {
+                JarvisStatusBanner(
+                    systemImage: "exclamationmark.circle", title: "Calendars did not load.",
+                    message: "Showing your main calendar.", isBad: true, actionTitle: "Try again"
+                ) { model.retryCalendars() }
+            }
+            if !model.failedCalendarIds.isEmpty {
+                let names = model.failedCalendarIds
+                    .map { id in model.calendars.first { $0.id == id }?.name ?? "a calendar" }
+                    .joined(separator: ", ")
+                JarvisStatusBanner(
+                    systemImage: "exclamationmark.circle", title: "Did not load:", message: names, isBad: true,
+                    actionTitle: "Try again"
+                ) { model.refresh() }
             }
         }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.bottom, model.isStale || model.needsConsent || model.calendarsFailed || !model.failedCalendarIds.isEmpty
+                 ? theme.spacing.small : 0)
     }
 
-    private func move(_ event: JarvisTodayCalendarEntry, to start: Date) {
-        var edit = CalendarDraft(event)
-        edit.start = start
-        edit.end = start.addingTimeInterval(event.end.timeIntervalSince(event.start))
-        Task { await persist(edit) }
-    }
-
-    @MainActor private func load() async {
-        let range = interval
-        loading = true; error = nil
-        do {
-            guard let source else { throw JarvisTodayDataError.unavailable }
-            let page = try await source.page(from: range.start, to: range.end)
-            try Task.checkCancellation()
-            events = page.entries; truncated = page.truncated
-            if let draft, let saved = events.first(where: { $0.id == draft.id }), saved.etag != draft.version {
-                if draft.matches(saved, calendar: calendar) {
-                    self.draft = nil
-                    conflict = nil
-                    await onChanged()
-                } else {
-                    conflict = saved
-                }
-            }
-        } catch {
-            if Task.isCancelled { return }
-            events = []; truncated = false
-            self.error = "Calendar could not load these appointments."
+    @ViewBuilder private var toast: some View {
+        if let message = model.toast {
+            JarvisToast(
+                text: message.text, systemImage: message.systemImage, actionTitle: message.actionTitle,
+                action: message.action.map { run in { run(); model.dismissToast() } }
+            )
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.bottom, theme.spacing.small)
+            .transition(.opacity)
         }
-        loading = false
+    }
+}
+
+/// The page header in both slots: the month and passive information at the top; the view switch, Today, calendars
+/// and search in the floating bar at the bottom, with the plus floating above it.
+private struct JarvisCalendarHeader: View {
+    let model: JarvisCalendarModel
+    let language: JarvisAppLanguage
+
+    @Environment(\.jarvisHeaderSlot) private var slot
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        switch slot {
+        case .bottom: bottom
+        case .top, .inline: top
+        }
     }
 
-    @MainActor private func persist(_ change: CalendarDraft, delete: Bool = false) async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            guard let source else { throw JarvisTodayDataError.unavailable }
-            if !change.isNew && change.version == nil { throw JarvisTodayDataError.failed }
-            if delete, let version = change.version {
-                try await source.delete(id: change.id, version: version)
+    private var top: some View {
+        let format = model.format
+        let info = model.mode == .month ? format.year(model.selectedDay) : "Week \(format.weekNumber(model.selectedDay))"
+        return JarvisPageHeader(title: format.monthName(model.selectedDay), language: language)
+            .overlay(alignment: .trailing) {
+                Text(info)
+                    .font(JarvisFont.font(size: 13))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .padding(.trailing, theme.spacing.large)
+                    .accessibilityIdentifier("calendar.info")
+            }
+    }
+
+    private var bottom: some View {
+        VStack(alignment: .trailing, spacing: theme.spacing.small) {
+            if !model.isSearching, model.editor == nil {
+                JarvisIconButton(
+                    title: "New event", systemImage: "plus", identifier: "calendar.add", isPrimary: true
+                ) { model.create(on: model.selectedDay) }
+                .padding(.trailing, theme.spacing.large)
+            }
+            if model.isSearching {
+                JarvisSearchBar(
+                    text: Bindable(model).searchText, placeholder: "Search events", onClose: { model.endSearch() }
+                )
+                .padding(.horizontal, theme.spacing.xSmall)
             } else {
-                try await source.save(id: change.id, title: change.title, start: change.start, end: change.end,
-                                      allDay: change.allDay, calendar: calendar, version: change.version)
+                JarvisFloatingBar(isHug: true, showsSearch: false) {
+                    JarvisFloatingBarTabs(
+                        title: "Calendar view",
+                        items: JarvisCalendarMode.allCases.map {
+                            JarvisTabItem(tag: $0, title: $0.title, identifier: "calendar.mode.\($0.rawValue)")
+                        },
+                        selection: Bindable(model).mode
+                    )
+                    JarvisFloatingBarSeparator()
+                    JarvisFloatingBarButton(title: "Today", systemImage: nil, identifier: "calendar.today") {
+                        model.goToToday()
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    JarvisFloatingBarButton(
+                        title: "Calendars", systemImage: "square.3.layers.3d", identifier: "calendar.layers"
+                    ) { model.isCalendarsPresented = true }
+                    JarvisFloatingBarButton(
+                        title: "Search", systemImage: "magnifyingglass", identifier: "calendar.search"
+                    ) { model.beginSearch() }
+                }
             }
-            draft = nil; refresh = UUID()
-            await onChanged()
-        } catch {
-            draft = change
-            self.error = "The change could not be confirmed. Refresh to compare with Google Calendar."
         }
+        .padding(.bottom, theme.spacing.small)
     }
 }
 
-private struct CalendarQuery: Equatable {
-    let interval: DateInterval
-    let refresh: UUID
-}
+/// Search: events from 90 days back to a year ahead whose title, place or notes match.
+private struct JarvisCalendarSearchResults: View {
+    let model: JarvisCalendarModel
 
-private struct CalendarDraft {
-    let id: String
-    let version: String?
-    let isNew: Bool
-    var title: String
-    var start, end: Date
-    var allDay: Bool
-    init(_ event: JarvisTodayCalendarEntry) {
-        id = event.id; version = event.etag; isNew = false
-        title = event.title; start = event.start; end = event.end; allDay = event.allDay == true
-    }
-    init(start: Date) {
-        id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        version = nil; isNew = true; title = ""; allDay = false
-        self.start = start
-        end = start.addingTimeInterval(3600)
-    }
-    func matches(_ event: JarvisTodayCalendarEntry, calendar: Calendar) -> Bool {
-        guard title == event.title, allDay == (event.allDay == true) else { return false }
-        if allDay {
-            return calendar.isDate(start, inSameDayAs: event.start) && calendar.isDate(end, inSameDayAs: event.end)
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    private var palette: JarvisDesignPalette { design.palette }
+    private var format: JarvisCalendarFormat { model.format }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: theme.spacing.small) {
+                if model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    JarvisEmptyState(
+                        title: "Search your calendar",
+                        message: "Titles, places and notes, from 90 days back to a year ahead."
+                    )
+                } else {
+                    switch model.searchState {
+                    case .idle, .loading:
+                        JarvisLoadingView(title: "Searching", size: .inline)
+                    case .failed, .offline:
+                        JarvisFailureNotice(
+                            title: model.searchState == .offline ? "You are offline" : "The search did not run",
+                            message: "Try again in a moment.", actionTitle: "Try again"
+                        ) { Task { await model.runSearch() } }
+                    case .loaded:
+                        if model.searchResults.isEmpty {
+                            JarvisEmptyState(
+                                title: "No matching events",
+                                message: "Nothing in the connected calendars matches this."
+                            )
+                        } else {
+                            JarvisGroupHeading(title: "Results", count: model.searchResults.count)
+                            JarvisPanel(isFlush: true) {
+                                VStack(spacing: 0) {
+                                    ForEach(Array(model.searchResults.enumerated()), id: \.element.id) { index, entry in
+                                        row(entry, isLast: index == model.searchResults.count - 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.bottom, theme.spacing.xxLarge)
         }
-        return abs(start.timeIntervalSince(event.start)) < 1 && abs(end.timeIntervalSince(event.end)) < 1
+        .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .accessibilityIdentifier("calendar.search.results")
     }
-    func valid(_ calendar: Calendar) -> Bool {
-        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        (allDay ? calendar.startOfDay(for: start) < calendar.startOfDay(for: end) : start < end)
+
+    private func row(_ entry: JarvisTodayCalendarEntry, isLast: Bool) -> some View {
+        let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: entry), palette: palette)
+        let when = entry.isAllDay ? "All day" : format.time(entry.start)
+        return Button {
+            model.selectedDay = format.startOfDay(entry.start)
+            model.open(entry)
+        } label: {
+            HStack(spacing: theme.spacing.small) {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(format.weekdayShort(entry.start) + " " + format.text(entry.start, .dateTime.month(.abbreviated)))
+                        .font(JarvisFont.font(size: 11)).foregroundStyle(palette.inkMuted).lineLimit(1)
+                    Text(format.dayNumber(entry.start))
+                        .font(JarvisFont.font(size: 16, weight: .semibold)).foregroundStyle(palette.ink)
+                }
+                .frame(width: JarvisCalendarMetrics.timeColumn, alignment: .leading)
+                Capsule().fill(colour)
+                    .frame(width: JarvisCalendarMetrics.colourBar, height: JarvisCalendarMetrics.rowBarHeight)
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Text(entry.title)
+                        .font(JarvisFont.font(size: 13, weight: .medium)).foregroundStyle(palette.ink).lineLimit(1)
+                    Text([when, model.name(of: entry), entry.location].compactMap { $0 }.filter { !$0.isEmpty }
+                        .joined(separator: " · "))
+                        .font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, JarvisCalendarMetrics.rowVertical)
+            .padding(.horizontal, theme.spacing.large)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .bottom) { if !isLast { JarvisDivider() } }
+        .accessibilityIdentifier("calendar.search.event.\(entry.id)")
     }
 }

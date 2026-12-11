@@ -52,10 +52,11 @@ export function proactiveSettingsRevision(settings: ProactiveSettings): string {
     monthlyBudgetDkk: settings.monthlyBudgetDkk,
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
     sources: sourceIds.map((id) => [id, settings.sources[id]]),
+    // Only when on, so the revision of an owner who never switched it on does not change.
+    ...(settings.repositoryEvents === true ? { repositoryEvents: true } : {}),
     categories: findingCategories.map((id) => [id, settings.categories[id]]),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
-    guidance: settings.guidance,
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
   };
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');

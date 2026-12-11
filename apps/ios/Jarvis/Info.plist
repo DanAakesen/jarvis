@@ -30,6 +30,7 @@
 	<array>
 		<string>audio</string>
 		<string>fetch</string>
+		<string>location</string>
 	</array>
 	<key>JARVIS_API_BASE_URL</key>
 	<string>$(JARVIS_API_BASE_URL)</string>
@@ -37,6 +38,8 @@
 	<string>Jarvis uses the camera when you scan a meal, add a Chat photo, or share video during a conversation. Images stay on this device until you send them.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Jarvis uses your location for nearby places, travel estimates, local weather and location questions.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>If you turn on background location updates in Proactive, Jarvis uses significant movement updates to refresh your coarse location context. You can turn this off at any time in Proactive.</string>
 	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
 	<dict>
 		<key>MapsSearch</key>
@@ -49,9 +52,7 @@
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>Jarvis does not write to Health. It only reads your Health data to show it in the app.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Jarvis uses the microphone for voice conversations.</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Jarvis uses speech recognition to turn what you say into text when you tap Dictate in Chat.</string>
+	<string>Jarvis uses the microphone for voice conversations and to turn dictation into an editable draft.</string>
 	<key>JARVIS_ENTRA_CLIENT_ID</key>
 	<string>$(JARVIS_ENTRA_CLIENT_ID)</string>
 	<key>JARVIS_ENTRA_AUTHORITY_URL</key>
@@ -105,6 +106,15 @@
 			</array>
 		</dict>
 	</dict>
+	<key>UIAppFonts</key>
+	<array>
+		<string>Geist-Regular.ttf</string>
+		<string>Geist-Medium.ttf</string>
+		<string>Geist-SemiBold.ttf</string>
+		<string>GeistMono-Regular.ttf</string>
+		<string>GeistMono-Medium.ttf</string>
+		<string>GeistMono-SemiBold.ttf</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

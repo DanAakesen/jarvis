@@ -2,6 +2,12 @@ import Charts
 import JarvisCore
 import SwiftUI
 
+private enum JarvisChatBlockMetrics {
+    static let contentInset: CGFloat = 20
+    static let emptyStateHeight: CGFloat = 180
+    static let chatVisualPreviewMaxHeight: CGFloat = 280
+}
+
 private struct JarvisWorkspaceRuntimeKey: EnvironmentKey {
     static let defaultValue: WorkspaceRuntime? = nil
 }
@@ -17,6 +23,9 @@ extension EnvironmentValues {
 /// One generated block inside an assistant message. It scrolls with the thread, has no handle, close button or
 /// dimming, and draws only from the stored block, so it never changes after the reply was written.
 struct JarvisChatBlockView<Lead: View>: View {
+    @Environment(\.jarvisTheme) private var theme
+    private var maximumReadingWidth: CGFloat { 560 }
+
     let block: ChatBlock
     let language: JarvisAppLanguage
     @Binding var showsData: Bool
@@ -37,7 +46,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     }
 
     private var inlineWindow: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if hasLead {
                 HStack(alignment: .top) {
                     lead().frame(maxWidth: .infinity, alignment: .leading)
@@ -58,7 +67,7 @@ struct JarvisChatBlockView<Lead: View>: View {
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             if showsData, let table = dataTable {
                 ChatBlockDataTable(table: table, language: language)
@@ -66,11 +75,11 @@ struct JarvisChatBlockView<Lead: View>: View {
             if let notice {
                 Text(notice)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
-        .frame(maxWidth: 560, alignment: .leading)
+        .frame(maxWidth: maximumReadingWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.block.\(block.id)")
@@ -85,7 +94,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 JarvisSheetCloseButton(title: text(.close), action: toggleWindow)
                     .accessibilityIdentifier("chat.block.close.\(block.id)")
             }
-            .padding(.horizontal, JarvisDesignTokens.contentInset)
+            .padding(.horizontal, JarvisChatBlockMetrics.contentInset)
             if case .view(.htmlApp) = block.content {
                 content(fullScreen: true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -93,7 +102,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 ScrollView {
                     content(fullScreen: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(JarvisDesignTokens.contentInset)
+                        .padding(JarvisChatBlockMetrics.contentInset)
                 }
             }
         }
@@ -126,7 +135,7 @@ struct JarvisChatBlockView<Lead: View>: View {
         default:
             content(fullScreen: false)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxHeight: JarvisDesignTokens.chatVisualPreviewMaxHeight, alignment: .top)
+                .frame(maxHeight: JarvisChatBlockMetrics.chatVisualPreviewMaxHeight, alignment: .top)
                 .clipped()
         }
     }
@@ -162,13 +171,13 @@ struct JarvisChatBlockView<Lead: View>: View {
     }
 
     private var unsupported: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(block.summary)
                 .font(.body)
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
             Label(text(.blockUnsupported), systemImage: "exclamationmark.circle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityElement(children: .combine)
     }
@@ -276,7 +285,7 @@ private struct ChatImageArtifact: View {
 
     private var loading: some View {
         JarvisLoadingView(title: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+            .frame(maxWidth: .infinity, minHeight: JarvisChatBlockMetrics.emptyStateHeight)
     }
 
     private var retryButton: some View {
@@ -295,20 +304,20 @@ private struct ChatBlockForecastView: View {
     private var locale: Locale { language.locale }
 
     var body: some View {
-        HStack(alignment: .center, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeHStack(alignment: .center, spacing: .large) {
             Image(systemName: ChatBlockFormatting.symbolName(for: forecast.symbol))
                 .font(.largeTitle)
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 if forecast.hasTemperature {
                     Text(forecast.highLowText(locale: locale))
                         .font(.title.weight(.semibold))
                 } else {
                     Text(text(.blockNotAvailable))
                         .font(.title3)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Text(forecast.conditions)
                     .font(.body)
@@ -318,7 +327,7 @@ private struct ChatBlockForecastView: View {
                         ChatBlockFormatting.value(chance, unit: "%", locale: locale)
                     ))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             Spacer(minLength: 0)
@@ -333,6 +342,7 @@ private struct ChatBlockForecastView: View {
 }
 
 private struct ChatBlockDataTable: View {
+    @Environment(\.jarvisTheme) private var theme
     let table: ChatBlockChart.Table
     let language: JarvisAppLanguage
 
@@ -340,14 +350,14 @@ private struct ChatBlockDataTable: View {
         ScrollView(.horizontal) {
             Grid(
                 alignment: .leading,
-                horizontalSpacing: JarvisDesignTokens.contentSpacing,
-                verticalSpacing: JarvisDesignTokens.compactSpacing
+                horizontalSpacing: theme.spacing.large,
+                verticalSpacing: theme.spacing.xSmall
             ) {
                 GridRow {
                     ForEach(Array(table.header.enumerated()), id: \.offset) { _, title in
                         Text(title)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
@@ -384,8 +394,8 @@ private struct ChatBlockChartView: View {
     private var locale: Locale { language.locale }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 ForEach(Array(chart.panels.enumerated()), id: \.offset) { index, panel in
                     ChatBlockChartPanelView(
                         panel: panel,
@@ -455,7 +465,7 @@ private struct ChatBlockChartPanelView: View {
     private static let legendSymbols = ["circle.fill", "square.fill", "triangle.fill", "diamond.fill"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text("\(panel.title) (\(panel.unit))")
                 .font(.subheadline.weight(.semibold))
             if panel.series.count > 1 || panel.series.first?.name != panel.title {
@@ -466,13 +476,13 @@ private struct ChatBlockChartPanelView: View {
             } else {
                 Label(JarvisChatLocalization.string(.blockNoValues, language: language), systemImage: "chart.xyaxis.line")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
 
     private var legend: some View {
-        HStack(spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             ForEach(Array(panel.series.enumerated()), id: \.offset) { index, series in
                 Label(series.name, systemImage: Self.legendSymbols[index % Self.legendSymbols.count])
                     .font(.caption)
@@ -483,7 +493,7 @@ private struct ChatBlockChartPanelView: View {
     }
 
     private func color(_ seriesIndex: Int) -> Color {
-        let colors = JarvisDesignTokens.chartSeriesColors
+        let colors = JarvisChartStyle.seriesColors
         return colors[(panelIndex + seriesIndex) % colors.count]
     }
 
@@ -538,7 +548,7 @@ private struct ChatBlockChartPanelView: View {
                     series: .value(JarvisChatLocalization.string(.blockSeries, language: language), point.run),
                     stacking: .unstacked
                 )
-                .foregroundStyle(color(point.seriesIndex).opacity(JarvisDesignTokens.chartAreaOpacity))
+                .foregroundStyle(color(point.seriesIndex).opacity(JarvisChartStyle.areaOpacity))
             }
             LineMark(
                 x: .value(chart.xLabel, point.label),
@@ -565,7 +575,7 @@ private struct ChatBlockChartPanelView: View {
             }
             if let selectedLabel, labels.contains(selectedLabel) {
                 RuleMark(x: .value(chart.xLabel, selectedLabel))
-                    .foregroundStyle(Color.secondary.opacity(0.5))
+                    .foregroundStyle(JarvisTextTone.mutedSecondary)
             }
         }
         .chartXScale(domain: allLabels)

@@ -9,8 +9,8 @@ import {
   PI_SITUATION_SCHEMA_VERSION,
   canonicalizePiSituationState,
   freshnessFor,
-  parsePiSituationState,
   piSituationHash,
+  projectSourceObservations,
   sanitizeLegacyPiSituationState,
   sourceRefsFor,
   staleReasonsFor,
@@ -308,7 +308,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
         const policy = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, input.owner)
           .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
-              sources_json, categories_json, suggestion_scope, news_feeds_json, guidance, brain_instructions
+              sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id=@owner;`);
         const settings = policy.recordset[0]
@@ -685,22 +685,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
               COALESCE(@observedAt, @verifiedAt), @verifiedAt
             );`);
         }
-        state = parsePiSituationState({
-          ...state,
-          sources: state.sources.map((source) => {
-            const observation = effectiveObservations.get(source.id);
-            if (!observation) return source;
-            return {
-              ...source,
-              state: observation.state === 'ok'
-                ? 'fresh' as const
-                : observation.state === 'unavailable' ? 'missing' as const : 'stale' as const,
-              observedAt: observation.observedAt ?? source.observedAt,
-              verifiedAt: observation.verifiedAt,
-              reason: observation.reason,
-            };
-          }),
-        });
+        state = projectSourceObservations(state, effectiveObservations.values());
         const revision = input.expectedRevision + 1;
         const stateJson = JSON.stringify(state);
         const hash = piSituationHash(state);
@@ -803,7 +788,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
         activeRequest = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
         const policy = await activeRequest.query<ProactiveSettingsRow>(
           `SELECT paused, monthly_budget_dkk, background_turns_per_day,
-              sources_json, categories_json, suggestion_scope, news_feeds_json, guidance, brain_instructions
+              sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner;`,
         );

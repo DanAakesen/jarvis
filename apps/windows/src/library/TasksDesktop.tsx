@@ -1,0 +1,247 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { DateInput } from "../design/DateInput";
+import { Bell, Check, CheckCircle, Clock, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
+import { formatDate, localDate, type Library, type Scope, type Task } from "./useLibrary";
+import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh } from "./DesktopParts";
+import { weekStrip } from "./task-week.mjs";
+import "../design/library.css";
+
+export const groupNames = ["Pinned", "Overdue", "Today", "Upcoming", "No date", "Completed"] as const;
+export function groupOf(task: Task, today: string) {
+  if (task.done) return "Completed";
+  if (!task.due) return "No date";
+  return task.due === today ? "Today" : task.due < today ? "Overdue" : "Upcoming";
+}
+// Completed tasks pile up, so the group starts short and opens on request.
+const doneShown = 5;
+
+export function dueText(task: Task, today: string) {
+  if (!task.due) return "No date";
+  if (task.due === today) return task.time || "Today";
+  const day = task.due === localDate(-1) ? "Yesterday" : task.due === localDate(1) ? "Tomorrow" : formatDate(task.due);
+  return task.time ? day + " · " + task.time : day;
+}
+const dayLabel = (date: string) => new Date(date + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
+
+function TaskDetail({ library, task, existing, showSource }: { library: Library; task: Task; existing: boolean; showSource: (id: string) => void }) {
+  const { tasks, notes } = library;
+  const { anchor } = tasks;
+  const title = useRef<HTMLInputElement>(null);
+  const titleBeforeTyping = useRef(task.title);
+  const ids = useId();
+  // A new task starts in its title; an existing one leaves the focus in the list, so the arrow keys keep working there.
+  useLayoutEffect(() => { if (!existing) title.current?.focus({ preventScroll: true }); }, [existing, task.id]);
+  const sourceName = notes.items.find(note => note.id === task.noteId)?.title ?? "Vault";
+  const stale = existing && library.remote && !tasks.items.some(item => item.id === task.id && item.version === anchor?.version);
+  const changed = existing && library.remote && JSON.stringify(task) !== JSON.stringify(anchor);
+  const pinned = library.taskPinned(task);
+  const timed = task.priority === "High" && !!task.due && !!task.time;
+  function submit() {
+    if (!existing) {
+      if (!task.title.trim()) return;
+      if (library.scope !== "All") library.setScope(library.taskScope(task));
+      tasks.create();
+    } else if (changed) library.saveTask();
+  }
+  const close = existing ? tasks.close : tasks.discard;
+  return <form className="jv-panel jv-lib-detail" aria-label={existing ? task.title || "Task" : "New task"} inert={library.saving || undefined}
+    onSubmit={event => { event.preventDefault(); submit(); }}
+    onKeyDown={event => {
+      if (event.nativeEvent.isComposing) return;
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey || event.target === title.current)) { event.preventDefault(); submit(); }
+      else if (existing && event.key === "Escape" && (event.target === title.current || event.target instanceof HTMLTextAreaElement)) {
+        event.preventDefault(); event.stopPropagation();
+        if (changed) library.saveTask(); else { tasks.finishTitle(titleBeforeTyping.current); tasks.close(); }
+      }
+    }}>
+    <header className="jv-panel__head">
+      <h3>{existing ? "Task" : "New task"}</h3>
+      {existing && <span className="jv-sub jv-trunc">from the note {sourceName}</span>}
+      <span className="jv-grow" />
+      {existing && !task.done && <button type="button" className="jv-btn jv-btn--sm" aria-pressed={pinned} aria-label={pinned ? "Unpin task" : "Pin task"} onClick={() => library.pinTask(task)}>
+        <PushPin size={13} weight={pinned ? "fill" : "regular"} aria-hidden="true" />{pinned ? "Unpin" : "Pin"}</button>}
+      {existing && <button type="button" className="jv-btn jv-btn--sm" aria-label={task.done ? "Reopen task" : "Complete task"}
+        onClick={() => library.remote ? library.toggleTask(task.id) : tasks.change({ ...task, done: !task.done })}>
+        <Check size={13} weight="bold" aria-hidden="true" />{task.done ? "Reopen" : "Complete"}</button>}
+      {existing && <DeleteRecord kind="task" title={task.title} library={library} />}
+      <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Close task" title="Close task" onClick={close}><X size={14} aria-hidden="true" /></button>
+    </header>
+    <div className="jv-panel__body jv-scroll">
+      {stale && <div className="jv-lib-conflict" role="alert"><p>The original task changed or was removed.</p>
+        <button type="button" className="jv-btn jv-btn--sm" onClick={library.copyTask}>Keep as a new task</button></div>}
+      <input ref={title} className="jv-titlein record-name" aria-label="Task title" value={task.title} required maxLength={400} placeholder="What needs doing?"
+        onChange={event => tasks.change({ ...task, title: event.target.value })}
+        onFocus={event => { titleBeforeTyping.current = event.currentTarget.value; }}
+        onBlur={() => tasks.finishTitle(titleBeforeTyping.current)} />
+      <div className="jv-form">
+        {library.remote ? <>
+          <span className="jv-form__label">Scope</span>
+          <Seg label="Scope" value={task.scope ?? "Personal"} options={["Personal", "Work"]} onChange={scope => tasks.change({ ...task, scope })} />
+          {existing && <><span className="jv-form__label">Source note</span>
+            <div className="jv-row"><span className="jv-chip jv-trunc"><FileText aria-hidden="true" />{sourceName}</span>
+              <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => showSource(task.noteId)}>Open source note</button></div></>}
+        </> : <>
+          <label className="jv-form__label" htmlFor={ids + "source"}>Source note</label>
+          <div className="jv-row"><select id={ids + "source"} className="jv-select" value={task.noteId} onChange={event => tasks.change({ ...task, noteId: event.target.value })}>
+            {notes.items.map(note => <option key={note.id} value={note.id}>{note.title}</option>)}</select>
+            {existing && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => showSource(task.noteId)}>Open source note</button>}</div>
+        </>}
+        <span className="jv-form__label">Due date</span>
+        <div className="jv-row">
+          <span className="jv-field jv-lib-date"><DateInput aria-label="Due date" value={task.due}
+            onChange={due => tasks.change({ ...task, due, time: due ? task.time : "" })} /></span>
+          <label className="jv-field jv-lib-time" title={task.due ? undefined : "Choose a due date first"}><Clock size={14} aria-hidden="true" /><input type="time" aria-label="Time" value={task.time} disabled={!task.due}
+            onChange={event => tasks.change({ ...task, time: event.target.value })} /></label>
+        </div>
+        <span className="jv-form__label">Priority</span>
+        <Seg label="Priority" value={task.priority} options={["Normal", "Medium", "High"]} onChange={priority => tasks.change({ ...task, priority })} />
+        {timed && <><span className="jv-form__label">Reminder</span>
+          <Seg label="Reminder" value={task.remindAtDue ? "due" : "early"} options={[["early", "1 hour before"], ["due", "At the due time"]]} onChange={value => tasks.change({ ...task, remindAtDue: value === "due" })} /></>}
+        {!timed && (task.remindAtDue || task.priority === "High") && <small className="jv-form__wide" role="status">{task.remindAtDue
+          ? "Saving without a date, time and high priority removes the due-time reminder."
+          : "Add a date and time for a reminder."}</small>}
+        <label className="jv-form__label jv-form__top" htmlFor={ids + "notes"}>Task notes</label>
+        <textarea id={ids + "notes"} className="jv-area" maxLength={2000} value={task.notes ?? ""} readOnly={anchor?.notes === "[redacted]"}
+          onChange={event => tasks.change({ ...task, notes: event.target.value })} />
+      </div>
+    </div>
+    <footer className="jv-panel__foot">
+      {changed || !existing ? <span className="jv-status jv-status--caution"><PencilSimple aria-hidden="true" />{existing ? "Unsaved changes" : "Not saved yet"}</span>
+        : !library.remote && <span>Sample data: edits apply at once</span>}
+      {task.timeZone && <span className="jv-trunc">{task.timeZone}</span>}
+      <span className="jv-grow" />
+      {existing ? <>
+        {tasks.edits.has(task.id) && <button type="button" className="jv-btn jv-btn--sm" onClick={() => { tasks.discard(); library.refresh(); }}>Discard changes</button>}
+        {library.remote && <button type="submit" className="jv-btn jv-btn--sm jv-btn--primary" disabled={!changed || library.saving}>{library.saving ? "Saving…" : "Save changes"}</button>}
+      </> : <>
+        <button type="button" className="jv-btn jv-btn--sm" onClick={tasks.discard}>Cancel</button>
+        <button type="submit" className="jv-btn jv-btn--sm jv-btn--primary" disabled={library.saving || !task.title.trim()}>Save</button>
+      </>}
+    </footer>
+  </form>;
+}
+
+export function TasksDesktop({ library, showSource }: { library: Library; showSource: (id: string) => void }) {
+  const { tasks, notes, scope, setScope, taskScope, toggleTask } = library;
+  const { anchor, draft, query } = tasks;
+  const today = localDate();
+  const [day, setDay] = useState("");
+  const [allDone, setAllDone] = useState(false);
+  const [ordering, setOrdering] = useState(false);
+  const [adding, setAdding] = useState("");
+  const order = useChange();
+  const sourceName = (id: string) => notes.items.find(note => note.id === id)?.title ?? "Vault";
+
+  // The add field saves through the same path as the detail pane: the new draft is created first, then saved once it is the open one.
+  const quick = useRef("");
+  useEffect(() => {
+    if (!quick.current || !draft || anchor || draft.title !== quick.current) return;
+    quick.current = "";
+    tasks.create();
+  });
+  function add() {
+    const title = adding.trim().slice(0, 400);
+    if (!title) { library.newTask(); return; }
+    quick.current = title;
+    library.suggestTask(title, /^\d{4}-/.test(day) ? day : null, scope);
+    setAdding("");
+  }
+
+  const needle = query.trim().toLowerCase();
+  const scoped = tasks.rows.filter(task => scope === "All" || taskScope(task) === scope);
+  const tiles = weekStrip(scoped, today);
+  const open = scoped.filter(task => !task.done).length;
+  const filtered = scoped
+    .filter(task => [task.title, sourceName(task.noteId)].some(text => text.toLowerCase().includes(needle)))
+    .filter(task => !day || (day === "overdue" ? !task.done && !!task.due && task.due < today : task.due === day))
+    .sort((a, b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
+  if (library.prefs.taskSort === "priority") {
+    const ranks: Record<string, number> = { High: 0, Medium: 1, Normal: 2 };
+    filtered.sort((a, b) => ranks[a.priority] - ranks[b.priority]);
+  }
+  const pins = library.prefs.pinnedTaskIds;
+  function reorder(visible: string[]) {
+    // Pinned tasks hidden by the scope or the search keep their place; only the shown ones trade places.
+    const shown = new Set(visible);
+    let next = 0;
+    void order.perform(() => library.preference({ op: "orderTasks", ids: pins.map(id => shown.has(id) ? visible[next++] : id) }));
+  }
+  const pending = [...tasks.edits.values()].filter(edit => edit.draft.id !== draft?.id);
+  const chosen = tiles.find(tile => tile.key === day);
+  const chosenName = !chosen ? "" : chosen.key === "overdue" ? "overdue" : "due " + (chosen.today ? "today" : dayLabel(chosen.date));
+
+  function row(task: Task, pinnedIds?: string[]) {
+    const selected = task.id === anchor?.id, late = !task.done && !!task.due && task.due < today;
+    return <div className={"jv-task" + (selected ? " is-selected" : "")} key={task.id} data-done={task.done}>
+      <span className={"jv-prio" + (task.priority === "High" ? " is-high" : task.priority === "Medium" ? " is-medium" : "")} title={task.priority + " priority"} />
+      <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={`${task.done ? "Reopen" : "Complete"} task: ${task.title}`} onClick={() => toggleTask(task.id)}>
+        <Check weight="bold" aria-hidden="true" /></button>
+      <button type="button" className="jv-task__open" data-record-id={task.id} aria-current={selected || undefined} aria-label={`Open task: ${task.title}`} onClick={() => tasks.open(task.id)}>
+        <span className="jv-task__title jv-trunc">{task.title.replace(/\*\*|__|`/g, "")}</span>
+        {task.priority !== "Normal" && <span className="jv-sr">{task.priority} priority</span>}
+        {library.taskPinned(task) && <PushPin className="jv-task__pin" weight="fill" aria-hidden="true" />}
+        <span className="jv-task__src jv-trunc jv-grow"><FileText aria-hidden="true" />{sourceName(task.noteId)}</span>
+        <span className="jv-chip">{taskScope(task)}</span>
+        <span className={"jv-task__meta" + (late ? " is-late" : "")}>{task.priority === "High" && !!task.due && !!task.time && !task.done && <Bell aria-label="Reminder set" />}{late && <span className="jv-sr">Overdue, </span>}{dueText(task, today)}</span>
+      </button>
+      {pinnedIds && <MoveButtons name={task.title} ids={pinnedIds} index={pinnedIds.indexOf(library.taskPinId(task))} disabled={order.busy} onChange={reorder} />}
+    </div>;
+  }
+
+  return <div className="jv jv-page jv-lib-page jv-tasks-page">
+    <header className="jv-pagehead"><h1>Tasks</h1>
+      <VaultFresh library={library} />
+      <span className="jv-sub">{open} open · {tiles[0].count} overdue</span>
+      <span className="jv-grow" />
+      <Seg label="Task scope" value={scope} options={["All", "Work", "Personal"] as Scope[]} onChange={setScope} />
+      <Seg label="Sort tasks" value={library.prefs.taskSort} options={[["due", "Due"], ["priority", "Priority"]]} onChange={value => void order.perform(() => library.preference({ op: "taskSort", value }))} />
+      <label className="jv-field jv-lib-search"><MagnifyingGlass size={14} aria-hidden="true" />
+        <input type="search" placeholder="Search tasks" aria-label="Search tasks" value={query} onChange={event => tasks.setQuery(event.target.value)} /></label>
+    </header>
+    <section className="jv-panel jv-lib-strip" aria-label="Open tasks in the next seven days">
+      <div className="jv-kpis">{tiles.map(tile => <button type="button" key={tile.key} aria-pressed={day === tile.key}
+        className={"jv-kpi jv-wday" + (tile.today ? " is-now" : "") + (tile.key === "overdue" && tile.count ? " is-bad" : "")}
+        title={day === tile.key ? "Show every day" : "Show only these tasks"} onClick={() => setDay(day === tile.key ? "" : tile.key)}>
+        <span className="jv-kpi__label">{tile.key === "overdue" ? "Overdue" : dayLabel(tile.date) + (tile.today ? " · today" : "")}</span>
+        <span className="jv-kpi__value"><span className="num-lg">{tile.count}</span><span className="jv-unit">{tile.count === 1 ? "task" : "tasks"}</span></span>
+        <span className="jv-kpi__foot"><span>{tile.foot || " "}</span></span>
+      </button>)}</div>
+    </section>
+    <div className={"jv-lib-cols" + (draft ? " has-detail" : "")}>
+      <section className="jv-panel jv-lib-list" aria-label="Tasks">
+        <div className="jv-panel__body jv-panel__body--flush jv-scroll">
+          {order.error && <p className="jv-lib-note" role="alert">{order.error}</p>}
+          {!!pending.length && <><div className="jv-ghead"><span>Unsaved changes</span><span className="jv-count">{pending.length}</span></div>
+            {pending.map(edit => <div className="jv-task" key={edit.draft.id}><PencilSimple className="jv-task__pin" aria-hidden="true" />
+              <button type="button" className="jv-task__open" onClick={() => { setScope("All"); tasks.setQuery(""); setDay(""); tasks.open(edit.draft.id); }}>
+                <span className="jv-task__title jv-trunc">{edit.draft.title || "Untitled task"}</span><span className="jv-grow" /><span className="jv-task__meta">{edit.anchor ? "Edited" : "New"}</span></button></div>)}</>}
+          {groupNames.map(name => {
+            const rows = filtered.filter(task => library.taskPinned(task) ? name === "Pinned" : groupOf(task, today) === name);
+            if (!rows.length) return null;
+            const pinnedGroup = name === "Pinned", short = name === "Completed" && !allDone && !needle && rows.length > doneShown;
+            if (pinnedGroup) rows.sort((a, b) => pins.indexOf(library.taskPinId(a)) - pins.indexOf(library.taskPinId(b)));
+            const ids = pinnedGroup && ordering ? rows.map(task => library.taskPinId(task)) : undefined;
+            return <div key={name} role="group" aria-label={name}>
+              <div className="jv-ghead"><span>{name}</span><span className="jv-count">{rows.length}</span><span className="jv-grow" />
+                {pinnedGroup && rows.length > 1 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>{ordering ? "Done" : "Pinned order"}</button>}
+                {name === "Completed" && !needle && rows.length > doneShown && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-expanded={allDone} onClick={() => setAllDone(!allDone)}>{allDone ? "Show fewer" : "Show all " + rows.length}</button>}
+              </div>
+              {(short ? rows.slice(0, doneShown) : rows).map(task => row(task, ids))}
+            </div>;
+          })}
+          {!filtered.length && <ListState library={library} loading="Loading tasks…">
+            <div className="jv-empty"><CheckCircle aria-hidden="true" /><strong>{needle ? "No matching tasks" : chosen ? "No tasks " + chosenName : "No tasks in this view"}</strong>
+              {chosen && <button type="button" className="jv-btn jv-btn--sm" onClick={() => setDay("")}>Show every day</button>}</div>
+          </ListState>}
+        </div>
+        <form className="jv-panel__foot jv-lib-add" onSubmit={event => { event.preventDefault(); add(); }}>
+          <label className="jv-field jv-grow"><Plus size={14} aria-hidden="true" />
+            <input placeholder={"Add a task" + (/^\d{4}-/.test(day) && chosen ? " due " + (chosen.today ? "today" : dayLabel(chosen.date)) : "")} aria-label="New task title" maxLength={400} value={adding} onChange={event => setAdding(event.target.value)} /></label>
+          <button type="submit" className="jv-btn jv-btn--primary" disabled={library.saving}><Plus size={14} weight="bold" aria-hidden="true" />New task</button>
+        </form>
+      </section>
+      {draft ? <TaskDetail key={draft.id} library={library} task={draft} existing={!!anchor} showSource={showSource} />
+        : <section className="jv-panel jv-lib-detail" aria-label="Task detail"><div className="jv-empty"><CheckCircle aria-hidden="true" /><strong>Select a task</strong><span>Its fields open here, beside the list.</span></div></section>}
+    </div>
+  </div>;
+}

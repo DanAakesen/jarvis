@@ -1,0 +1,65 @@
+/* Search of the Jarvis design system: the second brain. The graph fills the page; the field, the results, the preview
+   and the tools float over it. */
+.full-chat-main[data-search=true] { padding: 0; }
+.full-chat-main[data-search=true] .desktop-page-content { height: 100%; }
+.full-chat-main[data-search=true] > .full-heading-actions { position: absolute; top: 16px; right: 20px; z-index: 4; height: 32px; }
+.jv-search-page { position: relative; isolation: isolate; flex: 1; min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4) var(--space-5); overflow: hidden; container-type: inline-size; }
+.jv-search-page > .jv-pagehead { padding-right: 44px; flex-wrap: nowrap; } .jv-search-page > .jv-pagehead .jv-fresh { overflow: hidden; text-overflow: ellipsis; }
+.jv-brain { flex: 1; min-height: 0; position: relative; overflow: hidden; } .jv-brain > canvas { position: absolute; inset: 0; width: 100%; height: 100%; outline: 0; cursor: grab; touch-action: none; }
+.jv-brain > canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.jv-brain__bar { position: absolute; top: 14px; left: 50%; width: min(500px, calc(100% - 28px)); transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 3; }
+.jv-brain__bar .jv-field { background: color-mix(in srgb, var(--surface-raised) 88%, transparent); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); box-shadow: 0 0 0 1px var(--line-strong), 0 8px 28px -12px color-mix(in srgb, var(--accent) 45%, transparent); }
+.jv-field--lg { height: 44px; padding: 0 var(--space-3); gap: var(--space-2); } .jv-field--lg input { font-size: 16px; } .jv-field--lg > svg { flex: none; width: 18px; height: 18px; }
+.jv-field input[type=search]::-webkit-search-cancel-button { display: none; }
+.jv-brain__chips { display: flex; justify-content: center; align-items: center; gap: 6px; } .jv-brain__chips .jv-chip svg { width: 12px; height: 12px; } .jv-brain__chips em { font-style: normal; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.jv-brain__chips .jv-chip, .jv-brain__chips .jv-select { background-color: color-mix(in srgb, var(--surface-raised) 80%, transparent); } .jv-brain__chips .jv-chip[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 22%, var(--surface-raised)); }
+.jv-brain__chips .jv-select { height: 22px; max-width: 170px; }
+.jv-filters__sep { width: 1px; height: 16px; margin: 0 var(--space-2); background: var(--line-strong); }
+.jv-brain__side { position: absolute; top: 14px; bottom: 14px; width: 296px; z-index: 2; background: color-mix(in srgb, var(--surface) 84%, transparent); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); animation: jv-side-in var(--jv-base, .22s) both; }
+.jv-brain__side::after { display: none; }
+.jv-brain__side--l { left: 14px; --from: -18px; } .jv-brain__side--r { right: 14px; --from: 18px; }
+@keyframes jv-side-in { from { opacity: 0; transform: translateX(var(--from)); } }
+.jv-brain__side .jv-panel__head { flex: none; } .jv-brain__side .jv-panel__body { overflow: auto; scrollbar-width: thin; }
+.jv-brain__tools { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: var(--space-4); height: 36px; padding: 0 8px 0 14px; border-radius: var(--jv-r-control); background: color-mix(in srgb, var(--surface-raised) 88%, transparent); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); box-shadow: 0 0 0 1px var(--line); white-space: nowrap; }
+.jv-brain__tools .jv-legend { flex-wrap: nowrap; } .jv-brain__state { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; pointer-events: none; } .jv-brain__state > * { pointer-events: auto; }
+.jv-ghead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: var(--space-2); height: 30px; padding: 0 var(--jv-pad); background: var(--surface-raised); border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; color: var(--ink-muted); }
+.jv-res { display: flex; gap: var(--space-2); width: 100%; padding: 9px var(--jv-pad); border: 0; border-bottom: 1px solid var(--line); background: transparent; min-width: 0; text-align: left; } .jv-res:hover { background: var(--fill-control); }
+.jv-res.is-selected { background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.jv-res > svg { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--ink-faint); } .jv-res > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.jv-res b { font-size: 13px; line-height: 18px; font-weight: 500; overflow-wrap: anywhere; } .jv-res small { font-size: 12px; line-height: 17px; color: var(--ink-faint); overflow-wrap: anywhere; }
+.jv-res.is-done b { color: var(--ink-muted); text-decoration: line-through; }
+.jv-search-page mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit; }
+.jv-brain__side p.jv-sub { margin: 0; padding: var(--space-3) var(--jv-pad); white-space: normal; }
+.jv-doc { font-size: 13px; line-height: 21px; color: var(--ink); overflow-wrap: anywhere; } .jv-doc h1 { margin: 0 0 var(--space-2); font-size: 18px; line-height: 24px; font-weight: 600; letter-spacing: -.015em; }
+.jv-doc h2 { margin: var(--space-3) 0 var(--space-2); font-size: 13px; line-height: 18px; font-weight: 600; color: var(--ink-muted); } .jv-doc p { margin: 0 0 var(--space-3); }
+.jv-doc .jarvis-markdown { font-size: 13px; line-height: 21px; } .jv-doc .jarvis-markdown :is(h1, h2, h3) { font-size: 14px; }
+.jv-doc__task { display: flex; align-items: center; gap: var(--space-2); min-height: 30px; padding: 0 var(--space-2); margin: 0 calc(var(--space-2) * -1); border-radius: var(--jv-r-control); } .jv-doc__task:hover { background: var(--fill-control); } .jv-doc__task > span:nth-child(2) { flex: 1; min-width: 0; }
+.jv-doc__links { display: flex; flex-wrap: wrap; gap: 2px var(--space-3); color: var(--ink-muted); font-size: 12px; }
+/* List: the plain result view, without the graph. */
+.jv-brain.is-list { display: flex; flex-direction: row; gap: var(--space-3); padding: 74px 14px 14px; } .jv-brain.is-list .jv-brain__bar { top: 14px; }
+.jv-brain.is-list .jv-brain__side { position: static; flex: 1; width: auto; min-width: 0; animation: none; } .jv-brain.is-list .jv-brain__side--r { flex: none; width: min(380px, 42%); }
+.jv-brain.is-list .jv-brain__bar { flex-direction: row; align-items: center; width: calc(100% - 28px); } .jv-brain.is-list .jv-brain__bar .jv-field { flex: 1; }
+/* Below this width the tools bar would reach under the side panels, so they end above it. */
+@container (max-width: 1290px) { .jv-brain:not(.is-list) .jv-brain__side { bottom: 62px; } }
+@container (max-width: 1160px) { .jv-brain:not(.is-list) .jv-brain__side { top: 104px; } }
+@container (max-width: 980px) { .jv-brain:not(.is-list) .jv-brain__side { width: 240px; } .jv-brain__tools .jv-legend { display: none; } }
+@container (max-width: 700px) { .jv-brain:not(.is-list) .jv-brain__side--r { display: none; } }
+html[data-motion=reduced] .jv-brain__side { animation: none; }
+@media (prefers-reduced-motion: reduce) { .jv-brain__side { animation: none; } }
+html[data-transparency=solid] :is(.jv-brain__side, .jv-brain__tools, .jv-brain__bar .jv-field) { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
+/* The graph cloud page: the cloud on the left with no frame, the search field fixed under it, folders and results on the right. */
+.jv-graph { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) min(var(--side, 360px), 62%); gap: var(--space-4); }
+.jv-graph__stage { position: relative; min-width: 0; min-height: 0; }
+.jv-graph__canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; color: var(--ink); font-family: var(--font-sans); }
+.jv-graph__bar { position: absolute; left: 50%; bottom: var(--space-3); transform: translateX(-50%); width: min(520px, calc(100% - 32px)); display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
+.jv-graph__bar .jv-field { width: 100%; background: var(--surface-raised); } .jv-graph__bar .jv-brain__chips { justify-content: center; }
+.jv-graph__zoom { position: absolute; right: var(--space-2); top: var(--space-2); gap: 2px; }
+.jv-graph__side { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.jv-graph__folders { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: var(--space-3); border-bottom: 1px solid var(--line); }
+.jv-graph__folders .jv-chip[aria-pressed=false] { opacity: .5; } .jv-graph__folders .jv-chip .jv-key { flex: none; }
+.jv-graph__results { flex: 1; min-height: 80px; overflow: auto; scrollbar-width: thin; } .jv-graph__side:has(.jv-graph__chosen) .jv-graph__results { flex: 0 1 34%; } .jv-graph__results .jv-ghead { display: flex; align-items: center; gap: 6px; }
+.jv-graph__hint { padding: var(--space-4) var(--space-3); }
+.jv-graph__chosen { flex: 1; display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--line); } .jv-graph__chosen .jv-panel__body { overflow: auto; scrollbar-width: thin; }
+@media (max-width: 860px) { .jv-graph { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(260px, 1fr) minmax(200px, 44%); } }
+.jv-graph__grip { position: absolute; z-index: 2; left: 0; top: 0; bottom: 0; width: 8px; cursor: col-resize; touch-action: none; } .jv-graph__grip::after { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 2px; border-radius: 1px; background: transparent; transition: background var(--jv-fast); } .jv-graph__grip:hover::after, .jv-graph__grip:focus-visible::after { background: var(--accent); } .jv-graph__grip:focus-visible { outline: 0; }
+@media (max-width: 860px) { .jv-graph__grip { display: none; } }

@@ -16,6 +16,8 @@ import {
   replyNotificationRetryAt,
   safeReplyNotificationPreview,
   serializeReplyNotificationEvidence,
+  safeProactiveNotificationBody,
+  safeProactiveNotificationTitle,
 } from './reply-notifications.js';
 
 interface FixtureDelivery extends ClaimedReplyNotificationDelivery {
@@ -251,8 +253,20 @@ describe('reply notification contract', () => {
       .toBe('The accounting model is ready for review.');
   });
 
+  it('shows a Markdown link in a reply preview as its label and cuts at a word boundary', () => {
+    const url = 'https://example.test/files/Quarterly%20Plan_(draft)%20v2.md?token=a%2Fb';
+    expect(safeReplyNotificationPreview(`**Done:** see [the _final_ plan](${url}) today`))
+      .toBe('Done: see the final plan today');
+    const preview = safeReplyNotificationPreview(`Read [the plan](${url}) ${'words '.repeat(60)}`);
+    expect([...preview].length).toBeLessThanOrEqual(160);
+    expect(preview.startsWith('Read the plan words words')).toBe(true);
+    expect(preview).toMatch(/ words…$/u);
+  });
+
   it('carries the exact session and message identity', () => {
-    const payload = JSON.parse(replyNotificationPayload(delivery()).toString('utf8'));
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), notificationTitle: 'A proactive subject',
+    }).toString('utf8'));
     expect(payload).toMatchObject({
       kind: 'reply',
       sessionID: '41',
@@ -262,63 +276,92 @@ describe('reply notification contract', () => {
         alert: { title: 'Jarvis', body: 'Design review moved to 10:30' },
       },
     });
+    // Only a message Jarvis started may show a banner in an open app.
+    expect(payload).not.toHaveProperty('proactive');
   });
 
-  it('previews only the first sentence of a brain message and deep-links to the exact message', () => {
-    const first = 'Snow is expected on the motorway and could delay your drive by an hour.';
+  it('keeps a full multiline proactive message in the alert and deep-links to the exact message', () => {
+    const proactiveText = 'Good morning, Dan.\n\nYou have an early meeting. Leave by 08:15.';
     const messageId = '9007199254740993';
     const payload = JSON.parse(replyNotificationPayload({
-      ...delivery(), messageId, proactiveText: `${first}\n${'Take the train instead. '.repeat(36)}`,
+      ...delivery(), messageId, proactiveText, notificationTitle: 'Morning check-in',
     }).toString('utf8'));
     expect(payload).toEqual({
-      kind: 'reply', sessionID: '41', messageID: messageId,
+      kind: 'reply', proactive: true, sessionID: '41', messageID: messageId,
       aps: {
         'thread-id': 'jarvis.reply', category: 'jarvis.reply', sound: 'default',
-        alert: { title: 'Snow is expected on the motorway and could delay your dri...', body: first },
+        alert: { title: 'Morning check-in', body: proactiveText },
       },
     });
   });
 
-  it.each([
-    'Dit fly til London kl. 14.30 er forsinket.',
-    'Du har en tid hos Dr. Hansen i morgen.',
-    'Du kan tage f.eks. Ring 3 i morgen.',
-  ])('keeps the whole first sentence at abbreviation boundaries: %s', (first) => {
-    const proactiveText = `${first} Giv mig besked bagefter.`;
-    const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText }).toString('utf8'));
-    expect(payload.aps.alert).toEqual({ title: first, body: first });
+  it('sends a proactive message as plain text while the stored Chat text keeps its Markdown', () => {
+    const url = 'https://example.test/files/Quarterly%20Plan_(draft)%20v2.md?token=a%2Fb&x=%28y%29';
+    const proactiveText = `## Plan\n\n- Review [the **final** plan](${url}) before 10:00\n- Call _Anna_ about \`room 4\``;
+    const input = { ...delivery(), proactiveText, notificationTitle: 'Review [the plan](https://example.test/x)' };
+    const alert = JSON.parse(replyNotificationPayload(input).toString('utf8')).aps.alert;
+    expect(alert).toEqual({
+      title: 'Review the plan',
+      body: 'Plan\n\nReview the final plan before 10:00\nCall Anna about room 4',
+    });
+    expect(JSON.stringify(alert)).not.toMatch(/https?:|\]\(|\*\*/u);
+    expect(input.proactiveText).toBe(proactiveText);
   });
 
-  it('bounds both fields even when the first sentence of a brain message is itself long', () => {
-    const text = `Driving conditions: ${'heavy snow '.repeat(30).trim()}. The second sentence is not a preview.`;
+  it('cuts a long proactive message at a word boundary within the APNs payload limit', () => {
+    const text = `Read [the plan](https://example.test/plan_(v2)%20x) now. ${'alpha beta gamma '.repeat(400)}`;
+    const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText: text }).toString('utf8'));
+    const body: string = payload.aps.alert.body;
+    expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(4096);
+    expect(body.startsWith('Read the plan now. alpha beta gamma')).toBe(true);
+    expect(body).toMatch(/(?:alpha|beta|gamma)…$/u);
+    expect(body).not.toContain('example.test');
+  });
+
+  it('preserves proactive text up to the APNs payload limit without splitting a grapheme', () => {
+    const text = `${'Morning 🌅 '.repeat(900)}\nFinal line.`;
     const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText: text }).toString('utf8'));
     const { title, body } = payload.aps.alert;
-    expect(Array.from(title)).toHaveLength(60);
-    expect(Array.from(body)).toHaveLength(180);
-    expect(body.startsWith('Driving conditions: heavy snow')).toBe(true);
-    expect(body).not.toContain('second sentence');
+    expect(title).toBe('Proactive update');
+    expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(4096);
+    expect(body.startsWith('Morning 🌅 Morning 🌅 ')).toBe(true);
+    expect(body.endsWith('…')).toBe(true);
+    expect(body).not.toContain('Final line.');
+    expect(Buffer.from(body, 'utf8').toString('utf8')).toBe(body);
   });
 
   it.each([
-    ['title', 57, '\u{1f469}\u200d\u{1f4bb}'],
-    ['body', 177, '\u{1f1e9}\u{1f1f0}'],
-    ['body', 177, 'e\u0301'],
-  ] as const)('only clips between graphemes in the %s (cut point %i, cluster %s)', (field, cut, cluster) => {
-    const prefix = 'x'.repeat(cut - [...cluster].length);
-    const tail = `${cluster}${'x'.repeat(10)}.`;
-    const alert = (proactiveText: string) =>
-      JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText }).toString('utf8')).aps.alert[field];
-    expect(alert(`${prefix}${tail}`)).toBe(`${prefix}${cluster}...`);
-    expect(alert(`${prefix}x${tail}`)).toBe(`${prefix}x...`);
+    [{ morningCheckIn: true }, 'Morning check-in'],
+    [{ proactiveRunId: 'azure-cost:2026-12-06' }, 'Azure costs'],
+    [{ proactiveRunId: 'tibo-reset:1953' }, 'X account update'],
+    [{ proactiveCategory: 'travel' }, 'Travel update'],
+    [{ proactiveCategory: 'clash' }, 'Calendar conflict'],
+  ])('derives a useful title for an older queued message from its type: %j', (context, title) => {
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), proactiveText: 'A multiline update.\nWith more context.', ...context,
+    }).toString('utf8'));
+    expect(payload.aps.alert).toEqual({ title, body: 'A multiline update.\nWith more context.' });
   });
 
-  it('removes a dangling joiner at the end of a preview or before the ellipsis', () => {
-    const emoji = '\u{1f469}';
-    const alert = (proactiveText: string) =>
-      JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText }).toString('utf8')).aps.alert;
-    expect(alert(`Rejseinfo ${emoji}\u200d`)).toEqual({ title: `Rejseinfo ${emoji}`, body: `Rejseinfo ${emoji}` });
-    const prefix = `${'x'.repeat(55)}${emoji}`;
-    expect(alert(`${prefix}\u200d ${'x'.repeat(20)}.`).title).toBe(`${prefix}...`);
+  it('omits empty and credential-like explicit titles and bounds other titles', () => {
+    expect(safeProactiveNotificationTitle('   ')).toBeUndefined();
+    expect(safeProactiveNotificationTitle(`Token: ghp_${'x'.repeat(24)}`)).toBeUndefined();
+    expect([...(safeProactiveNotificationTitle('Calendar update '.repeat(8)) ?? '')].length).toBeLessThanOrEqual(60);
+  });
+
+  it('shows a generic body instead of the message when the details belong in Chat only, and still deep-links to the message', () => {
+    const proactiveText = 'I archived the email "Quarterly numbers" from Maria Jensen.';
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), messageId: '9007199254740993', proactiveText,
+      notificationTitle: 'Jarvis made a change', notificationBody: 'Open Chat for details.',
+    }).toString('utf8'));
+    expect(payload).toMatchObject({
+      sessionID: '41', messageID: '9007199254740993',
+      aps: { alert: { title: 'Jarvis made a change', body: 'Open Chat for details.' } },
+    });
+    expect(JSON.stringify(payload)).not.toContain('Quarterly');
+    expect(safeProactiveNotificationBody(`Token: ghp_${'x'.repeat(24)}`)).toBeUndefined();
+    expect([...(safeProactiveNotificationBody('Calendar update '.repeat(20)) ?? '')].length).toBeLessThanOrEqual(100);
   });
 
   it('uses bounded backoff and stops after the attempt limit', () => {
@@ -560,13 +603,18 @@ describe('reply notification contract', () => {
 
   it('survives a worker restart and sends the stable identity only until accepted', async () => {
     let timestamp = Date.parse('2026-11-20T04:00:00.000Z');
-    const durable = new DurableReplyStoreFixture([delivery()]);
+    const durable = new DurableReplyStoreFixture([delivery({
+      proactiveText: 'Good morning, Dan.\nYour first meeting is at 09:00.',
+      notificationTitle: 'Morning check-in',
+    })]);
     const identities: string[] = [];
+    const payloads: string[] = [];
     let attempts = 0;
     const sender: ApprovalNotificationSender = {
-      send: vi.fn(async (_token, _payload, _expiresAt, _signal, notificationId) => {
+      send: vi.fn(async (_token, payload, _expiresAt, _signal, notificationId) => {
         attempts += 1;
         identities.push(notificationId!);
+        payloads.push(payload.toString('utf8'));
         return attempts === 1
           ? { accepted: false, invalidToken: false, retryable: true, statusCode: 503 }
           : { accepted: true, invalidToken: false, statusCode: 200 };
@@ -588,6 +636,11 @@ describe('reply notification contract', () => {
     expect(durable.deliveries[0]?.state).toBe('accepted');
     expect(await restarted.runOnce()).toBe(0);
     expect(identities).toEqual(['reply-42', 'reply-42']);
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0]).toBe(payloads[1]);
+    expect(JSON.parse(payloads[0]!).aps.alert).toEqual({
+      title: 'Morning check-in', body: 'Good morning, Dan.\nYour first meeting is at 09:00.',
+    });
   });
 
   it('invalidates a rejected token and skips queued deliveries for that registration', async () => {

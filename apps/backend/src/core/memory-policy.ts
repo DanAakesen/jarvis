@@ -1,4 +1,7 @@
+import type { MemorySettings } from '@jarvis/contracts';
 import type { MemoryRecord } from '../database/memory-store.js';
+
+export type PersonalMemoryCaptureSettings = Pick<MemorySettings, 'automaticCapture' | 'captureHealthAndFinance'>;
 
 const credentialTerms = String.raw`(?:password|passphrase|passcode|secret|(?:api|auth|authorization|private)[ -]?key|(?:(?:api|access|auth|authentication|authorization|bearer|refresh|session|client|id|oauth|private|public|personal|service|account|device|csrf|xsrf|jwt)[ -]?token)|credential|seed[ -]?phrase|recovery[ -]?phrase|otp|one[ -]?time[ -]?(?:password|passcode|code)|verification[ -]?(?:code|pin)|security[ -]?(?:code|pin)|authentication[ -]?code|two[ -]?factor[ -]?code|2fa[ -]?code|mfa[ -]?code|cvv2?|cvc2?|card[ -]?(?:security[ -]?code|verification[ -]?(?:value|code))|engangskode|bekraeftelseskode|verifikationskode|sikkerhedskode)`;
 const credentialPattern = new RegExp(String.raw`\b${credentialTerms}\b`, 'iu');
@@ -11,6 +14,16 @@ const secretValuePattern = new RegExp(
   String.raw`-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})\b|(?:password|client[_ -]?secret|${credentialTerms})\s*[:=]\s*["']?[^\s"']{8,}`,
   'iu',
 );
+
+export function normalizeMemoryCategory(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 80) return undefined;
+  return value.trim().normalize('NFC') || undefined;
+}
+
+export function normalizeMemoryKey(value: string): string | undefined {
+  const key = value.trim().toLowerCase().normalize('NFC');
+  return key.length <= 100 && /^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*$/u.test(key) ? key : undefined;
+}
 
 export function normalizeMemoryPolicyText(value: string): string {
   return value.normalize('NFKC')
@@ -31,6 +44,15 @@ export function hasCredentialMarker(value: string): boolean {
 
 export function hasSensitiveMarker(value: string): boolean {
   return sensitivePattern.test(normalizeMemoryPolicyText(value));
+}
+
+// Owner-stated health/finance facts can be opted into. That does not grant automatic capture of private identifiers.
+const privateIdentifierPattern = /\b(?:iban|routing number|(?:account|card|passport|tax|licen[cs]e) (?:id|no|number)s?|passport|national id|government id|driver(?:'s)? licen[cs]e|(?:date of birth|birth date|dob)|personal (?:id|number)|social security|ssn|cpr|personnummer|kontonummer|kortnummer|foedselsdato|fødselsdato)\b/iu;
+
+export function blocksAutomaticMemory(value: string, captureHealthAndFinance: boolean): boolean {
+  return captureHealthAndFinance
+    ? privateIdentifierPattern.test(normalizeMemoryPolicyText(value))
+    : hasSensitiveMarker(value);
 }
 
 export function containsSensitiveOwnerData(value: string): boolean {

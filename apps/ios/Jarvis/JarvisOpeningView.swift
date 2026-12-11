@@ -1,6 +1,14 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisOpeningMetrics {
+    static let openingBarCycle: Double = 1.5
+    static let barWidth: CGFloat = 120
+    static let barHeight: CGFloat = 3
+    /// The fill of a bar that reports no progress: the share of the track the travelling segment covers.
+    static let segmentFraction = 0.36
+}
+
 /// The quick off switch for the cold-start opening screen: Settings > General > Opening screen, or the
 /// `--no-opening` launch argument in debug builds.
 enum JarvisOpening {
@@ -14,51 +22,29 @@ enum JarvisOpening {
     }
 }
 
-/// The cold-start opening screen: the cognitive lattice orb, the name and a slim bar on the living neural
-/// background, with no caption. Neurons fire out from the
-/// orb and return while the app starts (full effects, the working state); it never touches the microphone and never
-/// claims progress it cannot measure.
+/// The cold-start opening screen (ScreenPhoneFirstRun): the logo, the name, a thin bar and one caption on the flat page.
+/// It never touches the microphone and never claims progress it cannot measure.
 struct JarvisOpeningView: View {
     var progress: JarvisOpeningProgress = .indeterminate
-    /// Holds the orb and the bar still while the app is inactive or the screen is covered.
+    /// Holds the bar still while the app is inactive or the screen is covered.
     var isPaused = false
     /// True while the opening fades out on genuine readiness: an unmeasured bar stops rather than imply completion.
     var isFinishing = false
 
     var body: some View {
-        GeometryReader { geometry in
-            let layout = JarvisOpeningLayout(
-                width: geometry.size.width, height: geometry.size.height,
-                safeTop: geometry.safeAreaInsets.top, safeBottom: geometry.safeAreaInsets.bottom
-            )
-            let center = geometry.size.width / 2
-            ZStack {
-                // The orb stays calm, as approved; the network around it works (`.signingIn`), without implying listening.
-                JarvisNeuralBackground(
-                    activity: .signingIn, effects: .full,
-                    orb: .local(center: CGPoint(x: center, y: layout.orbCenterY), radius: layout.orbDiameter / 2),
-                    isPaused: isPaused
-                )
-                RadialGradient(
-                    colors: [JarvisPalette.shared.secondaryDarkColor.opacity(0.1), .clear],
-                    center: .center, startRadius: layout.orbDiameter * 0.45, endRadius: layout.orbDiameter * 0.85
-                )
-                .frame(width: layout.orbDiameter * 1.8, height: layout.orbDiameter * 1.8)
-                .position(x: center, y: layout.orbCenterY)
-                .accessibilityHidden(true)
-                JarvisOrb(activity: .calm, size: layout.orbDiameter, isPaused: isPaused)
-                    .position(x: center, y: layout.orbCenterY)
-                Text("Jarvis")
-                    .font(.system(size: layout.wordmarkFontSize, weight: .medium))
-                    .foregroundStyle(.white)
-                    .position(x: center, y: layout.wordmarkCenterY)
+        JarvisGatePage {
+            JarvisThemeVStack(spacing: .small) {
+                Spacer(minLength: 0)
+                JarvisBrandMark()
+                JarvisGateText("Jarvis", .title)
                 JarvisActivityBar(progress: isFinishing && progress.fraction != nil ? .measured(1) : progress, isPaused: isPaused || isFinishing)
-                    .frame(width: layout.barWidth, height: layout.barHeight)
-                    .position(x: center, y: layout.barCenterY)
+                    .frame(width: JarvisOpeningMetrics.barWidth, height: JarvisOpeningMetrics.barHeight)
+                    .jarvisPadding(.top, .large)
+                Spacer(minLength: 0)
             }
+        } actions: {
+            JarvisGateText(JarvisOpeningCopy.caption, .small)
         }
-        .ignoresSafeArea()
-        .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(JarvisNotesLocalization.string(.openingLabel))
         .accessibilityValue(progress.percent.map {
@@ -69,6 +55,10 @@ struct JarvisOpeningView: View {
     }
 }
 
+enum JarvisOpeningCopy {
+    static let caption = "Checking your sign-in"
+}
+
 /// A slim linear activity bar: an accent fill when the work reports real progress, otherwise a segment
 /// that travels along the same track. With Reduce Motion the segment holds still and breathes in opacity.
 /// It carries no text; the screen that shows it exposes the accessibility label and value.
@@ -77,24 +67,25 @@ struct JarvisActivityBar: View {
     var isPaused = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisDesign) private var design
 
-    private let segmentFraction = 0.36
+    private let segmentFraction = JarvisOpeningMetrics.segmentFraction
 
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
             ZStack(alignment: .leading) {
-                Capsule().fill(JarvisDesignTokens.openingTrack)
+                Capsule().fill(design.palette.fillControl)
                 if let fraction = progress.fraction {
                     Capsule()
-                        .fill(JarvisDesignTokens.openingAccent)
+                        .fill(design.palette.accent)
                         .frame(width: width * fraction)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
+                        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
                 } else if reduceMotion || isPaused {
                     TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: isPaused)) { timeline in
                         let beat = 0.5 + 0.5 * sin(timeline.date.timeIntervalSinceReferenceDate * 2 * .pi / 1.6)
                         Capsule()
-                            .fill(JarvisDesignTokens.openingAccent)
+                            .fill(design.palette.accent)
                             .frame(width: width * segmentFraction)
                             .offset(x: width * (1 - segmentFraction) / 2)
                             .opacity(reduceMotion ? 0.5 + 0.5 * beat : 1)
@@ -102,11 +93,11 @@ struct JarvisActivityBar: View {
                 } else {
                     TimelineView(.animation) { timeline in
                         let cycle = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: JarvisDesignTokens.openingBarCycle) / JarvisDesignTokens.openingBarCycle
+                            .truncatingRemainder(dividingBy: JarvisOpeningMetrics.openingBarCycle) / JarvisOpeningMetrics.openingBarCycle
                         let eased = cycle * cycle * (3 - 2 * cycle)
                         let segment = width * segmentFraction
                         Capsule()
-                            .fill(JarvisDesignTokens.openingAccent)
+                            .fill(design.palette.accent)
                             .frame(width: segment)
                             .offset(x: -segment + (width + segment) * eased)
                     }

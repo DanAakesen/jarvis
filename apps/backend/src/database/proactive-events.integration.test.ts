@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
 import { createDailyWeatherStore } from './pi-daily-weather.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
+import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
@@ -30,6 +31,7 @@ beforeAll(async () => {
     "INSERT dbo.proactive_source_status VALUES (@owner, 'weather', SYSUTCDATETIME())");
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0106_pi_daily_weather.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0080_proactive_events.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0124_google_change_cursors.sql', import.meta.url), 'utf8'));
   await pool.request().batch(`ALTER TABLE dbo.proactive_event_batches ADD
     activation_type varchar(10) NOT NULL DEFAULT 'event',
     satisfied_slot nvarchar(16) NULL;
@@ -41,6 +43,10 @@ beforeAll(async () => {
   await pool.request().batch(`CREATE UNIQUE INDEX UX_proactive_events_owner_active_identity_test
       ON dbo.proactive_events (owner_object_id, identity_key)
       WHERE identity_key IS NOT NULL AND processed_at IS NULL;`);
+  // 0131 adds a spend kind to the ledger from 0055, which this suite does not build. The stub only lets it apply.
+  await pool.request().batch('CREATE TABLE dbo.proactive_spend (id uniqueidentifier NOT NULL PRIMARY KEY);');
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
   const clients = Array.from({ length: 6 }, () => createDailyWeatherStore(pool, owner));
@@ -52,6 +58,26 @@ it('admits one forecast per owner and local day across independent concurrent cl
   await clients[0]!.save('2043-11-27', { ...forecast, facts: [] });
   expect(await clients[1]!.read('2043-11-27')).toEqual({ eventRef: 'calendar-event:trip', result: forecast });
   expect(await clients[2]!.claim('2043-11-28', 'calendar-event:trip')).toBe(true);
+});
+
+it('commits Google checkpoints and item snapshots together across replicas and isolates owners', async () => {
+  const first = createGoogleChangeStore(pool, owner);
+  const replica = createGoogleChangeStore(pool, owner);
+  const other = createGoogleChangeStore(pool, randomUUID());
+  const stream = 'f'.repeat(64);
+  const item = 'møde@example.test';
+  const next = { baseline: false, token: 'sync-1' };
+  const work = new Map([[item, { title: 'Meeting' }]]);
+  const saves = await Promise.all([first, replica].map(client => client.commit(stream, 0, next, work)));
+  expect(saves.filter(Boolean)).toHaveLength(1);
+  expect(await replica.read(stream)).toEqual({ revision: 1, position: next });
+  expect((await replica.items(stream, [item])).get(item)).toEqual({ title: 'Meeting' });
+  expect(await replica.commit(stream, 0, { baseline: true }, new Map(), true)).toBe(false);
+  expect((await first.items(stream, [item])).size).toBe(1);
+  expect((await other.items(stream, [item])).size).toBe(0);
+  expect((await other.read(stream)).revision).toBe(0);
+  expect(await first.commit(stream, 1, { baseline: true }, new Map(), true)).toBe(true);
+  expect((await replica.items(stream, [item])).size).toBe(0);
 });
 
 afterAll(async () => {
@@ -71,6 +97,19 @@ const event = (key: string, extra: Record<string, unknown> = {}) => ({
 
 describe('proactive event queue on SQL Server', () => {
   const queue = createProactiveEventStore(pool, owner);
+
+  it('can read pending context before admission and defers a held turn without spending a retry', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const { id } = await isolated.enqueue(event('deferred-change'), now);
+    expect(await isolated.peekDue(now, 1)).toMatchObject([{ id, attempts: 0 }]);
+    expect(await isolated.claim(now, 1, 60_000)).toMatchObject([{ id, attempts: 1 }]);
+    expect(await isolated.peekDue(now, 1)).toEqual([]);
+    const later = new Date(now.getTime() + 2 * 86_400_000);
+    await isolated.retryLater([id], later, 'deferred');
+    expect(await isolated.peekDue(now, 1)).toEqual([]);
+    expect(await isolated.peekDue(later, 1)).toMatchObject([{ id, attempts: 0 }]);
+    expect(await isolated.claim(later, 1, 60_000)).toMatchObject([{ id, attempts: 1 }]);
+  });
 
   it('stores an event once per dedupe key, also under concurrent producers', async () => {
     const results = await Promise.all(Array.from({ length: 6 }, () => queue.enqueue(event('same'), now)));
@@ -118,30 +157,71 @@ describe('proactive event queue on SQL Server', () => {
     expect(later.find(({ id }) => id === ids[0])).toMatchObject({ attempts: 2 });
   });
 
+  it('claims owner-class events before background ones, each in arrival order, and peeks in the same order', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const at = (ms: number) => new Date(now.getTime() + ms);
+    const queued = (key: string, source: string, kind: string, ms: number, detail: Record<string, unknown> = {}) =>
+      queue.enqueue({ ...event(key, detail), source, kind }, at(ms));
+    await queued('order-read', 'mail', 'message.read', 1);
+    await queued('order-push-1', 'github', 'push', 2);
+    await queued('order-push-2', 'github', 'push', 3);
+    // A failed run that is not a Deploy is background; one flagged as the Deploy workflow is owner class.
+    await queued('order-ci', 'github', 'workflow_run.failure', 4);
+    await queued('order-deploy', 'github', 'workflow_run.failure', 5, { deployment: true });
+    await queued('order-mail', 'mail', 'message.new', 6);
+    await queued('order-note', 'notes', 'vault.priority_changed', 7);
+    const due = at(100);
+    const keys = (events: Array<{ dedupeKey: string }>) => events.map(({ dedupeKey }) => dedupeKey);
+    const ownerClass = ['order-deploy', 'order-mail', 'order-note'];
+    const backgroundClass = ['order-read', 'order-push-1', 'order-push-2', 'order-ci'];
+    expect(keys(await queue.peekDue(due, 10))).toEqual([...ownerClass, ...backgroundClass]);
+    expect(keys(await queue.claim(due, 4, 60_000))).toEqual([...ownerClass, 'order-read']);
+    expect(keys(await queue.claim(due, 10, 60_000))).toEqual(backgroundClass.slice(1));
+    // A refused background-only wake looks for the next owner-class retry, so that one is reported apart from the background events.
+    await pool.request().query('DELETE dbo.proactive_events');
+    await queued('next-push', 'github', 'push', 1000);
+    expect(await queue.nextDueAt('owner')).toBeNull();
+    await queued('next-mail', 'mail', 'message.new', 5000);
+    expect(await queue.nextDueAt()).toEqual(at(1000));
+    expect(await queue.nextDueAt('owner')).toEqual(at(5000));
+    // Events already due are left out, so what waits now cannot hide what is due later.
+    expect(await queue.nextDueAt(undefined, at(1000))).toEqual(at(5000));
+    expect(await queue.nextDueAt(undefined, at(5000))).toBeNull();
+  });
+
   it('settles events with a free-text outcome and counts model batches and escalations', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     const a = await queue.enqueue(event('settle-a'), now);
     const b = await queue.enqueue({ ...event('settle-b'), source: 'mail', kind: 'message.new' }, now);
     const batch = randomUUID();
     await queue.claim(now, 10, 60_000);
-    await queue.startBatch(batch, now, 1, { activationType: 'scheduled', satisfiedSlot: '2026-11-15T07:00' });
-    await queue.startBatch(randomUUID(), new Date(now.getTime() + 1), 1, {
-      activationType: 'event', satisfiedSlot: '2026-11-15T18:00',
-    });
+    await queue.startBatch(batch, now, 1, { activationType: 'scheduled' });
+    await queue.startBatch(randomUUID(), new Date(now.getTime() + 1), 1, { activationType: 'event' });
     await queue.settle([{ id: a.id, outcome: 'outreach x (medium)', batchId: batch }, { id: b.id, outcome: 'rule: stale' }], now);
     expect(await queue.hasWork(new Date(now.getTime() + 3_600_000))).toBe(false);
     const since = new Date(now.getTime() - 60_000);
     // A call that settled nothing still counts.
     expect(await queue.modelBatchesSince(since)).toBe(2);
-    await expect(queue.lastBatch()).resolves.toMatchObject({
-      activationType: 'event', satisfiedSlot: '2026-11-15T18:00',
-    });
+    await expect(queue.lastBatch()).resolves.toMatchObject({ activationType: 'event' });
     expect(await queue.escalatedSince('github', since)).toBe(1);
     expect(await queue.escalatedSince('mail', since)).toBe(0);
     expect(await queue.hasSource('mail')).toBe(true);
     expect(await queue.hasSource('calendar')).toBe(false);
     const { recordset } = await pool.request().query('SELECT outcome FROM dbo.proactive_events WHERE outcome IS NOT NULL ORDER BY outcome');
     expect(recordset.map((row) => row.outcome)).toEqual(['outreach x (medium)', 'rule: stale']);
+  });
+
+  it('reads only bounded background outreach receipts from settled SQL events', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const held = await queue.enqueue(event('outreach-held'), now);
+    await queue.settle([{ id: held.id, outcome: 'background_outreach:held:missing_evidence', batchId: randomUUID() }], now);
+    expect(await queue.lastOutreach()).toEqual({
+      at: now, outcome: 'held', reason: 'The source evidence could not be verified.',
+    });
+    const later = new Date(now.getTime() + 1);
+    const quiet = await queue.enqueue({ ...event('outreach-quiet'), occurredAt: later }, later);
+    await queue.settle([{ id: quiet.id, outcome: 'background_outreach:quiet', batchId: randomUUID() }], later);
+    expect(await queue.lastOutreach()).toEqual({ at: later, outcome: 'quiet' });
   });
 
   it('records baseline events as seen and purges old processed events', async () => {

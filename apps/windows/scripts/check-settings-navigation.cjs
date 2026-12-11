@@ -28,7 +28,7 @@ const check = (async () => {
         const [voice,change]=R.useState(false);
         setVoice=change;
         display=useWorkspaceDisplay('fixture', p, set, voice);
-        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, drafts }, openAppearance: () => { } }) : null);
+        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, settingsBaseline: {}, drafts }, openAppearance: () => { } }) : null);
     }
     D.createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
     for (let i = 0; !event && i < 50; i++)

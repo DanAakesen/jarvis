@@ -13,6 +13,12 @@ export interface CalendarEvent {
   endsAt: Date;
   allDay: boolean;
   attendeeCount: number;
+  /** The series slot of a recurring instance (Google's `originalStartTime`), part of its travel block ids. */
+  originalStart?: string;
+  /** Marked free (Google's default for an all-day entry, a stay included). */
+  free?: true;
+  /** Dan's own answer to an invitation he has not accepted: `needsAction` or `tentative` (declined entries are left out). */
+  response?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -43,9 +49,9 @@ function eventInstant(value: unknown): { date: Date; allDay: boolean } | undefin
   return Number.isFinite(date.getTime()) ? { date, allDay: false } : undefined;
 }
 
-function normalizeEvent(value: unknown): CalendarEvent | undefined {
+function normalizeEvent(value: unknown, includeFree = false): CalendarEvent | undefined {
   const event = record(value);
-  if (!event || event.status === 'cancelled' || event.transparency === 'transparent') return undefined;
+  if (!event || event.status === 'cancelled' || (event.transparency === 'transparent' && !includeFree)) return undefined;
   const attendees = Array.isArray(event.attendees) ? event.attendees : [];
   if (attendees.some((attendee) => {
     const item = record(attendee);
@@ -57,8 +63,14 @@ function normalizeEvent(value: unknown): CalendarEvent | undefined {
   if (!start || !end || start.allDay !== end.allDay || end.date <= start.date) return undefined;
   const title = typeof event.summary === 'string' ? event.summary : '';
   const location = typeof event.location === 'string' ? event.location : '';
+  const original = record(event.originalStartTime);
+  const response = attendees.map(record).find((item) => item?.self === true)?.responseStatus;
+  const originalStart = typeof original?.dateTime === 'string' ? original.dateTime : typeof original?.date === 'string' ? original.date : '';
   return {
     ...(typeof event.id === 'string' && event.id ? { id: event.id } : {}),
+    ...(originalStart ? { originalStart } : {}),
+    ...(event.transparency === 'transparent' ? { free: true as const } : {}),
+    ...(response === 'needsAction' || response === 'tentative' ? { response } : {}),
     title,
     location,
     startsAt: start.date,
@@ -73,7 +85,11 @@ function normalizeEvent(value: unknown): CalendarEvent | undefined {
 
 export async function readCalendarEvents(
   google: GoogleApiClient,
-  { from, to, signal }: { from: Date; to: Date; signal: AbortSignal },
+  { from, to, signal, includeFree = false }: {
+    from: Date; to: Date; signal: AbortSignal;
+    /** Keep events marked free, such as an all-day stay (Google's default for all-day events). */
+    includeFree?: boolean;
+  },
 ): Promise<CalendarEvent[]> {
   if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to) {
     throw new RangeError('Invalid calendar range');
@@ -89,7 +105,7 @@ export async function readCalendarEvents(
     const items = Array.isArray(payload.items) ? payload.items.slice(0, remaining) : [];
     remaining -= items.length;
     for (const item of items) {
-      const event = normalizeEvent(item);
+      const event = normalizeEvent(item, includeFree);
       if (event && event.startsAt < to && event.endsAt > from) events.push(event);
     }
     pageToken = typeof payload.nextPageToken === 'string' && payload.nextPageToken

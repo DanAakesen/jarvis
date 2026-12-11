@@ -47,6 +47,8 @@ export interface ConversationAgentInput {
   readonly channel?: 'voice';
   readonly voiceSurface?: 'carplay';
   readonly windowsVoiceTabShared?: boolean;
+  /** True only when a typed Windows Chat turn has an explicitly shared embedded browser tab; never carries the grant. */
+  readonly windowsTabShared?: boolean;
   readonly windowsSurface?: import('./windows-origin.js').WindowsSurface;
   readonly smoke?: boolean;
   readonly smokeHistory?: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[];

@@ -5,7 +5,7 @@ description: Implement or assess business logic, APIs, persistence, authenticati
 
 # Engineering
 
-Use this as the single detailed software workflow. Follow the mandatory engineering baseline in the project entrypoint. Work directly within the requested scope; no PR, extra agent, recurring audit, or fixed architecture is required. Read the sections that affect the change.
+Use this as the single detailed software workflow. Follow the mandatory engineering baseline in the project entrypoint. Work directly within the requested scope; no extra agent, recurring audit, or fixed architecture is required. Anything that lands on `main` goes through one ready PR with a green CI result on its exact head ([merge and release procedure](../../../docs/agent-context.md#merge-and-release-procedure)). Read the sections that affect the change.
 
 ## Trace and bound the change
 
@@ -69,5 +69,5 @@ Use this as the single detailed software workflow. Follow the mandatory engineer
 - Prefer deterministic evidence: controlled time, randomness, and external responses; avoid arbitrary sleeps and live services in unit tests. Use integration checks where mocks would hide persistence, identity, network, or process risk.
 - Start with narrow relevant checks, broadening for shared code, public contracts, authentication, stored data, packaging, or deployment. Reuse CI evidence only for the exact revision it covers.
 - Never delete/weaken a failing check to make it green. Distinguish baseline issues from regressions. Requested coverage improvements use `swe-test-gap-hunt`; a commit-scoped regression review uses `swe-recent-commit-bug-hunt`, when installed.
-- Inspect the final diff for unrelated changes, leaked secrets, unfinished behavior, and stale docs. Update `docs/architecture.md` for changed system boundaries and `docs/decisions.md` for accepted trade-offs, dates, rationale, and evidence. Mark future options proposed/open.
+- Inspect the final diff for unrelated changes, leaked secrets, unfinished behavior, and stale docs. Update `docs/architecture.md` for changed system boundaries. Put accepted trade-offs, dates, rationale, and evidence in the PR description under "Decision"; the Orchestrator adds them to `docs/decisions.md` after the merge. Mark future options proposed/open.
 - Report changed behavior, exact commands/results that ran, blocked checks, and material uncertainty. Separate local checks, live verification, and human acceptance. Engineering decisions do not grant authorization for external actions.

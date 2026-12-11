@@ -212,7 +212,7 @@ export function createNotesFixtures(context: ConformanceContext): NotesFixtures 
   return {
     vault, memory, proactive, reminders, findingIds, recordedGraphs, today,
     modules: [
-      createMemoryModule({ store: memory, embedder, automaticCapture: async () => true }),
+      createMemoryModule({ store: memory, embedder, captureSettings: async () => ({ automaticCapture: true }) }),
       { ...vaultModule, tools: vaultTools },
       createInboxModule({ store: inboxStore, index: inboxIndex, memoryStore: sourceMessages }),
       proactiveModule,

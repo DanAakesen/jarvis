@@ -123,6 +123,9 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     var hasFlash: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasFlash == true } }
     var hasTorch: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasTorch == true } }
 
+    /// Whether the active camera's light is on right now.
+    var isTorchLit: Bool { (session.inputs.first as? AVCaptureDeviceInput)?.device.torchMode == .on }
+
     /// Continuous light for the live video preview.
     func setTorch(_ on: Bool) {
         queue.sync {
@@ -137,6 +140,73 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
 
     private(set) var position: AVCaptureDevice.Position = .back
     private(set) var lens: VoiceCameraLens = .wide
+
+    /// Called on the main queue when the system pauses the camera (a call, another app) and when it comes back.
+    var onInterruption: (@Sendable (Bool) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return storedInterruptionHandler }
+        set { lock.lock(); storedInterruptionHandler = newValue; lock.unlock() }
+    }
+    private var storedInterruptionHandler: (@Sendable (Bool) -> Void)?
+    private var interruptionObservers: [any NSObjectProtocol] = []
+
+    private static let maximumZoom: CGFloat = 6
+
+    /// Zoom factor of the active device, 1 being its own field of view.
+    var zoomFactor: CGFloat {
+        (session.inputs.first as? AVCaptureDeviceInput)?.device.videoZoomFactor ?? 1
+    }
+
+    func setZoom(_ factor: CGFloat) {
+        queue.async { [session] in
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+            let upper = min(device.maxAvailableVideoZoomFactor, Self.maximumZoom)
+            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), upper)
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = clamped
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    /// Focuses and meters on a point given in the device's own 0...1 space (see `captureDevicePointConverted`).
+    func focus(atDevicePoint point: CGPoint) {
+        queue.async { [session] in
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.autoExpose) {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .autoExpose
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    private func observeInterruptions() {
+        let center = NotificationCenter.default
+        let report: @Sendable (Bool) -> Void = { [weak self] interrupted in
+            self?.onInterruption?(interrupted)
+        }
+        interruptionObservers = [
+            center.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main
+            ) { _ in report(true) },
+            center.addObserver(
+                forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main
+            ) { _ in report(false) },
+        ]
+    }
+
+    private func stopObservingInterruptions() {
+        interruptionObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        interruptionObservers = []
+    }
 
     static var isAuthorized: Bool {
         AVCaptureDevice.authorizationStatus(for: .video) == .authorized
@@ -176,6 +246,8 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             }
         }
         try result.get()
+        stopObservingInterruptions()
+        observeInterruptions()
     }
 
     /// Swaps the active camera without restarting the session and remembers the choice.
@@ -215,7 +287,13 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     }
 
     func stop() {
+        stopObservingInterruptions()
         queue.async { [session, output] in
+            if let device = (session.inputs.first as? AVCaptureDeviceInput)?.device, device.hasTorch,
+               device.torchMode == .on, (try? device.lockForConfiguration()) != nil {
+                device.torchMode = .off
+                device.unlockForConfiguration()
+            }
             output.setSampleBufferDelegate(nil, queue: nil)
             if session.isRunning { session.stopRunning() }
             session.inputs.forEach { session.removeInput($0) }
@@ -287,7 +365,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard CACurrentMediaTime() - lastCapturedAt >= JarvisDesignTokens.voiceCameraFrameInterval,
+        guard CACurrentMediaTime() - lastCapturedAt >= VoiceScreenShareContract.frameInterval,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
@@ -295,8 +373,8 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let scale = min(
             1,
-            JarvisDesignTokens.voiceCameraMaximumFrameWidth / image.extent.width,
-            JarvisDesignTokens.voiceCameraMaximumFrameHeight / image.extent.height
+            VoiceScreenShareContract.maximumFrameWidth / image.extent.width,
+            VoiceScreenShareContract.maximumFrameHeight / image.extent.height
         )
         let scaledImage = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let jpeg = context.jpegRepresentation(
@@ -304,10 +382,10 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             colorSpace: CGColorSpaceCreateDeviceRGB(),
             options: [
                 CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String):
-                    JarvisDesignTokens.voiceCameraJPEGQuality
+                    VoiceScreenShareContract.jpegQuality
             ]
         ),
-              jpeg.count <= JarvisDesignTokens.voiceCameraMaximumFrameBytes else {
+              jpeg.count <= VoiceScreenShareContract.maximumFrameBytes else {
             return
         }
         lock.lock()

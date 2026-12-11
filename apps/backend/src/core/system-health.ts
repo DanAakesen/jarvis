@@ -98,7 +98,7 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
       entry.details?.reason === 'embedding_request_failed' ? 'The latest embedding request failed.' :
       entry.details?.deploymentAvailable === false ? 'Required model deployment is unavailable.' :
       entry.details?.catalogue === 'fallback' ? 'Model catalogue is using fallback configuration.' :
-      id === 'pc_bridge' && entry.details?.connected === false ? 'PC bridge is disconnected.' :
+      id === 'pc_bridge' && entry.details?.connected === false ? 'Jarvis is not open on the PC.' :
       id === 'vault_index' && status === 'degraded' ? 'Vault index is stale or embedding coverage is incomplete.' :
       status === 'unknown' ? 'No verified cached check is available.' :
       entry.details?.reason === 'check_failed' ? 'Component check failed.' :
@@ -140,8 +140,7 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
   }
   add('background_jobs', jobs ? jobs.count ? 'degraded' : 'ok' : 'unknown',
     jobs ? `${jobs.count === 1_000 ? '1000 or more' : jobs.count} failed background jobs in the last hour of retained history.` :
-      'Background job history is unavailable.', new Date(now).toISOString(),
-    jobs?.retryable ? [{ tool: 'retry_job', description: 'List failed jobs, then retry an eligible research job by jobId.' }] : []);
+      'Background job history is unavailable.', new Date(now).toISOString());
 
   const project = projects?.find((item) => item.active && item.repo.toLowerCase() === JARVIS_REPOSITORY.toLowerCase());
   const records = project && app.releaseViewStore

@@ -2,7 +2,10 @@ import { VaultWriteConflictError, type createGitHubVaultClient } from '../vault/
 import { shouldRedact } from '../vault/index.js';
 
 type VaultClient = ReturnType<typeof createGitHubVaultClient>;
-export type PiVault = Pick<VaultClient, 'read' | 'write' | 'tree' | 'move'>;
+export type PiVault = Pick<VaultClient, 'read' | 'write' | 'tree' | 'move'> & {
+  /** SQL-backed operational stores can list one PI area without scanning the full history. */
+  listPaths?: (prefix: string, signal: AbortSignal) => Promise<Array<{ path: string; sha: string }>>;
+};
 
 export class PiAreaError extends Error {
   constructor(readonly code: 'invalid' | 'refused' | 'too_large' | 'unavailable' | 'not_found' | 'conflict', message: string) {
@@ -11,7 +14,7 @@ export class PiAreaError extends Error {
   }
 }
 
-/** Where PI writes in the vault: its own decision log, its watches and its free notes. Nowhere else. */
+/** PI's path-keyed operational notes: its decision log, watches and free notes. */
 export const PI_AREAS = ['Log', 'Watches', 'Notes'] as const;
 export type PiArea = typeof PI_AREAS[number];
 export const PI_AREA_ROOT = 'PI';
@@ -44,12 +47,12 @@ function assertWritable(path: string, content: string): void {
 function unavailable(error: unknown): never {
   if (error instanceof PiAreaError) throw error;
   if (error instanceof Error && error.name === 'AbortError') throw error;
-  throw new PiAreaError('unavailable', 'The vault could not be reached. Nothing is confirmed as written.');
+  throw new PiAreaError('unavailable', 'PI storage is temporarily unavailable. Nothing is confirmed as written.');
 }
 
 /**
- * Free-text notes in PI's own corner of the vault. The guard is exact: path shape, size, and the same secret filter as every
- * other vault write. What a note says is the model's to decide; nothing here parses it.
+ * Free-text PI working notes. The guard is exact: path shape, size, and the same secret filter as every
+ * other PI note write. What a note says is the model's to decide; nothing here parses it.
  */
 export function createPiArea(options: { readonly vault: PiVault }) {
   const { vault } = options;
@@ -89,11 +92,12 @@ export function createPiArea(options: { readonly vault: PiVault }) {
 
   return {
     read,
-    /** All PI notes of one area (and the closed watches), by path, from the vault tree. */
+    /** All PI notes of one area (and the closed watches), by logical path. */
     async list(area: PiArea, signal: AbortSignal, options: { closed?: boolean } = {}): Promise<{ path: string; sha: string }[]> {
       try {
         const prefix = `${PI_AREA_ROOT}/${area}/${options.closed ? 'Closed/' : ''}`;
-        return (await vault.tree(signal))
+        const files = vault.listPaths ? await vault.listPaths(prefix, signal) : await vault.tree(signal);
+        return files
           .filter(({ path }) => path.startsWith(prefix) && isPiPath(path) && (options.closed || path.split('/').length === 3))
           .map(({ path, sha }) => ({ path, sha }));
       } catch (error) { return unavailable(error); }

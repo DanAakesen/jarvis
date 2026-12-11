@@ -55,7 +55,7 @@ export const googleGroup: GroupFactory = (context) => {
         }),
         // The range reaches Monday 30 November: the calendar_move_event case moves the dentist there, whichever case ran first.
         named('by event text', { start: '2026-11-23', end: '2026-12-06', query: 'dentist' }, 'when is my dentist appointment?', (result) => {
-          expect(subjects(result)).toEqual(['Dentist appointment']);
+          expect(subjects(result)).toEqual(['Travel to dentist', 'Dentist appointment']);
         }),
         named('two months, more than one page', { start: '2026-11-01', end: '2026-12-31', maxResults: 100 }, 'what is on my calendar in November and December?', (result) => {
           expect(list(object(result).events).length).toBeGreaterThan(50);
@@ -111,6 +111,18 @@ export const googleGroup: GroupFactory = (context) => {
           completed(result);
           expect(startsAt(fake.findEvents('Tandlæge: kontrol')[0])).toBe(Date.parse('2026-11-30T08:00:00+01:00'));
         }),
+        named('one recurring Monday series', {
+          subject: 'Studio review', startDateTime: '2027-03-22T10:00:00+01:00', endDateTime: '2027-03-22T11:00:00+01:00',
+          recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4'], location: 'Studio 3', description: 'Bring the latest sketches.',
+        }, 'opret en gennemgang i Studio 3 hver mandag klokken 10, fire gange', (result) => {
+          completed(result);
+          const events = fake.findEvents('Studio review');
+          expect(events).toHaveLength(1);
+          expect(events[0]).toMatchObject({
+            start: { timeZone: TIME_ZONE }, end: { timeZone: TIME_ZONE },
+            recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4'], location: 'Studio 3', description: 'Bring the latest sketches.',
+          });
+        }),
         named('an end before the start', {
           subject: 'Backwards meeting', startDateTime: '2026-11-24T11:00:00+01:00', endDateTime: '2026-11-24T10:00:00+01:00',
         }, 'add a meeting tomorrow from 11 to 10', () => expect(fake.findEvents('Backwards meeting')).toEqual([]), 'refused'),
@@ -133,6 +145,22 @@ export const googleGroup: GroupFactory = (context) => {
             { subject: 'Duplicate booking', startDateTime: '2026-11-25T09:00:00+01:00', endDateTime: '2026-11-25T10:00:00+01:00' },
           ],
         }, 'book the duplicate booking twice on Wednesday at 9', () => expect(fake.findEvents('Duplicate booking')).toEqual([]), 'refused'),
+      ],
+      calendar_add_travel_buffer: [
+        named('an 18-minute transfer selected from the current appointment', {
+          fromEventId: eventIds.dentist, summary: 'Travel to dentist', description: '18-minute route from the confirmed email.',
+          startDateTime: '2026-11-24T13:42:00+01:00', endDateTime: '2026-11-24T14:00:00+01:00',
+        }, 'add the confirmed travel time before my dentist appointment', (result) => {
+          completed(result);
+          expect(object(result).start).toBe('2026-11-24T12:42:00.000Z');
+          expect(object(result).end).toBe('2026-11-24T13:00:00.000Z');
+          expect(fake.findEvents('Travel to dentist')).toHaveLength(1);
+          expect(fake.findEvents('Travel to dentist')[0]).toMatchObject({
+            summary: 'Travel to dentist', description: '18-minute route from the confirmed email.',
+            start: { dateTime: '2026-11-24T12:42:00.000Z' }, end: { dateTime: '2026-11-24T13:00:00.000Z' },
+          });
+          expect(fake.findEvents('Travel to dentist')[0]?.attendees).toBeUndefined();
+        }),
       ],
       calendar_update_event: [
         named('title, place, description and guests', {

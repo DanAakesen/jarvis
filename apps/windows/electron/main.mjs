@@ -20,14 +20,19 @@ import {
   Notification,
   protocol,
   dialog,
+  nativeTheme,
 } from "electron";
 import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, resolve } from "node:path";
 import { validWidgetSize } from "../shared/resize.mjs";
+import { newerRelease } from "./update-check.mjs";
+import { createPcHost } from "./pc-host.mjs";
+import { spawn } from "node:child_process";
 import {
   createWindowChrome,
   installTitlebarDoubleClick,
+  setExactBounds,
 } from "./window-chrome.mjs";
 import {
   readDockPreference,
@@ -242,7 +247,11 @@ else {
       const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,WebContentsView,session});
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
-      const ownerService=registerOwnerService({ owns, userData, artifacts, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
+      // The app is the PC host: it acts on the PC for Jarvis, in place of the old PC bridge.
+      const toWindow=(channel,value)=>{ if (win && !win.isDestroyed()) win.webContents.send(channel, value); };
+      const pcHost=createPcHost({userData,appVersion:app.getVersion(),emit:value=>toWindow("owner:pc-state",value),onWake:at=>toWindow("owner:pc-wake",at)});
+      void pcHost.registerChromeHost().catch(()=>{});
+      const ownerService=registerOwnerService({ owns, userData, artifacts, pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
       windowChrome = createWindowChrome(
         win,
         () => screen.getDisplayMatching(win.getBounds()).workArea,
@@ -259,6 +268,7 @@ else {
         stopDrag();
         resizing = false;
         fullApp = value;
+        captionSize = undefined;
         if(!value)browserPanel.hideAll();
         if (!value) windowChrome.restore();
         win.setResizable(value);
@@ -273,6 +283,11 @@ else {
         return value;
       });
       let captionDrag;
+      // The size the window is meant to have while it is moved. It is read once and set again with every move:
+      // moving alone lets Windows round the size up on a scaled display (125%, 150%), so the window grew for as
+      // long as the title bar was held. It is kept between moves too, and read again only after a real resize.
+      let captionSize;
+      win.on("will-resize",()=>{captionSize=undefined;});
       ipcMain.on("app:title-drag",(event,phase)=>{
         if(!owns(event)||!fullApp)return;
         const cursor=screen.getCursorScreenPoint();
@@ -280,14 +295,32 @@ else {
           const bounds=win.getBounds();
           captionDrag={fraction:(cursor.x-bounds.x)/bounds.width,y:cursor.y-bounds.y};
         } else if(phase==="move"&&captionDrag){
+          if(windowChrome.isMaximized())captionSize=undefined;
           windowChrome.restore();
-          win.setPosition(Math.round(cursor.x-win.getBounds().width*captionDrag.fraction),cursor.y-captionDrag.y,false);
+          const {width,height}=captionSize??=win.getBounds();
+          setExactBounds(win,{x:Math.round(cursor.x-width*captionDrag.fraction),y:cursor.y-captionDrag.y,width,height});
         } else captionDrag=undefined;
+      });
+      // A build installed while Jarvis runs is offered in the title bar; taking it restarts Jarvis through the launcher, which starts the newest build.
+      let updateOffered = !!newerRelease(executableDir);
+      setInterval(() => {
+        const next = !!newerRelease(executableDir);
+        if (next !== updateOffered && !win.isDestroyed()) { updateOffered = next; win.webContents.send("app:update", next); }
+      }, 10000).unref();
+      ipcMain.handle("app:update-state", event => owns(event) && updateOffered);
+      ipcMain.handle("app:update-apply", event => {
+        if (!owns(event) || !newerRelease(executableDir) || !existsSync(privateLauncher)) return false;
+        // The launcher starts once Jarvis really quits. If the close question keeps Jarvis open, the restart is dropped and the button comes back.
+        const start = () => spawn(privateLauncher, [], { detached: true, stdio: "ignore" }).unref();
+        app.once("will-quit", start);
+        app.quit();
+        setTimeout(() => { app.off("will-quit", start); if (!win.isDestroyed()) win.webContents.send("app:update", true); }, 4000);
+        return true;
       });
       ipcMain.handle("app:window-action", (event, action) => {
         if (!owns(event) || !fullApp) return false;
         if (action === "minimize") win.minimize();
-        else if (action === "maximize") windowChrome.toggle();
+        else if (action === "maximize") { captionSize = undefined; windowChrome.toggle(); }
         else if (action === "close") win.close();
         return win && !win.isDestroyed() ? windowChrome.isMaximized() : false;
       });
@@ -347,6 +380,14 @@ else {
       });
       ipcMain.on("widget:menu", (event) => {
         if (owns(event)) contextMenu();
+      });
+      // The widget's own menu docks to a chosen edge, as the orb's context menu does.
+      ipcMain.on("widget:dock", (event, edge) => {
+        if (!owns(event) || fullApp || dragTimer || resizing || !EDGES.includes(edge))
+          return;
+        dock = { edge, ratio: 0.5 };
+        place();
+        rememberDock();
       });
       ipcMain.on("widget:drag-start", (event) => {
         if (!owns(event) || dragTimer || fullApp || resizing) return;
@@ -459,14 +500,17 @@ else {
           rememberDock();
         }
       });
-      guardExit(win, dialog);
+      guardExit(win, dialog, ipcMain);
       let tray,quitting=false;
+      // The tray mark is transparent, so it takes the ink that shows on the taskbar of the current Windows theme.
+      const trayIcon=()=>resolve(root,"public/jarvis-tray-on-"+(nativeTheme.shouldUseDarkColors?"dark":"light")+".ico");
+      nativeTheme.on("updated",()=>tray?.setImage(trayIcon()));
       const reveal=()=>{win.show();win.focus();};
       app.on("before-quit",()=>{quitting=true;});
       ipcMain.on("app:background-alerts",(event,value)=>{
         if(!owns(event))return;
         if(value===true&&!tray){
-          tray=new Tray(resolve(root,"public/jarvis.ico"));
+          tray=new Tray(trayIcon());
           tray.setToolTip("Jarvis");
           tray.on("click",reveal);
           tray.setContextMenu(Menu.buildFromTemplate([

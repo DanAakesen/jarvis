@@ -56,8 +56,14 @@ export interface PiProactiveEvidence {
   readonly label: string;
   readonly observedAt: string | null;
   readonly verifiedAt: string;
-  readonly origin?: 'event' | 'situation';
+  readonly origin?: 'event' | 'situation' | 'direct';
   readonly materialHash?: string | null;
+  /** Other names the wake prints for this event (its detail's `ref` and `identity`). A citation may use one in place of `ref` or `identity`; the instants must still match. */
+  readonly names?: readonly string[];
+  /** Delivery already chosen for this matched X post. Set by the provider event only. */
+  readonly xDelivery?: 'inbox_only' | 'already_notified' | 'inbox' | 'push';
+  readonly xPostId?: string;
+  readonly xWatchIds?: readonly string[];
 }
 
 export interface PiProactiveMessageContext {
@@ -104,6 +110,9 @@ export interface PiStore {
   latestProactiveMessage(owner: string, since: Date, signal: AbortSignal): Promise<PiProactiveMessageContext | undefined>;
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
   latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
+  recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
+  /** What PI sent Dan in the three days before `before`, the 07:00 check-ins included: newest first, at most 8, 240 characters each (a check-in names several things). */
+  recentOutreach(owner: string, before: Date, signal: AbortSignal): Promise<readonly { readonly at: Date; readonly text: string }[]>;
   /** One look at a standing watch, recorded when the wake records it. The cost is filled in when the wake ends. */
   recordLook(watch: string, runId: string, at: Date, signal: AbortSignal): Promise<void>;
   /** Gives every look of a wake its share of what the wake cost. */
@@ -170,6 +179,14 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       if (!message?.text) return false;
       feedback.set(`${owner}:${messageId}`, { owner, messageId, rating, text: message.text, at });
       return true;
+    },
+    async recentMorningCheckIns() { return []; },
+    async recentOutreach(owner, before) {
+      const from = before.getTime() - 3 * 86_400_000;
+      return messages.filter(message => message.ownerObjectId?.toLowerCase() === owner.toLowerCase() && message.text &&
+        message.at.getTime() >= from && message.at <= before)
+        .sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 8)
+        .map(message => ({ at: message.at, text: Array.from(message.text!).slice(0, 240).join('') }));
     },
     async latestProactiveMessageFeedback(owner) {
       const latest = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())

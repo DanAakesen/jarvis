@@ -6,11 +6,17 @@ actor JarvisRuntimeTestFixtureTransport: HTTPTransport {
     private let base: any HTTPTransport
     private var created = false
     private var sent = false
+#if DEBUG && targetEnvironment(simulator)
+    private var calendarDetails: [String: [String: Any]] = [:]
+#endif
 
     init(base: any HTTPTransport) { self.base = base }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         let path = request.url.path
+#if DEBUG && targetEnvironment(simulator)
+        if let response = try JarvisCalendarFixtureData.response(for: request) { return response }
+#endif
 #if targetEnvironment(simulator)
         if request.method == .get, path == "/api/calendar/events",
            ProcessInfo.processInfo.arguments.contains("--screenshot-screen=calendar") {
@@ -24,15 +30,39 @@ actor JarvisRuntimeTestFixtureTransport: HTTPTransport {
             }
             let appointments = [(0, 10, "Design review"), (0, 14, "Gym session"), (1, 12, "Lunch"), (3, 9, "Planning")]
             var events: [[String: Any]] = []
-            for (index, appointment) in appointments.enumerated() {
-                let (offset, hour, title) = appointment
+            for (index, item) in appointments.enumerated() {
+                let (offset, hour, title) = item
                 guard let day = calendar.date(byAdding: .day, value: offset, to: from),
                       let start = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day), start < to else { continue }
-                events.append(["id": "fixture-\(index)", "subject": title, "etag": "\"1\"", "allDay": false,
-                               "start": formatter.string(from: start), "end": formatter.string(from: start.addingTimeInterval(3600))])
+                var appointment: [String: Any] = ["id": "fixture-\(index)", "subject": title, "etag": "\"1\"", "allDay": false,
+                    "start": formatter.string(from: start), "end": formatter.string(from: start.addingTimeInterval(3600))]
+#if DEBUG
+                if index == 0, ProcessInfo.processInfo.arguments.contains("--screenshot-calendar-event-editor"),
+                   let seriesStart = calendar.date(byAdding: .weekOfYear, value: -1, to: start) {
+                    appointment["location"] = "Studio 3"
+                    appointment["description"] = "Bring the latest sketches for review."
+                    var series = appointment
+                    series["id"] = "fixture-series"
+                    series["etag"] = "\"2\""
+                    series["start"] = formatter.string(from: seriesStart)
+                    series["end"] = formatter.string(from: seriesStart.addingTimeInterval(3600))
+                    series["recurrence"] = ["RRULE:FREQ=WEEKLY"]
+                    appointment["recurringEventId"] = "fixture-series"
+                    calendarDetails["fixture-0"] = appointment
+                    calendarDetails["fixture-series"] = series
+                }
+#endif
+                events.append(appointment)
             }
             return try json(200, ["events": events, "timeZone": calendar.timeZone.identifier, "truncated": false])
         }
+#if DEBUG
+        if request.method == .get, path.hasPrefix("/api/calendar/events/"),
+           ProcessInfo.processInfo.arguments.contains("--screenshot-calendar-event-editor"),
+           let id = request.url.pathComponents.last, let event = calendarDetails[id] {
+            return try json(200, ["event": event, "timeZone": JarvisHealthSyncWindow.calendar.timeZone.identifier])
+        }
+#endif
 #endif
         if request.method == .get && path == "/api/conversation/runtime-tests" {
             return try json(200, ["current": ["available": true],

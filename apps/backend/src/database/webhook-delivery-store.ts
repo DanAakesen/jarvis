@@ -93,18 +93,19 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
       .input('branch', sql.NVarChar(255), mapping.branch)
       .input('headSha', sql.Char(40), mapping.headSha)
       .input('runNumber', sql.Int, mapping.runNumber)
+      .input('runAttempt', sql.Int, mapping.runAttempt ?? 1)
       .input('status', sql.NVarChar(16), mapping.status)
       .input('conclusion', sql.NVarChar(16), mapping.conclusion)
       .input('startedAt', sql.DateTime2, mapping.startedAt ? new Date(mapping.startedAt) : null)
       .input('completedAt', sql.DateTime2, mapping.completedAt ? new Date(mapping.completedAt) : null);
     const numbers = bindNumbers(request, mapping.pullRequestNumbers);
-    const numberFilter = numbers ? `number IN (${numbers}) OR ` : '';
+    const numberFilter = numbers ? `AND number IN (${numbers})` : '';
     await request.query(`DECLARE @projectId bigint = (SELECT id FROM dbo.projects WHERE repo = @repository);
       IF @projectId IS NOT NULL
       BEGIN
         DECLARE @pullRequestId bigint = (
           SELECT TOP (1) id FROM dbo.pull_requests
-          WHERE project_id = @projectId AND (${numberFilter}head_sha = @headSha)
+          WHERE project_id = @projectId AND head_sha = @headSha AND branch = @branch ${numberFilter}
           ORDER BY id DESC);
         DECLARE @releaseId bigint = (
           SELECT id FROM dbo.releases WITH (UPDLOCK, HOLDLOCK)
@@ -125,14 +126,17 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
           workflow = @workflow, [trigger] = @trigger, head_sha = @headSha,
           pull_request_id = COALESCE(@pullRequestId, pull_request_id),
           release_id = COALESCE(@releaseId, release_id),
-          status = CASE WHEN status = N'completed' AND @status <> N'completed' THEN status ELSE @status END,
-          conclusion = CASE WHEN @status = N'completed' THEN @conclusion ELSE conclusion END,
-          started_at = COALESCE(started_at, @startedAt),
-          completed_at = COALESCE(@completedAt, completed_at)
+          status = @status,
+          conclusion = @conclusion,
+          started_at = CASE WHEN @runAttempt > ISNULL(run_attempt, 1) THEN @startedAt
+            ELSE COALESCE(started_at, @startedAt) END,
+          completed_at = CASE WHEN @runAttempt > ISNULL(run_attempt, 1) THEN @completedAt
+            ELSE COALESCE(@completedAt, completed_at) END,
+          run_attempt = @runAttempt
         WHERE project_id = @projectId AND github_run_id = @runId
-          AND (status <> N'completed' OR @status = N'completed')
-          AND (status <> N'completed' OR @status <> N'completed' OR @completedAt IS NULL
-            OR completed_at IS NULL OR @completedAt >= completed_at);
+          AND (@runAttempt > ISNULL(run_attempt, 1) OR (@runAttempt = ISNULL(run_attempt, 1)
+            AND (status <> N'completed' OR (@status = N'completed' AND
+              (@completedAt IS NULL OR completed_at IS NULL OR @completedAt >= completed_at)))));
         DECLARE @affected int = @@ROWCOUNT;
         IF @affected > 0 SET @runChanged = 1;
         IF @runChanged = 0 AND NOT EXISTS (
@@ -140,9 +144,9 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
         BEGIN
           INSERT INTO dbo.workflow_runs
             (project_id, github_run_id, workflow, [trigger], head_sha, pull_request_id, release_id,
-             status, conclusion, started_at, completed_at)
+             status, conclusion, started_at, completed_at, run_attempt)
           VALUES (@projectId, @runId, @workflow, @trigger, @headSha, @pullRequestId, @releaseId,
-            @status, @conclusion, @startedAt, @completedAt);
+            @status, @conclusion, @startedAt, @completedAt, @runAttempt);
           SET @runChanged = 1;
         END;
         IF @releaseId IS NOT NULL AND @status = N'completed' AND @runChanged = 1

@@ -1,6 +1,6 @@
 # Connect an AI assistant to the inbox (MCP)
 
-Status: **tested in CI against the protocol with a fake vault; not yet connected to a real assistant.** Needs `JARVIS_INBOX_ENABLED=true` on the backend and migrations 0081 to 0083 applied.
+The MCP protocol has automated coverage. A connection from an external assistant still needs verification. Enable `JARVIS_INBOX_ENABLED=true` and activate SQL Inbox storage with the [operational document cutover](../agent-context.md#operational-document-cutover) before connecting.
 
 The inbox is an MCP server at `https://<your Jarvis backend host>/inbox/mcp` (Streamable HTTP, stateless). It runs the same store as Jarvis itself, so the path guard (only `Inbox/`), secret refusal, size limits and idempotent create are identical. The assistant's own model writes the note, so Jarvis spends nothing on structuring.
 
@@ -10,9 +10,9 @@ The inbox is an MCP server at `https://<your Jarvis backend host>/inbox/mcp` (St
 | --- | --- | --- |
 | `inbox_capture` | write, read_write | Save one idea, ask or loose thought: `title`, a `note` or a verbatim `quote` (or both), and a required `captureId` so a retry never saves twice |
 | `inbox_items` | read_write | List or search inbox items, or read one in full by `id` |
-| `inbox_close` | read_write | Close an item on Dan's word: moves it to `Inbox/Closed/` with a trail line; never deletes |
+| `inbox_close` | read_write | Mark an item closed at the owner’s request, retaining its ID and history |
 
-Nothing outside `Inbox/` is reachable, so the assistant cannot read or change other vault notes through this server.
+The assistant’s credential grants access only to the owner's Jarvis Inbox. The `Inbox/` paths returned by this API identify records in Azure SQL.
 
 ## 1. Get a credential
 

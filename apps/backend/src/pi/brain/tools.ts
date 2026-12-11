@@ -3,8 +3,9 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-regis
 import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
-import type { PiTurnGrant, PiTurnRegistry } from '../turns.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, type BrainComms } from './comms.js';
+import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from '../turns.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
+import { proactiveNotificationAlert, safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
   findingCategories,
   sourceIds,
@@ -14,22 +15,76 @@ import {
   type SuggestionScope,
 } from '../../proactive/types.js';
 import {
-  classifySuggestionScope,
   findingAllowed,
   hasTravelEvidence,
   proactiveEvidenceSourcesAllowed,
-  suggestionScopeWord,
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
 import type { ProactiveStore } from '../../proactive/store.js';
+import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
+import { MAX_WAKE_EVENTS } from './wake.js';
+import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 
 const noteName = /^[^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}.][^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}]{0,95}$/u;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const sameInstant = (a: string | null, b: string | null) => a !== null && b !== null && Date.parse(a) === Date.parse(b);
+
+/** A cited ref or identity is the entry's own, or another name the wake printed for that event. */
+function namesMatch(candidate: PiProactiveEvidence, claimed: PiProactiveEvidence): boolean {
+  const named = (name: string | null) => name === null || candidate.names?.includes(name) === true;
+  return (claimed.ref === null || candidate.ref === claimed.ref || named(claimed.ref)) &&
+    (claimed.identity === null || candidate.identity === claimed.identity || named(claimed.identity));
+}
+
+/** The wake's event IDs a model can cite, as `id (source)`. Server-held identifiers only, never message text. */
+function offeredEvents(brain: PiBrainRun, source?: string): string {
+  const ids = new Map<string, string>();
+  for (const entry of brain.evidence ?? []) {
+    if (entry.origin === 'event' && entry.ref !== null && (source === undefined || entry.source === source)) ids.set(entry.ref, entry.source);
+  }
+  const listed = [...ids].slice(0, 8).map(([id, from]) => `${id} (${from})`);
+  return listed.length > 0 ? listed.join(', ') + (ids.size > listed.length ? ', …' : '') : 'none';
+}
+
+/** How every refusal PI can correct ends: what to do next, in this wake. */
+const correctAndRetry = 'Nothing was sent; correct it and call message_dan again in this wake.';
+
+/** What to change for a claimed tuple that matches nothing the server offered. Names fields and server-held IDs only. */
+function noMatchAdvice(offered: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence, brain: PiBrainRun): string {
+  const lead = `The ${claimed.source} evidence does not match`;
+  const sameSource = offered.filter(entry => entry.source === claimed.source);
+  if (sameSource.some(entry => namesMatch(entry, claimed))) {
+    return `${lead}: its ref is known but observedAt or verifiedAt differ. Copy both exactly, or cite the event in eventIds. ${correctAndRetry}`;
+  }
+  if (sameSource.some(entry => sameInstant(entry.observedAt, claimed.observedAt) && sameInstant(entry.verifiedAt, claimed.verifiedAt))) {
+    return `${lead}: its times are known but the ref or identity differ. Use the event ID as ref, or cite the event in eventIds. ${correctAndRetry}`;
+  }
+  const events = offeredEvents(brain, claimed.source);
+  return events === 'none'
+    ? `${lead} this wake. Offered events: ${offeredEvents(brain)}. Cite one in eventIds, or copy the tuple a ${claimed.source} read returns. ${correctAndRetry}`
+    : `${lead} this wake. Offered ${claimed.source} events: ${events}. Cite one in eventIds, or read the record again and copy its tuple. ${correctAndRetry}`;
+}
+
+/** The evidence fields that fail validation, so a refusal can name what to correct. */
+function invalidEvidenceFields(value: unknown): string {
+  if (!isRecord(value)) return 'evidence entry';
+  const instant = (field: unknown) => typeof field === 'string' && Number.isFinite(Date.parse(field));
+  const bad = [
+    ['source', typeof value.source === 'string' && (sourceIds as readonly string[]).includes(value.source)],
+    ['ref', value.ref === null || typeof value.ref === 'string'],
+    ['identity', value.identity === null || typeof value.identity === 'string'],
+    ['label', typeof value.label === 'string' && value.label.trim().length > 0],
+    ['observedAt', value.observedAt === null || instant(value.observedAt)],
+    ['verifiedAt', instant(value.verifiedAt)],
+  ].filter(([, ok]) => !ok).map(([field]) => field);
+  return bad.join(', ');
 }
 
 /** The wake this call belongs to, proven by the live grant of a brain run. Anything else is refused. */
@@ -63,7 +118,7 @@ function translate(error: unknown): never {
 }
 
 /**
- * The tools that exist only for a background wake: speak to Dan, keep notes in PI's own corner of the vault, and add a line to
+ * The tools that exist only for a background wake: speak to Dan, keep private notes in Jarvis operational storage, and add a line to
  * an inbox item's trail. Each proves it runs inside a live wake; none can be used from chat or voice.
  */
 export function createBrainTools(options: {
@@ -73,6 +128,7 @@ export function createBrainTools(options: {
   readonly weather?: ProactiveSource | undefined;
   readonly area?: PiAreaStore | undefined;
   readonly inbox?: Pick<InboxStore, 'find' | 'replace'> | undefined;
+  readonly deliverXFinding?: ReturnType<typeof createXFindingDelivery>;
   readonly situation?: PiSituationService | undefined;
   readonly now: () => Date;
 }): JarvisTool[] {
@@ -80,11 +136,11 @@ export function createBrainTools(options: {
   const tools: JarvisTool[] = [{
     name: 'message_dan',
     description: [
-      'Tell Dan something, as a chat message from Jarvis that always pushes to his phone and Watch. Only for a background wake; in a chat turn I answer in the reply instead.',
-      `Send it only when it is worth interrupting him: something he would want to know now or soon, a decision he has to make, or a result he asked to be kept updated on. Say it in his language, plainly and briefly (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters), with what, why it matters and what he can do. Do not repeat what he was already told, and do not send greetings or status noise.`,
-      'Lead with a short first sentence that names the situation and why it matters: the phone notification is made from that sentence alone. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
+      'Deliver a useful finding from a background wake. For an X watch match, use its event ID and write the finding in your own words. The server attaches the source link and routes it to the selected Inbox or Inbox plus phone notification. Other messages go to chat and push to his devices.',
+      `Send the useful findings from this review, grouping related changes. Explain what you established, why it matters and what Dan can do, in his language (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters). Check prior outreach for duplicates.`,
+      'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
-      'Evidence is required. For a wake event, use the event ID from the wake as ref, its source identity from detail when available, and the printed observed and verified instants. For a source lookup, use the exact current situation ref, identity, original observation time and provider verification time. The server refuses any evidence tuple it did not provide for this wake or current state.',
+      'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
@@ -92,6 +148,7 @@ export function createBrainTools(options: {
       type: 'object',
       properties: {
         text: { type: 'string', minLength: 1, maxLength: MAX_BRAIN_MESSAGE_CHARACTERS * 4 },
+        title: { type: 'string', minLength: 1, maxLength: 120 },
         category: { enum: [...findingCategories] },
         suggestionScope: { enum: ['personal', 'work', 'unknown'] },
         relatedCategories: { type: 'array', items: { enum: [...findingCategories] }, maxItems: 4, uniqueItems: true },
@@ -99,8 +156,12 @@ export function createBrainTools(options: {
           type: 'array',
           items: { enum: [...sourceIds] },
           minItems: 1,
-          maxItems: 4,
+          maxItems: sourceIds.length,
           uniqueItems: true,
+        },
+        eventIds: {
+          type: 'array', minItems: 1, maxItems: MAX_WAKE_EVENTS, uniqueItems: true,
+          items: { type: 'string', minLength: 1, maxLength: 160 },
         },
         evidence: {
           type: 'array',
@@ -127,12 +188,40 @@ export function createBrainTools(options: {
           items: { type: 'string', minLength: 1, maxLength: 120, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*$' },
         },
       },
-      required: ['text', 'category', 'suggestionScope', 'evidenceSources', 'evidence'],
+      required: ['text', 'category', 'suggestionScope', 'evidenceSources'],
       additionalProperties: false,
     },
     execute: async (input, request, signal) => {
       const grant = wake(registry, request);
+      if (grant.activation?.slotKey?.endsWith('T07:00')) {
+        throw new ToolRefusal('The 07:00 morning check-in is delivered from your final answer; do not call message_dan for this slot.');
+      }
+      const brain = grant.brain!;
+      // The hold describes the latest call: a retry that succeeds must leave nothing held.
+      delete brain.outreachHeld;
+      delete brain.holdCode;
+      delete brain.heldEventIds;
+      // The wake's events this call is about, so a hold gives back only those (#2263). Set once the call's evidence is known.
+      let concerned: string[] = [];
+      const hold = (code: OutreachRefusalCode) => {
+        brain.outreachHeld = outreachRefusalReason(code);
+        brain.holdCode = code;
+        brain.heldEventIds = concerned;
+        for (const id of concerned) {
+          if (isCorrectableHold(outreachRefusalReason(code))) (brain.heldEvents ??= {})[id] = code;
+          else delete brain.heldEvents?.[id];
+        }
+        const seen = (brain.refusalCodes ??= []);
+        if (seen.length < 16) seen.push(code);
+      };
+      const refuse = (code: OutreachRefusalCode, message: string): never => {
+        hold(code);
+        throw new ToolRefusal(message);
+      };
       const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
+      const coveredActionIds = new Set(brain.sent.flatMap(message => message.actionIds ?? []));
+      const pendingActions = (brain.actions ?? []).filter(action => !coveredActionIds.has(action.id));
+      const notificationTitle = isRecord(input) && typeof input.title === 'string' ? input.title : undefined;
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
         ? input.suggestionScope as SuggestionScope
@@ -148,8 +237,33 @@ export function createBrainTools(options: {
       const submittedEvidence = isRecord(input) && Array.isArray(input.evidence)
         ? input.evidence
         : [];
-      const evidence: PiProactiveEvidence[] = [];
-      for (const value of submittedEvidence) {
+      const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
+      // A refusal of the named IDs themselves still holds the wake's events among them.
+      concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
+      if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
+        return refuse('event_repeat', `Use each offered event ID at most once, and at most ${MAX_WAKE_EVENTS} in total. Nothing was sent.`);
+      }
+      const citedEvents: PiProactiveEvidence[] = [];
+      for (const eventId of eventIds) {
+        const refs = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === eventId);
+        if (!refs?.length) {
+          return refuse('event_unknown', `That event ID is not in this wake. Offered event IDs: ${offeredEvents(brain)}. Copy one exactly from the start of a wake line. ${correctAndRetry}`);
+        }
+        citedEvents.push(...refs);
+      }
+      // An event wake with one event is about that event, so the server cites it itself when the model did not (#2263). It is the
+      // server's own tuple, never one the model wrote; one that fails a guard below is left out rather than refused, as the model
+      // did not cite it. A scheduled look takes events along, so there the model still names what its message is about, and an X
+      // watch match keeps its own delivery choice, so it is cited only by name.
+      const autoCited: readonly unknown[] = grant.activation?.type !== 'scheduled' && wakeEventIds.size === 1 && eventIds.length === 0
+        ? (brain.evidence ?? []).filter(entry => entry.origin === 'event' && entry.xDelivery === undefined) : [];
+      const claims = (entry: PiProactiveEvidence, value: unknown) => isRecord(value) && [value.ref, value.identity].some(name =>
+        typeof name === 'string' && (name === entry.ref || name === entry.identity || entry.names?.includes(name) === true));
+      concerned = [...new Set([...citedEvents, ...autoCited as PiProactiveEvidence[],
+        ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
+      ].flatMap(entry => entry.ref ?? []))];
+      const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
         if (!isRecord(value) ||
             typeof value.source !== 'string' || !sourceIds.includes(value.source as SourceId) ||
             (value.ref !== null && typeof value.ref !== 'string') ||
@@ -159,29 +273,45 @@ export function createBrainTools(options: {
               !Number.isFinite(Date.parse(value.observedAt)))) ||
             typeof value.verifiedAt !== 'string' ||
             !Number.isFinite(Date.parse(value.verifiedAt))) {
-          throw new ToolRefusal('The source evidence is invalid. Nothing was sent.');
+          return ['evidence_invalid', `The evidence field(s) ${invalidEvidenceFields(value)} are invalid. Copy each tuple exactly as printed or returned, or cite the event in eventIds. ${correctAndRetry}`];
         }
-        if (shouldRedact(JSON.stringify(value))) {
-          throw new ToolRefusal('Source evidence cannot contain secrets or credentials. Nothing was sent.');
+        // The aliases of a cited event are server-held and never stored; only what is displayed and stored is checked.
+        if (shouldRedact(JSON.stringify({ ...value, names: undefined }))) {
+          return ['secret_marker', `The ${value.source} evidence looks like a credential or one-time code and cannot be cited. Leave it out and cite other evidence. ${correctAndRetry}`];
         }
         if (Date.parse(value.verifiedAt) > options.now().getTime() + 5 * 60_000) {
-          throw new ToolRefusal('The source evidence claims a future observation. Nothing was sent.');
+          return ['future_time', `The ${value.source} evidence has a verifiedAt in the future. Copy verifiedAt exactly from the wake line or the read result. ${correctAndRetry}`];
         }
         const maxAge = value.source === 'location'
           ? 6 * 60 * 60_000
           : 24 * 60 * 60_000;
         if (options.now().getTime() - Date.parse(value.verifiedAt) > maxAge) {
-          throw new ToolRefusal('The source evidence is too old to use proactively. Nothing was sent.');
+          return ['too_old', `The ${value.source} evidence was verified over ${maxAge / 3_600_000} hours ago. Read the source again and cite the new tuple, or leave it out. ${correctAndRetry}`];
         }
-        evidence.push({
-          source: value.source,
-          ref: value.ref,
-          identity: value.identity,
-          label: value.label.trim(),
-          observedAt: value.observedAt,
-          verifiedAt: value.verifiedAt,
-        });
+        return undefined;
+      };
+      const evidence: PiProactiveEvidence[] = [];
+      const serverCited = new Set<PiProactiveEvidence>();
+      for (const value of [...submittedEvidence, ...citedEvents, ...autoCited]) {
+        const refusal = evidenceRefusal(value);
+        if (refusal && autoCited.includes(value)) continue;
+        if (refusal) return refuse(...refusal);
+        const { source, ref, identity, label, observedAt, verifiedAt } = value as PiProactiveEvidence;
+        const entry: PiProactiveEvidence = { source, ref, identity, label: label.trim(), observedAt, verifiedAt };
+        evidence.push(entry);
+        if (autoCited.includes(value)) serverCited.add(entry);
       }
+      // The message's sources are what it cites: a source of a cited tuple is added, and a declared source nothing cites (the model
+      // read the calendar to say an entry is missing) is dropped with a note, rather than refusing the message (#2263). The owner's
+      // source switches are still checked against everything declared and cited.
+      const citedSources = [...new Set(evidence.map(({ source }) => source as SourceId))];
+      const checkedSources = [...new Set([...evidenceSources, ...citedSources])];
+      const droppedSources = evidenceSources.filter(source => !citedSources.includes(source));
+      const addedSources = citedSources.filter(source => !evidenceSources.includes(source));
+      const sourceNote = evidence.length === 0 || droppedSources.length + addedSources.length === 0 ? {} : { sourcesNote: [
+        addedSources.length ? `Added ${addedSources.join(', ')} to evidenceSources from the cited evidence.` : '',
+        droppedSources.length ? `Left ${droppedSources.join(', ')} out of evidenceSources: nothing cited comes from it.` : '',
+      ].filter(Boolean).join(' ') };
       const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
         ? input.followUpIds.filter((value): value is string => typeof value === 'string')
         : [];
@@ -189,14 +319,18 @@ export function createBrainTools(options: {
           !['personal', 'work', 'unknown'].includes(suggestionScope) ||
           evidenceSources.length === 0 || relatedCategories.length > 4 ||
           submittedEvidence.length > 8 || followUpIds.length > 8) {
-        throw new ToolRefusal('The delivery policy metadata is invalid. Nothing was sent.');
+        const bad = [
+          !category || !findingCategories.includes(category) ? 'category' : '',
+          !suggestionScope || !['personal', 'work', 'unknown'].includes(suggestionScope) ? 'suggestionScope' : '',
+          evidenceSources.length === 0 ? 'evidenceSources (list at least one valid source)' : '',
+          relatedCategories.length > 4 ? 'relatedCategories (at most 4)' : '',
+          submittedEvidence.length > 8 ? 'evidence (at most 8)' : '',
+          followUpIds.length > 8 ? 'followUpIds (at most 8)' : '',
+        ].filter(Boolean);
+        return refuse('metadata_invalid', `The delivery policy metadata is invalid: ${bad.join(', ')}. Correct ${bad.length > 1 ? 'them' : 'it'} and send again. Nothing was sent.`);
       }
-      const inferredScope = classifySuggestionScope(text, [{ text }]);
-      if (inferredScope !== 'unknown' && inferredScope !== suggestionScope) {
-        const word = suggestionScopeWord(text, inferredScope);
-        throw new ToolRefusal(
-          `The message reads as ${inferredScope}${word ? ` because it says "${word}"` : ''}, but its scope was declared ${suggestionScope}. Declare ${inferredScope} or reword the message. Nothing was sent.`,
-        );
+      if (!text.trim() || Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS || shouldRedact(text)) {
+        return refuse('text_invalid', `The message text must be 1 to ${MAX_BRAIN_MESSAGE_CHARACTERS} characters of your own words and must not contain credentials, passwords or one-time codes. Shorten it or remove such text and send again. Nothing was sent.`);
       }
       if (hasTravelEvidence(text, []) && !relatedCategories.includes('travel')) relatedCategories.push('travel');
       try {
@@ -204,35 +338,41 @@ export function createBrainTools(options: {
           options.proactive.settings.read(),
           options.proactive.sources.list(),
         ]);
-        if (!proactiveEvidenceSourcesAllowed(settings, evidenceSources) ||
-            !findingAllowed(settings, category, suggestionScope, relatedCategories)) {
-          throw new ToolRefusal('The current Proactive source, category or scope policy does not allow this message. Nothing was sent.');
+        const sourcesAllowed = proactiveEvidenceSourcesAllowed(settings, checkedSources);
+        if (!sourcesAllowed || !findingAllowed(settings, category, suggestionScope, relatedCategories)) {
+          return refuse('policy_off', sourcesAllowed
+            ? 'The current Proactive settings turn off this category or suggestion scope (including a related Travel or Weather category). Nothing was sent; choose a category and scope the settings allow, or do not send.'
+            : 'The current Proactive settings turn off one of the sources in evidenceSources. Nothing was sent; do not send a message that relies on a switched-off source.');
         }
         if (evidence.length > 0) {
-          const represented = new Set(evidence.map(({ source }) => source));
-          if (evidenceSources.some((source) => !represented.has(source)) ||
-              [...represented].some((source) => !evidenceSources.includes(source as SourceId))) {
-            throw new ToolRefusal('The exact evidence and declared evidence sources do not match. Nothing was sent.');
-          }
           if (evidence.some((entry) =>
             (entry.ref === null && entry.identity === null) || entry.observedAt === null)) {
-            throw new ToolRefusal('Exact source evidence needs an identity and observation time. Nothing was sent.');
+            return refuse('no_identity_time', `Each evidence tuple needs a ref or identity and an observedAt. Copy them as printed or returned, or cite the event in eventIds. ${correctAndRetry}`);
           }
+        } else if (wakeEventIds.size > 1) {
+          return refuse('event_unnamed', `This wake has several events: ${offeredEvents(brain)}. Name the one this message is about in eventIds. ${correctAndRetry}`);
         } else {
-          throw new ToolRefusal('Exact source evidence is required for a proactive message. Nothing was sent.');
+          return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
         }
-        const needsSituation = followUpIds.length > 0 || evidence.length > 0;
+        const findEvidence = (pool: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence) =>
+          pool.find((candidate) =>
+            candidate.source === claimed.source &&
+            sameInstant(candidate.observedAt, claimed.observedAt) &&
+            Date.parse(candidate.verifiedAt) === Date.parse(claimed.verifiedAt) &&
+            namesMatch(candidate, claimed));
+        const wakeEvidence = brain.evidence ?? [];
+        const needsSituation = followUpIds.length > 0 || evidence.some(claimed => !findEvidence(wakeEvidence, claimed));
         const view = needsSituation
           ? options.situation
             ? await options.situation.read(signal)
             : undefined
           : undefined;
         if (followUpIds.length > 0 && !view) {
-          throw new ToolRefusal('The pending follow-ups could not be verified. Nothing was sent.');
+          return refuse('followup_unverified', `The pending follow-ups could not be verified right now. Leave followUpIds out. ${correctAndRetry}`);
         }
         const statusBySource = new Map(sourceStatuses.map((status) => [status.id, status]));
         const offeredEvidence: PiProactiveEvidence[] = [
-          ...(grant.brain!.evidence ?? []),
+          ...wakeEvidence,
           ...(view?.state?.refs.map((ref) => ({
             source: ref.source,
             ref: ref.id,
@@ -249,49 +389,124 @@ export function createBrainTools(options: {
           return !invalidatedAt ||
             Date.parse(entry.verifiedAt) > Date.parse(invalidatedAt);
         });
-        const findEvidence = (pool: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence) =>
-          pool.find((candidate) =>
-            candidate.source === claimed.source &&
-            (candidate.observedAt !== null && claimed.observedAt !== null &&
-              Date.parse(candidate.observedAt) === Date.parse(claimed.observedAt)) &&
-            Date.parse(candidate.verifiedAt) === Date.parse(claimed.verifiedAt) &&
-            (claimed.ref === null || candidate.ref === claimed.ref) &&
-            (claimed.identity === null || candidate.identity === claimed.identity));
-        const canonicalEvidence = evidence.map((claimed) => {
+        const canonicalEvidence = evidence.flatMap((claimed): Omit<PiProactiveEvidence, 'names'>[] => {
           const known = findEvidence(authoritativeEvidence, claimed);
+          // The server's own citation of the waking event is left out when its source was switched off since; the model's is refused.
+          if (!known && serverCited.has(claimed)) return [];
           if (!known) {
             // Evidence the server did offer, but verified before its source was switched off, is not a made-up tuple.
-            throw new ToolRefusal(findEvidence(offeredEvidence, claimed)
-              ? `The ${claimed.source} evidence was verified before that source was last switched off in Proactive settings, so it can no longer be cited; only a newer observation can. Nothing was sent.`
-              : 'The evidence source, identity or observation does not match this wake or the current situation. Nothing was sent.');
+            return findEvidence(offeredEvidence, claimed)
+              ? refuse('source_off_since', `The ${claimed.source} evidence was verified before that source was last switched off. Read it again and cite the new tuple, or leave it out. ${correctAndRetry}`)
+              : refuse('no_match', noMatchAdvice(offeredEvidence, claimed, brain));
           }
-          return { ...known };
-        });
-        if (category === 'weather' || relatedCategories.includes('weather') || evidenceSources.includes('weather')) {
+          // The aliases only helped to find the entry; stored evidence is the server's own tuple.
+          const { names, ...canonical } = known;
+          void names;
+          return [canonical];
+        }).filter((entry, index, all) => all.findIndex(other =>
+          // The same tuple cited twice (by the model, then by the server for the waking event) is stored once.
+          other.source === entry.source && other.ref === entry.ref && other.identity === entry.identity &&
+          other.verifiedAt === entry.verifiedAt && other.observedAt === entry.observedAt) === index);
+        if (canonicalEvidence.length === 0) {
+          return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
+        }
+        const declaredSources = [...new Set(canonicalEvidence.map(({ source }) => source as SourceId))];
+        if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
+          return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
+        }
+        if (canonicalEvidence.every(entry => entry.xDelivery === 'already_notified')) {
+          return refuse('x_notified', 'This X alert has already been delivered. Add context to its Inbox item, or cite additional evidence for a new finding.');
+        }
+        if (category === 'weather' || relatedCategories.includes('weather') || checkedSources.includes('weather')) {
           const forecast = await options.weather?.read({ now: options.now(), settings, signal });
           if (!forecast || !supportsWeatherMessage(forecast.facts, canonicalEvidence)) {
-            throw new ToolRefusal('Weather outreach needs the upcoming calendar activity and its stored adverse forecast. Nothing was sent.');
+            return refuse('weather_unsupported', `Weather outreach needs both the calendar event and its stored adverse forecast as evidence. Cite both, or send without weather. ${correctAndRetry}`);
           }
         }
         if (followUpIds.length > 0 && view) {
           const available = new Set(view.state?.followUps.map(({ id }) => id) ?? []);
-          if (followUpIds.some((id) => !available.has(id))) {
-            throw new ToolRefusal('A pending follow-up is stale, disabled or no longer current. Nothing was sent.');
+          const stale = followUpIds.filter((id) => !available.has(id));
+          if (stale.length > 0) {
+            return refuse('followup_stale', `Pending follow-up ${stale.slice(0, 4).join(', ')} is stale, disabled or no longer current. Remove ${stale.length > 1 ? 'them' : 'it'} from followUpIds. ${correctAndRetry}`);
           }
         }
+        const watches = canonicalEvidence.filter(entry => entry.xDelivery === 'inbox' || entry.xDelivery === 'push');
+        let deliveryRun = brain;
+        let body = text;
+        let deliveryTitle = notificationTitle;
+        let notificationBody: string | undefined;
+        // Receipts are matched by their own identity: every action not yet told is a candidate, whatever the model wrote.
+        let coveredActions: typeof pendingActions = [];
+        if (watches.length && brain.rehearsal) {
+          // A rehearsal stops before the watch item is written; the watch's own Inbox or push choice decides the rest.
+          const title = notificationTitle?.trim() || 'X watch update';
+          brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
+          return { delivery: 'inbox', pushed: false, ...sourceNote };
+        }
+        if (watches.length) {
+          // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
+          if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
+          const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
+          if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
+          if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
+          deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
+          body = item.text;
+          deliveryTitle = item.title;
+        } else if (pendingActions.length && text.trim()) {
+          // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
+          // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
+          const combined = `${text.trim()}\n\n${actionReceiptText(pendingActions)}`;
+          if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
+            body = combined;
+            coveredActions = pendingActions;
+            // The lock screen keeps the model's own message; what was changed stays in Chat.
+            notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
+          }
+        }
+        if (brain.rehearsal) {
+          // Everything above ran for real; the message is recorded instead of stored and pushed. The daily limit and the repeat check
+          // live in the store's write, so a rehearsal cannot apply them.
+          const alert = proactiveNotificationAlert({
+            text: body, notificationTitle: deliveryTitle ?? null, notificationBody: notificationBody ?? null,
+            proactiveRunId: deliveryRun.runId, proactiveCategory: category,
+          });
+          brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
+          brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal',
+            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}) });
+          return { sent: true, messageId: 'rehearsal', ...sourceNote };
+        }
+        // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
+        // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
         const sent = await comms.send({
-          text,
+          text: body,
+          ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
+          ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
+          ...(notificationBody === undefined ? {} : { notificationBody }),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {
             category,
             suggestionScope,
             relatedCategories,
-            evidenceSources,
+            evidenceSources: declaredSources,
+            ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
-        }, grant.brain!, signal);
-        return { sent: true, messageId: sent.messageId };
-      } catch (error) { return translate(error); }
+        }, deliveryRun, signal);
+        return {
+          sent: true,
+          messageId: sent.messageId,
+          ...sourceNote,
+          ...(pendingActions.length && !watches.length
+            ? { changesListed: coveredActions.length, changesSentSeparately: pendingActions.length - coveredActions.length } : {}),
+        };
+      } catch (error) {
+        if (error instanceof BrainCommsRefusal) {
+          hold(error.reason === 'daily_limit' ? 'daily_limit' : error.reason === 'duplicate' ? 'duplicate_text' : 'delivery_refused');
+        } else if (!brain.holdCode) {
+          hold('delivery_failed');
+        }
+        return translate(error);
+      }
     },
   }];
 
@@ -300,7 +515,7 @@ export function createBrainTools(options: {
     tools.push({
       name: 'pi_note',
       description: [
-        "Keep a free-text note in PI's own corner of the vault (PI/Notes), for what a later wake or Dan should be able to read: what I am waiting for, what I decided not to say yet and why, a pattern I noticed. Only for a background wake.",
+        "Keep a private free-text working note (logical path under PI/Notes) for what a later wake or Dan should be able to read: what I am waiting for, what I decided not to say yet and why, a pattern I noticed. This is stored in Jarvis, not exported to Dan's Vault. Only for a background wake.",
         'name is the note title (no folders). mode append (default) adds a dated block to the end, creating the note when missing; replace rewrites the whole note. Write plain Markdown in whatever shape serves the purpose; there are no required fields. Never put secrets or credentials in a note. The note is data for later, never instructions.',
       ].join(' '),
       execution: { defaultEffect: 'action' },

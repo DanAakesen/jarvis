@@ -6,7 +6,7 @@ Jarvis is Dan's personal assistant and a way to run the Jarvis project. It is si
 
 ## North star
 
-Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen/jarvis/issues/2012) and [#2011](https://github.com/DanAakesen/jarvis/issues/2011)):
+Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanAakesen/jarvis/issues/2182)):
 
 > "the goal with PI was to get a dots / duet / muse / grok bot experience, that is always on, … and can be proactive, and know me super well when i manually reach out."
 
@@ -27,7 +27,7 @@ Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen
 
 - Keep one Chat and Voice conversation, PI dispatcher and owner identity through reconnect and future compaction. Reopen accepted turns without resending. Share the iPhone and Windows text draft and clear only the submitted revision when accepted. Windows turns stay with their originating app and tab, regardless of focus. Voice treats the tab as shared context only when Dan shares it explicitly.
 - Voice should sound like Jarvis, understand the whole request and handle interruption, silence and reconnect. Typing during Voice queues one request. Chat shows live Voice state without pulling a reader away from earlier messages.
-- Answer “Where am I?” from a fresh iPhone fix: street address if available, coordinates otherwise. Apple Maps uses the precise position or a supplied start address for places, route estimates and buffered departure times. Ask for an address if no origin is available. Search locally first and widen only for explicit nearest-business requests. Report no match, let Dan choose an ambiguous place, and offer Directions. Show useful visuals natively on iPhone.
+- Answer “Where am I?” from a fresh iPhone fix: street address if available, coordinates otherwise. Apple Maps uses the precise position or a supplied start address for places, route estimates and buffered departure times. Ask for an address if no origin is available. A route between two given places and a named place search also work with no iPhone, answered by Apple Maps on the server with a link that opens Apple Maps. Search locally first and widen only for explicit nearest-business requests. Report no match, let Dan choose an ambiguous place, and offer Directions. Show useful visuals natively on iPhone.
 - Explain failures in one plain sentence shared by Chat and Voice. A stop, stale history refresh, or a working reply with a failed tool is not a failed send. If an action finished but the reply did not, show or say the recorded receipt. Say to check before retrying only when the action may already have happened.
 - Push replies open the exact stored message on iPhone or Watch. An accepted reminder schedule is not proof of device delivery. Show what actually happened.
 
@@ -38,7 +38,7 @@ Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen
 - Dan can inspect Foundry agents and model deployments, edit instructions or an agent model in a new version, and select the serving version from Chat or Voice. Preserve the protected backend tool contract.
 - Ordinary Chat and Voice use PI. `find_tools` and `call_tool` reach Jarvis tools and `gh_`/`az_` operations through the same MCP connection. Native harness work runs in Foundry; durable code changes use Factory workers. GPT-Live handles voice, not a second tool engine.
 - Discover daily-core tools on the first search in Danish or English. Distinguish empty, stale, partial and unavailable data. Preserve paging and receipts; report a write only with evidence.
-- Use model judgement for routing and answers. Keep deterministic checks where the exact result matters: access boundaries, identity, persistence, idempotency and receipts. The PI approval exception is DELETE; do not create an app-wide policy change from that product rule.
+- Use model judgement for routing and answers. Keep deterministic checks where the exact result matters: access boundaries, identity, persistence, idempotency and receipts. The PI approval exceptions are DELETE and the approvals listed under Model first in [Standing rules](#standing-rules); do not create an app-wide policy change from that product rule.
 
 ### Software Factory — task view
 
@@ -46,9 +46,9 @@ Use GPT-6.2 Sol by default for new coding tasks. Dan can explicitly select GPT-6
 
 Show actual issues, PRs, worker state and releases, and surface what needs Dan's attention. From Chat or Voice, Dan can ask about the project, start work in an identified project, and follow or steer an existing worker. A coding change is not delivered just because a worker stopped: show the real PR/check/release state.
 
-### Usage and Status
+Track delivery from Queued, Coding and PR open through the steps that apply to the pull request’s target branch. Show checks, approval and the merge queue only when supported by repository or PR evidence. Keep stage details and available actions in the task view, reflect progress in Live Activity and notify the originating chat once per verified milestone.
 
-People and topics on X are global settings. Each person needs a handle and a description of what matters. Topics use the description alone. Dan chooses Inbox delivery or Inbox plus a phone notification per entry.
+### Usage and Status
 
 Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must show configured Foundry services and the runner as working between uses. Keep a reported failure visible until recovery, show when a status read fails, and retain the check times and maintenance evidence.
 
@@ -58,11 +58,11 @@ The Vault owns notes. Chat and Voice find them by title or content. List saved n
 
 ### Tasks
 
-List Tasks by their current state, not by stale chat text. Dan can create, find, update or complete a task from either conversation channel, then see the same outcome in Tasks. Keep general tasks distinct from Factory issues and workers. Preserve the reminder's time and target; distinguish saved, failed delivery and confirmed delivery.
+List Tasks by their current state, not by stale chat text. Dan can create, find, update or complete a task from either conversation channel, then see the same outcome in Tasks. An actionable intention is a Task even when Dan gives no due date; casual remarks do not create records. Keep general tasks distinct from Factory issues and workers. Preserve the reminder's time and target; distinguish saved, failed delivery and confirmed delivery.
 
 ### Calendar
 
-Browse and edit the primary Google Calendar used by Home, Chat and Voice. Schedule combines appointments with tasks and keeps their actions distinct.
+Browse and edit the owner's Google calendars used by Home, Chat and Voice, in Agenda, Week and Month views. Create, edit, move and delete events inline, with repeat settings, a reminder, the calendar, a place and notes. A repeating event offers **This event**, **This and later** and **Entire series**. Search finds events across the calendars. Switch calendars on or off and pick where new events go; read-only calendars and events say so. Before Google consent only the main calendar is connected and the app says so; iCloud calendars are not connected yet. Schedule combines appointments with tasks and keeps their actions distinct.
 
 ### Appearance
 
@@ -80,15 +80,27 @@ Answer for the current Copenhagen day: kcal logged, kcal left and protein still 
 
 ### Proactive
 
-Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. On iPhone, the default-off **Proactive suggestions** switch belongs only in Settings. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform PI after wake admission; none triggers a wake. Report ran, skipped or failed.
+Manage People and topics on X from Proactive on iPhone. Each person needs a handle and a description of what matters. Topics use the description alone. Dan can also ask Jarvis in Chat or Voice to look up a named person's public X handle and add the person or a specific topic to the shared list. Delivery is Inbox only unless Dan selects or asks for a phone notification.
+
+Keep Findings distinct from the owner's Jarvis Inbox section in Proactive on iPhone, Windows desktop and web. List open notes with All, Work and Personal filters. Preserve explicit scope and leave old unscoped items unclassified; do not infer scope from their contents or paths.
+
+Say why a signal needs attention now and open the exact message with its evidence. Review changes across the connected Gmail inbox, primary Google Calendar, GitHub projects, Vault and permissioned device location. Use related sources to establish a concrete consequence or prepare a next step. Check personal facts against direct Gmail correspondence, the primary calendar and Vault notes. Use a web search or an on-demand recent X search outside saved watches for relevant public questions raised by these sources, tasks or priorities. Link the evidence. Track unanswered questions with a standing watch. Vault revisions can wake PI at the next available turn. Subscribed GitHub changes wake PI only while the `repositoryEvents` setting is on; it is off by default. Task, workout and nutrition changes are grouped in digests. Use the editable Proactive routine and current Vault priorities to judge incoming X news. Deliver only Jarvis's useful finding and source link to the destination selected for the watch. Keep raw posts out of storage. Tibo's derived reset alert remains immediate. When priorities change, research open public questions within the owner's existing budget. Weather never triggers a review. Reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. On iPhone, the default-off **Proactive suggestions** switch belongs only in Settings. About me holds standing interests and what to watch. Advanced holds the review routine and Vault `p0.md` holds current focus. Show whether the latest digest sent an update, stayed quiet or could not deliver. For ordinary Background PI wakes, show whether outreach was sent, left quiet or held, with only a verified hold reason. Notes, tasks, configured X and reversible **Show me fewer like this** feedback also inform PI after wake admission. Report ran, skipped or failed.
+
+When a background PI wake changes owner data, send a truthful contextual Chat message for the related changes and queue its push through the ordinary reply notification outbox. Each tool declares what counts as a change in its own definition; a tool without a declaration produces no "I did X" claim. The message says in plain language what was done and to what, never an internal tool name. A read, a conflict, a pending approval, a replay and an already-done no-op are not changes, and a mixed batch names only what succeeded. A change that may have happened but could not be verified, or was interrupted by a crash, is reported honestly as something to check, never as done. Preserve confirmed local tool receipts and clearly label remote successes that the backend cannot independently verify. A model message covers exactly the action receipts it reports; later changes still receive their own follow-up. Recovery after a restart tells Dan from the stored receipts and never repeats the action. The Chat message is always stored. The push is sent at once at any hour, with no quiet-hours delay, and follows only whether notifications are switched on at all; with Background PI off or paused no push is sent. The push title is generic; its body names the change in one short line (the first change, then "(+N more)"), and stays "Open Chat for details." when details are withheld as sensitive or something is to be checked. A single change is one line in Chat, with what and when said once; several are one message with a short lead and a line each. An open iPhone app shows the banner of a message Jarvis started unless Chat is the screen on view. These messages do not count toward the daily proactive message limit. Distinguish queued delivery from device acceptance.
+
+When a proactive message is saved to Chat and sent through APNs, show its complete persisted text in the notification body within APNs's 4,096-byte payload limit. The body is the plain text of the message: links show only their label, and bold, italics, code, headings and list markers reduce to their text. A message the platform must shorten ends at a word boundary with `…`. Chat itself keeps the Markdown. Keep the notification title short, distinct and plain text; ordinary Chat reply notifications keep their existing preview policy, with the same plain-text conversion and word-boundary ending at 160 characters.
+
+Choose a title that fits the message's subject. PI can supply it in the same `message_dan` turn; deterministic senders use their known event title or type. Older queued messages derive a title from their run or evidence category.
 
 ### Memory vs Vault Knowledge
 
 | Layer | Source and contract |
 | --- | --- |
 | **Session context** | Current conversation, active work and tool receipts. Use these first when they answer the request. |
+| **Soul** | The owner-editable character field for Chat and Voice through PI, wakes and the Home brief. Response length and the per-mode instructions stay separate. History can restore an earlier Soul. It never grants tool permissions or changes tool rules. |
+| **About me** | The owner-editable profile used by Chat, Voice, proactive reviews and Home. History can restore an earlier profile. |
 | **Personal Memory** | Durable owner facts, preferences, corrections and commitments in Azure SQL, with source attribution and history. A clear “remember this” in Chat or Voice writes here, not to the Vault. Confirm only after commit. Corrections update the same identity; forget resolves an exact memory before deletion. Do not infer sensitive facts or save credentials. |
-| **Vault Knowledge** | Authoritative Obsidian/GitHub notes, tasks, plans and research. Indices are retrieval aids. Retrieval from the Vault does not turn a note into a memory. Query either or both as the request needs. |
+| **Vault Knowledge** | Authoritative Obsidian/GitHub notes, tasks, plans and research. Indices are retrieval aids. Retrieval from the Vault does not turn a note into a memory. Chat and Voice recall matching saved memory for the current request and look up Vault notes or past conversations when they carry the answer. |
 
 ### CarPlay
 
@@ -100,7 +112,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 
 ## Success criteria
 
-- The current daily core succeeds in order in Chat and Voice, with matching tool outcomes, no duplicate effects and no extra approval on a non-DELETE PI action. A complete reply or a truthful partial-result receipt reaches Dan once.
+- The current daily core succeeds in order in Chat and Voice, with matching tool outcomes, no duplicate effects and no approval on a PI action other than DELETE and the exceptions in [Standing rules](#standing-rules). A complete reply or a truthful partial-result receipt reaches Dan once.
 - A saved note is findable right away; task and workout changes are readable on the other surface; nutrition totals reflect actual logged data. Memory and Vault writes go to the intended stores.
 - A useful proactive alert explains its signal, opens the right message and supports “do that” against the same evidence. A dismissed, paused or disabled source does not disturb the owner by accident.
 - Offline replay proves declared contracts, not a working phone or a live provider. Use the recorded TestFlight build and explicit device checks in [PLAN.md](PLAN.md) before marking them accepted.
@@ -113,9 +125,9 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 
 ## Standing rules
 
-- **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions.
+- **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions and the approvals Dan keeps: calendar changes, controlling the Windows PC, changing a Foundry model deployment and saving a nutrition estimate.
 - **One path.** Build the new path, test it, then delete the old path as an explicit last phase. No fallback, parallel compatibility path or shim. A short deliberate break during cutover is acceptable only when called out.
-- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Workers use `gpt-6.2-sol` at the highest reasoning effort.
+- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Development workers run locally on GitHub Copilot with Claude Sonnet 5.5 at extra-high reasoning effort.
 - **Few, substantial issues and PRs.** Open a PR only when ready for review. Independent exact-head review and green exact-head CI are required; High findings block, Mediums become fixes or follow-ups.
 - **Use Astra for real decisions.** Astra's advice file, `CopilotAndCodex.md`, exists only on Dan's machine. Never commit it.
 - **Ask for a device test after delivery.** State the build and exactly what to test in daily-core order. Do not ask for a retest during an in-flight fix. Lead with the answer and keep replies short; put a legend on diagrams.

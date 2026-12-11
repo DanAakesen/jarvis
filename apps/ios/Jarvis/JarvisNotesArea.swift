@@ -36,12 +36,10 @@ enum JarvisNotesSheet: Identifiable {
 }
 
 enum JarvisNotesPendingDeletion: Identifiable {
-    case note(VaultNote, title: String)
     case task(VaultTask)
 
     var id: String {
         switch self {
-        case let .note(note, _): "note-\(note.path)"
         case let .task(task): "task-\(task.id)"
         }
     }
@@ -55,7 +53,11 @@ enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
 /// header menu, the content, and a fixed dock with the Notes / Tasks / Graph switch, Search and a separate plus.
 /// State lives here; the page views, header and dock are in the `JarvisNotesArea+…` extensions.
 struct JarvisNotesArea: View {
+    @Environment(\.jarvisTheme) var theme
+    @Environment(\.jarvisDesign) var design
+    @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
+    @StateObject var keyboard = JarvisKeyboardObserver()
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -98,6 +100,10 @@ struct JarvisNotesArea: View {
     @State var sheet: JarvisNotesSheet?
     @State var reader: VaultNote?
     @State var readerPresented = false
+    @State var isSearchOpen = false
+    @State var toast: JarvisNotesToast?
+    @State var newNotePresented = false
+    @State var newNoteFolder = ""
     @State var openingNotePaths = Set<String>()
     @State var pendingTaskIDs = Set<String>()
     @State var pendingDeletion: JarvisNotesPendingDeletion?
@@ -115,24 +121,32 @@ struct JarvisNotesArea: View {
     var isSearching: Bool { !trimmedSearch.isEmpty }
 
     var body: some View {
-        ZStack {
-            // The browsing page stays alive under search results, so leaving search restores its folder,
-            // mode and scroll position exactly.
-            selectedContent
-                .opacity(isSearching && selectedTab != .graph ? 0 : 1)
-                .allowsHitTesting(!(isSearching && selectedTab != .graph))
-                .accessibilityHidden(isSearching && selectedTab != .graph)
-            if isSearching && selectedTab != .graph {
-                searchContent
-                    .background { JarvisScreenBackground() }
-            }
-        }
-        .jarvisPageHeader { header }
-        .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
-        .jarvisSuccessFeedback($successConfirmation)
-        .environment(\.locale, language.locale)
-        .jarvisPageFooter { dock }
-        .jarvisPageBackground()
+        JarvisPageChromeScaffold(
+            hidesNavigationBar: false,
+            header: { header },
+            content: {
+                ZStack {
+                    // The browsing page stays alive under search results, so leaving search restores its folder,
+                    // mode and scroll position exactly.
+                    selectedContent
+                        .opacity(isSearching && selectedTab != .graph ? 0 : 1)
+                        .allowsHitTesting(!(isSearching && selectedTab != .graph))
+                        .accessibilityHidden(isSearching && selectedTab != .graph)
+                    if isSearching && selectedTab != .graph {
+                        searchContent
+                            .background { JarvisScreenBackground() }
+                    }
+                }
+                .overlay(alignment: .bottom) { toastOverlay }
+                .jarvisMotion(.base, value: toast?.id)
+            },
+            decorate: { page in
+                page
+                    .jarvisSuccessFeedback($successConfirmation)
+                    .environment(\.locale, language.locale)
+            },
+            footer: { dock }
+        )
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task(id: "\(selectedTab.rawValue)-\(refreshVersion)") {
@@ -158,12 +172,13 @@ struct JarvisNotesArea: View {
         }
         .navigationDestination(isPresented: $readerPresented) {
             if let current = reader, let client {
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(current), graph: graph) { refreshed in
-                    applyReadTitle(refreshed)
-                    reader = refreshed
-                    refreshVersion += 1
-                }
-                .id(current.path)
+                notePage(client: client, initial: current, startFolder: nil)
+                    .id(current.path)
+            }
+        }
+        .navigationDestination(isPresented: $newNotePresented) {
+            if let client {
+                notePage(client: client, initial: nil, startFolder: newNoteFolder)
             }
         }
         .confirmationDialog(
@@ -250,19 +265,12 @@ struct JarvisNotesArea: View {
 
     // MARK: Deletion
 
-    private var deletionTitle: String {
-        if case .task = pendingDeletion { return copy[.deleteTaskTitle] }
-        return copy[.deleteNoteTitle]
-    }
+    private var deletionTitle: String { copy[.deleteTaskTitle] }
 
-    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String {
-        if case .task = item { return copy[.deleteTask] }
-        return copy[.deleteNote]
-    }
+    private func deletionAction(_ item: JarvisNotesPendingDeletion) -> String { copy[.deleteTask] }
 
     private func deletionMessage(_ item: JarvisNotesPendingDeletion) -> String {
         switch item {
-        case let .note(_, title): "\(title)\n\(copy[.deleteNoteMessage])"
         case let .task(task): "\(JarvisTaskTitle.plain(task.text))\n\(copy[.deleteTaskMessage])"
         }
     }
@@ -552,7 +560,7 @@ struct JarvisNotesArea: View {
             return
         }
         // Typing pauses briefly so each keystroke does not start two network reads.
-        try? await Task.sleep(for: .milliseconds(Int(JarvisDesignTokens.searchDebounceMilliseconds)))
+        try? await Task.sleep(for: .milliseconds(Int(JarvisNotesMetrics.searchDebounceMilliseconds)))
         guard !Task.isCancelled, searchRequest == request else { return }
         searchLoading = true
         searchError = nil
@@ -655,41 +663,10 @@ struct JarvisNotesArea: View {
         refreshVersion += 1
     }
 
-    /// A swipe or menu asks to delete: read the note's current version first, then wait for the owner's confirmation.
-    func requestDeleteNote(path: String, title: String) async {
-        guard let client, !openingNotePaths.contains(path) else { return }
-        openingNotePaths.insert(path)
-        defer { _ = openingNotePaths.remove(path) }
-        do {
-            let note = try await client.readNote(path: path)
-            pendingDeletion = .note(note, title: title)
-        } catch {
-            guard !Task.isCancelled else { return }
-            notice = message(for: error)
-            noticePresented = true
-        }
-    }
-
     @MainActor
     func confirmDeletion(_ item: JarvisNotesPendingDeletion) async {
         guard let client else { return }
         switch item {
-        case let .note(note, _):
-            guard openingNotePaths.insert(note.path).inserted else { return }
-            defer { _ = openingNotePaths.remove(note.path) }
-            do {
-                try await client.deleteNote(path: note.path, sha: note.sha)
-                successConfirmation = JarvisSuccessConfirmation(message: copy[.noteDeleted])
-                await noteDeleted(note.path)
-            } catch JarvisNotesClientError.noteConflict {
-                notice = copy[.deleteChanged]
-                noticePresented = true
-                refreshVersion += 1
-            } catch {
-                notice = copy.message(for: error)
-                noticePresented = true
-                refreshVersion += 1
-            }
         case let .task(task):
             guard pendingTaskIDs.insert(task.id).inserted else { return }
             defer { _ = pendingTaskIDs.remove(task.id) }

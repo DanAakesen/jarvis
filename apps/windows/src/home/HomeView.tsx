@@ -1,0 +1,176 @@
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
+import "../design/tokens.css";
+import "../design/components.css";
+import "./home.css";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChartBar, ChartLine, Check, Hash, PencilSimple, Plus, SquaresFour, Stack, Table, Triangle } from "@phosphor-icons/react";
+import { ChatComposer } from "../chat/ChatComposer";
+import type { FactoryLocation } from "../chat/factory-navigation";
+import type { HealthRoute, Period } from "../chat/health-data";
+import type { PreviewChat } from "../chat/usePreviewChat";
+import { Menu, MenuRow } from "../design/Menu";
+import { useDesignTheme } from "../design/useDesignTheme";
+import { clock, Empty, Fresh, WidgetContext, type WidgetControls } from "../design/Widget";
+import { localDate, type Library, type Scope } from "../library/useLibrary";
+import { ActivityWidget } from "./ActivityWidget";
+import { CalendarWidget } from "./CalendarWidget";
+import { change, chartNames, columns, defaultLayout, move, normalize, snap, span, step, titleOf, widgets } from "./home-layout.mjs";
+import { NotesWidget, TasksWidget } from "./ListWidgets";
+import { HomeRefresh } from "./useHomeRead";
+import { FactoryWidget, UsageWidget } from "./WorkWidgets";
+
+type Layout = ReturnType<typeof defaultLayout>;
+type Item = Layout["items"][number];
+type Props = {
+  account: string | null; library: Library; chat: PreviewChat; reduced: boolean;
+  records: { inspectNote: (id: string) => void; inspectTask: (id: string) => void; createRecord: (kind: "notes" | "tasks") => void };
+  navigate: (section: "chat" | "tasks" | "notes" | "usage" | "settings" | "calendar") => void;
+  openHealth: (route: HealthRoute) => void; openFactory: (location?: FactoryLocation) => void;
+};
+const storage = "jarvis.windows.home.v1";
+// One grid row. home.css draws the same rows (--jv-rowh) as guide lines in edit mode.
+const rowHeight = 72;
+const chartIcons: Record<string, ReactNode> = {
+  stacked: <Stack size={16} aria-hidden="true" />, bars: <ChartBar size={16} aria-hidden="true" />, line: <ChartLine size={16} aria-hidden="true" />,
+  area: <Triangle size={16} aria-hidden="true" />, numbers: <Hash size={16} aria-hidden="true" />, table: <Table size={16} aria-hidden="true" />,
+};
+function stored(): Layout {
+  try { return normalize(JSON.parse(localStorage.getItem(storage) ?? "null")); } catch { return defaultLayout(); }
+}
+let scrollMemory = 0;
+
+export function HomeView({ account, library, chat, reduced, records, navigate, openHealth, openFactory }: Props) {
+  const [saved, setSaved] = useState(stored), [draft, setDraft] = useState<Layout | null>(null);
+  const [adding, setAdding] = useState(false), [leaving, setLeaving] = useState(false), [dragging, setDragging] = useState("");
+  const [tick, setTick] = useState(0), [read, setRead] = useState(() => new Date());
+  const [saveError, setSaveError] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null), scroll = useRef<HTMLDivElement>(null), grid = useRef<HTMLDivElement>(null), add = useRef<HTMLButtonElement>(null);
+  const today = localDate();
+  useDesignTheme();
+  const editing = !!draft, layout = draft ?? saved;
+  const live = useRef({ saved, draft });
+  live.current = { saved, draft };
+
+  function persist(next: Layout) {
+    setSaved(next);
+    try { localStorage.setItem(storage, JSON.stringify(next)); setSaveError(""); } catch { setSaveError("Could not save the layout on this PC."); }
+  }
+  // Outside edit mode a widget's own setting is kept at once. In edit mode every change waits for Save layout.
+  function update(next: (layout: Layout) => Layout, forceDraft = false) {
+    const { saved, draft } = live.current;
+    if (draft || forceDraft) { const value = next(draft ?? saved); live.current = { saved, draft: value }; setDraft(value); }
+    else persist(next(saved));
+  }
+
+  useEffect(() => {
+    const again = () => { if (!document.hidden) { setTick(n => n + 1); setRead(new Date()); } };
+    const timer = window.setInterval(again, 60_000);
+    window.addEventListener("focus", again);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", again); };
+  }, []);
+  // Typing anywhere on Home starts a message.
+  useEffect(() => {
+    const type = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1 || event.isComposing) return;
+      if (target?.closest("input, textarea, select, [contenteditable=true], [role=menu], [role=dialog]") || event.key === " " && target?.closest("button, a, summary")) return;
+      input.current?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", type);
+    return () => window.removeEventListener("keydown", type);
+  }, []);
+  useLayoutEffect(() => {
+    const node = scroll.current;
+    if (node) node.scrollTop = scrollMemory;
+    return () => { scrollMemory = node?.scrollTop ?? 0; };
+  }, []);
+
+  function pointerSession(event: React.PointerEvent<HTMLElement>, onMove: (e: PointerEvent) => void, id: string) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    setDragging(id);
+    const end = () => { window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", end); window.removeEventListener("pointercancel", end); setDragging(""); };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  }
+  function controls(item: Item): WidgetControls {
+    const spec = widgets[item.id];
+    return {
+      editing, title: titleOf(item), defaultTitle: spec.title, chart: item.chart, resizable: true,
+      size: span(layout, item) + " × " + item.h,
+      charts: spec.charts.map(id => ({ id, name: chartNames[id as keyof typeof chartNames], icon: chartIcons[id] })),
+      rename: title => update(l => change(l, item.id, { title })),
+      setChart: chart => update(l => change(l, item.id, { chart })),
+      remove: () => update(l => change(l, item.id, { hidden: true }), true),
+      edit: () => update(l => l, true),
+      nudge: direction => update(l => step(l, item.id, direction), true),
+      grow: (w, h) => update(l => { const now = l.items.find(i => i.id === item.id)!; return change(l, item.id, { w: l.grid === "free" ? now.w + w : now.w, h: now.h + h }); }, true),
+      grip: event => pointerSession(event, e => {
+        const over = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-widget]")?.dataset.widget;
+        if (over && over !== item.id) update(l => move(l, item.id, over as Item["id"]), true);
+      }, item.id),
+      corner: (event, corner) => {
+        const box = event.currentTarget.closest<HTMLElement>("[data-widget]")!.getBoundingClientRect();
+        const gap = parseFloat(getComputedStyle(grid.current!).columnGap) || 0, column = (grid.current!.clientWidth - gap * (columns - 1)) / columns;
+        pointerSession(event, e => update(l => {
+          const size = snap({ x: corner.endsWith("w") ? box.right - e.clientX : e.clientX - box.left, y: corner.startsWith("n") ? box.bottom - e.clientY : e.clientY - box.top, column, row: rowHeight, gap });
+          return change(l, item.id, l.grid === "free" ? size : { h: size.h });
+        }), item.id);
+      },
+    };
+  }
+  function body(item: Item) {
+    const set = (view: string) => update(l => change(l, item.id, { view }));
+    switch (item.id) {
+      case "activity": return <ActivityWidget account={account} today={today} period={item.view as Period} setPeriod={set} openHealth={openHealth} openTargets={() => navigate("settings")} />;
+      case "calendar": return <CalendarWidget account={account} today={today} view={item.view as "agenda"} setView={set} tasks={library.tasks.items} openCalendar={() => navigate("calendar")} />;
+      case "tasks": return <TasksWidget library={library} today={today} scope={item.view as Scope} setScope={set} inspect={records.inspectTask} create={() => records.createRecord("tasks")} />;
+      case "notes": return <NotesWidget account={account} library={library} today={today} inspect={records.inspectNote} create={() => records.createRecord("notes")} openNotes={() => navigate("notes")} />;
+      case "factory": return <FactoryWidget account={account} open={openFactory} />;
+      case "usage": return <UsageWidget account={account} open={() => navigate("usage")} />;
+    }
+  }
+  const shown = layout.items.filter(item => !item.hidden), hidden = layout.items.filter(item => item.hidden);
+  const date = useMemo(() => new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" }).format(new Date(today + "T12:00:00")), [today]);
+  const offline = library.remote && !library.connected;
+
+  return <HomeRefresh.Provider value={tick}>
+    <div className={"jv jv-home-page" + (editing ? " is-editing" : "") + (leaving ? " is-leaving" : "") + (dragging ? " is-dragging" : "")}
+      onKeyDown={event => { if (event.key === "Escape" && editing) { event.preventDefault(); event.stopPropagation(); setAdding(false); setDraft(null); } }}>
+      <header className="jv-pagehead">
+        <h1><time dateTime={today}>{date}</time></h1>
+        <Fresh state={offline ? "stale" : undefined}>{offline ? "Offline · read " + clock(read) : "Read " + clock(read)}</Fresh>
+        <span className="jv-grow" />
+        {editing ? <>
+          <span className="jv-sub jv-hint">Drag to move · corner to resize</span>
+          <div className="jv-seg" role="group" aria-label="Grid layout">{([2, 3, 4, "free"] as const).map(g =>
+            <button type="button" key={g} aria-pressed={layout.grid === g} aria-label={g === "free" ? "Free placement" : g + " columns"} onClick={() => update(l => ({ ...l, grid: g }))}>{g === "free" ? "Free" : g + " col"}</button>)}</div>
+          <button ref={add} type="button" className="jv-btn" aria-haspopup="menu" aria-expanded={adding} onClick={() => setAdding(!adding)}><Plus size={15} aria-hidden="true" />Add widget</button>
+          <button type="button" className="jv-btn" onClick={() => setDraft(defaultLayout())}>Reset</button>
+          <button type="button" className="jv-btn" onClick={() => setDraft(null)}>Cancel</button>
+          <button type="button" className="jv-btn jv-btn--primary" onClick={() => { persist(draft!); setDraft(null); }}><Check size={15} weight="bold" aria-hidden="true" />Save layout</button>
+        </> : <button type="button" className="jv-btn" onClick={() => update(l => l, true)}><PencilSimple size={15} aria-hidden="true" />Edit Home</button>}
+      </header>
+      {saveError && <p className="jv-sub" role="alert">{saveError}</p>}
+      {adding && add.current && <Menu anchor={add.current} label="Add a widget" width={230} onClose={() => setAdding(false)}>
+        <div className="jv-menu-head">{hidden.length ? "Not on Home yet" : "Every widget is on Home"}</div>
+        {hidden.map(item => <MenuRow key={item.id} icon={<SquaresFour size={16} aria-hidden="true" />} onSelect={() => { update(l => change(l, item.id, { hidden: false })); setAdding(false); }}>{titleOf(item)}</MenuRow>)}
+      </Menu>}
+      <div className="jv-home" ref={scroll}>
+        {shown.length ? <div className="jv-widgets" ref={grid}>
+          {shown.map(item => <section key={item.id} data-widget={item.id} aria-label={titleOf(item)}
+            className={"jv-panel jv-widget" + (dragging === item.id ? " is-moving" : "") + (widgets[item.id].autoHeight ? " jv-widget--auto" : "")}
+            style={{ "--w": span(layout, item), "--rows": item.h } as React.CSSProperties}>
+            <WidgetContext.Provider value={controls(item)}>{body(item)}</WidgetContext.Provider>
+          </section>)}
+        </div> : <Empty icon={<SquaresFour size={24} aria-hidden="true" />} title="Home has no widgets"
+          action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => update(l => l, true)}><Plus size={14} aria-hidden="true" />Add widget</button>}>Add the ones you want to see when Jarvis opens.</Empty>}
+      </div>
+      <ChatComposer chat={chat} full reduced={reduced} composer={input}
+        onSend={() => { if (reduced) { navigate("chat"); return; } setLeaving(true); window.setTimeout(() => navigate("chat"), 220); }}
+        onVoice={() => { navigate("chat"); chat.dispatch({ type: "voice", active: true }); if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" }); }} />
+    </div>
+  </HomeRefresh.Provider>;
+}

@@ -1,13 +1,19 @@
 import ActivityKit
 import JarvisCore
 import SwiftUI
-import UIKit
 import WidgetKit
 
 @main
 struct JarvisWidgets: WidgetBundle {
     var body: some Widget {
         JarvisFactoryLiveActivityWidget()
+        JarvisAgendaSmallWidget()
+        JarvisHomeSmallWidget()
+        JarvisHomeMediumWidget()
+        JarvisHomeLargeWidget()
+        JarvisNotesSmallWidget()
+        JarvisNotesMediumWidget()
+        JarvisNotesLargeWidget()
         JarvisGymStepsWidget()
         JarvisGymWorkoutsWidget()
         JarvisGymMediumWidget()
@@ -16,12 +22,11 @@ struct JarvisWidgets: WidgetBundle {
         JarvisFactoryDoneWidget()
         JarvisFactoryMediumWidget()
         JarvisFactoryLargeWidget()
-        JarvisNotesSmallWidget()
-        JarvisNotesMediumWidget()
-        JarvisNotesLargeWidget()
-        JarvisHomeSmallWidget()
-        JarvisHomeMediumWidget()
-        JarvisHomeLargeWidget()
+        JarvisLockUpNextWidget()
+        JarvisLockTasksWidget()
+        JarvisLockFactoryWidget()
+        JarvisLockTalkWidget()
+        JarvisTalkControl()
     }
 }
 
@@ -32,30 +37,34 @@ struct JarvisFactoryLiveActivityWidget: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.center) {
-                    LockScreenFactoryTaskActivity(context: context)
+                    FactoryTaskActivitySurface(
+                        factoryTitle: context.attributes.factoryTitle,
+                        state: context.state.state,
+                        activity: context.state.activity,
+                        startedAt: context.attributes.startedAt,
+                        language: .default,
+                        taskTitle: context.attributes.title,
+                        phase: context.state.phase,
+                        flowStages: context.state.flowStages,
+                        isStale: context.isStale
+                    )
                 }
             } compactLeading: {
-                Image(systemName: symbol(for: context.state.phase))
+                FactoryIslandSymbol(phase: context.state.phase)
                     .accessibilityLabel(context.attributes.title)
             } compactTrailing: {
-                Text(context.state.state)
-                    .font(.caption2)
-                    .lineLimit(1)
-                    .accessibilityLabel(context.state.state)
+                FactoryIslandTrailing(
+                    state: context.state.state,
+                    phase: context.state.phase,
+                    startedAt: context.attributes.startedAt,
+                    stages: context.state.flowStages ?? [],
+                    language: .default
+                )
             } minimal: {
-                Image(systemName: symbol(for: context.state.phase))
+                FactoryIslandSymbol(phase: context.state.phase)
                     .accessibilityLabel("\(context.attributes.title), \(context.state.state)")
             }
-        }
-    }
-
-    private func symbol(for phase: String?) -> String {
-        switch phase {
-        case "waiting": "pause.circle"
-        case "done": "checkmark.circle"
-        case "failed": "exclamationmark.triangle"
-        case "cancelled": "xmark.circle"
-        default: "chevron.left.forwardslash.chevron.right"
+            .keylineTint(JarvisIslandTone.accent)
         }
     }
 }
@@ -63,24 +72,19 @@ struct JarvisFactoryLiveActivityWidget: Widget {
 private struct LockScreenFactoryTaskActivity: View {
     let context: ActivityViewContext<FactoryTaskActivityAttributes>
 
-    private var language: JarvisAppLanguage {
-        .default
-    }
-
     var body: some View {
-        let accent = JarvisPalette.shared.persistedSelection.primaryColor
         FactoryTaskActivitySurface(
             factoryTitle: context.attributes.factoryTitle,
             state: context.state.state,
             activity: context.state.activity,
             startedAt: context.attributes.startedAt,
-            language: language,
+            language: .default,
             taskTitle: context.attributes.title,
             phase: context.state.phase,
-            isStale: context.isStale,
-            accent: accent
+            flowStages: context.state.flowStages,
+            isStale: context.isStale
         )
-        .activityBackgroundTint(Color(uiColor: .secondarySystemBackground))
-        .activitySystemActionForegroundColor(accent)
+        .activityBackgroundTint(JarvisWidgetTone.raised)
+        .activitySystemActionForegroundColor(JarvisWidgetTone.accent)
     }
 }

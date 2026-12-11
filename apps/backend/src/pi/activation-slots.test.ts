@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
@@ -6,6 +7,21 @@ import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from './activation-slo
 const owner = '11111111-1111-4111-8111-111111111111';
 
 describe('combined PI background slots', () => {
+  it('reserves up to 30 turns after the owner raises the daily allowance', async () => {
+    let now = new Date('2026-11-19T07:00:00Z');
+    const proactive = createMemoryProactiveStore(owner);
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+    expect(await slots.status()).toMatchObject({ allowed: 12, remaining: 12 });
+    await proactive.settings.patch({ backgroundTurnsPerDay: 30 });
+    for (let turn = 1; turn <= 30; turn += 1) {
+      await expect(slots.reserve({ runId: `turn-${turn}`, eventCount: 1, activationType: 'event' }))
+        .resolves.toMatchObject({ allowed: true, status: { used: turn, remaining: 30 - turn } });
+      now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    }
+    await expect(slots.reserve({ runId: 'excess-turn', eventCount: 1, activationType: 'event' }))
+      .resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+  });
+
   it('shares event and scheduled reservations, survives restart, and enforces spacing and the owner allowance', async () => {
     let now = new Date('2026-11-19T09:00:00.000Z');
     const queue = createMemoryEventQueueStore();
@@ -14,37 +30,37 @@ describe('combined PI background slots', () => {
     const first = createPiBackgroundSlotService({ queue, proactive, now: () => now });
     expect(await first.reserve({
       runId: '00000000-0000-4000-8000-000000000001', eventCount: 3,
-      activationType: 'event', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).toMatchObject({ allowed: true });
     expect(await first.reserve({
       runId: '00000000-0000-4000-8000-000000000002', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00',
+      activationType: 'scheduled',
     })).toMatchObject({ allowed: false, reason: 'spaced' });
 
     const restarted = createPiBackgroundSlotService({ queue, proactive, now: () => now });
     expect((await restarted.status()).used).toBe(1);
     expect(await restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000003', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00',
+      activationType: 'scheduled',
     })).toMatchObject({ allowed: false, reason: 'spaced' });
 
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000004', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00',
+      activationType: 'scheduled',
     })).resolves.toMatchObject({ allowed: true });
     await expect(restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000005', eventCount: 1,
-      activationType: 'event', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000006', eventCount: 1,
-      activationType: 'event', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
   });
 
-  it('lets an event consume an early slot at night but keeps scheduled work in quiet hours off', async () => {
+  it('allows an overnight event wake while a scheduled run is held by quiet hours', async () => {
     const now = new Date('2026-11-19T00:30:00.000Z');
     const queue = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
@@ -52,11 +68,11 @@ describe('combined PI background slots', () => {
     const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
     await expect(slots.reserve({
       runId: '00000000-0000-4000-8000-000000000007', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00',
+      activationType: 'scheduled',
     })).resolves.toMatchObject({ allowed: false, reason: 'quiet_hours' });
     await expect(slots.reserve({
       runId: '00000000-0000-4000-8000-000000000008', eventCount: 1,
-      activationType: 'event', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: true });
     await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0 });
   });
@@ -70,7 +86,6 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000009',
       eventCount: 1,
       activationType: 'event',
-      satisfiedSlot: '2026-11-20T07:00',
       allowQuiet: true,
     });
     now = new Date('2026-11-19T23:01:00.000Z');
@@ -79,7 +94,6 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000010',
       eventCount: 1,
       activationType: 'event',
-      satisfiedSlot: '2026-11-20T07:00',
       allowQuiet: true,
     })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
   });
@@ -119,7 +133,96 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000013',
       eventCount: 0,
       activationType: 'scheduled',
-      satisfiedSlot: '2026-11-19T07:00',
     })).resolves.toMatchObject({ allowed: false, reason: 'quiet_hours' });
+  });
+
+  it('tops up the same reserved batch to the observed cumulative cost plus one response and keeps one daily turn', async () => {
+    const now = new Date('2026-11-19T10:00:00.000Z');
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+    const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
+    const runId = '00000000-0000-4000-8000-000000000014';
+
+    await expect(slots.reserve({
+      runId, eventCount: 1, activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6,
+    })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+
+    // Exactly fits: observed 0.4 DKK plus one 0.6 DKK request reserve.
+    await expect(slots.reserve({
+      runId, eventCount: 1, activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6,
+      continuationObservedDkk: 0.4,
+    })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+
+    // The next response would require 1.1 DKK total, so it is stopped before calling the provider.
+    await expect(slots.reserve({
+      runId, eventCount: 1, activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6,
+      continuationObservedDkk: 0.5,
+    })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 1 } });
+    expect(await slots.status()).toMatchObject({ used: 1, allowed: 1, remaining: 0 });
+
+    await proactive.spend.record({
+      runId, month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 0.4, createdAt: now,
+    });
+    await slots.reconcile(runId);
+    await expect(slots.reserve({
+      runId, eventCount: 1, activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6,
+      continuationObservedDkk: 0.4,
+    })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 1 } });
+
+    await expect(slots.reserve({
+      runId: '00000000-0000-4000-8000-000000000016', eventCount: 1,
+      activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6, continuationObservedDkk: 0.1,
+    })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 1 } });
+    expect(await slots.status()).toMatchObject({ used: 1, allowed: 1 });
+  });
+
+  it('does not continue a batch across the Copenhagen monthly budget boundary', async () => {
+    let now = new Date('2026-11-30T22:59:00.000Z');
+    const queue = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+    const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
+    const runId = '00000000-0000-4000-8000-000000000015';
+    await expect(slots.reserve({
+      runId, eventCount: 1, activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6,
+    })).resolves.toMatchObject({ allowed: true });
+
+    now = new Date('2026-11-30T23:01:00.000Z');
+    await expect(slots.reserve({
+      runId, eventCount: 1, activationType: 'event', allowQuiet: true, worstCaseDkk: 0.6,
+      continuationObservedDkk: 0.2,
+    })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 0 } });
+    expect(await slots.status()).toMatchObject({ used: 0, allowed: 1 });
+  });
+
+  it('holds background-only wakes to the share of the cap left for today, and lets owner wakes and scheduled looks through', async () => {
+    // 2026-11-21 in Copenhagen: ten days are left in November, today included. 31 - 11 spent before today = 2 DKK a day.
+    let now = new Date('2026-11-21T10:00:00.000Z');
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 30 });
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+    const spend = (runId: string, estimatedDkk: number, createdAt: string, kind?: 'scoring' | 'rehearsal') => proactive.spend.record({
+      runId, month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt), ...(kind ? { kind } : {}),
+    });
+    await spend(randomUUID(), 11, '2026-11-05T10:00:00.000Z');
+    await spend(randomUUID(), 0.5, '2026-11-21T08:00:00.000Z');
+    await spend(randomUUID(), 0.3, '2026-11-21T08:30:00.000Z', 'scoring');
+    // A rehearsal counts toward the month, never toward today's allowance.
+    await spend(randomUUID(), 5, '2026-11-21T09:00:00.000Z', 'rehearsal');
+    expect(await slots.status()).toMatchObject({ day: { todayDkk: 0.8, dailyAllowanceDkk: 2, spent: false } });
+
+    const reserve = (activationType: 'event' | 'scheduled', backgroundOnly = false, runId = randomUUID()) => slots.reserve({
+      runId, eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8, ...(backgroundOnly ? { backgroundOnly } : {}),
+    });
+    // Below the allowance a background wake runs, whatever it may cost; once today reaches 2 DKK the next one is refused.
+    const wake = randomUUID();
+    await expect(reserve('event', true, wake)).resolves.toMatchObject({ allowed: true });
+    await spend(wake, 1.2, '2026-11-21T10:05:00.000Z');
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(reserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+    await expect(reserve('event')).resolves.toMatchObject({ allowed: true });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(reserve('scheduled')).resolves.toMatchObject({ allowed: true });
   });
 });

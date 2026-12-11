@@ -327,7 +327,7 @@ describe('conversation blocks in the message store', () => {
       at: new Date('2026-11-16T10:00:00.000Z'),
       dayStart: new Date('2026-11-15T23:00:00.000Z'),
       maxMessages: 8,
-      replyNotification: { ownerObjectId: owner },
+      replyNotification: { ownerObjectId: owner, notificationTitle: 'Calendar update' },
     };
     const [first, retry] = await Promise.all([
       store.addProactiveMessage!(input),
@@ -362,6 +362,7 @@ describe('conversation blocks in the message store', () => {
     );
     expect(deliveries).toMatchObject([{
       messageId: first.message!.id, sessionId: session.id, proactiveText: input.text,
+      notificationTitle: 'Calendar update',
     }]);
 
     const piStore = createPiStore(pool);
@@ -376,6 +377,28 @@ describe('conversation blocks in the message store', () => {
       messageId: first.message!.id, text: input.text, rating: 'useful',
     });
     expect(await piStore.latestProactiveMessageFeedback(stranger, signal)).toBeUndefined();
+  });
+
+  it('delivers direct provider evidence outside the situation sample and rejects it after the source is disabled', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    const proactive = createProactiveStore(pool, owner);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const at = new Date();
+    const receipt = {
+      source: 'mail', ref: 'gmail-message:archived', identity: 'gmail-message:archived', label: 'Gmail message',
+      observedAt: '2025-11-11T08:30:00Z', verifiedAt: at.toISOString(), origin: 'direct' as const,
+    };
+    const send = (textHash: string) => conversations.addProactiveMessage!({
+      sessionId: session.id, text: 'I verified the venue in the original confirmation.', model: 'pi',
+      language: 'en', ownerObjectId: owner, runId: randomUUID(), textHash, evidence: [receipt], followUpIds: [],
+      at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 8,
+    });
+    expect((await send('a'.repeat(64))).status).toBe('stored');
+    await proactive.settings.patch({ sources: { mail: false } });
+    await expect(send('b'.repeat(64))).rejects.toThrow(/permission changed/u);
+    await proactive.settings.patch({ sources: { mail: true } });
+    await expect(send('c'.repeat(64))).rejects.toThrow(/permission changed/u);
   });
 
   it('refuses grant-held situation evidence after its authority generation advances', async () => {

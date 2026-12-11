@@ -1,6 +1,12 @@
-# App icon
+# App icons and logo
 
-- `jarvis.ico`: unchanged copy of `apps/web/public/favicon.ico`, containing 16, 32 and 48px orb artwork for the native window/taskbar.
-- `jarvis-orb.png`: unchanged copy of `apps/web/public/icon-512.png`, used by the browser and full-view title bar.
+The Jarvis logo is the filament orb held still at rest. Sizes of 64 px and up are drawn at their own size; do not
+recolour it, rotate it or put a ring or frame round it. The `.ico` files are built from the design system's PNGs
+(`logo/final2/png`): the tile from the dark app tile, the tray icons from the transparent marks.
 
-The live widget continues to use the shared Canvas orb renderer. These static app icons reuse the existing product artwork. Electron uses the application ID `com.jarvis.windows`; the preview is unpackaged and does not yet produce a branded installer or executable.
+- `jarvis.ico`: the orb on its own dark tile, 16 to 256 px, for the native window, taskbar, Start menu and notifications. `npm run package:windows` also uses it as the icon of the packaged `Jarvis.exe`, and `scripts/install-private.ps1` as the icon of `JarvisLauncher.exe`.
+- `jarvis-tray-on-dark.ico`, `jarvis-tray-on-light.ico`: the transparent mark for the tray, 16 to 32 px. The app shows the one that reads on the taskbar of the current Windows theme.
+- `logo/mark-on-dark-N.png`, `logo/mark-on-light-N.png`: the transparent mark for use inside the app, drawn for N pixels. `src/ui/JarvisLogo.tsx` picks the drawing for a size and the theme.
+- `orb-*.png`: pictures of the orb presets on the Appearance page.
+
+The live orb in the widget and in voice is drawn by `src/orb`; these files are still images. Electron uses the application ID `com.jarvis.windows`.

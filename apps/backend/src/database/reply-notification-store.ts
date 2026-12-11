@@ -38,6 +38,11 @@ export interface ClaimedReplyNotificationDelivery {
   readonly preview: string;
   readonly proactiveText: string | null;
   readonly subscriptionSummary: string | null;
+  readonly notificationTitle?: string | null;
+  readonly notificationBody?: string | null;
+  readonly proactiveRunId?: string | null;
+  readonly proactiveCategory?: string | null;
+  readonly morningCheckIn?: boolean;
   readonly expiresAt: Date;
   readonly attemptCount: number;
 }
@@ -101,6 +106,11 @@ interface ClaimedDeliveryRow {
   preview: string;
   proactive_text: string | null;
   subscription_summary: string | null;
+  notification_title: string | null;
+  notification_body: string | null;
+  proactive_run_id: string | null;
+  proactive_category: string | null;
+  morning_check_in: boolean;
   expires_at: Date;
   attempt_count: number;
 }
@@ -452,7 +462,16 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           SELECT d.id, CONVERT(nvarchar(36), r.registration_id) AS registration_id,
             r.device_token, CONVERT(varchar(20), d.jarvis_session_id) AS session_id,
             CONVERT(varchar(20), d.message_id) AS message_id,
-            d.notification_id, d.preview, proactive.message_text AS proactive_text, d.expires_at, d.attempt_count,
+            d.notification_id, d.preview, proactive.message_text AS proactive_text,
+            proactive.run_id AS proactive_run_id,
+            JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
+              '$.notificationTitle') AS notification_title,
+            JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
+              '$.notificationBody') AS notification_body,
+            JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
+              '$.category') AS proactive_category,
+            CAST(CASE WHEN scheduled.slot_key LIKE N'%T07:00' THEN 1 ELSE 0 END AS bit) AS morning_check_in,
+            d.expires_at, d.attempt_count,
             CASE WHEN proactive.run_id LIKE N'azure-cost:%' THEN
               JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END, '$.subscriptionSummary')
             END AS subscription_summary
@@ -467,6 +486,9 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
               AND receipt.session_id = d.jarvis_session_id
             ORDER BY receipt.id DESC
           ) AS proactive
+          LEFT JOIN dbo.proactive_runs AS scheduled
+            ON scheduled.id = TRY_CONVERT(uniqueidentifier, proactive.run_id)
+            AND scheduled.owner_object_id = d.owner_object_id
           WHERE d.lease_owner = @claimToken
           ORDER BY d.next_attempt_at, d.created_at;
           COMMIT TRANSACTION;`);
@@ -481,6 +503,11 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
         preview: row.preview,
         proactiveText: row.proactive_text,
         subscriptionSummary: row.subscription_summary,
+        notificationTitle: row.notification_title,
+        notificationBody: row.notification_body,
+        proactiveRunId: row.proactive_run_id,
+        proactiveCategory: row.proactive_category,
+        morningCheckIn: row.morning_check_in,
         expiresAt: row.expires_at,
         attemptCount: row.attempt_count,
       }));

@@ -1,0 +1,2 @@
+DROP INDEX UX_proactive_event_batches_digest_window ON dbo.proactive_event_batches;
+ALTER TABLE dbo.proactive_event_batches DROP COLUMN digest_window;

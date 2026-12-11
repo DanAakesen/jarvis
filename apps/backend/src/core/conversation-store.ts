@@ -37,7 +37,7 @@ export interface ProactiveConversationEvidence {
   readonly label: string;
   readonly observedAt: string | null;
   readonly verifiedAt: string;
-  readonly origin?: 'event' | 'situation';
+  readonly origin?: 'event' | 'situation' | 'direct';
   readonly materialHash?: string | null;
 }
 
@@ -136,7 +136,8 @@ export interface ConversationStore {
     readonly replyNotification?: {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
-      /** Bounded source/policy evidence for proactive continuity; never enters the APNs payload. */
+      readonly notificationTitle?: string;
+      /** Bounded source/policy evidence for proactive continuity; only a `notificationBody` in it reaches the APNs payload. */
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
   }): Promise<ConversationMessage | null>;
@@ -155,8 +156,22 @@ export interface ConversationStore {
     readonly replyNotification?: {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
+      readonly notificationTitle?: string;
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
+    /**
+     * PI action receipts this message tells the owner about, for the run in `runId`. Coverage commits in the same transaction as the
+     * message and its outbox, so a failure stores none of them and a stored message never leaves its receipts pending.
+     * Without `claimToken` each listed receipt that is still pending is covered and unknown ids are ignored. With `claimToken`
+     * (recovery delivery) each id must be pending and leased to that token, or the whole write is refused with SQL error 51003 and
+     * nothing is stored.
+     */
+    readonly actionReceipts?: {
+      readonly actionIds: readonly string[];
+      readonly claimToken?: string;
+    };
+    /** The message is a receipt for an autonomous action: it does not count toward the daily proactive message limit. */
+    readonly actionReceipt?: boolean;
     readonly at: Date;
     readonly dayStart: Date;
     readonly maxMessages: number;
@@ -177,6 +192,8 @@ export interface ConversationStore {
   getLatestDanMessageText?(sessionId: string): Promise<string | null>;
   /** The owner's own messages on every channel since a time, oldest first, at most 100. Used by the daily missed-capture audit. */
   readDanMessagesSince?(since: Date, limit: number): Promise<ReadonlyArray<{ readonly id: string; readonly text: string; readonly at: Date }>>;
+  /** Dan's messages after a durable identity cursor, oldest first; excludes runtime-test sessions. */
+  readDanMessagesAfter?(messageId: string, limit: number): Promise<ReadonlyArray<{ readonly id: string; readonly text: string; readonly at: Date }>>;
   /** Newest-first user chat text only; defaults to five messages and permits at most twenty. */
   readRecentUserMessages(limit?: number): Promise<string[]>;
   getHistory(input: {

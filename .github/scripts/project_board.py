@@ -5,7 +5,7 @@ Board columns (the project's Status field):
   Needs Dan    open, unclaimed issue labelled needs-decision (waiting for Dan's answer)
   (deferred)   open, unclaimed issue labelled deferred stays in Backlog
   Ready        open, not blocked, no worker label, no open linked PR
-  In progress  open issue with a worker label (Codex, Copilot, Dan, Jarvis) or an open draft PR
+  In progress  open issue with a worker label (Codex, Copilot, CopilotLocal, Dan, Jarvis) or an open draft PR
                (a parked draft PR on a needs-decision issue stays in Needs Dan)
   In review    open issue with an open, non-draft linked PR
   Done         closed issue; the project's built-in "Item closed" workflow sets it, and
@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-WORKER_LABELS = {"Codex", "Copilot", "Dan", "Jarvis"}
+WORKER_LABELS = {"Codex", "Copilot", "CopilotLocal", "Dan", "Jarvis"}
 LINKED_ISSUE = re.compile(r"\b(?:fixes|closes|resolves)\s+#(\d+)\b", re.IGNORECASE)
 STATUSES = ("Backlog", "Needs Dan", "Ready", "In progress", "In review")
 DECISION_LABEL = "needs-decision"

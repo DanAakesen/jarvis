@@ -8,7 +8,7 @@ const ignored = new Set((
   'jeg mig min mit om fra og med til på når som der er alle alt gerne omkring nyheder opdateringer nyt nye opslag besked'
 ).split(/\s+/u));
 const actions: string[][] = [
-  ['release', 'releases', 'released', 'launch', 'launches', 'launched'],
+  ['release', 'releases', 'released', 'launch', 'launches', 'launched', 'available', 'availability'],
   ['outage', 'outages', 'downtime', 'down'],
   ['reset', 'resets', 'resetting'],
   ['increase', 'increases', 'increased', 'raised'],
@@ -44,8 +44,10 @@ function queryTerm(term: Term): string {
   return quoted.length === 1 ? quoted[0]! : '(' + quoted.join(' OR ') + ')';
 }
 
+const exclusions = /\b(?:but\s+not|(?:do\s+not|don't|never)\s+(?:show|include|send)|not\s+interested\s+in|except(?:\s+for)?|excluding|exclude|ignore|avoid|without|not|undtagen|uden|ikke)\b/iu;
+
 export function compileXInterest(interest: string) {
-  const [include = '', ...exclude] = interest.split(/\b(?:but\s+not|(?:do\s+not|don't|never)\s+(?:show|include|send)|not\s+interested\s+in|except(?:\s+for)?|excluding|exclude|ignore|avoid|without|not|undtagen|uden|ikke)\b/iu);
+  const [include = '', ...exclude] = interest.split(exclusions);
   const alternatives = include.split(/\s+(?:or|eller)\s+/iu).map(terms);
   if (!alternatives.length || alternatives.length > 4 || alternatives.some(group => !group.length)) return null;
   // "Codex limits reset or increase" shares its subject across both predicates.
@@ -86,14 +88,44 @@ export function compileXInterest(interest: string) {
     const excluded = group[0]!.map(word => ' -"' + word + '"').join('');
     if (Buffer.byteLength(query + excluded) <= 440) query += excluded;
   }
+  const excluded = (text: string) => {
+    const body = ' ' + words(text).join(' ') + ' ';
+    const present = (term: Term) => term.some(word => body.includes(' ' + word + ' '));
+    return negative.some(group => group.every(present));
+  };
   return {
     query,
+    excluded,
     matches(text: string) {
       const body = ' ' + words(text).join(' ') + ' ';
       const present = (term: Term) => term.some(word => body.includes(' ' + word + ' '));
-      return !negative.some(group => group.every(present)) && alternatives.some(group => group.every(present));
+      return !excluded(text) && alternatives.some(group => group.every(present));
     },
   };
 }
 
-export const canMatchXInterest = (interest: string): boolean => compileXInterest(interest) !== null;
+// Separate listed interests before applying the within-clause AND/OR logic. Preserve quoted phrases
+// and explicit exclusions. A comma introducing "including ..." qualifies the preceding subject.
+export function compileWatchInterests(interest: string) {
+  const clauses: string[] = [];
+  const exclusionAt = interest.search(exclusions);
+  const positive = exclusionAt < 0 ? interest : interest.slice(0, exclusionAt);
+  const excluded = exclusionAt < 0 ? '' : ' ' + interest.slice(exclusionAt);
+  let start = 0;
+  for (const delimiter of positive.matchAll(/"[^"]*"|“[^”]*”|[,;\n]+|\.(?=\s+\p{Lu})|\s+(?:and updates? (?:to|on)|formerly known as)\s+/gu)) {
+    if (delimiter[0].startsWith('"') || delimiter[0].startsWith('“')) continue;
+    const end = delimiter.index + delimiter[0].length;
+    if (delimiter[0] === ',' && /^\s*(?:including|such as|for example)\b/iu.test(positive.slice(end))) continue;
+    const clause = positive.slice(start, delimiter.index).trim();
+    if (clause) clauses.push(clause);
+    start = end;
+  }
+  const last = positive.slice(start).trim();
+  if (last) clauses.push(last);
+  return clauses.flatMap(clause => {
+    const compiled = compileXInterest(clause + excluded);
+    return compiled ? [compiled] : [];
+  });
+}
+
+export const canMatchXInterest = (interest: string): boolean => compileWatchInterests(interest).length > 0;

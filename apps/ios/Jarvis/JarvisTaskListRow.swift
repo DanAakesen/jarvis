@@ -2,157 +2,126 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// Shared task anatomy, inside a native List so swipe completion remains available.
+/// A task in the Tasks page (`.jv-task`, ScreenPhoneTasks): the 3 by 14 priority mark, the checkbox, the title with
+/// its list underneath, and the day or time at the end. The checkbox completes; the rest of the row opens the task
+/// in place. Swipe actions are added by the page.
 struct JarvisTaskListRow: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
-    @ScaledMetric(relativeTo: .subheadline) private var maximumDueWidth: CGFloat = 120
     let task: VaultTask
-    let copy: JarvisNotesCopy
-    let today: String
-    let isFirst: Bool
-    let isLast: Bool
-    var accessibilityPrefix = "notes.task"
+    let detail: String
+    let meta: String?
+    let isLate: Bool
+    var isLocked = false
+    let completeLabel: String
+    let identifier: String
+    let onToggle: () -> Void
     let onOpen: () -> Void
-
-    private var priorityColor: Color {
-        switch task.priority {
-        case .high: .red
-        case .medium: JarvisDesignTokens.primaryAccent
-        case .normal: .secondary
-        }
-    }
-
-    private var priority: String {
-        switch task.priority {
-        case .high: copy.priorityHigh
-        case .medium: copy.priorityMedium
-        case .normal: copy.priorityNormal
-        }
-    }
-
-    private var scope: String { task.scope == .work ? copy.work : copy.personal }
-    private var overdue: Bool { task.dueDate.map { $0 < today } ?? false }
-
-    private var due: String? {
-        let time = task.dueTime.map { JarvisNotesLocalization.formattedDueTime($0, language: copy.language) }
-        guard let day = task.dueDate, day != today else { return time }
-        let input = DateFormatter()
-        input.locale = Locale(identifier: "en_US_POSIX")
-        input.calendar = Calendar(identifier: .gregorian)
-        input.timeZone = TimeZone(secondsFromGMT: 0)
-        input.dateFormat = "yyyy-MM-dd"
-        let date: String
-        if let value = input.date(from: day) {
-            let output = DateFormatter()
-            output.locale = copy.language.locale
-            output.calendar = input.calendar
-            output.timeZone = input.timeZone
-            output.setLocalizedDateFormatFromTemplate(day.prefix(4) == today.prefix(4) ? "EEE d MMM" : "d MMM yyyy")
-            date = output.string(from: value)
-        } else {
-            date = day
-        }
-        return [date, time].compactMap { $0 }.joined(separator: " ")
-    }
-
-    private var shape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(
-            topLeadingRadius: isFirst ? JarvisDesignTokens.surfaceRadius : 0,
-            bottomLeadingRadius: isLast ? JarvisDesignTokens.surfaceRadius : 0,
-            bottomTrailingRadius: isLast ? JarvisDesignTokens.surfaceRadius : 0,
-            topTrailingRadius: isFirst ? JarvisDesignTokens.surfaceRadius : 0
-        )
-    }
+    @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        JarvisRowButton(identifier: "\(accessibilityPrefix).open", action: onOpen) {
-            HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
-                Image(systemName: "checklist")
-                    .font(.system(size: iconSize, weight: .regular))
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                    .frame(width: iconSize + JarvisPageHeaderMetrics.rowLineSpacing,
-                           height: iconSize + JarvisPageHeaderMetrics.rowLineSpacing)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                    title
-                    if dynamicTypeSize.isAccessibilitySize {
-                        metadata
-                        dueLabel
-                    } else {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            metadata
-                            Spacer(minLength: JarvisPageHeaderMetrics.actionSpacing)
-                            dueLabel
-                                .frame(maxWidth: maximumDueWidth, alignment: .trailing)
-                                .fixedSize(horizontal: false, vertical: true)
+        let palette = design.palette
+        HStack(spacing: JarvisTaskMetrics.gap) {
+            RoundedRectangle(cornerRadius: JarvisTaskMetrics.markRadius, style: .continuous)
+                .fill(markColor)
+                .frame(width: JarvisTaskMetrics.markWidth, height: JarvisTaskMetrics.markHeight)
+                .accessibilityHidden(true)
+            Button(action: onToggle) {
+                JarvisCheckMark(isChecked: false)
+                    .frame(width: JarvisTaskMetrics.control, height: JarvisTaskMetrics.touch)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isLocked)
+            .accessibilityLabel(completeLabel)
+            .accessibilityIdentifier("\(identifier).complete")
+            Button(action: onOpen) {
+                HStack(spacing: JarvisTaskMetrics.gap) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(JarvisTaskTitle.formatted(task.text))
+                            .font(JarvisFont.font(size: 14, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                        Text(detail)
+                            .font(JarvisFont.font(size: 11.5))
+                            .foregroundStyle(palette.inkFaint)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let meta {
+                        HStack(spacing: JarvisTaskMetrics.gapSmall) {
+                            if task.remindAtDue == true {
+                                Image(systemName: JarvisTaskMetrics.bell).font(JarvisFont.font(size: 10, weight: .medium))
+                                    .accessibilityHidden(true)
+                            }
+                            Text(meta).font(JarvisFont.font(size: 12)).monospacedDigit()
                         }
+                        .foregroundStyle(isLate ? palette.critical : palette.inkFaint)
                     }
                 }
+                .frame(minHeight: JarvisTaskMetrics.rowHeight)
+                .contentShape(Rectangle())
             }
-            .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
-            .jarvisListRow(separator: !isLast)
+            .buttonStyle(.plain)
+            .disabled(isLocked)
+            .accessibilityIdentifier("\(identifier).open")
         }
-        .accessibilityLabel(JarvisTaskTitle.plain(task.text))
-        .accessibilityValue([scope, priority, due].compactMap { $0 }.joined(separator: ", "))
-        .jarvisRowSurface(shape)
+        .padding(.horizontal, JarvisTaskMetrics.inset)
+        .frame(minHeight: JarvisTaskMetrics.rowHeight)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("\(accessibilityPrefix).row.\(task.id)")
+        .accessibilityIdentifier(identifier)
     }
 
-    private var title: some View {
-        Text(JarvisTaskTitle.formatted(task.text))
-            .font(.body)
-            .foregroundStyle(.primary)
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-            .fixedSize(horizontal: false, vertical: true)
+    private var markColor: Color {
+        let palette = design.palette
+        switch task.priority {
+        case .high: return palette.critical
+        case .medium: return palette.caution
+        case .normal: return palette.track
+        }
     }
+}
 
-    private var metadata: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                scopeLabel
-                priorityLabel
+/// The short day text at the end of a row: a time or "Today", "Yesterday", "Tomorrow", a weekday for the coming
+/// week, otherwise the date.
+enum JarvisTaskMeta {
+    private static let calendar: Calendar = {
+        var value = Calendar(identifier: .gregorian)
+        value.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        return value
+    }()
+
+    static func text(for task: VaultTask, today: String, language: JarvisAppLanguage) -> String? {
+        let time = task.dueTime.map { JarvisNotesLocalization.formattedDueTime($0, language: language) }
+        guard let day = task.dueDate else { return time }
+        if day == today { return time ?? JarvisNotesLocalization.string(.today, language: language) }
+        let label: String
+        if let date = parse(day), let base = parse(today) {
+            let delta = calendar.dateComponents([.day], from: base, to: date).day ?? 0
+            switch delta {
+            case -1: label = JarvisNotesLocalization.string(.yesterday, language: language)
+            case 1: label = JarvisNotesLocalization.string(.tomorrow, language: language)
+            case 2...6: label = format(date, "EEE", language)
+            default:
+                let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: base)
+                label = format(date, sameYear ? "d MMM" : "d MMM yyyy", language)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                scopeLabel
-                priorityLabel
-            }
+        } else {
+            label = day
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
+        return [label, time].compactMap { $0 }.joined(separator: " ")
     }
 
-    private var scopeLabel: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(task.scope == .work ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.notesFolderPersonal)
-                .frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            Text(scope).fixedSize()
-        }
+    private static func parse(_ value: String) -> Date? {
+        let parts = value.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
     }
 
-    @ViewBuilder private var priorityLabel: some View {
-        if task.priority != .normal {
-            // List's automatic Label style can hide the word and give the symbol
-            // an expanded row proposal. Keep this compact metadata explicit.
-            HStack(spacing: 3) {
-                Image(systemName: "flag").accessibilityHidden(true)
-                Text(priority)
-            }
-            .foregroundStyle(priorityColor)
-            .fixedSize()
-        }
-    }
-
-    @ViewBuilder private var dueLabel: some View {
-        if let due {
-            Text(due)
-                .font(.subheadline)
-                .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                .foregroundStyle(overdue ? Color.red : Color.secondary)
-        }
+    private static func format(_ date: Date, _ template: String, _ language: JarvisAppLanguage) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = language.locale
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        return formatter.string(from: date)
     }
 }

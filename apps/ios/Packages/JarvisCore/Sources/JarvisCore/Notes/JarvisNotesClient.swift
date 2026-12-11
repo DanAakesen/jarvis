@@ -18,6 +18,33 @@ public struct VaultNoteSummary: Codable, Equatable, Sendable, Identifiable {
     public var id: String { path }
 }
 
+public enum JarvisInboxScope: String, Codable, Equatable, Sendable {
+    case work
+    case personal
+}
+
+public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let path: String
+    public let title: String
+    public let excerpt: String
+    public let scope: JarvisInboxScope?
+    public let date: String?
+    public let closed: Bool
+
+    public var isValid: Bool {
+        id.range(of: "^[0-9a-f]{8,32}$", options: .regularExpression) != nil &&
+            path.hasPrefix("Inbox/") && path.hasSuffix(".md") && path.count <= 180 &&
+            !path.split(separator: "/").contains("..") && title.count <= 120 && excerpt.count <= 280 &&
+            (date.map { $0.range(of: "^\\d{4}-\\d{2}-\\d{2}$", options: .regularExpression) != nil } ?? true)
+    }
+}
+
+private struct InboxItemsEnvelope: Decodable {
+    let items: JarvisLossyArray<JarvisInboxItem>
+    let truncated: Bool
+}
+
 public struct VaultNotePage: Codable, Equatable, Sendable {
     public let notes: [VaultNoteSummary]
     public let limit: Int
@@ -201,21 +228,6 @@ public struct VaultTaskGroups: Equatable, Sendable {
 public enum JarvisNotesLogic {
     public static let maximumNoteBytes = 256 * 1024
 
-    public enum SwipeAction: Equatable, Sendable {
-        case none, pin, delete
-    }
-
-    public static let pinSwipeDistance = 72.0
-    public static let deleteSwipeDistance = 160.0
-
-    /// A pinned row has one swipe action, unpin, at any length past the short detent: overshooting it must never
-    /// ask to delete the note (`allowsDelete` is false there).
-    public static func swipeAction(distance: Double, allowsDelete: Bool = true) -> SwipeAction {
-        if allowsDelete, distance >= deleteSwipeDistance { return .delete }
-        if distance >= pinSwipeDistance { return .pin }
-        return .none
-    }
-
     public static func notePath(folder: String, title: String) -> String? {
         guard validFolder(folder), !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let decomposed = title.precomposedStringWithCanonicalMapping
@@ -324,6 +336,24 @@ public final class JarvisNotesClient: Sendable {
         try await client.conditionalGet(path: ["notes", "tree"], validator: validator) {
             try Self.parseTree($0.body)
         }
+    }
+
+    public func inboxItems(scope: JarvisInboxScope? = nil) async throws -> [JarvisInboxItem] {
+        let response = try await request(
+            method: .get,
+            path: ["inbox", "items"],
+            query: [
+                URLQueryItem(name: "limit", value: "200"),
+                URLQueryItem(name: "scope", value: scope?.rawValue),
+            ].filter { $0.value != nil },
+            idempotent: true
+        )
+        guard response.body.count <= 512 * 1024,
+              let envelope = try? JSONDecoder().decode(InboxItemsEnvelope.self, from: response.body) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        // One note that does not fit the app's checks is left out; it does not hide the rest of the Inbox.
+        return Array(envelope.items.elements.filter(\.isValid).prefix(200))
     }
 
     private static func parseTree(_ body: Data) throws -> VaultNoteTree {
@@ -500,20 +530,6 @@ public final class JarvisNotesClient: Sendable {
         } catch JarvisClientError.responseDecodingFailure {
             throw JarvisNotesClientError.writeOutcomeUnknown
         }
-    }
-
-    public func deleteGymLift(path: String, sha: String) async throws {
-        guard JarvisGymLogNote.parse(path: path) != nil, Self.validGitSHA(sha) else {
-            throw JarvisNotesClientError.invalidRequest
-        }
-        // Owner action on this exact version; never retry an uncertain deletion.
-        let response = try await request(
-            method: .delete, path: ["notes", "gym-lift"],
-            body: try JSONEncoder().encode(["path": path, "sha": sha]),
-            idempotent: false, additionalSuccessStatuses: [409]
-        )
-        if response.statusCode == 409 { throw conflict(from: response.body) }
-        guard response.statusCode == 204 else { throw JarvisNotesClientError.writeOutcomeUnknown }
     }
 
     public func createFolder(path: String) async throws -> VaultFolderWrite {

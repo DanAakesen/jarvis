@@ -10,11 +10,11 @@ import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
 import { setJarvisModelTool } from './model-tools.js';
-import { getCurrentLocationTool, getSettingsTool, updateSettingsTool } from './settings-tools.js';
+import { getCurrentLocationTool, getSettingsTool, updateProfileTool, updateSettingsTool } from './settings-tools.js';
+import { proactiveXWatchTool } from '../proactive/x-watch-tool.js';
 import { renewCredentialTool } from './credential-tools.js';
 import { manageFoundryAgentTool } from './foundry-agents.js';
 import { manageModelDeploymentTool, registerModelDeploymentRoutes } from './model-deployments.js';
-import { setAwayModeTool, setPresenceModeTool } from './away-mode.js';
 import { getStatusSummaryTool } from './status.js';
 import { getSystemHealthTool } from './system-health.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
@@ -81,7 +81,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, setPresenceModeTool, setAwayModeTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerModelDeploymentRoutes(app);
@@ -105,7 +105,7 @@ export const coreModule: BackendModule = {
       },
     } } }, async (request, reply) => {
       if (!request.principal) return reply.code(401).send({ error: 'Unauthorized' });
-      reply.header('Cache-Control', 'private, max-age=30');
+      reply.header('Cache-Control', 'no-store');
       const [snapshot, vaultMirror] = await Promise.all([
         app.systemStatusReader.read(),
         app.vaultMirrorStatusReader?.readForStatus(),
@@ -142,7 +142,10 @@ export const coreModule: BackendModule = {
     });
     app.get('/health', {
       schema: { response: { 200: { type: 'object', properties: { status: { type: 'string', const: 'ok' } }, required: ['status'], additionalProperties: false } } },
-    }, async () => ({ status: 'ok' }));
+    }, async (_request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return { status: 'ok' };
+    });
     app.get('/me', {
       schema: {
         response: {

@@ -1,8 +1,157 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
+  compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX, isOwnerEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
+import { dayBudget } from '../budget.js';
+import { monthKey } from '../time.js';
+import { withSafeContent } from './content.js';
+import { normalizeSignals } from './priority/signals.js';
+import { decayFactor } from './priority/scoring.js';
+import {
+  type EventExplainQuery, type EventPriority, type EventPriorityRecord, type EventSignals, type TrackRecord,
+} from './priority/types.js';
+
+export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
+export type DigestOutcome = (typeof digestOutcomes)[number];
+const outreachHoldLabels = {
+  missing_evidence: 'The source evidence could not be verified.',
+  source_policy: 'The source, category or scope is turned off.',
+  repeat: 'This update was already sent.',
+  message_limit: 'The daily notification limit was reached.',
+  invalid_message: 'The message or delivery details were incomplete.',
+  delivery_error: 'Jarvis could not add the update to Chat.',
+} as const;
+export type OutreachHoldReason = keyof typeof outreachHoldLabels;
+
+/**
+ * Which refusal of `message_dan` held an outreach, as a short fixed code that names no message and no personal data. Every code
+ * belongs to one hold reason. The stored outcome appends it (`background_outreach:held:<reason>:<code>`), as does the run log.
+ * Keep each code at 19 characters or fewer: a scheduled run keeps the outcome in a 64-character reason column.
+ */
+const outreachRefusalReasons = {
+  event_unknown: 'missing_evidence',
+  evidence_invalid: 'missing_evidence',
+  secret_marker: 'missing_evidence',
+  future_time: 'missing_evidence',
+  too_old: 'missing_evidence',
+  // No longer raised (#2263); kept so outcomes stored with it still read back as a known code.
+  sources_mismatch: 'missing_evidence',
+  no_identity_time: 'missing_evidence',
+  no_evidence: 'missing_evidence',
+  event_unnamed: 'missing_evidence',
+  followup_unverified: 'missing_evidence',
+  source_off_since: 'missing_evidence',
+  no_match: 'missing_evidence',
+  weather_unsupported: 'missing_evidence',
+  followup_stale: 'missing_evidence',
+  policy_off: 'source_policy',
+  x_inbox_only: 'source_policy',
+  x_notified: 'repeat',
+  duplicate_text: 'repeat',
+  daily_limit: 'message_limit',
+  event_repeat: 'invalid_message',
+  metadata_invalid: 'invalid_message',
+  text_invalid: 'invalid_message',
+  delivery_refused: 'delivery_error',
+  delivery_failed: 'delivery_error',
+} as const satisfies Record<string, OutreachHoldReason>;
+export type OutreachRefusalCode = keyof typeof outreachRefusalReasons;
+export const outreachRefusalCodes = Object.keys(outreachRefusalReasons) as readonly OutreachRefusalCode[];
+export const outreachRefusalReason = (code: OutreachRefusalCode): OutreachHoldReason => outreachRefusalReasons[code];
+
+function knownRefusalCode(reason: OutreachHoldReason, code: string | undefined): OutreachRefusalCode | undefined {
+  return code !== undefined && Object.hasOwn(outreachRefusalReasons, code) &&
+    outreachRefusalReasons[code as OutreachRefusalCode] === reason ? code as OutreachRefusalCode : undefined;
+}
+
+/** Holds PI can correct (its evidence, its message, a failed delivery) give events back for another wake (#2263); the owner's own switches and limits do not. */
+const correctableHolds: ReadonlySet<OutreachHoldReason> = new Set(['missing_evidence', 'invalid_message', 'delivery_error']);
+export const isCorrectableHold = (reason: OutreachHoldReason): boolean => correctableHolds.has(reason);
+
+/** The hold a waiting event carries back from the wake that held it: its stored receipt, read back. Anything else is no hold. */
+export function returnedHold(stored: string | null | undefined): { reason: OutreachHoldReason; code?: OutreachRefusalCode; label: string } | undefined {
+  const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
+  if (prefix !== 'background_outreach' || outcome !== 'held' || extra.length > 0 || !reason || !Object.hasOwn(outreachHoldLabels, reason)) return undefined;
+  const held = reason as OutreachHoldReason;
+  const known = knownRefusalCode(held, code);
+  if (code !== undefined && !known) return undefined;
+  return { reason: held, ...(known ? { code: known } : {}), label: outreachHoldLabels[held] };
+}
+
+/** How an event that came back held ended, with its hold kept: the server told the owner after the tries, or a later wake sent nothing. */
+export function afterHoldReceipt(ending: 'held_notice_sent' | 'quiet_after_hold', hold: { reason: OutreachHoldReason; code?: OutreachRefusalCode }): string {
+  const known = knownRefusalCode(hold.reason, hold.code);
+  return `${ending}:${hold.reason}${known ? `:${known}` : ''}`;
+}
+
+export interface DigestDecision {
+  readonly at: Date;
+  readonly outcome: DigestOutcome;
+  readonly reason?: string;
+}
+
+export type BackgroundOutreachOutcome = 'sent' | 'quiet' | 'held';
+export interface BackgroundOutreachDecision {
+  readonly at: Date;
+  readonly outcome: BackgroundOutreachOutcome;
+  readonly reason?: string;
+}
+
+export function backgroundOutreachReceipt(outcome: 'held', reason: OutreachHoldReason, code?: OutreachRefusalCode): string;
+export function backgroundOutreachReceipt(outcome: 'sent' | 'quiet'): string;
+export function backgroundOutreachReceipt(outcome: BackgroundOutreachOutcome, reason?: OutreachHoldReason, code?: OutreachRefusalCode): string {
+  if (outcome !== 'held') return `background_outreach:${outcome}`;
+  const held = reason ?? 'delivery_error';
+  const known = knownRefusalCode(held, code);
+  return `background_outreach:held:${held}${known ? `:${known}` : ''}`;
+}
+
+export function digestHeldReceipt(reason: OutreachHoldReason, code?: OutreachRefusalCode): string {
+  const known = knownRefusalCode(reason, code);
+  return `digest outreach held:${reason}${known ? `:${known}` : ''}`;
+}
+
+/** An outcome read back from storage. The refusal code is optional and must belong to the hold reason; any other extra segment is not ours. */
+export function backgroundOutreachDecision(at: Date, stored: string | null): BackgroundOutreachDecision | null {
+  const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
+  if (prefix !== 'background_outreach' || extra.length > 0) return null;
+  if (outcome === 'sent' || outcome === 'quiet') return reason === undefined && code === undefined ? { at, outcome } : null;
+  if (outcome !== 'held' || !reason || !Object.hasOwn(outreachHoldLabels, reason)) return null;
+  if (code !== undefined && !knownRefusalCode(reason as OutreachHoldReason, code)) return null;
+  return { at, outcome, reason: outreachHoldLabels[reason as OutreachHoldReason] };
+}
+
+/** Clients before the refusal code accept only `background_outreach:held:<reason>`; the code is for the event log, the run log and the owner's diagnostics. */
+export function withoutRefusalCode(stored: string | null): string | null {
+  const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
+  return prefix === 'background_outreach' && outcome === 'held' && reason !== undefined && extra.length === 0 &&
+    Object.hasOwn(outreachHoldLabels, reason) && knownRefusalCode(reason as OutreachHoldReason, code)
+    ? `${prefix}:${outcome}:${reason}` : stored;
+}
+
+/** What counts, when learning which classes of event the owner wants to hear about, as a message sent or as silence. */
+export const sentOutcomes = [backgroundOutreachReceipt('sent'), 'digest sent outreach'] as const;
+export const quietOutcomes = [backgroundOutreachReceipt('quiet'), 'digest chose silence'] as const;
+
+export function trackedOutcome(stored: string | null): 'sent' | 'quiet' | undefined {
+  if (stored === null) return undefined;
+  if ((sentOutcomes as readonly string[]).includes(stored)) return 'sent';
+  return (quietOutcomes as readonly string[]).includes(stored) ? 'quiet' : undefined;
+}
+
+/** Rank given to events without a score so they are scored before anything else is ordered. */
+export const UNSCORED_RANK = 101;
+
+export function digestDecision(at: Date, stored: string | null): DigestDecision | null {
+  // Only the first segment after the status is the hold reason; a refusal code may follow it.
+  const [status, reason] = stored?.split(':', 2) ?? [];
+  const outcome = digestOutcomes.find(value => value === status);
+  if (!outcome) return null;
+  const label = reason && Object.hasOwn(outreachHoldLabels, reason)
+    ? outreachHoldLabels[reason as OutreachHoldReason] : undefined;
+  return { at, outcome, ...(label ? { reason: label } : {}) };
+}
 
 export interface EventSettlement {
   id: string;
@@ -12,12 +161,32 @@ export interface EventSettlement {
   batchId?: string;
   /** State/policy invalidations can be reactivated by a later valid observation. */
   reopenable?: boolean;
+  /** The still-waiting event that stands for this one in a burst; its collapsed count grows by `collapsedCount`. */
+  collapsedInto?: string;
+  collapsedCount?: number;
+}
+
+/** What the priority screening reads and writes. The scheduled sweeps still use `claim`'s owner-first, arrival order. */
+export interface PriorityQueueStore {
+  /**
+   * Due events with their signals and score, in the order the screening will claim them: unscored first, then by decayed
+   * score. Decay is computed by the store from the stored score and the timestamps, so the window is the effective order
+   * and an old high score cannot crowd out a newer event. Nothing is claimed.
+   */
+  peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }): Promise<QueuedEvent[]>;
+  /** Stores scores on events that are still waiting. */
+  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority }[]): Promise<void>;
+  /** Claims exactly these events when they are still due, in the order given. */
+  claimIds(now: Date, ids: readonly string[], leaseMs: number): Promise<QueuedEvent[]>;
+  /** How events of each class ended since `since`, keyed by `source:kind`. */
+  outcomeStats(since: Date): Promise<ReadonlyMap<string, TrackRecord>>;
+  /** Score, reasons and timing of events, without their content. */
+  explain(query: EventExplainQuery): Promise<EventPriorityRecord[]>;
 }
 
 export interface EventBatchReservation {
   readonly at: Date;
   readonly activationType: 'event' | 'scheduled';
-  readonly satisfiedSlot: string | null;
 }
 
 export interface EventBatchReserveInput {
@@ -27,21 +196,35 @@ export interface EventBatchReserveInput {
     readonly at: Date;
     readonly dayStart: Date;
     readonly quiet: boolean;
-    readonly satisfiedSlot: string | null;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
+  /**
+   * Only background events woke PI. Such a wake is also refused once today's wake and scoring spend reaches the daily allowance
+   * (`dayBudget`). Owner-class wakes and scheduled looks answer only to the monthly cap and the daily turn fuse.
+   */
+  readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
   readonly worstCaseDkk: number;
+  readonly digestWindow?: string;
   /** Memory-store fallback; SQL reads the owner setting inside the reservation transaction. */
   readonly fallbackAllowed: number;
+  /** Existing batch only: actual cumulative cost observed so far before another PI response. */
+  readonly continuationObservedDkk?: number;
+  /** Memory-store fallback for the same admission check; SQL reads both values in its transaction. */
+  readonly fallbackBudgetDkk?: number;
+  readonly fallbackSpentDkk?: number;
+  readonly fallbackSpentDkkForMonth?: (month: string) => Promise<number>;
+  /** Memory-store fallback for the daily allowance of a background-only wake; SQL reads the spend rows in its transaction. */
+  readonly fallbackDayTotals?: (month: string, dayStart: Date) => Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 
 export interface EventBatchReserveResult {
   readonly allowed: boolean;
-  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted';
+  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
+    | 'digest_reserved';
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -50,7 +233,7 @@ export interface EventBatchReserveResult {
 }
 
 /** The queue is a table read by the existing ticker. State is derived from columns, never an enum. */
-export interface EventQueueStore {
+export interface EventQueueStore extends PriorityQueueStore {
   readonly supportsSituationOutbox: boolean;
   reconcileSituationOutbox(at: Date, signal: AbortSignal): Promise<{
     readonly changed: boolean;
@@ -59,21 +242,31 @@ export interface EventQueueStore {
   enqueue(input: ProactiveEventInput, now: Date): Promise<{ id: string; inserted: boolean }>;
   /** Cancels one stable identity without deleting its evidence. */
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
+  /** Closes every unprocessed event of one source without reading it. Idempotent; a closed event is not reopened. */
+  closePending(source: string, now: Date, outcome: string): Promise<number>;
   hasWork(now: Date): Promise<boolean>;
-  /** When the earliest unprocessed event becomes due, or null when none is waiting. */
-  nextDueAt(): Promise<Date | null>;
-  claim(now: Date, limit: number, leaseMs: number): Promise<QueuedEvent[]>;
+  peekDue(now: Date, limit: number, digestBefore?: Date): Promise<QueuedEvent[]>;
+  /**
+   * When the earliest unprocessed event becomes due, or null when none is waiting. `'owner'` looks at owner-class events only,
+   * and `after` leaves out events due at or before that time, so what is waiting right now cannot hide what is due later.
+   */
+  nextDueAt(only?: 'owner', after?: Date): Promise<Date | null>;
+  /** A scheduled wake can also claim only digest changes due by its next collection window. */
+  claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
-  retryLater(ids: readonly string[], retryAt: Date): Promise<void>;
+  /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
     now: Date,
     eventCount: number,
-    metadata?: { readonly activationType?: 'event' | 'scheduled'; readonly satisfiedSlot?: string | null },
+    metadata?: { readonly activationType?: 'event' | 'scheduled' },
   ): Promise<void>;
   /** Atomically checks the owner allowance and persists the model batch. */
   reserveBatch(input: EventBatchReserveInput): Promise<EventBatchReserveResult>;
+  /** Memory-store reservation cleanup after the spend ledger has committed; SQL reconciles in spend.record. */
+  reconcileBatch(batchId: string): Promise<void>;
   modelBatchesSince(since: Date): Promise<number>;
   lastBatch(): Promise<EventBatchReservation | null>;
   recovery(now: Date): Promise<{
@@ -83,6 +276,8 @@ export interface EventQueueStore {
   }>;
   escalatedSince(source: string, since: Date): Promise<number>;
   hasSource(source: string): Promise<boolean>;
+  lastDigest(): Promise<DigestDecision | null>;
+  lastOutreach(): Promise<BackgroundOutreachDecision | null>;
   purge(olderThan: Date): Promise<number>;
 }
 
@@ -97,6 +292,7 @@ export interface NormalizedEvent {
   identity: string;
   materialHash: string;
   notBeforeAt: Date | null;
+  signals: EventSignals | undefined;
 }
 
 function oneLine(value: string): string {
@@ -115,7 +311,7 @@ export function normalizeEvent(input: ProactiveEventInput): NormalizedEvent {
     : `sha256:${createHash('sha256').update(key).digest('hex')}`;
   const summary = Array.from(oneLine(input.summary));
   if (summary.length === 0) throw new RangeError('Invalid event summary');
-  let detail: Record<string, unknown> = input.detail ?? {};
+  let detail: Record<string, unknown> = withSafeContent(input.detail ?? {});
   if (Buffer.byteLength(JSON.stringify(detail), 'utf8') > EVENT_DETAIL_MAX_BYTES) detail = { truncated: true };
   if (input.notBeforeAt !== undefined && !Number.isFinite(input.notBeforeAt.getTime())) {
     throw new RangeError('Invalid event availability time');
@@ -147,6 +343,7 @@ export function normalizeEvent(input: ProactiveEventInput): NormalizedEvent {
     identity,
     materialHash: createHash('sha256').update(materialJson).digest('hex'),
     notBeforeAt: input.notBeforeAt ? new Date(input.notBeforeAt) : null,
+    signals: normalizeSignals(input.signals),
   };
 }
 
@@ -157,6 +354,7 @@ interface MemoryRow extends QueuedEvent {
   outcome: string | null;
   batchId: string | null;
   reopenable: boolean;
+  collapsedInto: string | null;
 }
 
 function archivedDedupeKey(key: string, generationId: string): string {
@@ -170,22 +368,36 @@ function materialDedupeKey(key: string, materialHash: string): string {
   return `${key.slice(0, 175)}:${materialHash.slice(0, 24)}`;
 }
 
-export function createMemoryEventQueueStore(): EventQueueStore {
+export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: string): void } {
   const rows = new Map<string, MemoryRow>();
   const byKey = new Map<string, string>();
   const batches: EventBatchReservation[] = [];
   const batchIds = new Map<string, EventBatchReservation>();
+  const digestWindows = new Set<string>();
+  const reservedDkk = new Map<string, { amount: number; month: string }>();
+  let continuationReservationInFlight = false;
   const view = (row: MemoryRow): QueuedEvent => ({
     id: row.id, source: row.source, kind: row.kind, dedupeKey: row.dedupeKey, summary: row.summary,
     detail: structuredClone(row.detail), occurredAt: row.occurredAt, receivedAt: row.receivedAt, attempts: row.attempts,
     ...(row.identity !== undefined ? { identity: row.identity } : {}),
     ...(row.materialHash !== undefined ? { materialHash: row.materialHash } : {}),
     ...(row.notBeforeAt !== undefined ? { notBeforeAt: row.notBeforeAt } : {}),
+    ...(row.signals ? { signals: { ...row.signals } } : {}),
+    ...(row.priority ? { priority: row.priority } : {}),
+    ...(row.collapsedCount ? { collapsedCount: row.collapsedCount } : {}),
+    ...(row.priorityProtected ? { priorityProtected: true } : {}),
+    ...(row.processedAt === null && row.outcome !== null ? { heldOutreach: row.outcome } : {}),
   });
-  const due = (row: MemoryRow, now: Date) => row.processedAt === null &&
-    (row.notBeforeAt == null || row.notBeforeAt <= now) &&
+  const due = (row: MemoryRow, now: Date, digestBefore?: Date) => row.processedAt === null &&
+    (!digestBefore || row.detail.digest === true) &&
+    (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
   return {
+    /** Memory only: marks a row as protected, as SQL marks rows waiting before migration 0131. The PI rehearsal copies the flag. */
+    protect(id: string) {
+      const row = rows.get(id);
+      if (row) row.priorityProtected = true;
+    },
     supportsSituationOutbox: false,
     async reconcileSituationOutbox() { return { changed: false, pending: false }; },
     async enqueue(input, now) {
@@ -242,8 +454,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         id, source: event.source, kind: event.kind, dedupeKey, summary: event.summary,
         detail: event.detail, occurredAt: event.occurredAt, receivedAt: now, attempts: 0,
         identity: event.identity, materialHash: event.materialHash, notBeforeAt: event.notBeforeAt,
+        ...(event.signals ? { signals: event.signals } : {}),
         claimedUntil: null, retryAt: null, processedAt: event.baseline ? now : null,
-        outcome: event.baseline ? 'baseline' : null, batchId: null, reopenable: false,
+        outcome: event.baseline ? 'baseline' : null, batchId: null, reopenable: false, collapsedInto: null,
       });
       byKey.set(dedupeKey, id);
       return { id, inserted: true };
@@ -260,30 +473,102 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       }
       return changed;
     },
+    async closePending(source, now, outcome) {
+      let closed = 0;
+      for (const row of rows.values()) {
+        if (row.source !== source || row.processedAt !== null) continue;
+        row.processedAt = now;
+        row.claimedUntil = null;
+        row.outcome = outcome.slice(0, 400);
+        row.reopenable = false;
+        closed += 1;
+      }
+      return closed;
+    },
     async hasWork(now) { return [...rows.values()].some((row) => due(row, now)); },
-    async nextDueAt() {
-      const times = [...rows.values()].filter((row) => row.processedAt === null)
+    async nextDueAt(only, after) {
+      const times = [...rows.values()].filter((row) => row.processedAt === null && (only !== 'owner' || isOwnerEvent(row)))
         .map((row) => Math.max(
           row.retryAt?.getTime() ?? 0,
           row.claimedUntil?.getTime() ?? 0,
           row.notBeforeAt?.getTime() ?? 0,
           row.receivedAt.getTime(),
-        ));
+        )).filter((at) => after === undefined || at > after.getTime());
       return times.length ? new Date(Math.min(...times)) : null;
     },
-    async claim(now, limit, leaseMs) {
-      const claimed = [...rows.values()].filter((row) => due(row, now))
-        .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit);
+    async peekDue(now, limit, digestBefore) {
+      return [...rows.values()].filter(row => due(row, now, digestBefore))
+        .sort(compareEventsForClaim).slice(0, limit).map(view);
+    },
+    async claim(now, limit, leaseMs, digestBefore) {
+      const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
+        .sort(compareEventsForClaim).slice(0, limit);
       for (const row of claimed) {
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
       }
       return claimed.map(view);
     },
+    async peekWindow(now, limit, decay) {
+      const rank = (row: MemoryRow): number => row.priority ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK;
+      return [...rows.values()].filter((row) => due(row, now))
+        .sort((left, right) => rank(right) - rank(left) || compareEventsForClaim(left, right) ||
+          (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+        .slice(0, limit).map(view);
+    },
+    async recordScores(scores) {
+      for (const { id, priority } of scores) {
+        const row = rows.get(id);
+        if (row && row.processedAt === null) row.priority = priority;
+      }
+    },
+    async claimIds(now, ids, leaseMs) {
+      const claimed: MemoryRow[] = [];
+      for (const id of ids) {
+        const row = rows.get(id);
+        if (!row || !due(row, now)) continue;
+        row.claimedUntil = new Date(now.getTime() + leaseMs);
+        row.attempts += 1;
+        claimed.push(row);
+      }
+      return claimed.map(view);
+    },
+    async outcomeStats(since) {
+      const stats = new Map<string, { sent: number; quiet: number }>();
+      for (const row of rows.values()) {
+        const result = trackedOutcome(row.outcome);
+        if (!row.processedAt || row.processedAt < since || !result) continue;
+        const key = `${row.source}:${row.kind}`;
+        const entry = stats.get(key) ?? { sent: 0, quiet: 0 };
+        entry[result] += 1;
+        stats.set(key, entry);
+      }
+      // Ratings of messages are kept in SQL only.
+      return new Map([...stats].map(([key, { sent, quiet }]) => [key, { sent, quiet, useful: 0, wrong: 0 }]));
+    },
+    async explain({ eventId, since, limit }) {
+      return [...rows.values()]
+        .filter((row) => eventId ? row.id === eventId : !since || row.receivedAt >= since)
+        .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())
+        .slice(0, limit)
+        .map((row): EventPriorityRecord => ({
+          id: row.id, source: row.source, kind: row.kind, receivedAt: row.receivedAt, processedAt: row.processedAt,
+          outcome: row.outcome, priority: row.priority ?? null, collapsedCount: row.collapsedCount ?? 0,
+          collapsedInto: row.collapsedInto, protected: row.priorityProtected === true,
+          subjectAt: row.signals?.subjectAt ?? null, ownerDirect: row.signals?.ownerDirect ?? null,
+          importance: row.signals?.importance ?? null, group: row.signals?.group ?? null, attempts: row.attempts,
+        }));
+    },
     async settle(settlements, now) {
-      for (const { id, outcome, batchId, reopenable } of settlements) {
+      for (const { id, outcome, batchId, reopenable, collapsedInto, collapsedCount } of settlements) {
         const row = rows.get(id);
         if (!row) continue;
+        if (collapsedInto) {
+          if (row.processedAt !== null) continue;
+          const lead = rows.get(collapsedInto);
+          if (lead && lead.processedAt === null) lead.collapsedCount = (lead.collapsedCount ?? 0) + (collapsedCount ?? 1);
+          row.collapsedInto = collapsedInto;
+        }
         row.processedAt = now;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
@@ -291,10 +576,12 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt) {
+    async retryLater(ids, retryAt, reason, held) {
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || row.processedAt) continue;
+        if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
+        if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;
         row.retryAt = retryAt;
       }
@@ -304,38 +591,69 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       const reservation = {
         at: new Date(now),
         activationType: metadata?.activationType ?? 'event',
-        satisfiedSlot: metadata?.satisfiedSlot ?? null,
       } as const;
       batches.push(reservation);
       batchIds.set(batchId, reservation);
     },
+    async reconcileBatch(batchId) { reservedDkk.delete(batchId); },
     async reserveBatch(input) {
       const existing = batchIds.get(input.batchId);
       const last = batches.at(-1) ?? null;
       const sampled = input.sampleTime();
-      const { at, dayStart, quiet, satisfiedSlot } = sampled;
+      const { at, dayStart, quiet } = sampled;
       const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
-      if (existing) {
-        return {
-          allowed: true,
-          status: { used, allowed: input.fallbackAllowed, last },
-        };
-      }
       const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
         allowed: false,
         reason,
         status: { used, allowed: input.fallbackAllowed, last },
       });
+      if (existing) {
+        if (input.continuationObservedDkk !== undefined) {
+          if (continuationReservationInFlight) return denied('budget_exhausted');
+          continuationReservationInFlight = true;
+          try {
+            const currentMonth = monthKey(at);
+            const currentReserved = reservedDkk.get(input.batchId);
+            if (!currentReserved || currentReserved.month !== currentMonth) return denied('budget_exhausted');
+            const target = Math.max(currentReserved.amount, input.continuationObservedDkk + input.worstCaseDkk);
+            const fallbackSpent = input.fallbackSpentDkkForMonth
+              ? await input.fallbackSpentDkkForMonth(currentMonth)
+              : input.fallbackSpentDkk ?? 0;
+            const otherReserved = [...reservedDkk.entries()]
+              .filter(([id, reservation]) => id !== input.batchId && reservation.month === currentMonth)
+              .reduce((sum, [, reservation]) => sum + reservation.amount, 0);
+            // Memory mode tracks only unreconciled batches; SQL uses its owner lock and spend rows for production admission.
+            if (input.fallbackBudgetDkk !== undefined &&
+                fallbackSpent + otherReserved + target > input.fallbackBudgetDkk + 1e-9) {
+              return denied('budget_exhausted');
+            }
+            reservedDkk.set(input.batchId, { amount: target, month: currentMonth });
+          } finally {
+            continuationReservationInFlight = false;
+          }
+        }
+        return {
+          allowed: true,
+          status: { used, allowed: input.fallbackAllowed, last },
+        };
+      }
+      if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
+      if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
+      if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
+          dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
+        return denied('daily_budget');
+      }
       const reservation = {
         at: new Date(at),
         activationType: input.activationType,
-        satisfiedSlot,
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);
+      reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
+      if (input.digestWindow) digestWindows.add(input.digestWindow);
       return {
         allowed: true,
         status: {
@@ -364,6 +682,24 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         row.processedAt !== null && row.processedAt >= since).length;
     },
     async hasSource(source) { return [...rows.values()].some((row) => row.source === source); },
+    async lastDigest() {
+      let last: DigestDecision | null = null;
+      for (const row of rows.values()) {
+        if (row.processedAt && (!last || row.processedAt > last.at)) {
+          last = digestDecision(row.processedAt, row.outcome) ?? last;
+        }
+      }
+      return last;
+    },
+    async lastOutreach() {
+      let last: BackgroundOutreachDecision | null = null;
+      for (const row of rows.values()) {
+        if (row.processedAt && (!last || row.processedAt > last.at)) {
+          last = backgroundOutreachDecision(row.processedAt, row.outcome) ?? last;
+        }
+      }
+      return last;
+    },
     async purge(olderThan) {
       let removed = 0;
       for (const [id, row] of rows) {

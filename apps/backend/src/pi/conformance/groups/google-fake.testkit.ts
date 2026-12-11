@@ -27,6 +27,7 @@ export interface FakeEvent {
   transparency?: 'transparent' | 'opaque';
   attendees?: FakeAttendee[];
   recurringEventId?: string;
+  recurrence?: string[];
 }
 export interface FakeLabel { id: string; name: string; type: 'system' | 'user' }
 export interface FakePart {
@@ -272,6 +273,7 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
     start: event.start, end: event.end,
     ...(event.transparency === undefined ? {} : { transparency: event.transparency }),
     ...(event.recurringEventId === undefined ? {} : { recurringEventId: event.recurringEventId }),
+    ...(event.recurrence === undefined ? {} : { recurrence: event.recurrence }),
     ...(event.attendees === undefined ? {} : { attendees: event.attendees }),
     iCalUID: `${event.id}@google.com`, sequence: 0, eventType: 'default',
   });
@@ -351,8 +353,13 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
   function createEvent(body: unknown): Response {
     if (!isObject(body)) return badRequest('Invalid JSON payload received.');
     for (const key of Object.keys(body)) {
-      if (!['summary', 'description', 'location', 'start', 'end', 'attendees', 'transparency'].includes(key)) return badRequest(`Invalid JSON payload received. Unknown name "${key}": Cannot find field.`);
+      if (!['id', 'summary', 'description', 'location', 'start', 'end', 'attendees', 'transparency', 'recurrence'].includes(key)) return badRequest(`Invalid JSON payload received. Unknown name "${key}": Cannot find field.`);
     }
+    const requestedId = text(body.id);
+    if (body.id !== undefined && (!requestedId || !/^[0-9a-v]{5,1024}$/u.test(requestedId))) {
+      return badRequest('Invalid value for: id');
+    }
+    if (requestedId && events.has(requestedId)) return failure(409, 'The event ID already exists.', 'duplicate', 'CONFLICT');
     const start = eventTime(body.start, 'start');
     if (start instanceof Response) return start;
     const end = eventTime(body.end, 'end');
@@ -360,15 +367,26 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
     if (instant(end) <= instant(start)) return badRequest('The specified time range is empty.', 'timeRangeEmpty');
     const attendees = body.attendees === undefined ? undefined : attendeeList(body.attendees, true);
     if (attendees instanceof Response) return attendees;
+    const recurrence = body.recurrence === undefined ? undefined : recurrenceLines(body.recurrence);
+    if (recurrence instanceof Response) return recurrence;
+    if (recurrence?.length && start.dateTime && (!start.timeZone || !end.timeZone)) {
+      return badRequest('Timed recurring events require a time zone.');
+    }
     const event: FakeEvent = {
-      id: next('conformance', 4), status: 'confirmed', start, end,
+      id: requestedId ?? next('conformance', 4), status: 'confirmed', start, end,
       ...(text(body.summary) === undefined ? {} : { summary: text(body.summary)! }),
       ...(text(body.description) === undefined ? {} : { description: text(body.description)! }),
       ...(text(body.location) === undefined ? {} : { location: text(body.location)! }),
       ...(attendees === undefined || attendees.length === 0 ? {} : { attendees }),
+      ...(recurrence?.length ? { recurrence } : {}),
     };
     events.set(event.id, event);
     return json(200, resource(event));
+  }
+
+  function recurrenceLines(value: unknown): string[] | Response {
+    return Array.isArray(value) && value.every((line): line is string => typeof line === 'string')
+      ? value : badRequest('Invalid recurrence.');
   }
 
   function patchEvent(event: FakeEvent, body: unknown): Response {
@@ -386,9 +404,17 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
         const attendees = attendeeList(value, true);
         if (attendees instanceof Response) return attendees;
         if (attendees.length === 0) delete draft.attendees; else draft.attendees = attendees;
+      } else if (key === 'recurrence') {
+        if (event.recurringEventId) return badRequest('An occurrence cannot have its own recurrence.');
+        const recurrence = recurrenceLines(value);
+        if (recurrence instanceof Response) return recurrence;
+        if (recurrence.length === 0) delete draft.recurrence; else draft.recurrence = recurrence;
       } else return badRequest(`Invalid JSON payload received. Unknown name "${key}": Cannot find field.`);
     }
     if (instant(draft.end) <= instant(draft.start)) return badRequest('The specified time range is empty.', 'timeRangeEmpty');
+    if (draft.recurrence?.length && draft.start.dateTime && (!draft.start.timeZone || !draft.end.timeZone)) {
+      return badRequest('Timed recurring events require a time zone.');
+    }
     events.set(event.id, draft);
     return json(200, resource(draft));
   }

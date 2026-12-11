@@ -25,10 +25,9 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     private var revision = 1
     private var paused = false
     private var budget = 50
-    private var backgroundEnabled = false
+    private var backgroundEnabled = true
     private var backgroundTurns = 12
     private var scope = "all"
-    private var guidance = "Keep it short."
     private var feeds: [String] = []
     private var sourceEnabled: [String: Bool] = [
         "todos": true, "calendar": true, "mail": true, "weather": true,
@@ -40,7 +39,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         "news": false, "weather": true, "status": true, "suggestion": true,
     ]
     private var fewerIDs: Set<String> = []
-    private var usefulIDs: Set<String> = []
+    private var feedbackByID: [String: String] = [:]
     private var itemStates: [String: String] = [:]
     private var extraRuns: [[String: Any]] = []
 
@@ -149,36 +148,88 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         }
         let days = calendar.dateComponents([.day], from: start, to: calendar.startOfDay(for: end)).day! + 1
         var entries: [[String: Any]] = []
+        var dailyTotals: [String: (dkk: Double, usd: Double, estimated: Int)] = [:]
+        var monthlyTotals: [String: (dkk: Double, usd: Double, estimated: Int)] = [:]
         if mode != .empty {
             for day in 0..<days {
-                let at = Self.iso(calendar.date(byAdding: .day, value: -day, to: end)!)
+                let dayDate = calendar.date(byAdding: .day, value: -day, to: end)!
+                let at = Self.iso(dayDate)
+                let dayParts = calendar.dateComponents([.year, .month, .day], from: dayDate)
+                let dayKey = String(format: "%04d-%02d-%02d", dayParts.year ?? 0, dayParts.month ?? 0, dayParts.day ?? 0)
+                let monthKey = String(dayKey.prefix(7))
+                func recordCost(dkk: Double, usd: Double, estimated: Bool) {
+                    var d = dailyTotals[dayKey] ?? (0, 0, 0)
+                    d.dkk += dkk; d.usd += usd; if estimated { d.estimated += 1 }
+                    dailyTotals[dayKey] = d
+                    var m = monthlyTotals[monthKey] ?? (0, 0, 0)
+                    m.dkk += dkk; m.usd += usd; if estimated { m.estimated += 1 }
+                    monthlyTotals[monthKey] = m
+                }
                 let project: (String, String) = day % 3 == 0 ? ("p-ios", "Jarvis iOS") : ("p-web", "Jarvis web")
+                let sandboxDkk = 1.5 + Double(day % 4) * 0.5
+                let sandboxUsd = (sandboxDkk / 7.0 * 100).rounded() / 100
                 entries.append([
                     "taskId": "task-\(day % 4)", "taskTitle": "Task \(day % 4 + 1)",
                     "projectId": project.0, "projectName": project.1,
                     "agent": "codex", "source": "sandbox", "metric": "minutes",
-                    "quantity": Double(10 + day % 5), "costDkk": 1.5 + Double(day % 4) * 0.5,
+                    "quantity": Double(10 + day % 5),
+                    "costUsd": sandboxUsd,
+                    "costDkk": sandboxDkk,
+                    "role": "chat", "model": "gpt-5-mini",
                     "at": at, "estimated": false,
                 ])
+                recordCost(dkk: sandboxDkk, usd: sandboxUsd, estimated: false)
                 if day % 2 == 0 {
                     entries.append([
                         "taskId": NSNull(), "taskTitle": NSNull(), "projectId": NSNull(), "projectName": NSNull(),
                         "agent": "jarvis", "source": "jarvis_model", "metric": "input_tokens",
-                        "quantity": 20_000.0, "costDkk": 0.8, "at": at, "estimated": true,
+                        "quantity": 20_000.0, "costUsd": 0.11, "costDkk": 0.8,
+                        "role": "chat", "model": "gpt-5",
+                        "at": at, "estimated": true,
                     ])
+                    recordCost(dkk: 0.8, usd: 0.11, estimated: true)
+                    entries.append([
+                        "taskId": NSNull(), "taskTitle": NSNull(), "projectId": NSNull(), "projectName": NSNull(),
+                        "agent": "jarvis", "source": "jarvis_model", "metric": "output_tokens",
+                        "quantity": 4_200.0, "costUsd": 0.06, "costDkk": 0.42,
+                        "role": "chat", "model": "gpt-5",
+                        "at": at, "estimated": false,
+                    ])
+                    recordCost(dkk: 0.42, usd: 0.06, estimated: false)
                 }
                 if day % 3 == 1 {
                     entries.append([
                         "taskId": "task-1", "taskTitle": "Task 2", "projectId": "p-ios", "projectName": "Jarvis iOS",
                         "agent": "copilot", "source": "copilot", "metric": "premium_requests",
-                        "quantity": 4.0, "costDkk": 1.2, "at": at, "estimated": false,
+                        "quantity": 4.0, "costUsd": 0.17, "costDkk": 1.2,
+                        "role": "research", "model": "gpt-5-mini",
+                        "at": at, "estimated": false,
                     ])
+                    recordCost(dkk: 1.2, usd: 0.17, estimated: false)
                 }
             }
         }
+        let healthCostTotals: [[String: Any]] = dailyTotals.keys.sorted().map { key in
+            let v = dailyTotals[key]!
+            return [
+                "period": key,
+                "dkk": (v.dkk * 100).rounded() / 100,
+                "usd": (v.usd * 100).rounded() / 100,
+                "estimatedEntries": v.estimated,
+            ]
+        }
+        let monthlyCostTotals: [[String: Any]] = monthlyTotals.keys.sorted().map { key in
+            let v = monthlyTotals[key]!
+            return [
+                "period": key,
+                "dkk": (v.dkk * 100).rounded() / 100,
+                "usd": (v.usd * 100).rounded() / 100,
+                "estimatedEntries": v.estimated,
+            ]
+        }
         var from: Any = NSNull()
         if period != "all" { from = Self.iso(start) }
-        return [
+        var payload: [String: Any] = [
             "period": period,
             "from": from,
             "to": Self.iso(end),
@@ -192,6 +243,12 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                 "tools": mode == .empty ? [] : [["tool": "web_search", "count": "5"], ["tool": "calendar", "count": "2"]],
             ],
         ]
+        if period == "all" {
+            payload["monthlyCostTotals"] = monthlyCostTotals
+        } else {
+            payload["healthCostTotals"] = healthCostTotals
+        }
+        return payload
     }
 
     // MARK: Status
@@ -205,16 +262,20 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         return [
             "checkedAt": ago(minutes: 2),
             "entries": [
-                entry("database", "ok"),
-                entry("foundry.chat", "ok"),
-                entry("foundry.voice", "degraded", ["catalogue": "fallback"]),
-                entry("foundry.embeddings", "ok"),
-                entry("vault_index", "ok"),
+                entry("database", "ok", ["region": "swedencentral"]),
+                entry("foundry.chat", "ok", ["deployment": "gpt-5", "evidence": "runtime-turn"]),
+                entry("foundry.voice", "degraded", ["catalogue": "fallback", "deployment": "gpt-realtime"]),
+                entry("foundry.embeddings", "ok", ["deployment": "text-embedding-3-large"]),
+                entry("vault_index", "ok", [
+                    "notes": 248, "chunks": 1_840, "embeddedChunks": 1_840,
+                    "embeddingCoveragePercent": 100, "syncOutcome": "ok",
+                    "lastSuccessfulSyncAt": ago(minutes: 9),
+                ]),
                 entry("github_app", "ok"),
                 entry("google", "down", ["reason": "token_expired"]),
                 entry("pc_bridge", "unknown", ["configured": false]),
-                entry("runner", "ok"),
-                entry("deployed_commit", "ok"),
+                entry("runner", "ok", ["healthProbe": "ok"]),
+                entry("deployed_commit", "ok", ["commit": "a1b2c3d"]),
                 entry("last_error", "ok"),
             ],
             "smoke": [
@@ -267,7 +328,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "evidence": [["source": "calendar", "label": "Calendar event", "observedAt": Self.ago(minutes: 20)]],
             "state": state,
             "snoozedUntil": (state == "snoozed" ? "2026-11-02T06:00:00Z" : nil).map { $0 as Any } ?? NSNull(),
-            "fewerLikeThis": fewerIDs.contains(id), "feedback": usefulIDs.contains(id) ? "useful" as Any : NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
+            "fewerLikeThis": fewerIDs.contains(id), "feedback": feedbackByID[id].map { $0 as Any } ?? NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
             "createdAt": Self.ago(hours: Double(index) + 2),
         ]
     }
@@ -357,7 +418,6 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "categories": categories.map { ["id": $0, "enabled": categoryEnabled[$0] ?? false] },
             "suggestionScope": scope,
             "newsFeeds": feeds,
-            "guidance": guidance,
             "revision": String(format: "%064x", revision),
             "preferences": ["Prefers short summaries", "Do not suggest anything before 08:00"],
         ]
@@ -376,7 +436,6 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         if let value = patch["monthlyBudgetDkk"] as? Int { budget = value }
         if let value = patch["backgroundTurnsPerDay"] as? Int { backgroundTurns = value }
         if let value = patch["suggestionScope"] as? String { scope = value }
-        if let value = patch["guidance"] as? String { guidance = value }
         if let value = patch["newsFeeds"] as? [String] { feeds = value }
         for toggle in patch["sources"] as? [[String: Any]] ?? [] {
             if let id = toggle["id"] as? String, let enabled = toggle["enabled"] as? Bool { sourceEnabled[id] = enabled }
@@ -400,6 +459,12 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "lastWake": [
                 "at": Self.ago(minutes: 20), "totalMs": 4100, "inputTokens": 12_000,
                 "cachedTokens": 9_000, "outputTokens": 300, "costDkk": 0.17, "outcome": "ok",
+            ],
+            "lastDigest": [
+                "at": Self.ago(hours: 2), "outcome": "held", "reason": "nothing_urgent",
+            ],
+            "lastReflection": [
+                "at": Self.ago(hours: 14), "messages": 18, "profileChanged": true, "memoriesSaved": 2,
             ],
             "logPending": 0,
             "slots": [
@@ -431,7 +496,8 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         }
         switch action {
         case "fewer": fewerIDs.insert(parts[2])
-        case "useful": usefulIDs.insert(parts[2])
+        case "useful": feedbackByID[parts[2]] = "useful"
+        case "wrong": feedbackByID[parts[2]] = "wrong"
         case "undo_fewer": fewerIDs.remove(parts[2])
         case "seen": itemStates[parts[2]] = "seen"
         case "dismiss": itemStates[parts[2]] = "dismissed"

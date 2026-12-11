@@ -4,7 +4,7 @@ import {IconButton} from "./Controls";
 import "./copy-action.css";
 
 // A user-initiated copy event requires no persistent clipboard permission.
-async function write(value:string){
+export async function write(value:string){
   let provided=false;
   function copy(event:ClipboardEvent){
     if(!event.clipboardData)return;

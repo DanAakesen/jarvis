@@ -108,6 +108,26 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
         self.createdAt = createdAt
     }
 
+    /// A malformed evidence entry is left out, so it does not hide the finding it belongs to.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        fewerLikeThis = try values.decodeIfPresent(Bool.self, forKey: .fewerLikeThis)
+        feedback = try values.decodeIfPresent(String.self, forKey: .feedback)
+        kind = try values.decodeIfPresent(String.self, forKey: .kind) ?? "finding"
+        title = try values.decode(String.self, forKey: .title)
+        body = try values.decode(String.self, forKey: .body)
+        category = try values.decodeIfPresent(JarvisProactiveCategory.self, forKey: .category)
+        urgency = try values.decode(JarvisProactiveUrgency.self, forKey: .urgency)
+        dueAt = try values.decodeIfPresent(String.self, forKey: .dueAt)
+        evidence = try values.decodeIfPresent(JarvisLossyArray<JarvisProactiveEvidence>.self, forKey: .evidence)?.elements ?? []
+        state = try values.decode(JarvisProactiveItemState.self, forKey: .state)
+        snoozedUntil = try values.decodeIfPresent(String.self, forKey: .snoozedUntil)
+        todoAdded = try values.decodeIfPresent(Bool.self, forKey: .todoAdded) ?? false
+        language = try values.decodeIfPresent(String.self, forKey: .language)
+        createdAt = try values.decode(String.self, forKey: .createdAt)
+    }
+
     var isValid: Bool {
         !id.isEmpty && title.count <= 200 && body.count <= 10_000 && evidence.count <= 50
             && (dueAt.map { JarvisInsightsDates.parse($0) != nil } ?? true)
@@ -283,7 +303,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public let suggestionScope: JarvisProactiveScope
     public let newsFeeds: [String]
-    public let guidance: String
     public let brainInstructions: String?
     public let revision: String
     public let preferences: [String]
@@ -296,7 +315,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope = .all,
         newsFeeds: [String] = [],
-        guidance: String = "",
         brainInstructions: String? = nil,
         revision: String = String(repeating: "a", count: 64),
         preferences: [String] = []
@@ -308,7 +326,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         self.categories = categories ?? JarvisProactiveCategory.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
-        self.guidance = guidance
         self.brainInstructions = brainInstructions
         self.revision = revision
         self.preferences = preferences
@@ -322,7 +339,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
             && categories.count == JarvisProactiveCategory.allCases.count
             && Set(categories.map(\.id)).count == categories.count
             && newsFeeds.allSatisfy { $0.count <= JarvisProactiveLimits.feedLength }
-            && guidance.count <= JarvisProactiveLimits.guidanceLength
             && revision.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
             && preferences.count <= JarvisProactiveLimits.preferenceCount
             && preferences.allSatisfy { $0.count <= JarvisProactiveLimits.preferenceLength }
@@ -332,12 +348,11 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
 public enum JarvisProactiveLimits {
     public static let budgetRange = 0...100
     public static let brainInstructionsLength = 16_000
-    public static let guidanceLength = 1_000
     public static let preferenceCount = 12
     public static let preferenceLength = 300
     public static let feedCount = 10
     public static let feedLength = 300
-    public static let backgroundTurnsRange = 1...12
+    public static let backgroundTurnsRange = 1...30
 }
 
 /// Only the fields that changed. Fields left `nil` are not sent, so the backend keeps its values.
@@ -349,19 +364,39 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]?
     public var suggestionScope: JarvisProactiveScope?
     public var newsFeeds: [String]?
-    public var guidance: String?
     public var brainInstructions: String?
     public let expectedRevision: String
 
+    public init(
+        paused: Bool? = nil,
+        monthlyBudgetDkk: Int? = nil,
+        backgroundTurnsPerDay: Int? = nil,
+        sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]? = nil,
+        categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
+        suggestionScope: JarvisProactiveScope? = nil,
+        newsFeeds: [String]? = nil,
+        brainInstructions: String? = nil,
+        expectedRevision: String
+    ) {
+        self.paused = paused
+        self.monthlyBudgetDkk = monthlyBudgetDkk
+        self.backgroundTurnsPerDay = backgroundTurnsPerDay
+        self.sources = sources
+        self.categories = categories
+        self.suggestionScope = suggestionScope
+        self.newsFeeds = newsFeeds
+        self.brainInstructions = brainInstructions
+        self.expectedRevision = expectedRevision
+    }
+
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
-            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && guidance == nil && brainInstructions == nil
+            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && brainInstructions == nil
     }
 }
 
 public enum JarvisProactiveIssue: Equatable, Sendable {
     case budgetOutOfRange
-    case guidanceTooLong
     case invalidBrainInstructions
     case invalidFeed
     case tooManyFeeds
@@ -371,7 +406,6 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
         switch self {
         case .budgetOutOfRange: .editorIssueBudget
         case .invalidBrainInstructions: .editorIssueBrainInstructions
-        case .guidanceTooLong: .editorIssueGuidance
         case .invalidFeed, .tooManyFeeds: .editorIssueFeeds
         case .tooManyPreferences: .editorIssuePreferences
         }
@@ -386,7 +420,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public var scope: JarvisProactiveScope
     public var feedsText: String
-    public var guidance: String
     public var brainInstructions: String?
     public var preferences: [String]
 
@@ -397,7 +430,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         categories = settings.categories
         scope = settings.suggestionScope
         feedsText = settings.newsFeeds.joined(separator: "\n")
-        guidance = settings.guidance
         brainInstructions = settings.brainInstructions
         preferences = settings.preferences
     }
@@ -428,7 +460,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if budget == nil { result.append(.budgetOutOfRange) }
         if let brainInstructions, brainInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || brainInstructions.utf16.count > JarvisProactiveLimits.brainInstructionsLength { result.append(.invalidBrainInstructions) }
-        if guidance.count > JarvisProactiveLimits.guidanceLength { result.append(.guidanceTooLong) }
         let feeds = feeds
         if feeds.count > JarvisProactiveLimits.feedCount { result.append(.tooManyFeeds) }
         if !feeds.allSatisfy(Self.isValidFeed) { result.append(.invalidFeed) }
@@ -457,7 +488,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
         if feeds != settings.newsFeeds { patch.newsFeeds = feeds }
         if brainInstructions != settings.brainInstructions { patch.brainInstructions = brainInstructions }
-        if guidance != settings.guidance { patch.guidance = guidance }
         return patch
     }
 }
@@ -513,7 +543,6 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         if draft.scope != prior.scope { merged.scope = draft.scope }
         if draft.feedsText != prior.feedsText { merged.feedsText = draft.feedsText }
         if draft.brainInstructions != prior.brainInstructions { merged.brainInstructions = draft.brainInstructions }
-        if draft.guidance != prior.guidance { merged.guidance = draft.guidance }
         for index in merged.sources.indices {
             let id = merged.sources[index].id
             if let edited = draft.sources.first(where: { $0.id == id }),
@@ -565,7 +594,7 @@ public enum JarvisProactiveLogic {
             && status.budget.state != .exhausted && status.lastRun?.status != .running
     }
 
-    /// Tomorrow 07:00 Danish time, the only snooze the page offers.
+    /// Tomorrow 07:00 Danish time.
     public static func tomorrowAtSeven(after now: Date) -> Date {
         let calendar = JarvisInsightsDates.calendar
         let today = calendar.startOfDay(for: now)
@@ -613,11 +642,198 @@ public enum JarvisProactiveLogic {
         return (title, day, time)
     }
 
+    /// Mirrors the backend's open query: new, seen, or a snoozed item whose reminder time has passed.
+    public static func isEffectivelyOpen(_ item: JarvisProactiveItem, now: Date) -> Bool {
+        switch item.state {
+        case .new, .seen:
+            return true
+        case .snoozed:
+            guard let until = item.snoozedUntil.flatMap(JarvisInsightsDates.parse) else { return false }
+            return until <= now
+        case .dismissed:
+            return false
+        }
+    }
+
+    /// True while a snoozed item's reminder time is still in the future (or unknown).
+    public static func isActiveSnooze(_ item: JarvisProactiveItem, now: Date) -> Bool {
+        item.state == .snoozed && !isEffectivelyOpen(item, now: now)
+    }
+
+    /// Merges the dedicated open-items fetch with the all-items fetch so older open findings never vanish
+    /// when more than the default page limit (50) of newer items exist.
+    public static func merge(
+        open: [JarvisProactiveItem],
+        all: [JarvisProactiveItem]
+    ) -> [JarvisProactiveItem] {
+        var byID: [String: JarvisProactiveItem] = [:]
+        for item in all {
+            byID[item.id] = item
+        }
+        for item in open {
+            byID[item.id] = item
+        }
+        return byID.values.sorted { left, right in
+            let lDate = JarvisInsightsDates.parse(left.createdAt) ?? .distantPast
+            let rDate = JarvisInsightsDates.parse(right.createdAt) ?? .distantPast
+            return lDate != rDate ? lDate > rDate : left.id > right.id
+        }
+    }
+
     /// Items that are no longer open: everything returned for "all" that the open list does not contain.
     public static func earlier(all: [JarvisProactiveItem], open: [JarvisProactiveItem]) -> [JarvisProactiveItem] {
         let openIDs = Set(open.map(\.id))
         return all.filter { !openIDs.contains($0.id) }
     }
+
+    public static func filter(
+        _ items: [JarvisProactiveItem],
+        by filter: JarvisProactiveFilter,
+        now: Date = Date()
+    ) -> [JarvisProactiveItem] {
+        switch filter {
+        case .all:
+            return items
+        case .open:
+            return items.filter { isEffectivelyOpen($0, now: now) }
+        case .snoozed:
+            return items.filter { isActiveSnooze($0, now: now) }
+        case .dismissed:
+            return items.filter { $0.state == .dismissed }
+        }
+    }
+
+    public static func todayCount(_ items: [JarvisProactiveItem], now: Date) -> Int {
+        let todayKey = JarvisInsightsDates.dayKey(now)
+        return items.filter { item in
+            guard let date = JarvisInsightsDates.parse(item.createdAt) else { return false }
+            return JarvisInsightsDates.dayKey(date) == todayKey
+        }.count
+    }
+
+    /// Groups items by Danish calendar day (newest day first, newest item first within each day).
+    public static func dayGroups(
+        _ items: [JarvisProactiveItem],
+        now: Date,
+        language: JarvisAppLanguage
+    ) -> [JarvisProactiveDayGroup] {
+        let calendar = JarvisInsightsDates.calendar
+        let todayKey = JarvisInsightsDates.dayKey(now)
+        let yesterdayDate = calendar.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+        let yesterdayKey = JarvisInsightsDates.dayKey(yesterdayDate)
+        let sorted = items.sorted { left, right in
+            let lDate = JarvisInsightsDates.parse(left.createdAt) ?? .distantPast
+            let rDate = JarvisInsightsDates.parse(right.createdAt) ?? .distantPast
+            return lDate != rDate ? lDate > rDate : left.id > right.id
+        }
+        var grouped: [(key: String, date: Date?, items: [JarvisProactiveItem])] = []
+        var indices: [String: Int] = [:]
+        for item in sorted {
+            let date = JarvisInsightsDates.parse(item.createdAt)
+            let key = date.map(JarvisInsightsDates.dayKey) ?? "unknown"
+            if let existing = indices[key] {
+                grouped[existing].items.append(item)
+            } else {
+                indices[key] = grouped.count
+                grouped.append((key: key, date: date, items: [item]))
+            }
+        }
+        return grouped.map { entry in
+            let title: String
+            if entry.key == todayKey {
+                title = JarvisInsightsLocalization.string(.today, language: language)
+            } else if entry.key == yesterdayKey {
+                title = JarvisInsightsLocalization.string(.yesterday, language: language)
+            } else if let date = entry.date {
+                title = JarvisInsightsDates.template(date, "EEE d MMM", language: language)
+            } else {
+                title = entry.key
+            }
+            return JarvisProactiveDayGroup(id: entry.key, title: title, items: entry.items)
+        }
+    }
+}
+
+public enum JarvisProactiveFilter: String, CaseIterable, Identifiable, Sendable {
+    case all, open, snoozed, dismissed
+
+    public var id: String { rawValue }
+
+    public var localizationKey: JarvisInsightsLocalizationKey {
+        switch self {
+        case .all: .proactiveFilterAll
+        case .open: .proactiveFilterOpen
+        case .snoozed: .proactiveFilterSnoozed
+        case .dismissed: .proactiveFilterDismissed
+        }
+    }
+
+    public func title(language: JarvisAppLanguage) -> String {
+        JarvisInsightsLocalization.string(localizationKey, language: language)
+    }
+
+    public var title: String {
+        title(language: .en)
+    }
+}
+
+public enum JarvisProactiveSnoozeOption: String, CaseIterable, Identifiable, Sendable {
+    case twoHours
+    case tomorrowMorning
+    case nextWeek
+
+    /// Backend rejects snooze targets more than 7 days ahead; keep a 60s margin for clock skew.
+    public static let maxSnoozeInterval: TimeInterval = 7 * 86_400 - 60
+
+    public var id: String { rawValue }
+
+    public var localizationKey: JarvisInsightsLocalizationKey {
+        switch self {
+        case .twoHours: .proactiveSnoozeTwoHours
+        case .tomorrowMorning: .proactiveSnoozeTomorrow
+        case .nextWeek: .proactiveSnoozeNextWeek
+        }
+    }
+
+    public func title(language: JarvisAppLanguage) -> String {
+        JarvisInsightsLocalization.string(localizationKey, language: language)
+    }
+
+    public var title: String {
+        title(language: .en)
+    }
+
+    public func timestamp(after now: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let calendar = JarvisInsightsDates.calendar
+        let target: Date
+        switch self {
+        case .twoHours:
+            target = now.addingTimeInterval(2 * 3_600)
+        case .tomorrowMorning:
+            target = JarvisProactiveLogic.tomorrowAtSeven(after: now)
+        case .nextWeek:
+            let maxAllowed = now.addingTimeInterval(Self.maxSnoozeInterval)
+            let today = calendar.startOfDay(for: now)
+            let sevenDays = calendar.date(byAdding: .day, value: 7, to: today) ?? today.addingTimeInterval(7 * 86_400)
+            let candidate = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: sevenDays) ?? sevenDays
+            if candidate <= maxAllowed {
+                target = candidate
+            } else {
+                let sixDays = calendar.date(byAdding: .day, value: 6, to: today) ?? today.addingTimeInterval(6 * 86_400)
+                let fallback = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: sixDays) ?? sixDays
+                target = min(fallback, maxAllowed)
+            }
+        }
+        return formatter.string(from: target)
+    }
+}
+
+public struct JarvisProactiveDayGroup: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let items: [JarvisProactiveItem]
 }
 
 public enum JarvisProactiveItemAction: Sendable {
@@ -626,6 +842,7 @@ public enum JarvisProactiveItemAction: Sendable {
     case snooze(until: String)
     case fewer(Bool)
     case useful
+    case wrong
 }
 
 public final class JarvisProactiveClient: Sendable {
@@ -670,16 +887,21 @@ public final class JarvisProactiveClient: Sendable {
     }
 
     public func fetchItems(validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
+        try await fetchItems(state: "open", validator: validator)
+    }
+
+    public func fetchAllItems(validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
+        try await fetchItems(state: "all", validator: validator)
+    }
+
+    private func fetchItems(state: String, validator: String?) async throws -> JarvisFetchResult<[JarvisProactiveItem]> {
         try await client.conditionalGet(
             path: ["proactive", "items"],
-            queryItems: [URLQueryItem(name: "state", value: "open")],
+            queryItems: [URLQueryItem(name: "state", value: state)],
             validator: validator
         ) {
             let envelope: ItemsEnvelope = try self.decode($0)
-            guard envelope.items.count <= 100, envelope.items.allSatisfy(\.isValid) else {
-                throw JarvisInsightsError.invalidResponse
-            }
-            return envelope.items
+            return Self.usable(envelope.items.elements)
         }
     }
 
@@ -690,8 +912,7 @@ public final class JarvisProactiveClient: Sendable {
             validator: validator
         ) {
             let envelope: RunsEnvelope = try self.decode($0)
-            guard envelope.runs.allSatisfy(\.isValid) else { throw JarvisInsightsError.invalidResponse }
-            return envelope.runs
+            return envelope.runs.elements.filter(\.isValid)
         }
     }
 
@@ -708,10 +929,12 @@ public final class JarvisProactiveClient: Sendable {
             ["proactive", "items"],
             query: [URLQueryItem(name: "state", value: state)]
         )
-        guard envelope.items.count <= 100, envelope.items.allSatisfy(\.isValid) else {
-            throw JarvisInsightsError.invalidResponse
-        }
-        return envelope.items
+        return Self.usable(envelope.items.elements)
+    }
+
+    /// One bad finding is left out; the rest of the list is still shown.
+    private static func usable(_ items: [JarvisProactiveItem]) -> [JarvisProactiveItem] {
+        Array(items.filter(\.isValid).prefix(100))
     }
 
     public func runs(limit: Int = 10) async throws -> [JarvisProactiveRun] {
@@ -720,8 +943,7 @@ public final class JarvisProactiveClient: Sendable {
             ["proactive", "runs"],
             query: [URLQueryItem(name: "limit", value: String(limit))]
         )
-        guard envelope.runs.allSatisfy(\.isValid) else { throw JarvisInsightsError.invalidResponse }
-        return envelope.runs
+        return envelope.runs.elements.filter(\.isValid)
     }
 
     /// Starts a manual check. Not idempotent, so it is never retried automatically.
@@ -791,6 +1013,7 @@ public final class JarvisProactiveClient: Sendable {
         case .seen: body = ["action": "seen"]
         case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
         case .useful: body = ["action": "useful"]
+        case .wrong: body = ["action": "wrong"]
         case .dismiss: body = ["action": "dismiss"]
         case .snooze(let until): body = ["action": "snooze", "snoozeUntil": until]
         }
@@ -807,8 +1030,8 @@ public final class JarvisProactiveClient: Sendable {
         return item
     }
 
-    private struct ItemsEnvelope: Decodable { let items: [JarvisProactiveItem] }
-    private struct RunsEnvelope: Decodable { let runs: [JarvisProactiveRun] }
+    private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }
+    private struct RunsEnvelope: Decodable { let runs: JarvisLossyArray<JarvisProactiveRun> }
 
     private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
         let response = try await client.performAuthenticatedRequest(

@@ -25,11 +25,12 @@ import {
   type TaskEventArchive,
 } from './task-event-archive.js';
 
-interface TaskRow extends Omit<TaskRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'nextAttemptAt'> {
+interface TaskRow extends Omit<TaskRecord, 'createdAt' | 'startedAt' | 'finishedAt' | 'nextAttemptAt' | 'latestSessionEndedAt'> {
   createdAt: Date | string;
   startedAt: Date | string | null;
   finishedAt: Date | string | null;
   nextAttemptAt: Date | string | null;
+  latestSessionEndedAt?: Date | string | null;
 }
 
 interface ProactiveTaskRow extends Omit<ProactiveTaskStatus, 'createdAt' | 'startedAt' | 'pullRequestOpenedAt'> {
@@ -97,7 +98,9 @@ const taskColumns = `CAST(id AS varchar(19)) AS id, CAST(project_id AS varchar(1
   priority, attempt_count AS attemptCount, next_attempt_at AS nextAttemptAt, branch,
   created_at AS createdAt, started_at AS startedAt, finished_at AS finishedAt,
   (SELECT TOP (1) session.end_reason FROM dbo.sandbox_sessions AS session
-    WHERE session.task_id = dbo.tasks.id ORDER BY session.started_at DESC, session.id DESC) AS latestSessionEndReason`;
+    WHERE session.task_id = dbo.tasks.id ORDER BY session.started_at DESC, session.id DESC) AS latestSessionEndReason,
+  (SELECT TOP (1) session.ended_at FROM dbo.sandbox_sessions AS session
+    WHERE session.task_id = dbo.tasks.id ORDER BY session.started_at DESC, session.id DESC) AS latestSessionEndedAt`;
 
 const insertedTaskColumns = `CAST(inserted.id AS varchar(19)) AS id,
   CAST(inserted.project_id AS varchar(19)) AS projectId,
@@ -107,6 +110,7 @@ const insertedTaskColumns = `CAST(inserted.id AS varchar(19)) AS id,
   inserted.reasoning_override AS reasoningOverride, inserted.state, inserted.activity,
   inserted.priority, inserted.attempt_count AS attemptCount, inserted.next_attempt_at AS nextAttemptAt,
   inserted.branch, CAST(NULL AS nvarchar(16)) AS latestSessionEndReason,
+  CAST(NULL AS datetime2(7)) AS latestSessionEndedAt,
   inserted.created_at AS createdAt, inserted.started_at AS startedAt,
   inserted.finished_at AS finishedAt`;
 const sleepSwitchLock = 'jarvis.backend-sleep-switch';
@@ -117,12 +121,14 @@ function iso(value: Date | string | null): string | null {
 }
 
 function toTask(row: TaskRow): TaskRecord {
+  const { latestSessionEndedAt, ...rest } = row;
   return {
-    ...row,
+    ...rest,
     createdAt: iso(row.createdAt) as string,
     startedAt: iso(row.startedAt),
     finishedAt: iso(row.finishedAt),
     nextAttemptAt: iso(row.nextAttemptAt),
+    ...(latestSessionEndedAt !== undefined ? { latestSessionEndedAt: iso(latestSessionEndedAt) } : {}),
   };
 }
 
@@ -347,23 +353,23 @@ async function taskSummaries(
   const { recordset } = await request.query<{
     id: string; repository: string; prNumber: number | null; prState: 'open' | 'closed' | 'merged' | null;
     checks: 'pending' | 'passed' | 'failed' | null; checkConclusion: string | null;
-    prEvent: string | null; usageCount: number; inputTokens: number | null;
+    prEvent: string | null; workerFinished: boolean; usageCount: number; inputTokens: number | null;
     outputTokens: number | null; costDkk: number | null;
   }>(`SELECT CAST(t.id AS varchar(19)) AS id, p.repo AS repository,
       pr.number AS prNumber, pr.state AS prState, pr.checks,
-      COALESCE(run.conclusion, CASE pr.checks WHEN N'passed' THEN N'success'
-        WHEN N'failed' THEN N'failure' END) AS checkConclusion,
-      event.payload AS prEvent, usage.usageCount, usage.inputTokens, usage.outputTokens, usage.costDkk
+      CASE pr.checks WHEN N'passed' THEN N'success'
+        WHEN N'failed' THEN N'failure' ELSE NULL END AS checkConclusion,
+      event.payload AS prEvent, CAST(CASE WHEN EXISTS (
+        SELECT 1 FROM dbo.task_events AS completion
+        WHERE completion.task_id = t.id AND completion.type = N'runner_completion_verified'
+          AND completion.source = N'backend'
+          AND JSON_VALUE(completion.payload, '$.executionGeneration') = CONVERT(varchar(19), t.execution_generation)
+      ) THEN 1 ELSE 0 END AS bit) AS workerFinished, usage.usageCount, usage.inputTokens, usage.outputTokens, usage.costDkk
     FROM dbo.tasks AS t INNER JOIN dbo.projects AS p ON p.id = t.project_id
     OUTER APPLY (
       SELECT TOP (1) id, number, state, checks, head_sha
       FROM dbo.pull_requests WHERE task_id = t.id ORDER BY opened_at DESC, id DESC
     ) AS pr
-    OUTER APPLY (
-      SELECT TOP (1) conclusion FROM dbo.workflow_runs
-      WHERE pull_request_id = pr.id AND head_sha = pr.head_sha
-      ORDER BY COALESCE(completed_at, started_at) DESC, id DESC
-    ) AS run
     OUTER APPLY (
       SELECT TOP (1) payload FROM dbo.task_events
       WHERE task_id = t.id AND type = N'pull_request_opened' AND source = N'backend'
@@ -393,6 +399,7 @@ async function taskSummaries(
       },
       checks: row.checks,
       checkConclusion: row.checkConclusion,
+      ...(row.workerFinished ? { workerFinished: true } : {}),
       usageSummary: row.usageCount > 0 ? {
         inputTokens: row.inputTokens, outputTokens: row.outputTokens, costDkk: row.costDkk,
       } : null,
@@ -745,12 +752,15 @@ export function createTaskStore(
     },
 
     async get(id: string, eventLimit: number, eventOffset: number): Promise<TaskDetail | null> {
-      if (!eventArchive) {
+      if (!eventArchive || eventLimit === 0) {
         const taskResult = await databaseReadRequest(pool)
           .input('taskId', sql.BigInt, BigInt(id))
           .query<TaskRow>(`SELECT ${taskColumns} FROM dbo.tasks WHERE id = @taskId;`);
         const row = taskResult.recordset[0];
         if (!row) return null;
+        if (eventLimit === 0) {
+          return { ...(await taskSummaries(pool, [toTask(row)]))[0]!, events: [], usage: await taskUsage(pool, id) };
+        }
         const eventsResult = await databaseReadRequest(pool)
           .input('taskId', sql.BigInt, BigInt(id))
           .input('eventLimit', sql.Int, eventLimit)

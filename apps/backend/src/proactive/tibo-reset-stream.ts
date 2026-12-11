@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { XWatchlist } from '@jarvis/contracts';
 import { readBoundedJson } from './sources/bounded-json.js';
+import type { SourceStatus } from './types.js';
 import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
@@ -25,10 +26,24 @@ export const tiboStreamStates = [
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
 ] as const;
 type State = typeof tiboStreamStates[number];
+type StreamSourceStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
+
+function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | undefined {
+  switch (state) {
+    case 'connected': return { state: 'ok', reason: null };
+    case 'idle': return { state: 'not_run', reason: null };
+    case 'awaiting_credential': return { state: 'unavailable', reason: 'no_provider' };
+    case 'access_denied': return { state: 'unavailable', reason: 'not_authorised' };
+    case 'rate_limited': return { state: 'unavailable', reason: 'rate_limited' };
+    case 'delivery_retry': case 'received_reset': case 'received_post': return;
+    default: return { state: 'unavailable', reason: 'read_failed' };
+  }
+}
+
 interface Options {
   token: (signal: AbortSignal) => Promise<string | undefined>;
   getWatchlist: () => Promise<XWatchlist>;
-  receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal) => Promise<void>;
+  receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal, liveText: string) => Promise<void>;
   log: (state: State) => void;
   fetcher?: typeof fetch;
 }
@@ -171,7 +186,7 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
           for (;;) {
             shutdown.throwIfAborted();
             try {
-              await options.receive(data.id, watchIds, receivedAt, notice, shutdown);
+              await options.receive(data.id, watchIds, receivedAt, notice, shutdown, data.note_tweet?.text ?? data.text);
               break;
             }
             catch {
@@ -196,6 +211,13 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
 }
 
 export function createTiboResetStream(options: Options) {
+  const notRun: StreamSourceStatus = { state: 'not_run', reason: null, observedAt: null };
+  let status = notRun;
+  function report(state: State) {
+    const next = sourceState(state);
+    if (next) status = { ...next, observedAt: new Date().toISOString() };
+    options.log(state);
+  }
   let controller: AbortController | undefined;
   let running: Promise<void> | undefined;
   let cycle: AbortController | undefined;
@@ -224,12 +246,17 @@ export function createTiboResetStream(options: Options) {
         const token = await options.token(AbortSignal.any([current, AbortSignal.timeout(10_000)]))
           .catch(() => { throw new StreamError('credential_error', 300_000); });
         if (!token?.trim()) throw new StreamError('awaiting_credential', 300_000);
-        await readStream({ ...options, log(state) { options.log(state); lastState = state; } }, token.trim(), settings, current, signal);
+        await readStream({ ...options, log(state) { report(state); lastState = state; } }, token.trim(), settings, current, signal);
         error = new StreamError('disconnected');
       } catch (cause) { error = cause instanceof StreamError ? cause : new StreamError('disconnected'); }
       if (signal.aborted) return;
-      if (current.aborted) { failures = 0; continue; }
-      if (lastState !== error.state) options.log(error.state);
+      if (current.aborted) {
+        status = notRun;
+        lastState = undefined;
+        failures = 0;
+        continue;
+      }
+      if (lastState !== error.state) report(error.state);
       lastState = error.state;
       if (Date.now() - started > 120_000) failures = 0;
       const base = error.state === 'rate_limited' ? 60_000 : 5000;
@@ -241,7 +268,8 @@ export function createTiboResetStream(options: Options) {
   }
   return {
     refresh,
+    status: () => status,
     start() { if (!running) { controller = new AbortController(); running = run(controller.signal); } },
-    async stop() { controller?.abort(); await running; running = undefined; },
+    async stop() { controller?.abort(); await running; running = undefined; status = notRun; },
   };
 }

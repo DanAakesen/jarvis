@@ -29,6 +29,23 @@ struct JarvisTodayFixture {
         return JarvisDailyActivitySnapshot(days: days, fetchedAt: now)
     }
 
+    /// Last night and the one before, for the Sleep tile.
+    var sleep: JarvisHomeSleep {
+        let row: [String: JSONValue] = [
+            "sleep_date": .string("2026-11-02"), "total_sleep_hours": .number(6.9), "deep_hours": .number(0.8),
+            "rem_hours": .number(1.5), "core_hours": .number(4.3), "awake_hours": .number(0.3),
+        ]
+        return JarvisHomeSleep(last: JarvisHealthSleepNight.nights(from: [row])["2026-11-02"]!, previousTotal: 7.2)
+    }
+
+    /// Energy left today for the Energy tile.
+    var energy: JarvisTodayNutritionBudget? {
+        let json = """
+        {"localDate":"2026-11-02","kcal":{"restingKcal":1800,"activeKcal":420,"deficitKcal":300,"eatenKcal":1134,"allowanceKcal":1920,"remainingKcal":786}}
+        """
+        return try? JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(json.utf8))
+    }
+
     var maxBriefLines: Int {
         let value = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--home-brief-lines=") }
             .flatMap { Int($0.dropFirst("--home-brief-lines=".count)) } ?? 3
@@ -50,17 +67,18 @@ struct JarvisTodayFixture {
         }
         let now = date(2, 14, 30)
         let entries = [
+            JarvisTodayCalendarEntry(id: "e0", title: "Standup", start: date(2, 9), end: date(2, 9, 30)),
             JarvisTodayCalendarEntry(id: "e1", title: "Design review", start: date(2, 15), end: date(2, 16)),
-            JarvisTodayCalendarEntry(id: "e2", title: "Dentist", start: date(2, 16, 30), end: date(2, 17)),
-            JarvisTodayCalendarEntry(id: "e3", title: "Plan the week", start: date(2, 18), end: date(2, 18, 30)),
-            JarvisTodayCalendarEntry(id: "e4", title: "Run club", start: date(2, 19), end: date(2, 20)),
+            JarvisTodayCalendarEntry(id: "e2", title: "Dentist", start: date(2, 18, 30), end: date(2, 19)),
+            JarvisTodayCalendarEntry(id: "e3", title: "Run club", start: date(2, 19, 30), end: date(2, 20, 30)),
+            JarvisTodayCalendarEntry(id: "e4", title: "Lisbon trip", start: date(2, 0), end: date(3, 0), allDay: true),
         ]
         let taskJSON = """
         {"items":[
-          {"id":"t1","text":"Send the invoice","done":false,"dueDate":"2026-11-02","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":1,"heading":null,"version":"v1"},
+          {"id":"t1","text":"Send the invoice","done":false,"dueDate":"2026-11-02","dueTime":null,"dueAt":null,"priority":"medium","path":"Personal/Tasks.md","line":1,"heading":null,"version":"v1"},
           {"id":"t2","text":"Book the flights","done":false,"dueDate":"2026-11-02","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":2,"heading":null,"version":"v1"},
           {"id":"t3","text":"Renew the passport","done":false,"dueDate":"2026-11-05","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":3,"heading":null,"version":"v1"},
-          {"id":"t4","text":"Return the library book","done":false,"dueDate":"2026-11-01","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":4,"heading":null,"version":"v1"},
+          {"id":"t4","text":"Return the library book","done":false,"dueDate":"2026-11-01","dueTime":null,"dueAt":null,"priority":"high","path":"Personal/Tasks.md","line":4,"heading":null,"version":"v1"},
           {"id":"t5","text":"Completed task","done":true,"dueDate":"2026-11-01","dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":5,"heading":null,"version":"v1"},
           {"id":"t6","text":"Undated task","done":false,"dueDate":null,"dueTime":null,"dueAt":null,"priority":"normal","path":"Personal/Tasks.md","line":6,"heading":null,"version":"v1"}
         ],"readAt":"2026-11-02T14:30:00.000Z","today":"2026-11-02","total":6,"truncated":false}
@@ -71,7 +89,7 @@ struct JarvisTodayFixture {
         """
         let notes = (try? JSONDecoder().decode([VaultNoteSummary].self, from: Data(noteJSON.utf8))) ?? []
         var hourly = [Int](repeating: 0, count: 24)
-        for hour in 6...14 { hourly[hour] = 500 + hour * 20 }
+        for (hour, steps) in zip(6...14, [420, 880, 1_240, 650, 310, 980, 760, 540, 520]) { hourly[hour] = steps }
         var daily: [Date: Int] = [:]
         let today = calendar.startOfDay(for: now)
         for offset in 1..<30 {
@@ -84,12 +102,12 @@ struct JarvisTodayFixture {
             JarvisGymLogEntry(
                 performedAt: date(2, 7),
                 session: .chest,
-                lift: JarvisGymLift(exercise: "Bench press", weightKg: 80, reps: 5, sets: 3), durationMinutes: 48
+                muscleGroups: [.chest, .triceps, .core], durationMinutes: 48
             ),
-            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, durationMinutes: 51),
+            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, muscleGroups: [.back, .biceps], durationMinutes: 51),
             JarvisGymLogEntry(
                 performedAt: calendar.date(byAdding: .day, value: -3, to: date(2, 18)) ?? now,
-                session: .legs, durationMinutes: 54
+                session: .legs, muscleGroups: [.quads, .hamstrings, .calves], durationMinutes: 54
             ),
         ]
         return JarvisTodayFixture(
@@ -103,8 +121,7 @@ struct JarvisTodayFixture {
     }
 }
 
-/// Stands in for the vault in the fixture run so the gym sheet can show its saved state.
+/// Stands in for the server in the fixture run.
 struct JarvisFixtureGymLogStore: JarvisGymLogStore {
-    func save(_ entry: JarvisGymLogEntry) async throws {}
     func entries(since: Date) async throws -> [JarvisGymLogEntry] { [] }
 }

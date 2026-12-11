@@ -44,6 +44,7 @@
 "chat.dismissing" = "Dismissing…";
 "chat.dismissLabel" = "Dismiss %@";
 "chat.clearAll" = "Clear all";
+"chat.clearGroup" = "Clear group";
 "chat.clearGroupLabel" = "Clear all %@";
 "chat.groupMore" = "+ %ld earlier";
 "chat.backgroundTaskDismissed" = "Dismissed.";
@@ -62,6 +63,7 @@
 "chat.camera.torch.off" = "Turn light off";
 "chat.composer.dictate" = "Dictate";
 "chat.composer.stopDictate" = "Stop dictation";
+"chat.composer.transcribing" = "Transcribing";
 "chat.composer.dictateUnavailable" = "Dictation is not available. Check microphone and speech recognition permissions.";
 "chat.composer.send" = "Send message";
 "chat.followUpUnavailable" = "The follow-up could not be sent. Your message is back in the field.";

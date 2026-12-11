@@ -1,9 +1,11 @@
+import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
 import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
+import { defaultProactiveSettings } from '../proactive/store.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
 import type {
   ConversationChannel,
@@ -236,6 +238,17 @@ function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]):
   return JSON.stringify({ visualContext: persistedVisualContext(visualContext) });
 }
 
+function replyNotificationEvidence(
+  evidence: Readonly<Record<string, unknown>> | undefined,
+  notificationTitle: string | undefined,
+): string | null {
+  if (evidence === undefined && notificationTitle === undefined) return null;
+  return serializeReplyNotificationEvidence({
+    ...(evidence ?? {}),
+    ...(notificationTitle === undefined ? {} : { notificationTitle }),
+  });
+}
+
 async function addMessageWithReplyNotification(
   pool: sql.ConnectionPool,
   input: Parameters<ConversationStore['addMessage']>[0],
@@ -245,12 +258,14 @@ async function addMessageWithReplyNotification(
       input.role !== 'jarvis' ||
       input.attachmentIds?.length ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
+      delivery.notificationTitle !== undefined &&
+      (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
       delivery.turnMessageId !== undefined &&
       (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
         BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n)) {
     throw new TypeError('Invalid reply notification message');
   }
-  const evidenceJson = serializeReplyNotificationEvidence(delivery.evidence);
+  const evidenceJson = replyNotificationEvidence(delivery.evidence, delivery.notificationTitle);
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
@@ -301,41 +316,7 @@ async function addMessageWithReplyNotification(
       DECLARE @messageId bigint = (SELECT TOP (1) id FROM @inserted);
       IF @messageId IS NOT NULL
       BEGIN
-        INSERT dbo.reply_notification_deliveries (
-          id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
-          registration_id, device_reference, notification_id, preview, state, last_result,
-          next_attempt_at, expires_at, completed_at, evidence_json
-        )
-        SELECT NEWID(), @owner, @sessionId, @messageId, @turnMessageId,
-          r.registration_id, CONVERT(char(36), r.registration_id),
-          CONCAT(N'reply-', CONVERT(nvarchar(20), @messageId)),
-          @preview,
-          CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
-          CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
-          SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
-          CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
-          @evidence
-        FROM dbo.approval_notification_registrations r
-        OUTER APPLY (
-          SELECT TOP (1) a.state
-          FROM dbo.reply_notification_approval_claims c
-          INNER JOIN dbo.reply_notification_approval_deliveries a
-            ON a.confirmation_id = c.confirmation_id
-            AND a.device_reference = CONVERT(char(36), r.registration_id)
-          WHERE c.owner_object_id = @owner AND c.turn_message_id = @turnMessageId
-            AND a.state = N'accepted'
-          ORDER BY c.created_at DESC
-        ) a
-        WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
-          AND NOT EXISTS (
-            SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
-            WHERE tombstone.owner_object_id = r.owner_object_id
-              AND tombstone.device_token_hash = CONVERT(
-                char(64),
-                HASHBYTES(N'SHA2_256', CONVERT(varbinary(512), LOWER(r.device_token))),
-                2
-              )
-          );
+        ${insertReplyNotificationDeliveries}
       END;
       SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), session_id) AS session_id,
         role, text, model, at, metadata
@@ -518,19 +499,59 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
     async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
       input.signal?.throwIfAborted();
+      // Event labels come from proactive_events.summary (nvarchar(400)). A receipt may
+      // cite many records, but a label must never become a second copy of a document.
+      if (Array.isArray(input.evidence) && input.evidence.some(entry => entry.label.length > 400)) {
+        throw new TypeError('Invalid proactive evidence label');
+      }
       const delivery = input.replyNotification;
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
             delivery.ownerObjectId.toLowerCase() !== input.ownerObjectId.toLowerCase() ||
+            delivery.notificationTitle !== undefined &&
+              (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
             delivery.turnMessageId !== undefined &&
               (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
                 BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
         throw new TypeError('Invalid proactive reply notification');
       }
+      const coverage = input.actionReceipts;
+      const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
+      // A receipt can only exist for a UUID run, so a message for any other run (an owner subscription) has nothing to cover.
+      const coverageIds = coverage && (coverage.claimToken !== undefined || uuid.test(input.runId))
+        ? [...new Set(coverage.actionIds.map(id => id.toLowerCase()))] : [];
+      if (coverage && coverageIds.length > 0 &&
+          (coverageIds.length > 100 || !coverageIds.every(id => uuid.test(id)) || !uuid.test(input.runId) ||
+            coverage.claimToken !== undefined && !uuid.test(coverage.claimToken))) {
+        throw new TypeError('Invalid proactive action receipts');
+      }
       const transaction = new sql.Transaction(pool);
       let activeRequest: sql.Request | undefined;
       const cancel = () => activeRequest?.cancel();
       input.signal?.addEventListener('abort', cancel, { once: true });
+      /** Runs inside the message transaction, so the receipts are covered exactly when the message is stored. */
+      const coverActionReceipts = async (messageId: string) => {
+        if (!coverage || coverageIds.length === 0) return;
+        activeRequest = new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('run', sql.Char(36), input.runId.toLowerCase())
+          .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(coverageIds))
+          .input('expected', sql.Int, coverageIds.length)
+          .input('claim', sql.UniqueIdentifier, coverage.claimToken?.toLowerCase() ?? null)
+          .input('message', sql.BigInt, BigInt(messageId));
+        await activeRequest.query(`UPDATE receipt SET message_id = @message, lease_owner = NULL, lease_until = NULL,
+            updated_at = SYSUTCDATETIME()
+          FROM dbo.pi_action_receipts AS receipt
+          INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+          WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
+            AND (@claim IS NULL OR receipt.lease_owner = @claim);
+          -- A recovery write must end with every id inside this message: newly covered, or covered by an earlier write of the same message.
+          IF @claim IS NOT NULL AND @expected <> (
+            SELECT COUNT(*) FROM dbo.pi_action_receipts AS receipt
+            INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+            WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id = @message
+          ) THROW 51003, 'PI action receipts changed before delivery', 1;`);
+      };
       try {
         await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
         activeRequest = new sql.Request(transaction)
@@ -553,7 +574,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner
             AND receipt.run_id = @run AND receipt.text_hash = @hash;
 
-          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' THEN 1 END) AS sent_today,
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' AND action_receipt = 0 THEN 1 END) AS sent_today,
             MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
           FROM dbo.pi_message
           WHERE owner_object_id = @owner AND at >= @dayStart;
@@ -564,6 +585,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ) THEN 1 ELSE 0 END) AS session_exists;`);
         const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
         if (existingRecord?.[0]) {
+          await coverActionReceipts(existingRecord[0].id);
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'existing', message: messageFromRow(existingRecord[0]) };
@@ -590,6 +612,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         }
         activeRequest = new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('defaultSources', sql.NVarChar(sql.MAX), JSON.stringify(defaultProactiveSettings().sources))
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence));
         await activeRequest.query(`IF EXISTS (
             SELECT 1
@@ -636,7 +659,25 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
                   AND (status.invalidated_at IS NULL
                     OR status.verified_at > status.invalidated_at)
               )
-          ) THROW 51002, 'Proactive situation evidence generation changed before delivery', 1;`);
+          ) THROW 51002, 'Proactive situation evidence generation changed before delivery', 1;
+          -- Direct reads are authenticated by the active wake. They can come from outside the
+          -- situation sample. Recheck their source permission and last invalidation at delivery.
+          IF EXISTS (
+            SELECT 1 FROM OPENJSON(@evidence)
+              WITH (origin varchar(16), source nvarchar(32), verifiedAt datetime2(7)) AS evidence
+            LEFT JOIN dbo.proactive_settings AS settings WITH (UPDLOCK, HOLDLOCK)
+              ON settings.owner_object_id = @owner
+            LEFT JOIN dbo.proactive_source_status AS status WITH (UPDLOCK, HOLDLOCK)
+              ON status.owner_object_id = @owner AND status.source_id = evidence.source
+            WHERE evidence.origin = 'direct' AND (
+              settings.paused = 1 OR evidence.verifiedAt IS NULL OR status.invalidated_at >= evidence.verifiedAt
+              OR NOT EXISTS (
+                SELECT 1 FROM OPENJSON(@defaultSources) AS defaults
+                LEFT JOIN OPENJSON(settings.sources_json) AS flags ON flags.[key] = defaults.[key]
+                WHERE defaults.[key] = evidence.source AND COALESCE(flags.value, defaults.value) = 'true'
+              )
+            )
+          ) THROW 51002, 'Proactive source permission changed before delivery', 1;`);
         activeRequest = new sql.Request(transaction)
           .input('sessionId', sql.BigInt, BigInt(input.sessionId))
           .input('text', sql.NVarChar(sql.MAX), input.text)
@@ -665,13 +706,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('hash', sql.Char(64), input.textHash)
           .input('text', sql.NVarChar(1500), input.text)
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
-          .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds));
+          .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds))
+          .input('actionReceipt', sql.Bit, input.actionReceipt === true);
         await activeRequest.query(`INSERT dbo.pi_message (
             at, run_id, session_id, message_id, text_hash,
-            owner_object_id, message_text, evidence_json, follow_up_ids_json
+            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt
           ) VALUES (
             @at, @run, @session, @message, @hash,
-            @owner, @text, @evidence, @followUps
+            @owner, @text, @evidence, @followUps, @actionReceipt
           );`);
         if (delivery) {
           if (delivery.turnMessageId !== undefined) {
@@ -694,47 +736,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('owner', sql.UniqueIdentifier, delivery.ownerObjectId)
             .input('turnMessageId', sql.BigInt,
               delivery.turnMessageId === undefined ? null : BigInt(delivery.turnMessageId))
-            .input('session', sql.BigInt, BigInt(input.sessionId))
-            .input('message', sql.BigInt, BigInt(message.id))
+            .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+            .input('messageId', sql.BigInt, BigInt(message.id))
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
-              serializeReplyNotificationEvidence(delivery.evidence));
-          await activeRequest.query(`INSERT dbo.reply_notification_deliveries (
-              id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
-              registration_id, device_reference, notification_id, preview, state, last_result,
-              next_attempt_at, expires_at, completed_at, evidence_json
-            )
-            SELECT NEWID(), @owner, @session, @message, @turnMessageId,
-              r.registration_id, CONVERT(char(36), r.registration_id),
-              CONCAT(N'reply-', CONVERT(nvarchar(20), @message)),
-              @preview,
-              CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
-              CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
-              SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
-              CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
-              @evidence
-            FROM dbo.approval_notification_registrations r
-            OUTER APPLY (
-              SELECT TOP (1) a.state
-              FROM dbo.reply_notification_approval_claims c
-              INNER JOIN dbo.reply_notification_approval_deliveries a
-                ON a.confirmation_id = c.confirmation_id
-                AND a.device_reference = CONVERT(char(36), r.registration_id)
-              WHERE c.owner_object_id = @owner AND c.turn_message_id = @turnMessageId
-                AND a.state = N'accepted'
-              ORDER BY c.created_at DESC
-            ) a
-            WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
-              AND NOT EXISTS (
-                SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
-                WHERE tombstone.owner_object_id = r.owner_object_id
-                  AND tombstone.device_token_hash = CONVERT(
-                    char(64),
-                    HASHBYTES(N'SHA2_256', CONVERT(varbinary(512), LOWER(r.device_token))),
-                    2
-                  )
-              );`);
+              replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
+          await activeRequest.query(insertReplyNotificationDeliveries);
         }
+        await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();
         await transaction.commit();
         return { status: 'stored', message: messageFromRow(message) };
@@ -811,6 +820,35 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id
           WHERE m.role = N'dan' AND m.at >= @since AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id) ORDER BY m.id ASC;`);
       return result.recordset.map((row) => ({ id: row.id, text: row.text, at: row.at }));
+    },
+
+    async readDanMessagesAfter(messageId, limit) {
+      if (!/^(?:0|[1-9][0-9]{0,18})$/u.test(messageId) || BigInt(messageId) > 9_223_372_036_854_775_807n ||
+          !Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new RangeError('Reflection cursor or message limit is invalid');
+      }
+      const result = await databaseReadRequest(pool)
+        .input('limit', sql.Int, limit)
+        .input('afterId', sql.BigInt, BigInt(messageId))
+        .query<{ id: string; text: string; at: Date }>(`IF @afterId=0
+          BEGIN
+            WITH eligible AS (
+              SELECT m.id, m.text, m.at FROM dbo.messages AS m
+              INNER JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+              WHERE m.role=N'dan'
+                AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id=s.id)
+            ), bounded AS (SELECT TOP (@limit) id,text,at FROM eligible ORDER BY id DESC)
+            SELECT CONVERT(varchar(20),id) AS id,text,at FROM bounded ORDER BY id ASC;
+          END
+          ELSE
+          BEGIN
+            SELECT TOP (@limit) CONVERT(varchar(20),m.id) AS id,m.text,m.at
+            FROM dbo.messages AS m INNER JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+            WHERE m.role=N'dan' AND m.id>@afterId
+              AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id=s.id)
+            ORDER BY m.id ASC;
+          END`);
+      return result.recordset.map(row => ({ id: row.id, text: row.text, at: row.at }));
     },
 
     async readRecentUserMessages(limit = 5) {

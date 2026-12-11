@@ -1,9 +1,9 @@
 import JarvisCore
 import SwiftUI
 
-/// The Status page: the 11 backend checks, the vault mirror and the smoke summary, from `GET /status`.
-/// A failed refresh keeps the last snapshot on screen and says so.
-/// HIG: Disclosure controls, Segmented controls, Status, Loading. API: Picker, Button, accessibilityAddTraits.
+/// Status page in the approved iPhone design: Services, Vault mirror and Smoke checks tabs plus
+/// Refresh in the bottom floating bar, passive freshness in the header, health strip, in-place
+/// open service and smoke cards with structured facts, and jump from Smoke checks to Services.
 struct JarvisStatusArea: View {
     let client: JarvisStatusClient?
     let language: JarvisAppLanguage
@@ -11,51 +11,633 @@ struct JarvisStatusArea: View {
     /// A fixed clock for fixtures; `nil` follows the real time and re-checks staleness every 30 seconds.
     var fixedNow: Date?
 
+    private enum Tab: String, CaseIterable, Identifiable {
+        case services
+        case vaultMirror
+        case smoke
+
+        var id: String { rawValue }
+    }
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    @State private var tab: Tab = .services
     @State private var state = JarvisStatusViewState()
-    @State private var expanded: Set<String> = []
+    @State private var expandedServiceID: String?
+    @State private var expandedSmokeID: String?
     @State private var reloadToken = 0
     @State private var tick = Date()
 
     private var now: Date { fixedNow ?? tick }
 
-    private func text(_ key: JarvisInsightsLocalizationKey) -> String {
-        jarvisInsightsText(key, language)
+    private var isInitialLoading: Bool {
+        state.snapshot == nil && state.failure == nil
+    }
+
+    private var isSnapshotStale: Bool {
+        guard let snapshot = state.snapshot else { return false }
+        return JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now)
+    }
+
+    private var isStaleDisplay: Bool {
+        state.snapshot != nil && (state.failure != nil || isSnapshotStale)
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
-                    content
+        JarvisPageChromeScaffold(
+            header: {
+                JarvisPageHeader(
+                    title: JarvisDestination.status.localizedTitle(language: language),
+                    language: language
+                ) {
+                    headerFreshness
                 }
-                    .padding(.horizontal)
-                    .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+            },
+            content: {
+                ScrollView {
+                    JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                        if client == nil {
+                            JarvisPanel {
+                                JarvisFailureNotice(
+                                    title: text(.notConfigured),
+                                    message: text(.statusSignIn),
+                                    actionTitle: text(.retry),
+                                    action: onRetryConfiguration
+                                )
+                            }
+                            .accessibilityIdentifier("status.unconfigured")
+                        } else if isInitialLoading {
+                            loadingSkeleton
+                        } else if let snapshot = state.snapshot {
+                            topBanners(snapshot)
+                            switch tab {
+                            case .services:
+                                servicesBody(snapshot)
+                            case .vaultMirror:
+                                vaultMirrorBody(snapshot)
+                            case .smoke:
+                                smokeBody(snapshot)
+                            }
+                        } else if let failure = state.failure {
+                            JarvisPanel {
+                                JarvisFailureNotice(
+                                    title: failureTitle(failure),
+                                    message: text(failure.localizationKey),
+                                    actionTitle: canRetry(failure) ? text(.retry) : nil,
+                                    action: canRetry(failure) ? { reloadToken += 1 } : nil
+                                )
+                            }
+                            .accessibilityIdentifier("status.error")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .jarvisPadding(.horizontal, .large)
+                    .jarvisPadding(.top, .xSmall)
+                    .jarvisPadding(.bottom, .large)
+                }
+                .accessibilityIdentifier("status.scroll")
+                .refreshable {
+                    await refresh(force: true)
+                }
+            },
+            footer: {
+                floatingBar
             }
-            .refreshable { await refresh(force: true) }
-            .accessibilityIdentifier("status.scroll")
+        )
+        .task(id: reloadToken) {
+            await refresh(force: reloadToken > 0)
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: JarvisDestination.status.localizedTitle(language: language),
-                language: language
-            )
+        .task {
+            await keepClockFresh()
         }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
-        .task(id: reloadToken) { await refresh(force: reloadToken > 0) }
-        .task { await keepClockFresh() }
     }
 
-    /// Reads through the repository: cached data first, then a quiet refresh when it is stale (or forced). A failed
-    /// refresh keeps the cached snapshot on screen and marks the page partial.
+    // MARK: Header & floating bar
+
+    @ViewBuilder
+    private var headerFreshness: some View {
+        if client == nil || isInitialLoading {
+            EmptyView()
+        } else if let failure = state.failure {
+            JarvisFreshness(
+                state: failure == .offline || failure == .timedOut ? .stale : .failed,
+                text: failure == .offline || failure == .timedOut
+                    ? text(.statusOfflineShort)
+                    : text(.statusErrorShort)
+            )
+        } else if let snapshot = state.snapshot {
+            let time = JarvisInsightsDates.parse(snapshot.checkedAt).map(shortTime) ?? ""
+            if isSnapshotStale {
+                JarvisFreshness(
+                    state: .stale,
+                    text: time.isEmpty ? text(.statusStale) : formatted(.statusStaleAt, time)
+                )
+            } else {
+                JarvisFreshness(
+                    state: .live,
+                    text: time.isEmpty ? text(.statusLive) : formatted(.statusChecked, time)
+                )
+            }
+        }
+    }
+
+    private var floatingBar: some View {
+        JarvisFloatingBar(isHug: true) {
+            JarvisFloatingBarTabs(
+                title: JarvisDestination.status.localizedTitle(language: language),
+                items: [
+                    JarvisTabItem(tag: Tab.services, title: text(.statusTabServices)),
+                    JarvisTabItem(tag: Tab.vaultMirror, title: text(.statusMirror)),
+                    JarvisTabItem(tag: Tab.smoke, title: text(.statusTabSmoke)),
+                ],
+                selection: $tab,
+                isHug: true
+            )
+            JarvisFloatingBarSeparator()
+            JarvisFloatingBarButton(
+                title: text(.refresh),
+                systemImage: "arrow.clockwise",
+                isDisabled: state.isLoading || client == nil,
+                identifier: "status.refresh"
+            ) {
+                reloadToken += 1
+            }
+        }
+        .jarvisPadding(.bottom, .small)
+    }
+
+    // MARK: Banners & loading
+
+    @ViewBuilder
+    private func topBanners(_ snapshot: JarvisStatusSnapshot) -> some View {
+        if let failure = state.failure {
+            JarvisStatusBanner(
+                systemImage: failure == .offline || failure == .timedOut ? "wifi.slash" : "exclamationmark.triangle",
+                title: failureTitle(failure),
+                message: text(.refreshFailedShowingSaved),
+                isBad: failure != .offline && failure != .timedOut,
+                actionTitle: canRetry(failure) ? text(.retry) : nil,
+                action: canRetry(failure) ? { reloadToken += 1 } : nil
+            )
+            .accessibilityIdentifier("status.refreshFailed")
+        } else if isSnapshotStale {
+            let elapsed = JarvisInsightsDates.parse(snapshot.checkedAt)
+                .map { JarvisInsightsDates.elapsed(from: $0, now: now, language: language) }
+            JarvisStatusBanner(
+                systemImage: "clock",
+                title: text(.statusStaleBannerTitle),
+                message: elapsed.map { formatted(.statusStaleBannerDetail, $0) } ?? text(.statusStaleBannerFallback),
+                actionTitle: text(.refresh),
+                action: { reloadToken += 1 }
+            )
+        }
+    }
+
+    private var loadingSkeleton: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            JarvisPanel {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisSkeletonLine(width: theme.spacing.large * 10)
+                    JarvisSkeletonLine(width: theme.spacing.large * 7)
+                    JarvisSkeletonLine()
+                }
+            }
+            JarvisPanel {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisSkeletonLine()
+                    JarvisSkeletonLine()
+                    JarvisSkeletonLine(width: theme.spacing.large * 9)
+                }
+            }
+        }
+        .accessibilityIdentifier("status.loading")
+    }
+
+    // MARK: Services tab
+
+    private func servicesBody(_ snapshot: JarvisStatusSnapshot) -> some View {
+        let ordered = JarvisStatusLogic.ordered(snapshot.entries, now: now)
+        let attention = ordered.filter { JarvisStatusLogic.displayStatus(for: $0, now: now) != .ok }
+        let healthy = ordered.filter { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }
+
+        return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            heroPanel(snapshot, ordered: ordered)
+            if ordered.isEmpty {
+                JarvisPanel {
+                    JarvisEmptyState(
+                        title: text(.statusNoServicesReported),
+                        message: text(.statusNoChecksMessage)
+                    )
+                }
+            } else {
+                if !attention.isEmpty {
+                    let hasDown = attention.contains { JarvisStatusLogic.displayStatus(for: $0, now: now) == .down }
+                    serviceGroup(title: text(.statusNeedsAttention), entries: attention, isLate: hasDown)
+                }
+                if !healthy.isEmpty {
+                    serviceGroup(title: text(.statusHealthy), entries: healthy, isLate: false)
+                }
+            }
+        }
+        .jarvisStale(isStaleDisplay)
+    }
+
+    private func heroPanel(_ snapshot: JarvisStatusSnapshot, ordered: [JarvisStatusEntry]) -> some View {
+        let palette = design.palette
+        let issueCount = JarvisStatusLogic.issueCount(snapshot.entries, now: now)
+        let healthyCount = JarvisStatusLogic.healthyCount(snapshot.entries, now: now)
+        let headline: String
+        if ordered.isEmpty {
+            headline = text(.statusNoChecksTitle)
+        } else if issueCount == 0 && healthyCount == ordered.count {
+            headline = formatted(.statusAllHealthy, ordered.count)
+        } else if issueCount > 0 {
+            headline = issueCount == 1
+                ? formatted(.statusOneNeedsAttention, ordered.count)
+                : formatted(.statusManyNeedAttention, issueCount, ordered.count)
+        } else {
+            headline = formatted(.statusServicesSummary, healthyCount, ordered.count)
+        }
+
+        let checkedText = JarvisInsightsDates.parse(snapshot.checkedAt).map { date in
+            formatted(
+                .statusCheckedAtDetail,
+                JarvisInsightsDates.elapsed(from: date, now: now, language: language),
+                shortTime(date)
+            )
+        } ?? text(.statusCheckedRecently)
+
+        return JarvisPanel {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                Text(headline)
+                    .jarvisType(.numLG)
+                    .foregroundStyle(palette.ink)
+                Text(checkedText)
+                    .jarvisType(.caption)
+                    .foregroundStyle(palette.inkMuted)
+                if !ordered.isEmpty {
+                    JarvisStatusStrip(segments: ordered.map { entry in
+                        dotTone(JarvisStatusLogic.displayStatus(for: entry, now: now))
+                    })
+                }
+            }
+        }
+        .accessibilityIdentifier("status.hero")
+    }
+
+    private func serviceGroup(title: String, entries: [JarvisStatusEntry], isLate: Bool) -> some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisGroupHeading(title: title, count: entries.count, isLate: isLate)
+            let chunks = splitAroundExpanded(entries: entries, expandedID: expandedServiceID)
+            ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                switch chunk {
+                case .rows(let groupRows):
+                    JarvisPanel(isFlush: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(groupRows.enumerated()), id: \.element.id) { index, entry in
+                                serviceRow(entry, showsTopDivider: index > 0)
+                            }
+                        }
+                    }
+                case .expanded(let entry):
+                    openServiceCard(entry)
+                }
+            }
+        }
+    }
+
+    private func serviceRow(_ entry: JarvisStatusEntry, showsTopDivider: Bool) -> some View {
+        let display = JarvisStatusLogic.displayStatus(for: entry, now: now)
+        let reasonText = reasonDescription(for: entry)
+        let note = reasonText ?? (display == .ok ? nil : text(display.localizationKey))
+        let checked = JarvisInsightsDates.parse(entry.checkedAt).map(shortTime) ?? "—"
+        return JarvisOpsRow(
+            title: serviceTitle(entry),
+            note: note,
+            trailing: display == .ok ? checked : text(display.localizationKey),
+            isTrailingMono: display == .ok,
+            dot: dotTone(display),
+            showsChevron: true,
+            showsTopDivider: showsTopDivider,
+            identifier: "status.entry.\(entry.id)"
+        ) {
+            expandedServiceID = entry.id
+        }
+    }
+
+    private func openServiceCard(_ entry: JarvisStatusEntry) -> some View {
+        let palette = design.palette
+        let display = JarvisStatusLogic.displayStatus(for: entry, now: now)
+        let facts = JarvisStatusLogic.facts(for: entry)
+        let checked = JarvisInsightsDates.parse(entry.checkedAt).map(shortTime)
+
+        return JarvisOpsOpenCard(
+            title: serviceTitle(entry),
+            subtitle: text(display.localizationKey),
+            leadingDot: dotTone(display),
+            trailingMeta: checked,
+            closeTitle: text(.closeSheet),
+            closeIdentifier: "status.entry.\(entry.id).close",
+            onClose: { expandedServiceID = nil }
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                if let reason = reasonDescription(for: entry) {
+                    Text(reason)
+                        .jarvisType(.bodySmall)
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !facts.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(facts.enumerated()), id: \.element.id) { index, fact in
+                            JarvisKeyValueRow(
+                                label: fact.label,
+                                value: fact.value,
+                                isMono: fact.isMono,
+                                showsTopDivider: index > 0
+                            )
+                        }
+                    }
+                }
+                JarvisLabelledButton(
+                    title: text(.statusCheckAgain),
+                    systemImage: "arrow.clockwise",
+                    identifier: "status.entry.\(entry.id).recheck",
+                    isBusy: state.isLoading,
+                    isDisabled: state.isLoading,
+                    isFullWidth: true
+                ) {
+                    reloadToken += 1
+                }
+            }
+        }
+    }
+
+    // MARK: Vault mirror tab
+
+    @ViewBuilder
+    private func vaultMirrorBody(_ snapshot: JarvisStatusSnapshot) -> some View {
+        if let mirror = snapshot.vaultMirror {
+            let displayState = mirror.displayState(now: now)
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                JarvisPanel(title: text(.statusMirrorState)) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        JarvisStatusMark(
+                            kind: statusKind(displayState.tone),
+                            title: text(displayState.localizationKey)
+                        )
+                        VStack(alignment: .leading, spacing: 0) {
+                            if let lastSuccess = mirror.lastSuccessAt.flatMap(JarvisInsightsDates.parse) {
+                                JarvisKeyValueRow(
+                                    label: text(.statusMirrorLastSuccessLabel),
+                                    value: "\(JarvisInsightsDates.elapsed(from: lastSuccess, now: now, language: language)) · \(shortTime(lastSuccess))",
+                                    isMono: true
+                                )
+                            }
+                            if let lastRun = mirror.lastRunAt.flatMap(JarvisInsightsDates.parse) {
+                                JarvisKeyValueRow(
+                                    label: text(.statusMirrorLastRunLabel),
+                                    value: shortTime(lastRun),
+                                    isMono: true,
+                                    showsTopDivider: mirror.lastSuccessAt != nil
+                                )
+                            }
+                            if let writeBack = mirror.writeBack, !writeBack.isEmpty {
+                                JarvisKeyValueRow(
+                                    label: text(.statusMirrorWriteBack),
+                                    value: JarvisStatusLogic.readable(writeBack),
+                                    showsTopDivider: mirror.lastSuccessAt != nil || mirror.lastRunAt != nil
+                                )
+                            }
+                            if let outcome = mirror.outcome, !outcome.isEmpty {
+                                JarvisKeyValueRow(
+                                    label: text(.statusMirrorLastOutcome),
+                                    value: JarvisStatusLogic.readable(outcome),
+                                    showsTopDivider: true
+                                )
+                            }
+                            if let reason = mirror.reason ?? mirror.readReason, !reason.isEmpty {
+                                JarvisKeyValueRow(
+                                    label: text(.statusMirrorReason),
+                                    value: JarvisStatusLogic.readable(reason),
+                                    showsTopDivider: true
+                                )
+                            }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("status.vaultMirror")
+
+                if let counts = mirror.counts {
+                    JarvisPanel(title: text(.statusMirrorCounts)) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(counts.rows.enumerated()), id: \.offset) { index, row in
+                                let tone: JarvisStatusDot.Tone? = countTone(key: row.0, count: row.1)
+                                JarvisKeyValueRow(
+                                    label: text(row.0),
+                                    value: "\(row.1)",
+                                    isMono: true,
+                                    tone: tone,
+                                    showsTopDivider: index > 0
+                                )
+                            }
+                        }
+                    }
+                }
+
+                let mirrorChanges = mirrorChangeRows(mirror)
+                let guards = mirror.guardReasons ?? []
+                if !mirrorChanges.isEmpty || !guards.isEmpty {
+                    JarvisPanel(title: text(.statusMirrorSyncDetails)) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(mirrorChanges.enumerated()), id: \.offset) { index, row in
+                                JarvisKeyValueRow(
+                                    label: row.0,
+                                    value: row.1,
+                                    isMono: true,
+                                    showsTopDivider: index > 0
+                                )
+                            }
+                            if !guards.isEmpty {
+                                JarvisKeyValueRow(
+                                    label: text(.statusMirrorActiveGuards),
+                                    value: guards.map(JarvisStatusLogic.readable).joined(separator: ", "),
+                                    tone: .warn,
+                                    showsTopDivider: !mirrorChanges.isEmpty
+                                )
+                            }
+                        }
+                    }
+                }
+
+                let conflicts = mirror.visibleConflictPaths
+                if !conflicts.isEmpty {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        JarvisGroupHeading(
+                            title: text(.statusMirrorConflicts),
+                            count: mirror.conflictPaths?.count ?? conflicts.count,
+                            isLate: true
+                        )
+                        JarvisPanel {
+                            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                                ForEach(conflicts, id: \.self) { path in
+                                    Text(path)
+                                        .jarvisType(.code)
+                                        .foregroundStyle(design.palette.ink)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .jarvisStale(isStaleDisplay)
+        } else {
+            JarvisPanel {
+                JarvisEmptyState(
+                    title: text(.statusMirrorNotSetUp),
+                    message: text(.statusMirrorNoDataMessage)
+                )
+            }
+            .jarvisStale(isStaleDisplay)
+        }
+    }
+
+    // MARK: Smoke checks tab
+
+    private func smokeBody(_ snapshot: JarvisStatusSnapshot) -> some View {
+        let palette = design.palette
+        return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            if let smoke = snapshot.smoke, !smoke.entries.isEmpty {
+                JarvisPanel {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        Text(formatted(.statusSmokePassing, smoke.okCount, smoke.entries.count))
+                            .jarvisType(.numLG)
+                            .foregroundStyle(palette.ink)
+                        if let checked = JarvisInsightsDates.parse(smoke.checkedAt) {
+                            Text(formatted(
+                                .statusCheckedAtDetail,
+                                JarvisInsightsDates.elapsed(from: checked, now: now, language: language),
+                                shortTime(checked)
+                            ))
+                                .jarvisType(.caption)
+                                .foregroundStyle(palette.inkMuted)
+                        }
+                        JarvisStatusStrip(segments: smoke.entries.map { dotTone($0.status) })
+                    }
+                }
+                .accessibilityIdentifier("status.smoke")
+
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisGroupHeading(title: text(.statusTabSmoke), count: smoke.entries.count)
+                    let chunks = splitAroundExpanded(entries: smoke.entries, expandedID: expandedSmokeID)
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                        switch chunk {
+                        case .rows(let groupRows):
+                            JarvisPanel(isFlush: true) {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(Array(groupRows.enumerated()), id: \.element.id) { index, entry in
+                                        smokeRow(entry, showsTopDivider: index > 0)
+                                    }
+                                }
+                            }
+                        case .expanded(let entry):
+                            openSmokeCard(entry, snapshot: snapshot)
+                        }
+                    }
+                }
+            } else {
+                JarvisPanel {
+                    JarvisEmptyState(
+                        title: text(.statusSmokeNone),
+                        message: text(.statusSmokeNoDataMessage)
+                    )
+                }
+            }
+
+            if let deployed = JarvisStatusLogic.deployedRevision(in: snapshot) {
+                JarvisPanel(title: text(.statusDeployed)) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        JarvisKeyValueRow(label: text(.statusDeployedCommit), value: deployed.commit, isMono: true)
+                        if let checked = JarvisInsightsDates.parse(deployed.checkedAt) {
+                            JarvisKeyValueRow(
+                                label: text(.statusDeployedChecked),
+                                value: shortTime(checked),
+                                isMono: true,
+                                showsTopDivider: true
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .jarvisStale(isStaleDisplay)
+    }
+
+    private func smokeRow(_ entry: JarvisStatusSmokeEntry, showsTopDivider: Bool) -> some View {
+        let checked = JarvisInsightsDates.parse(entry.checkedAt).map(shortTime) ?? "—"
+        return JarvisOpsRow(
+            title: JarvisStatusLogic.readable(entry.id),
+            note: entry.reason.map(JarvisStatusLogic.readable),
+            trailing: entry.status == .ok ? checked : text(entry.status.localizationKey),
+            isTrailingMono: entry.status == .ok,
+            dot: dotTone(entry.status),
+            showsChevron: true,
+            showsTopDivider: showsTopDivider,
+            identifier: "status.smoke.\(entry.id)"
+        ) {
+            expandedSmokeID = entry.id
+        }
+    }
+
+    private func openSmokeCard(_ entry: JarvisStatusSmokeEntry, snapshot: JarvisStatusSnapshot) -> some View {
+        let checked = JarvisInsightsDates.parse(entry.checkedAt).map(shortTime)
+        let linkedServiceID = JarvisStatusLogic.serviceID(forSmokeID: entry.id)
+        let linkedEntry = linkedServiceID.flatMap { id in snapshot.entries.first { $0.id == id } }
+
+        return JarvisOpsOpenCard(
+            title: JarvisStatusLogic.readable(entry.id),
+            subtitle: text(entry.status.localizationKey),
+            leadingDot: dotTone(entry.status),
+            trailingMeta: checked,
+            closeTitle: text(.closeSheet),
+            closeIdentifier: "status.smoke.\(entry.id).close",
+            onClose: { expandedSmokeID = nil }
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                if let reason = entry.reason, !reason.isEmpty {
+                    Text(JarvisStatusLogic.readable(reason))
+                        .jarvisType(.bodySmall)
+                        .foregroundStyle(design.palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let linkedEntry {
+                    JarvisLabelledButton(
+                        title: formatted(.statusOpenInServices, serviceTitle(linkedEntry)),
+                        systemImage: "arrow.right",
+                        identifier: "status.smoke.\(entry.id).openService",
+                        isFullWidth: true
+                    ) {
+                        expandedServiceID = linkedEntry.id
+                        expandedSmokeID = nil
+                        tab = .services
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Data loading
+
     private func refresh(force: Bool = false) async {
         guard let client else {
             state = JarvisStatusViewState(snapshot: state.snapshot, failure: .notConfigured, isLoading: false)
             return
         }
         state.begin()
-        let repository: JarvisRepository<JarvisStatusSnapshot> = await JarvisAppCache.repository(.status) {
-            try await client.fetchSnapshot(validator: $0)
+        let repository: JarvisRepository<JarvisStatusSnapshot> = await JarvisAppCache.repository(.status) { _ in
+            .modified(try await client.snapshot(), validator: nil)
         }
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
@@ -80,466 +662,110 @@ struct JarvisStatusArea: View {
         }
     }
 
-    // MARK: Content
+    // MARK: Helpers
 
-    @ViewBuilder private var content: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
-            overview
-            if let snapshot = state.snapshot {
-                loaded(snapshot)
-            } else if let failure = state.failure {
-                JarvisInsightsStateView(kind: .failure(failure), language: language, identifier: "status.error") {
-                    if client == nil { onRetryConfiguration() }
-                    reloadToken += 1
-                }
-            } else {
-                JarvisInsightsStateView(kind: .loading, language: language, identifier: "status.loading")
-            }
-        }
+    private enum ExpandedChunk<Item: Identifiable> {
+        case rows([Item])
+        case expanded(Item)
     }
 
-    private var overview: some View {
-        JarvisInsightsCard(title: text(.serviceChecks)) {
-            if let snapshot = state.snapshot {
-                let count = JarvisStatusLogic.issueCount(snapshot.entries, now: now)
-                Text(summaryTitle(snapshot, issueCount: count))
-                    .font(.title.bold())
-                checkedLine(snapshot)
-                if !snapshot.entries.isEmpty {
-                    HStack(spacing: 3) {
-                        ForEach(snapshot.entries) { entry in
-                            let tone = JarvisStatusLogic.displayStatus(for: entry, now: now)
-                            Capsule().fill(tone.tint)
-                        }
-                    }
-                    .frame(height: 10)
-                    .accessibilityHidden(true)
-                }
-            } else { Text("—").font(.title.bold()) }
+    private func splitAroundExpanded<Item: Identifiable>(
+        entries: [Item],
+        expandedID: Item.ID?
+    ) -> [ExpandedChunk<Item>] {
+        guard let expandedID, let index = entries.firstIndex(where: { $0.id == expandedID }) else {
+            return entries.isEmpty ? [] : [.rows(entries)]
         }
-        .accessibilityIdentifier("status.hero")
+        var chunks: [ExpandedChunk<Item>] = []
+        if index > 0 {
+            chunks.append(.rows(Array(entries[..<index])))
+        }
+        chunks.append(.expanded(entries[index]))
+        let next = entries.index(after: index)
+        if next < entries.endIndex {
+            chunks.append(.rows(Array(entries[next...])))
+        }
+        return chunks
     }
 
-    private func summaryTitle(_ snapshot: JarvisStatusSnapshot, issueCount: Int) -> String {
-        if issueCount == 1 { return text(.statusOneIssue) }
-        if issueCount > 1 { return JarvisInsightsLocalization.format(.statusIssueCount, language: language, issueCount) }
-        let historyUnavailable = snapshot.entries.contains {
-            $0.status == .unknown && $0.details?["reason"] == .string("status_history_unavailable")
-        }
-        if state.isPartial || historyUnavailable || JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now) {
-            return text(.statusPartial)
-        }
-        return text(snapshot.entries.contains { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }
-            ? .statusNoIssues : .statusAwaitingResults)
+    private func text(_ key: JarvisInsightsLocalizationKey) -> String {
+        jarvisInsightsText(key, language)
     }
 
-    private func loaded(_ snapshot: JarvisStatusSnapshot) -> some View {
-        let entries = JarvisStatusLogic.visible(snapshot.entries, filter: .all, now: now)
-        let mirror = snapshot.vaultMirror ?? JarvisVaultMirror(state: .notSetUp, readReason: "status-missing")
-        let issues = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) != nil }
-        let otherChecks = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) == nil }
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
-            if state.isPartial, let failure = state.failure {
-                HStack {
-                    JarvisInsightsBadge(
-                        title: text(.statusPartial) + " · " + text(failure.localizationKey),
-                        systemImage: "exclamationmark.arrow.circlepath",
-                        tint: JarvisDesignTokens.primaryAccent
-                    )
-                    .accessibilityIdentifier("status.partial")
-                    JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "status.partial.retry") {
-                        reloadToken += 1
-                    }
-                }
-            }
-            if !issues.isEmpty {
-                JarvisInsightsCard(title: text(.statusFilterIssues)) { ForEach(issues) { checkRow($0) } }
-            }
-            if !otherChecks.isEmpty {
-                JarvisInsightsDisclosure(title: text(.statusCheckDetails) + " · \(otherChecks.count)") {
-                    ForEach(otherChecks) { checkRow($0) }
-                }
-            }
-            JarvisInsightsDisclosure(title: text(.maintenance)) {
-                mirrorRow(mirror)
-                smokeRow(snapshot.smoke)
-            }
-        }
+    private func formatted(_ key: JarvisInsightsLocalizationKey, _ args: CVarArg...) -> String {
+        String(format: text(key), locale: language.locale, arguments: args)
     }
 
-    private func checkedLine(_ snapshot: JarvisStatusSnapshot) -> some View {
-        let checked = JarvisInsightsDates.parse(snapshot.checkedAt)
-        let stale = JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now)
-        return HStack(spacing: 8) {
-            if let checked {
-                let sameDay = JarvisInsightsDates.dayKey(checked) == JarvisInsightsDates.dayKey(now)
-                Text(
-                    JarvisInsightsLocalization.format(
-                        .statusChecked,
-                        language: language,
-                        JarvisInsightsDates.format(
-                            checked, language: language, dateStyle: sameDay ? .none : .short, timeStyle: .short
-                        )
-                    )
-                )
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("status.checked")
-            }
-            if stale {
-                JarvisInsightsBadge(
-                    title: text(.statusStale),
-                    systemImage: "clock.badge.exclamationmark",
-                    tint: JarvisDesignTokens.primaryAccent
-                )
-                .accessibilityIdentifier("status.stale")
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 4)
+    private func shortTime(_ date: Date) -> String {
+        JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
     }
 
-    // MARK: Rows
-
-    private func checkRow(_ entry: JarvisStatusEntry) -> some View {
-        let title = entry.check.map { text($0.localizationKey) } ?? JarvisStatusLogic.readable(entry.id)
-        let tone = JarvisStatusLogic.displayStatus(for: entry, now: now)
-        let reason = JarvisStatusLogic.reason(for: entry, now: now)
-        let checked = checkedText(entry.checkedAt)
-        let evidence = JarvisStatusLogic.detailEvidence(for: entry)
-        return JarvisStatusRow(
-            title: title,
-            tone: tone,
-            toneTitle: text(tone.localizationKey),
-            isExpanded: expanded.contains(entry.id),
-            identifier: "status.row.\(entry.id)",
-            language: language,
-            subtitle: reasonText(reason) ?? checked
-        ) {
-            toggle(entry.id)
-        } detail: {
-            VStack(alignment: .leading, spacing: 6) {
-                if reason != nil, let checked {
-                    Text(checked)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let evidence {
-                    Text(text(.statusEvidence) + ": " + evidence)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text(text(tone.localizationKey))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("status.reason.\(entry.id)")
-            }
+    private func serviceTitle(_ entry: JarvisStatusEntry) -> String {
+        if let check = entry.check {
+            return text(check.localizationKey)
         }
+        return JarvisStatusLogic.readable(entry.id)
     }
 
-    private func reasonText(_ reason: JarvisStatusReason?) -> String? {
+    private func reasonDescription(for entry: JarvisStatusEntry) -> String? {
+        guard let reason = JarvisStatusLogic.reason(for: entry, now: now) else { return nil }
         switch reason {
-        case .key(let key): text(key)
-        case .text(let value): value
-        case nil: nil
+        case .key(let key): return text(key)
+        case .text(let detail): return detail
         }
     }
 
-    private func toggle(_ id: String) {
-        if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
-    }
-
-    private func mirrorRow(_ mirror: JarvisVaultMirror) -> some View {
-        let displayState = mirror.displayState(now: now)
-        let summary = lastRunText(mirror)
-        return JarvisStatusRow(
-            title: text(.statusMirror),
-            tone: displayState.tone,
-            toneTitle: text(displayState.localizationKey),
-            isExpanded: expanded.contains("vault-mirror"),
-            identifier: "status.row.vault-mirror",
-            language: language,
-            subtitle: summary
-        ) {
-            toggle("vault-mirror")
-        } detail: {
-            VStack(alignment: .leading, spacing: 8) {
-                if let lastSuccessAt = mirror.lastSuccessAt.flatMap(JarvisInsightsDates.parse) {
-                    let line = JarvisInsightsLocalization.format(
-                        .statusMirrorLastSuccess, language: language,
-                        JarvisInsightsDates.elapsed(from: lastSuccessAt, now: now, language: language)
-                    )
-                    if line != summary {
-                        Text(line)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if let outcome = mirror.outcome {
-                    Text(text(.statusMirrorLastOutcome) + ": " + JarvisStatusLogic.readable(outcome))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let reasons = mirror.guardReasons, !reasons.isEmpty {
-                    Text(reasons.map(mirrorGuardReasonText).joined(separator: " "))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let changedOnGitHub = mirror.changedOnGitHub {
-                    Text(text(.statusMirrorChangedGitHub) + ": \(changedOnGitHub)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let changedOnObsidian = mirror.changedOnObsidian {
-                    Text(text(.statusMirrorChangedObsidian) + ": \(changedOnObsidian)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let deletedOnGitHub = mirror.deletedOnGitHub {
-                    Text(text(.statusMirrorDeletedGitHub) + ": \(deletedOnGitHub)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let deletedOnObsidian = mirror.deletedOnObsidian {
-                    Text(text(.statusMirrorDeletedObsidian) + ": \(deletedOnObsidian)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let deferredOnGitHub = mirror.deferredOnGitHub {
-                    Text(text(.statusMirrorDeferredGitHub) + ": \(deferredOnGitHub)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let deferredOnObsidian = mirror.deferredOnObsidian {
-                    Text(text(.statusMirrorDeferredObsidian) + ": \(deferredOnObsidian)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                if let writeBack = mirror.writeBack {
-                    Text(
-                        text(.statusMirrorWriteBack) + ": "
-                            + (writeBack == "dry-run" ? text(.statusMirrorWriteBackDryRun) : text(.statusMirrorWriteBackOn))
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                }
-                if let reason = mirror.reason {
-                    Text(JarvisStatusLogic.readable(reason))
-                        .font(.subheadline)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if let counts = mirror.counts {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 96), spacing: 8, alignment: .topLeading)],
-                        alignment: .leading,
-                        spacing: 8
-                    ) {
-                        ForEach(Array(counts.rows.enumerated()), id: \.offset) { _, row in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(row.1)")
-                                    .font(.subheadline.weight(.semibold))
-                                    .monospacedDigit()
-                                Text(text(row.0))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .accessibilityElement(children: .combine)
-                        }
-                    }
-                }
-                let paths = mirror.visibleConflictPaths
-                if !paths.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(text(.statusMirrorConflictPaths))
-                            .font(.caption.weight(.semibold))
-                        ForEach(paths, id: \.self) { path in
-                            Text(path)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                        }
-                    }
-                }
-            }
-            .accessibilityIdentifier("status.reason.vault-mirror")
+    private func dotTone(_ status: JarvisStatusValue) -> JarvisStatusDot.Tone {
+        switch status {
+        case .ok: .ok
+        case .degraded: .warn
+        case .down: .bad
+        case .unknown: .neutral
         }
     }
 
-    private func lastSuccessText(_ mirror: JarvisVaultMirror) -> String {
-        guard let last = mirror.lastSuccessAt.flatMap(JarvisInsightsDates.parse) else {
-            return text(.statusMirrorNoSuccess)
+    private func statusKind(_ status: JarvisStatusValue) -> JarvisStatusKind {
+        switch status {
+        case .ok: .positive
+        case .degraded: .caution
+        case .down: .critical
+        case .unknown: .neutral
         }
-        return JarvisInsightsLocalization.format(
-            .statusMirrorLastSuccess,
-            language: language,
-            JarvisInsightsDates.elapsed(from: last, now: now, language: language)
-        )
     }
 
-    private func lastRunText(_ mirror: JarvisVaultMirror) -> String {
-        let deferred = (mirror.deferredOnGitHub ?? 0) + (mirror.deferredOnObsidian ?? 0)
-        let withDeferred = { (base: String) in
-            deferred > 0 ? base + " · \(deferred) deferred to next run" : base
-        }
-        guard let last = mirror.lastRunAt.flatMap(JarvisInsightsDates.parse) else {
-            if let readReason = mirror.readReason { return mirrorReadReasonText(readReason) }
-            return withDeferred(lastSuccessText(mirror))
-        }
-        return withDeferred(JarvisInsightsLocalization.format(
-            .statusMirrorLastRun,
-            language: language,
-            JarvisInsightsDates.elapsed(from: last, now: now, language: language)
-        ))
-    }
-
-    private func mirrorReadReasonText(_ reason: String) -> String {
-        switch reason {
-        case "backend-not-configured":
-            "The backend has no mirror status reader configured; the job's existence is not established."
-        case "status-missing":
-            "No mirror status document has been received; the job's existence is not established."
-        case "access-denied":
-            "The backend identity could not read the private mirror status."
-        case "timed-out":
-            "The mirror status read timed out."
-        case "invalid":
-            "The mirror status document is invalid."
+    private func countTone(key: JarvisInsightsLocalizationKey, count: Int) -> JarvisStatusDot.Tone? {
+        guard count > 0 else { return nil }
+        switch key {
+        case .statusMirrorConflicts, .statusMirrorCredentialMatches, .statusMirrorConsecutiveFailures:
+            return .bad
+        case .statusMirrorPendingWriteBack:
+            return .warn
         default:
-            "The mirror status document could not be read."
+            return nil
         }
     }
 
-    private func mirrorGuardReasonText(_ reason: String) -> String {
-        switch reason {
-        case "max-changed-G": "The per-run cap would be exceeded by changes to GitHub."
-        case "max-changed-O": "The per-run cap would be exceeded by changes to Obsidian."
-        case "max-deletes-G": "The delete cap would be exceeded in GitHub."
-        case "max-deletes-O": "The delete cap would be exceeded in Obsidian."
-        case "base-deletion-ratio": "The delete ratio safety limit was exceeded."
-        case "empty-side": "One complete side appears empty while the other has notes."
-        case "missing-base-O": "Obsidian is missing too much of the recorded base."
-        case "missing-base-G": "GitHub is missing too much of the recorded base."
-        default: "The planner rejected an invalid input."
+    private func mirrorChangeRows(_ mirror: JarvisVaultMirror) -> [(String, String)] {
+        var rows: [(String, String)] = []
+        if let v = mirror.changedOnGitHub, v > 0 { rows.append((text(.statusMirrorChangedGitHub), "\(v)")) }
+        if let v = mirror.changedOnObsidian, v > 0 { rows.append((text(.statusMirrorChangedObsidian), "\(v)")) }
+        if let v = mirror.deletedOnGitHub, v > 0 { rows.append((text(.statusMirrorDeletedGitHub), "\(v)")) }
+        if let v = mirror.deletedOnObsidian, v > 0 { rows.append((text(.statusMirrorDeletedObsidian), "\(v)")) }
+        if let v = mirror.deferredOnGitHub, v > 0 { rows.append((text(.statusMirrorDeferredGitHub), "\(v)")) }
+        if let v = mirror.deferredOnObsidian, v > 0 { rows.append((text(.statusMirrorDeferredObsidian), "\(v)")) }
+        return rows
+    }
+
+    private func failureTitle(_ failure: JarvisInsightsFailure) -> String {
+        switch failure {
+        case .offline, .timedOut: text(.statusOfflineShort)
+        case .signInRequired: text(.signInNeeded)
+        case .unavailable, .notConfigured: text(.unavailable)
+        default: text(.statusLoadFailed)
         }
     }
 
-    private func checkedText(_ timestamp: String) -> String? {
-        guard let date = JarvisInsightsDates.parse(timestamp) else { return nil }
-        return JarvisInsightsLocalization.format(.statusChecked, language: language,
-            JarvisInsightsDates.format(date, language: language,
-                dateStyle: JarvisInsightsDates.dayKey(date) == JarvisInsightsDates.dayKey(now) ? .none : .short,
-                timeStyle: .short))
-    }
-
-    private func smokeRow(_ smoke: JarvisStatusSmoke?) -> some View {
-        let tone = JarvisStatusLogic.smokeStatus(smoke, now: now)
-        return JarvisStatusRow(title: text(.statusSmoke), tone: tone,
-            toneTitle: smoke.map { "\($0.okCount)/\($0.entries.count)" } ?? "—",
-            isExpanded: expanded.contains("smoke"), identifier: "status.smoke", language: language,
-            subtitle: smoke.flatMap { checkedText($0.checkedAt) } ?? text(.statusSmokeNone)) {
-                toggle("smoke")
-            } detail: {
-                if let smoke {
-                    ForEach(smoke.entries) { entry in
-                        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                            Text(JarvisStatusLogic.readable(entry.id) + " · " + text(entry.status.localizationKey))
-                            if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(.secondary) }
-                        }.font(.subheadline)
-                    }
-                }
-            }
-    }
-
-}
-
-private extension JarvisStatusValue {
-    var tint: Color {
-        switch self {
-        case .ok: JarvisDesignTokens.secondaryAccent
-        case .degraded: JarvisDesignTokens.primaryAccent
-        case .down: .red
-        case .unknown: .secondary
-        }
-    }
-}
-
-/// One expandable row. The whole header is the button; the sentence under it appears when it is open.
-private struct JarvisStatusRow<Detail: View>: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    let title: String
-    let tone: JarvisStatusValue
-    let toneTitle: String
-    let isExpanded: Bool
-    let identifier: String
-    let language: JarvisAppLanguage
-    var subtitle: String? = nil
-    let onToggle: () -> Void
-    @ViewBuilder let detail: () -> Detail
-
-    private var symbol: String {
-        switch tone {
-        case .ok: "checkmark.circle.fill"
-        case .degraded: "exclamationmark.triangle.fill"
-        case .down: "xmark.octagon.fill"
-        case .unknown: "questionmark.circle"
-        }
-    }
-
-    private var tint: Color { tone.tint }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: onToggle) {
-                HStack(spacing: JarvisDesignTokens.rowSpacing) {
-                    Image(systemName: symbol)
-                        .foregroundStyle(tint)
-                        .frame(width: 24)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                        Text(title).font(.body).foregroundStyle(.primary).lineLimit(2)
-                        if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
-                        if dynamicTypeSize.isAccessibilitySize {
-                            Text(toneTitle).font(.caption.weight(.semibold)).foregroundStyle(tint)
-                        }
-                    }
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if !dynamicTypeSize.isAccessibilitySize {
-                        Text(toneTitle)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(tint)
-                            .fixedSize()
-                            .layoutPriority(1)
-                    }
-                    Image(systemName: "chevron.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 0 : -90))
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel([title, subtitle, toneTitle].compactMap { $0 }.joined(separator: ", "))
-            .accessibilityValue(isExpanded ? "1" : "0")
-            .accessibilityHint(jarvisInsightsText(.statusExpand, language))
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier(identifier)
-            if isExpanded {
-                detail()
-                    .padding(.leading, 34)
-                    .padding(.bottom, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .jarvisListRow()
+    private func canRetry(_ failure: JarvisInsightsFailure) -> Bool {
+        failure != .signInRequired && failure != .unavailable
     }
 }

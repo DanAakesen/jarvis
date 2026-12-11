@@ -1,4 +1,5 @@
 import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { daysLeftInMonth } from './time.js';
 
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
 export const PROACTIVE_HARD_CAP_DKK = 100;
@@ -38,4 +39,16 @@ export function canRunWithinBudget(monthlyLimitDkk: number, estimatedSpendDkk: n
   }
   // Round binary subtraction to pricing precision so an exact reservation is not rejected.
   return worstCaseDkk <= Math.max(0, Number((monthlyLimitDkk - estimatedSpendDkk).toFixed(8)));
+}
+
+/**
+ * Today's wake and scoring spend against the allowance for background wakes: what was left of the monthly cap when the day
+ * began, shared over the days left in the month, today included, so an under-spent day raises the days after it. `spent` is the
+ * one comparison every admission path uses; a background-only wake is refused once today reaches the allowance, so the last
+ * one admitted may overshoot it by one wake.
+ */
+export function dayBudget(monthlyLimitDkk: number, totals: { readonly beforeDay: number; readonly day: number }, at: Date) {
+  const todayDkk = Number(totals.day.toFixed(4));
+  const dailyAllowanceDkk = Math.max(0, Number(((monthlyLimitDkk - totals.beforeDay) / daysLeftInMonth(at)).toFixed(4)));
+  return { todayDkk, dailyAllowanceDkk, spent: todayDkk >= dailyAllowanceDkk };
 }

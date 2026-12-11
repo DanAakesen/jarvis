@@ -8,12 +8,12 @@ struct WatchReadState: View {
     let emptyText: String
     let retry: () -> Void
     var body: some View {
-        if loading { ProgressView("Loading").font(.caption) }
+        if loading { JarvisProgressIndicator(title: Text("Loading")).font(.caption) }
         if let failure {
-            Text(failure).font(.caption).foregroundStyle(.secondary)
+            Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             Button("Retry", action: retry).disabled(loading)
         } else if empty && !loading {
-            Text(emptyText).font(.caption).foregroundStyle(.secondary)
+            Text(emptyText).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
     }
 }
@@ -27,7 +27,7 @@ struct WatchReadFreshness: View {
                 Text(context.date >= date && context.date.timeIntervalSince(date) < 900
                      ? "\(label) \(date.formatted(date: .omitted, time: .shortened))"
                      : "\(label) \(date.formatted(date: .abbreviated, time: .shortened)) · not current")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -54,14 +54,14 @@ struct WatchAgendaView: View {
                                 Text(entry.title).font(.system(.headline, design: .rounded))
                                 Text(entry.start, format: .dateTime.weekday().month(.abbreviated).day().hour().minute())
                                 Text("Until \(entry.end.formatted(date: Calendar.current.isDate(entry.start, inSameDayAs: entry.end) ? .omitted : .abbreviated, time: .shortened))")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                                 if let location = entry.location, !location.isEmpty { Text(location) }
                             }.navigationTitle("Event")
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(entry.start, format: .dateTime.hour().minute())
                                     .font(.system(.caption, design: .rounded, weight: .semibold))
-                                    .monospacedDigit().foregroundStyle(WatchStyle.accent)
+                                    .monospacedDigit().foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                                 Text(entry.title).font(.system(.body, design: .rounded, weight: .semibold))
                                     .lineLimit(2)
                             }
@@ -106,18 +106,18 @@ struct WatchBodyFatView: View {
     @State private var readAt: Date?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 WatchReadState(loading: loading, failure: failure, empty: points.isEmpty,
                                emptyText: "No body fat measurements in the last three months") { Task { await load() } }
                 if let latest = points.last {
                     Text(WatchDashboardFormatting.percentage(latest.percent))
                         .font(.system(.largeTitle, design: .rounded, weight: .semibold))
-                    Text("Measured \(latest.date)").font(.caption).foregroundStyle(.secondary)
+                    Text("Measured \(latest.date)").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     WatchBodyFatChart(dates: points.compactMap { WatchDashboardFormatting.day($0.date) },
                                       percentages: points.map(\.percent)).frame(height: 126)
                     Text(WatchBodyFatSummary.trend(points)).font(.caption)
                     Text("\(points.count) measurements in the last three calendar months.")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     Divider()
                     ForEach(Array(points.reversed().enumerated()), id: \.offset) { _, point in
                         HStack {
@@ -129,7 +129,7 @@ struct WatchBodyFatView: View {
                     }
                 }
                 WatchReadFreshness(date: readAt)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Body Fat")
             .task(id: connection.reachable) { await load() }.refreshable { await load() }
     }
@@ -156,7 +156,7 @@ struct WatchNoteLinks: View {
             if let date, previous.map({ !Calendar.current.isDate($0, inSameDayAs: date) }) ?? true {
                 Text(date, format: .dateTime.month(.abbreviated).day())
                     .font(.system(.caption2, design: .rounded, weight: .semibold))
-                    .foregroundStyle(WatchStyle.secondaryAccent).accessibilityAddTraits(.isHeader)
+                    .foregroundStyle(JarvisPalette.shared.secondaryDarkColor).accessibilityAddTraits(.isHeader)
                     .listRowBackground(Color.clear)
             }
             NavigationLink {
@@ -165,8 +165,8 @@ struct WatchNoteLinks: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(note.title).font(.system(.body, design: .rounded, weight: .medium)).lineLimit(2)
                     if showsDetails {
-                        if !note.folder.isEmpty { Text(note.folder).font(.caption2).foregroundStyle(.secondary) }
-                        if let date { Text(date, style: .time).font(.caption2).foregroundStyle(.secondary) }
+                        if !note.folder.isEmpty { Text(note.folder).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style) }
+                        if let date { Text(date, style: .time).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style) }
                     }
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
@@ -227,7 +227,7 @@ struct WatchNoteReaderView: View {
     @State private var retryReset = true
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 Text(note.title).font(.system(.headline, design: .rounded))
                 if !content.isEmpty { Text(content).font(.body).fixedSize(horizontal: false, vertical: true) }
                 if needsReload {
@@ -241,11 +241,11 @@ struct WatchNoteReaderView: View {
                 }
                 if nextOffset != nil && !needsReload {
                     Text("Showing part of this note. Read more to continue.")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     Button("Read more") { Task { await load(reset: false) } }.disabled(loading)
                 }
                 WatchReadFreshness(date: readAt)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Note")
             .task(id: connection.reachable) { if revision == nil { await load(reset: true) } }
             .refreshable { await load(reset: true) }
@@ -275,7 +275,7 @@ struct WatchHomeBriefView: View {
     @State private var failure: String?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 let brief = connection.dashboard?.brief
                 let unavailable = brief?.state == "unavailable"
                 WatchReadState(loading: loading, failure: failure ?? (unavailable ? brief?.text : nil), empty: brief == nil,
@@ -288,7 +288,7 @@ struct WatchHomeBriefView: View {
                     )
                     WatchReadFreshness(date: brief.generatedAt, label: "Generated")
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Home")
             .task(id: connection.reachable) { await load() }.refreshable { await load() }
     }
@@ -310,11 +310,11 @@ struct WatchNutritionView: View {
     @State private var readAt: Date?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            JarvisThemeVStack(alignment: .leading, spacing: .large) {
                 WatchReadState(loading: loading, failure: failure, empty: nutrition == nil,
                                emptyText: "Today's nutrition unavailable") { Task { await load() } }
                 if let nutrition {
-                    Text(nutrition.date).font(.caption).foregroundStyle(.secondary)
+                    Text(nutrition.date).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     macro("CARB", consumed: nutrition.carbsGrams, goal: nutrition.carbsGoalGrams,
                           partial: WatchDashboardFormatting.isPartialNutrient("CARB", in: nutrition.partialNutrients))
                     macro("FAT", consumed: nutrition.fatGrams, goal: nutrition.fatGoalGrams,
@@ -322,30 +322,30 @@ struct WatchNutritionView: View {
                     macro("PROT", consumed: nutrition.proteinGrams, goal: nutrition.proteinGoalGrams,
                           partial: WatchDashboardFormatting.isPartialNutrient("PROT", in: nutrition.partialNutrients))
                     if nutrition.carbsGrams == nil && nutrition.fatGrams == nil && nutrition.proteinGrams == nil {
-                        Text("No nutrition values available for today. Log meals on iPhone.").font(.caption).foregroundStyle(.secondary)
+                        Text("No nutrition values available for today. Log meals on iPhone.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     if !nutrition.partialNutrients.isEmpty {
                         Text("* Marked fields show at least this intake; some logged meals are missing nutrient values.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     Text("Grams consumed against your saved goals. Missing goals are not estimated.")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     if let updatedAt = nutrition.updatedAt {
                         Text("Source updated \(updatedAt.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     WatchReadFreshness(date: readAt)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Nutrition")
             .task(id: connection.reachable) { await load() }.refreshable { await load() }
     }
     private func macro(_ label: String, consumed: Double?, goal: Double?, partial: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             WatchMacroBar(label: label, consumed: consumed, goal: goal, partial: partial)
             if let goal {
                 Text("Goal \(goal.formatted(.number.precision(.fractionLength(0)))) g")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }

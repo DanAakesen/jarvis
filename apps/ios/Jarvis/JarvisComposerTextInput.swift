@@ -5,6 +5,10 @@ import UIKit
 
 private let composerSignposter = OSSignposter(subsystem: "dk.jarvis.app", category: "composer")
 
+private enum JarvisComposerTextInputMetrics {
+    static let maximumLines = 5
+}
+
 /// One native editor survives submission so clearing a draft does not dismiss the keyboard.
 /// Return submits; a Return that confirms marked text remains an input-method operation.
 struct JarvisComposerTextInput: UIViewRepresentable {
@@ -16,6 +20,9 @@ struct JarvisComposerTextInput: UIViewRepresentable {
     let isDisabled: Bool
     let isCompact: Bool
     let onSubmit: () -> Void
+    /// The caret's horizontal place in window points, its line (counting wrapped lines) and whether a key just
+    /// changed the text: the composer's lights follow it.
+    var onCaret: ((CGFloat, Int, Bool) -> Void)?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -38,7 +45,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
 
         let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: view.traitCollection)
         if view.font != font { view.font = font }
-        view.tintColor = UIColor(JarvisDesignTokens.primaryAccent)
+        view.tintColor = UIColor(JarvisPalette.shared.primaryColor)
         view.updatePresentation(compact: isCompact)
         if view.placeholderLabel.font != font { view.placeholderLabel.font = font }
         if view.placeholderLabel.text != placeholder { view.placeholderLabel.text = placeholder }
@@ -102,6 +109,13 @@ struct JarvisComposerTextInput: UIViewRepresentable {
                 view.selectedRange = NSRange(location: start, length: min(selection.length, length - start))
             }
             view.refreshPlaceholderAndSize()
+            // The selection callbacks above were muted, so the lights still point at the old
+            // caret: a send, dictation or a restored draft reports the new one exactly once,
+            // after layout and outside the SwiftUI view update.
+            Task { @MainActor [weak self, weak view] in
+                guard let self, let view, !self.isDetached else { return }
+                self.reportCaret(in: view, typed: false)
+            }
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -134,6 +148,21 @@ struct JarvisComposerTextInput: UIViewRepresentable {
             composerSignposter.emitEvent("Native draft edit")
             parent.draft.edit(view.text, revision: editorRevision)
             view.refreshPlaceholderAndSize()
+            reportCaret(in: view, typed: true)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard !isDetached, !isUpdatingView, !isReconcilingText else { return }
+            reportCaret(in: textView, typed: false)
+        }
+
+        private func reportCaret(in view: UITextView, typed: Bool) {
+            guard let onCaret = parent.onCaret, view.window != nil else { return }
+            let rect = view.caretRect(for: view.selectedTextRange?.end ?? view.endOfDocument)
+            guard rect.minX.isFinite, rect.minY.isFinite else { return }
+            let lineHeight = max(1, view.font?.lineHeight ?? 20)
+            let line = max(0, Int(((rect.minY - view.textContainerInset.top) / lineHeight).rounded()))
+            onCaret(view.convert(rect, to: nil).midX, line, typed && !view.text.isEmpty)
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
@@ -201,7 +230,7 @@ final class JarvisComposerTextView: UITextView {
     required init?(coder: NSCoder) { return nil }
 
     func updatePresentation(compact: Bool) {
-        let inset = compact ? max(0, (JarvisDesignTokens.chatMinimumTapTarget - minimumHeight) / 2) : 0
+        let inset = compact ? max(0, (JarvisSwiftUITheme.baseline.size.touchTarget - minimumHeight) / 2) : 0
         guard compact != isCompact || textContainerInset.top != inset else { return }
         isCompact = compact
         textContainer.maximumNumberOfLines = compact ? 1 : 0
@@ -251,7 +280,7 @@ final class JarvisComposerTextView: UITextView {
     }
 
     func composerSize(for width: CGFloat) -> CGSize {
-        let height = isCompact ? max(minimumHeight, JarvisDesignTokens.chatMinimumTapTarget) : editorHeight(for: naturalHeight(for: width))
+        let height = isCompact ? max(minimumHeight, JarvisSwiftUITheme.baseline.size.touchTarget) : editorHeight(for: naturalHeight(for: width))
         return CGSize(width: width, height: height)
     }
 
@@ -259,7 +288,7 @@ final class JarvisComposerTextView: UITextView {
 
     private var minimumHeight: CGFloat { ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight) }
     private var maximumHeight: CGFloat {
-        ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight * CGFloat(JarvisDesignTokens.chatComposerMaximumLines))
+        ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight * CGFloat(JarvisComposerTextInputMetrics.maximumLines))
     }
 
     private func naturalHeight(for width: CGFloat) -> CGFloat {

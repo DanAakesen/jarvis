@@ -22,13 +22,15 @@ import { parsePiSituationState } from '../pi/situation.js';
 import { sourceIds } from '../proactive/types.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentialLimit, InboxCaptureCredentials } from '../auth/inbox-capture-credential.js';
 import { createMemoryStore, createVaultIndexStore } from './memory-store.js';
-import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
+import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { createPiActivationService } from '../pi/activation.js';
 import { createPiSituationService, piSituationHash } from '../pi/situation.js';
+import { buildFullSituationState } from '../pi/situation.testkit.js';
 import { createPiTurnRegistry } from '../pi/turns.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveStore } from './proactive-store.js';
-import { createPiBackgroundSlotService } from '../pi/activation-slots.js';
+import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation-slots.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 
 const configuration = loadDatabaseConfig();
@@ -40,6 +42,11 @@ const administrator = new sql.ConnectionPool({ ...configuration, database: 'mast
 const pool = new sql.ConnectionPool({ ...configuration, database });
 function migration(name: string, text: string): Migration {
   return { name, sql: text, checksum: createHash('sha256').update(text).digest('hex') };
+}
+async function cleanupSoulStyleMigrationFixture() {
+  await pool.request().batch(`DROP TABLE IF EXISTS dbo.soul_style_retirement_0128, dbo.profile_history;
+    DROP TABLE IF EXISTS dbo.task_events, dbo.tool_calls, dbo.tasks, dbo.projects, dbo.activity,
+      dbo.messages, dbo.jarvis_sessions, dbo.settings;`);
 }
 const first = migration('0001_fixture.sql', `CREATE TABLE dbo.migration_fixture (id int NOT NULL PRIMARY KEY, value nvarchar(32) NOT NULL);
   INSERT dbo.migration_fixture VALUES (1, N'original');`);
@@ -60,6 +67,162 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('folds explicit legacy Soul style into Soul and restores it without losing later Soul edits', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
+    const history = await readFile(new URL('0119_profile_history.sql', migrations), 'utf8');
+    const up = await readFile(new URL('0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const down = await readFile(new URL('down/0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const originalSoul = 'I am Jarvis. Be present.';
+    const legacyStyle = 'Use an occasional Danish phrase 🌱; do not overdo it.';
+    const tone = JSON.stringify('british_butler');
+    const style = JSON.stringify(legacyStyle);
+    await pool.request().batch(core);
+    try {
+      await pool.request()
+        .input('soul', sql.NVarChar(sql.MAX), JSON.stringify(originalSoul))
+        .input('tone', sql.NVarChar(sql.MAX), tone)
+        .input('style', sql.NVarChar(sql.MAX), style)
+        .query(`INSERT dbo.settings (scope, [key], value) VALUES
+          (N'global', N'identity.description', @soul),
+          (N'global', N'personality.tone', @tone),
+          (N'global', N'personality.custom_instructions', @style);`);
+      await pool.request().batch(history);
+      await pool.request().batch(up);
+
+      const readSoul = async () => {
+        const row = (await pool.request().query<{ value: string }>(
+          `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description';`,
+        )).recordset[0];
+        return row ? JSON.parse(row.value) as string : '';
+      };
+      const migratedSoul = await readSoul();
+      expect(migratedSoul).toContain(originalSoul);
+      expect(migratedSoul).toContain(legacyStyle);
+      expect(migratedSoul).toContain('Courteous, composed and precise');
+      expect((await pool.request().query<{ key: string }>(
+        `SELECT [key] FROM dbo.settings WHERE [key] IN (N'personality.tone', N'personality.custom_instructions');`,
+      )).recordset).toEqual([]);
+
+      const editedSoul = migratedSoul.replace(originalSoul, 'I am 🌱 Jarvis, Dan’s companion.') + '\nOwner edit after migration.';
+      await pool.request().input('soul', sql.NVarChar(sql.MAX), JSON.stringify(editedSoul))
+        .query(`UPDATE dbo.settings SET value=@soul WHERE scope=N'global' AND [key]=N'identity.description';`);
+      await pool.request().batch(down);
+
+      expect(await readSoul()).toBe('I am 🌱 Jarvis, Dan’s companion.\nOwner edit after migration.');
+      expect((await pool.request().query<{ key: string; value: string }>(
+        `SELECT [key], value FROM dbo.settings WHERE [key] IN (N'personality.tone', N'personality.custom_instructions') ORDER BY [key];`,
+      )).recordset).toEqual([
+        { key: 'personality.custom_instructions', value: style },
+        { key: 'personality.tone', value: tone },
+      ]);
+    } finally {
+      await cleanupSoulStyleMigrationFixture();
+    }
+  });
+
+  it('refuses to truncate a Unicode Soul that exceeds the limit after folding legacy style', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
+    const history = await readFile(new URL('0119_profile_history.sql', migrations), 'utf8');
+    const up = await readFile(new URL('0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const fullSoul = '🌱'.repeat(3_000);
+    await pool.request().batch(core);
+    try {
+      await pool.request()
+        .input('soul', sql.NVarChar(sql.MAX), JSON.stringify(fullSoul))
+        .input('style', sql.NVarChar(sql.MAX), JSON.stringify('Keep this exact legacy text.'))
+        .query(`INSERT dbo.settings (scope, [key], value) VALUES
+          (N'global', N'identity.description', @soul),
+          (N'global', N'personality.custom_instructions', @style);`);
+      await pool.request().batch(history);
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+      let migrationError: unknown;
+      try {
+        await transaction.request().batch(up);
+      } catch (error) {
+        migrationError = error;
+      }
+      try {
+        await transaction.rollback();
+      } catch (error) {
+        if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EABORT') throw error;
+      }
+      expect(migrationError).toMatchObject({
+        message: expect.stringContaining('exceeds the 3000-character limit'),
+      });
+      const soulJson = (await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description';`,
+      )).recordset[0]?.value;
+      expect(soulJson).toBe(JSON.stringify(fullSoul));
+      expect((await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'personality.custom_instructions';`,
+      )).recordset[0]?.value).toBe(JSON.stringify('Keep this exact legacy text.'));
+    } finally {
+      await cleanupSoulStyleMigrationFixture();
+    }
+  });
+
+  it('migrates existing scalar profile settings and only fills an empty About me', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const transaction = new sql.Transaction(pool);
+    const applyFile = async (name: string) => transaction.request().batch(await readFile(new URL(name, migrations), 'utf8'));
+    const soul = 'Svar på dansk.\nUse "quotes" and \\ as written. ' + '🧭'.repeat(2200);
+    const aboutMe = 'My existing profile.\nKeep this wording.';
+    const guidance = 'Keep calendar updates brief.\nUse "today" when appropriate.';
+
+    await transaction.begin();
+    try {
+      for (const name of ['0001_core_tables.sql', '0054_proactive_push.sql', '0055_proactive_foundation.sql']) {
+        await applyFile(name);
+      }
+      await transaction.request()
+        .input('soul', sql.NVarChar(sql.MAX), JSON.stringify(soul))
+        .input('aboutMe', sql.NVarChar(sql.MAX), JSON.stringify(aboutMe))
+        .input('guidance', sql.NVarChar(1000), guidance)
+        .input('owner', sql.UniqueIdentifier, randomUUID())
+        .query(`INSERT dbo.settings (scope, [key], value) VALUES
+          (N'global', N'identity.description', @soul), (N'global', N'profile.about_me', @aboutMe);
+          INSERT dbo.proactive_settings (owner_object_id, sources_json, news_feeds_json, guidance)
+          VALUES (@owner, N'{}', N'[]', @guidance);`);
+
+      await applyFile('0119_profile_history.sql');
+      await applyFile('0121_proactive_guidance_profile.sql');
+      const readHistory = () => transaction.request().query('SELECT field, revision, content FROM dbo.profile_history ORDER BY field, revision');
+      expect((await readHistory()).recordset).toEqual([
+        { field: 'about_me', revision: 1, content: aboutMe },
+        { field: 'soul', revision: 1, content: soul },
+      ]);
+
+      await transaction.request().query(`UPDATE dbo.settings SET value=N'""'
+        WHERE scope=N'global' AND [key]=N'profile.about_me';`);
+      await applyFile('0121_proactive_guidance_profile.sql');
+      expect((await readHistory()).recordset).toEqual([
+        { field: 'about_me', revision: 1, content: aboutMe },
+        { field: 'about_me', revision: 2, content: guidance },
+        { field: 'soul', revision: 1, content: soul },
+      ]);
+      const saved = await transaction.request().query<{ value: string }>(`SELECT value FROM dbo.settings
+        WHERE scope=N'global' AND [key]=N'profile.about_me';`);
+      expect(JSON.parse(saved.recordset[0]!.value)).toBe(guidance);
+
+      await applyFile('0129_retire_proactive_guidance.sql');
+      const readColumn = () => transaction.request().query("SELECT COL_LENGTH('dbo.proactive_settings','guidance') AS bytes");
+      expect((await readColumn()).recordset[0]?.bytes).toBeNull();
+      await transaction.request().input('edited', sql.NVarChar(sql.MAX), JSON.stringify(aboutMe))
+        .query("UPDATE dbo.settings SET value=@edited WHERE scope=N'global' AND [key]=N'profile.about_me';");
+      await applyFile('down/0129_retire_proactive_guidance.sql');
+      expect((await readColumn()).recordset[0]?.bytes).toBe(2000);
+      const restored = await transaction.request().query(`SELECT guidance FROM dbo.proactive_settings;
+        SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'profile.about_me';`);
+      expect(restored.recordsets[0]).toEqual([{ guidance }]);
+      expect(restored.recordsets[1]).toEqual([{ value: JSON.stringify(aboutMe) }]);
+    } finally {
+      await transaction.rollback();
+    }
+  });
+
   it('saves, reloads, pauses and removes X settings through the owner API using the production SQL constraints', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const core = '0001_core_tables.sql';
@@ -110,13 +273,13 @@ describe('real SQL Server migration contract', () => {
     await pool.request().batch(await readFile(migrationPath, 'utf8'));
     const store = createSettingsStore(pool);
     const events = createXPostStore(pool);
-    const notice = { id: '123', title: 'An X announcement', text: 'Content', createdAt: '2026-12-01T00:00:00Z', push: true, reset: false };
+    const notice = { id: '123', title: 'An X announcement', createdAt: '2026-12-01T00:00:00Z', push: true, reset: false };
     const at = new Date('2026-12-01T00:00:00Z');
     await Promise.all([events.receive('123', ['alpha', 'beta'], at, notice), events.receive('123', ['alpha', 'beta'], at, notice)]);
     await events.receive('124', ['alpha'], at, null);
     await events.receive('123', ['alpha'], new Date('2026-11-30T23:59:59Z'), null);
     const pending = await createXPostStore(pool).next();
-    expect(pending).toMatchObject({ day: '2026-12-01', waitMs: 0, notice: { id: '123', text: 'Content', push: true } });
+    expect(pending).toMatchObject({ day: '2026-12-01', waitMs: 0, notice: { id: '123', title: 'An X announcement', push: true } });
     await events.defer(pending!);
     expect((await events.next())!.waitMs).toBeGreaterThan(0);
     await events.receive('124', ['alpha'], at, { ...notice, id: '124', push: false });
@@ -127,9 +290,35 @@ describe('real SQL Server migration contract', () => {
     await events.receive('123', ['alpha', 'beta'], at, notice);
     expect(await events.next()).toBeNull();
     expect((await pool.request().query('SELECT COUNT(*) AS n FROM dbo.x_watch_reads WHERE pending_notice IS NOT NULL')).recordset[0].n).toBe(0);
+    await events.recordResearchReads(['123', '125', '125'], at);
+    await events.recordResearchReads(['125'], at);
+    expect(await events.next()).toBeNull();
+    await events.receive('125', ['alpha'], at, { ...notice, id: '125', watchIds: ['alpha'] });
+    const researchedMatch = await events.next();
+    expect(researchedMatch?.notice).toMatchObject({ id: '125', watchIds: ['alpha'] });
+    await events.acknowledge(researchedMatch!);
+    const candidate = { ...notice, id: '126', title: 'X post candidate', push: true, reset: false,
+      watchIds: ['alpha'], semanticReviewCandidate: true, text: 'raw provider text must not persist' };
+    await events.receive('126', ['alpha'], at, candidate);
+    const stored = await pool.request().input('day', sql.Char(10), at.toISOString().slice(0, 10))
+      .input('post', sql.VarChar(20), '126')
+      .query<{ pending_notice: string }>('SELECT pending_notice FROM dbo.x_watch_reads WHERE utc_day=CONVERT(date,@day,23) AND post_id=@post');
+    expect(stored.recordset).toHaveLength(1);
+    expect(stored.recordset[0]!.pending_notice).not.toContain('raw provider text');
+    expect(JSON.parse(stored.recordset[0]!.pending_notice)).toEqual({
+      title: 'X post candidate', createdAt: notice.createdAt, push: true, watchIds: ['alpha'], reset: false,
+      semanticReviewCandidate: true,
+    });
+    const afterRestart = await createXPostStore(pool).next();
+    expect(afterRestart).toMatchObject({ notice: {
+      id: '126', semanticReviewCandidate: true, watchIds: ['alpha'], push: true,
+    } });
+    expect(JSON.stringify(afterRestart)).not.toContain('raw provider text');
+    await events.acknowledge(afterRestart!);
     expect(await store.readXUsage!('2026-12')).toEqual([
-      { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
+      { id: 'alpha', postReads: 3, estimatedUsd: 0.0125 },
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
+      { id: 'research:recent', postReads: 1, estimatedUsd: 0.005 },
     ]);
   });
   it('serializes concurrent backend replicas and applies the same migration exactly once', async () => {
@@ -204,6 +393,12 @@ describe('real SQL Server migration contract', () => {
       await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
+
+      const linkSource = 'Work/Links.md';
+      await store.replaceFile(linkSource, sha, 'Links', [], ['Work/Beta/a.md', 'Work/Betamax/a.md', 'Work/Beta/b.md'], signal);
+      await store.renameLinkTargets!([{ from: 'Work/Beta/a.md', to: 'Work/Gamma/a.md' }, { from: 'Work/Beta/b.md', to: 'Work/Gamma/b.md' }], signal);
+      const linkRows = await pool.request().query<{ target_path: string }>('SELECT target_path FROM dbo.vault_links ORDER BY target_path');
+      expect(linkRows.recordset.map((row) => row.target_path)).toEqual(['Work/Betamax/a.md', 'Work/Gamma/a.md', 'Work/Gamma/b.md']);
     } finally {
       await pool.request().batch('DROP TABLE IF EXISTS dbo.vault_notes, dbo.vault_links, dbo.vault_chunks;');
     }
@@ -490,6 +685,9 @@ describe('real SQL Server migration contract', () => {
       const generationDown = await readFile(new URL('../../../../db/migrations/down/0100_pi_observation_generations.sql', import.meta.url), 'utf8');
       const pendingAuthoritySchema = await readFile(new URL('../../../../db/migrations/0101_pi_pending_lookup_authority.sql', import.meta.url), 'utf8');
       const pendingAuthorityDown = await readFile(new URL('../../../../db/migrations/down/0101_pi_pending_lookup_authority.sql', import.meta.url), 'utf8');
+      const digestSchema = await readFile(new URL('../../../../db/migrations/0120_proactive_digest_windows.sql', import.meta.url), 'utf8');
+      const digestDown = await readFile(new URL('../../../../db/migrations/down/0120_proactive_digest_windows.sql', import.meta.url), 'utf8');
+      const priorityDown = await readFile(new URL('../../../../db/migrations/down/0131_pi_event_priority.sql', import.meta.url), 'utf8');
       await pool.request().batch(proactiveSchema);
       await pool.request().batch(foundationSchema);
       await pool.request().batch(preferencesSchema);
@@ -505,6 +703,9 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(pendingAuthoritySchema);
       const instructionsMigration = '0105_proactive_brain_instructions.sql';
       await pool.request().batch(await readFile(new URL(`../../../../db/migrations/${instructionsMigration}`, import.meta.url), 'utf8'));
+      await pool.request().batch(digestSchema);
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -601,6 +802,51 @@ describe('real SQL Server migration contract', () => {
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
 
+        // A background-only wake answers to the daily allowance in the same transaction; owner-class and scheduled reserves do not.
+        // 2026-11-21 in Copenhagen leaves ten days in November: (31 - 11 spent before today) / 10 = 2 DKK.
+        const classOwner = randomUUID();
+        const classStore = createProactiveStore(pool, classOwner);
+        // This schema stops at migration 0090, so the turn setting is 1 to 12 and spend kinds are 'turn' and 'scoring' only.
+        await classStore.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 12 });
+        let classNow = new Date('2026-11-21T10:00:00.000Z');
+        const classSlots = createPiBackgroundSlotService({
+          queue: createProactiveEventStore(pool, classOwner),
+          proactive: classStore,
+          now: () => classNow,
+        });
+        const classSpend = (estimatedDkk: number, createdAt: string, runId = randomUUID(), kind?: 'scoring') => classStore.spend.record({
+          runId, month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt), ...(kind ? { kind } : {}),
+        });
+        await classSpend(11, '2026-11-05T10:00:00.000Z');
+        await classSpend(0.5, '2026-11-21T08:00:00.000Z');
+        await classSpend(0.3, '2026-11-21T08:30:00.000Z', randomUUID(), 'scoring');
+        await expect(classSlots.status()).resolves.toMatchObject({ day: { todayDkk: 0.8, dailyAllowanceDkk: 2, spent: false } });
+        const classReserve = (activationType: 'event' | 'scheduled', backgroundOnly = false, runId = randomUUID()) => classSlots.reserve({
+          runId, eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8, ...(backgroundOnly ? { backgroundOnly } : {}),
+        });
+        const classWake = randomUUID();
+        await expect(classReserve('event', true, classWake)).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        await classSpend(1.2, '2026-11-21T10:05:00.000Z', classWake);
+        classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
+        // Today's 2 DKK has reached the allowance.
+        await expect(classReserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget', status: { used: 1 } });
+        await expect(classReserve('event')).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
+        classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
+        await expect(classReserve('scheduled')).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
+
+        const digestOwner = randomUUID();
+        const digestSlots = createPiBackgroundSlotService({
+          queue: createProactiveEventStore(pool, digestOwner),
+          proactive: createProactiveStore(pool, digestOwner),
+          now: () => new Date('2026-11-15T20:00:00.000Z'),
+        });
+        const reserveReflection = () => digestSlots.reserve({
+          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', digestWindow: '2026-11-15T21:00',
+        });
+        const digestReservations = await Promise.all([reserveReflection(), reserveReflection()]);
+        expect(digestReservations.filter(({ allowed }) => allowed)).toHaveLength(1);
+        expect(digestReservations.find(({ allowed }) => !allowed)).toMatchObject({ reason: 'digest_reserved' });
+
         const budgetOwner = randomUUID();
         const budgetStore = createProactiveStore(pool, budgetOwner);
         await budgetStore.settings.patch({ monthlyBudgetDkk: 1 });
@@ -619,7 +865,6 @@ describe('real SQL Server migration contract', () => {
               at: budgetAt,
               dayStart: new Date('2026-11-14T23:00:00.000Z'),
               quiet: false,
-              satisfiedSlot: null,
             }),
             eventCount: 1,
             activationType: 'event',
@@ -635,7 +880,6 @@ describe('real SQL Server migration contract', () => {
               at: budgetAt,
               dayStart: new Date('2026-11-14T23:00:00.000Z'),
               quiet: false,
-              satisfiedSlot: null,
             }),
             eventCount: 1,
             activationType: 'event',
@@ -683,6 +927,70 @@ describe('real SQL Server migration contract', () => {
           policyRevision: budgetPolicy,
           worstCaseDkk: 0.85,
         })).resolves.toMatchObject({ allowed: true });
+        const continuationOwner = randomUUID();
+        const continuationStore = createProactiveStore(pool, continuationOwner);
+        await continuationStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+        let continuationAt = new Date('2026-11-15T10:00:00.000Z');
+        const continuationQueue = createProactiveEventStore(pool, continuationOwner);
+        const continuationSlots = createPiBackgroundSlotService({
+          queue: continuationQueue,
+          proactive: continuationStore,
+          now: () => continuationAt,
+        });
+        const continuationPolicy = proactiveSettingsRevision(await continuationStore.settings.read());
+        const continuationRun = randomUUID();
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.4,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        const continuedBatch = await pool.request()
+          .input('owner', sql.UniqueIdentifier, continuationOwner)
+          .query<{ id: string; reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT LOWER(CONVERT(char(36), id)) AS id, reserved_dkk, actual_dkk
+            FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(continuedBatch.recordset).toMatchObject([{ id: continuationRun, reserved_dkk: 1, actual_dkk: null }]);
+        continuationAt = new Date(continuationAt.getTime() + 1_000);
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.5,
+        })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 1 } });
+        expect(await continuationSlots.status()).toMatchObject({ used: 1, allowed: 1 });
+        const rejectedTopUp = await pool.request()
+          .input('owner', sql.UniqueIdentifier, continuationOwner)
+          .query<{ reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(rejectedTopUp.recordset).toMatchObject([{ reserved_dkk: 1, actual_dkk: null }]);
+
+        const rolloverOwner = randomUUID();
+        const rolloverStore = createProactiveStore(pool, rolloverOwner);
+        await rolloverStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+        let rolloverAt = new Date('2026-11-30T22:59:00.000Z');
+        const rolloverQueue = createProactiveEventStore(pool, rolloverOwner);
+        const rolloverSlots = createPiBackgroundSlotService({
+          queue: rolloverQueue,
+          proactive: rolloverStore,
+          now: () => rolloverAt,
+        });
+        const rolloverPolicy = proactiveSettingsRevision(await rolloverStore.settings.read());
+        const rolloverRun = randomUUID();
+        await expect(rolloverSlots.reserve({
+          runId: rolloverRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: rolloverPolicy, worstCaseDkk: 0.6,
+        })).resolves.toMatchObject({ allowed: true });
+        rolloverAt = new Date('2026-11-30T23:01:00.000Z');
+        await expect(rolloverSlots.reserve({
+          runId: rolloverRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: rolloverPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+        const rolloverBatch = await pool.request()
+          .input('owner', sql.UniqueIdentifier, rolloverOwner)
+          .query<{ month_key: string; reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT month_key, reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(rolloverBatch.recordset).toMatchObject([{ month_key: '2026-11', reserved_dkk: 0.6, actual_dkk: null }]);
         const stalePolicy = budgetPolicy;
         await budgetStore.settings.patch({ sources: { x: true } });
         budgetAt = new Date(budgetAt.getTime() + 11 * 60_000);
@@ -692,7 +1000,6 @@ describe('real SQL Server migration contract', () => {
             at: budgetAt,
             dayStart: new Date('2026-11-14T23:00:00.000Z'),
             quiet: false,
-            satisfiedSlot: null,
           }),
           eventCount: 1,
           activationType: 'event',
@@ -780,6 +1087,248 @@ describe('real SQL Server migration contract', () => {
         expect(await situations.read(owner, signal)).toMatchObject({
           revision: 2, hash: stored.hash, lastActivation: { id: activation.id, type: 'event' },
         });
+
+        const boundedOwner = randomUUID();
+        const boundedProactive = createProactiveStore(pool, boundedOwner);
+        const boundedSettings = await boundedProactive.settings.read();
+        const boundedObservedAt = at.toISOString();
+        const makeBoundedState = (padding: number) => {
+          const refs = (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
+            const count = source === 'factory' ? 8 : source === 'nutrition' ? 6 : 1;
+            return Array.from({ length: count }, (_, index) => {
+              const id = `${source}:fixture-${index}`;
+              return {
+                id, source, identity: `synthetic-${id}-${'x'.repeat(padding)}`,
+                label: 'Synthetic source context', observedAt: boundedObservedAt, expiresAt: null,
+                materialHash: 'a'.repeat(64), verifiedAt: boundedObservedAt,
+              };
+            });
+          });
+          return parsePiSituationState({
+            version: 1, asOf: boundedObservedAt, summary: '', summaryRefIds: [],
+            sources: sourceIds.map((id) => {
+              const sourceRefs = refs.filter((ref) => ref.source === id);
+              return {
+                id, state: sourceRefs.length ? 'fresh' as const : 'missing' as const,
+                observedAt: sourceRefs.length ? boundedObservedAt : null,
+                ...(sourceRefs.length ? { verifiedAt: boundedObservedAt } : {}),
+                expiresAt: null, reason: sourceRefs.length ? null : 'not_observed',
+                refIds: sourceRefs.map(({ id: value }) => value),
+              };
+            }),
+            refs,
+            facts: [{
+              id: 'fact:fixture', source: 'factory', refIds: ['factory:fixture-0'],
+              text: 'Synthetic owner fact retained.', observedAt: boundedObservedAt, expiresAt: null, stale: false,
+            }],
+            followUps: [{
+              id: 'follow:fixture', text: 'Synthetic owner follow-up retained.', dueAt: null,
+              refIds: ['factory:fixture-0'],
+            }],
+          });
+        };
+        let boundedState: ReturnType<typeof parsePiSituationState> | undefined;
+        let boundedBytes = 0;
+        for (let padding = 0; padding <= 240; padding += 1) {
+          try {
+            const candidate = makeBoundedState(padding);
+            const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+            if (bytes <= 7_990 && bytes > boundedBytes) {
+              boundedState = candidate;
+              boundedBytes = bytes;
+            }
+          } catch { /* Keep only schema-valid, bounded synthetic snapshots. */ }
+        }
+        expect(boundedState).toBeDefined();
+        expect(boundedBytes).toBeGreaterThan(7_700);
+        const boundedBlank = await situations.initialize(boundedOwner, situation, at, signal);
+        const boundedAuthority = boundedState!.refs.map((ref) => ({
+          ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+        }));
+        const boundedObservations = (['factory', 'nutrition', 'location'] as const).map((source) => ({
+          source, state: 'ok' as const, reason: null, observedAt: boundedObservedAt, verifiedAt: boundedObservedAt,
+        }));
+        await situations.commit({
+          owner: boundedOwner,
+          expectedRevision: boundedBlank.revision,
+          expectedHash: boundedBlank.hash,
+          state: boundedState!,
+          activation: { id: randomUUID(), type: 'event', source: 'timer', at },
+          policyRevision: proactiveSettingsRevision(boundedSettings),
+          followUpActions: [],
+          authoritativeRefs: boundedAuthority,
+          observations: boundedObservations,
+        }, signal);
+        const boundedService = createPiSituationService({
+          owner: boundedOwner, store: situations, proactive: boundedProactive, sources: [], now: () => at,
+        });
+        const boundedQueue = createProactiveEventStore(pool, boundedOwner);
+        boundedService.attachEvents(boundedQueue);
+        await boundedService.synchronizeFollowUps(signal);
+        await expect(boundedQueue.reconcileSituationOutbox(at, signal))
+          .resolves.toMatchObject({ pending: false });
+        const boundedTodoResult = {
+          source: 'todos' as const, state: 'ok' as const, reason: null, observedAt: boundedObservedAt,
+          facts: Array.from({ length: 35 }, (_, index) => ({
+            ref: `vault-task:integration-${index}`, identity: `vault-task:integration-${index}`,
+            kind: 'commitment' as const, label: 'Synthetic task', text: `Synthetic task ${index}`,
+            observedAt: boundedObservedAt,
+          })),
+        };
+        await expect(boundedService.observe('todos', boundedTodoResult, signal))
+          .resolves.toMatchObject({ changed: true, admissible: true });
+        const boundedRow = await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`);
+        const persistedBoundedState = parsePiSituationState(JSON.parse(boundedRow.recordset[0]!.state_json));
+        expect(Buffer.byteLength(JSON.stringify(persistedBoundedState), 'utf8')).toBeLessThanOrEqual(8_192);
+        expect(persistedBoundedState.refs.length).toBeLessThanOrEqual(48);
+        expect(persistedBoundedState.facts).toEqual(boundedState!.facts);
+        expect(persistedBoundedState.followUps).toEqual(boundedState!.followUps);
+        const persistedTodoRefIds = persistedBoundedState.sources.find(({ id }) => id === 'todos')!.refIds;
+        expect(persistedTodoRefIds.length).toBeLessThanOrEqual(8);
+        expect(persistedTodoRefIds.length).toBeGreaterThan(0);
+        expect(persistedTodoRefIds.every((id) =>
+          persistedBoundedState.refs.some((ref) => ref.id === id && ref.source === 'todos'))).toBe(true);
+        expect(persistedBoundedState.facts.every((fact) =>
+          fact.refIds.every((id) => persistedBoundedState.refs.some((ref) => ref.id === id)))).toBe(true);
+        expect(persistedBoundedState.followUps.every((followUp) =>
+          followUp.refIds.every((id) => persistedBoundedState.refs.some((ref) => ref.id === id)))).toBe(true);
+        await expect(boundedService.observe('todos', boundedTodoResult, signal))
+          .resolves.toMatchObject({ changed: false, admissible: true });
+        const durableAuthority = await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ source_id: string; refs: number }>(`SELECT source_id, COUNT(*) refs
+            FROM dbo.pi_situation_ref_authority
+            WHERE owner_object_id=@owner AND activated_at IS NOT NULL AND invalidated_at IS NULL
+            GROUP BY source_id;`);
+        expect(durableAuthority.recordset.reduce((total, row) => total + row.refs, 0)).toBe(23);
+        expect(durableAuthority.recordset.find(({ source_id }) => source_id === 'todos')?.refs).toBe(8);
+        const laterObservedAt = new Date(at.getTime() + 1_000);
+        const laterTodoService = createPiSituationService({
+          owner: boundedOwner, store: situations, proactive: boundedProactive, sources: [], now: () => laterObservedAt,
+        });
+        const laterTodoResult = {
+          ...boundedTodoResult,
+          observedAt: laterObservedAt.toISOString(),
+          facts: boundedTodoResult.facts.map((fact) => ({ ...fact, observedAt: laterObservedAt.toISOString() })),
+        };
+        await expect(laterTodoService.observe('todos', laterTodoResult, signal))
+          .resolves.toMatchObject({ admissible: true });
+        const laterTodoStateRow = await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`);
+        const laterTodoState = parsePiSituationState(JSON.parse(laterTodoStateRow.recordset[0]!.state_json));
+        const laterTodoRefIds = laterTodoState.sources.find(({ id }) => id === 'todos')!.refIds;
+        expect(laterTodoRefIds.length).toBeGreaterThan(0);
+        expect(laterTodoRefIds.every((id) => laterTodoState.refs.find(({ id: value }) => value === id)?.verifiedAt ===
+          laterObservedAt.toISOString())).toBe(true);
+        expect((await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .input('verifiedAt', sql.DateTime2, laterObservedAt)
+          .query<{ refs: number }>(`SELECT COUNT(*) AS refs FROM dbo.pi_situation_ref_authority
+            WHERE owner_object_id=@owner AND source_id=N'todos' AND activated_at IS NOT NULL
+              AND invalidated_at IS NULL AND verified_at=@verifiedAt;`))
+          .recordset[0]?.refs).toBe(8);
+        await boundedService.synchronizeFollowUps(signal);
+        await expect(boundedQueue.reconcileSituationOutbox(at, signal))
+          .resolves.toMatchObject({ pending: false });
+        expect((await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ pending: number }>(`SELECT COUNT(*) AS pending FROM dbo.pi_situation_outbox
+            WHERE owner_object_id = @owner AND applied_at IS NULL;`))
+          .recordset[0]?.pending).toBe(0);
+
+        const { state: fullState, bytes: fullBytes } = buildFullSituationState(boundedObservedAt);
+        expect(fullBytes).toBeGreaterThan(8_150);
+        expect(fullBytes).toBeLessThanOrEqual(8_192);
+        const fullAuthority = fullState.refs.map((ref) => ({
+          ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+        }));
+        const readFullState = async (stateOwner: string) => parsePiSituationState(JSON.parse((await pool.request()
+          .input('owner', sql.UniqueIdentifier, stateOwner)
+          .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`))
+          .recordset[0]!.state_json));
+        for (const firstCount of [2, 0]) {
+          // The compact context is so full that no source metadata fits, yet source changes must still reach the queue.
+          const fullOwner = randomUUID();
+          const fullProactive = createProactiveStore(pool, fullOwner);
+          const fullBlank = await situations.initialize(fullOwner, situation, at, signal);
+          await situations.commit({
+            owner: fullOwner,
+            expectedRevision: fullBlank.revision,
+            expectedHash: fullBlank.hash,
+            state: fullState,
+            activation: { id: randomUUID(), type: 'event', source: 'timer', at },
+            policyRevision: proactiveSettingsRevision(await fullProactive.settings.read()),
+            followUpActions: [],
+            authoritativeRefs: fullAuthority,
+            observations: (['factory', 'nutrition', 'location'] as const).map((source) => ({
+              source, state: 'ok' as const, reason: null, observedAt: boundedObservedAt, verifiedAt: boundedObservedAt,
+            })),
+          }, signal);
+          let clock = new Date(at.getTime() + 60_000);
+          const fullService = createPiSituationService({
+            owner: fullOwner, store: situations, proactive: fullProactive, sources: [], now: () => clock,
+          });
+          const itinerary = (index: number, text = `Synthetic item ${index}`) => ({
+            ref: `travel:synthetic-${index}`, identity: `travel:synthetic-${index}`, kind: 'travel' as const,
+            label: 'Synthetic itinerary', text, observedAt: clock.toISOString(),
+          });
+          let itineraryFacts = Array.from({ length: firstCount }, (_, index) => itinerary(index));
+          const queued: { source: string; kind: string }[] = [];
+          const warnings: Record<string, unknown>[] = [];
+          const fullQueue = createProactiveEventStore(pool, fullOwner);
+          const poller = createSourceChangePoller({
+            sources: [{ id: 'travel', label: 'Travel', async read() {
+              return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts: itineraryFacts };
+            } }],
+            sink: { enqueue: async (event) => { queued.push(event); } },
+            queue: fullQueue,
+            now: () => clock,
+            settings: async () => defaultProactiveSettings(),
+            observe: (source, result, abort) => fullService.observe(source, result, abort),
+            logger: { warn: (data) => { warnings.push(data); } },
+          });
+          const advance = () => { clock = new Date(clock.getTime() + 60_000); };
+
+          await poller.poll();
+          expect(warnings).toEqual([]);
+          const afterFirst = await readFullState(fullOwner);
+          expect(Buffer.byteLength(JSON.stringify(afterFirst), 'utf8')).toBeLessThanOrEqual(8_192);
+          expect(afterFirst.refs.map(({ id }) => id)).toEqual(fullState.refs.map(({ id }) => id));
+          expect(afterFirst.facts).toEqual(fullState.facts);
+          expect(afterFirst.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
+          expect(await fullProactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
+          expect(queued).toHaveLength(0);
+
+          advance();
+          itineraryFacts = firstCount > 0
+            ? itineraryFacts.map((entry, index) => index === 0 ? itinerary(0, 'Synthetic item 0 changed') : entry)
+            : [itinerary(0)];
+          await poller.poll();
+          expect(warnings).toEqual([]);
+          expect(queued).toHaveLength(1);
+          expect(queued[0]).toMatchObject({ source: 'travel', kind: 'observation.changed' });
+
+          advance();
+          await poller.poll();
+          expect(warnings).toEqual([]);
+          expect(queued).toHaveLength(1);
+          const afterThird = await readFullState(fullOwner);
+          expect(Buffer.byteLength(JSON.stringify(afterThird), 'utf8')).toBeLessThanOrEqual(8_192);
+          expect(afterThird.refs.map(({ id }) => id)).toEqual(fullState.refs.map(({ id }) => id));
+          expect(afterThird.facts).toEqual(fullState.facts);
+          expect((await pool.request()
+            .input('owner', sql.UniqueIdentifier, fullOwner)
+            .query<{ refs: number }>(`SELECT COUNT(*) AS refs FROM dbo.pi_situation_ref_authority
+              WHERE owner_object_id=@owner AND source_id=N'travel' AND activated_at IS NOT NULL
+                AND invalidated_at IS NULL;`))
+            .recordset[0]?.refs).toBe(firstCount > 0 ? firstCount : 1);
+          // The ledger-wide pending-outbox check further down expects every situation commit to be reconciled.
+          await expect(fullQueue.reconcileSituationOutbox(clock, signal))
+            .resolves.toMatchObject({ pending: false });
+        }
 
         const legacyOwner = randomUUID();
         await situations.initialize(legacyOwner, situation, at, signal);
@@ -893,7 +1442,7 @@ describe('real SQL Server migration contract', () => {
           observations: [],
         }, signal)).rejects.toMatchObject({ code: 'conflict' });
         await proactive.settings.patch({ brainInstructions: 'Check upcoming deadlines.' });
-        await proactive.settings.patch({ guidance: 'changed after the situation was read' });
+        await proactive.settings.patch({ suggestionScope: 'work' });
         expect((await proactive.settings.read()).brainInstructions).toBe('Check upcoming deadlines.');
         await expect(situations.commit({
           owner,
@@ -1374,6 +1923,9 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
+        await rollback('0131', priorityDown);
+        await rollback('0120', digestDown);
         await rollback('0105', await readFile(new URL(`../../../../db/migrations/down/${instructionsMigration}`, import.meta.url), 'utf8'));
         await rollback('0101', pendingAuthorityDown);
         await rollback('0100', generationDown);
@@ -1451,6 +2003,38 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(down);
       }
       expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.notes_folder_order', N'U') AS id")).recordset).toEqual([{ id: null }]);
+    });
+
+    it('moves and removes a folder with its subfolders and never touches a prefix sibling', async () => {
+      const schema = await readFile(new URL('../../../../db/migrations/0089_notes_folder_order.sql', import.meta.url), 'utf8');
+      const down = await readFile(new URL('../../../../db/migrations/down/0089_notes_folder_order.sql', import.meta.url), 'utf8');
+      await pool.request().batch(schema);
+      const store = createNotesFolderOrderStore(pool);
+      const owner = randomUUID();
+      const other = randomUUID();
+      const signal = new AbortController().signal;
+      const folders = async (id: string, parent: string) => (await store.read(id, signal)).find((row) => row.parent === parent)?.folders;
+      try {
+        await store.replace(owner, 'Work', ['Work/Beta', 'Work/Betamax'], signal);
+        await store.replace(owner, 'Work/Beta', ['Work/Beta/Two', 'Work/Beta/One'], signal);
+        await store.replace(owner, 'Work/Betamax', ['Work/Betamax/Keep'], signal);
+        await store.replace(other, 'Work', ['Work/Beta'], signal);
+
+        await store.moveFolder(owner, 'Work/Beta', 'Work/Gamma', signal);
+        expect(await folders(owner, 'Work')).toEqual(['Work/Gamma', 'Work/Betamax']);
+        expect(await folders(owner, 'Work/Gamma')).toEqual(['Work/Gamma/Two', 'Work/Gamma/One']);
+        expect(await folders(owner, 'Work/Beta')).toBeUndefined();
+        expect(await folders(owner, 'Work/Betamax')).toEqual(['Work/Betamax/Keep']);
+        expect(await folders(other, 'Work')).toEqual(['Work/Beta']);
+
+        await store.removeFolder(owner, 'Work/Gamma', signal);
+        expect(await folders(owner, 'Work')).toEqual(['Work/Betamax']);
+        expect(await folders(owner, 'Work/Gamma')).toBeUndefined();
+        expect(await folders(owner, 'Work/Betamax')).toEqual(['Work/Betamax/Keep']);
+        expect(await folders(other, 'Work')).toEqual(['Work/Beta']);
+      } finally {
+        await pool.request().batch(down);
+      }
     });
   });
   describe('inbox capture credentials', () => {

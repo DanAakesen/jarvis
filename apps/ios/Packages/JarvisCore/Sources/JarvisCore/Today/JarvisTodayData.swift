@@ -7,17 +7,42 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
     public let start: Date
     public let end: Date
     public let location: String?
+    public let description: String?
+    public let recurrence: [String]?
+    public let recurringEventId: String?
+    public let timeZone: String?
     public let allDay: Bool?
     public let etag: String?
+    /// The calendar the event lives on. Nil means the main calendar (an older cache, or the backend before calendars).
+    public let calendarId: String?
+    public let readOnly: Bool?
+    /// "busy" or "free".
+    public let transparency: String?
+    /// Only the single-event read returns these two.
+    public let reminders: JarvisCalendarReminders?
+    public let noteId: String?
 
-    public init(id: String, title: String, start: Date, end: Date, location: String? = nil, allDay: Bool? = nil, etag: String? = nil) {
+    public init(id: String, title: String, start: Date, end: Date, location: String? = nil,
+                description: String? = nil, recurrence: [String]? = nil, recurringEventId: String? = nil,
+                timeZone: String? = nil, allDay: Bool? = nil, etag: String? = nil,
+                calendarId: String? = nil, readOnly: Bool? = nil, transparency: String? = nil,
+                reminders: JarvisCalendarReminders? = nil, noteId: String? = nil) {
         self.id = id
         self.title = title
         self.start = start
         self.end = end
         self.location = location
+        self.description = description
+        self.recurrence = recurrence
+        self.recurringEventId = recurringEventId
+        self.timeZone = timeZone
         self.allDay = allDay
         self.etag = etag
+        self.calendarId = calendarId
+        self.readOnly = readOnly
+        self.transparency = transparency
+        self.reminders = reminders
+        self.noteId = noteId
     }
 }
 

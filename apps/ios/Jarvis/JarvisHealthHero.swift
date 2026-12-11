@@ -3,6 +3,11 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthHeroMetrics {
+    static let healthBarRadius: CGFloat = 4
+    static let healthMenuSpacing: CGFloat = 6
+}
+
 struct JarvisManualMealSheet: View {
     @Environment(\.dismiss) private var dismiss
     let client: JarvisHealthClient
@@ -118,9 +123,9 @@ struct JarvisHealthHeroStat: View {
     var tint: Color = .primary
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(value).font(.title.weight(.bold)).foregroundStyle(tint).minimumScaleFactor(0.7).lineLimit(1)
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -153,13 +158,13 @@ struct JarvisHealthBarChart: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             if showSummary || selected != nil {
                 HStack(alignment: .top) {
                     (
                         Text(values.headline(selected: selected).map(format) ?? "—")
                             .font(prominentHeadline ? .title2.bold() : .headline)
-                            .foregroundColor(prominentHeadline ? JarvisDesignTokens.healthAccent : .primary)
+                            .foregroundColor(prominentHeadline ? JarvisPalette.shared.primaryColor : .primary)
                         + Text(" \(unit) · \(caption)")
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -170,10 +175,10 @@ struct JarvisHealthBarChart: View {
                     if let target = values.target {
                         Text("\(copy.text(.targetLabel)) \(format(target))")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(JarvisDesignTokens.healthAccent)
-                            .padding(.horizontal, JarvisDesignTokens.healthMenuSpacing + 2)
-                            .padding(.vertical, 4)
-                            .background(JarvisDesignTokens.healthAccent.opacity(0.15), in: Capsule())
+                            .foregroundStyle(JarvisPalette.shared.primaryColor)
+                            .padding(.horizontal, JarvisHealthHeroMetrics.healthMenuSpacing + 2)
+                            .jarvisPadding(.vertical, .xSmall)
+                            .background(JarvisPalette.shared.primaryColor.opacity(0.15), in: Capsule())
                             .accessibilityLabel("\(copy.text(.targetLabel)) \(format(target)) \(unit)")
                             .accessibilityIdentifier("\(identifier).target")
                     }
@@ -185,12 +190,12 @@ struct JarvisHealthBarChart: View {
                 chart
             } else if state != .available && state != .empty {
                 JarvisHealthStateLine(state: state, language: language)
-                    .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.healthChartHeight)
+                    .frame(maxWidth: .infinity, minHeight: JarvisHealthMetrics.chartHeight)
             } else {
                 Text(copy.text(.empty))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.healthChartHeight)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
+                    .frame(maxWidth: .infinity, minHeight: JarvisHealthMetrics.chartHeight)
                     .accessibilityIdentifier("\(identifier).empty")
             }
         }
@@ -227,19 +232,19 @@ struct JarvisHealthBarChart: View {
                         x: .value(copy.text(.date), day.date),
                         y: .value(title, grown ? value : 0)
                     )
-                    .cornerRadius(JarvisDesignTokens.healthBarRadius)
+                    .cornerRadius(JarvisHealthHeroMetrics.healthBarRadius)
                     .foregroundStyle(
-                        (selected == day.date ? JarvisDesignTokens.healthAccent : barColor).gradient
+                        (selected == day.date ? JarvisPalette.shared.primaryColor : barColor).gradient
                     )
                 }
             }
             if let target = values.target {
                 RuleMark(y: .value(copy.text(.targetLabel), target))
                     .lineStyle(StrokeStyle(
-                        lineWidth: JarvisDesignTokens.healthTargetLineWidth,
-                        dash: JarvisDesignTokens.healthTargetLineDash
+                        lineWidth: JarvisHealthMetrics.targetLineWidth,
+                        dash: JarvisHealthMetrics.targetLineDash
                     ))
-                    .foregroundStyle(JarvisDesignTokens.healthAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
         }
         .chartYScale(domain: 0...yMax)
@@ -272,9 +277,9 @@ struct JarvisHealthBarChart: View {
                     }
             }
         }
-        .frame(height: JarvisDesignTokens.healthChartHeight)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.6), value: grown)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selected)
+        .frame(height: JarvisHealthMetrics.chartHeight)
+        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.6), value: grown)
+        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selected)
         .accessibilityLabel(title)
         .accessibilityValue(summary)
     }

@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { defaultBrainInstructions, maxBrainInstructionLength } from './brain-instructions.js';
 import type {
   FastifyBaseLogger, FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest,
@@ -7,11 +8,12 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { errorClassName } from '../logging.js';
 import {
-  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+  budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
 import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
+import { withoutRefusalCode } from './events/event-queue.js';
 import {
   findingCategories, sourceIds, type Item, type RunSummary, type SourceId, type SourceStatus,
 } from './types.js';
@@ -27,6 +29,12 @@ import {
 } from './preferences.js';
 import type { BrainControl } from '../pi/brain/control.js';
 import { LOCATION_FRESHNESS_MS } from './sources/location.js';
+import {
+  parsePriorityPolicyPatch, PriorityPolicyConflictError, PriorityPolicyInvalidError, priorityNumbers, priorityPolicyLimits,
+  type PriorityPolicy, type PriorityPolicyPatch,
+} from './events/priority/policy.js';
+import type { DecisionExplanation } from './events/priority/explain.js';
+import type { EventExplainQuery } from './events/priority/types.js';
 
 const statusLabels = sourceLabels;
 
@@ -43,9 +51,12 @@ export interface ProactiveRouteOptions {
   worstCaseDkk?: () => number | Promise<number>;
   /** Present when the event-driven path is on. */
   outreach?: OutreachStore;
+  /** Why queued events were late or dropped, from their stored scores. Present when the event queue is. */
+  explainEvents?: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
   /** PI background switch, queue/slot and situational-state status. */
   background?: BrainControl;
   locationStatus?: () => Promise<Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>>;
+  xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
 }
 
 function validUrl(value: unknown): value is string {
@@ -77,7 +88,7 @@ async function parseSettingsPatch(
       : { error: 'unsupported_preference' };
   }
   if (Object.keys(body).some((key) =>
-    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'categories', 'suggestionScope', 'newsFeeds', 'guidance', 'brainInstructions',
+    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
       'expectedRevision'].includes(key))) {
     return undefined;
   }
@@ -97,7 +108,8 @@ async function parseSettingsPatch(
   }
   if (Object.hasOwn(body, 'backgroundTurnsPerDay')) {
     if (!Number.isInteger(body.backgroundTurnsPerDay) ||
-        (body.backgroundTurnsPerDay as number) < 1 || (body.backgroundTurnsPerDay as number) > 12) {
+        (body.backgroundTurnsPerDay as number) < backgroundTurnAllowance.minimum ||
+        (body.backgroundTurnsPerDay as number) > backgroundTurnAllowance.maximum) {
       return undefined;
     }
     patch.backgroundTurnsPerDay = body.backgroundTurnsPerDay as number;
@@ -115,6 +127,10 @@ async function parseSettingsPatch(
       selected[id] = source.enabled;
     }
     patch.sources = selected;
+  }
+  if (Object.hasOwn(body, 'repositoryEvents')) {
+    if (typeof body.repositoryEvents !== 'boolean') return undefined;
+    patch.repositoryEvents = body.repositoryEvents;
   }
   if (Object.hasOwn(body, 'categories')) {
     if (!Array.isArray(body.categories)) return undefined;
@@ -146,14 +162,31 @@ async function parseSettingsPatch(
         !body.brainInstructions.trim() || body.brainInstructions.length > maxBrainInstructionLength) return undefined;
     patch.brainInstructions = body.brainInstructions;
   }
-  if (Object.hasOwn(body, 'guidance')) {
-    if (typeof body.guidance !== 'string' || body.guidance.length > 1000) return undefined;
-    patch.guidance = body.guidance;
-  }
   return {
     patch,
     ...(typeof body.expectedRevision === 'string' ? { expectedRevision: body.expectedRevision } : {}),
   };
+}
+
+function responsePriority(policy: PriorityPolicy) {
+  return {
+    text: policy.text,
+    version: policy.version,
+    updatedAt: policy.updatedAt.toISOString(),
+    ...priorityNumbers(policy),
+    limits: priorityPolicyLimits,
+  };
+}
+
+/** The policy is its own body, so a failed settings check can never leave a half-applied change. */
+function parsePriorityBody(value: unknown): { patch: PriorityPolicyPatch; expectedVersion?: number } | undefined {
+  const patch = parsePriorityPolicyPatch(value, ['expectedVersion']);
+  if (!patch) return undefined;
+  const body = value as Record<string, unknown>;
+  if (!Object.hasOwn(body, 'expectedVersion')) return { patch };
+  const expected = body.expectedVersion;
+  if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 1) return undefined;
+  return { patch, expectedVersion: expected };
 }
 
 function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
@@ -162,10 +195,12 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
     monthlyBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
     sources: sourceIds.map((id) => ({ id, enabled: settings.sources[id] })),
+    repositoryEvents: settings.repositoryEvents === true,
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
-    guidance: settings.guidance,
+    // Older iPhone builds require this key to decode settings. About me lives in /settings.
+    guidance: '',
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
     revision: proactiveSettingsRevision(settings),
     preferences: understoodProactivePreferences(settings),
@@ -199,22 +234,27 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     app.get('/proactive/status', async (request, reply) => {
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, storedStatuses, background, liveLocation] = await Promise.all([
+      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
+        options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
+        options.store.spend.dayTotals(monthKey(now), copenhagenDayStart(now)),
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
       ]);
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
+      const liveX = options.xStatus?.();
       const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+      const today = dayBudget(budgetLimit, day, now);
       const sources: SourceStatus[] = sourceIds.map((id) => {
         const status = byId.get(id);
         const enabled = settings.sources[id];
+        const live = id === 'location' ? liveLocation : id === 'x' ? liveX : undefined;
         const unavailableReason = id === 'x' ? 'no_provider' : !options.databaseAvailable ? 'not_connected' : null;
         const observedMs = status?.observedAt ? Date.parse(status.observedAt) : Number.NaN;
-        const current = id === 'location' && liveLocation ? liveLocation : status;
+        const current = live ?? status;
         const currentObservedMs = current?.observedAt ? Date.parse(current.observedAt) : observedMs;
         const stale = id === 'location' && Number.isFinite(currentObservedMs) &&
           now.getTime() - currentObservedMs > LOCATION_FRESHNESS_MS;
@@ -224,7 +264,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           enabled,
           state: !enabled ? 'disabled' : stale ? 'stale'
             : current?.state ?? (!options.databaseAvailable ? 'unavailable' : id === 'x' ? 'unavailable' : 'not_run'),
-          reason: !enabled ? null : stale ? 'location_observation_stale' : current?.reason ?? unavailableReason,
+          reason: !enabled ? null : stale ? 'location_observation_stale' : live ? live.reason : status?.reason ?? unavailableReason,
           observedAt: current?.observedAt ?? null,
         };
       });
@@ -232,12 +272,17 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         paused: settings.paused,
         quietNow: isQuietHour(now),
         nextSlotAt: settings.paused ? null : nextSlotAfter(now).at.toISOString(),
-        lastRun,
+        lastRun: lastRun && { ...lastRun, reason: withoutRefusalCode(lastRun.reason) },
         budget: {
           month: monthKey(now),
           monthlyLimitDkk: budgetLimit,
           estimatedSpendDkk,
           state: budgetState(budgetLimit, estimatedSpendDkk),
+          // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
+          scoringSpendDkk,
+          // Wake and scoring spend today, and the allowance background-only wakes are held to (owner and scheduled wakes are not).
+          todayDkk: today.todayDkk,
+          dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
         capabilities: {
@@ -257,7 +302,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           !Number.isInteger(limit) || limit < 1 || limit > 50) {
         return reply.code(400).send({ error: 'invalid_request' });
       }
-      return { runs: await options.store.runs.list(limit) };
+      return { runs: (await options.store.runs.list(limit)).map((run) => ({ ...run, reason: withoutRefusalCode(run.reason) })) };
     });
 
     app.post('/proactive/runs', async (request, reply) => {
@@ -321,7 +366,31 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
 
     app.get('/proactive/settings', async (request, reply) => {
       if (!owner(request, reply)) return;
-      return responseSettings(await options.store.settings.read());
+      return {
+        ...responseSettings(await options.store.settings.read()),
+        eventPriority: responsePriority(await options.store.priorities.current()),
+      };
+    });
+
+    app.get('/proactive/events/explain', async (request, reply) => {
+      if (!owner(request, reply)) return;
+      if (!options.explainEvents) return reply.code(404).send({ error: 'not_found' });
+      const query = request.query as Record<string, unknown>;
+      const limitValue = query.limit ?? '20';
+      const limit = typeof limitValue === 'string' && /^\d+$/u.test(limitValue) ? Number(limitValue) : Number.NaN;
+      const since = typeof query.since === 'string' ? new Date(query.since) : undefined;
+      if (Object.keys(query).some((key) => !['id', 'since', 'limit'].includes(key)) ||
+          !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+          (query.id !== undefined && (typeof query.id !== 'string' || !uuidPattern.test(query.id))) ||
+          (query.since !== undefined && (since === undefined || Number.isNaN(since.getTime())))) {
+        return reply.code(400).send({ error: 'invalid_request' });
+      }
+      return {
+        events: await options.explainEvents({
+          limit, ...(typeof query.id === 'string' ? { eventId: query.id.toLowerCase() } : {}),
+          ...(since ? { since } : {}),
+        }),
+      };
     });
 
     app.patch('/proactive/settings', async (request, reply) => {
@@ -332,6 +401,16 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       request.raw.once('aborted', abortRequest);
       reply.raw.once('close', abortResponse);
       try {
+        const raw = request.body;
+        if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'eventPriority')) {
+          const parsedPriority = Object.keys(raw).length === 1
+            ? parsePriorityBody((raw as Record<string, unknown>).eventPriority) : undefined;
+          if (!parsedPriority) return reply.code(400).send({ error: 'invalid_request' });
+          return {
+            eventPriority: responsePriority(await options.store.priorities.update(
+              parsedPriority.patch, parsedPriority.expectedVersion, options.now())),
+          };
+        }
         const parsed = await parseSettingsPatch(request.body, async (text) => {
           const explicit = explicitProactivePreferenceIntent(text);
           const candidates = explicit ? [explicit] : proactivePreferenceCandidates(text);
@@ -347,10 +426,19 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!parsed) return reply.code(400).send({ error: 'invalid_request' });
         if ('error' in parsed) return reply.code(422).send({ error: parsed.error });
         await options.store.settings.patch(parsed.patch, parsed.expectedRevision);
-        return responseSettings(await options.store.settings.read());
+        return {
+          ...responseSettings(await options.store.settings.read()),
+          eventPriority: responsePriority(await options.store.priorities.current()),
+        };
       } catch (error) {
         if (error instanceof ProactiveSettingsConflictError) {
           return reply.code(409).send({ error: 'settings_changed' });
+        }
+        if (error instanceof PriorityPolicyConflictError) {
+          return reply.code(409).send({ error: 'priority_policy_changed' });
+        }
+        if (error instanceof PriorityPolicyInvalidError) {
+          return reply.code(400).send({ error: 'invalid_request', field: error.field });
         }
         throw error;
       } finally {

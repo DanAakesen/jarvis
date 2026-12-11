@@ -1,11 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { GithubWebhookMapping } from '../../github/webhook-mapping.js';
 import type { ProactiveSource, SourceFact } from '../types.js';
-import { createMemoryEventQueueStore, normalizeEvent } from './event-queue.js';
+import { createMemoryEventQueueStore } from './event-queue.js';
+import { contentField, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
+import { groupKey } from './priority/signals.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
-import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
-import type { ProactiveEventInput } from './types.js';
+import { createCostSpikeProducer, createSourceChangePoller, detectCostSpike } from './scheduled-producers.js';
+import { EVENT_DETAIL_MAX_BYTES, eventClass, type ProactiveEventInput } from './types.js';
 import { defaultProactiveSettings } from '../store.js';
+import { formatWake } from '../../pi/brain/wake.js';
+import { renderDecision } from '../../pi/brain/decision-log.js';
+import { normalizeEvent } from './event-queue.js';
 
 const NOW = new Date('2026-11-15T10:00:00.000Z');
 
@@ -51,10 +56,56 @@ describe('GitHub and alert producers', () => {
     expect(githubEvent({ ...workflow, status: 'in_progress', conclusion: null }, NOW)).toBeUndefined();
   });
 
+  it('sorts events into owner and background class: a failed Deploy and a failed default-branch check are urgent, other GitHub is not', () => {
+    const check = {
+      kind: 'check_run', repository: 'DanAakesen/jarvis', headSha: 'a'.repeat(40), pullRequestNumbers: [], status: 'completed',
+      conclusion: 'failure', id: 5, name: 'CI', branch: 'main', defaultBranch: 'main', completedAt: '2026-11-15T09:59:00.000Z',
+    } as const satisfies GithubWebhookMapping;
+    expect(eventClass(githubEvent(workflow, NOW)!)).toBe('owner');
+    expect(eventClass(githubEvent(check, NOW)!)).toBe('owner');
+    expect(eventClass(githubEvent({ ...workflow, name: 'CI', deploymentWorkflow: false }, NOW)!)).toBe('background');
+    expect(eventClass(githubEvent({ ...workflow, conclusion: 'success' }, NOW)!)).toBe('background');
+    expect(eventClass(githubEvent({ kind: 'deployment_status', repository: 'DanAakesen/jarvis', id: 9, sha: 'b'.repeat(40), environment: 'production', status: 'failure', at: NOW.toISOString() }, NOW)!))
+      .toBe('background');
+    const input = (source: string, kind: string, detail?: Record<string, unknown>) => ({ source, kind, ...(detail ? { detail } : {}) });
+    for (const owned of [
+      input('mail', 'message.new'), input('calendar', 'event.created'), input('calendar', 'event.moved'),
+      input('calendar', 'event.cancelled'), input('notes', 'vault.changed'), input('notes', 'vault.priority_changed'),
+      input('followup', 'commitment.due'), input('reminder', 'reminder.delivery_failed'), input('alert', 'deploy_failed'),
+    ]) expect(eventClass(owned), `${owned.source}:${owned.kind}`).toBe('owner');
+    for (const background of [
+      input('mail', 'message.read'), input('mail', 'message.archived'), input('github', 'push'), input('github', 'release.published'),
+      input('weather', 'observation.changed'), input('worker', 'task.done'), input('cost', 'spike.daily'),
+    ]) expect(eventClass(background), `${background.source}:${background.kind}`).toBe('background');
+  });
+
+  it('marks the failures, alerts and checks an owner-class producer raises as important, so decay never closes them unseen', () => {
+    const check = {
+      kind: 'check_run', repository: 'DanAakesen/jarvis', headSha: 'a'.repeat(40), pullRequestNumbers: [], status: 'completed',
+      conclusion: 'failure', id: 5, name: 'CI', branch: 'main', defaultBranch: 'main', completedAt: '2026-11-15T09:59:00.000Z',
+    } as const satisfies GithubWebhookMapping;
+    expect(githubEvent(workflow, NOW)!.signals?.importance).toBe('high');
+    expect(githubEvent(check, NOW)!.signals?.importance).toBe('high');
+    expect(githubEvent({ ...workflow, conclusion: 'success' }, NOW)!.signals?.importance).toBeUndefined();
+    expect(githubEvent({ ...workflow, name: 'CI', deploymentWorkflow: false }, NOW)!.signals?.importance).toBeUndefined();
+    expect(alertEvent({ type: 'deployment_failure', dedupeKey: 'd:1', title: 'Deploy failed', link: null }, NOW)!.signals?.importance).toBe('high');
+  });
+
+  it('groups events of one repository by an opaque key and keeps another repository apart', () => {
+    const own = githubEvent(workflow, NOW)!;
+    const other = githubEvent({ ...workflow, repository: 'someone/else', id: 43 }, NOW)!;
+    expect(own.signals?.group).toBe(groupKey('DanAakesen/jarvis'));
+    expect(other.signals?.group).toBe(groupKey('someone/else'));
+    expect(own.signals?.group).not.toBe(other.signals?.group);
+    expect(JSON.stringify(own.signals)).not.toContain('DanAakesen');
+    expect(groupKey('ab', 'c')).not.toBe(groupKey('a', 'bc'));
+    expect(groupKey(undefined, null, '')).toBeUndefined();
+  });
+
   it('maps deployment results and ignores pushes, issue labels and a pull request Jarvis recorded itself', () => {
     expect(githubEvent({ kind: 'deployment_status', repository: 'DanAakesen/jarvis', id: 9, sha: 'b'.repeat(40), environment: 'production', status: 'failure', at: NOW.toISOString() }, NOW))
       .toMatchObject({ kind: 'deployment_status.failure' });
-    expect(githubEvent({ kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main', sha: 'c'.repeat(40), at: NOW.toISOString() }, NOW)).toBeUndefined();
+    expect(githubEvent({ kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main', sha: 'c'.repeat(40), at: NOW.toISOString(), commits: [], actor: null }, NOW)).toBeUndefined();
     expect(githubEvent({ kind: 'issue_labeled', repository: 'DanAakesen/jarvis', number: 1, label: 'Jarvis' }, NOW)).toBeUndefined();
     expect(githubEvent({
       kind: 'pull_request', repository: 'DanAakesen/jarvis', number: 3, branch: 'jarvis/task-3', headSha: 'd'.repeat(40),
@@ -62,11 +113,118 @@ describe('GitHub and alert producers', () => {
     }, NOW)).toBeUndefined();
   });
 
+  it('keeps bounded push evidence instead of letting the queue discard the whole detail', () => {
+    const changedPaths = (category: string, commit: number) => Array.from({ length: 4 }, (_, index) =>
+      `${category}/${commit}/${index}/`.padEnd(80, 'x'));
+    const mapping: GithubWebhookMapping = {
+      kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main',
+      sha: 'f'.repeat(40), before: 'e'.repeat(40), at: NOW.toISOString(), actor: 'dan',
+      url: 'https://github.com/DanAakesen/jarvis/compare/before...after',
+      commits: Array.from({ length: 3 }, (_, index) => ({
+        sha: `${index}`.repeat(40), message: `Commit ${index} `.padEnd(80, 'm'),
+        author: 'dan', at: NOW.toISOString(), added: changedPaths('added', index),
+        modified: changedPaths('modified', index), removed: changedPaths('removed', index),
+      })),
+    };
+    const input = githubEvent(mapping, NOW)!;
+    const normalized = normalizeEvent(input);
+    const detail = normalized.detail;
+    expect(Buffer.byteLength(JSON.stringify(detail), 'utf8')).toBeLessThanOrEqual(EVENT_DETAIL_MAX_BYTES);
+    expect(detail).toMatchObject({
+      repository: 'DanAakesen/jarvis', sha: 'ffffffffffff',
+      url: 'https://github.com/DanAakesen/jarvis/compare/before...after',
+    });
+    expect(detail).not.toEqual({ truncated: true });
+    expect(detail.commits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sha: '000000000000', added: expect.arrayContaining([expect.stringContaining('added/0/')]) }),
+    ]));
+  });
+
+  it('withholds credential-marked issue text, comments and commit messages from events and wake text', () => {
+    const secret = 'api key: abcdefghijklmnopqrstuvwxyz';
+    const inputs = [
+      githubEvent({
+        kind: 'issue', repository: 'DanAakesen/jarvis', action: 'edited', number: 9, title: secret,
+        beforeTitle: 'Old title', body: secret, beforeBody: 'Old body', actor: 'dan', at: NOW.toISOString(),
+      }, NOW)!,
+      githubEvent({
+        kind: 'issue_comment', repository: 'DanAakesen/jarvis', id: 11, number: 9, title: secret,
+        pullRequest: false, commenter: 'dan', excerpt: secret, at: NOW.toISOString(),
+      }, NOW)!,
+      githubEvent({
+        kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/topic', sha: 'b'.repeat(40),
+        at: NOW.toISOString(), actor: 'dan', commits: [{ sha: 'b'.repeat(40), message: secret, author: 'dan', at: NOW.toISOString(),
+          added: [], modified: [], removed: [] }],
+      }, NOW)!,
+    ];
+    for (const [index, input] of inputs.entries()) {
+      expect(JSON.stringify(input)).not.toContain(secret);
+      const event = normalizeEvent(input);
+      const decisionLog = renderDecision({
+        runId: `secret-test-${index}`, at: NOW, events: [{ id: `event-${index}`, source: event.source, kind: event.kind, summary: event.summary }],
+        result: {
+          ok: true, text: 'Handled.', usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 1 }, costDkk: 0.01,
+          estimated: false, outcome: 'ok', toolResults: [],
+          run: { runId: `secret-test-${index}`, sent: [], wrote: [], looked: [] },
+        },
+      });
+      expect(decisionLog).not.toContain(secret);
+      const wake = formatWake({
+        runId: `secret-test-${index}`, now: NOW, timeZone: 'Europe/Copenhagen',
+        events: [{ ...event, id: `event-${index}`, receivedAt: NOW, attempts: 0 }],
+      });
+      expect(wake).not.toContain(secret);
+    }
+  });
+
   it('queues activity alerts but never its own outreach cards', () => {
     expect(alertEvent({ type: 'budget_threshold', dedupeKey: 'budget-80:2026-11', title: 'Monthly Azure budget reached 80%', link: null }, NOW))
       .toMatchObject({ source: 'alert', kind: 'budget_threshold', dedupeKey: 'alert:budget-80:2026-11' });
     expect(alertEvent({ type: 'proactive_outreach', dedupeKey: 'outreach:x', title: 'Hi', link: null }, NOW)).toBeUndefined();
   });
+});
+
+it('names what changed on a news poll and carries it into the wake, so the event is not just a label', async () => {
+  const settings = defaultProactiveSettings();
+  settings.sources.news = true;
+  const story = (id: string, text: string): SourceFact => ({
+    ref: `news:${id}`, kind: 'headline', label: 'News', text, observedAt: NOW.toISOString(),
+  });
+  let facts = [story('a', 'Invented harbour reopens (example.test)'), story('b', 'Invented bridge repair (example.test)')];
+  const enqueue = vi.fn();
+  const poller = createSourceChangePoller({
+    sources: [{ id: 'news', label: 'News', async read() { return { source: 'news', state: 'ok', reason: null, facts, observedAt: NOW.toISOString() }; } }],
+    sink: { enqueue }, queue: createMemoryEventQueueStore(), now: () => NOW, settings: async () => settings,
+    observe: async () => ({ changed: true, baseline: false, admissible: true }),
+  });
+  await poller.poll();
+  facts = [facts[0]!, story('c', 'Invented tram line extended (example.test)')];
+  await poller.poll();
+
+  const [first, second] = enqueue.mock.calls.map(([event]) => event as ProactiveEventInput);
+  expect(first?.detail?.content).toContain('Invented harbour reopens');
+  expect(second?.detail?.content).toBe('Changed items | Invented tram line extended (example.test)');
+  const queued = normalizeEvent(second!);
+  const wake = formatWake({
+    runId: 'news-test', now: NOW, timeZone: 'Europe/Copenhagen',
+    events: [{ ...queued, id: 'event-news', receivedAt: NOW, attempts: 0 }],
+  });
+  expect(wake).toContain('content="Changed items | Invented tram line extended (example.test)"');
+  expect(wake).not.toContain('detail={"sourceState":"ok","reason":null,"refCount":2,"content"');
+});
+
+it('keeps event content bounded and plain, leaves a credential-like part out, and drops content that is not text', () => {
+  const content = eventContent(
+    contentField('Subject', 'Invented\u0000 subject\nwith   breaks', 140), `Snippet: ${'é'.repeat(900)}`,
+    'Note: password = hunter2-invented',
+  )!;
+  expect(Buffer.byteLength(content)).toBeLessThanOrEqual(EVENT_CONTENT_MAX_BYTES);
+  expect(content).toMatch(/^Subject: Invented subject with breaks \| Snippet: é+…?$/u);
+  expect(content).not.toContain('hunter2');
+  const base = { source: 'mail', kind: 'message.new', dedupeKey: 'k', summary: 's', occurredAt: NOW };
+  expect(normalizeEvent({ ...base, detail: { content: 42, ref: 'r' } }).detail).toEqual({ ref: 'r' });
+  expect(Buffer.byteLength(String(normalizeEvent({ ...base, detail: { content: 'x'.repeat(5_000) } }).detail.content)))
+    .toBeLessThanOrEqual(EVENT_CONTENT_MAX_BYTES);
 });
 
 it('observes weather as calendar context without enqueuing an event, even when the cached forecast is unavailable', async () => {
@@ -83,7 +241,9 @@ it('observes weather as calendar context without enqueuing an event, even when t
   });
   await poller.poll();
   expect(weather).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ calendarFacts: [] }));
-  expect(sink.enqueue).not.toHaveBeenCalled();
+  expect(sink.enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    source: 'calendar', kind: 'observation.baseline', baseline: true,
+  }));
   settings.sources.calendar = false;
   await poller.poll();
   expect(weather).toHaveBeenCalledTimes(1);
@@ -109,25 +269,22 @@ describe('cost spike detection', () => {
   });
 });
 
-describe('timer producer', () => {
-  it('queues one review per slot and a spend event when spend spikes', async () => {
+describe('cost spike producer', () => {
+  it('queues only a spend event when spend spikes', async () => {
     const sink = { enqueue: vi.fn<(event: ProactiveEventInput) => Promise<void>>(async () => undefined) };
     const usageStore = { totalCostDkk: vi.fn().mockResolvedValueOnce(50).mockResolvedValueOnce(14) };
-    const timer = createTimerProducer({ sink, usageStore, now: () => NOW });
-    await timer.fire(new Date('2026-11-15T06:00:00.000Z'));
-    const kinds = sink.enqueue.mock.calls.map(([event]) => `${event.source}:${event.kind}`);
-    expect(kinds).toEqual(['timer:review', 'cost:spike.daily']);
-    expect(sink.enqueue.mock.calls[0]![0].dedupeKey).toBe('timer:review:2026-11-15T06:00:00.000Z');
+    await createCostSpikeProducer({ sink, usageStore, now: () => NOW }).fire();
+    expect(sink.enqueue.mock.calls.map(([event]) => `${event.source}:${event.kind}`)).toEqual(['cost:spike.daily']);
   });
 
   it('uses disjoint Copenhagen ledger windows even when the week includes a clock change', async () => {
     const now = new Date('2026-10-26T06:00:00Z');
     const sink = { enqueue: vi.fn<(event: ProactiveEventInput) => Promise<void>>().mockResolvedValue(undefined) };
     const totalCostDkk = vi.fn().mockResolvedValueOnce(8).mockResolvedValueOnce(175);
-    await createTimerProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire(now);
+    await createCostSpikeProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire();
     const midnight = new Date('2026-10-25T23:00:00Z');
     expect(totalCostDkk.mock.calls).toEqual([[midnight, now], [new Date('2026-10-18T22:00:00Z'), midnight]]);
-    expect(sink.enqueue.mock.calls.map(([event]) => event.kind)).toEqual(['review']);
+    expect(sink.enqueue).not.toHaveBeenCalled();
   });
 
   it('keeps the first cost crossing after settlement and permits a new one the next day', async () => {
@@ -136,7 +293,7 @@ describe('timer producer', () => {
     let cost = 50;
     const totalCostDkk = async (_from: Date, to: Date) => to === now ? cost : 14;
     const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-    const fire = () => createTimerProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire(now);
+    const fire = () => createCostSpikeProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire();
     await fire();
     const initial = await queue.claim(now, 10, 1000);
     expect(initial.filter(event => event.kind === 'spike.daily')).toHaveLength(1);
@@ -144,7 +301,7 @@ describe('timer producer', () => {
     now = new Date(NOW.getTime() + 6 * 3_600_000);
     cost = 60;
     await Promise.all([fire(), fire()]);
-    expect((await queue.claim(now, 10, 1000)).map(event => event.kind)).toEqual(['review']);
+    expect(await queue.claim(now, 10, 1000)).toEqual([]);
     now = new Date('2026-11-15T23:30:00Z');
     await fire();
     expect((await queue.claim(now, 10, 1000)).filter(event => event.kind === 'spike.daily')).toHaveLength(1);
@@ -181,6 +338,23 @@ describe('mail and calendar change poller', () => {
     expect(await queue.hasWork(NOW)).toBe(true);
   });
 
+  it('queues the first new calendar event after a restart from an empty calendar', async () => {
+    const queue = createMemoryEventQueueStore();
+    const sink = { enqueue: vi.fn(async (event: ProactiveEventInput) => { await queue.enqueue(event, NOW); }) };
+    let facts: SourceFact[] = [];
+    const start = () => createSourceChangePoller({
+      sources: [source('calendar', () => facts)], sink, queue, now: () => NOW,
+      settings: async () => defaultProactiveSettings(),
+    });
+    await start().poll();
+    expect(await queue.hasWork(NOW)).toBe(false);
+    facts = [fact('Planning', { kind: 'event', label: 'Calendar' })];
+    await start().poll();
+    expect(await queue.claim(NOW, 10, 1000)).toEqual([
+      expect.objectContaining({ source: 'calendar', kind: 'event.new_or_changed', summary: 'Calendar: Planning' }),
+    ]);
+  });
+
   it('treats a moved calendar entry as a new event and does not baseline a known source', async () => {
     const queue = createMemoryEventQueueStore();
     await queue.enqueue({ source: 'calendar', kind: 'event.new_or_changed', dedupeKey: 'old', summary: 's', occurredAt: NOW }, NOW);
@@ -198,6 +372,13 @@ describe('mail and calendar change poller', () => {
     expect(sink.enqueue.mock.calls[1]![0].dedupeKey).not.toBe(sink.enqueue.mock.calls[0]![0].dedupeKey);
     expect(sink.enqueue.mock.calls[1]![0].detail).toMatchObject({ startsAt: '2026-11-17T09:00:00.000Z' });
     expect(factEvent('calendar', fact('x'), NOW).occurredAt).toEqual(NOW);
+  });
+
+  it('tells the scorer when the subject is and that the owner is concerned, never the content or the source name', () => {
+    const planning = fact('Planning', { kind: 'event', startsAt: '2026-11-16T09:00:00.000Z', endsAt: '2026-11-16T10:00:00.000Z' });
+    expect(factEvent('calendar', planning, NOW).signals)
+      .toEqual({ ownerDirect: true, subjectAt: new Date('2026-11-16T09:00:00.000Z') });
+    expect(factEvent('mail', fact('From Anna: Invoice'), NOW).signals).toEqual({ ownerDirect: true });
   });
 
   it('keeps a provider identity stable when list position changes', () => {
@@ -223,6 +404,23 @@ describe('mail and calendar change poller', () => {
     });
     await expect(poller.poll()).resolves.toBeUndefined();
     expect(sink.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed situation observation with only the source and numeric SQL code', async () => {
+    const queue = createMemoryEventQueueStore();
+    const sink = { enqueue: vi.fn() };
+    const logger = { warn: vi.fn() };
+    const failure = Object.assign(new Error('private database detail'), { number: 547 });
+    const poller = createSourceChangePoller({
+      sources: [source('calendar', () => [])], sink, queue, now: () => NOW,
+      settings: async () => defaultProactiveSettings(),
+      observe: async () => { throw failure; }, logger,
+    });
+    await poller.poll();
+    expect(logger.warn).toHaveBeenCalledWith({
+      reason: 'source_observe_failed', source: 'calendar', stage: 'observe', sqlNumber: 547,
+    }, 'proactive.event_producer');
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
   });
 
   it('does not read a source that Proactive policy disabled', async () => {

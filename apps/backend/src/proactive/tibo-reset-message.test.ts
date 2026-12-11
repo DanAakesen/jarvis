@@ -21,20 +21,20 @@ describe('Tibo reset alert', () => {
     'We just reset everyone’s limits.', 'We’ve reset all weekly Codex usage for everyone.',
     'No global reset tomorrow at 4pm PT.', 'Codex usage limits have been reset. Our livestream is tomorrow at 4pm PT.',
     'Codex limits have reset and the livestream is tomorrow at 4pm PT.'])(
-    'preserves the source wording without inventing a scheduled time: %s', text => {
+    'reports an unscheduled update without copying the post: %s', text => {
       expect(format(text)).toMatch(/^Codex reset update\n/);
-      expect(format(text)).toContain(text);
+      expect(format(text)).not.toContain(text);
     },
   );
 
   it('keeps long post alerts small and retains the original link', () => {
     const result = format('Global reset. ' + 'More details. '.repeat(500))!;
     expect(result.length).toBeLessThan(1500);
-    expect(result).toMatch(/…\nTibo on X/);
+    expect(result).not.toContain('More details.');
     expect(result).toMatch(/\/status\/123$/);
   });
 
-  it('falls back to the source link when the post cannot be quoted into chat', () => {
+  it('keeps the derived time and source link when sensitive words occur in the post', () => {
     const result = format('Global reset tomorrow around 4pm PST. Did anyone change their API key?')!;
     expect(result).toContain('around 2 Dec, 01:00 Copenhagen time');
     expect(result).not.toContain('API key');

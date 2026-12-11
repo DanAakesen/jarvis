@@ -9,12 +9,12 @@ import { NoteCloud } from "./NoteCloud";
 type Node={id:string;title:string;path:string;folder:string;directory:string;degree:number;openTaskCount?:number};
 export type Graph={nodes:Node[];edges:{source:string;target:string;type:string}[];updatedAt:string;taskCountsPartial?:boolean};
 const empty:string[]=[];
-const valid=(g:Graph)=>Array.isArray(g?.nodes)&&Array.isArray(g?.edges)&&g.nodes.every(n=>n.id&&typeof n.title==="string"&&n.path&&typeof n.directory==="string");
-function preview():Graph {
+export const validGraph=(g:Graph)=>Array.isArray(g?.nodes)&&Array.isArray(g?.edges)&&g.nodes.every(n=>n.id&&typeof n.title==="string"&&n.path&&typeof n.directory==="string");
+export function previewGraph():Graph {
   return {updatedAt:new Date().toISOString(),nodes:[["release","Release review","Work/Projects"],["move","Moving checklist","Personal/Home"],["desk","Desk setup",""]].map(([id,title,folder],i)=>({id,path:id,title,directory:folder,folder:folder.split("/")[0],degree:i===1?2:1,openTaskCount:i===0?1:0})),edges:[{source:"move",target:"desk",type:"link"},{source:"move",target:"release",type:"similar"}]};
 }
 export function DesktopGraph({account,onNote,initial="",highlight=empty,search,onFolder,searchField}:{searchField?:React.ReactNode;search?:string;onFolder?:(folder:string)=>void;account:string|null;onNote:(path:string,directory:string)=>void;initial?:string;highlight?:string[]}) {
-  const read=useWorkspaceRead(account,"graph",{},preview,valid);
+  const read=useWorkspaceRead(account,"graph",{},previewGraph,validGraph);
   const [query,setQuery]=useState(initial),[folder,setFolder]=useState(""),[selected,setSelected]=useState(""),[limit,setLimit]=useState(60);
   useLayoutEffect(()=>{setSelected("");setLimit(60);},[search]);
   const [browse,setBrowse]=useState(false);

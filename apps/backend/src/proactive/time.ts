@@ -178,3 +178,9 @@ export function monthKey(date: Date): string {
   const { year, month } = parts(date);
   return `${year}-${month}`;
 }
+
+/** Copenhagen days left in the month of `at`, today included: the share of what is left that today may spend. */
+export function daysLeftInMonth(at: Date): number {
+  const [year, month, day] = dateParts(localDate(at));
+  return new Date(Date.UTC(year, month, 0)).getUTCDate() - day + 1;
+}

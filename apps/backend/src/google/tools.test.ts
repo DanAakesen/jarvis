@@ -5,11 +5,12 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { receiptOutcome } from '../pi/action-outcome.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { createGoogleModule } from './tools.js';
+import { createGoogleModule, travelLegIds } from './tools.js';
 
 type Json = Record<string, unknown>;
-interface Call { readonly method: string; readonly path: string }
+interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly sendUpdates?: string | null; readonly body?: unknown }
 
 const now = () => new Date('2026-11-23T07:15:00Z');
 const danMessage = { id: '101', sessionId: '7', role: 'dan', text: 'Please do it.', model: null, at: new Date('2026-11-23T07:00:00Z') };
@@ -26,15 +27,26 @@ function scriptedGoogle(options: {
   events?: Json[];
   calendarPage?: (query: URLSearchParams) => Json;
   fail?: (call: Call, nth: number) => GoogleApiError | undefined;
+  normalizeCalendarWrite?: (event: Json) => Json;
 } = {}) {
   const events = options.events ?? [];
   const calls: Call[] = [];
   const client: GoogleApiClient = {
-    async request(_api, path, { method = 'GET' }) {
-      const call = { method, path: path.split('?')[0]! };
+    async request(_api, path, { method = 'GET', ifMatch, body }) {
+      const call = { method, path: path.split('?')[0]!, sendUpdates: new URLSearchParams(path.split('?')[1] ?? '').get('sendUpdates'), ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) };
       calls.push(call);
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
+      if (method === 'POST' && call.path === '/calendars/primary/events' && call.body && typeof call.body === 'object') {
+        const inserted = { ...(options.normalizeCalendarWrite?.(call.body as Json) ?? call.body as Json), etag: '"written-v1"' } as Json;
+        if (typeof inserted.id === 'string') events.push(inserted);
+        return inserted;
+      }
+      if (method === 'PATCH' && call.body && typeof call.body === 'object') {
+        const index = events.findIndex((item) => call.path.endsWith(`/${String(item.id)}`));
+        if (index >= 0) events[index] = { ...events[index], ...(call.body as Json), etag: '"written-v2"' };
+        return { id: 'written' };
+      }
       if (method !== 'GET') return { id: 'written' };
       if (call.path === '/calendars/primary/events') return options.calendarPage?.(new URLSearchParams(path.split('?')[1])) ?? { items: events };
       if (call.path === '/users/me/labels') return { labels: [{ id: 'Label_1', name: 'Travel' }] };
@@ -43,27 +55,28 @@ function scriptedGoogle(options: {
       return found;
     },
   };
-  return { client, calls };
+  return { client, calls, events };
 }
 
 /** One tool call as the dispatcher reports it: the result, a refusal or a failure. */
 function tools(options: Parameters<typeof scriptedGoogle>[0] = {}) {
-  const { client, calls } = scriptedGoogle(options);
+  const { client, calls, events } = scriptedGoogle(options);
   const module = createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now });
-  const request = (message: typeof danMessage | null) => ({
-    headers: {}, principal: { objectId: 'owner' }, agentPrincipal: null, log: { error() {} },
+  const request = (message: typeof danMessage | null, wakeRunId?: string) => ({
+    headers: wakeRunId ? { 'x-jarvis-brain': wakeRunId } : {}, principal: { objectId: 'owner' },
+    agentPrincipal: wakeRunId ? { objectId: 'pi' } : null, ...(wakeRunId ? { jarvisPi: 'wake' } : {}), log: { error() {} },
     ...(message ? { jarvisConversationMessage: message } : {}),
   }) as unknown as FastifyRequest;
-  const call = async (name: string, input: Json, message: typeof danMessage | null = danMessage) => {
+  const call = async (name: string, input: Json, message: typeof danMessage | null = danMessage, wakeRunId?: string) => {
     try {
-      return { outcome: 'ok', result: await module.tools.find((tool) => tool.name === name)!.execute(input, request(message), AbortSignal.timeout(5_000)) };
+      return { outcome: 'ok', result: await module.tools.find((tool) => tool.name === name)!.execute(input, request(message, wakeRunId), AbortSignal.timeout(5_000)) };
     } catch (error) {
       if (error instanceof ToolRefusal) return { outcome: 'refused', result: { refused: error.message } };
       if (error instanceof ToolFailure) return { outcome: 'error', result: { error: error.message } };
       throw error;
     }
   };
-  return { call, calls };
+  return { call, calls, events };
 }
 
 const writes = (calls: readonly Call[]) => calls.filter((call) => call.method !== 'GET');
@@ -132,6 +145,114 @@ describe('repeating a write', () => {
     ],
   };
 
+  it('lets a wake apply a freshly read event correction once, with its current ETag and no guest changes', async () => {
+    const meeting = event('confirmed-meeting', 'Planning', '10:00', '11:00', {
+      etag: '"v4"', location: 'Room 2', description: 'Bring the printed agenda',
+      attendees: [{ email: 'colleague@example.com', responseStatus: 'accepted' }],
+    });
+    const { call, calls, events } = tools({ events: [meeting] });
+    const args = { eventId: 'confirmed-meeting', title: 'Planning in Room 4B', location: 'Room 4B' };
+    expect(await call('calendar_update_event', args, null, '00000000-0000-4000-8000-000000000701'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(await call('calendar_update_event', args, null, '00000000-0000-4000-8000-000000000701'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.filter(item => item.method === 'GET').map(item => item.path))
+      .toEqual(Array(3).fill('/calendars/primary/events/confirmed-meeting'));
+    expect(calls.filter(item => item.method === 'PATCH')).toHaveLength(1);
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      ifMatch: '"v4"', sendUpdates: 'none', body: { summary: 'Planning in Room 4B', location: 'Room 4B' },
+    });
+    expect(calls.find(item => item.method === 'PATCH')?.body).not.toHaveProperty('attendees');
+    expect(calls.find(item => item.method === 'PATCH')?.body).not.toHaveProperty('description');
+    expect(events[0]).toMatchObject({
+      summary: 'Planning in Room 4B', location: 'Room 4B', description: 'Bring the printed agenda',
+      attendees: [{ email: 'colleague@example.com', responseStatus: 'accepted' }],
+    });
+  });
+
+  it('does not mistake an exclusive all-day end date for a one-day-longer PI update', async () => {
+    const allDay = {
+      id: 'all-day', summary: 'Conference', start: { date: '2026-12-07' }, end: { date: '2026-12-08' }, etag: '"all-day-v1"',
+    };
+    const { call, calls } = tools({ events: [allDay] });
+    expect(await call('calendar_update_event', {
+      eventId: 'all-day', startDateTime: '2026-12-07T00:00:00+01:00', endDateTime: '2026-12-09T00:00:00+01:00',
+    }, null, '00000000-0000-4000-8000-000000000703')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/all-day', sendUpdates: 'none', ifMatch: '"all-day-v1"',
+      body: {
+        start: { dateTime: '2026-12-06T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+        end: { dateTime: '2026-12-08T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+      },
+    });
+  });
+
+  it('converts an all-day event when a wake explicitly requests timed midnight boundaries', async () => {
+    const allDay = {
+      id: 'all-day-midnight', summary: 'Conference', start: { date: '2026-12-07' }, end: { date: '2026-12-08' }, etag: '"all-day-v1"',
+    };
+    const { call, calls } = tools({ events: [allDay] });
+    expect(await call('calendar_update_event', {
+      eventId: 'all-day-midnight', startDateTime: '2026-12-07T00:00:00+01:00', endDateTime: '2026-12-08T00:00:00+01:00',
+    }, null, '00000000-0000-4000-8000-000000000704')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/all-day-midnight', sendUpdates: 'none', ifMatch: '"all-day-v1"',
+      body: {
+        start: { dateTime: '2026-12-06T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+        end: { dateTime: '2026-12-07T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+      },
+    });
+  });
+
+  it('lets a wake create a guest-free event once, without Google updates, and refuses guests or a same-titled event at that time', async () => {
+    const wake = '00000000-0000-4000-8000-000000000702';
+    const stay = { subject: 'Invented stay', startDate: '2026-11-26', endDate: '2026-11-28', location: 'Invented place' };
+    const { call, calls } = tools({ normalizeCalendarWrite: (body) => ({ id: 'created-stay', ...body }) });
+    const guest = (input: Json) => ({ ...input, attendees: ['guest@example.com'] });
+    expect(await call('calendar_create_event', guest(stay), null, wake))
+      .toEqual({ outcome: 'refused', result: { refused: 'Background calendar changes cannot change guests or send invitations.' } });
+    expect(writes(calls)).toHaveLength(0);
+
+    expect(await call('calendar_create_event', stay, null, wake))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed', eventId: 'created-stay' } });
+    expect(writes(calls)).toEqual([expect.objectContaining({ method: 'POST', sendUpdates: 'none', body: { summary: 'Invented stay', start: { date: '2026-11-26' }, end: { date: '2026-11-28' }, location: 'Invented place' } })]);
+    // A later wake finds the entry, whatever form it was saved in, and adds nothing.
+    expect(await call('calendar_create_event', { ...stay, subject: ' invented STAY ', location: 'Elsewhere' }, null, '00000000-0000-4000-8000-000000000705'))
+      .toEqual({ outcome: 'refused', result: { refused: 'An event with this title is already on the calendar at that time. Nothing was created.' } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('keys a wake entry to its mail thread, so a reworded or later entry from the same thread is never added, even after a deletion', async () => {
+    const { call, calls, events } = tools({ normalizeCalendarWrite: (body) => ({ id: 'thread-stay', ...body }) });
+    const stay = { subject: 'Invented stay', startDate: '2026-12-20', endDate: '2026-12-22', mailThreadId: 'thread1a' };
+    expect(await call('calendar_create_event', stay, null, '00000000-0000-4000-8000-000000000707')).toMatchObject({ outcome: 'ok' });
+    expect(writes(calls)[0]?.body).toMatchObject({ extendedProperties: { private: { jarvisMailThread: 'thread1a' } } });
+    // Google returns a deleted event for the thread key, but without its properties.
+    events[0]!.status = 'cancelled';
+    delete events[0]!.extendedProperties;
+    expect(await call('calendar_create_event', { ...stay, subject: 'Reworded stay', startDate: '2026-12-21' }, null, '00000000-0000-4000-8000-000000000708'))
+      .toEqual({ outcome: 'refused', result: { refused: 'Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.' } });
+    expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('never sends mail, deletes, moves or batch-creates for Dan in a wake, and leaves the owner path as it was', async () => {
+    const { call, calls } = tools({ events: [event('planning', 'Planning', '10:00', '11:00', { etag: '"v1"' })] });
+    const wake = '00000000-0000-4000-8000-000000000709';
+    const refusals = await Promise.all([
+      call('mail_send', { to: ['someone@example.com'], subject: 'Invented', body: 'Invented.' }, null, wake),
+      call('calendar_delete_event', { eventId: 'planning' }, null, wake),
+      call('calendar_move_event', { eventId: 'planning', startDateTime: '2026-11-23T12:00:00+01:00', endDateTime: '2026-11-23T13:00:00+01:00' }, null, wake),
+      call('mail_delete_draft', { draftId: 'draft-1' }, null, wake),
+      call('calendar_create_events', { events: [
+        { subject: 'One', startDate: '2026-12-01', endDate: '2026-12-02' }, { subject: 'Two', startDate: '2026-12-03', endDate: '2026-12-04' },
+      ] }, null, wake),
+    ]);
+    expect(refusals.map(({ outcome }) => outcome)).toEqual(Array(5).fill('refused'));
+    expect(calls).toEqual([]);
+    expect(await call('mail_send', { to: ['someone@example.com'], subject: 'Invented', body: 'Invented.' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+  });
+
   it('tries again when Google refused the first attempt before changing anything', async () => {
     const { call, calls } = tools({ fail: (item, nth) => (item.method === 'POST' && nth === 1 ? throttled() : undefined) });
     expect(await call('calendar_create_event', create))
@@ -199,6 +320,310 @@ describe('repeating a write', () => {
       outcome: 'refused',
       result: { refused: 'Too many calendar and mail changes were requested in the last 10 minutes (the limit is 50). Wait a few minutes and try again.' },
     });
+  });
+});
+
+const declared = (name: string) => createGoogleModule(scriptedGoogle().client, { timeZone: 'Europe/Copenhagen', now }).tools.find((tool) => tool.name === name)!.receipt!;
+
+describe('the receipts the Google tools declare', () => {
+  const meeting = () => event('weekly-sync', 'Planning', '10:00', '11:00', { etag: '"v4"' });
+  const mail = (labelIds: string[]): Json => ({
+    id: 'mail-1', labelIds,
+    payload: { headers: [{ name: 'Subject', value: 'Quarterly numbers' }, { name: 'From', value: 'Maria Jensen <maria.jensen@example.com>' }] },
+  });
+  const outcomeOf = async (name: string, input: Json, setup: Parameters<typeof tools>[0] = {}) => {
+    const { call, calls } = tools(setup);
+    const done = await call(name, input);
+    expect(done.outcome).toBe('ok');
+    return { outcome: receiptOutcome(declared(name), input, done.result), calls };
+  };
+
+  it('says in plain words what was done and to what, and never shows an internal tool name', async () => {
+    const dentist = { subject: 'Dentist', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:45:00+01:00' };
+    const cases: [string, Json, Parameters<typeof tools>[0], string][] = [
+      ['calendar_create_event', dentist, {}, 'I added the event "Dentist" to your calendar, 26 Nov 14:00–14:45.'],
+      ['calendar_update_event', { eventId: 'weekly-sync', startDateTime: '2026-11-23T11:00:00+01:00', endDateTime: '2026-11-23T12:00:00+01:00', location: 'Room 4B' },
+        { events: [meeting()] }, 'I changed the event "Planning" on your calendar: time from 23 Nov 10:00–11:00 to 23 Nov 11:00–12:00; place from none to "Room 4B".'],
+      ['calendar_delete_event', { eventId: 'weekly-sync' }, { events: [meeting()] }, 'I deleted the event "Planning" from your calendar.'],
+      ['mail_archive', { messageId: 'mail-1' }, { events: [mail(['INBOX', 'UNREAD'])] }, 'I archived the email "Quarterly numbers" from Maria Jensen <maria.jensen@example.com>.'],
+    ];
+    for (const [name, input, setup, confirmation] of cases) {
+      const { outcome } = await outcomeOf(name, input, setup);
+      expect(outcome, name).toEqual({ kind: 'changed', confirmation });
+      expect(confirmation).not.toMatch(/calendar_|mail_|_event|succeeded/u);
+    }
+  });
+
+  it('claims nothing for a mail that was already archived, and writes nothing', async () => {
+    const { outcome, calls } = await outcomeOf('mail_archive', { messageId: 'mail-1' }, { events: [mail(['Label_1'])] });
+    expect(outcome).toEqual({ kind: 'unchanged' });
+    expect(writes(calls)).toHaveLength(0);
+  });
+});
+
+describe('travel calendar buffers', () => {
+  it('verifies a saved event when Google returns the same instant with a different RFC3339 offset', async () => {
+    const normalizeOffset = (value: unknown) => {
+      const time = value as Json;
+      const instant = Date.parse(String(time.dateTime));
+      return { ...time, dateTime: `${new Date(instant + 60 * 60_000).toISOString().replace('.000Z', '')}+01:00` };
+    };
+    const { call, events } = tools({ normalizeCalendarWrite: saved => ({
+      ...saved,
+      start: normalizeOffset(saved.start) as Json,
+      end: normalizeOffset(saved.end) as Json,
+    }) });
+    const args = {
+      legKey: 'same-instant-offset-readback', summary: 'Travel from the office',
+      startDateTime: '2026-11-23T10:42:00.000Z', endDateTime: '2026-11-23T11:00:00.000Z',
+    };
+    expect(await call('calendar_add_travel_buffer', args)).toMatchObject({
+      outcome: 'ok', result: { status: 'completed', start: args.startDateTime, end: args.endDateTime },
+    });
+    expect(events[0]?.start).toMatchObject({ dateTime: '2026-11-23T11:42:00+01:00', timeZone: 'Europe/Copenhagen' });
+  });
+
+  it('uses the PI-selected interval and one stable event for the same A-to-B pair from either side', async () => {
+    const first = event('appointment-a', 'Client review', '10:00', '11:00', { etag: '"a-v1"', location: 'Office A' });
+    const second = event('appointment-b', 'Dentist', '12:00', '13:00', { etag: '"b-v1"', location: 'Clinic B' });
+    const { call, calls } = tools({ events: [first, second] });
+    const selected = {
+      summary: 'A to B transfer', description: 'PI-selected route from the email confirmation.', from: 'Office A', to: 'Clinic B',
+      startDateTime: '2026-11-23T10:42:00.000Z', endDateTime: '2026-11-23T11:00:00.000Z',
+    };
+    const fromB = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000811');
+    const fromA = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000812');
+    expect(fromB).toMatchObject({ outcome: 'ok', result: { status: 'completed', start: selected.startDateTime, end: selected.endDateTime } });
+    expect(fromA).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const creates = calls.filter(item => item.method === 'POST');
+    expect(creates).toHaveLength(1);
+    expect(creates[0]?.body).toMatchObject({
+      summary: selected.summary, description: `From Office A to Clinic B.
+${selected.description}`,
+      start: { dateTime: selected.startDateTime }, end: { dateTime: selected.endDateTime },
+    });
+    expect(calls.find(item => item.method === 'POST')?.sendUpdates).toBe('none');
+  });
+
+  it('applies a different PI-selected interval from a stable leg key and validates its readback', async () => {
+    const { call, calls, events } = tools();
+    const args = {
+      legKey: 'trip-commute-leg-42', summary: 'Travel from the office', description: '47-minute route confirmed in mail.',
+      location: 'Office to clinic', startDateTime: '2026-11-23T11:00:00.000Z', endDateTime: '2026-11-23T11:47:00.000Z',
+    };
+    expect(await call('calendar_add_travel_buffer', args)).toMatchObject({
+      outcome: 'ok', result: { status: 'completed', start: args.startDateTime, end: args.endDateTime, eventId: expect.any(String) },
+    });
+    const saved = events[0]!;
+    expect(saved).toMatchObject({ summary: args.summary, description: args.description, location: args.location,
+      start: { dateTime: args.startDateTime }, end: { dateTime: args.endDateTime } });
+    expect(calls.filter(item => item.method === 'GET' && item.path.endsWith(`/${String(saved.id)}`)).length)
+      .toBeGreaterThanOrEqual(1);
+  });
+
+  it('returns exact overlapping event evidence without writing', async () => {
+    const selected = event('appointment', 'Site visit', '10:00', '11:00', { location: 'Customer office' });
+    const conflict = event('busy', 'Board review', '10:30', '11:30', { etag: '"busy-v1"' });
+    const { call, calls } = tools({ events: [selected, conflict] });
+    expect(await call('calendar_add_travel_buffer', {
+      fromEventId: 'appointment', summary: 'Travel after visit',
+      startDateTime: '2026-11-23T10:15:00Z', endDateTime: '2026-11-23T10:45:00Z',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'conflict', conflicts: [
+      { eventId: 'busy', summary: 'Board review', start: '2026-11-23T09:30:00.000Z', end: '2026-11-23T10:30:00.000Z' },
+    ] } });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('writes the leg to an all-day stay, ignoring the stay as in its way, under the id the wake calendar marks; a block Dan removed stays removed', async () => {
+    const stay = { id: 'stay', summary: 'Invented stay', start: { date: '2026-11-23' }, end: { date: '2026-11-25' }, etag: '"stay-v1"' };
+    const { call, events } = tools({ events: [stay] });
+    // PI may copy the row's ref; the prefix is not part of the id.
+    const leg = {
+      toEventId: 'calendar-event:stay', summary: 'Travel to Invented stay (estimate)', from: 'Invented Home Town', to: 'Invented Stay Town',
+      startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z',
+    };
+    expect(await call('calendar_add_travel_buffer', leg, null, '00000000-0000-4000-8000-000000000706'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed', eventId: travelLegIds('stay').there } });
+    events.find(({ id }) => id === travelLegIds('stay').there)!.status = 'cancelled';
+    expect(await call('calendar_add_travel_buffer', leg, null, '00000000-0000-4000-8000-000000000708')).toMatchObject({ outcome: 'ok',
+      result: { status: 'conflict', detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' } });
+  });
+
+  it('in a wake writes no block without two known ends, and tells what it changed in a block it patches', async () => {
+    const { call, calls } = tools();
+    const leg = { legKey: 'invented-leg', summary: 'Travel to the invented stay (estimate)', startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' };
+    const wake = '00000000-0000-4000-8000-000000000707';
+    for (const ends of [{}, { from: 'Invented Town' }, { from: 'origin unknown', to: 'Invented Town' }, { from: 'Home', to: 'Invented Town' }]) {
+      expect(await call('calendar_add_travel_buffer', { ...leg, ...ends }, null, wake), JSON.stringify(ends)).toMatchObject({ outcome: 'refused' });
+    }
+    expect(writes(calls)).toEqual([]);
+    const ends = { from: 'Invented Home Town', to: 'Invented Stay Town' };
+    const added = await call('calendar_add_travel_buffer', { ...leg, ...ends }, null, wake);
+    // The title does not name the ends, so they are added once; the time comes from the request in the calendar's own zone.
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), { ...leg, ...ends }, added.result)).toEqual({ kind: 'changed',
+      confirmation: 'I added the travel block "Travel to the invented stay (estimate)" to your calendar, Invented Home Town to Invented Stay Town, 23 Nov 13:00–15:00.' });
+    // A title that already carries the route says it once.
+    const routed = { ...leg, ...ends, summary: 'Drive Invented Home Town to Invented Stay Town' };
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), routed, added.result)).toEqual({ kind: 'changed',
+      confirmation: 'I added the travel block "Drive Invented Home Town to Invented Stay Town" to your calendar, 23 Nov 13:00–15:00.' });
+    const later = { ...leg, ...ends, startDateTime: '2026-11-23T11:30:00Z' };
+    const patched = await call('calendar_add_travel_buffer', later, null, wake);
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), later, patched.result)).toEqual({ kind: 'changed',
+      confirmation: 'I changed the travel block "Travel to the invented stay (estimate)" on your calendar: time from 23 Nov 13:00–15:00 to 23 Nov 12:30–15:00.' });
+  });
+});
+describe('recurring calendar events', () => {
+  const master = event('weekly-master', 'Language class', '10:00', '11:00', {
+    etag: '"master-v7"', recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],
+    start: { dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+  });
+  const occurrence = event('weekly-instance', 'Language class', '10:00', '11:00', {
+    etag: '"instance-v3"', recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' },
+  });
+
+  it('creates a date-only all-day series with the exclusive end date and RRULE', async () => {
+    const { call, calls } = tools();
+    expect(await call('calendar_create_event', {
+      subject: 'Medication', startDate: '2026-11-23', endDate: '2026-11-24', recurrence: ['RRULE:FREQ=DAILY;COUNT=7'],
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'POST')?.body).toMatchObject({
+      start: { date: '2026-11-23' }, end: { date: '2026-11-24' }, recurrence: ['RRULE:FREQ=DAILY;COUNT=7'],
+    });
+  });
+
+  it('adds recurrence to an all-day one-off without converting its date boundaries to timed values', async () => {
+    const allDay = {
+      id: 'all-day-one-off', summary: 'Holiday', etag: '"all-day-v1"',
+      start: { date: '2026-12-24' }, end: { date: '2026-12-25' },
+    };
+    const { call, calls } = tools({ events: [allDay] });
+    expect(await call('calendar_update_event', {
+      eventId: 'all-day-one-off', recurrence: ['RRULE:FREQ=YEARLY'],
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')?.body).toEqual({ recurrence: ['RRULE:FREQ=YEARLY'] });
+  });
+
+  it('refuses invalid all-day ranges without attempting a provider write', async () => {
+    const { call, calls } = tools();
+    expect(await call('calendar_create_event', {
+      subject: 'Medication', startDate: '2026-11-24', endDate: '2026-11-24', recurrence: ['RRULE:FREQ=DAILY'],
+    })).toMatchObject({ outcome: 'refused', result: { refused: 'The all-day endDate must be after startDate (exclusive).' } });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('resolves a requested series edit to the master and sends its ETag', async () => {
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call('calendar_update_event', {
+      eventId: 'weekly-instance', scope: 'series', title: 'French class',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.filter(item => item.method === 'GET').map(item => item.path)).toEqual([
+      '/calendars/primary/events/weekly-instance', '/calendars/primary/events/weekly-master',
+    ]);
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"', body: { summary: 'French class' },
+    });
+  });
+
+  it('clears a master recurrence with an empty array while preserving other fields', async () => {
+    const { call, calls } = tools({ events: [master] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', scope: 'series', recurrence: [] }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      ifMatch: '"master-v7"', body: { recurrence: [] },
+    });
+  });
+
+  it('accepts parameterized date/time exceptions and EXRULE without rewriting their syntax', async () => {
+    const rules = [
+      'RRULE:FREQ=WEEKLY;BYDAY=MO',
+      'EXDATE;VALUE=DATE:20261225',
+      'RDATE;TZID=Europe/Copenhagen:20261227T100000',
+      'EXRULE:FREQ=DAILY;COUNT=1',
+    ];
+    const { call, calls } = tools({ events: [master] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', scope: 'series', recurrence: rules }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')?.body).toMatchObject({ recurrence: rules });
+  });
+
+  it('moves a legacy UTC one-off onto the owner calendar zone when it first becomes a series', async () => {
+    const legacy = event('legacy-one-off', 'Dentist', '09:00', '10:00', {
+      etag: '"legacy-v1"',
+      start: { dateTime: '2026-11-23T09:00:00Z', timeZone: 'UTC' },
+      end: { dateTime: '2026-11-23T10:00:00Z', timeZone: 'UTC' },
+    });
+    const { call, calls } = tools({ events: [legacy] });
+    expect(await call('calendar_update_event', {
+      eventId: 'legacy-one-off', recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')?.body).toMatchObject({
+      start: { dateTime: '2026-11-23T09:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-23T10:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+    });
+  });
+
+  it('uses the exact occurrence ID and ETag for a one-off edit and resolves series delete to the master', async () => {
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-instance', title: 'Move one lesson' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(await call('calendar_delete_event', { eventId: 'weekly-instance', scope: 'series' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.filter(item => item.method === 'PATCH').at(-1)).toMatchObject({
+      path: '/calendars/primary/events/weekly-instance', ifMatch: '"instance-v3"',
+    });
+    expect(calls.filter(item => item.method === 'DELETE').at(-1)).toMatchObject({
+      path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"',
+    });
+  });
+
+  it.each([
+    ['update', 'calendar_update_event', { eventId: 'weekly-master', title: 'Rename' }],
+    ['move', 'calendar_move_event', { eventId: 'weekly-master', startDateTime: '2026-11-24T11:00:00+01:00', endDateTime: '2026-11-24T12:00:00+01:00' }],
+    ['delete', 'calendar_delete_event', { eventId: 'weekly-master' }],
+    ['explicit instance scope', 'calendar_delete_event', { eventId: 'weekly-master', scope: 'instance' }],
+  ])('refuses a master ID for a one-occurrence %s without series scope', async (_label, tool, input) => {
+    const { call, calls } = tools({ events: [master] });
+    expect(await call(tool, input)).toMatchObject({
+      outcome: 'refused', result: { refused: expect.stringContaining('This ID is the whole recurring series') },
+    });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('accepts explicit series scope when the supplied ID is already the master', async () => {
+    const { call, calls } = tools({ events: [master] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', scope: 'series', title: 'Language lesson' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"',
+    });
+  });
+
+  it.each([
+    ['update', 'calendar_update_event', { eventId: 'weekly-instance', scope: 'series', startDateTime: '2026-11-30T11:00:00+01:00', endDateTime: '2026-11-30T12:00:00+01:00' }],
+    ['move', 'calendar_move_event', { eventId: 'weekly-instance', scope: 'series', startDateTime: '2026-11-30T11:00:00+01:00', endDateTime: '2026-11-30T12:00:00+01:00' }],
+  ])('refuses to anchor a whole-series time change on a later occurrence (%s)', async (_label, tool, input) => {
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call(tool, input)).toMatchObject({
+      outcome: 'refused', result: { refused: expect.stringMatching(/master ID weekly-master.*2026-11-23T09:00:00.000Z.*Europe\/Copenhagen/) },
+    });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('returns recurrence metadata for an exact occurrence detail read', async () => {
+    const config = loadConfig({});
+    const google = scriptedGoogle({ events: [master, occurrence] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      const response = await app.inject({ method: 'GET', url: '/calendar/events/weekly-instance', headers: { authorization: 'Bearer test.owner.fixture' } });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        timeZone: 'Europe/Copenhagen',
+        event: { id: 'weekly-instance', recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' }, etag: '"instance-v3"' },
+      });
+    } finally { await app.close(); }
   });
 });
 
@@ -280,19 +705,32 @@ describe('refusals of invalid arguments through the dispatcher', () => {
 
   it('asks for something to change when calendar_update_event is given only an id', async () => {
     expect(await refusal('calendar_update_event', { eventId: 'lunch' }))
-      .toMatchObject(invalid('Give at least one field to change besides eventId: title, startDateTime with endDateTime, location, attendees or description.'));
+      .toMatchObject(invalid('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.'));
+  });
+  it('does not treat a series scope by itself as a calendar change', async () => {
+    expect(await refusal('calendar_update_event', { eventId: 'lunch', scope: 'series' }))
+      .toMatchObject({ outcome: 'refused', result: {
+        refused: 'Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.',
+      } });
   });
 });
 describe('native calendar edits', () => {
   const config = loadConfig({});
   const owner = { authorization: 'Bearer test.owner.fixture' };
-  const google = scriptedGoogle({ fail: (call) => call.path.endsWith('/stale') ? new GoogleApiError('rejected', 412) : undefined });
+  const id = '12345678123412341234123456781234';
+  const google = scriptedGoogle({
+    events: [
+      { ...event(id, 'Planning', '09:00', '10:00'), etag: '"1"', recurrence: ['RRULE:FREQ=WEEKLY'], start: { dateTime: '2026-11-24T09:00:00Z', timeZone: 'Europe/Copenhagen' } },
+      { ...event('weekly-instance', 'Planning', '09:00', '10:00'), etag: '"2"', recurringEventId: id },
+      { ...event('legacy', 'Planning', '09:00', '10:00'), etag: '"3"', start: { dateTime: '2026-11-24T09:00:00Z', timeZone: 'UTC' } },
+    ],
+    fail: (call) => call.path.endsWith('/stale') ? new GoogleApiError('rejected', 412) : undefined,
+  });
   const app = buildApp(config, pino({ level: 'silent' }), {
     modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
   });
   const payload = { subject: 'Planning', start: '2026-11-24T09:00:00Z', end: '2026-11-24T10:00:00Z', allDay: false };
-  const id = '12345678123412341234123456781234';
   afterAll(() => app.close());
   it('creates only signed-in appointments with a stable provider id and positive duration', async () => {
     const create = { method: 'POST' as const, url: '/calendar/events', payload: { ...payload, id } };
@@ -307,5 +745,152 @@ describe('native calendar edits', () => {
     expect((await app.inject({ ...change, headers })).statusCode).toBe(204);
     expect((await app.inject({ ...change, headers, url: '/calendar/events/stale' })).statusCode).toBe(409);
     expect((await app.inject({ method: 'DELETE', url: change.url, headers })).statusCode).toBe(204);
+  });
+  it('creates optional recurrence fields, preserves provider time zone, and clears recurrence explicitly', async () => {
+    const create = { method: 'POST' as const, url: '/calendar/events', headers: owner, payload: {
+      ...payload, id, location: 'Room 2', description: 'Bring notes', recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE;VALUE=DATE:20261225'],
+    } };
+    expect((await app.inject(create)).statusCode).toBe(201);
+    expect(google.calls.filter(item => item.method === 'POST').at(-1)?.body).toMatchObject({
+      recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE;VALUE=DATE:20261225'], location: 'Room 2', description: 'Bring notes',
+    });
+    const update = await app.inject({
+      method: 'PATCH', url: '/calendar/events/' + id, headers: { ...owner, 'if-match': '"1"' },
+      payload: { ...payload, recurrence: [], location: '' },
+    });
+    expect(update.statusCode).toBe(204);
+    const patchCall = google.calls.filter(item => item.method === 'PATCH').at(-1);
+    expect(patchCall?.body).toMatchObject({
+      start: { timeZone: 'Europe/Copenhagen' }, end: { timeZone: 'Europe/Copenhagen' }, recurrence: [], location: '',
+    });
+    const instanceRuleEdit = await app.inject({
+      method: 'PATCH', url: '/calendar/events/weekly-instance', headers: { ...owner, 'if-match': '"2"' },
+      payload: { ...payload, recurrence: ['RRULE:FREQ=DAILY'] },
+    });
+    expect(instanceRuleEdit.statusCode).toBe(400);
+    const legacySeries = await app.inject({
+      method: 'PATCH', url: '/calendar/events/legacy', headers: { ...owner, 'if-match': '"3"' },
+      payload: { ...payload, recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=TU'] },
+    });
+    expect(legacySeries.statusCode).toBe(204);
+    expect(google.calls.filter(item => item.method === 'PATCH').at(-1)?.body).toMatchObject({
+      start: { dateTime: '2026-11-24T09:00:00Z', timeZone: 'Europe/Copenhagen' },
+    });
+  });
+});
+
+describe('several calendars and splitting a series', () => {
+  const config = loadConfig({});
+  const owner = { authorization: 'Bearer test.owner.fixture' };
+  const master = {
+    id: 'lesson', iCalUID: 'lesson@x', etag: '"m1"', summary: 'Lesson', recurrence: ['RRULE:FREQ=WEEKLY;COUNT=6'],
+    start: { dateTime: '2026-11-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' }, end: { dateTime: '2026-11-09T11:00:00+01:00' },
+  };
+  const occurrence = {
+    id: 'lesson_20261123', etag: '"i1"', summary: 'Lesson', recurringEventId: 'lesson', location: 'Room 2',
+    start: { dateTime: '2026-11-23T10:00:00+01:00' }, end: { dateTime: '2026-11-23T11:00:00+01:00' },
+    originalStartTime: { dateTime: '2026-11-23T10:00:00+01:00' }, extendedProperties: { private: { jarvisNoteId: 'old' } },
+  };
+  const first = {
+    ...occurrence, id: 'lesson_20261109', etag: '"f1"', start: master.start, end: master.end, originalStartTime: master.start,
+  };
+  const deletedLater = { id: 'lesson_20261130', status: 'cancelled', recurringEventId: 'lesson', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' } };
+  let exceptions: Json[] = [deletedLater];
+  const weekly = ['2026-11-09', '2026-11-16', '2026-11-23', '2026-11-30'].map((day) => ({ originalStartTime: { dateTime: `${day}T10:00:00+01:00` } }));
+  const calls: Call[] = [];
+  let calendarList: () => Json = () => ({ items: [] });
+  const client: GoogleApiClient = {
+    async request(_api, path, { method = 'GET', ifMatch, body }) {
+      const [pathname, query = ''] = path.split('?');
+      calls.push({ method, path: pathname!, ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) });
+      if (pathname === '/users/me/calendarList') return calendarList();
+      if (pathname === '/calendars/holidays%23x/events') {
+        return { accessRole: 'reader', items: [{ id: 'h1', summary: 'Holiday', start: { date: '2026-11-24' }, end: { date: '2026-11-25' }, transparency: 'transparent' }] };
+      }
+      if (pathname === '/calendars/primary/events' && method === 'GET' && query.includes('iCalUID')) return { items: exceptions };
+      if (pathname === '/calendars/primary/events' && method === 'GET') return { items: [event('p1', 'Planning', '09:00', '10:00')] };
+      if (pathname === '/calendars/primary/events/lesson/instances') return { items: weekly };
+      if (pathname === '/calendars/primary/events/lesson') return master;
+      if (pathname === '/calendars/primary/events/lesson_20261123') return occurrence;
+      if (pathname === '/calendars/primary/events/lesson_20261109') return first;
+      return { id: 'written' };
+    },
+  };
+  const app = buildApp(config, pino({ level: 'silent' }), {
+    modules: [coreModule, createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now })],
+    auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+  });
+  afterAll(() => app.close());
+  const day = '?from=2026-11-23T00:00:00%2B01:00&to=2026-11-26T00:00:00%2B01:00';
+
+  it('reads only the primary calendar, as before, when no calendar is named', async () => {
+    calls.length = 0;
+    const response = await app.inject({ method: 'GET', url: '/calendar/events' + day, headers: owner });
+    expect(response.json()).toMatchObject({ events: [{ id: 'p1', calendarId: 'primary', readOnly: false }] });
+    expect(calls.map((call) => call.path)).toEqual(['/calendars/primary/events']);
+  });
+
+  it('merges named calendars in time order and marks the read-only ones', async () => {
+    const response = await app.inject({ method: 'GET', url: '/calendar/events' + day + '&q=holi&calendarIds=primary,holidays%23x', headers: owner });
+    expect(response.json()).toMatchObject({ events: [
+      { id: 'p1', calendarId: 'primary', readOnly: false }, { id: 'h1', calendarId: 'holidays#x', readOnly: true, transparency: 'free' },
+    ] });
+    expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=bad/id', headers: owner })).statusCode).toBe(400);
+  });
+
+  it('lists calendars, and says consent is needed instead of failing when Google denies the scope', async () => {
+    calendarList = () => ({ items: [{ id: 'me', summary: 'Me', summaryOverride: 'Mine', backgroundColor: '#112233', accessRole: 'owner', primary: true, selected: true }, { id: 'other', summary: 'Other', accessRole: 'reader' }] });
+    expect((await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner })).json()).toEqual({ status: 'ok', calendars: [
+      { id: 'me', name: 'Mine', colour: '#112233', accessRole: 'owner', primary: true, selected: true },
+      { id: 'other', name: 'Other', accessRole: 'reader', primary: false, selected: false },
+    ] });
+    calendarList = () => { throw new GoogleApiError('forbidden', 403); };
+    const denied = await app.inject({ method: 'GET', url: '/calendar/calendars', headers: owner });
+    expect(denied.statusCode).toBe(200);
+    expect(denied.json()).toEqual({ status: 'needs_consent', calendars: [] });
+  });
+
+  it('splits a series at one occurrence: the old one ends before it and a new one carries the rest', async () => {
+    calls.length = 0;
+    const change = {
+      method: 'PATCH' as const, url: '/calendar/events/lesson_20261123', headers: { ...owner, 'if-match': '"i1"' },
+      payload: { subject: 'Lesson', start: '2026-11-23T11:00:00+01:00', end: '2026-11-23T12:00:00+01:00', allDay: false, scope: 'following', reminders: { minutes: [10] }, transparency: 'free', noteId: 'n-1' },
+    };
+    expect((await app.inject({ ...change, headers: { ...owner, 'if-match': '"old"' } })).statusCode).toBe(409);
+    exceptions = [{ ...deletedLater, status: 'confirmed' }];
+    expect((await app.inject(change)).statusCode).toBe(400);
+    exceptions = [deletedLater];
+    calls.length = 0;
+    const response = await app.inject(change);
+    expect(response.statusCode).toBe(200);
+    const [created] = calls.filter((call) => call.method === 'POST');
+    expect(response.json()).toEqual({ id: (created!.body as Json).id });
+    expect(created!.body).toMatchObject({
+      recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE:20261130T090000Z'], location: 'Room 2', transparency: 'transparent',
+      reminders: { useDefault: false, overrides: [{ method: 'popup', minutes: 10 }] },
+      extendedProperties: { private: { jarvisNoteId: 'n-1' } }, start: { timeZone: 'Europe/Copenhagen' },
+    });
+    expect(calls.find((call) => call.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/lesson', ifMatch: '"m1"', body: { recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20261123T085959Z'] },
+    });
+  });
+  it('replaces a series when its first occurrence is split, and a null note unlinks the copy', async () => {
+    calls.length = 0;
+    const response = await app.inject({
+      method: 'PATCH', url: '/calendar/events/lesson_20261109', headers: { ...owner, 'if-match': '"f1"' },
+      payload: { subject: 'Lesson', start: '2026-11-09T11:00:00+01:00', end: '2026-11-09T12:00:00+01:00', allDay: false, scope: 'following', noteId: null },
+    });
+    expect(response.statusCode).toBe(200);
+    const created = calls.find((call) => call.method === 'POST')!.body as Json;
+    expect(created).toMatchObject({ recurrence: ['RRULE:FREQ=WEEKLY;COUNT=6', 'EXDATE:20261130T090000Z'] });
+    expect(created).not.toHaveProperty('extendedProperties');
+    expect(calls.filter((call) => call.method !== 'GET').map((call) => [call.method, call.path])).toEqual([
+      ['POST', '/calendars/primary/events'], ['DELETE', '/calendars/primary/events/lesson'],
+    ]);
+  });
+
+  it('rejects calendar ids made only of dots', async () => {
+    expect((await app.inject({ method: 'GET', url: '/calendar/events?calendarIds=..', headers: owner })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/calendar/events/lesson?calendarId=..', headers: owner })).statusCode).toBe(400);
   });
 });

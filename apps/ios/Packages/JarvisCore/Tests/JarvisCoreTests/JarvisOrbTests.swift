@@ -2,13 +2,6 @@ import XCTest
 @testable import JarvisCore
 
 final class JarvisOrbTests: XCTestCase {
-    func testAppearanceUsesCyanGlassAndAmberCore() {
-        XCTAssertEqual(JarvisOrbAppearance.cool.r, 0x52 / 255.0)
-        XCTAssertEqual(JarvisOrbAppearance.warm.r, 1)
-        XCTAssertEqual(JarvisOrbAppearance.warm.g, 0xa6 / 255.0)
-        XCTAssertEqual(JarvisOrbAppearance.warm.b, 0x2e / 255.0)
-    }
-
     func testReducedMotionKeepsStateWithoutAudioOrSurge() {
         var motion = JarvisOrbMotion()
         let frame = motion.step(delta: 1, JarvisOrbMotionInput(
@@ -30,142 +23,6 @@ final class JarvisOrbTests: XCTestCase {
         XCTAssertGreaterThan(thinking.think, 0)
     }
 
-    // MARK: Cognitive lattice
-
-    private func frames(_ activity: JarvisOrbActivity, seconds: Double) -> [JarvisOrbFrame] {
-        var animator = JarvisOrbAnimator()
-        var result: [JarvisOrbFrame] = []
-        var time = 0.0
-        while time <= seconds {
-            result.append(animator.advance(to: time, activity: activity, reducedMotion: false))
-            time += 1.0 / 30
-        }
-        return result
-    }
-
-    func testLatticeIsOneConnectedNetwork() {
-        let model = JarvisLatticeModel.shared
-        XCTAssertEqual(model.nodes.count, JarvisLatticeModel.shellCount + JarvisLatticeModel.midCount + JarvisLatticeModel.coreCount)
-        // Airy on purpose: long, clean connections between a hundred or so nodes, not a dense tangle.
-        XCTAssertLessThan(model.nodes.count, 150)
-        XCTAssertGreaterThan(model.edges.count, 150)
-        XCTAssertLessThan(model.edges.count, 400)
-        var degree = [Int](repeating: 0, count: model.nodes.count)
-        var pairs = Set<[Int]>()
-        for edge in model.edges {
-            XCTAssertLessThan(edge.a, edge.b)
-            XCTAssertTrue(pairs.insert([edge.a, edge.b]).inserted, "duplicate connection")
-            degree[edge.a] += 1
-            degree[edge.b] += 1
-        }
-        XCTAssertTrue(degree.allSatisfy { $0 >= 1 }, "a node has no connection")
-        for ignition in model.ignitions {
-            XCTAssertFalse(ignition.hops.contains(JarvisLatticeModel.unreachable), "network is split")
-        }
-        XCTAssertEqual(model.ignitions.count, 8)
-    }
-
-    func testSignalsRunInwardAlongExistingConnections() {
-        let model = JarvisLatticeModel.shared
-        XCTAssertGreaterThanOrEqual(model.routes.count, 18)
-        for route in model.routes {
-            XCTAssertEqual(model.nodes[route.nodes[0]].layer, .shell)
-            XCTAssertEqual(route.edges.count, route.nodes.count - 1)
-            for hop in route.edges.indices {
-                let edge = model.edges[route.edges[hop]]
-                let from = route.nodes[hop], to = route.nodes[hop + 1]
-                XCTAssertEqual(Set([edge.a, edge.b]), Set([from, to]))
-                XCTAssertEqual(route.forward[hop], edge.a == from)
-                XCTAssertLessThan(model.nodes[to].radius, model.nodes[from].radius)
-            }
-        }
-    }
-
-    func testDetailLevelsKeepTheNetworkReadable() {
-        let frame = frames(.calm, seconds: 1).last!
-        let minimal = JarvisLatticeScene.make(frame: frame, detail: .minimal)
-        let reduced = JarvisLatticeScene.make(frame: frame, detail: .reduced)
-        let full = JarvisLatticeScene.make(frame: frame, detail: .full)
-        XCTAssertGreaterThan(minimal.edges.count, 40)
-        XCTAssertLessThan(minimal.edges.count, reduced.edges.count)
-        XCTAssertLessThan(reduced.edges.count, full.edges.count)
-        XCTAssertLessThan(minimal.dots.count, full.dots.count)
-        XCTAssertEqual(JarvisLatticeDetail(points: 18), .minimal)
-        XCTAssertEqual(JarvisLatticeDetail(points: 90), .reduced)
-        XCTAssertEqual(JarvisLatticeDetail(points: 250), .full)
-    }
-
-    func testLatticeStaysInsideTheGlassInEveryState() {
-        let activities: [JarvisOrbActivity] = [.idle, .calm, .listening, .thinking, .speaking, .signingIn]
-        for activity in activities {
-            for frame in frames(activity, seconds: 6) where Int(frame.time * 30) % 15 == 0 {
-                let scene = JarvisLatticeScene.make(frame: frame)
-                for dot in scene.dots + scene.signals {
-                    XCTAssertLessThanOrEqual((dot.x * dot.x + dot.y * dot.y).squareRoot(), 1.0, "\(activity) at \(frame.time)")
-                }
-                for edge in scene.edges {
-                    XCTAssertLessThanOrEqual((edge.ax * edge.ax + edge.ay * edge.ay).squareRoot(), 1.0)
-                    XCTAssertLessThanOrEqual((edge.cx * edge.cx + edge.cy * edge.cy).squareRoot(), 1.0)
-                }
-            }
-        }
-    }
-
-    func testHeartPulsesEveryFastSixteenthOfASecondCycle() {
-        XCTAssertEqual(JarvisLatticeModel.pulsePeriod, 1.6)
-        for time in stride(from: 0.0, to: 1.6, by: 0.1) {
-            XCTAssertEqual(JarvisLatticeScene.pulse(at: time), JarvisLatticeScene.pulse(at: time + 1.6), accuracy: 1e-9)
-            XCTAssertEqual(JarvisLatticeScene.pulse(at: time), JarvisLatticeScene.pulse(at: time + 4.8), accuracy: 1e-9)
-        }
-        let peak = stride(from: 0.0, to: 1.6, by: 0.02).map(JarvisLatticeScene.pulse(at:)).max()!
-        let rest = JarvisLatticeScene.pulse(at: 1.2)
-        XCTAssertGreaterThan(peak, 0.9)
-        XCTAssertLessThan(rest, 0.2)
-    }
-
-    func testMotionIsSmoothAndTheOuterGlassStaysSteady() {
-        let run = frames(.calm, seconds: 10)
-        var previous = JarvisLatticeScene.make(frame: run[0])
-        for frame in run.dropFirst() {
-            let scene = JarvisLatticeScene.make(frame: frame)
-            XCTAssertEqual(scene.dots.count, previous.dots.count)
-            XCTAssertEqual(scene.edges.count, previous.edges.count)
-            for (now, before) in zip(scene.dots, previous.dots) {
-                XCTAssertLessThan(abs(now.x - before.x) + abs(now.y - before.y), 0.012, "a node jumped")
-            }
-            previous = scene
-        }
-        // Listening opens the lattice and thinking draws it in, but shell nodes (the first dots) hardly move.
-        let listening = JarvisLatticeScene.make(frame: frames(.listening, seconds: 4).last!)
-        let thinking = JarvisLatticeScene.make(frame: frames(.thinking, seconds: 4).last!)
-        let shell = JarvisLatticeModel.shared.nodes.indices.filter { JarvisLatticeModel.shared.nodes[$0].layer == .shell }
-        for index in shell.prefix(JarvisLatticeModel.shellCount) {
-            let a = listening.dots[index], b = thinking.dots[index]
-            XCTAssertLessThan(abs(a.x - b.x) + abs(a.y - b.y), 0.08)
-        }
-        let coreIndex = JarvisLatticeModel.shared.coreNodes[0]
-        let open = listening.dots[coreIndex], tight = thinking.dots[coreIndex]
-        XCTAssertGreaterThan((open.x * open.x + open.y * open.y).squareRoot(), (tight.x * tight.x + tight.y * tight.y).squareRoot())
-    }
-
-    func testStateChangeMidSequenceDoesNotJumpTheNetwork() {
-        var animator = JarvisOrbAnimator()
-        var previous: JarvisLatticeScene?
-        var time = 0.0
-        for step in 0..<240 {
-            let activity: JarvisOrbActivity = step < 90 ? .listening : step < 150 ? .thinking : .speaking
-            let frame = animator.advance(to: time, activity: activity, reducedMotion: false)
-            let scene = JarvisLatticeScene.make(frame: frame)
-            if let previous {
-                for (now, before) in zip(scene.dots, previous.dots) {
-                    XCTAssertLessThan(abs(now.x - before.x) + abs(now.y - before.y), 0.06, "step \(step)")
-                }
-            }
-            previous = scene
-            time += 1.0 / 30
-        }
-    }
-
     func testReducedMotionDrawsOneStillPose() {
         var first = JarvisOrbAnimator(), second = JarvisOrbAnimator()
         let a = first.advance(to: 0.5, activity: .thinking, reducedMotion: true)
@@ -176,16 +33,95 @@ final class JarvisOrbTests: XCTestCase {
         XCTAssertEqual(sceneA.heart.x, sceneB.heart.x)
     }
 
-    func testSignalsSpeedUpWhileThinkingWithoutJumping() {
-        var calm = JarvisOrbAnimator(), busy = JarvisOrbAnimator()
-        var calmFlow = 0.0, busyFlow = 0.0
-        var time = 0.0
-        for _ in 0..<150 {
-            calmFlow = calm.advance(to: time, activity: .calm, reducedMotion: false).flow
-            busyFlow = busy.advance(to: time, activity: .thinking, reducedMotion: false).flow
-            time += 1.0 / 30
+    // MARK: Filament orb
+
+    /// Runs `seconds` of 60 fps frames and returns the last one.
+    private func run(_ animator: inout JarvisFilamentOrbAnimator, _ input: JarvisFilamentOrbInput,
+                     seconds: Double) -> JarvisFilamentOrbFrame {
+        var frame = animator.advance(by: 1.0 / 60, input)
+        for _ in 0..<Int(seconds * 60) { frame = animator.advance(by: 1.0 / 60, input) }
+        return frame
+    }
+
+    func testFilamentOrbBlendsBetweenStatesWithoutACut() {
+        var animator = JarvisFilamentOrbAnimator()
+        let listening = run(&animator, .init(state: .listening), seconds: 2)
+        XCTAssertEqual(listening.weights.listen, 1, accuracy: 0.01)
+        let speaking = JarvisFilamentOrbInput(state: .speaking)
+        let next = animator.advance(by: 1.0 / 60, speaking)
+        // One frame later both effects show: the change has started and nothing has cut.
+        XCTAssertGreaterThan(next.weights.speak, 0)
+        XCTAssertGreaterThan(next.weights.listen, 0.9)
+        XCTAssertGreaterThan(next.shape.order, listening.shape.order)
+        XCTAssertLessThan(next.shape.order, JarvisFilamentOrbShape.target(for: .speaking).order)
+        // About a third of a second carries it most of the way; the clock never jumps back.
+        let third = run(&animator, speaking, seconds: 1.0 / 3)
+        let progress = (third.shape.order - listening.shape.order)
+            / (JarvisFilamentOrbShape.target(for: .speaking).order - listening.shape.order)
+        XCTAssertGreaterThan(progress, 0.5)
+        XCTAssertLessThan(progress, 0.8)
+        XCTAssertGreaterThan(third.time, next.time)
+    }
+
+    func testFilamentOrbMotionScaleStretchesDurationsAndReduceMotionWins() {
+        func blendProgress(motionScale: Double) -> Double {
+            var animator = JarvisFilamentOrbAnimator()
+            _ = run(&animator, .init(state: .idle, motionScale: motionScale), seconds: 2)
+            let frame = run(&animator, .init(state: .thinking, motionScale: motionScale), seconds: 0.2)
+            return frame.weights.think
         }
-        XCTAssertGreaterThan(busyFlow, calmFlow * 1.4)
+        XCTAssertLessThan(blendProgress(motionScale: 2), blendProgress(motionScale: 1))
+        XCTAssertGreaterThan(blendProgress(motionScale: 0.5), blendProgress(motionScale: 1))
+        // Loops go the other way: a higher motionScale runs the ambient clock faster.
+        func clockAdvance(motionScale: Double) -> Double {
+            var animator = JarvisFilamentOrbAnimator()
+            let start = animator.advance(by: 0, .init(state: .idle, motionScale: motionScale))
+            return run(&animator, .init(state: .idle, motionScale: motionScale), seconds: 1).time - start.time
+        }
+        XCTAssertGreaterThan(clockAdvance(motionScale: 1.5), clockAdvance(motionScale: 1))
+
+        // Reduce Motion beats any motion setting, and motion 0 is the same still picture: the state at once.
+        var animator = JarvisFilamentOrbAnimator()
+        _ = run(&animator, .init(state: .idle), seconds: 1)
+        let reduced = animator.advance(by: 1.0 / 60, .init(state: .error, motionScale: 2, reduceMotion: true))
+        let stillAgain = animator.advance(by: 5, .init(state: .error, motionScale: 0))
+        XCTAssertTrue(reduced.isStill)
+        XCTAssertEqual(reduced, stillAgain)
+        XCTAssertEqual(reduced.weights, .target(for: .error))
+        XCTAssertEqual(reduced.time, JarvisFilamentOrbAnimator.stillTime)
+    }
+
+    func testFilamentOrbListeningPhaseNeverJumpsWhenTheLevelMoves() {
+        var animator = JarvisFilamentOrbAnimator()
+        var phase = run(&animator, .init(state: .listening, audioLevel: 0), seconds: 1).listenPhase
+        let start = phase
+        for step in 0..<240 {
+            let frame = animator.advance(by: 1.0 / 60, .init(state: .listening, audioLevel: step % 20 < 10 ? 1 : 0))
+            XCTAssertGreaterThan(frame.listenPhase, phase)
+            // Each step adds at most one frame of the fastest speed; total time times the level cannot show up.
+            XCTAssertLessThanOrEqual(frame.listenPhase - phase, (2.2 + 2.5) / 60 + 1e-9)
+            phase = frame.listenPhase
+        }
+        XCTAssertGreaterThan(phase - start, 2.2 * 4)
+        XCTAssertLessThan(phase - start, 4.7 * 4)
+
+        // At a steady level the phase runs at 2.2 + 2.5 × level per second, as before the fix.
+        var steady = JarvisFilamentOrbAnimator()
+        let settled = run(&steady, .init(state: .listening, audioLevel: 0.5), seconds: 3)
+        let next = steady.advance(by: 1.0 / 60, .init(state: .listening, audioLevel: 0.5))
+        XCTAssertEqual(next.listenPhase - settled.listenPhase, (2.2 + 2.5 * 0.5) / 60, accuracy: 1e-4)
+        XCTAssertEqual(JarvisFilamentOrbAnimator.still(.init(state: .listening)).listenPhase,
+                       JarvisFilamentOrbAnimator.stillTime * (2.2 + 2.5 * JarvisFilamentOrbAnimator.stillLevel),
+                       accuracy: 1e-9)
+    }
+
+    func testFilamentOrbMuteOnlyStopsFollowingTheMicrophone() {
+        var animator = JarvisFilamentOrbAnimator()
+        let muted = run(&animator, .init(state: .listening, audioLevel: 1, isMicMuted: true), seconds: 1)
+        XCTAssertEqual(muted.level, 0)
+        XCTAssertEqual(muted.weights, .target(for: .listening))
+        let speaking = run(&animator, .init(state: .speaking, audioLevel: 1, isMicMuted: true), seconds: 1)
+        XCTAssertGreaterThan(speaking.level, 0.9)
     }
 
     func testLiveActivityAndWatchStatusMapToOrbActivities() {

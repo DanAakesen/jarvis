@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
@@ -30,6 +30,10 @@ const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
 }));
 
 function setup(...bridges: RemoteMcpBridge[]) {
+  return setupWith({}, bridges);
+}
+
+function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'] }, bridges: RemoteMcpBridge[]) {
   calls.length = 0;
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -67,6 +71,7 @@ function setup(...bridges: RemoteMcpBridge[]) {
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} },
       { id: 'pi', tools: createBrainTools({
         registry, comms, proactive, situation,
+        ...(options.deliverXFinding ? { deliverXFinding: options.deliverXFinding } : {}),
         area: createPiArea({ vault }), now: () => new Date('2026-11-16T10:00:00Z'),
       }),
         registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges }) }],
@@ -91,7 +96,7 @@ function setup(...bridges: RemoteMcpBridge[]) {
     const text = JSON.parse(line.slice(5)).result.content[0].text as string;
     return JSON.parse(text) as { outcome: string; result: Record<string, unknown> };
   }
-  const wake = () => registry.open({
+  const wake = (slotKey?: string) => registry.open({
     ownerObjectId: config.auth.ownerObjectId,
     sessionId: '',
     messageId: '',
@@ -119,6 +124,10 @@ function setup(...bridges: RemoteMcpBridge[]) {
         },
       ],
     },
+    ...(slotKey ? { activation: {
+      id: 'activation-morning', type: 'scheduled' as const, source: 'timer', slotKey,
+      stateRevision: 1, stateHash: null, policyRevision: 'policy', staleSources: 0, disabledSources: [],
+    } } : {}),
     signal: live(),
   });
   const chat = () => registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '41', signal: live() });
@@ -220,6 +229,8 @@ describe('a brain wake over the Jarvis MCP server', () => {
       },
     });
     expect(refused).toMatchObject({ outcome: 'refused' });
+    expect(grant.brain?.outreachHeld).toBe('source_policy');
+    expect(grant.brain?.holdCode).toBe('policy_off');
     expect(pushes).toEqual([]);
   });
 
@@ -249,6 +260,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       outcome: 'refused',
       result: { refused: expect.stringContaining('does not match') },
     });
+    expect(grant.brain).toMatchObject({ outreachHeld: 'missing_evidence', holdCode: 'no_match' });
     expect(pushes).toEqual([]);
   });
 
@@ -315,6 +327,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       outcome: 'refused',
       result: { refused: expect.stringContaining('The factory evidence was verified before that source was last switched off') },
     });
+    expect(grant.brain?.holdCode).toBe('source_off_since');
     expect(pushes).toEqual([]);
     // Only evidence the server really offered gets that explanation; a made-up tuple is still told it does not match.
     const invented = await tool('call_tool', {
@@ -403,22 +416,24 @@ describe('a brain wake over the Jarvis MCP server', () => {
       outcome: 'refused',
       result: { refused: expect.stringContaining('generation changed') },
     });
+    expect(grant.brain).toMatchObject({ outreachHeld: 'delivery_error', holdCode: 'delivery_refused' });
     expect(pushes).toEqual([]);
     expect(conversations.proactiveReceipts.size).toBe(0);
   });
 
   it.each([
-    { text: 'The deploy job failed on main.', declared: 'unknown', reads: 'work', word: 'job' },
-    { text: 'The home page deploy failed on main.', declared: 'work', reads: 'personal', word: 'home' },
-  ])('names the scope it read and the word behind it when the declared scope differs: "$word"', async ({ text, declared, reads, word }) => {
-    const { tool, wake, pushes } = setup();
+    { text: 'The deploy job failed on main.', declared: 'unknown' },
+    { text: 'The home page deploy failed on main.', declared: 'work' },
+  ])('accepts the declared scope for verified evidence when wording is ambiguous: "$text"', async ({ text, declared }) => {
+    const { tool, wake, pushes, conversations } = setup();
     const grant = wake();
     await tool('find_tools', { turn: grant.turn, query: 'message dan' });
-    const refused = await tool('call_tool', {
+    const answer = await tool('call_tool', {
       turn: grant.turn,
       name: 'message_dan',
       arguments: {
         text,
+        title: 'Deploy failed',
         category: 'status',
         suggestionScope: declared,
         evidenceSources: ['factory'],
@@ -429,13 +444,11 @@ describe('a brain wake over the Jarvis MCP server', () => {
         }],
       },
     });
-    expect(refused).toMatchObject({
-      outcome: 'refused',
-      result: {
-        refused: `The message reads as ${reads} because it says "${word}", but its scope was declared ${declared}. Declare ${reads} or reword the message. Nothing was sent.`,
-      },
+    expect(answer).toMatchObject({ outcome: 'ok', result: { sent: true } });
+    expect(pushes).toHaveLength(1);
+    expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'Deploy failed',
     });
-    expect(pushes).toEqual([]);
   });
 
   it.each([
@@ -622,4 +635,120 @@ describe('chat and the brain stay apart', () => {
     });
     expect(other.statusCode).toBe(403);
   });
+});
+
+describe('07:00 morning delivery', () => {
+  it('refuses message_dan so the server can deliver the final answer exactly once', async () => {
+    const { tool, wake, pushes } = setup();
+    const grant = wake('2026-11-16T07:00');
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: { text: 'Good morning, Dan.' },
+    });
+    expect(result.outcome).toBe('refused');
+    expect(pushes).toHaveLength(0);
+    expect(grant.brain!.sent).toHaveLength(0);
+  });
+});
+
+describe('background delivery after durable actions', () => {
+  it('never clips the message to make room: when the changes do not fit, it stays whole and the changes are left for their own message', async () => {
+    const { tool, wake, pushes, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    const confirmation = (word: string) => `${word} ${'detail '.repeat(75)}`.trim();
+    grant.brain!.actions = ['first', 'second', 'third'].map((word, n) => ({
+      id: `action-${n + 1}`, tool: 'calendar_update_event', certainty: 'confirmed' as const, confirmation: confirmation(word),
+    }));
+    grant.discovered.add('message_dan');
+    const text = `I changed three meetings. ${'Context. '.repeat(150)}`.trim();
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect(result.outcome).toBe('ok');
+    expect(result.result).toMatchObject({ sent: true, changesListed: 0, changesSentSeparately: 3 });
+    // The model's own words arrive whole, with no changes appended and no cut inside a sentence.
+    expect(conversations.messages.at(-1)?.text).toBe(text);
+    expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
+    expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1', 'action-2', 'action-3']);
+    expect(pushes).toHaveLength(1);
+  }, 15_000);
+
+  it('covers every identical generic confirmation by its own identity, not by matching its text', async () => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    const generic = 'I made a change for you, but sensitive details were withheld.';
+    grant.brain!.actions = ['action-1', 'action-2', 'action-3'].map(id => ({
+      id, tool: 'calendar_update_event', certainty: 'confirmed' as const, confirmation: generic,
+    }));
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: `I made a change for you, but sensitive details were withheld.`, category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect(result.result).toMatchObject({ sent: true, changesListed: 3, changesSentSeparately: 0 });
+    expect(grant.brain!.sent.at(-1)?.actionIds).toEqual(['action-1', 'action-2', 'action-3']);
+    const lines = (conversations.messages.at(-1)?.text ?? '').split('\n').filter(line => line.startsWith('• '));
+    expect(lines).toEqual([`• ${generic}`, `• ${generic}`, `• ${generic}`]);
+  }, 15_000);
+
+  it('appends the changes after the policy checks, so they cannot change the category or cause a refusal, and keeps them off the lock screen', async () => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    // Words that would make the whole text a travel message if the changes were part of what is checked.
+    grant.brain!.actions = [{ id: 'action-1', tool: 'calendar_create_events', certainty: 'confirmed', confirmation: 'I added the flight and the hotel booking to your calendar.' }];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'The deploy finished.', category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect(result.outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toContain('I added the flight and the hotel booking to your calendar.');
+    const notification = conversations.addMessageInputs.at(-1)?.replyNotification;
+    expect(notification?.evidence).toMatchObject({ category: 'status', relatedCategories: [], actionReceiptIds: ['action-1'] });
+    expect(notification?.evidence).toMatchObject({ notificationBody: 'The deploy finished.' });
+    expect(JSON.stringify(notification?.evidence)).not.toContain('flight');
+  }, 15_000);
+
+  it('does not pass the changes into the Inbox finding of a watched post, and leaves them pending for their own message', async () => {
+    const deliverXFinding = vi.fn(async (_evidence: unknown, title: string, text: string) =>
+      ({ id: 'a'.repeat(32), path: 'Inbox/Desktop handoffs.md', title, text, inboxOnly: false }));
+    const { tool, wake, proactive } = setupWith({ deliverXFinding }, []);
+    await proactive.settings.patch({ sources: { x: true } });
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'x', ref: 'post:100', identity: 'post:100', label: 'Watched post',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event', xDelivery: 'push',
+    }];
+    grant.brain!.actions = [{ id: 'action-1', tool: 'calendar_create_events', certainty: 'confirmed', confirmation: 'I added a lunch to your calendar.' }];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Desktop handoffs are available.', title: 'Desktop handoffs', category: 'news', suggestionScope: 'personal',
+        evidenceSources: ['x'], eventIds: ['post:100'],
+      },
+    });
+    expect(result.outcome, JSON.stringify(result)).toBe('ok');
+    expect(deliverXFinding).toHaveBeenCalledTimes(1);
+    expect(deliverXFinding).toHaveBeenCalledWith(expect.anything(), 'Desktop handoffs', 'Desktop handoffs are available.', expect.anything());
+    expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
+    expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1']);
+    expect(result.result).not.toHaveProperty('changesListed');
+  }, 15_000);
 });

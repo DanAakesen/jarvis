@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { isProactiveSettings, isProactiveStatus } from './proactive-data';
+import { isProactiveSettings, isProactiveStatus, runReason } from './proactive-data';
 
 describe('PI background web contracts', () => {
-  it('accepts the combined 1-12 allowance and independent location source', () => {
+  it('renders only allowlisted proactive outcome codes in recent run history', () => {
+    expect(runReason('background_outreach:held:missing_evidence')).toBe('Delivery held. The source evidence could not be verified.');
+    expect(runReason('background_outreach:sent')).toBe('Sent an update');
+    expect(runReason('background_outreach:quiet')).toBe('Chose silence');
+    expect(runReason('background_outreach:held:private')).toBeNull();
+    expect(runReason('background_outreach:held:missing_evidence:extra')).toBeNull();
+  });
+
+  it('accepts the combined 1-30 allowance and independent location source', () => {
     const settings = {
       paused: false,
       monthlyBudgetDkk: 100,
@@ -21,7 +29,8 @@ describe('PI background web contracts', () => {
       capabilities: { title: 'Examples', examples: [] },
     };
     expect(isProactiveSettings(settings)).toBe(true);
-    expect(isProactiveSettings({ ...settings, backgroundTurnsPerDay: 13 })).toBe(false);
+    expect(isProactiveSettings({ ...settings, backgroundTurnsPerDay: 30 })).toBe(true);
+    expect(isProactiveSettings({ ...settings, backgroundTurnsPerDay: 31 })).toBe(false);
   });
 
   it('accepts content-free background status, freshness and queue recovery', () => {
@@ -30,7 +39,7 @@ describe('PI background web contracts', () => {
       budget: { limitDkk: 100, spentDkk: 0.34, state: 'ok' },
       month: { wakes: 2, costDkk: 0.34 },
       today: { messages: 0, usedTurns: 2, allowedTurns: 4 },
-      lastWake: null, logPending: 0,
+      lastWake: null, lastOutreach: { at: '2026-11-19T05:00:00Z', outcome: 'held', reason: 'The source evidence could not be verified.' }, logPending: 0,
       slots: {
         used: 2, allowed: 4, remaining: 2, lastAt: '2026-11-19T05:00:00Z',
         nextAllowedAt: null, quiet: false, queue: { pending: 1, leased: 0, retrying: 1 },
@@ -52,5 +61,10 @@ describe('PI background web contracts', () => {
       sources: [{ id: 'location', enabled: true, state: 'ok', reason: null, observedAt: '2026-11-19T05:00:00Z' }],
       background,
     })).toBe(true);
+    expect(isProactiveStatus({
+      paused: false, quietNow: false, nextSlotAt: null, lastRun: null,
+      budget: { month: '2026-11', monthlyLimitDkk: 100, estimatedSpendDkk: 0, state: 'ok' }, sources: [],
+      background: { ...background, lastOutreach: { at: '2026-11-19T05:00:00Z', outcome: 'unknown', reason: 'free text' } },
+    })).toBe(false);
   });
 });

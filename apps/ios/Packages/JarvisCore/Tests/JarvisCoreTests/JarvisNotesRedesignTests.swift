@@ -7,6 +7,46 @@ final class JarvisNotesRedesignTests: XCTestCase {
         return try JSONDecoder().decode(VaultNote.self, from: Data(json.utf8))
     }
 
+    func testListGroupsPinnedFirstThenByChangeAndFiltersByFolder() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(JarvisNotesGrouping.date("2026-03-11T12:00:00Z"))
+        func summary(_ path: String, _ stamp: String) -> VaultNoteSummary {
+            let directory = path.split(separator: "/").dropLast().joined(separator: "/")
+            return VaultNoteSummary(path: path, title: path, folder: directory.split(separator: "/").first.map(String.init) ?? "",
+                                    directory: directory, updatedAt: stamp)
+        }
+        let notes = [
+            summary("Work/a.md", "2026-03-11T09:12:00Z"), summary("Work/b.md", "2026-03-09T09:00:00Z"),
+            summary("Home/c.md", "2026-02-01T09:00:00Z"), summary("Work/d.md", "2026-03-10T18:40:00Z"),
+        ]
+        let all = JarvisNotesGrouping.groups(notes: notes, pinned: ["Home/c.md", "Gone.md"], folder: "", now: now, calendar: calendar)
+        XCTAssertEqual(all.map(\.kind), [.pinned, .today, .week])
+        XCTAssertEqual(all[2].notes.map(\.path), ["Work/d.md", "Work/b.md"])
+        let work = JarvisNotesGrouping.groups(notes: notes, pinned: ["Home/c.md"], folder: "Work", now: now, calendar: calendar)
+        XCTAssertEqual(work.map(\.kind), [.today, .week])
+        XCTAssertEqual(JarvisNotesGrouping.stamp("2026-03-11T09:12:00Z", now: now, calendar: calendar), "Today 09:12")
+        XCTAssertEqual(JarvisNotesGrouping.stamp("2026-03-10T18:40:00Z", now: now, calendar: calendar), "Yesterday 18:40")
+        XCTAssertEqual(JarvisNotesGrouping.stamp("2026-02-01T09:00:00Z", now: now, calendar: calendar), "1 Feb")
+        XCTAssertEqual(JarvisNotesGrouping.folderCounts(notes).map(\.name), ["Work", "Home"])
+    }
+
+    func testKeyboardToolLayoutMovesRemovesRestoresAndIgnoresUnknownStoredNames() {
+        var layout = JarvisNoteToolLayout()
+        XCTAssertEqual(layout.bar.count, 18)
+        XCTAssertEqual(layout.notInBar, [.indent, .outdent, .table])
+        layout.move(from: IndexSet(integer: 0), to: 3)
+        XCTAssertEqual(Array(layout.bar.prefix(3)), [.redo, .linkNote, .undo])
+        layout.remove(.undo)
+        layout.add(.table)
+        XCTAssertEqual(layout.bar.last, .table)
+        XCTAssertFalse(layout.bar.contains(.undo))
+        let restored = JarvisNoteToolLayout(stored: layout.stored + ["gone", "table"])
+        XCTAssertEqual(restored, layout)
+        layout.reset()
+        XCTAssertTrue(layout.isDefault)
+    }
+
     func testEditorPartsRoundTripKeepsPropertiesAndLineEndings() {
         let source = "---\ntags: [a]\n---\r\n# Moving plan\r\nKeep decisions.\r\n- [ ] Check the deed\r\n"
         let parts = JarvisNoteParts(source)
@@ -201,5 +241,48 @@ final class JarvisNotesRedesignTests: XCTestCase {
         )
         XCTAssertEqual(sections.first?.kind, .pinned)
         XCTAssertEqual(sections.first?.tasks.map(\.text), ["Pay rent"])
+    }
+
+    func testSavePolicyNeverWritesAnUnchangedNoteAndNamesAnUntitledOne() throws {
+        let withTable = "# Plan\nSome text\n| a | b |\n|---|---|\n| 1 | 2 |\nMore text\n"
+        let normalised = JarvisNoteSavePolicy.editorForm(of: withTable)
+        XCTAssertEqual(JarvisNoteSavePolicy.editorForm(of: normalised), normalised)
+        XCTAssertFalse(JarvisNoteSavePolicy.isOwnerEdit(draft: normalised, baseline: withTable))
+        XCTAssertFalse(JarvisNoteSavePolicy.isOwnerEdit(draft: withTable, baseline: withTable))
+        XCTAssertTrue(JarvisNoteSavePolicy.isOwnerEdit(draft: withTable + "x", baseline: withTable))
+
+        let stamp = "20260311-120000"
+        func naming(_ title: String, _ body: String, leaving: Bool) -> JarvisNoteSavePolicy.Naming? {
+            JarvisNoteSavePolicy.naming(folder: "Work", typedTitle: title, body: body, leaving: leaving, stamp: stamp)
+        }
+        XCTAssertNil(naming("", "- [ ] Call back\n", leaving: false))
+        XCTAssertEqual(naming("Plan", "x", leaving: false)?.title, "Plan")
+        XCTAssertEqual(naming("", "- [ ] **Call** back\n", leaving: true)?.title, "Call back")
+        XCTAssertEqual(naming("", "", leaving: true)?.title, "Untitled")
+        XCTAssertTrue(try XCTUnwrap(naming("", "text", leaving: true)).path.hasPrefix("Work/"))
+
+        // A create that may have landed is retried against the same file, whatever the title has become.
+        let first = naming("", "Call back\n", leaving: true)
+        let edited = naming("", "Call Mette back\n", leaving: true)
+        XCTAssertNotEqual(first?.path, edited?.path)
+        let retried = JarvisNoteSavePolicy.keepingCreated(edited, unconfirmedPath: first?.path, body: "Call Mette back\n")
+        XCTAssertEqual(retried?.path, first?.path)
+        XCTAssertEqual(retried?.title, "Call Mette back")
+        XCTAssertEqual(JarvisNoteSavePolicy.keepingCreated(naming("", "x", leaving: false), unconfirmedPath: "Work/A.md", body: "x")?.path, "Work/A.md")
+        XCTAssertEqual(JarvisNoteSavePolicy.keepingCreated(edited, unconfirmedPath: nil, body: "x"), edited)
+    }
+
+    func testMoveTargetsIncludeSubfoldersAndTheirAncestorsIndented() {
+        func summary(_ path: String) -> VaultNoteSummary {
+            let directory = path.split(separator: "/").dropLast().joined(separator: "/")
+            return VaultNoteSummary(path: path, title: path, folder: directory.split(separator: "/").first.map(String.init) ?? "",
+                                    directory: directory, updatedAt: "2026-03-11T09:00:00Z")
+        }
+        let targets = JarvisNotesGrouping.moveTargets(
+            notes: [summary("Work/a.md"), summary("Work/Projects/b.md"), summary("Home/c.md")], directories: ["Work/Archive"]
+        )
+        XCTAssertEqual(targets.map(\.path), ["Work", "Work/Projects", "Work/Archive", "Home"])
+        XCTAssertEqual(targets.map(\.depth), [0, 1, 1, 0])
+        XCTAssertEqual(targets.first?.count, 2)
     }
 }

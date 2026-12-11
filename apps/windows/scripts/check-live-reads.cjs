@@ -34,11 +34,11 @@ function readBridge(){
         return hidden.length===2&&hidden.every(id=>shown.filter(s=>s===id).length===1);
       }
       case "draft":return typeof results.draft==="string"&&find('.chat-composer textarea')?.value===results.draft;
-      case "calendar":return Array.isArray(results.calendar)&&!!find(".calendar-grid")&&!find(".desktop-calendar [role=alert]")&&
+      case "calendar":return Array.isArray(results.calendar)&&!!find(".calendar-grid")&&!find(".jv-calendar-page [role=alert]")&&
         (!results.calendar.length||[...document.querySelectorAll(".calendar-day span")].some(e=>results.calendar.includes(e.textContent)));
       case "treeNote":
       case "note":{
-        const body=find(key==="treeNote"?'.desktop-record .body-field textarea':'.search-panel[data-origin="Health"] textarea')?.value;
+        const body=find(key==="treeNote"?'.jv-notes-page .body-field textarea':'.search-panel[data-origin="Health"] textarea')?.value;
         return !!body&&!!results.note?.sha&&results.note.content.replaceAll("\r\n","\n").endsWith(body);
       }
       case "trainingTargets":
@@ -134,11 +134,13 @@ async function inspect(collapsed){
   const desktopChat=await check("chat");
   await press("Notes");
   for (const path of ["Personal","Personal/Health","Personal/Health/Gym log"]) {
-    const folder=()=>document.querySelector('.vault-tree [aria-label="Folder: '+path+'"]');
+    // A folder row selects the folder; the twist before it opens the branch.
+    const folder=()=>document.querySelector('.jv-notes-page [aria-label="Folder: '+path+'"]');
     if (!await wait(folder)) throw Error("Missing nested folder");
-    if (folder().ariaExpanded!=="true") folder().click();
+    if (folder().ariaExpanded!=="true") folder().parentElement.querySelector('button.jv-lib-twist')?.click();
+    folder().click();
   }
-  const file=()=>document.querySelector('.vault-tree [aria-label="Folder: Personal/Health/Gym log"] + .vault-branch > button[data-record-id]');
+  const file=()=>document.querySelector('.jv-lib-notes button[data-record-id]');
   if (!await wait(file)) throw Error("Missing nested note");
   file().click();
   const treeNote=await check("treeNote");

@@ -1,30 +1,58 @@
 name: Neural background capture
-# Builds the iPhone app for the simulator and captures the living background in every state it has: voice, chat,
-# a calm screen, the Face ID failure gate and the opening. Only the files that draw the background trigger it.
+# Builds the iPhone app for the simulator and captures the shared design layer: the approved design's shell (bottom
+# navigation, More, the floating bar), the component gallery pages and the empty, offline and failed states in dark
+# and light, then the background and orb in every state they have: voice, chat, a calm screen, the Face ID failure
+# gate and the opening. Screenshots are on request: they run when the `screenshots` label is added to a ready PR (a
+# later push does not start a new capture; remove and re-add the label for one) and by hand with workflow_dispatch for
+# a PR number or a branch, never for a draft.
 on:
   pull_request:
-    paths:
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/**'
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Orb/**'
-      - 'apps/ios/Jarvis/JarvisDesignSystem.swift'
-      - 'apps/ios/Jarvis/JarvisControls.swift'
-      - 'apps/ios/Jarvis/VoiceContentPanel.swift'
-      - 'apps/ios/Jarvis/VoiceScreen.swift'
-      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterial*.swift'
-      - 'apps/ios/Jarvis/JarvisGateRootView.swift'
-      - 'apps/ios/Jarvis/JarvisOpeningView.swift'
-      - '.github/workflows/neural-background-capture.yml'
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Pull request number or branch to capture
+        required: true
+        type: string
 permissions:
   contents: read
-concurrency:
-  group: neural-capture-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
   capture:
+    # Only the `screenshots` label being added starts a Mac runner; adding any other label skips this job. The
+    # concurrency group sits on the job, not the workflow, so a skipped run never cancels a capture that is already
+    # running, and a newer capture for the same PR replaces an older one.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.pull_request.draft &&
+      github.event.action == 'labeled' && github.event.label.name == 'screenshots')
+    concurrency:
+      group: neural-capture-${{ github.event.pull_request.number || inputs.target }}
+      cancel-in-progress: true
     runs-on: macos-26
     timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Switch to the pull request or branch to capture
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TARGET: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "$TARGET" =~ ^#?([0-9]+)$ ]]; then
+            number="${BASH_REMATCH[1]}"
+            if [[ "$(gh pr view "$number" --json isDraft --jq .isDraft)" == "true" ]]; then
+              echo "::error::PR #$number is a draft; screenshots are not captured for drafts."
+              exit 1
+            fi
+            git fetch --no-tags origin "refs/pull/$number/head"
+          else
+            git fetch --no-tags origin "refs/heads/$TARGET"
+          fi
+          git checkout --detach FETCH_HEAD
       - name: Select Xcode
         run: sudo xcode-select --switch /Applications/Xcode_26.6.app
       - name: Install pinned XcodeGen
@@ -39,6 +67,130 @@ jobs:
           set -o pipefail
           xcodegen generate
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
+      - name: Capture the design foundation
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/design"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@"               || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@"               || echo "::warning::launch $* failed"
+          }
+          xcrun simctl status_bar "$PHONE_ID" override --time "9:41" --batteryState charged --batteryLevel 100 || true
+          # The first launch after an install is slow on these runners: warm it up before any capture.
+          run --ui-test-navigation --ui-test-today
+          sleep 20
+          for mode in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$mode"
+            # The shell (ScreenPhoneApp): Home with the navigation, More open on Notes, a page from More. The first
+            # launch after the appearance changes can stay on the launch screen for a long time, so a warm-up launch
+            # comes first and Home is launched again for the capture.
+            run --ui-test-navigation --ui-test-today; sleep 12
+            run --ui-test-navigation --ui-test-today; sleep 6; shot "shell-home-$mode"
+            run --ui-test-navigation --ui-test-today --screenshot-sidebar-open; sleep 4; shot "shell-more-$mode"
+            # The composer (Composer, ScreenPhoneChatExtras): typing in Chat, and a minimised call whose bar takes the
+            # composer's place on Home and in Chat. Stills: the lights move, so these show where they are, not how.
+            MINI=(--screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-minimized)
+            run --screenshot-chat-fixture --screenshot-chat-keyboard; sleep 6; shot "composer-chat-typing-$mode"
+            run --ui-test-navigation --ui-test-today "${MINI[@]}"; sleep 6; shot "composer-home-voice-bar-$mode"
+            run --screenshot-chat-fixture "${MINI[@]}"; sleep 6; shot "composer-chat-voice-bar-$mode"
+            for page in notes health factory status; do
+              run --ui-test-navigation --screenshot-screen="$page"; sleep 4; shot "shell-$page-$mode"
+            done
+            run --screenshot-settings-fixture; sleep 4; shot "shell-settings-$mode"
+            # Pushed pages (ScreenPhoneNoteOpen): their own bottom bar sits above the navigation.
+            run --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board --screenshot-notes-state=reader
+            sleep 6; shot "shell-notes-reader-$mode"
+            run --ui-test-navigation --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=detail
+            sleep 6; shot "shell-factory-detail-$mode"
+            # The components and the three states (ScreenPhoneStates), from the debug gallery.
+            for page in controls selection data charts messages composer states-empty states-offline states-failed; do
+              run --component-gallery --gallery-page="$page"; sleep 3; shot "gallery-$page-$mode"
+            done
+          done
+          # The themes: the controls page in Red, Teal, Blue and Custom, dark and light.
+          for mode in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$mode"
+            for theme in red teal blue custom; do
+              run --component-gallery --gallery-page=controls --design-theme="$theme"; sleep 3; shot "theme-$theme-$mode"
+            done
+          done
+          # --- Calendar (ScreenPhoneCalendar*, DayTimeline, ScreenPhoneStates): made-up fixture calendars, dark and light ---
+          CAL=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-fixture)
+          for mode in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$mode"
+            run "${CAL[@]}"; sleep 10
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda; sleep 6; shot "calendar-agenda-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=week; sleep 6; shot "calendar-week-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=month; sleep 6; shot "calendar-month-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-open="Design review"; sleep 6; shot "calendar-edit-agenda-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=week --screenshot-calendar-open="Design review"; sleep 6; shot "calendar-edit-week-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=month --screenshot-calendar-open="Design review"; sleep 6; shot "calendar-edit-month-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-open="Gym session" --screenshot-calendar-series-editor; sleep 7; shot "calendar-edit-series-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-open="Company update"; sleep 6; shot "calendar-edit-readonly-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-new; sleep 6; shot "calendar-new-$mode"
+            run "${CAL[@]}" --screenshot-calendar-sheet=calendars; sleep 6; shot "calendar-calendars-$mode"
+            run "${CAL[@]}" --screenshot-calendar-sheet=accounts; sleep 6; shot "calendar-accounts-$mode"
+            run "${CAL[@]}" --screenshot-calendar-search=Gym; sleep 6; shot "calendar-search-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-state=offline; sleep 6; shot "calendar-offline-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-state=failed; sleep 6; shot "calendar-failed-$mode"
+            run "${CAL[@]}" --screenshot-calendar-mode=agenda --screenshot-calendar-state=empty; sleep 6; shot "calendar-empty-$mode"
+          done
+          # --- end of the Calendar block ---
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
+      # --- iPhone Tasks (#2311): its own step, because the foundation step above uses up its 20 minutes first. ---
+      - name: Capture iPhone Tasks
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/design"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          xcrun simctl spawn "$PHONE_ID" defaults write com.apple.keyboard.preferences DidShowGestureKeyboardIntroduction -bool true || true
+          xcrun simctl spawn "$PHONE_ID" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool true || true
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || echo "::warning::launch $* failed"
+          }
+          xcrun simctl status_bar "$PHONE_ID" override --time "9:41" --batteryState charged --batteryLevel 100 || true
+          run --ui-test-navigation --ui-test-today
+          sleep 20
+          for mode in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$mode"
+            run --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board --screenshot-notes-state=tasks; sleep 12
+            for state in list open new undo loading empty offline failed; do
+              ARG=(); if [[ "$state" != list ]]; then ARG=(--screenshot-tasks-state="$state"); fi
+              run --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board --screenshot-notes-state=tasks ${ARG[@]+"${ARG[@]}"}; sleep 8; shot "tasks-$state-$mode"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
+      # --- End of iPhone Tasks. ---
       - name: Capture the living background
         continue-on-error: true
         timeout-minutes: 30
@@ -67,6 +219,27 @@ jobs:
           # The first launch after an install is slow on these runners: warm it up before any capture.
           run --screenshot-chat-fixture
           sleep 20
+          # --- Filament orb preview (#2288): every state, dark and light, then speaking and the blends on video. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            for state in off idle connecting listening thinking acting speaking reconnecting error; do
+              run --orb-preview --orb-state="$state"
+              sleep 3; shot "orb-$state-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # simctl itself records (not xcrun), with SIGINT restored, and is killed if it does not stop in 20 s.
+          SIMCTL="$(xcrun -f simctl)"
+          for clip in speaking cycle; do
+            if [[ "$clip" == cycle ]]; then run --orb-preview --orb-state=idle --orb-cycle; else run --orb-preview --orb-state=speaking; fi
+            sleep 2
+            perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$SIMCTL" io "$PHONE_ID" recordVideo --codec=h264 --force "$OUT/orb-$clip.mp4" & ORB_REC=$!
+            if [[ "$clip" == cycle ]]; then sleep 28; else sleep 6; fi
+            kill -INT "$ORB_REC" 2>/dev/null
+            for _ in $(seq 20); do kill -0 "$ORB_REC" 2>/dev/null || break; sleep 1; done
+            kill -KILL "$ORB_REC" 2>/dev/null || true
+          done
+          # --- End of the filament orb preview. ---
           # Voice: the three states, each at three instants so signals are seen moving out and back.
           for state in listening thinking speaking; do
             run --screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=$state
@@ -107,19 +280,213 @@ jobs:
           run --screenshot-chat-fixture --screenshot-chat-state=thinking
           sleep 3; shot chat-thinking-light
           xcrun simctl ui "$PHONE_ID" appearance dark
-          # The gate: Face ID failed, waiting, and sign-in. The background must stay in all of them.
-          for gate in lock-failed lock-waiting sign-in; do
+          # The gate: Face ID failed, waiting, passcode, signed out, and every sign-in state, then the first run.
+          for gate in lock-failed lock-waiting lock-passcode lock-signed-out sign-in sign-in-busy sign-in-failed sign-in-offline sign-in-denied; do
             run --screenshot-gate=$gate
             sleep 3; shot gate-$gate-a; sleep 0.7; shot gate-$gate-b
           done
+          run --screenshot-gate=first-run
+          sleep 3; shot first-run-notifications
           # The opening, held on screen, at three instants.
           run --opening-preview
           sleep 3; shot opening-a; sleep 0.7; shot opening-b; sleep 0.7; shot opening-c
           # Voice thinking in motion.
           run --screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=thinking
           xcrun simctl io "$PHONE_ID" recordVideo --codec=h264 "$OUT/voice-thinking.mp4" & RECORDING=$!
-          sleep 8; kill -INT "$RECORDING" 2>/dev/null; wait "$RECORDING" 2>/dev/null || true
+          # The interrupt must reach simctl itself (xcrun does not pass it on), and the wait is bounded so a recording
+          # that does not stop cannot run the step into its timeout.
+          sleep 8; pkill -INT -f "simctl io .*recordVideo" 2>/dev/null || true; kill -INT "$RECORDING" 2>/dev/null || true
+          for _ in $(seq 1 15); do kill -0 "$RECORDING" 2>/dev/null || break; sleep 1; done
+          # pkill exits 1 when nothing is left to kill, which ends the step under GitHub's `bash -e`.
+          pkill -KILL -f "simctl io .*recordVideo" 2>/dev/null || true; kill -KILL "$RECORDING" 2>/dev/null || true
+          wait "$RECORDING" 2>/dev/null || true
+          # --- Voice screen in the new design (#2309): every state, dark and light, captions on and off, windows and
+          # the plus sheet. Names start with voice-new-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            VOICE_FIXTURE=(--screenshot-chat-fixture --screenshot-voice-fixture)
+            for state in listening thinking acting speaking muted opening connecting reconnecting error; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=$state
+              sleep 4; shot "voice-new-$state-$appearance"
+            done
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=listening --screenshot-voice-captions
+            sleep 4; shot "voice-new-captions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=reconnecting --screenshot-voice-captions
+            sleep 4; shot "voice-new-reconnecting-captions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=speaking --screenshot-voice-panel
+            sleep 15; shot "voice-new-window-captions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=speaking --screenshot-voice-panel --screenshot-voice-captions-off
+            sleep 15; shot "voice-new-window-nocaptions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=listening --screenshot-voice-captions-off
+            sleep 4; shot "voice-new-nocaptions-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-state=listening --screenshot-voice-captions --screenshot-voice-plus
+            sleep 4; shot "voice-new-plus-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the Voice screen block. ---
+          # --- iPhone Home, Chat, Needs you and Search (#2308): dark and light. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run --ui-test-navigation --ui-test-today; sleep 12
+            run --ui-test-navigation --ui-test-today; sleep 6; shot "home2308-$appearance"
+            run --screenshot-chat-fixture; sleep 6; shot "chat2308-$appearance"
+            run --screenshot-chat-fixture --screenshot-chat-keyboard; sleep 6; shot "chat2308-keyboard-$appearance"
+            run --screenshot-chat-fixture --screenshot-activity-state=active; sleep 6; shot "needsyou2308-$appearance"
+            run --screenshot-chat-fixture --screenshot-activity-state=empty; sleep 6; shot "needsyou2308-empty-$appearance"
+            run --ui-test-navigation --ui-test-today --screenshot-search=; sleep 6; shot "search2308-open-$appearance"
+            run --ui-test-navigation --ui-test-today --screenshot-search=re; sleep 8; shot "search2308-results-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of iPhone Home, Chat, Needs you and Search (#2308). ---
+          # --- Notes Graph, the native sphere (#2318): made-up vault, dark and light, then a short rotation. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for graph in rest search selected zoomed; do
+              run --graph-preview --graph-state="$graph"
+              sleep 6; shot "graph-$graph-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # Large text: the match count must stay clear of the clear button.
+          xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
+          run --graph-preview --graph-state=search
+          sleep 6; shot "graph-search-largetext-dark"
+          xcrun simctl ui "$PHONE_ID" content_size large || true
+          run --graph-preview --graph-state=rest
+          sleep 3
+          GRAPH_SIMCTL="$(xcrun -f simctl)"
+          perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "$GRAPH_SIMCTL" io "$PHONE_ID" recordVideo --codec=h264 --force "$OUT/graph-rotation.mp4" & GRAPH_REC=$!
+          sleep 8
+          kill -INT "$GRAPH_REC" 2>/dev/null || true
+          for _ in $(seq 20); do kill -0 "$GRAPH_REC" 2>/dev/null || break; sleep 1; done
+          kill -KILL "$GRAPH_REC" 2>/dev/null || true
+          # --- End of the Notes Graph. ---
+          # --- iPhone camera and live video in the new design (#2309): neutral stand-in picture, dark and light.
+          # Names start with camera-new- and video-new-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            VOICE_FIXTURE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening)
+            for camera in live shot flash denied unavailable starting; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-camera=$camera
+              sleep 4; shot "camera-new-$camera-$appearance"
+            done
+            for video in small expanded paused starting refused unavailable; do
+              run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-video=$video
+              sleep 4; shot "video-new-$video-$appearance"
+            done
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-video=small --screenshot-voice-plus
+            sleep 4; shot "video-new-plus-$appearance"
+            run "${VOICE_FIXTURE[@]}" --screenshot-voice-captions --screenshot-voice-photo
+            sleep 4; shot "video-new-photo-$appearance"
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the camera and live video block. ---
+          # --- iPhone widgets and Live Activities in the new design (#2342): made-up data, dark and light. The
+          # extension's own views are drawn in the app (debug screens); the system tinted and clear renderings and the
+          # Control Centre are not captured. Names start with widgets- and activities-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            for page in 1 2 3 4 5; do
+              run --widgets-preview --widgets-page="$page"
+              sleep 4; shot "widgets-$page-$appearance"
+            done
+            for page in 1 2; do
+              run --activities-preview --activities-page="$page"
+              sleep 4; shot "activities-$page-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the widgets and Live Activities block. ---
+          # --- iPhone Settings in the new design (#2332): the list, pages and Account, dark and light, made-up data. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for state in list memory instructions models proactive appearance appearance-custom account signout-confirm; do
+              run --screenshot-settings-fixture --screenshot-settings-state="$state"
+              sleep 5; shot "settings-new-$state-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # --- End of the Settings block. ---
+          # --- iPhone Health in the new design (#2331): the six tabs and their states with made-up data, dark and
+          # light. Names start with health-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
+            for tab in overview training steps sleep nutrition body; do
+              run --health-preview --health-tab=$tab
+              sleep 4; shot "health-$tab-$appearance"
+            done
+            run --health-preview --health-tab=body --health-span=week
+            sleep 4; shot "health-body-week-$appearance"
+            run --health-preview --health-tab=overview --health-state=sync
+            sleep 4; shot "health-sync-$appearance"
+            for state in loading offline stale; do
+              run --health-preview --health-tab=overview --health-state=$state
+              sleep 4; shot "health-overview-$state-$appearance"
+            done
+            for tab in training nutrition body; do
+              run --health-preview --health-tab=$tab --health-state=empty
+              sleep 4; shot "health-$tab-empty-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark || true
+          # --- End of iPhone Health. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
+      # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
+      # Its own step: the voice recording above kills simctl by pattern and ends the step before anything after it runs.
+      - name: Capture Notes on iPhone
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/neural"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" \
+              || echo "::warning::launch $* failed"
+          }
+          NOTES=(--ui-test-navigation --screenshot-screen=notes --screenshot-notes-fixture)
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            run "${NOTES[@]}" --screenshot-notes-pinned; sleep 20; shot "notes-list-$appearance"
+            for state in open empty offline failed tasks tasks-search graph graph-search search; do
+              run "${NOTES[@]}" --screenshot-notes-pinned --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+            for state in note-open note-find note-insert note-attach note-link note-embed note-move note-properties note-tools; do
+              run "${NOTES[@]}" --screenshot-notes-state="$state"; sleep 14; shot "notes-$state-$appearance"
+            done
+          done
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          # A crash report of the app, if any, so a launch that ends on the Home Screen can be explained.
+          for report in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/Jarvis*.ips 2>/dev/null | head -3); do
+            cp "$report" "$OUT/" || true
+            python3 - "$report" <<'PY' || true
+          import json, sys
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          body = json.loads(text.split("\n", 1)[1])
+          print("::group::crash", sys.argv[1])
+          print(json.dumps(body.get("exception")), json.dumps(body.get("termination")), body.get("asi"))
+          threads = body.get("threads", [])
+          index = body.get("faultingThread", 0)
+          images = body.get("usedImages", [])
+          for frame in (threads[index]["frames"][:25] if index < len(threads) else []):
+              image = images[frame["imageIndex"]]["name"] if frame.get("imageIndex", -1) >= 0 else "?"
+              print(image, frame.get("symbol", "?"), frame.get("sourceFile", ""), frame.get("sourceLine", ""))
+          print("::endgroup::")
+          PY
+          done
           ls -l "$OUT"
       - name: Upload captures
         if: always()
@@ -127,5 +494,6 @@ jobs:
         with:
           name: neural-background-captures
           path: |
+            ${{ runner.temp }}/design
             ${{ runner.temp }}/neural
             ${{ runner.temp }}/phone-build.log

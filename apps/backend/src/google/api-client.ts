@@ -20,6 +20,7 @@ export interface GoogleApiRequest {
 export interface GoogleReadSession {
   /** Local cache generation for a single access token; changes on refresh or account switch. */
   readonly cacheKey: string;
+  readonly grantKey?: string;
   get(path: string): Promise<Record<string, unknown>>;
 }
 
@@ -156,8 +157,10 @@ export function createGoogleApiClient({
     request: (api, path, options) => request(api, path, options),
     async openReadSession(api, signal) {
       const token = await accessToken(signal);
+      const grantKey = tokens.grantKeyFor?.(token);
       return {
         cacheKey: createHash('sha256').update(token).digest('hex'),
+        ...(grantKey ? { grantKey } : {}),
         get: path => request(api, path, { method: 'GET', signal }, token),
       };
     },

@@ -1,3 +1,4 @@
+import type { FactoryDeliveryCheck } from '@jarvis/contracts';
 import type {
   BoardCard, FactoryBoard, FactoryBoardColumn, FactoryBoardColumnId, FactoryBoardTask,
 } from '@jarvis/contracts';
@@ -23,6 +24,8 @@ const boardColumns: readonly { id: FactoryBoardColumnId; label: string }[] = [
   { id: 'done', label: 'Done' },
 ];
 const workerLabels = ['Jarvis', 'Copilot', 'Codex', 'Dan'] as const;
+// `CopilotLocal` claims an issue like a worker label, but the board contract's `worker` field does not list it, so its cards keep `worker: null`.
+const claimLabels: readonly string[] = [...workerLabels, 'CopilotLocal'];
 const linkedIssuePattern = /\b(?:fixes|closes|resolves)\s+(?:#(\d+)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/giu;
 const decisionLabel = 'needs-decision';
 const deferredLabel = 'deferred';
@@ -78,6 +81,7 @@ export interface FactoryBoardPullRequestSource {
   readonly body: string | null;
   readonly url: string;
   readonly draft: boolean;
+  readonly headBranch?: string | null;
 }
 
 export interface FactoryBoardSource {
@@ -90,6 +94,21 @@ export interface FactoryBoardReader {
   searchIssues?(repository: string, token: string, query: string, field?: 'title' | 'body'): Promise<{ numbers: number[]; incomplete: boolean }>;
   issuePullRequests?(repository: string, token: string, issue: number): Promise<number[]>;
   readPullRequest?(repository: string, token: string, number: number): Promise<WorkPullRequest>;
+  readIssue?(repository: string, token: string, number: number): Promise<WorkIssue>;
+  readBranch?(repository: string, token: string, branch: string): Promise<WorkBranch>;
+  listBranches?(repository: string, token: string): Promise<readonly string[]>;
+}
+
+export interface WorkIssue {
+  number: number;
+  url: string;
+  state: 'open' | 'closed';
+  stateReason: 'completed' | 'not_planned' | 'reopened' | null;
+}
+
+export interface WorkBranch {
+  name: string;
+  exists: boolean;
 }
 
 export interface WorkPullRequest {
@@ -101,6 +120,21 @@ export interface WorkPullRequest {
   mergeSha: string | null;
   linkedIssues: number[];
   checksIncomplete?: boolean;
+  headSha?: string;
+  headBranch?: string;
+  mergeableState?: string;
+  checkRuns?: FactoryDeliveryCheck[];
+  requiredChecks?: string[];
+  baseBranch?: string;
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
+  reviewUrl?: string;
+  reviewRequired?: boolean;
+  rulesVerified?: boolean;
+  mergeQueueRequired?: boolean;
+  checksRequired?: boolean;
+  checksObserved?: boolean;
+  openedAt?: string;
+  inMergeQueue?: boolean;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -173,11 +207,14 @@ function pullRequestFromGitHub(value: unknown): FactoryBoardPullRequestSource {
       typeof pullRequest.draft !== 'boolean' || typeof pullRequest.html_url !== 'string') {
     throw new FactoryBoardReadError('source', 'invalid_response');
   }
+  const headRef = record(pullRequest.head)?.ref;
+  const headBranch = typeof headRef === 'string' && headRef.length > 0 && headRef.length <= 255 ? headRef : null;
   return {
     number: pullRequest.number as number,
     body: pullRequest.body as string | null,
     url: githubUrl(pullRequest.html_url),
     draft: pullRequest.draft,
+    ...(headBranch ? { headBranch } : {}),
   };
 }
 
@@ -594,11 +631,67 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
           typeof raw.merged !== 'boolean' || typeof head !== 'string' || !/^[a-f0-9]{40}$/iu.test(head) ||
           (raw.merge_commit_sha !== null && (typeof raw.merge_commit_sha !== 'string' ||
             !/^[a-f0-9]{40}$/iu.test(raw.merge_commit_sha)))) throw new Error('Invalid pull request');
-      const [checks, status] = await Promise.all([
+      const baseValue = record(raw.base)?.ref;
+      const baseBranch = typeof baseValue === 'string' && baseValue.length <= 255 ? baseValue : undefined;
+      const [checks, status, rulesValue, reviewEvidence] = await Promise.all([
         get(`${path}/commits/${head}/check-runs?per_page=100`, token).then(record).catch(() => null),
         get(`${path}/commits/${head}/status`, token).then(record).catch(() => null),
+        baseBranch ? get(`${path}/rules/branches/${encodeURIComponent(baseBranch)}`, token)
+          .then((value) => Array.isArray(value) ? value.map(record) : null).catch(() => null) : Promise.resolve(null),
+        fetchImpl(`${githubApi}/graphql`, {
+          method: 'POST',
+          headers: { Accept: 'application/vnd.github+json', Authorization: `${['Bear', 'er'].join('')} ${token}`,
+            'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid reviewDecision url mergeQueueEntry{state position} baseRefName baseRef{branchProtectionRule{pattern requiresApprovingReviews requiredApprovingReviewCount requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution requiresLinearHistory}}}}}`,
+            variables: { owner: repository.split('/')[0], name: repository.split('/')[1], number } }),
+          signal: AbortSignal.timeout(10_000), redirect: 'error',
+        }).then(async (response) => {
+          if (!response.ok) return null;
+          const body = record(await response.json());
+          return !body || Array.isArray(body.errors) && body.errors.length > 0 ? null : body;
+        }).catch(() => null),
       ]);
+      const applicableRules = rulesValue && rulesValue.every((rule) => rule !== null && typeof rule.type === 'string')
+        ? rulesValue as Record<string, unknown>[] : null;
+      const gqlData = record(reviewEvidence?.data);
+      const gqlRepo = record(gqlData?.repository);
+      const gqlPull = record(gqlRepo?.pullRequest);
+      const gqlBase = record(gqlPull?.baseRef);
+      const gqlHeadMatches = gqlPull?.headRefOid === head && gqlPull.baseRefName === baseBranch;
+      const reviewDecision = ['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(String(gqlPull?.reviewDecision))
+        ? gqlPull!.reviewDecision as 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' : null;
+      const queueEntry = record(gqlPull?.mergeQueueEntry);
+      const classicProtectionKnown = Boolean(gqlBase && Object.hasOwn(gqlBase, 'branchProtectionRule'));
+      const queueRequired = applicableRules?.some((rule) => rule.type === 'merge_queue') ?? false;
+      const queueKnown = applicableRules !== null;
+      const rulesetChecks = (applicableRules ?? []).flatMap((rule) => {
+        if (rule.type !== 'required_status_checks') return [];
+        const parameters = record(rule.parameters);
+        return Array.isArray(parameters?.required_status_checks) ? parameters.required_status_checks.flatMap((item) => {
+          const context = record(item)?.context;
+          return typeof context === 'string' && context.length <= 255 ? [context] : [];
+        }) : [];
+      });
+      const classicRule = record(gqlBase?.branchProtectionRule);
+      const classicChecks = Array.isArray(classicRule?.requiredStatusCheckContexts)
+        ? classicRule.requiredStatusCheckContexts : [];
+      const requiredChecks = [...new Set([...rulesetChecks, ...classicChecks.filter((item): item is string =>
+        typeof item === 'string' && item.length <= 255)])];
+      const rulesetReviewRequired = (applicableRules ?? []).some((rule) => {
+        if (rule.type !== 'pull_request') return false;
+        const parameters = record(rule.parameters);
+        const approvals = parameters?.required_approving_review_count;
+        return typeof approvals === 'number' && approvals > 0;
+      });
+      const reviewRequired = rulesetReviewRequired || classicRule?.requiresApprovingReviews === true;
+      const checksRequired = rulesetChecks.length > 0 || classicRule?.requiresStatusChecks === true;
       const runs = Array.isArray(checks?.check_runs) ? checks.check_runs.map(record) : [];
+      const requiredCheckNames = new Set(runs.flatMap((run) => run && typeof run.name === 'string' ? [run.name] : []));
+      const checksObserved = runs.length > 0 || Array.isArray(status?.statuses) && status.statuses.length > 0;
+      const requiredChecksMissing = requiredChecks.some((name) => !requiredCheckNames.has(name) &&
+        !(Array.isArray(status?.statuses) && status.statuses.some((item) => record(item)?.context === name)));
+      const missingRequiredChecks = requiredChecks.filter((name) => !requiredCheckNames.has(name) &&
+        !(Array.isArray(status?.statuses) && status.statuses.some((item) => record(item)?.context === name)));
       const checksIncomplete = !checks || !Array.isArray(checks.check_runs) ||
         !Number.isSafeInteger(checks.total_count) || checks.total_count !== runs.length ||
         runs.some((run) => !run || !['queued', 'in_progress', 'completed', 'waiting', 'pending', 'requested']
@@ -607,18 +700,98 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
             'timed_out', 'action_required', 'startup_failure', 'stale'].includes(String(run.conclusion)))) ||
         !status || !Array.isArray(status.statuses) || !Number.isSafeInteger(status.total_count) ||
         status.total_count !== status.statuses.length ||
-        !['pending', 'success', 'failure', 'error'].includes(String(status.state));
+        !['pending', 'success', 'failure', 'error'].includes(String(status.state)) ||
+        !queueKnown || !classicProtectionKnown || !gqlHeadMatches || requiredChecksMissing;
+      const failedConclusions = ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'];
       const failed = status?.state === 'failure' || status?.state === 'error' ||
-        runs.some((run) => ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']
-          .includes(String(run?.conclusion)));
+        runs.some((run) => failedConclusions.includes(String(run?.conclusion)));
+      const checkRuns: FactoryDeliveryCheck[] = runs.flatMap((run) => {
+        if (!run || typeof run.name !== 'string') return [];
+        const prefix = `https://github.com/${repository}/actions/runs/`;
+        const details = typeof run.details_url === 'string' && run.details_url.startsWith(prefix)
+          ? /^([1-9][0-9]{0,15})(?:\/job\/[1-9][0-9]*)?$/u.exec(run.details_url.slice(prefix.length))
+          : null;
+        const id = details ? Number(details[1]) : null;
+        const runId = id !== null && Number.isSafeInteger(id) ? id : null;
+        const conclusion = typeof run.conclusion === 'string' ? run.conclusion : null;
+        return [{
+          name: run.name.slice(0, 160),
+          state: run.status !== 'completed' ? 'pending' :
+            failedConclusions.includes(conclusion ?? '') ? 'failed' :
+            ['success', 'neutral', 'skipped'].includes(conclusion ?? '') ? 'passed' : 'pending',
+          conclusion,
+          url: runId === null ? null : `${prefix}${runId}`,
+          runId,
+        }];
+      });
+      checkRuns.push(...missingRequiredChecks.map((name) => ({
+        name, state: 'pending' as const, conclusion: null, url: null, runId: null,
+      })));
       const passed = !checksIncomplete && (runs.length > 0 || (status?.total_count as number) > 0) &&
         (status?.total_count === 0 || status?.state === 'success') &&
         runs.every((run) => run?.status === 'completed' && ['success', 'neutral', 'skipped'].includes(String(run.conclusion)));
       return { number, url: parsed.url, state: raw.merged ? 'merged' : raw.state,
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
+        headSha: head,
+        ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
+        ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
+          ? { openedAt: raw.created_at } : {}),
+        ...(typeof raw.mergeable_state === 'string' ? { mergeableState: raw.mergeable_state } : {}),
+        ...(baseBranch ? { baseBranch } : {}),
+        ...(gqlPull && gqlHeadMatches && (reviewDecision || gqlPull.reviewDecision === null)
+          ? { reviewDecision, ...(typeof gqlPull.url === 'string' ? { reviewUrl: gqlPull.url } : {}),
+            ...(queueKnown && classicProtectionKnown ? { reviewRequired } : {}) } : {}),
+        ...(queueKnown ? { mergeQueueRequired: queueRequired } : {}),
+        ...(queueKnown && classicProtectionKnown && gqlHeadMatches ? { rulesVerified: true, checksRequired, reviewRequired } : {}),
+        ...(checksObserved ? { checksObserved: true } : {}),
+        ...(typeof queueEntry?.position === 'number' && Number.isSafeInteger(queueEntry.position) && queueEntry.position > 0 && gqlHeadMatches
+          ? { inMergeQueue: true } : {}),
+        ...(requiredChecks.length ? { requiredChecks } : {}),
+        checkRuns,
         ...(checksIncomplete ? { checksIncomplete: true } : {}),
         checks: failed ? 'failed' : passed ? 'passed' : 'pending' };
+    },
+    async readIssue(repository, token, number) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue number');
+      const raw = record(await get(`${root(repository)}/issues/${number}`, token));
+      if (!raw || raw.number !== number || 'pull_request' in raw ||
+          raw.html_url !== `https://github.com/${repository}/issues/${number}` ||
+          (raw.state !== 'open' && raw.state !== 'closed')) {
+        throw new Error('Invalid issue');
+      }
+      const reason = raw.state_reason;
+      const stateReason = reason === 'completed' || reason === 'not_planned' || reason === 'reopened' ? reason : null;
+      return { number, url: raw.html_url, state: raw.state, stateReason };
+    },
+    async readBranch(repository, token, branch) {
+      if (!branch || branch.length > 255 || /[\r\n\0\s]/u.test(branch)) throw new Error('Invalid branch');
+      const encoded = branch.split('/').map(encodeURIComponent).join('/');
+      const response = await fetchImpl(`${githubApi}${root(repository)}/git/ref/heads/${encoded}`, {
+        headers: { Accept: 'application/vnd.github+json', Authorization: `${['Bear', 'er'].join('')} ${token}`,
+          'X-GitHub-Api-Version': '2022-11-28' },
+        signal: AbortSignal.timeout(10_000), redirect: 'error',
+      });
+      if (response.status === 404) return { name: branch, exists: false };
+      const raw = await readResponse(response);
+      const ref = Array.isArray(raw) ? null : record(raw);
+      return { name: branch, exists: ref?.ref === `refs/heads/${branch}` };
+    },
+    async listBranches(repository, token) {
+      const items = await readPages(
+        createRequestLimiter(fetchImpl, token),
+        `${root(repository)}/branches`,
+        AbortSignal.timeout(25_000),
+      );
+      const names = new Set<string>();
+      for (const value of items) {
+        const item = record(value);
+        if (!item || typeof item.name !== 'string' || item.name.length === 0 || item.name.length > 255) {
+          throw new FactoryBoardReadError('source', 'invalid_response');
+        }
+        names.add(item.name);
+      }
+      return [...names];
     },
     async read(repository, token, closedSince) {
       if (!repositoryPattern.test(repository) || !token || token.length > 4096 ||
@@ -668,10 +841,38 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
   };
 }
 
+export interface CachedFactoryBoardSourceSummary {
+  readonly openIssueNumbers: ReadonlySet<number>;
+  readonly openPullRequests: readonly FactoryBoardPullRequestSource[];
+}
+
+interface CachedFactoryBoardSourceEntry {
+  expiresAt: number;
+  invalidated: boolean;
+  summary: CachedFactoryBoardSourceSummary;
+}
+
+interface CachedFactoryBranchesEntry {
+  expiresAt: number;
+  invalidated: boolean;
+  branches: ReadonlySet<string>;
+}
+
+interface FactoryBranchesSnapshot {
+  entry: CachedFactoryBranchesEntry;
+  failure?: unknown;
+}
+
+interface PendingFactoryBranches {
+  dirty: boolean;
+  promise: Promise<FactoryBranchesSnapshot>;
+}
+
 interface CachedFactoryBoard {
   expiresAt: number;
   invalidated: boolean;
   board: FactoryBoard;
+  source?: CachedFactoryBoardSourceSummary;
 }
 
 interface FactoryBoardCacheSnapshot {
@@ -687,15 +888,144 @@ interface PendingFactoryBoard {
 export class FactoryBoardCache {
   private readonly entries = new Map<string, CachedFactoryBoard>();
   private readonly pending = new Map<string, PendingFactoryBoard>();
+  private readonly sources = new Map<string, CachedFactoryBoardSourceEntry>();
+  private readonly branches = new Map<string, CachedFactoryBranchesEntry>();
+  private readonly pendingBranches = new Map<string, PendingFactoryBranches>();
 
   constructor(private readonly now: () => number = Date.now, private readonly ttlMs = 60_000) {}
+
+  recordSource(projectId: string, source: FactoryBoardSource): void {
+    const now = this.now();
+    const openIssueNumbers = new Set(
+      source.issues.filter((issue) => issue.state === 'open').map((issue) => issue.number),
+    );
+    const summary: CachedFactoryBoardSourceSummary = {
+      openIssueNumbers,
+      openPullRequests: source.pullRequests,
+    };
+    const entry: CachedFactoryBoardSourceEntry = {
+      expiresAt: now + this.ttlMs,
+      invalidated: false,
+      summary,
+    };
+    this.sources.delete(projectId);
+    this.sources.set(projectId, entry);
+    const cachedBoard = this.entries.get(projectId);
+    if (cachedBoard) cachedBoard.source = summary;
+    if (this.sources.size > 32) {
+      const [oldest, evicted] = this.sources.entries().next().value!;
+      evicted.invalidated = true;
+      evicted.expiresAt = Math.min(evicted.expiresAt, now);
+      this.sources.delete(oldest);
+    }
+  }
+
+  getCachedSource(
+    projectId: string,
+    options?: { allowStale?: boolean },
+  ): (CachedFactoryBoardSourceSummary & { stale: boolean }) | null {
+    const now = this.now();
+    const cached = this.sources.get(projectId);
+    if (cached) {
+      const stale = cached.invalidated || cached.expiresAt <= now;
+      if (!stale || options?.allowStale) return { ...cached.summary, stale };
+    }
+    const boardEntry = this.entries.get(projectId);
+    if (boardEntry?.source) {
+      const stale = boardEntry.invalidated || boardEntry.expiresAt <= now;
+      if (!stale || options?.allowStale) return { ...boardEntry.source, stale };
+    }
+    return null;
+  }
+
+  async getBranches(
+    projectId: string,
+    load: () => Promise<readonly string[]>,
+  ): Promise<{ branches: ReadonlySet<string>; stale: boolean; failure?: unknown }> {
+    const cached = this.branches.get(projectId);
+    if (cached && !cached.invalidated && cached.expiresAt > this.now()) {
+      this.branches.delete(projectId);
+      this.branches.set(projectId, cached);
+      return { branches: cached.branches, stale: false };
+    }
+    const pending = this.pendingBranches.get(projectId);
+    if (pending) return this.branchResult(await pending.promise);
+
+    let resolve!: (snapshot: FactoryBranchesSnapshot) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<FactoryBranchesSnapshot>((resolveSnapshot, rejectSnapshot) => {
+      resolve = resolveSnapshot;
+      reject = rejectSnapshot;
+    });
+    const owner: PendingFactoryBranches = { dirty: false, promise };
+    this.pendingBranches.set(projectId, owner);
+    void this.loadBranchesOwned(projectId, owner, load, cached).then((snapshot) => {
+      if (this.pendingBranches.get(projectId) === owner) this.pendingBranches.delete(projectId);
+      resolve(snapshot);
+    }, (error: unknown) => {
+      if (this.pendingBranches.get(projectId) === owner) this.pendingBranches.delete(projectId);
+      reject(error);
+    });
+    return this.branchResult(await promise);
+  }
+
+  private branchResult({ entry, ...diagnostic }: FactoryBranchesSnapshot): {
+    branches: ReadonlySet<string>; stale: boolean; failure?: unknown;
+  } {
+    return {
+      branches: entry.branches,
+      stale: entry.invalidated || entry.expiresAt <= this.now(),
+      ...diagnostic,
+    };
+  }
+
+  private rememberBranches(
+    projectId: string,
+    names: readonly string[],
+    invalidated: boolean,
+  ): CachedFactoryBranchesEntry {
+    const now = this.now();
+    const entry: CachedFactoryBranchesEntry = {
+      branches: new Set(names),
+      invalidated,
+      expiresAt: invalidated ? now : now + this.ttlMs,
+    };
+    this.branches.delete(projectId);
+    this.branches.set(projectId, entry);
+    if (this.branches.size > 32) {
+      const [oldest, evicted] = this.branches.entries().next().value!;
+      evicted.invalidated = true;
+      evicted.expiresAt = Math.min(evicted.expiresAt, now);
+      this.branches.delete(oldest);
+    }
+    return entry;
+  }
+
+  private async loadBranchesOwned(
+    projectId: string,
+    owner: PendingFactoryBranches,
+    load: () => Promise<readonly string[]>,
+    fallback?: CachedFactoryBranchesEntry,
+  ): Promise<FactoryBranchesSnapshot> {
+    try {
+      fallback = this.rememberBranches(projectId, await load(), owner.dirty);
+      if (owner.dirty) {
+        owner.dirty = false;
+        fallback = this.rememberBranches(projectId, await load(), owner.dirty);
+      }
+      return { entry: fallback };
+    } catch (error) {
+      if (fallback) return { entry: fallback, failure: error };
+      throw error;
+    }
+  }
 
   async get(
     projectId: string,
     load: () => Promise<FactoryBoard>,
     onCachePath?: (path: FactoryBoardCachePath) => void,
   ): Promise<{
-    board: FactoryBoard; stale: boolean; failure?: unknown;
+    board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   }> {
     const key = projectId;
     const cached = this.entries.get(key);
@@ -703,7 +1033,7 @@ export class FactoryBoardCache {
       onCachePath?.('cache_hit');
       this.entries.delete(key);
       this.entries.set(key, cached);
-      return { board: cached.board, stale: false };
+      return { board: cached.board, stale: false, ...(cached.source ? { source: cached.source } : {}) };
     }
     const pending = this.pending.get(key);
     if (pending) {
@@ -731,19 +1061,26 @@ export class FactoryBoardCache {
   }
 
   private result({ entry, ...diagnostic }: FactoryBoardCacheSnapshot): {
-    board: FactoryBoard; stale: boolean; failure?: unknown;
+    board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   } {
     // Publication can invalidate an entry after loading but before a waiter settles.
     return {
       board: entry.board,
       stale: entry.invalidated || entry.expiresAt <= this.now(),
+      ...(entry.source ? { source: entry.source } : {}),
       ...diagnostic,
     };
   }
 
   private remember(projectId: string, board: FactoryBoard, invalidated: boolean): CachedFactoryBoard {
     const now = this.now();
-    const entry = { board, invalidated, expiresAt: invalidated ? now : now + this.ttlMs };
+    const recordedSource = this.sources.get(projectId)?.summary;
+    const entry: CachedFactoryBoard = {
+      board,
+      invalidated,
+      expiresAt: invalidated ? now : now + this.ttlMs,
+      ...(recordedSource ? { source: recordedSource } : {}),
+    };
     this.entries.delete(projectId);
     this.entries.set(projectId, entry);
     if (this.entries.size > 32) {
@@ -777,18 +1114,37 @@ export class FactoryBoardCache {
   }
 
   invalidate(projectId: string): void {
+    const now = this.now();
     const cached = this.entries.get(projectId);
     if (cached) {
       cached.invalidated = true;
-      cached.expiresAt = Math.min(cached.expiresAt, this.now());
+      cached.expiresAt = Math.min(cached.expiresAt, now);
     }
     const pending = this.pending.get(projectId);
     if (pending) pending.dirty = true;
+    const source = this.sources.get(projectId);
+    if (source) {
+      source.invalidated = true;
+      source.expiresAt = Math.min(source.expiresAt, now);
+    }
+    const branchEntry = this.branches.get(projectId);
+    if (branchEntry) {
+      branchEntry.invalidated = true;
+      branchEntry.expiresAt = Math.min(branchEntry.expiresAt, now);
+    }
+    const pendingBranch = this.pendingBranches.get(projectId);
+    if (pendingBranch) pendingBranch.dirty = true;
   }
 
   invalidateAll(): void {
-    for (const projectId of this.entries.keys()) this.invalidate(projectId);
+    const projectIds = new Set([
+      ...this.entries.keys(),
+      ...this.sources.keys(),
+      ...this.branches.keys(),
+    ]);
+    for (const projectId of projectIds) this.invalidate(projectId);
     for (const pending of this.pending.values()) pending.dirty = true;
+    for (const pending of this.pendingBranches.values()) pending.dirty = true;
   }
 }
 
@@ -808,7 +1164,7 @@ export function desiredFactoryBoardStatus(
   const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
-  if (issue.labels.some((label) => workerLabels.includes(label as typeof workerLabels[number]))) return 'In progress';
+  if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
   if (linked.length > 0 && !labels.has(decisionLabel)) return 'In progress';
   if (labels.has(decisionLabel)) return 'Needs Dan';
   if (labels.has(deferredLabel) ||
@@ -817,17 +1173,55 @@ export function desiredFactoryBoardStatus(
   return 'Ready';
 }
 
-function taskOverlay(task: TaskRecord): FactoryBoardTask {
+function taskOverlay(
+  task: TaskRecord,
+  overlay: { hasClosedUnmergedPr: boolean; sessionExpired: boolean; stoppedWithoutPr: boolean },
+): FactoryBoardTask {
+  const activity = overlay.hasClosedUnmergedPr
+    ? 'Pull request closed without merging'
+    : task.state === 'Cancelled'
+      ? 'Cancelled'
+      : overlay.sessionExpired
+        ? 'Session expired'
+        : overlay.stoppedWithoutPr
+          ? 'Agent stopped without a pull request'
+          : task.activity;
   return {
     id: task.id,
     state: task.state,
     agent: task.agent,
-    activity: task.activity,
+    activity,
     attemptCount: task.attemptCount,
     branch: task.branch,
     startedAt: task.startedAt,
     latestSessionEndReason: task.latestSessionEndReason ?? null,
   };
+}
+
+function preferNewestTask(records: readonly TaskRecord[]): TaskRecord | undefined {
+  let best: TaskRecord | undefined;
+  for (const record of records) {
+    if (!best) {
+      best = record;
+      continue;
+    }
+    const recordLive = record.state !== 'Done' && record.state !== 'Cancelled';
+    const bestLive = best.state !== 'Done' && best.state !== 'Cancelled';
+    if (recordLive !== bestLive) {
+      if (recordLive) best = record;
+      continue;
+    }
+    const recordTime = Date.parse(record.createdAt);
+    const bestTime = Date.parse(best.createdAt);
+    if (Number.isFinite(recordTime) && Number.isFinite(bestTime) && recordTime !== bestTime) {
+      if (recordTime > bestTime) best = record;
+      continue;
+    }
+    if (/^\d+$/u.test(record.id) && /^\d+$/u.test(best.id)) {
+      if (BigInt(record.id) > BigInt(best.id)) best = record;
+    }
+  }
+  return best;
 }
 
 export function createFactoryBoard(
@@ -839,6 +1233,7 @@ export function createFactoryBoard(
     readonly number: number;
     readonly checks: 'pending' | 'passed' | 'failed';
     readonly taskId: string | null;
+    readonly state?: 'open' | 'merged' | 'closed';
   }[],
   now = Date.now(),
   stale = false,
@@ -855,15 +1250,53 @@ export function createFactoryBoard(
     if (issue.state === 'closed' && (!issue.closedAt || Date.parse(issue.closedAt) < cutoff ||
         Date.parse(issue.closedAt) > now)) continue;
     const linked = pullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
-    const status = issue.state === 'closed' ? 'done' : boardColumns.find(({ label }) =>
-      label === desiredFactoryBoardStatus(issue, linked))!.id;
     const linkedPullRequests = linked.map((pullRequest) => ({
       ...pullRequest,
       record: pullRequestRecords.find((record) => record.number === pullRequest.number),
     }));
     const linkedTask = linkedPullRequests.find(({ record }) => record?.taskId && tasks.has(record.taskId));
     const task = (linkedTask?.record?.taskId ? tasks.get(linkedTask.record.taskId) : undefined) ??
-      taskRecords.find((record) => record.projectId === projectId && record.issueNumber === issue.number);
+      preferNewestTask(taskRecords.filter((record) => record.projectId === projectId && record.issueNumber === issue.number));
+    const hasMergedPr = Boolean(task && (
+      task.pullRequest?.state === 'merged' ||
+      pullRequestRecords.some((record) =>
+        record.state === 'merged' &&
+        (record.taskId === task.id || (task.pullRequest != null && record.number === task.pullRequest.number)))
+    ));
+    const hasClosedUnmergedPr = Boolean(task && linked.length === 0 && !hasMergedPr && (
+      task.pullRequest?.state === 'closed' ||
+      pullRequestRecords.some((record) =>
+        record.state === 'closed' &&
+        (record.taskId === task.id || (task.pullRequest != null && record.number === task.pullRequest.number)))
+    ));
+    const sessionExpired = Boolean(
+      task &&
+      issue.state === 'open' &&
+      linked.length === 0 &&
+      !hasMergedPr &&
+      task.state === 'Running' &&
+      task.latestSessionEndReason === 'idle_expired',
+    );
+    const stoppedWithoutPr = Boolean(
+      task &&
+      issue.state === 'open' &&
+      linked.length === 0 &&
+      !hasMergedPr &&
+      task.state === 'NeedsAttention' &&
+      !task.pullRequest &&
+      (task.workerFinished === true || task.latestSessionEndReason === 'done'),
+    );
+    const needsOwnerFromTask = Boolean(task && linked.length === 0 && !hasMergedPr && (
+      hasClosedUnmergedPr ||
+      sessionExpired ||
+      task.state === 'NeedsAttention' ||
+      task.state === 'Cancelled'
+    ));
+    const status = issue.state === 'closed'
+      ? 'done'
+      : needsOwnerFromTask
+        ? 'needs_dan'
+        : boardColumns.find(({ label }) => label === desiredFactoryBoardStatus(issue, linked))!.id;
     const primaryPullRequest = linkedTask ?? linkedPullRequests[0];
     const checks = primaryPullRequest?.record?.checks;
     const card: BoardCard = {
@@ -885,7 +1318,7 @@ export function createFactoryBoard(
         draft: primaryPullRequest.draft,
         checks: checks === 'passed' ? 'passing' : checks === 'failed' ? 'failing' : checks === 'pending' ? 'pending' : 'none',
       } : null,
-      task: task ? taskOverlay(task) : null,
+      task: task ? taskOverlay(task, { hasClosedUnmergedPr, sessionExpired, stoppedWithoutPr }) : null,
     };
     columns.find(({ id }) => id === status)!.cards.push(card);
   }
@@ -967,6 +1400,7 @@ export function registerFactoryBoardRoute(app: FastifyInstance): void {
               () => logBoardPhase(request, 'release', () =>
                 readBoardStage('release', () => releases.read(project!.id))),
             ] as const);
+            app.factoryBoardCache.recordSource(project.id, source);
             return logBoardPhase(request, 'response', async () => {
               const board = createFactoryBoard(
                 project!.id,

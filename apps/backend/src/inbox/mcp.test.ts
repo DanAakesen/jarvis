@@ -89,11 +89,14 @@ describe('inbox MCP server', () => {
     const { credentials, rpc, files } = setup();
     const { credential } = await credentials.issue('ChatGPT', 'read_write');
     const call = (args: Record<string, unknown>) => rpc(credential, 'tools/call', { name: 'inbox_capture', arguments: args });
-    const first = await call({ title: 'Padel night', note: 'What: team evening.', quote: 'we should do a padel night', captureId: 'chatgpt-20261114-0001' });
+    const first = await call({ title: 'Padel night', note: 'What: team evening.', quote: 'we should do a padel night', scope: 'personal', captureId: 'chatgpt-20261114-0001' });
     expect(first.json?.result?.isError).toBeFalsy();
-    expect(first.json?.result?.structuredContent).toMatchObject({ created: true, confirmation: 'Saved to the inbox: Padel night.' });
+    expect(first.json?.result?.structuredContent).toMatchObject({ created: true, confirmation: 'Saved to Jarvis Inbox: Padel night.' });
     const [content] = [...files.values()];
     expect(content).toContain('> Dan, 14 Nov 22:41, ChatGPT: "we should do a padel night"');
+    expect(content).toContain('<!-- jarvis-inbox-scope:personal -->');
+    const scoped = await rpc(credential, 'tools/call', { name: 'inbox_items', arguments: { scope: 'personal' } });
+    expect(scoped.json?.result?.structuredContent?.items).toMatchObject([{ title: 'Padel night', scope: 'personal' }]);
     const again = await call({ title: 'Padel night, reworded', note: 'x', captureId: 'chatgpt-20261114-0001' });
     expect(again.json?.result?.structuredContent).toMatchObject({ created: false });
     expect(files.size).toBe(1);
@@ -123,7 +126,7 @@ describe('inbox MCP server', () => {
     expect((await call(write.credential, 'inbox_close', { id: '11111111', reason: 'x' })).json?.result?.isError ?? true).toBeTruthy();
     expect(files.has('Inbox/2026-11-12 Older.md')).toBe(true);
     const closed = await call(full.credential, 'inbox_close', { id: '11111111', reason: 'binned' });
-    expect(closed.json?.result?.structuredContent).toMatchObject({ confirmation: 'Closed in the inbox: Older.' });
+    expect(closed.json?.result?.structuredContent).toMatchObject({ confirmation: 'Closed in Jarvis Inbox: Older.' });
     expect(files.has('Inbox/Closed/2026-11-12 Older.md')).toBe(true);
     const outside = (await call(full.credential, 'inbox_close', { path: 'Personal/Task inbox.md', reason: 'x' })).json;
     expect(outside?.error ?? outside?.result?.isError).toBeTruthy();

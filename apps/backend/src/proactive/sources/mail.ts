@@ -14,7 +14,7 @@ interface MailFactData {
   observedAt: string;
 }
 
-function decodeHeaderWords(value: string): string {
+export function decodeHeaderWords(value: string): string {
   return value.replace(/=\?([^?\s]+)\?([bq])\?([^?]*)\?=/giu, (word, charset: string, encoding: string, data: string) => {
     try {
       let bytes: Buffer;
@@ -33,7 +33,7 @@ function decodeHeaderWords(value: string): string {
   });
 }
 
-function senderName(value: string): string | undefined {
+export function senderName(value: string): string | undefined {
   const match = /^(.*?)\s*<([^<>]+)>$/u.exec(value.trim());
   const address = (match?.[2] ?? value).trim();
   const at = address.lastIndexOf('@');

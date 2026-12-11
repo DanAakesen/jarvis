@@ -7,6 +7,7 @@ import { Loader } from './Loader';
 import { StateMessage } from './StateMessage';
 import { saveSignInReturnPath } from './auth';
 import { ItemActionControls } from './ProactiveItemActions';
+import { InboxSection } from './InboxSection';
 import { ProactiveItemPage as LegacyProactiveItemPage } from './ProactiveItemPage';
 import {
   copenhagenClock, formatTime, isProactiveItem, isProactiveStatus, isRecord, isRun,
@@ -155,6 +156,15 @@ function BackgroundStatus({ status, now }: { status: ProactiveStatus; now: numbe
   const background = status.background;
   if (!background) return <p role="status">Background PI status is unavailable.</p>;
   const stateTime = background.situation.asOf;
+  const digest = background.lastDigest;
+  const outreach = background.lastOutreach;
+  const reflection = background.lastReflection;
+  const digestLabel = digest?.outcome === 'digest sent outreach' ? 'Sent an update'
+    : digest?.outcome === 'digest chose silence' ? 'Reviewed changes and stayed quiet'
+    : digest?.outcome === 'digest outreach held' ? `Reviewed changes. ${digest.reason ?? 'Delivery was held.'}` : null;
+  const outreachLabel = outreach?.outcome === 'sent' ? 'Sent an update'
+    : outreach?.outcome === 'quiet' ? 'Chose silence'
+    : outreach?.outcome === 'held' ? `Delivery held. ${outreach.reason ?? 'The update could not be sent.'}` : null;
   return <div className="proactive-background-status">
     <p><strong>{background.enabled ? 'On' : 'Off'}</strong> — {background.today.usedTurns} of {background.today.allowedTurns} combined background turns used today.</p>
     <dl>
@@ -171,6 +181,9 @@ function BackgroundStatus({ status, now }: { status: ProactiveStatus; now: numbe
         <dd>{stateTime ? `Updated ${timeAgo(stateTime, now)}, revision ${background.situation.revision}` : 'No committed state yet'}</dd>
       </div>
     </dl>
+    {digest && digestLabel && <p>Last digest · {digestLabel} · {timeAgo(digest.at, now)}</p>}
+    {outreach && outreachLabel && <p>Latest proactive outreach · {outreachLabel} · {timeAgo(outreach.at, now)}</p>}
+    {reflection && <p>{reflection.profileChanged ? 'About me updated' : 'Profile reviewed'} · {timeAgo(reflection.at, now)}</p>}
     {background.situation.staleSources.length > 0 &&
       <p className="proactive-status-warning">Stale sources: {background.situation.staleSources.map((id) => sourceLabels[id]).join(', ')}.</p>}
     {background.situation.missingSources.length > 0 &&
@@ -514,11 +527,11 @@ export function ProactiveArea({ backendUrl, getAccessToken, signIn, now: injecte
       </section>
 
       <section className="proactive-block" aria-labelledby="proactive-items-heading">
-        <h2 id="proactive-items-heading" ref={itemHeading} tabIndex={-1}>Open items</h2>
-        {items.state === 'loading' && <StateMessage variant="loading" loaderVariant="rows" message="Loading open items" />}
+        <h2 id="proactive-items-heading" ref={itemHeading} tabIndex={-1}>Findings</h2>
+        {items.state === 'loading' && <StateMessage variant="loading" loaderVariant="rows" message="Loading findings" />}
         {items.state === 'error' && <StateMessage variant="error" message={items.message}
           actionLabel="Retry" onAction={() => { void loadItems(); }} />}
-        {items.state === 'loaded' && items.value.length === 0 && <StateMessage variant="empty" message="No open items" />}
+        {items.state === 'loaded' && items.value.length === 0 && <StateMessage variant="empty" message="No open findings" />}
         {items.state === 'loaded' && items.value.length > 0 && <ul className="proactive-item-list">
           {items.value.map((item) => <li key={item.id} className="proactive-item-row">
             <ItemLink item={item} />
@@ -540,6 +553,8 @@ export function ProactiveArea({ backendUrl, getAccessToken, signIn, now: injecte
           </ul>}
         </details>
       </section>
+
+      <InboxSection backendUrl={backendUrl} getAccessToken={getAccessToken} />
 
       <section className="proactive-block" aria-labelledby="proactive-sources-heading">
         <h2 id="proactive-sources-heading">Sources</h2>

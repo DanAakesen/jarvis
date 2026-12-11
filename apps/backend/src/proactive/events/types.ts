@@ -1,4 +1,5 @@
 import { sourceIds, type SourceId } from '../types.js';
+import type { EventPriority, EventSignals } from './priority/types.js';
 
 export const outreachTiers = ['low', 'medium', 'high'] as const;
 export type OutreachTier = typeof outreachTiers[number];
@@ -9,19 +10,102 @@ export const EVENT_DETAIL_MAX_BYTES = 4_096;
 export const EVENT_SOURCE_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/u;
 export const EVENT_KIND_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/u;
 
-// GitHub is project context. A failed deployment also arrives as an activity alert.
+// Non-GitHub signals can mirror GitHub activity without opening another review wake.
 export function isGitHubActivity(event: Pick<ProactiveEventInput, 'source' | 'kind'>): boolean {
   return event.source === 'github' || (event.source === 'alert' && event.kind === 'deployment_failure') ||
     (event.source === 'worker' && event.kind === 'task.pull_request_opened');
 }
 
+export function isDigestChange(event: Pick<ProactiveEventInput, 'detail'>): boolean {
+  return event.detail?.digest === true;
+}
+
 export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): string | undefined {
+  // The periodic review timer is retired (#2259); a review still queued is closed unread.
+  if (event.source === 'timer') return 'timer_retired';
   if (event.source === 'location' && event.kind === 'observation.unavailable' &&
       event.detail?.reason === 'location_observation_stale') return 'location_expired_context_only';
-  if (isGitHubActivity(event)) return 'github_context_only';
+  if (isDigestChange(event) && event.source !== 'weather') return undefined;
+  if (event.source === 'notes' && event.kind.startsWith('vault.')) return undefined;
+  if (event.source === 'x' && event.kind === 'watch.matched') return undefined;
+  if (isGitHubActivity(event) && event.source !== 'github') return 'github_context_only';
   if (event.source === 'notes' || event.source === 'todos' || event.source === 'x') return event.source + '_context_only';
   return event.source === 'weather' ? 'weather_context_only' : undefined;
 }
+
+export type EventClass = 'owner' | 'background';
+
+interface OwnerEventRule {
+  readonly source: string;
+  /** Exact kinds. Every kind of the source when omitted. */
+  readonly kinds?: readonly string[];
+  readonly kindPrefix?: string;
+  /** A `detail` flag that must be true for the rule to match. */
+  readonly detailFlag?: string;
+}
+
+/**
+ * The one list of what Dan has to act on. A matching event is owner class: the queue claims it before everything else and
+ * its wake answers only to the monthly cap and the daily turn fuse. Everything that matches no rule is background class:
+ * GitHub activity, observations, worker and cost signals. A wake only background events start also answers to
+ * the daily allowance in money (`dayBudget`); when it is spent they ride along in the next owner wake or scheduled run.
+ * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here. With the
+ * priority screen on (#2229) the brain claims by score first and uses this order as the tie-break; the table also decides
+ * which wakes answer to the daily allowance and orders the scheduled runs.
+ */
+export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
+  { source: 'mail', kinds: ['message.new'] },
+  { source: 'calendar', kinds: ['event.created', 'event.moved', 'event.cancelled', 'event.updated', 'event.new_or_changed', 'calendar.clash'] },
+  // A non-baseline notes event is an edit Dan made. Jarvis-made and first-poll changes are stored as baseline.
+  { source: 'notes', kindPrefix: 'vault.' },
+  { source: 'followup' },
+  { source: 'reminder' },
+  { source: 'alert' },
+  // Urgent GitHub: a failed Deploy run, and a failed CI check on the default branch (its producer only reports those).
+  { source: 'github', kinds: ['workflow_run.failure'], detailFlag: 'deployment' },
+  { source: 'github', kinds: ['check_run.failure'] },
+];
+
+function matchesOwnerRule(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>, rule: OwnerEventRule): boolean {
+  return event.source === rule.source &&
+    (!rule.kinds || rule.kinds.includes(event.kind)) &&
+    (!rule.kindPrefix || event.kind.startsWith(rule.kindPrefix)) &&
+    (!rule.detailFlag || event.detail?.[rule.detailFlag] === true);
+}
+
+export function eventClass(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): EventClass {
+  return OWNER_EVENT_RULES.some(rule => matchesOwnerRule(event, rule)) ? 'owner' : 'background';
+}
+
+export function isOwnerEvent(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): boolean {
+  return eventClass(event) === 'owner';
+}
+
+/** Claim order: owner class first, then the order events arrived. Background starvation is bounded by that arrival order. */
+export function compareEventsForClaim(
+  left: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
+  right: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
+): number {
+  return Number(!isOwnerEvent(left)) - Number(!isOwnerEvent(right)) ||
+    left.receivedAt.getTime() - right.receivedAt.getTime();
+}
+
+const sqlLiteral = (value: string) => `N'${value.replaceAll("'", "''")}'`;
+const sqlLikePattern = (prefix: string) => sqlLiteral(prefix.replace(/[%_[]/gu, '[$&]') + '%');
+
+/** The same rules as SQL over `source`, `kind` and `detail_json`, for ordering rows in the database. */
+export const OWNER_EVENT_SQL_PREDICATE = '(' + OWNER_EVENT_RULES.map(rule => {
+  const parts = [`source = ${sqlLiteral(rule.source)}`];
+  if (rule.kinds) parts.push(`kind IN (${rule.kinds.map(sqlLiteral).join(', ')})`);
+  if (rule.kindPrefix) parts.push(`kind LIKE ${sqlLikePattern(rule.kindPrefix)}`);
+  if (rule.detailFlag) {
+    parts.push(`JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, ${sqlLiteral('$.' + rule.detailFlag)}) = N'true'`);
+  }
+  return `(${parts.join(' AND ')})`;
+}).join(' OR ') + ')';
+
+/** Owner class sorts first. */
+export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, received_at, id`;
 
 /** The Proactive source switch that governs a bare event source, if there is one: GitHub and Worker results belong to Factory. */
 export function eventSourceSwitch(source: string): SourceId | undefined {
@@ -63,6 +147,8 @@ export interface ProactiveEventInput {
   notBeforeAt?: Date;
   /** Record the event as already seen so a first poll never floods the model. */
   baseline?: boolean;
+  /** General facts the producer knows about its own event; they feed the priority score and nothing else. */
+  signals?: EventSignals;
 }
 
 export interface QueuedEvent {
@@ -78,6 +164,15 @@ export interface QueuedEvent {
   identity?: string | null;
   materialHash?: string | null;
   notBeforeAt?: Date | null;
+  signals?: EventSignals | undefined;
+  /** Set once the event is scored against the owner's priorities policy. */
+  priority?: EventPriority | undefined;
+  /** How many similar events were folded into this one instead of waking the brain separately. */
+  collapsedCount?: number | undefined;
+  /** Set on rows that were already waiting when scoring began: they are scored but never closed or folded away. */
+  priorityProtected?: boolean | undefined;
+  /** The receipt of the wake that held a message about this event and gave it back to wait (`returnedHold` reads it). */
+  heldOutreach?: string | undefined;
 }
 
 export interface ProactiveEventSink {

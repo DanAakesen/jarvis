@@ -1,126 +1,109 @@
-import AVFoundation
 import Foundation
 import JarvisCore
-import Speech
+import SwiftUI
 
-/// On-device-first speech-to-text for the Chat composer's dictate button.
+/// Captures a draft recording, then sends it through Jarvis's shared multilingual transcription route.
 @MainActor
 final class ChatDictation: ObservableObject {
     @Published private(set) var isListening = false
-    /// Recent microphone levels (0...1, newest last), refreshed about 20 times a second while listening.
-    @Published private(set) var levels = [Float](repeating: 0, count: ChatDictation.levelCount)
+    @Published private(set) var isTranscribing = false
+    @Published private(set) var levels = [Float](repeating: 0, count: 48)
 
-    static let levelCount = 48
+    private let audio = VoiceAudioEngine()
+    private var task: Task<Void, Never>?
+    private var deadline: Task<Void, Never>?
+    private var session = UUID()
 
-    private let engine = AVAudioEngine()
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    private var recognition = DictationSession()
-
-    static func requestAccess() async -> Bool {
-        let speech = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0 == .authorized) }
-        }
-        guard speech else { return false }
-        return await withCheckedContinuation { continuation in
-            AVAudioApplication.requestRecordPermission { continuation.resume(returning: $0) }
-        }
+    var buttonTitle: JarvisChatLocalizationKey {
+        if isListening { return .stopDictation }
+        return isTranscribing ? .transcribing : .dictate
     }
 
-    /// Streams the transcript through `update`; `base` is the text already in the field.
-    func start(locale: Locale, base: String, update: @escaping (String) -> Void) throws {
-        stop()
-        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
-            throw ChatDictationError.unavailable
-        }
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
+    var buttonImage: String {
+        if isListening { return "stop.circle.fill" }
+        return isTranscribing ? "ellipsis" : "mic"
+    }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
-        self.request = request
-
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        let recognitionID = recognition.start(base: base)
-        let meter = LevelMeter { [weak self] level in
-            Task { @MainActor in
-                guard let self, self.recognition.isActive(recognitionID) else { return }
-                self.push(level)
-            }
-        }
-        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0)) { buffer, _ in
-            request.append(buffer)
-            meter.consume(buffer)
-        }
-        levels = [Float](repeating: 0, count: Self.levelCount)
-        engine.prepare()
-        do { try engine.start() } catch {
-            stop()
-            throw error
-        }
-        isListening = true
-
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString
-            let finished = result?.isFinal == true || error != nil
-            Task { @MainActor in
-                guard let self, self.recognition.isActive(recognitionID) else { return }
-                if let text, let value = self.recognition.update(text, sessionID: recognitionID) {
-                    update(value)
+    func toggle(client: JarvisClient?, update: @escaping (String) -> Void, failed: @escaping () -> Void) {
+        if isListening { finish(); return }
+        guard task == nil else { return }
+        guard let client else { failed(); return }
+        let current = UUID()
+        session = current
+        task = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.session == current { self.stop() } }
+            let allowed = await VoiceAudioEngine.requestMicrophonePermission()
+            guard !Task.isCancelled else { return }
+            guard allowed else { failed(); return }
+            do {
+                let stream = try self.audio.startCapture(mode: .measurement)
+                self.isListening = true
+                self.deadline = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(55))
+                    guard !Task.isCancelled else { return }
+                    self?.finish()
                 }
-                if finished { self.stop() }
+                var recording = Data()
+                var lastMeterUpdate = Date.distantPast
+                for await chunk in stream {
+                    try Task.checkCancellation()
+                    let remaining = WatchLimits.dictationBytes - recording.count
+                    recording.append(contentsOf: chunk.prefix(remaining))
+                    if Date().timeIntervalSince(lastMeterUpdate) >= 0.05 {
+                        self.addLevel(for: chunk)
+                        lastMeterUpdate = Date()
+                    }
+                    if recording.count == WatchLimits.dictationBytes { self.finish(); break }
+                }
+                try Task.checkCancellation()
+                guard self.isTranscribing, !recording.isEmpty, !self.audio.didDropCapture else {
+                    failed()
+                    return
+                }
+                let text = try await client.transcribeDictationAudio(recording)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                try Task.checkCancellation()
+                if text.isEmpty { failed() } else { update(text) }
+            } catch {
+                if !Task.isCancelled { failed() }
             }
         }
     }
 
-    private func push(_ level: Float) {
+    private func finish() {
         guard isListening else { return }
-        levels.removeFirst()
-        levels.append(level)
+        isListening = false
+        isTranscribing = true
+        deadline?.cancel()
+        deadline = nil
+        audio.stop()
     }
 
     func stop() {
-        // Invalidate first: cancellation/endAudio can enqueue one final recognition callback.
-        recognition.stop()
-        guard isListening || request != nil else { return }
-        if engine.isRunning { engine.stop() }
-        engine.inputNode.removeTap(onBus: 0)
-        request?.endAudio()
+        session = UUID()
+        // A failed startup can own an active session before isListening is set.
+        audio.stop()
         task?.cancel()
-        request = nil
         task = nil
+        deadline?.cancel()
+        deadline = nil
         isListening = false
-        levels = [Float](repeating: 0, count: Self.levelCount)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        isTranscribing = false
+        levels = [Float](repeating: 0, count: levels.count)
     }
-}
 
-enum ChatDictationError: Error {
-    case unavailable
-}
-
-/// Turns audio buffers into a smoothed 0...1 level, emitted at most every 50 ms. Called on the audio thread.
-private final class LevelMeter: @unchecked Sendable {
-    private let emit: @Sendable (Float) -> Void
-    private var lastEmit = Date.distantPast
-    private var smoothed: Float = 0
-
-    init(emit: @escaping @Sendable (Float) -> Void) { self.emit = emit }
-
-    func consume(_ buffer: AVAudioPCMBuffer) {
-        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-        var sum: Float = 0
-        for index in 0..<Int(buffer.frameLength) { sum += samples[index] * samples[index] }
-        let rms = (sum / Float(buffer.frameLength)).squareRoot()
-        let decibels = 20 * log10(max(rms, 0.000_01))
-        let level = min(max((decibels + 50) / 50, 0), 1)
-        smoothed = max(level, smoothed * 0.7)
-        let now = Date()
-        guard now.timeIntervalSince(lastEmit) >= 0.05 else { return }
-        lastEmit = now
-        emit(smoothed)
+    private func addLevel(for chunk: Data) {
+        let level = chunk.withUnsafeBytes { bytes -> Float in
+            var peak = 0
+            for offset in stride(from: 0, to: bytes.count - bytes.count % 2, by: 2) {
+                let sample = bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self)
+                peak = max(peak, abs(Int(Int16(littleEndian: sample))))
+            }
+            return min(Float(peak) / 8_192, 1)
+        }
+        let previous = levels.last ?? 0
+        levels.removeFirst()
+        levels.append(max(level, previous * 0.7))
     }
 }

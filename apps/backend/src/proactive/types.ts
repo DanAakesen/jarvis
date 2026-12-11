@@ -83,10 +83,15 @@ export interface ProactiveSettings {
   monthlyBudgetDkk: number;
   backgroundTurnsPerDay: number;
   sources: Record<SourceId, boolean>;
+  /**
+   * Whether repository (GitHub) events are put on the event queue. Off unless true. It is not one of `sourceIds`: the
+   * shipped iPhone app decodes that list into a closed enum and the source tables constrain their ids, so a new id
+   * needs a client release and a migration. It is stored beside the source switches under `github` in `sources_json`.
+   */
+  repositoryEvents?: boolean;
   categories: Record<FindingCategory, boolean>;
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
-  guidance: string;
   brainInstructions?: string;
 }
 

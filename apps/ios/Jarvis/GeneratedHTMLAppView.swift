@@ -3,6 +3,19 @@ import SwiftUI
 import UIKit
 import WebKit
 
+private enum GeneratedHTMLMetrics {
+    static let chatVisualPreviewMaxHeight: CGFloat = 280
+    static let voicePanelEdgeInset: CGFloat = 14
+    static let chatVisualFadeDepth: CGFloat = 14
+    static let failureMinimumHeight: CGFloat = 160
+
+    static let solidBackground = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255, alpha: 1)
+            : UIColor(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255, alpha: 1)
+    }
+}
+
 struct HTMLAppRenderer: View {
     let artifactId: String
     let runtime: WorkspaceRuntime
@@ -20,7 +33,7 @@ struct HTMLAppRenderer: View {
     @State private var attempt = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let artifact, artifact.id.caseInsensitiveCompare(artifactId) == .orderedSame {
                 let app = SandboxedHTMLApp(
                     artifact: artifact,
@@ -31,34 +44,34 @@ struct HTMLAppRenderer: View {
                 )
                 if isInlineChat {
                     app.containerRelativeFrame(.vertical) { height, _ in
-                        min(height * 0.42, JarvisDesignTokens.chatVisualPreviewMaxHeight)
+                        min(height * 0.42, GeneratedHTMLMetrics.chatVisualPreviewMaxHeight)
                     }
                     .mask {
                         VStack(spacing: 0) {
                             LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                                .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
                             Color.black
                             LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                                .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
                         }
                     }
                 } else if fullScreen {
                     app.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
+                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
                               maxHeight: voiceHeight ?? 560)
                 }
             }
             if failedArtifactID == artifactId {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     Text(text(.htmlAppLoadFailed))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisLabelledButton(title: text(.retry)) { attempt += 1 }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else if artifact?.id.caseInsensitiveCompare(artifactId) != .orderedSame {
                 JarvisLoadingView(title: text(.htmlAppLoading))
-                    .frame(maxWidth: .infinity, minHeight: 160)
+                    .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
             }
         }
         .task(id: "\(artifactId)-\(revision ?? "")-\(artifactVersion ?? 0)-\(attempt)") {
@@ -105,7 +118,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         webView.scrollView.backgroundColor = .clear
         if isVoicePanel {
             webView.scrollView.contentInsetAdjustmentBehavior = .never
-            let inset = JarvisDesignTokens.voicePanelEdgeInset
+            let inset = GeneratedHTMLMetrics.voicePanelEdgeInset
             webView.scrollView.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
             webView.scrollView.verticalScrollIndicatorInsets = webView.scrollView.contentInset
             webView.scrollView.setContentOffset(CGPoint(x: 0, y: -inset), animated: false)
@@ -173,7 +186,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
             color-scheme: \(scheme == .dark ? "dark" : "light") !important;
             --jarvis-text: \(color(.label));
             --jarvis-muted: \(color(.secondaryLabel));
-            --jarvis-background: \(color(UIColor(JarvisDesignTokens.glassSolid)));
+            --jarvis-background: \(color(GeneratedHTMLMetrics.solidBackground));
             --jarvis-accent: \(color(UIColor(palette.primaryColor)));
             --jarvis-accent-warm: var(--jarvis-accent);
             --jarvis-accent-secondary: \(color(UIColor(palette.secondaryColor)));

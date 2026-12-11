@@ -1,0 +1,56 @@
+---
+name: orchestrator
+description: Coordinate an Orchestrator session with parallel local Developer subagents working in isolated Git worktrees, tracked via GitHub issues and ready pull requests. Only load when explicitly acting as Orchestrator; default sessions remain Developers.
+---
+
+# Multi-agent orchestration
+
+Use this workflow when explicitly invoked as **Orchestrator** from the repository's root checkout (`main`). Ordinary coding sessions and delegated child threads remain **Developers** and must not run this workflow.
+
+## Role guard and compaction survival
+
+- **Role comes from explicit invocation, never from location.** Orchestrate only from the root checkout on `main`; check `git branch --show-current` and `git worktree list` before delegating. Any other session, including a delegated Developer or Reviewer, never orchestrates. If asked to orchestrate from a feature branch or task worktree, stop and tell the user.
+- **After context compaction:** Re-read this file and the repository's `PLAN.md` and `docs/agent-context.md` before issuing the next delegation or status update.
+- **Do not code delegated tasks directly.** Keep the Orchestrator focused on decomposition, issue tracking, delegation, conflict avoidance, review coordination, and status synthesis.
+
+## 1. Triage current state
+
+1. Read `p0.md` first, then the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md` and `docs/agent-context.md`.
+2. Inspect open GitHub issues, open pull requests, and recent CI status on `main`.
+3. Prioritize fixing broken required checks or failed deployments on `main` before starting new feature tracks, as `docs/agent-context.md` (Start a task) describes. A queued Deploy is not a failure.
+
+## 2. Partition work into GitHub issues
+
+1. Break the goal into the fewest coherent, non-overlapping tasks with a **single owner per file or subsystem** so parallel workers do not collide.
+2. Check existing open issues first; do not duplicate an existing issue.
+3. Create or update GitHub issues (`gh issue create` / `gh issue edit`) with clear scope, file boundaries, dependencies, and verifiable acceptance criteria. Follow any repository board/label conventions documented in `docs/agent-context.md`.
+
+## 3. Delegate to parallel local Developers
+
+1. Use your environment's subagent/delegation capability to spawn one fresh **Developer** session per independent issue, each in its own **isolated local Git worktree** branched from current `origin/main`. Create every worktree under one dedicated worktree root outside the root checkout, and never write a machine-specific absolute path into repository documents.
+2. Keep execution strictly local; never create paid cloud sandboxes or billable remote runs without explicit user approval.
+3. Apply the `CopilotLocal` worker label to the issue when you delegate it; the Developer treats that label as its own claim, not as "taken". Do not apply `Copilot` by hand: it is the cloud agent's label and no workflow manages it. Do not assign the `Copilot` user either: that starts a billed cloud session and needs the owner's explicit approval.
+4. Start every delegated Developer prompt with an explicit role contract:
+
+```text
+Role: Developer (single-issue worker). Do NOT act as Orchestrator, create new issues, delegate further, or merge. The Orchestrator merges your PR.
+Issue: #<N> (<short title>)
+Scope & files: <exact scope and boundaries>
+Worktree: isolated local Git worktree off origin/main, under the dedicated worktree root.
+Labels: the issue already carries the `CopilotLocal` worker label. That label is YOUR claim, not another worker's, so do not stop on it. Do not change labels or assignees.
+Requirements:
+1. Follow AGENTS.md / .github/copilot-instructions.md and docs/agent-context.md (including issue labels, offline checks, and PR title/reference format).
+2. Implement the smallest coherent change, add focused tests, and update affected project docs in the same PR, except `PLAN.md` and `docs/decisions.md`: put the decision text in the PR description under a heading "Decision" and leave those two files to the Orchestrator.
+3. Run the relevant offline checks and verify the diff.
+4. Push the branch and open one ready PR referencing #<N> (Fixes #<N> or Refs #<N> per repo rules).
+5. Report back: PR URL, summary of changes, exact checks run and results, and any unverified behavior or blockers.
+```
+
+## 4. Coordinate, review, and report
+
+1. Monitor active Developer threads and resolve cross-task questions or blockers without breaking file isolation.
+2. When a Developer opens a ready PR, decide whether it needs an **independent code review**. It does only when the change touches production data (mail, calendar, notes, database), sign-in and permissions, infrastructure and deploy (including Deploy, its scripts and the release gate), workflows that use secrets, OIDC, permissions or the Runner deploy, or is a large iPhone change; documentation, skills, other workflows and small fixes need none. When one is needed, delegate it (ideally using a different model or provider than the author) against the exact PR head SHA. The Reviewer is read-only: no edits, commits, merges or GitHub comments. It reports the head SHA reviewed, a verdict and findings by severity.
+3. Route review findings, when there is a review, back to the owning Developer until review threads are resolved, High findings are fixed and Mediums are fixed or tracked. **CI result** must be green on the exact head SHA either way. `docs/agent-context.md` (Merge and release procedure) owns the merge gate. Once it is met on the exact head SHA, you merge the PR. A Developer or Reviewer never merges.
+4. If multiple PRs touch shared files or docs, coordinate rebase/re-qualification order after each merge to `main`. Batch coordinated merges instead of repeatedly updating iOS PRs, whose macOS checks restart on each update.
+5. After a Developer's PR has merged to `main` (confirm with `gh pr view <N> --json state`), add the PR description's "Decision" text to `docs/decisions.md` (newest first) and update `PLAN.md` from the actual outcome, in a `docs:` pull request, never a direct push to `main` (a direct push breaks the exact-tree qualification of the next Deploy). Developers never edit these two files, so this is the only place they change. Then remove that Developer's worktree with `git worktree remove <path>` and its local branch with `git branch -D <branch>`. Leave the worktree and branch of any PR that has not merged.
+6. Keep user updates concise: active issues, worker assignments, PR links, check status, and decisions needed.

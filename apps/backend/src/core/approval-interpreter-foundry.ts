@@ -1,13 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import type { ModelCatalogue } from '@jarvis/contracts';
-import type { ApprovalModelPort } from './approval-interpreter.js';
+import type { ApprovalModelPort, ApprovalModelPrompt } from './approval-interpreter.js';
 import { isRoleModelSupported } from './model-catalog.js';
 import type { FoundryModelUsage } from './usage.js';
 
-const MAX_REQUEST_BYTES = 40 * 1024;
+export const MAX_APPROVAL_REQUEST_BYTES = 40 * 1024;
+const MAX_APPROVAL_MODEL_NAME_CHARS = 256;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const MAX_CONTENT_BYTES = 2 * 1024;
 const LOW_EFFORTS = ['none', 'minimal', 'low'] as const;
+
+/** Conservative full-request measurement used before exposing a private Vault proposal to the model. */
+export function approvalRequestFits(prompt: ApprovalModelPrompt): boolean {
+  const body = JSON.stringify({
+    model: 'x'.repeat(MAX_APPROVAL_MODEL_NAME_CHARS),
+    reasoning_effort: 'minimal',
+    response_format: { type: 'json_object' },
+    max_completion_tokens: 1_024,
+    messages: [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user },
+    ],
+  });
+  return Buffer.byteLength(body, 'utf8') <= MAX_APPROVAL_REQUEST_BYTES;
+}
 
 export interface ApprovalModelSelection {
   readonly model: string;
@@ -24,6 +40,7 @@ export interface FoundryApprovalModelOptions {
   readonly recordUsage: (usage: FoundryModelUsage) => Promise<void>;
   readonly fetcher?: typeof fetch;
   readonly maxContentBytes?: number;
+  readonly responseSchema?: { readonly name: string; readonly schema: Record<string, unknown> };
 }
 
 /**
@@ -88,17 +105,20 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     const selected = await options.selectModel(signal);
     if (!selected) return undefined;
     signal.throwIfAborted();
+    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16) return undefined;
     const body = JSON.stringify({
       model: selected.model,
       reasoning_effort: selected.reasoningEffort,
-      response_format: { type: 'json_object' },
+      response_format: options.responseSchema
+        ? { type: 'json_schema', json_schema: { ...options.responseSchema, strict: true } }
+        : { type: 'json_object' },
       max_completion_tokens: selected.maxCompletionTokens,
       messages: [
         { role: 'system', content: prompt.system },
         { role: 'user', content: prompt.user },
       ],
     });
-    if (Buffer.byteLength(body, 'utf8') > MAX_REQUEST_BYTES) return undefined;
+    if (Buffer.byteLength(body, 'utf8') > MAX_APPROVAL_REQUEST_BYTES) return undefined;
     const token = await options.getToken(options.scope, signal);
     signal.throwIfAborted();
     if (typeof token !== 'string' || token.trim().length === 0 || /[\r\n]/u.test(token)) return undefined;
@@ -130,7 +150,9 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     if (!Array.isArray(result.choices) || result.choices.length !== 1) return undefined;
     const choice = record(result.choices[0]);
     const message = record(choice.message);
-    if (choice.finish_reason !== 'stop' || message.refusal || message.tool_calls || message.function_call ||
+    const toolCalls = message.tool_calls;
+    if (choice.finish_reason !== 'stop' || message.refusal ||
+        (toolCalls != null && (!Array.isArray(toolCalls) || toolCalls.length > 0)) || message.function_call ||
         typeof message.content !== 'string' || Buffer.byteLength(message.content, 'utf8') > maxContentBytes) {
       return undefined;
     }

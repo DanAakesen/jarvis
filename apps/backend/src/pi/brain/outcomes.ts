@@ -5,17 +5,38 @@
 
 /** What one pass of the ticker decided. `idle` and `active_activation` are not here: they never looked at the queue. */
 export const brainTickOutcomes = [
-  'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_cap', 'budget_exhausted', 'quiet_hours', 'policy_changed',
-  'filtered', 'watches_unavailable', 'done', 'failed',
+  'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'budget_exhausted', 'quiet_hours',
+  'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'done', 'reflected', 'failed',
 ] as const;
 export type BrainTickOutcome = (typeof brainTickOutcomes)[number];
+
+/**
+ * Why a wake was refused, in plain words: today's allowance for background wakes is spent, the monthly cap is reached, the
+ * daily turn fuse has blown, or the last wake was less than the minimum gap ago. `pi.brain_tick` carries it as `refusedBy`.
+ */
+export const wakeRefusals = {
+  daily_budget: 'daily_allowance', budget_exhausted: 'monthly_cap', daily_cap: 'fuse', spaced: 'gap',
+} as const satisfies Partial<Record<BrainTickOutcome, string>>;
+export type WakeRefusal = (typeof wakeRefusals)[keyof typeof wakeRefusals];
+export const refusedBy = (outcome: string): WakeRefusal | undefined =>
+  Object.hasOwn(wakeRefusals, outcome) ? wakeRefusals[outcome as keyof typeof wakeRefusals] : undefined;
 
 /** Why a sweep or wake ended, or what a wake needed besides the model and could not do: the only reasons `pi.brain` may carry. */
 export const brainLogReasons = [
   'done', 'scheduled_done', 'failed', 'cancelled', 'timeout',
   'pi_not_configured', 'pi_budget_exhausted', 'pi_unavailable', 'pi_timeout', 'pi_failed', 'pi_unsupported',
-  'background_off', 'paused', 'no_sources', 'daily_cap', 'budget_exhausted', 'quiet_hours', 'policy_changed', 'spaced',
-  'satisfied_by_event', 'satisfied_by_recent_activation', 'satisfied_by_active_activation', 'situation_sources_unavailable',
-  'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'watch_cost_not_recorded', 'feedback_unavailable',
+  'background_off', 'paused', 'no_sources', 'daily_cap', 'daily_budget', 'budget_exhausted', 'quiet_hours', 'policy_changed', 'spaced',
+  'satisfied_by_active_activation', 'situation_sources_unavailable',
+  'digest_reserved', 'inbox_review_failed', 'decision_log_pending', 'budget_notice_failed', 'watches_unavailable', 'spend_record_failed', 'watch_cost_not_recorded', 'feedback_unavailable',
+  'morning_message_missing', 'morning_delivery_failed', 'priority_unavailable',
+  'action_receipt_stored', 'action_receipt_delivery_failed', 'action_receipt_abandoned',
+  'held_outreach_returned', 'held_notice_sent', 'held_notice_failed',
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
+
+export const reflectionFailureReasons = new Set([
+  'read_inputs', 'model_request', 'validate_proposal', 'write_profile', 'save_memory', 'advance_cursor',
+  'reflection_json_invalid', 'reflection_shape_invalid', 'reflection_about_me_invalid', 'reflection_memories_invalid',
+  'reflection_profile_source_invalid', 'reflection_memory_source_invalid', 'reflection_sensitive_memory_refused',
+  'reflection_empty_profile_refused', 'reflection_profile_credential_refused',
+]);

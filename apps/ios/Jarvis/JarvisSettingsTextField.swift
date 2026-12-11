@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 
 /// Settings keep their names visible after values are entered. Larger text and long
@@ -20,7 +21,7 @@ struct JarvisSettingsTextField: View {
                 stacked
             } else {
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.chatMessageSpacing) {
+                    JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .small) {
                         label.fixedSize()
                         Spacer(minLength: 0)
                         input(alignment: .trailing)
@@ -36,13 +37,13 @@ struct JarvisSettingsTextField: View {
 
     private var label: some View {
         Text(title)
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("\(identifier).label")
     }
 
     private var stacked: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             label
             input(alignment: multiline ? .leading : .trailing)
         }

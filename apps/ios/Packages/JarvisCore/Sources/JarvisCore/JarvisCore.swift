@@ -162,6 +162,9 @@ public struct JarvisNavigationPathUpdate {
 }
 
 public enum JarvisSidebarGesturePolicy {
+    /// Width in points reserved for the drawer at the screen edge.
+    public static let edgeWidth: Double = 20
+
     /// A finished edge swipe opens the drawer when it is mostly horizontal, travels toward the
     /// drawer, and either covers enough of the drawer width or is a quick flick.
     public static func shouldOpen(

@@ -3,8 +3,10 @@
 Read this first when you build a Jarvis surface. The code and [DESIGN.md](../../DESIGN.md) stay authoritative.
 The [UI map](../../ui.md) lists screens in source. The [plan](../../PLAN.md) tracks device acceptance.
 
+**The iPhone app follows the approved design.** For iPhone, read [`.agents/skills/jarvis-design`](../../.agents/skills/jarvis-design/SKILL.md) first; it replaces this guide where they differ. Its tokens are in `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisDesignTokens.swift` (five themes in dark and light, spacing, radius, shadow, sizes, motion) and `JarvisDesignPalette.swift` (the colours as SwiftUI values). The shared iPhone components are in `apps/ios/Jarvis`: `JarvisDesignSystem.swift` (Geist type, motion, page background), `JarvisControls.swift` (buttons, segmented control, chips, check), `JarvisDesignComponents.swift` (panel, KPI, status, field, toggle, slider, tabs, task row, messages, composer, toast, states, theme picker), `JarvisCharts.swift` (sparkline, bars, time series, bullet meter, heatmap), `JarvisAppShell.swift` (bottom navigation, More wheel, floating bar, search bar) and `JarvisPageHeader.swift`. Geist and Geist Mono are bundled under the SIL Open Font License (`apps/ios/Jarvis/Fonts/OFL.txt`). The navy, cyan, glass and neural-network look below no longer applies to the iPhone app; it remains the reference for web and Watch until they move.
+
 Evidence labels: **Token** = a value read from code, with its file. **Decision** = agreed in `DESIGN.md` or
-`docs/decisions.md`, no token. **Suggestion** = this guide's advice for a new platform, not yet agreed.
+`docs/decisions.md`, no token.
 
 ## 1. Principles
 
@@ -15,10 +17,10 @@ Evidence labels: **Token** = a value read from code, with its file. **Decision**
 - **Glass defaults to a neutral tint.** On iPhone, Appearance sets the page, cards, controls, selection and input colors. Individual cards inherit the shared card color until overridden. Keep the orb visible through the material and use the solid fallback with Reduce Transparency.
 - **Show real state.** Every state is honest: working, empty, failed, offline. No invented numbers.
 - **Motion has a job.** It shows what Jarvis is doing, and it stops when nobody is watching.
-- On Proactive, put **My preferences** first for standing interests. Keep the short **Advanced: review routine** collapsed.
+- Keep standing interests in **About me** and keep the **Advanced: review routine** collapsed on Proactive.
 - **One source per look.** Change a shared token or component, never a screen.
 
-Windows uses charcoal chrome and restrained blue-grey glass. The widget and desktop share a gradient derived from the selected page colour and gradient setting. The open widget and desktop paint the same opaque backdrop so wallpaper cannot shift their colours. The collapsed widget keeps its translucency. Solid mode uses the page colour on both surfaces. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
+Windows uses charcoal chrome and restrained blue-grey glass. The widget and desktop share a gradient derived from the selected page colour and gradient setting. The open widget and desktop paint the same opaque backdrop so wallpaper cannot shift their colours. The collapsed widget keeps its translucency. Solid mode uses the page colour on both surfaces. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. Windows Home is the first page on the Jarvis design system: its tokens and components live in `apps/windows/src/design` under the `.jv` class and use Geist; the other Windows pages keep the older tokens until they are rebuilt (see the [Windows README](../../apps/windows/README.md#home-and-the-design-system)). The web/iOS values below remain their platform references.
 
 ## 2. Colour
 
@@ -67,6 +69,8 @@ Semantic colours (**Token**, `styles.css`):
 
 **Native material ownership.** Settings → General → Appearance has one Gradient, Frost and Glass slider for all app-owned iPhone and Watch surfaces. Use the shared card and control components, backed by `JarvisMaterialSurface` and `JarvisMaterialSettings`. Card glow sets the upper-left highlight for every dashboard card, including Sleep. It follows Primary by default, or Secondary or a custom colour. A role can override its base tint. The renderer alone sets wash strength, backdrop frosting and lens strength. Reduce Transparency uses a solid surface. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
 
+Use the JarvisCore stack and padding components for shared spacing on iPhone, Watch, widgets and Live Activities. Widget layouts and independent Dynamic Island regions that read theme values load the saved Appearance profile at their roots.
+
 - **Decision (owner-approved Notes direction, 15 Nov):** every action button is **neutral dark smoked
   glass**. No yellow, orange or gold fill, no warm gradient. Primary labels (Save, Done, Retry) are **amber text**;
   secondary labels are neutral; disabled labels are muted. Orange survives only on task rings, with a label.
@@ -77,8 +81,10 @@ Semantic colours (**Token**, `styles.css`):
 - Web glass (**Token**): `--surface-blur` 24px dark / 16px light, `--chrome-glass-blur` 10px, `--readability-glass-blur` 16px,
   `--glass-hover` 9% and `--glass-pressed` 14% of `--text`, `--glass-rim-light` `rgb(255 255 255 / 34%)` dark.
 - **Rule:** text sits on `--surface-translucent`, never on raw blur, so contrast stays stable over the moving background.
-- **Suggestion (Windows):** build the fill with `backdrop-filter: blur()` plus the fill above. Do not use bright
-  Mica or Acrylic tints; the result must stay neutral and dark.
+- **Token (Windows):** glass is a `backdrop-filter: blur()` plus a fill; the blur scales with `--finish-frost` from
+  Appearance (`apps/windows/src/design/shell.css`, `composer-glass.css`). The app does not use Mica or
+  Acrylic. The device preference "Reduce transparency" (`html[data-transparency="solid"]`) replaces the glass with
+  solid fills; the composer also follows `prefers-reduced-transparency`. The navigation rail is a solid surface.
 - Borders are structure only (`--rule`, `--control-rule`). Selection is a whole lit surface, never an edge.
 
 ## 4. Typography and spacing
@@ -89,8 +95,14 @@ Semantic colours (**Token**, `styles.css`):
   `clamp(28px, 4vw, 40px)`. Line heights: body 1.55, prose 1.45, heading 1.3, tight 1.2.
 - **Decision:** page titles are bold, left-aligned, about 32pt on iOS (`JarvisPageScaffold`). White text, no gradient text.
 - **Token:** spacing 4, 8, 12, 16, 24, 32, 48px (`--space-1` to `--space-7`); a compact density multiplies by 0.8.
-- **Token:** radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills only
-  for noninteractive status). iOS: `surfaceCornerRadius` 16, `surfaceRadius` 24.
+- **Token:** web radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills
+  only for noninteractive status; `apps/web/src/styles.css`). Appearance → Corner radius overrides the first three
+  through `--theme-radius`.
+- **Token:** iOS corner roles (`JarvisThemeSpec.baseline`): tiny 4 pt, control 10 pt, card 16 pt, surface 24 pt, pill 999.
+  Dashboard cards, list rows, shared controls and sheets use the surface role. The card role covers the Apple Maps card,
+  generated windows and success feedback. Appearance → Corner radius (0–24 pt) sets the surface role and scales tiny,
+  control and card with it; the pill stays 999. This includes the composer rim, joined row corners, photo masks and the
+  Voice panel overlay.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.
@@ -189,15 +201,15 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
   62% in light, with lines at `intensity` 0.7 so text stays legible. Voice and the opening use intensity 1.
 - **Still pose (Token):** `stillTime = stillFlow = 2.6` (`jarvis-orb-motion.ts`). Reduce Motion and a Settings
   switch ("Background motion") both draw it. A Live Activity or widget draws the still orb for its state.
-- **Suggestion (Windows widget):** an always-visible widget defaults to `calm`, goes `full` only while Jarvis works or
-  speaks, and returns to `calm` afterwards.
+- **Token (Windows):** Windows draws no field. Its orb is the particle orb of the Jarvis design system
+  (`apps/windows/src/orb/`); with Reduce Motion, or with Background motion off in Appearance, it is a still picture.
 
 ### 5.4 The orb itself (web Canvas 2D, `jarvis-lattice-painter.ts`)
 
 - Sphere fills 0.97 of half the canvas (`latticeRadiusFraction`). Glass body is a radial gradient:
   `rgba(3,8,19,0.92)` at 0, `rgba(4,13,31,0.92)` at 0.72, `rgba(6,26,62,0.95)` at 1.
-- Network inside: 112 nodes in three layers, 262 connections, seed 1834 (`latticeSeed`), golden-tested in
-  `jarvis-lattice.golden.json`. Connections blend cyan → teal → amber with distance from the heart.
+- Network inside: 112 nodes in three layers, 262 connections, seed 1834 (`latticeSeed`). The Swift model once generated
+  `jarvis-lattice.golden.json`; no CI test pins it any more. Connections blend cyan → teal → amber with distance from the heart.
 - Draw order, all additive: heart haze, edges, dots with halos, signals, hot heart (tiny pale spark
   `rgb(255,237,199)` only at the centre), blue rim falloff, then the conic limb: cyan upper left, amber lower right.
 - Edges are merged into a few Path2D batches by colour (6 buckets) and opacity (12 buckets of 0.07), so a frame costs
@@ -210,8 +222,9 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
 
 - **Cheap path.** Skip every additive glow pass; keep the crisp lines, nodes and pulses; drop to 20 fps (full) or
   10 fps (calm). iOS uses it in the Simulator (software rendering) and in Low Power Mode. A 60 fps canvas of blended
-  glows starved software rendering and the capture tooling. **Suggestion (Windows):** use it on battery saver, a
-  software renderer, or a remote session.
+  glows starved software rendering and the capture tooling. The Windows field has no cheap path: it caps the canvas
+  pixel ratio at 1.5, paints at most once per 15 ms and stops while the window is hidden. It does not detect battery
+  saver, a software renderer or a remote session.
 - **Additive glow is the cost.** Each link, node and pulse has a second, wider, blended pass. That roughly doubles the
   fill work. Keep it on the quality path only.
 - **Split static and dynamic.** The network is painted once. Only signals redraw. Reuse gradients and merge strokes.
@@ -236,11 +249,16 @@ node positions, not a screenshot.
 - **Rules:** every transition survives interruption and repeated input without jumps or queued animation. Essential content
   works if animation never runs. Honour reduced motion. Stop nonessential motion off-screen or when hidden.
 - Composer rim (**Token**, `JarvisRim`): one lap of light every 16s idle, 8s typing, 5s listening, 4s thinking; 15 fps.
+  The Chat and Home composer and user message bubbles pair one accent perimeter with a tinted material fill at the same resolved corner radius.
 
 ## 7. Components and patterns worth copying
 
 - **Controls:** glass icon button (44pt, stone icon), labelled button (text, optional icon, no large fill), menu button,
   sheet confirm (check) and sheet close (X). Busy buttons keep their width, show a loader and stay disabled.
+- **Swipe rows:** use `jarvisSwipeRow` across iPhone pages. Each revealed action has a round glass icon and a separate
+  caption inside one touch target. The revealed area shows the page background across the full row height, including the
+  space above and below the buttons. The row outline ends at the edge of the revealed actions. Red identifies destructive
+  icons. A swipe reveals actions and a tap executes one.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.
 - **Opening screen:** on a cold start, keep the navy background dark in either appearance. Centre the orb and the white
@@ -251,8 +269,7 @@ node positions, not a screenshot.
   notes…"), not a canned spinner.
 - **Tool activity:** a running row traces the icon outline and shimmers the action label, without pulsing the icon.
   Reduce Motion leaves the status readable without animation. Groups reflect the worst child state.
-- **Notes graph:** label the folder clusters. Ring notes with open tasks and show the actual task count in the
-  selected-note preview.
+- **Notes graph:** the iPhone Graph follows the `jarvis-design` card `ScreenPhoneGraph` (see `DESIGN.md`).
 - **Watch Chat and Voice:** collapse Chat to Reply only when no draft, dictation or call would be interrupted. In
   focused Voice, replace the composer and start control with Mute and End for the same session.
 - **Status under the orb:** unframed white text with a soft shadow. Transient feedback is a bottom-right smoked-glass toast
@@ -281,6 +298,7 @@ node positions, not a screenshot.
 | Shared controls and `jarvisGlassSurface` | `apps/ios/Jarvis/JarvisControls.swift`, `JarvisPageHeader.swift` |
 | Orb colours, motion model, lattice | `apps/web/src/jarvis-orb-appearance.ts`, `jarvis-orb-motion.ts`, `jarvis-lattice.ts`, `jarvis-lattice-painter.ts` |
 | Neural background | `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`, `DESIGN.md` |
+| Windows orb | `apps/windows/src/orb/particle-orb.ts`, [README](../../apps/windows/src/orb/README.md) |
 | Opening layout | `apps/ios/Jarvis/JarvisOpeningView.swift` and `JarvisCore/Opening/JarvisOpening.swift` |
 | Current screen behaviour and composition | [DESIGN.md](../../DESIGN.md) |
 | Dated design decisions | [Decision log](../decisions.md) |
@@ -291,13 +309,14 @@ node positions, not a screenshot.
 
 - **iOS is the reference for behaviour:** states, the neural background, glass buttons, opening and recovery flows.
   The [plan](../../PLAN.md) tracks device acceptance.
-- **The web has the tokens.** `styles.css` is the one canonical value source and the web orb already paints on Canvas 2D.
-  A Windows widget should reuse web tokens (CSS variables) and the web orb code rather than re-measure the iOS look.
-- **The web has no neural background yet.** For the widget, port `JarvisNeuralNetwork`, `JarvisNeuralScene` and
-  `JarvisNeuralMotion` (pure maths) and paint with Canvas 2D or WebGL as in section 5. Check the golden tests still pass.
-- Where the web and iOS disagree, the newer decision wins. The web's `.primary-button` still uses a tonal fill (P14-07,
-  18 Oct); the newer Notes direction (15 Nov) says neutral smoked glass with amber text. Follow the newer one.
-- A Windows widget has no Live Activity or Dynamic Island. Map them to the still orb for each phase, as iOS does.
+- **The web has the tokens.** `styles.css` is the one canonical value source and the web orb paints on Canvas 2D. The
+  Windows app shares neither: it draws the particle orb of the Jarvis design system (`apps/windows/src/orb/`), and
+  `apps/windows/src/styles.css` defines its own variables.
+- **The web and Windows have no neural background.**
+- Where the web and iOS disagree, the newer decision wins. The web's `.primary-button` uses the `--primary-action` fill
+  (`apps/web/src/styles.css`); the newer Notes direction (15 Nov) says neutral smoked glass with amber text. Follow the
+  newer one.
+- The Windows app has no Live Activity or Dynamic Island.
 
 ### Generated windows on iPhone
 

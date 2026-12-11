@@ -1,10 +1,10 @@
 # Capture to the inbox from an iPhone or Apple Watch Shortcut
 
-Status: **unverified on a device.** The endpoint is tested in CI with a fake vault; the Shortcut steps below follow Apple's documented actions but have not been run on a phone or watch yet. Needs `JARVIS_INBOX_ENABLED=true` on the backend.
+The capture endpoint has automated coverage. The Shortcut steps below still need verification on a phone or watch. Enable `JARVIS_INBOX_ENABLED=true` and activate SQL Inbox storage with the [operational document cutover](../agent-context.md#operational-document-cutover) before trying them.
 
 ## What you get
 
-Say or type a thought, tap the Shortcut, and it becomes a note in the vault's `Inbox/` folder. Jarvis keeps your words verbatim, structures the note (one note per thought), and follows up later. The Shortcut holds a **write-only capture credential**: it can add inbox items and nothing else, so a lost phone cannot read your inbox, notes or anything else.
+Say or type a thought and tap the Shortcut. Jarvis saves one item per thought in your Inbox and keeps your original words for follow-up. Find it under Proactive → Inbox. The Shortcut’s **write-only capture credential** can add items.
 
 ## 1. Get a capture credential
 
@@ -37,7 +37,7 @@ Limits: up to 4000 characters of text; at most 60 captures a minute. Any message
 - **iPhone:** add to the Home Screen, the Action Button, a Back Tap, or "Hey Siri, Inbox".
 - **Apple Watch:** Shortcuts that use Dictate Text run on the Watch. Open the shortcut from the Shortcuts app on the watch, or add it as a complication to a watch face.
 
-A new run makes a new capture key. If a run shows "Not saved" the item may still have landed (the outcome is unknown); check the inbox before dictating it again, because a second dictation counts as a new thought. The weekly review (a later step) merges accidental duplicates.
+A new run makes a new capture key. If a run shows "Not saved" the item may still have landed (the outcome is unknown); check the inbox before dictating it again, because a second dictation counts as a new thought. When nudges are enabled, the Sunday weekly review rewrites the item to keep so it covers both and asks whether the duplicate can be closed; it cannot close anything itself.
 
 ## Not built
 

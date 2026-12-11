@@ -17,8 +17,8 @@ import {
   attachmentIds, attachmentVisionFake, createAttachmentsFake, createAwayModeFake, createBackgroundJobFake, createCodexRenewalFake,
   createContainerAppScalerFake, createConversationSummaryFake, createCredentialStatusFake, createLogAnalyticsFetch, createModelCatalogueFake,
   createModelDeploymentFake, createNotesFolderOrderFake, createNowFeedFake, createOwnerInteractionsFake, createPhoneSessionFake,
-  createRecipeFake, createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
-  createWorkspaceTabFake, installConversationSearch, routineIds, seededJobIds, startRunningJobs, systemSmokeProbesFake, tabWindows,
+  createSettingsFake, createSystemStatusFake, createTaskStatusNotificationFake, createUsageFake, createWebhookDeliveryFake,
+  createWorkspaceTabFake, installConversationSearch, seededJobIds, startRunningJobs, systemSmokeProbesFake, tabWindows,
 } from './core-stubs.testkit.js';
 
 const logsAppName = 'ca-jarvis-backend-test';
@@ -42,8 +42,8 @@ const expectList = (result: unknown, key: string) => {
 };
 
 /**
- * Settings, status, jobs, usage, workspace commands, theme, presence, conversation search and attachments, routines and the
- * backend log reader and sleep switch, plus the route-only phone status, GitHub webhook and folder order modules.
+ * Settings, status, jobs, usage, workspace commands, theme, presence, conversation search and attachments, and the
+ * backend log reader and sleep switch, plus the route-only recipes compatibility, phone status, GitHub webhook and folder order modules.
  * Every store is in memory; Dan's browser tab is a fake tab that acknowledges every workspace command.
  */
 export const coreGroup: GroupFactory = (context) => {
@@ -102,11 +102,27 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'appearance', arguments: { area: 'appearance' } },
       { label: 'home brief', arguments: { area: 'homeBrief' } },
     ],
+    update_profile: [
+      { label: 'update the owner profile', arguments: { aboutMe: 'Short project updates are useful.' },
+        check: (result) => expectFields(result, { updated: ['About me'] }) },
+      { label: 'stop profile questions', arguments: { interview: false },
+        check: (result) => expectFields(result, { updated: ['Morning questions'] }) },
+    ],
     update_settings: [
       { label: 'presentation', arguments: { settings: { presentation: { showWork: false } } } },
       { label: 'chat reasoning role', arguments: { settings: { roles: { chat: { reasoningEffort: 'low' } } } } },
       { label: 'vision budget', arguments: { settings: { global: { visionDailyBudgetUsd: 2 } } } },
-      { label: 'personality', arguments: { settings: { personality: { tone: 'warm', responseStyle: 'balanced' } } } },
+      { label: 'response length', arguments: { settings: { personality: { responseStyle: 'balanced' } } } },
+    ],
+    proactive_x_watch: [
+      { label: 'list watched people and topics', arguments: { operation: 'list' },
+        check: (result) => expectList(result, 'watches') },
+      { label: 'add a verified handle with push delivery',
+        arguments: { operation: 'add', kind: 'person', handle: '@example', interest: 'Codex release dates', delivery: 'push' },
+        check: (result) => expectFields(result, { status: 'saved' }) },
+      { label: 'add a topic to Inbox',
+        arguments: { operation: 'add', kind: 'topic', interest: 'Local train service closures' },
+        check: (result) => expectFields(result, { status: 'saved' }) },
     ],
     set_jarvis_model: [
       { label: 'another chat model', arguments: { model: 'gpt-6-luna' }, check: (result) => expectFields(result, { model: 'gpt-6-luna' }) },
@@ -219,16 +235,6 @@ export const coreGroup: GroupFactory = (context) => {
         },
       },
     ],
-    task_routines: [
-      { label: 'list the routines', arguments: { action: 'list' }, check: (result) => expectList(result, 'routines') },
-      { label: 'rename a routine', arguments: { action: 'rename', id: routineIds.pcRename, name: 'Morning mix' }, check: (result) => expectFields(result, { updated: true }) },
-      { label: 'delete a routine', arguments: { action: 'delete', id: routineIds.pcDelete }, check: (result) => expectFields(result, { deleted: true }) },
-    ],
-    task_recipes: [
-      { label: 'list the routines under the legacy name', arguments: { action: 'list' }, check: (result) => expectList(result, 'recipes') },
-      { label: 'rename a routine', arguments: { action: 'update', id: routineIds.legacyRename, name: 'Weather today' }, check: (result) => expectFields(result, { updated: true }) },
-      { label: 'delete a routine', arguments: { action: 'delete', id: routineIds.legacyDelete }, check: (result) => expectFields(result, { deleted: true }) },
-    ],
     read_backend_logs: [
       { label: 'the last 15 minutes', arguments: {}, check: (result) => expectFields(result, { status: 'ok', trust: 'untrusted_evidence' }) },
       { label: 'a window of one hour with a limit', arguments: { start: isoSecondsAgo(2 * 3_600), end: isoSecondsAgo(3_600), limit: 10 }, check: (result) => expectFields(result, { status: 'ok' }) },
@@ -242,7 +248,7 @@ export const coreGroup: GroupFactory = (context) => {
       core,
       conversation,
       createSleepModule(scaler),
-      createRecipeModule(createRecipeFake()),
+      createRecipeModule(),
       createBackendLogsModule({
         config: logsConfig,
         getToken: async () => 'conformance-log-analytics-token',

@@ -48,6 +48,26 @@ public enum JarvisInsightsFailure: Equatable, Sendable {
     }
 }
 
+/// Decodes a list one element at a time: an element that does not decode is left out, so it cannot blank the rest.
+struct JarvisLossyArray<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    private struct Skipped: Decodable {}
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var elements: [Element] = []
+        while !container.isAtEnd {
+            if let element = try? container.decode(Element.self) {
+                elements.append(element)
+            } else {
+                _ = try container.decode(Skipped.self)
+            }
+        }
+        self.elements = elements
+    }
+}
+
 /// Date helpers shared by the three pages. Dates are shown in Danish time, like the web app.
 public enum JarvisInsightsDates {
     public static let timeZone = TimeZone(identifier: "Europe/Copenhagen") ?? TimeZone(secondsFromGMT: 0)!

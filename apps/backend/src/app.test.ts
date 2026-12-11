@@ -5,8 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type BuildAppOptions } from './app.js';
 import { loadConfig } from './config.js';
 import type { ConversationStore } from './core/conversation-store.js';
+import { coreModule } from './core/index.js';
+import { createRecipeModule } from './core/recipe-management.js';
+import { createAwayModeStore } from './database/away-mode-store.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
+import { createSystemStatusReader } from './system-status.js';
 import type { WatchTranscriber } from './voice/watch-transcription.js';
 
 const staticOrigin = 'https://fixture.azurestaticapps.net';
@@ -164,8 +168,7 @@ describe('Fastify backend', () => {
     const transcribe = vi.fn<WatchTranscriber>(async (_audio, requestSignal, stage) => {
       signal = requestSignal;
       stage?.('token_acquired');
-      stage?.('recognizer_started');
-      stage?.('audio_written');
+      stage?.('transcription_requested');
       started();
       return new Promise(() => {});
     });
@@ -182,8 +185,8 @@ describe('Fastify backend', () => {
     expect(response.json()).toEqual({ error: 'Transcription timed out' });
     expect(signal?.aborted).toBe(true);
     const logs = records.map((record) => JSON.parse(record) as { msg?: string; stage?: string; durationMs?: number; status?: string; reason?: string });
-    for (const stage of ['request_accepted', 'owner_authenticated', 'audio_received', 'token_acquired', 'recognizer_started',
-      'audio_written', 'deadline_exceeded', 'completed']) {
+    for (const stage of ['request_accepted', 'owner_authenticated', 'audio_received', 'token_acquired',
+      'transcription_requested', 'deadline_exceeded', 'completed']) {
       expect(logs.some((entry) => entry.msg === 'watch_transcription.stage' && entry.stage === stage &&
         typeof entry.durationMs === 'number')).toBe(true);
     }
@@ -194,16 +197,16 @@ describe('Fastify backend', () => {
       stage: 'audio_received', audioBytes: 2, audioMs: 0,
     }));
     expect(logs).toContainEqual(expect.objectContaining({
-      stage: 'deadline_exceeded', lastStage: 'audio_written',
+      stage: 'deadline_exceeded', lastStage: 'transcription_requested',
     }));
     expect(records.join('')).not.toContain('AAA=');
     expect(records.join('')).not.toContain('a.b.c');
     transcribe.mockResolvedValueOnce('recovered');
     expect((await call()).json()).toEqual({ text: 'recovered' });
   });
-  it('records sanitized completion outcomes and recognition stop reasons', async () => {
+  it('records sanitized completion outcomes and recognition metadata', async () => {
     const transcribe = vi.fn<WatchTranscriber>(async (_audio, _signal, stage) => {
-      stage?.('recognizer_cancelled', 'end_of_stream');
+      stage?.('first_recognized', { language: 'da' });
       return 'private speech';
     });
     const { app, records } = fixture({ watchTranscriber: transcribe });
@@ -211,22 +214,23 @@ describe('Fastify backend', () => {
     const call = () => app.inject({ method: 'POST', url: '/watch/transcribe', headers, payload: { audio: 'AAA=' } });
     expect((await call()).statusCode).toBe(200);
     transcribe.mockImplementationOnce(async (_audio, _signal, stage) => {
-      stage?.('recognizer_cancelled', 'provider_cancelled');
+      stage?.('transcription_response', { errorCode: 429 });
       throw new Error('private provider error');
     });
     expect((await call()).statusCode).toBe(503);
     transcribe.mockImplementationOnce(async (_audio, _signal, stage) => {
-      stage?.('recognizer_stopped', 'stop_awaiting_cancellation');
-      stage?.('recognizer_cancelled', 'end_of_stream');
+      stage?.('transcription_response');
       return '';
     });
     expect((await call()).statusCode).toBe(200);
     const logs = records.map(record => JSON.parse(record) as { stage?: string; status?: string; reason?: string });
     expect(logs.filter(record => record.stage === 'completed')).toEqual([
-      expect.objectContaining({ status: 'success', reason: 'end_of_stream' }),
-      expect.objectContaining({ status: 'failure', reason: 'provider_cancelled' }),
-      expect.objectContaining({ status: 'success', reason: 'end_of_stream' }),
+      expect.objectContaining({ status: 'success', reason: 'completed' }),
+      expect.objectContaining({ status: 'failure', reason: 'request_failed' }),
+      expect.objectContaining({ status: 'success', reason: 'completed' }),
     ]);
+    expect(logs).toContainEqual(expect.objectContaining({ stage: 'first_recognized', language: 'da' }));
+    expect(logs).toContainEqual(expect.objectContaining({ stage: 'transcription_response', errorCode: 429 }));
     expect(records.join('')).not.toContain('private speech');
     expect(records.join('')).not.toContain('private provider error');
   });
@@ -296,7 +300,29 @@ describe('Fastify backend', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: 'ok' });
     expect(response.headers['content-type']).toContain('application/json');
+    expect(response.headers['cache-control']).toBe('no-store');
     expect(response.headers['access-control-allow-origin']).toBeUndefined();
+    const head = await app.inject({ method: 'HEAD', url: '/health' });
+    expect(head.statusCode).toBe(200);
+    expect(head.headers['cache-control']).toBe('no-store');
+    expect(head.body).toBe('');
+  });
+  it('returns fresh subsystem health and a full response on consecutive status checks', async () => {
+    let status: 'ok' | 'down' = 'ok';
+    const database = vi.fn(async () => ({ status }));
+    const systemStatusReader = createSystemStatusReader({ database }, undefined);
+    const { app } = fixture({ systemStatusReader });
+    const headers = { authorization: 'Bearer a.b.c', 'if-none-match': '*' };
+
+    for (const next of ['ok', 'down', 'ok'] as const) {
+      status = next;
+      const response = await app.inject({ url: '/status', headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers.etag).toBeUndefined();
+      expect(response.json().entries).toContainEqual(expect.objectContaining({ id: 'database', status: next }));
+    }
+    expect(database).toHaveBeenCalledTimes(3);
   });
   it.each(['http://localhost:5173', staticOrigin])('allows only the approved origin %s', async (origin) => {
     const { app } = fixture();
@@ -364,5 +390,71 @@ describe('Fastify backend', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: 'Invalid request' });
     expect(records.join('')).not.toContain('body-secret');
+  });
+  it('serves empty compatibility responses on retired routines and recipes routes with no tools', async () => {
+    const recipeModule = createRecipeModule();
+    expect(recipeModule.tools).toEqual([]);
+    const { app } = fixture({ modules: [recipeModule] });
+    const headers = { authorization: 'Bearer a.b.c' };
+    const id = 'a'.repeat(64);
+
+    const routines = await app.inject({ method: 'GET', url: '/routines', headers });
+    expect(routines.statusCode).toBe(200);
+    expect(routines.headers['cache-control']).toBe('no-store');
+    expect(routines.json()).toEqual({ routines: [] });
+
+    const recipes = await app.inject({ method: 'GET', url: '/recipes', headers });
+    expect(recipes.statusCode).toBe(200);
+    expect(recipes.headers['cache-control']).toBe('no-store');
+    expect(recipes.json()).toEqual({ recipes: [] });
+
+    for (const url of [`/routines/${id}`, `/recipes/${id}`]) {
+      const patch = await app.inject({ method: 'PATCH', url, headers, payload: { name: 'Renamed' } });
+      expect(patch.statusCode).toBe(404);
+      expect(patch.headers['cache-control']).toBe('no-store');
+      expect(patch.json()).toEqual({ error: 'Routine not found' });
+      const del = await app.inject({ method: 'DELETE', url, headers });
+      expect(del.statusCode).toBe(404);
+      expect(del.headers['cache-control']).toBe('no-store');
+      expect(del.json()).toEqual({ error: 'Routine not found' });
+    }
+
+    expect((await app.inject({ method: 'DELETE', url: '/recipes/not-a-valid-id', headers })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/routines' })).statusCode).toBe(401);
+  });
+  it('retires presence tools and routes while keeping fixed-present reads and awayMode false', async () => {
+    const toolNames = coreModule.tools.map((tool) => tool.name);
+    expect(toolNames).not.toContain('set_presence_mode');
+    expect(toolNames).not.toContain('set_away_mode');
+
+    // Unconnected pool proves read() never queries, deletes, or rewrites dbo.settings.
+    const pool = new sql.ConnectionPool({ server: 'fixture.invalid', database: 'fixture' });
+    const awayModeStore = createAwayModeStore(pool);
+    expect(await awayModeStore.read()).toEqual({ mode: 'present', source: 'manual', changedAt: null });
+
+    const { app } = fixture({
+      modules: [coreModule],
+      awayModeStore,
+      nowFeedStore: {
+        read: async () => ({ running: [], items: [], updatedAt: '2026-10-15T12:00:00.000Z' }),
+        dismiss: async () => false,
+      },
+    });
+    const headers = { authorization: 'Bearer a.b.c' };
+
+    for (const request of [
+      { method: 'GET' as const, url: '/presence' },
+      { method: 'PUT' as const, url: '/presence', payload: { mode: 'away' } },
+      { method: 'POST' as const, url: '/now/present' },
+    ]) {
+      const authed = await app.inject({ ...request, headers });
+      expect(authed.statusCode).toBe(404);
+      expect(authed.json()).toEqual({ error: 'Not found' });
+      expect((await app.inject(request)).statusCode).toBe(401);
+    }
+
+    const nowResponse = await app.inject({ method: 'GET', url: '/now', headers });
+    expect(nowResponse.statusCode).toBe(200);
+    expect(nowResponse.json().awayMode).toBe(false);
   });
 });

@@ -1,0 +1,4 @@
+.jarvis-logo { display: inline-block; flex: none; }
+.jarvis-logo img { display: block; width: 100%; height: 100%; }
+.jarvis-logo img[data-surface=light], html[data-theme=light] .jarvis-logo img[data-surface=dark] { display: none; }
+html[data-theme=light] .jarvis-logo img[data-surface=light] { display: block; }

@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { copenhagenDayStart } from './time.js';
 import { proactiveSettingsRevision, ProactiveSettingsConflictError } from './preferences.js';
@@ -6,6 +7,7 @@ import {
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
 } from './types.js';
 import { findingAllowed, itemAllowed } from './policy.js';
+import { createMemoryPriorityPolicyStore, type PriorityPolicyStore } from './events/priority/policy.js';
 
 export const DEFAULT_NEWS_FEEDS = [
   'https://github.blog/changelog/feed/',
@@ -32,7 +34,7 @@ export function defaultProactiveSettings(): ProactiveSettings {
   return {
     paused: false,
     monthlyBudgetDkk: 100,
-    backgroundTurnsPerDay: 12,
+    backgroundTurnsPerDay: backgroundTurnAllowance.defaultValue,
     sources: {
       todos: true,
       calendar: true,
@@ -51,11 +53,10 @@ export function defaultProactiveSettings(): ProactiveSettings {
     categories: Object.fromEntries(findingCategories.map((category) => [category, true])) as Record<FindingCategory, boolean>,
     suggestionScope: 'all',
     newsFeeds: [...DEFAULT_NEWS_FEEDS],
-    guidance: '',
   };
 }
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'guidance' | 'brainInstructions'>> & {
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions' | 'repositoryEvents'>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
@@ -117,9 +118,22 @@ export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
   upsert(status: SourceStatus): Promise<void>;
 }
+export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
 export interface ProactiveSpendStore {
-  record(input: { runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date }): Promise<void>;
+  /** A call without a kind is a model turn. Scoring and rehearsal spend are stored with their own kind but count toward the same monthly cap. */
+  record(input: {
+    runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
+    kind?: ProactiveSpendKind;
+  }): Promise<void>;
+  /** Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. */
   monthTotal(month: string): Promise<number>;
+  /** The part of the month's spend that one kind accounts for. */
+  monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
+  /**
+   * The figures the daily allowance needs: everything spent in the month before `dayStart`, and what wakes and scoring spent
+   * since then. Rehearsal spend counts toward the month but not toward the day.
+   */
+  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 export interface ProactiveStore {
   settings: ProactiveSettingsStore;
@@ -127,6 +141,8 @@ export interface ProactiveStore {
   runs: ProactiveRunsStore;
   sources: ProactiveSourceStatusStore;
   spend: ProactiveSpendStore;
+  /** The owner-editable priorities document that scores queued events. */
+  priorities: PriorityPolicyStore;
 }
 
 function copyItem(item: Item): Item {
@@ -162,25 +178,29 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number; runId: string }[] = [];
+  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
+  // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
+  const clamped = (): ProactiveSettings => ({
+    ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
+    newsFeeds: [...settings.newsFeeds],
+    backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
+  });
 
   return {
     settings: {
       async read() {
-        return {
-          ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-          newsFeeds: [...settings.newsFeeds],
-        };
+        return clamped();
       },
       async patch(patch, expectedRevision) {
-        if (expectedRevision !== undefined && proactiveSettingsRevision(settings) !== expectedRevision) {
+        if (expectedRevision !== undefined && proactiveSettingsRevision(clamped()) !== expectedRevision) {
           throw new ProactiveSettingsConflictError();
         }
         const previousCategories = { ...settings.categories };
         const previousScope = settings.suggestionScope;
         const previousPaused = settings.paused;
-        const previousTurns = settings.backgroundTurnsPerDay;
+        const previousTurns = clamped().backgroundTurnsPerDay;
         const previousSources = { ...settings.sources };
+        const previousRepositoryEvents = settings.repositoryEvents === true;
         settings = {
           ...settings,
           ...patch,
@@ -211,7 +231,8 @@ export function createMemoryProactiveStore(
           }
         }
         if (previousPaused !== settings.paused ||
-            previousTurns !== settings.backgroundTurnsPerDay ||
+            previousTurns !== clamped().backgroundTurnsPerDay ||
+            previousRepositoryEvents !== (settings.repositoryEvents === true) ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||
             previousScope !== settings.suggestionScope ||
             findingCategories.some((category) => previousCategories[category] !== settings.categories[category])) {
@@ -219,10 +240,7 @@ export function createMemoryProactiveStore(
             try { listener(); } catch { /* A committed preference change remains successful. */ }
           }
         }
-        return {
-          ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-          newsFeeds: [...settings.newsFeeds],
-        };
+        return clamped();
       },
       subscribePreferencesChanged(listener) {
         preferenceListeners.add(listener);
@@ -436,9 +454,25 @@ export function createMemoryProactiveStore(
     spend: {
       async record(input) {
         if (spend.some((entry) => entry.runId === input.runId)) return;
-        spend.push({ month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId });
+        spend.push({
+          month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
+          createdAt: new Date(input.createdAt),
+        });
       },
       async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
+      async monthTotalOfKind(month, kind) {
+        return spend.filter((entry) => entry.month === month && entry.kind === kind)
+          .reduce((total, entry) => total + entry.estimatedDkk, 0);
+      },
+      async dayTotals(month, dayStart) {
+        const inMonth = spend.filter((entry) => entry.month === month);
+        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.estimatedDkk, 0);
+        return {
+          beforeDay: sum(inMonth.filter((entry) => entry.createdAt < dayStart)),
+          day: sum(inMonth.filter((entry) => entry.createdAt >= dayStart && entry.kind !== 'rehearsal')),
+        };
+      },
     },
+    priorities: createMemoryPriorityPolicyStore(),
   };
 }

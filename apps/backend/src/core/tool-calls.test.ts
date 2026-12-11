@@ -32,6 +32,37 @@ describe('the confirmation of a failed or refused tool call', () => {
       .toBe('Apple Maps found no matches within 10 km.');
   });
 
+  it('names which browser was used in plain words for browser_do and browser_do_shared', () => {
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'completed',
+      acted: false,
+      browser: 'shared internal browser tab',
+      observed: { title: 'Docs', url: 'https://example.org', elements: [] },
+    })).toBe('Observed the shared internal browser tab; nothing was clicked or changed.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'not_completed',
+      acted: false,
+      browser: 'shared internal browser tab',
+      observed: { title: 'Docs', url: 'https://example.org', elements: [] },
+    })).toBe('Not done. Could not complete the browser task in the shared internal browser tab; nothing was clicked or changed.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'completed',
+      browser: 'shared internal browser tab',
+    })).toBe('Completed the browser task in the shared internal browser tab.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'completed',
+      browser: 'internal browser',
+    })).toBe('Completed the browser task in the internal browser.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'completed',
+      browser: 'external browser (Chrome)',
+    })).toBe('Completed the browser task in the external browser (Chrome).');
+    expect(confirmToolCall('browser_do', 'error', {
+      error: 'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
+      outcomeUnknown: true,
+    })).toBe('Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.');
+  });
+
   it('is unchanged for a successful call', () => {
     expect(confirmToolCall('weather', 'ok', {})).toBe('Done: weather succeeded.');
   });

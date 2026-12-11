@@ -1,0 +1,229 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import type { ConversationStore } from '../core/conversation-store.js';
+import type { PiActionReceipt, PiActionReceiptStore } from './pi-action-receipts.js';
+
+export type PiActionReceiptConversations = Pick<ConversationStore, 'createSession'> & {
+  addProactiveMessage: NonNullable<ConversationStore['addProactiveMessage']>;
+};
+type Conversations = PiActionReceiptConversations;
+
+/** One store pair over shared data. `open` is a new service view over that data, like a restarted process. */
+export interface PiActionReceiptContractWorld {
+  open(): { readonly receipts: PiActionReceiptStore; readonly conversations: Conversations };
+}
+
+const minutes = (count: number) => count * 60_000;
+
+/**
+ * The contract between the receipt store and the conversation store that delivers a receipt: the same cases run against the memory
+ * pair (unit tests) and SQL Server (integration test), so the brain's recovery logic is tested against what SQL really does.
+ */
+export function describePiActionReceiptContract(
+  name: string,
+  create: (owner: string) => PiActionReceiptContractWorld | Promise<PiActionReceiptContractWorld>,
+): void {
+  async function start() {
+    const owner = randomUUID();
+    const world = await create(owner);
+    const { receipts, conversations } = world.open();
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const action = (runId: string, label: string): PiActionReceipt => ({
+      id: randomUUID(), runId, tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: `Added synthetic block ${label}.`,
+    });
+    const deliver = (store: Conversations, input: {
+      runId: string; hash?: string; actionReceipts?: { actionIds: string[]; claimToken?: string }; replyNotification?: boolean;
+      actionReceipt?: boolean; maxMessages?: number;
+    }) => {
+      const at = new Date();
+      return store.addProactiveMessage({
+        sessionId: session.id, text: 'Synthetic action notice', model: 'pi', language: 'en', ownerObjectId: owner,
+        runId: input.runId, textHash: input.hash ?? randomUUID().replaceAll('-', '').padEnd(64, '0'), evidence: [], followUpIds: [],
+        ...(input.actionReceipts ? { actionReceipts: input.actionReceipts } : {}),
+        ...(input.replyNotification ? { replyNotification: { ownerObjectId: owner } } : {}),
+        ...(input.actionReceipt ? { actionReceipt: true } : {}),
+        at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: input.maxMessages ?? 100,
+      });
+    };
+    const claim = (store: PiActionReceiptStore, at = new Date(), token = randomUUID(), leaseMs = minutes(1)) =>
+      store.claimReady(owner, at, token, new Date(at.getTime() + leaseMs));
+    return { owner, world, receipts, conversations, action, deliver, claim };
+  }
+  const ids = (group: { actions: readonly PiActionReceipt[] } | null) => (group?.actions ?? []).map(action => action.id).sort();
+
+  describe(`PI action receipt delivery contract: ${name}`, () => {
+    it('returns lowercase ids for a group that is ready, or old enough that its wake clearly died', async () => {
+      const t = await start();
+      expect(await t.claim(t.receipts)).toBeNull();
+      const runId = randomUUID();
+      const first = t.action(runId, 'one');
+      const second = t.action(runId, 'two');
+      await t.receipts.record({ ...first, id: first.id.toUpperCase(), runId: runId.toUpperCase() });
+      await t.receipts.record(second);
+      await t.receipts.record(second);
+      expect(await t.claim(t.receipts)).toBeNull();
+      const claimed = await t.claim(t.receipts, new Date(Date.now() + minutes(7)));
+      expect(claimed).toMatchObject({ runId });
+      expect(ids(claimed)).toEqual([first.id, second.id].sort());
+      expect(claimed!.actions.every(action => action.runId === runId && action.id === action.id.toLowerCase())).toBe(true);
+      expect(claimed!.actions.find(action => action.id === first.id)).toEqual(first);
+    });
+
+    it('claims a ready group at once, and only one claimer gets it', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const item = t.action(runId, 'ready');
+      await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      const token = randomUUID();
+      expect(await t.claim(t.receipts, new Date(), token)).toMatchObject({ runId, claimToken: token, actions: [item] });
+      expect(await t.claim(t.receipts)).toBeNull();
+    });
+
+    it.each([true, false])('stores the message and covers the receipts in one write (reply notification: %s), and a retry adds nothing', async notify => {
+      const t = await start();
+      const runId = randomUUID();
+      const item = t.action(runId, 'covered');
+      await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      const token = randomUUID();
+      expect(await t.claim(t.receipts, new Date(), token)).not.toBeNull();
+      const hash = 'a'.repeat(64);
+      const first = await t.deliver(t.conversations, { runId, hash, actionReceipts: { actionIds: [item.id], claimToken: token }, replyNotification: notify });
+      expect(first.status).toBe('stored');
+      expect(await t.claim(t.receipts, new Date(Date.now() + minutes(7)))).toBeNull();
+      const retry = await t.deliver(t.conversations, { runId, hash, actionReceipts: { actionIds: [item.id], claimToken: token }, replyNotification: notify });
+      expect(retry.status).toBe('existing');
+      expect(retry.message?.id).toBe(first.message?.id);
+    });
+
+    it('refuses a claimed write from anyone but the lease holder, and stores nothing', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const item = t.action(runId, 'leased');
+      await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      const holder = randomUUID();
+      expect(await t.claim(t.receipts, new Date(), holder)).not.toBeNull();
+      const hash = 'b'.repeat(64);
+      await expect(t.deliver(t.conversations, {
+        runId, hash, actionReceipts: { actionIds: [item.id], claimToken: randomUUID() }, replyNotification: true,
+      })).rejects.toMatchObject({ number: 51003 });
+      // The refused write left no message behind, so the holder's own delivery is a new message and not an existing one.
+      const delivered = await t.deliver(t.conversations, {
+        runId, hash, actionReceipts: { actionIds: [item.id], claimToken: holder }, replyNotification: true,
+      });
+      expect(delivered.status).toBe('stored');
+      expect(await t.claim(t.receipts, new Date(Date.now() + minutes(7)))).toBeNull();
+    });
+
+    it('covers only the listed pending receipts of the run when no claim is held, and ignores unknown ids', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const otherRun = randomUUID();
+      const listed = t.action(runId, 'listed');
+      const unlisted = t.action(runId, 'unlisted');
+      const elsewhere = t.action(otherRun, 'elsewhere');
+      for (const item of [listed, unlisted, elsewhere]) await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      await t.receipts.ready(t.owner, otherRun);
+      const stored = await t.deliver(t.conversations, { runId, actionReceipts: { actionIds: [listed.id, elsewhere.id, randomUUID()] } });
+      expect(stored.status).toBe('stored');
+      const later = new Date(Date.now() + minutes(7));
+      const next = await t.claim(t.receipts, later);
+      const rest = [next, await t.claim(t.receipts, later)];
+      const remaining = rest.flatMap(group => ids(group)).sort();
+      expect(remaining).toEqual([unlisted.id, elsewhere.id].sort());
+      expect(await t.claim(t.receipts, later)).toBeNull();
+    });
+
+    it('lets a released or expired claim be recovered by a restarted service, and shuts out the old claimer', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const item = t.action(runId, 'restart');
+      await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      const first = randomUUID();
+      const startedAt = new Date();
+      expect(await t.claim(t.receipts, startedAt, first, minutes(1))).not.toBeNull();
+      const restarted = t.world.open();
+      expect(await t.claim(restarted.receipts, new Date(startedAt.getTime() + minutes(1) / 2))).toBeNull();
+      const second = randomUUID();
+      const recovered = await t.claim(restarted.receipts, new Date(startedAt.getTime() + minutes(2)), second, minutes(1));
+      expect(recovered).toMatchObject({ runId, claimToken: second, actions: [item] });
+      await expect(t.deliver(t.conversations, { runId, actionReceipts: { actionIds: [item.id], claimToken: first } }))
+        .rejects.toMatchObject({ number: 51003 });
+      const delivered = await t.deliver(restarted.conversations, { runId, actionReceipts: { actionIds: [item.id], claimToken: second } });
+      expect(delivered.status).toBe('stored');
+      await restarted.receipts.release(t.owner, runId, second);
+      expect(await t.claim(restarted.receipts, new Date(startedAt.getTime() + minutes(9)))).toBeNull();
+
+      const another = t.action(randomUUID(), 'released');
+      await t.receipts.record(another);
+      await t.receipts.ready(t.owner, another.runId);
+      const held = randomUUID();
+      expect(await t.claim(t.receipts, new Date(), held)).not.toBeNull();
+      await t.receipts.release(t.owner, another.runId, held);
+      expect(ids(await t.claim(restarted.receipts))).toEqual([another.id]);
+    });
+
+    it('writes a receipt ahead as unconfirmed, then settles it to what the result showed, and removes one that changed nothing', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const ahead: PiActionReceipt = { ...t.action(runId, 'ahead'), certainty: 'unconfirmed', confirmation: 'I tried a change, but could not confirm it. Please check.' };
+      const nothing = t.action(runId, 'nothing');
+      await t.receipts.record(ahead);
+      await t.receipts.record(nothing);
+      await t.receipts.settle(t.owner, ahead.id.toUpperCase(), { certainty: 'confirmed', confirmation: 'Added settled block.' });
+      await t.receipts.discard(t.owner, nothing.id.toUpperCase());
+      await t.receipts.ready(t.owner, runId);
+      const claimed = await t.claim(t.receipts);
+      expect(claimed?.actions).toEqual([{ ...ahead, certainty: 'confirmed', confirmation: 'Added settled block.' }]);
+    });
+
+    it('leaves a receipt that a claim holds or a message covers as it is when it is settled or discarded late', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const item = t.action(runId, 'held');
+      await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      const token = randomUUID();
+      const at = new Date();
+      expect(await t.claim(t.receipts, at, token)).not.toBeNull();
+      await t.receipts.discard(t.owner, item.id);
+      const delivered = await t.deliver(t.conversations, { runId, actionReceipts: { actionIds: [item.id], claimToken: token } });
+      expect(delivered.status).toBe('stored');
+      await t.receipts.settle(t.owner, item.id, { certainty: 'unconfirmed', confirmation: 'Changed after delivery.' });
+      await t.receipts.discard(t.owner, item.id);
+      expect(await t.claim(t.receipts, new Date(at.getTime() + minutes(9)))).toBeNull();
+    });
+
+    it('counts a failed delivery, waits until the retry time, and stops offering a group that is given up', async () => {
+      const t = await start();
+      const runId = randomUUID();
+      const item = t.action(runId, 'failing');
+      await t.receipts.record(item);
+      await t.receipts.ready(t.owner, runId);
+      const at = new Date();
+      const first = randomUUID();
+      expect(await t.claim(t.receipts, at, first)).toMatchObject({ attempts: 0 });
+      await t.receipts.release(t.owner, runId, first, { retryAt: new Date(at.getTime() + minutes(5)), abandon: false });
+      expect(await t.claim(t.receipts, new Date(at.getTime() + minutes(1)))).toBeNull();
+      const second = randomUUID();
+      const retried = await t.claim(t.receipts, new Date(at.getTime() + minutes(6)), second);
+      expect(retried).toMatchObject({ runId, attempts: 1 });
+      expect(ids(retried)).toEqual([item.id]);
+      await t.receipts.release(t.owner, runId, second, { retryAt: new Date(at.getTime() + minutes(9)), abandon: true });
+      expect(await t.claim(t.receipts, new Date(at.getTime() + minutes(60)))).toBeNull();
+    });
+
+    it('does not count receipt messages toward the daily limit of proactive messages', async () => {
+      const t = await start();
+      for (let n = 0; n < 3; n += 1) {
+        expect((await t.deliver(t.conversations, { runId: randomUUID(), actionReceipt: true, maxMessages: 1 })).status).toBe('stored');
+      }
+      expect((await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1 })).status).toBe('stored');
+      expect((await t.deliver(t.conversations, { runId: randomUUID(), maxMessages: 1 })).status).toBe('daily_limit');
+    });
+  });
+}

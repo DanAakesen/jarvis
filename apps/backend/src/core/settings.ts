@@ -7,12 +7,13 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import { builtInModeInstructions } from './presence-instructions.js';
 import {
-  appearanceDefaults, appearanceOrbPresets, appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
+  appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, AppearanceSurfaceKey, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
@@ -25,13 +26,13 @@ export interface RoleModelSettings {
   reasoningEffort: ReasoningEffort;
 }
 
-const materialControls = ['gradient', 'frost', 'glass'] as const;
 
 export interface Settings {
   xWatchlist: XWatchlist;
   identity: {
     description: string;
   };
+  aboutMe: { text: string; interview: boolean };
   presentation: {
     showWork: boolean;
   };
@@ -49,9 +50,7 @@ export interface Settings {
     reasoning: string;
   };
   personality: {
-    tone: 'british_butler' | 'warm' | 'direct' | 'playful';
     responseStyle: 'concise' | 'balanced' | 'detailed';
-    customInstructions: string;
     modeInstructions: Record<'present' | 'away' | 'on_the_move', string>;
   };
   voice: {
@@ -102,15 +101,19 @@ export type SettingsPatch = {
 };
 
 // A null patch value removes the override so the theme's own colour applies.
-const clearableAppearanceKeys = ['accent', 'accent-secondary', 'surface-tint', 'card-glow-color', ...mobileSurfaceKeys] as const;
+const clearableAppearanceKeys = appearanceClearableKeys;
 type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[]): Promise<void>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
+
+export interface ProfileChange { readonly changedBy: 'owner' | 'pi_turn' | 'reflection'; readonly sourceMessageId?: string | null; readonly sourceMessageIds?: readonly string[]; readonly expectedText?: string }
+export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; readonly revision: number; readonly content: string; readonly changedBy: string; readonly sourceMessageId: string | null; readonly sourceMessageIds: readonly string[]; readonly changedAt: string }
 
 export class XWatchlistConflict extends Error {}
 
@@ -121,18 +124,17 @@ export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
   identity: { description: '' },
+  aboutMe: { text: '', interview: true },
   presentation: { showWork: true },
   homeBrief: {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
     maxVisibleLines: 3,
   },
   decisions: { provider: defaultDecisionProvider },
-  appearance: { theme: 'light' },
+  appearance: { theme: appearanceDefaults.theme },
   jarvis: { model: defaultRoleModels.chat, reasoning: 'none' },
   personality: {
-    tone: 'british_butler',
     responseStyle: 'concise',
-    customInstructions: '',
     modeInstructions: { ...builtInModeInstructions },
   },
   voice: {
@@ -149,6 +151,7 @@ export const defaultSettings: Settings = {
     searchTopK: 5,
     graphTextSimilarityThreshold: 0.12,
     automaticCapture: true,
+    captureHealthAndFinance: false,
   },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
@@ -177,12 +180,11 @@ export const defaultSettings: Settings = {
 
 export const settingsOptions = {
   decisionProviders,
-  themes: ['light', 'dark', 'system'],
-  backgrounds: ['living-aurora', 'daylight-studio'],
-  themeMotions: ['full', 'calm', 'reduced'],
-  themeDensities: ['compact', 'comfortable'],
+  themes: appearanceFieldSchemas.theme.enum!,
+  backgrounds: appearanceFieldSchemas.background.enum!,
+  themeMotions: appearanceFieldSchemas.motion.enum!,
+  themeDensities: appearanceFieldSchemas.density.enum!,
   reasoningEfforts,
-  personalityTones: ['british_butler', 'warm', 'direct', 'playful'],
   personalityResponseStyles: ['concise', 'balanced', 'detailed'],
   researchDepths,
   researchSettings: researchSettingsBounds,
@@ -198,32 +200,15 @@ export const xWatchlistStoreKey = 'x_watchlist.watches';
 const settingKeys = {
   xWatchlist: { watches: xWatchlistStoreKey },
   identity: { description: 'identity.description' },
+  aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
-  appearance: {
-    ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, `appearance.${key}`])) as Record<AppearanceSurfaceKey, string>,
-    ...Object.fromEntries(materialControls.map(key => [key, 'appearance.' + key])) as Record<typeof materialControls[number], string>,
-    theme: 'appearance.theme',
-    'app-icon': 'appearance.app-icon',
-    'opening-screen': 'appearance.opening-screen',
-    'background-motion': 'appearance.background-motion',
-    accent: 'appearance.accent',
-    'accent-secondary': 'appearance.accent-secondary',
-    'card-glow': 'appearance.card-glow',
-    'card-glow-color': 'appearance.card-glow-color',
-    'surface-tint': 'appearance.surface-tint',
-    background: 'appearance.background',
-    glow: 'appearance.glow',
-    motion: 'appearance.motion',
-    radius: 'appearance.radius',
-    density: 'appearance.density',
-  },
+  appearance: Object.fromEntries(Object.keys(appearanceFieldRegistry).map(key =>
+    [key, `appearance.${key}`])) as Record<keyof AppearancePreferences, string>,
   jarvis: { model: 'jarvis.model', reasoning: 'jarvis.reasoning_effort' },
   personality: {
-    tone: 'personality.tone',
     responseStyle: 'personality.response_style',
-    customInstructions: 'personality.custom_instructions',
     modeInstructions: {
       present: 'personality.modeInstructions.present',
       away: 'personality.modeInstructions.away',
@@ -248,6 +233,7 @@ const settingKeys = {
     searchTopK: 'memory.search_top_k',
     graphTextSimilarityThreshold: 'memory.graph_text_similarity_threshold',
     automaticCapture: 'memory.automatic_capture',
+    captureHealthAndFinance: 'memory.capture_health_and_finance',
   },
   location: {
     city: 'location.home_city',
@@ -298,13 +284,22 @@ function validInstruction(value: unknown): value is string {
     });
 }
 
+function validProfileText(value: unknown): value is string {
+  return typeof value === 'string' && [...value].length <= 3_000 &&
+    ![...value].some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 0x20 && character !== '\n' && character !== '\r' && character !== '\t';
+    });
+}
+
 function validSetting(
   area: keyof Settings,
   key: string,
   value: unknown,
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): boolean {
-  if (area === 'identity') return key === 'description' && validInstruction(value);
+  if (area === 'identity') return key === 'description' && validProfileText(value);
+  if (area === 'aboutMe') return key === 'text' ? validProfileText(value) : key === 'interview' && typeof value === 'boolean';
   if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
@@ -312,35 +307,13 @@ function validSetting(
   }
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
-  if (area === 'appearance') {
-    if (key === 'app-icon') return appearanceOrbPresets.some(preset => preset.id === value);
-    if (key === 'opening-screen' || key === 'background-motion') return typeof value === 'boolean';
-    if (key === 'card-glow') return isOption(value, ['primary', 'secondary', 'custom']);
-    if (key === 'theme') return isOption(value, settingsOptions.themes);
-    if ((clearableAppearanceKeys as readonly string[]).includes(key)) {
-      return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value);
-    }
-    if (key === 'background') return isOption(value, settingsOptions.backgrounds);
-    if ((materialControls as readonly string[]).includes(key)) {
-      return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
-    }
-    if (key === 'glow') {
-      return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-    }
-    if (key === 'motion') return isOption(value, settingsOptions.themeMotions);
-    if (key === 'radius') {
-      return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 24;
-    }
-    if (key === 'density') return isOption(value, settingsOptions.themeDensities);
-  }
+  if (area === 'appearance') return isAppearanceFieldValue(key, value);
   if (area === 'jarvis') {
     if (key === 'model') return typeof value === 'string' && modelsForRole(catalogue, 'chat').includes(value);
     if (key === 'reasoning') return isOption(value, settingsOptions.reasoningEfforts);
   }
   if (area === 'personality') {
-    if (key === 'tone') return isOption(value, settingsOptions.personalityTones);
     if (key === 'responseStyle') return isOption(value, settingsOptions.personalityResponseStyles);
-    if (key === 'customInstructions') return validInstruction(value);
     if (key === 'modeInstructions') {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
       const instructions = value as Record<string, unknown>;
@@ -382,7 +355,7 @@ function validSetting(
         value >= memorySettingsBounds.searchTopK.minimum &&
         value <= memorySettingsBounds.searchTopK.maximum;
     }
-    if (key === 'automaticCapture') return typeof value === 'boolean';
+    if (key === 'automaticCapture' || key === 'captureHealthAndFinance') return typeof value === 'boolean';
   }
   if (area === 'location') {
     if (key === 'city') {
@@ -464,9 +437,9 @@ const rolesSchema = {
   }])),
 };
 const legacyAppearanceFields = {
-  'app-icon': selectSchema(appearanceOrbPresets.map(preset => preset.id)),
-  'opening-screen': { type: 'boolean' },
-  'background-motion': { type: 'boolean' },
+  'app-icon': appearanceFieldSchemas['app-icon'],
+  'opening-screen': appearanceFieldSchemas['opening-screen'],
+  'background-motion': appearanceFieldSchemas['background-motion'],
 } as const;
 const settingsPatchSchema = {
   type: 'object',
@@ -486,7 +459,11 @@ const settingsPatchSchema = {
         },
         identity: {
           type: 'object', minProperties: 1, additionalProperties: true,
-          properties: { description: { type: 'string', maxLength: 2_000 } },
+          properties: { description: { type: 'string', maxLength: 3_000 } },
+        },
+        aboutMe: {
+          type: 'object', minProperties: 1, additionalProperties: true,
+          properties: { text: { type: 'string', maxLength: 3_000 }, interview: { type: 'boolean' } },
         },
         homeBrief: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -505,22 +482,7 @@ const settingsPatchSchema = {
         },
         appearance: {
           type: 'object', minProperties: 1, additionalProperties: true,
-          properties: {
-            ...legacyAppearanceFields,
-            theme: selectSchema(settingsOptions.themes),
-            accent: { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            'accent-secondary': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 }])),
-            'card-glow': selectSchema(['primary', 'secondary', 'custom']),
-            'card-glow-color': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            'surface-tint': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            background: selectSchema(settingsOptions.backgrounds),
-            ...Object.fromEntries(materialControls.map(key => [key, { type: 'integer', minimum: 0, maximum: 100 }])),
-            glow: { type: 'number', minimum: 0, maximum: 1 },
-            motion: selectSchema(settingsOptions.themeMotions),
-            radius: { type: 'number', minimum: 0, maximum: 24 },
-            density: selectSchema(settingsOptions.themeDensities),
-          },
+          properties: appearanceFieldSchemas,
         },
         jarvis: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -532,9 +494,7 @@ const settingsPatchSchema = {
         personality: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
-            tone: selectSchema(settingsOptions.personalityTones),
             responseStyle: selectSchema(settingsOptions.personalityResponseStyles),
-            customInstructions: { type: 'string', maxLength: 2_000 },
             modeInstructions: {
               type: 'object',
               minProperties: 1,
@@ -1031,8 +991,9 @@ export async function buildAgentSettingsPayload(
     reasoningEffort: settings.jarvis.reasoning,
     roles: settings.roles,
     identity: settings.identity,
+    aboutMe: settings.aboutMe,
     identityContractVersion: identityContract.version,
-    compositionRevision: identityCompositionRevision(settings.identity, settings.personality, presence),
+    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality),
     memory: settings.memory,
     research: { timeoutSeconds: settings.research.timeoutSeconds },
     capabilityInstructions: capabilityInstructions(
@@ -1114,7 +1075,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     return {
       appearance,
       effective: { ...inheritedTints, ...appearanceDefaults, ...appearance },
-      options: { orbPresets: appearanceOrbPresets, fields: settingsFieldSchemas.appearance!.properties },
+      options: { orbPresets: appearanceOrbPresets, fields: appearanceFieldSchemas, registry: appearanceFieldRegistry },
     };
   });
 
@@ -1130,6 +1091,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       options: settingsOptionsForCatalogue(catalogue),
       credentials,
     };
+  });
+
+  app.get('/settings/profile-history', async (request, reply) => {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.settingsStore?.readProfileHistory) return reply.code(503).send({ error: 'Profile history unavailable' });
+    return { entries: await app.settingsStore.readProfileHistory() };
   });
 
   app.get('/agent/settings', {
@@ -1157,9 +1126,13 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
             },
             identity: {
               type: 'object',
-              properties: { description: { type: 'string', maxLength: 2_000 } },
+              properties: { description: { type: 'string', maxLength: 3_000 } },
               required: ['description'],
               additionalProperties: false,
+            },
+            aboutMe: {
+              type: 'object', properties: { text: { type: 'string', maxLength: 3_000 }, interview: { type: 'boolean' } },
+              required: ['text', 'interview'], additionalProperties: false,
             },
             identityContractVersion: { type: 'integer', enum: [identityContract.version] },
             compositionRevision: { type: 'string', pattern: '^[a-f0-9]{64}$' },
@@ -1183,9 +1156,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
             personality: {
               type: 'object',
               properties: {
-                tone: selectSchema(settingsOptions.personalityTones),
                 responseStyle: selectSchema(settingsOptions.personalityResponseStyles),
-                customInstructions: { type: 'string', maxLength: 2_000 },
                 modeInstructions: {
                   type: 'object',
                   properties: {
@@ -1197,7 +1168,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
                   additionalProperties: false,
                 },
               },
-              required: ['tone', 'responseStyle', 'customInstructions', 'modeInstructions'],
+              required: ['responseStyle', 'modeInstructions'],
               additionalProperties: false,
             },
             awayMode: { type: 'boolean' },
@@ -1216,7 +1187,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
             },
           },
           required: [
-            'model', 'reasoningEffort', 'roles', 'identity', 'identityContractVersion',
+            'model', 'reasoningEffort', 'roles', 'identity', 'aboutMe', 'identityContractVersion',
             'compositionRevision', 'memory', 'research', 'timeouts',
             'personality', 'awayMode', 'mode', 'changedAt', 'capabilityInstructions',
           ],
@@ -1312,7 +1283,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (memory && typeof memory === 'object' && !Array.isArray(memory) &&
           (['similarityThreshold', 'graphTextSimilarityThreshold', 'searchTopK'].some((key) =>
             memory[key] !== undefined && typeof memory[key] !== 'number') ||
-           (memory.automaticCapture !== undefined && typeof memory.automaticCapture !== 'boolean'))) {
+           ['automaticCapture', 'captureHealthAndFinance'].some(key => memory[key] !== undefined && typeof memory[key] !== 'boolean'))) {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
     },

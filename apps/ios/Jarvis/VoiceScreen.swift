@@ -3,9 +3,23 @@ import JarvisCore
 import ReplayKit
 import SwiftUI
 
+enum VoiceScreenMetrics {
+    static let voiceControlBottomInset: CGFloat = 24
+    static let voiceVerticalSwipeDistance: CGFloat = 32
+    static let voicePanelEdgeInset: CGFloat = 14
+    static let panelMotion: Animation = .smooth(duration: 0.55)
+    /// The live video and the photo window grow into the window slot in 420 ms.
+    static let videoMotion: Animation = .smooth(duration: 0.42)
+    static let voiceVideoFrameInset: CGFloat = 12
+    static let voiceVideoEntranceScale: CGFloat = 0.92
+    static let voiceMinimizeSpringResponse: CGFloat = 0.38
+    static let voiceMinimizeSpringDamping: CGFloat = 0.9
+}
+
 struct VoiceScreenView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisBackgroundPaused) private var isCovered
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisWorkspaceRuntime) private var workspaceRuntime
     let model: VoiceScreenModel
@@ -14,76 +28,62 @@ struct VoiceScreenView: View {
     let onMinimize: () -> Void
     let onEnd: () -> Void
 
-    @State private var cameraOffset: CGSize = .zero
-    @State private var cameraDragOrigin: CGSize = .zero
-    @State private var isDraggingCamera = false
-    @State private var showsCameraViewfinder = false
+    @State private var showsCameraScreen = false
+    @State private var videoExpanded = false
     @State private var screenSharePickerToken = 0
     @State private var screenShareProblem: String?
-    @State private var captionFollow = ChatFollowState()
     @State private var expandedWindow = false
-    @State private var panelHeight: CGFloat = 0
+    @State private var windowPresent = false
+    @State private var showsPlus = false
+    @State private var hasEntered = false
 
     var body: some View {
         GeometryReader { geometry in
-            // The stage draws edge to edge. The foreground starts inside the safe area.
             let insets = geometry.safeAreaInsets
-            let stage = CGSize(width: geometry.size.width + insets.leading + insets.trailing,
-                               height: geometry.size.height + insets.top + insets.bottom)
-            let belowOrb = max(0, JarvisNeuralStage.orbFrame(in: stage).maxY - insets.top)
-            ZStack {
-                JarvisNeuralStage(activity: orbActivity)
-
-                VStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
-                    statusAndCaptions(belowOrb: belowOrb, screenSize: geometry.size)
-                    if model.showsConnectionRecovery {
-                        connectionRecoveryActions
-                    } else {
-                        if let errorMessage = model.errorMessage {
-                            Text(errorMessage)
-                                .font(.footnote)
-                                .foregroundStyle(model.isPreview ? Color.secondary : Color.red)
-                                .multilineTextAlignment(.center)
-                                .accessibilityAddTraits(.updatesFrequently)
-                        }
-                        if let workspaceRuntime {
-                            VoiceContentSlot(
-                                runtime: workspaceRuntime,
-                                language: language,
-                                maximumHeight: panelMaximumHeight(in: geometry.size),
-                                height: $panelHeight,
-                                isExpanded: $expandedWindow
-                            )
-                        }
-                    }
+            let size = geometry.size
+            let layout = stageLayout
+            ZStack(alignment: .top) {
+                column(layout: layout, size: size)
+                windowLayer(layout: layout, size: size, insets: insets)
+                videoWindowLayer(layout: layout)
+                controlsLayer(insets: insets)
+                if showsPlus {
+                    plusLayer
+                        .transition(plusTransition)
                 }
-                .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-                .padding(.bottom,
-                         JarvisDesignTokens.voiceControlDiameter +
-                         JarvisDesignTokens.voiceControlBottomInset +
-                         JarvisDesignTokens.voiceContentSpacing +
-                         screenShareReservation)
-
-                VStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
-                    Spacer(minLength: 0)
-                    if !model.showsConnectionRecovery {
-                        if model.isScreenSharing {
-                            screenShareBar
-                        }
-                        controls
-                            .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
-                            .disabled(fixtureMode)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if !model.showsConnectionRecovery, let camera = model.camera, model.isCameraEnabled {
-                    cameraTile(camera, in: geometry.size)
+                if videoMode == .small {
+                    VoiceVideoTile(
+                        session: model.camera?.session,
+                        isPaused: model.isCameraInterrupted,
+                        canSwitch: model.canSwitchCamera,
+                        area: size,
+                        bottomClearance: controlsTopClearance(insets: insets),
+                        onExpand: { videoExpanded = true },
+                        onStop: { Task { await model.stopCamera() } },
+                        onSwitch: { model.switchCamera() }
+                    )
+                    .transition(videoTransition)
                 }
             }
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: panelHeight)
+            .frame(width: size.width, height: size.height)
+            .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.photoIsReady)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            showsPlus = model.screenshotOpensPlus
+            videoExpanded = model.screenshotVideoExpanded
+#if targetEnvironment(simulator) && DEBUG
+            if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--screenshot-camera=") }) {
+                showsCameraScreen = true
+            }
+#endif
+            // The voice screen shows the stopped call itself.
+            model.acknowledgeStop()
+            enter()
+        }
+        .onDisappear { model.startsWithCamera = false }
         .task {
             if !fixtureMode, model.voiceState.canStartSession, !model.skipsAutomaticStart {
                 #if targetEnvironment(simulator)
@@ -92,6 +92,10 @@ struct VoiceScreenView: View {
                 // The panel shows what Jarvis presents during this session, never what was open before it.
                 await startVoice()
             }
+            if !fixtureMode, model.startsWithCamera {
+                model.startsWithCamera = false
+                await model.startCamera()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if !fixtureMode, phase == .active {
@@ -99,14 +103,15 @@ struct VoiceScreenView: View {
                 Task { await model.retryIfNeeded() }
             }
         }
-        .sheet(isPresented: $showsCameraViewfinder, onDismiss: { model.endPhotoSession() }) {
-            if let camera = model.camera {
-                VoicePhotoViewfinder(camera: camera) {
-                    model.capturePhotoForNextTurn()
-                    showsCameraViewfinder = false
-                }
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+        .onChange(of: model.isCameraEnabled) { _, enabled in
+            if !enabled { videoExpanded = false }
+        }
+        .fullScreenCover(isPresented: $showsCameraScreen, onDismiss: { model.refreshCameraPosition() }) {
+            JarvisCameraScreen(
+                sharedCapture: model.isCameraEnabled ? model.camera : nil,
+                sharedInterrupted: model.isCameraInterrupted
+            ) { photo in
+                model.attachPhoto(photo)
             }
         }
         .background {
@@ -114,7 +119,7 @@ struct VoiceScreenView: View {
                 accessibilityLabel: JarvisVoiceLocalization.string(.broadcastPicker),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1)
+            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -132,46 +137,132 @@ struct VoiceScreenView: View {
         }
     }
 
-    private func statusAndCaptions(belowOrb: CGFloat, screenSize: CGSize) -> some View {
-        let showsCaptions = model.isCaptionsEnabled && hasCaptions && !expandedWindow && !model.showsConnectionRecovery
-        let captionHeight = captionMaximumHeight(in: screenSize, alongsidePanel: visiblePanelHeight > 0)
-        let statusHeight = JarvisDesignTokens.controlMinimumHeight
-        return GeometryReader { room in
-            let needed = statusHeight + (showsCaptions ? captionHeight + JarvisDesignTokens.voiceStatusSpacing : 0)
-            let fitsBelowOrb = belowOrb + needed <= room.size.height
-            VStack(spacing: 0) {
-                statusLabel.fixedSize(horizontal: false, vertical: true)
-                if showsCaptions {
-                    captions(maximumHeight: captionHeight)
-                        .frame(maxHeight: .infinity, alignment: .center)
+    // MARK: State
+
+    private var isError: Bool {
+        model.voiceState == .failed || model.microphoneDenied || model.signInRequired
+    }
+
+    private var isReconnecting: Bool {
+        if case .reconnecting = model.voiceState { return true }
+        return false
+    }
+
+    private var showsCaptionsArea: Bool {
+        model.isCaptionsEnabled && !isError && !expandedWindow
+    }
+
+    private var stageLayout: VoiceStageLayout {
+        .make(hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
+              captionsVisible: model.isCaptionsEnabled)
+    }
+
+    // MARK: Video
+
+    private var videoMode: VoiceVideoMode {
+        if model.showsConnectionRecovery { return .none }
+        if model.isCameraStarting { return .starting }
+        if model.cameraPermissionDenied { return .refused }
+        if model.cameraUnavailable { return .unavailable }
+        if model.isCameraEnabled { return videoExpanded ? .expanded : .small }
+        return .none
+    }
+
+    /// The expanded video and the starting, refused and unavailable messages stand in the window slot.
+    private var showsVideoWindow: Bool {
+        switch videoMode {
+        case .expanded, .starting, .refused, .unavailable: true
+        case .none, .small: false
+        }
+    }
+
+    /// A picture taken in the camera screen takes the window slot while nothing else needs it.
+    private var photoWindowData: Data? {
+        showsVideoWindow ? nil : model.photoForNextTurn
+    }
+
+    private var videoTransition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: VoiceScreenMetrics.voiceVideoEntranceScale).combined(with: .opacity)
+    }
+
+    @ViewBuilder
+    private func videoWindowLayer(layout: VoiceStageLayout) -> some View {
+        if showsVideoWindow || photoWindowData != nil {
+            Group {
+                switch videoMode {
+                case .expanded:
+                    VoiceVideoFrame(
+                        session: model.camera?.session,
+                        isPaused: model.isCameraInterrupted,
+                        canSwitch: model.canSwitchCamera,
+                        hasTorch: model.hasTorch,
+                        isTorchOn: model.isTorchOn,
+                        onSwitch: { model.switchCamera() },
+                        onTorch: { model.toggleTorch() },
+                        onSmaller: { videoExpanded = false },
+                        onStop: { Task { await model.stopCamera() } }
+                    )
+                case .starting, .refused, .unavailable:
+                    VoiceVideoMessageFrame(
+                        mode: videoMode,
+                        onOpenSettings: { model.openSettings() },
+                        onClose: { model.dismissCameraProblem() },
+                        onTryAgain: {
+                            model.dismissCameraProblem()
+                            Task { await model.startCamera() }
+                        }
+                    )
+                case .none, .small:
+                    if let photo = photoWindowData {
+                        VoicePhotoWindow(photo: photo, onRemove: { model.discardPhoto() })
+                    }
                 }
             }
-            .padding(.top, fitsBelowOrb ? belowOrb : 0)
+            .frame(height: CGFloat(layout.windowHeight))
+            .padding(.horizontal, VoiceScreenMetrics.voiceVideoFrameInset)
+            .padding(.top, CGFloat(layout.windowTop))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
+            .transition(videoTransition)
         }
-        .frame(minHeight: statusHeight)
     }
 
-    private var statusLabel: some View {
-        let speaking = model.voiceState == .speaking
-        let animate = !fixtureMode && connectionTitle == nil && (model.voiceState == .thinking || speaking)
-        return Text(connectionTitle ?? model.statusText)
-            .font(.system(size: JarvisDesignTokens.voiceStatusFontSize, weight: .semibold))
-            .jarvisShimmer(isActive: animate, duration: speaking ? 2.1 : 3.2)
-            .foregroundStyle(.primary.opacity(0.82))
-            .contentTransition(.opacity)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
-            .contentShape(Rectangle())
-            .gesture(minimizeGesture)
-            .modifier(VoiceMinimizeAction(
-                isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
-                action: minimizeVoice
-            ))
+    /// The orb holds still while something covers it: an expanded window or the camera screen. A window that
+    /// dims it leaves it moving.
+    private var orbIsPaused: Bool {
+        isCovered || expandedWindow || showsCameraScreen
     }
 
-    private var hasCaptions: Bool {
-        model.captionEntries.contains(where: { !$0.text.isEmpty }) || !model.sentMedia.isEmpty
+    private func voice(_ key: JarvisVoiceLocalizationKey) -> String {
+        JarvisVoiceLocalization.string(key, language: language)
+    }
+
+    private var stateText: String {
+        if isError { return voice(.voiceStopped) }
+        switch model.voiceState {
+        case .idle, .connecting: return voice(.connectingJarvis)
+        case .listening:
+            if !model.isAudioReady { return voice(.openingMicrophone) }
+            return voice(model.isMuted ? .microphoneMuted : .listening)
+        case .thinking: return voice(model.isRunningTool ? .acting : .thinking)
+        case .speaking: return voice(model.isRunningTool ? .acting : .speaking)
+        case .reconnecting: return voice(.reconnecting) + "…"
+        case .failed: return voice(.voiceStopped)
+        case .ended: return voice(.ended)
+        }
+    }
+
+    private var stateDetail: String? {
+        guard let attempt = VoiceOrbPresentation.reconnectAttempt(model.voiceState) else { return nil }
+        return String(format: voice(.reconnectingTry), attempt.attempt, attempt.maximum)
+    }
+
+    private var stateTone: VoiceTone {
+        if isError { return .critical }
+        if isReconnecting || (model.voiceState == .listening && model.isMuted) { return .caution }
+        switch model.voiceState {
+        case .thinking, .speaking: return .accent
+        default: return .neutral
+        }
     }
 
     private func startVoice() async {
@@ -180,420 +271,279 @@ struct VoiceScreenView: View {
         await model.start()
     }
 
-    private var orbActivity: JarvisOrbActivity {
-        JarvisOrbActivity(voiceState: model.voiceState, isMuted: model.showsConnectionRecovery || model.isMuted)
-    }
-
-    private var connectionTitle: String? {
-        guard model.showsConnectionRecovery else { return nil }
-        let key: JarvisNotesLocalizationKey =
-            model.connectionPresentationState == .lost ? .voiceConnectionLost : .voiceRetrying
-        return JarvisNotesLocalization.string(key, language: language)
-    }
-
-    private var connectionRecoveryActions: some View {
-        HStack(spacing: JarvisDesignTokens.voiceControlSpacing) {
-            JarvisLabelledButton(
-                title: JarvisNotesLocalization.string(.voiceRetryNow, language: language),
-                systemImage: "arrow.clockwise",
-                identifier: "voice.retryNow",
-                isDisabled: model.connectionPresentationState == .retrying,
-                isFullWidth: true
-            ) {
-                Task { await model.retryNow() }
-            }
-
-            JarvisLabelledButton(
-                title: JarvisNotesLocalization.string(.voiceConnectionEnd, language: language),
-                systemImage: "phone.down.fill",
-                identifier: "voice.connectionEnd",
-                isFullWidth: true
-            ) {
-                Task {
-                    await model.end()
-                    onEnd()
-                }
-            }
-        }
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-    }
-
-    /// The panel's height while it is on screen; a connection recovery replaces it with its own actions.
-    private var visiblePanelHeight: CGFloat {
-        model.showsConnectionRecovery ? 0 : panelHeight
-    }
-
-    private var screenShareReservation: CGFloat {
-        model.isScreenSharing ? JarvisDesignTokens.voiceScreenShareBarHeight : 0
-    }
-
-    private func panelMaximumHeight(in size: CGSize) -> CGFloat {
-        let available = spaceForPanelAndCaptions(in: size)
-        if expandedWindow { return available }
-        let captions = model.isCaptionsEnabled && hasCaptions
-            ? captionMaximumHeight(in: size, alongsidePanel: true) + JarvisDesignTokens.voiceStatusSpacing : 0
-        return min(max(0, available - captions), size.height * 0.5)
-    }
-
-    private func spaceForPanelAndCaptions(in size: CGSize) -> CGFloat {
-        max(0, size.height - JarvisDesignTokens.controlMinimumHeight - JarvisDesignTokens.voiceControlDiameter -
-            JarvisDesignTokens.voiceControlBottomInset - screenShareReservation - JarvisDesignTokens.voiceStatusSpacing * 3)
-    }
-
-    private func captionMaximumHeight(in size: CGSize, alongsidePanel: Bool) -> CGFloat {
-        let maximum = dynamicTypeSize.isAccessibilitySize
-            ? JarvisDesignTokens.voiceAccessibilityCaptionMaximumHeight
-            : JarvisDesignTokens.voiceCaptionMaximumHeight
-        let preferred = min(maximum, size.height * (dynamicTypeSize.isAccessibilitySize ? 0.42 : 0.32))
-        guard alongsidePanel else { return preferred }
-        let minimumPanel = JarvisDesignTokens.controlMinimumHeight * 3
-        let available = spaceForPanelAndCaptions(in: size) - minimumPanel - JarvisDesignTokens.voiceContentSpacing
-        return min(preferred, max(JarvisDesignTokens.controlMinimumHeight * 1.5, available))
-    }
-
-    private func sentMediaLabel(_ kind: VoiceSentMedia.Kind) -> String {
-        switch kind {
-        case .photo: JarvisVoiceLocalization.string(.sentPhoto)
-        case .video: JarvisVoiceLocalization.string(.sentVideo)
-        case .screen: JarvisVoiceLocalization.string(.sentScreen)
+    private func endVoice() {
+        Task {
+            await model.end()
+            onEnd()
         }
     }
 
-    private var sentMediaStrip: some View {
-        HStack(spacing: JarvisDesignTokens.voiceCaptionSpeakerSpacing) {
-            ForEach(model.sentMedia) { media in
-                if let image = UIImage(data: media.jpeg) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
-                        .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.voiceStatusSpacing, style: .continuous))
-                        .overlay(alignment: .bottomTrailing) {
-                            if media.kind != .photo {
-                                Image(systemName: media.kind == .video ? "video.fill" : "rectangle.on.rectangle")
-                                    .font(.caption2)
-                                    .foregroundStyle(.white)
-                                    .padding(2)
-                            }
-                        }
-                        .accessibilityLabel(sentMediaLabel(media.kind))
-                }
-            }
+    // MARK: Entrance
+
+    /// The orb grows out of the Voice button; the controls come up last. Reduce Motion and fixtures skip it.
+    private func enter() {
+        guard !hasEntered else { return }
+        if fixtureMode || reduceMotion {
+            hasEntered = true
+        } else {
+            JarvisMotion.animate(VoiceDesign.entranceAnimation, profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion) { hasEntered = true }
         }
-        .frame(maxWidth: .infinity, alignment: .center)
     }
 
-    private func captions(maximumHeight: CGFloat) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .center, spacing: JarvisDesignTokens.voiceCaptionLineSpacing) {
-                    if !model.sentMedia.isEmpty {
-                        sentMediaStrip
-                    }
-                    ForEach(model.captionEntries.filter { !$0.text.isEmpty }) { caption in
-                        captionLine(
-                            label: JarvisNotesLocalization.string(
-                                caption.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis,
-                                language: appLanguage
-                            ),
-                            text: caption.text
-                        )
-                    }
-                    // Include the clear margin in the scroll target so the latest words stay above the fade.
-                    Color.clear.frame(height: JarvisDesignTokens.voiceCaptionFadeDepth).id("caption.latest")
-                }
-                .padding(.top, JarvisDesignTokens.voiceCaptionFadeDepth)
-                .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-                .frame(maxWidth: .infinity)
-            }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.center, for: .alignment)
-            .defaultScrollAnchor(captionFollow.shouldFollow ? .bottom : nil, for: .sizeChanges)
-            .onScrollPhaseChange { _, new in
-                if captionFollow.scrollPhaseChanged(.init(new)) {
-                    proxy.scrollTo("caption.latest", anchor: .bottom)
-                }
-            }
-            .onScrollGeometryChange(for: ChatFollowState.Viewport.self) { .init($0) } action: { old, new in
-                var updated = captionFollow
-                _ = updated.viewportChanged(from: old, to: new)
-                if updated != captionFollow { captionFollow = updated }
-            }
-            .onChange(of: model.captionEntries) { _, _ in
-                if captionFollow.shouldFollow { proxy.scrollTo("caption.latest", anchor: .bottom) }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(maxHeight: maximumHeight)
-        .mask {
-            VStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                    .frame(height: JarvisDesignTokens.voiceCaptionFadeDepth)
-                Color.black
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: JarvisDesignTokens.voiceCaptionFadeDepth)
-            }
-        }
-        .onAppear { captionFollow = ChatFollowState() }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(captionAccessibilityLabel)
-        .accessibilityAddTraits(.updatesFrequently)
-    }
-
-    private var captionAccessibilityLabel: String {
-        [
-            JarvisNotesLocalization.string(.voiceCaptionsLabel, language: appLanguage),
-            model.captionEntries
-                .filter { !$0.text.isEmpty }
-                .map { entry in
-                    let speaker = JarvisNotesLocalization.string(
-                        entry.speaker == .dan ? .voiceCaptionYou : .voiceCaptionJarvis,
-                        language: appLanguage
-                    )
-                    return "\(speaker). \(entry.text)"
-                }
-                .joined(separator: ". "),
-        ]
-            .filter { !$0.isEmpty }
-            .joined(separator: ". ")
-    }
-
-    private var appLanguage: JarvisAppLanguage {
-        .default
-    }
-
-    private func captionLine(label: String, text: String) -> some View {
-        VStack(spacing: JarvisDesignTokens.voiceCaptionSpeakerSpacing) {
-            Text(label)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(text)
-                .font(.body.weight(.medium))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.center)
-                .lineSpacing(JarvisDesignTokens.voiceCaptionLineSpacing)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var controls: some View {
-        HStack(spacing: JarvisDesignTokens.voiceControlSpacing) {
-            if model.microphoneDenied {
-                VoiceControlButton(
-                    symbol: "mic.slash",
-                    label: JarvisVoiceLocalization.string(.openSettings),
-                    isSelected: false,
-                    disabled: false,
-                    action: model.openSettings
-                )
-            } else if model.signInRequired {
-                VoiceControlButton(
-                    symbol: "person.crop.circle.badge.exclamationmark",
-                    label: JarvisVoiceLocalization.string(.signInRequired),
-                    isSelected: false,
-                    disabled: true
-                ) {}
-            } else if !model.isSessionActive {
-                VoiceControlButton(
-                    symbol: "arrow.clockwise",
-                    label: JarvisVoiceLocalization.string(.reconnect),
-                    isSelected: false,
-                    disabled: false
-                ) {
-                    Task { await startVoice() }
-                }
-            } else {
-                VoiceControlButton(
-                    symbol: model.isMuted ? "mic.slash.fill" : "mic.fill",
-                    label: JarvisVoiceLocalization.string(model.isMuted ? .unmute : .mute),
-                    isSelected: model.isMuted,
-                    disabled: !model.canUseControls,
-                    identifier: "voice.mic"
-                ) {
-                    Task { await model.toggleMute() }
-                }
-
-                VoiceControlButton(
-                    symbol: model.isOnSpeaker ? "speaker.wave.3.fill" : "speaker.wave.1",
-                    label: JarvisVoiceLocalization.string(.speaker),
-                    isSelected: model.isOnSpeaker,
-                    disabled: !model.isAudioReady || !model.canUseControls,
-                    identifier: "voice.speaker",
-                    action: model.toggleSpeaker
-                )
-            }
-
-            JarvisMenuButton(
-                title: JarvisVoiceLocalization.string(.add),
-                systemImage: "plus",
-                identifier: "voice.add",
-                isDisabled: !model.canUseControls
-            ) {
-                if let workspaceRuntime {
-                    VoiceWindowMenu(runtime: workspaceRuntime, language: language)
-                }
-                Group {
-                    if model.cameraPermissionDenied {
-                        Button(JarvisVoiceLocalization.string(.cameraSettings), systemImage: "gearshape") {
-                            model.openSettings()
-                        }
-                    }
-                    Toggle(isOn: Binding(
-                        get: { model.isCameraEnabled },
-                        set: { enabled in
-                            Task { enabled ? await model.startCamera() : await model.stopCamera() }
-                        }
-                    )) {
-                        Label(JarvisVoiceLocalization.string(.enableVideo), systemImage: "video")
-                    }
-                    .accessibilityIdentifier("voice.enableVideo")
-                    Button(JarvisVoiceLocalization.string(.camera), systemImage: "camera") {
-                        Task {
-                            if await model.beginPhotoSession() { showsCameraViewfinder = true }
-                        }
-                    }
-                    .accessibilityIdentifier("voice.photo")
-                    if model.isScreenSharing {
-                        Button(JarvisVoiceLocalization.string(.stopSharing), systemImage: "stop.circle") {
-                            model.requestStopScreenSharing()
-                        }
-                    } else {
-                        Button(JarvisVoiceLocalization.string(.shareScreen), systemImage: "rectangle.on.rectangle") {
-                            if VoiceBroadcastExtension.isInstalled {
-                                screenSharePickerToken += 1
-                            } else {
-                                screenShareProblem = JarvisVoiceLocalization.string(.screenShareUnavailable)
-                            }
-                        }
-                    }
-                }
-                .disabled(model.visualInputUnavailable)
-            }
-
-            VoiceControlButton(
-                symbol: nil,
-                label: JarvisNotesLocalization.string(
-                    model.isCaptionsEnabled ? .voiceHideCaptions : .voiceShowCaptions,
-                    language: appLanguage
-                ),
-                isSelected: model.isCaptionsEnabled,
-                disabled: false,
-                title: "CC"
-            ) {
-                model.toggleCaptions()
-            }
-
-            VoiceControlButton(
-                symbol: "phone.down.fill",
-                label: JarvisVoiceLocalization.string(.end),
-                isSelected: false,
-                disabled: !model.isSessionActive,
-                identifier: "voice.end",
-                isEnd: true
-            ) {
-                Task {
-                    await model.end()
-                    onEnd()
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .contain)
-    }
-
-    private var screenShareBar: some View {
-        HStack(spacing: JarvisDesignTokens.voiceScreenShareBarSpacing) {
-            Image(systemName: "record.circle")
-                .accessibilityHidden(true)
-            Text(JarvisVoiceLocalization.string(.sharingScreen))
-                .font(.body.weight(.medium))
-            Spacer(minLength: 0)
-            JarvisLabelledButton(
-                title: JarvisVoiceLocalization.string(.stop),
-                identifier: "voice.stopSharing",
-                accessibilityTitle: JarvisVoiceLocalization.string(.stopSharing)
-            ) { model.requestStopScreenSharing() }
-        }
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-        .frame(maxWidth: .infinity)
-        .frame(height: JarvisDesignTokens.voiceScreenShareBarHeight)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.voiceScreenShareBarHeight / 2)
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-        .accessibilityElement(children: .contain)
-    }
-
-    private func cameraTile(_ camera: VoiceCameraCapture, in size: CGSize) -> some View {
-        let width = JarvisDesignTokens.voiceCameraTileWidth
-        let height = JarvisDesignTokens.voiceCameraTileHeight
-        let origin = CGPoint(
-            x: size.width - width / 2 - JarvisDesignTokens.voiceCameraTileInset,
-            y: size.height - JarvisDesignTokens.voiceCameraTileControlClearance - height / 2
+    private func entranceOffset(orbCenterY: CGFloat, size: CGSize) -> CGSize {
+        guard !hasEntered else { return .zero }
+        return CGSize(
+            width: size.width / 2 - VoiceDesign.entranceButtonInset,
+            height: size.height - VoiceDesign.entranceButtonBottom - orbCenterY
         )
-        return VoiceCameraPreview(session: camera.session)
-            .frame(width: width, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.voiceCameraTileCornerRadius))
-            .overlay(alignment: .topTrailing) {
-                JarvisIconButton(
-                    title: JarvisVoiceLocalization.string(.stopCamera),
-                    systemImage: "xmark",
-                    identifier: "voice.camera.stop"
-                ) { Task { await model.stopCamera() } }
-                .padding(JarvisDesignTokens.voiceStatusSpacing / 2)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if model.photoIsReady {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.white)
-                        .padding(JarvisDesignTokens.voiceStatusSpacing / 2)
-                        .accessibilityLabel(JarvisVoiceLocalization.string(.photoReady))
-                }
-            }
-            .shadow(
-                color: .black.opacity(JarvisDesignTokens.voiceCameraShadowOpacity),
-                radius: JarvisDesignTokens.voiceStatusSpacing,
-                y: JarvisDesignTokens.voiceCameraShadowYOffset
-            )
-            .position(
-                x: min(max(origin.x + cameraOffset.width, width / 2), size.width - width / 2),
-                y: min(max(origin.y + cameraOffset.height, height / 2), size.height - height / 2)
-            )
-            .onTapGesture { showsCameraViewfinder = true }
-            .gesture(
-                DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance)
-                    .onChanged { value in
-                        if !isDraggingCamera {
-                            isDraggingCamera = true
-                            cameraDragOrigin = cameraOffset
-                        }
-                        let proposed = CGSize(
-                            width: cameraDragOrigin.width + value.translation.width,
-                            height: cameraDragOrigin.height + value.translation.height
-                        )
-                        cameraOffset = clampedCameraOffset(proposed, origin: origin, size: size)
-                    }
-                    .onEnded { _ in isDraggingCamera = false }
-            )
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(JarvisVoiceLocalization.string(.viewfinder))
-            .accessibilityAddTraits(.isButton)
     }
 
-    private func clampedCameraOffset(_ offset: CGSize, origin: CGPoint, size: CGSize) -> CGSize {
-        let halfWidth = JarvisDesignTokens.voiceCameraTileWidth / 2
-        let halfHeight = JarvisDesignTokens.voiceCameraTileHeight / 2
-        let x = min(max(origin.x + offset.width, halfWidth), size.width - halfWidth)
-        let y = min(max(origin.y + offset.height, halfHeight), size.height - halfHeight)
-        return CGSize(width: x - origin.x, height: y - origin.y)
+    // MARK: Layers
+
+    private func column(layout: VoiceStageLayout, size: CGSize) -> some View {
+        let orbCenterY = VoiceDesign.columnTopInset + CGFloat(layout.orbTopMargin) + CGFloat(layout.orbDiameter) / 2
+        let dimmed = showsPlus
+        return VStack(spacing: VoiceDesign.columnGap) {
+            VoiceOrbView(model: model, diameter: CGFloat(layout.orbDiameter), isPaused: orbIsPaused)
+                .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : layout.orbOpacity)
+                .blur(radius: CGFloat(layout.orbBlur))
+                .padding(.top, CGFloat(layout.orbTopMargin))
+                .padding(.bottom, CGFloat(layout.orbBottomMargin))
+                .scaleEffect(hasEntered ? 1 : VoiceDesign.entranceScale)
+                .offset(entranceOffset(orbCenterY: orbCenterY, size: size))
+                .gesture(minimizeGesture)
+                .accessibilityElement()
+                .accessibilityLabel(voice(.orb))
+                .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
+                .jarvisAnimation(VoiceDesign.entranceAnimation, value: hasEntered)
+
+            VoiceStateLine(
+                text: stateText,
+                detail: stateDetail,
+                sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
+                cameraNote: model.isCameraEnabled || model.isCameraStarting
+                    ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
+                tone: stateTone,
+                isWaiting: !fixtureMode && model.voiceState == .thinking,
+                live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                               isMuted: model.isMuted),
+                isAnimated: !fixtureMode
+            )
+            .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
+            .contentShape(Rectangle())
+            .gesture(minimizeGesture)
+            .modifier(VoiceMinimizeAction(
+                isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
+                action: minimizeVoice
+            ))
+
+            if showsCaptionsArea {
+                VoiceCaptionsView(model: model)
+                    .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
+                    .transition(.opacity)
+            }
+
+            message
+        }
+        .padding(.top, VoiceDesign.columnTopInset)
+        .padding(.horizontal, VoiceDesign.columnSideInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .opacity(expandedWindow ? 0 : 1)
+        .allowsHitTesting(!expandedWindow)
+        .accessibilityHidden(expandedWindow)
+        .jarvisAnimation(VoiceDesign.fadeAnimation, value: expandedWindow)
+        .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsCaptionsArea)
+    }
+
+    @ViewBuilder
+    private var message: some View {
+        if isError {
+            VoiceMessageBox(
+                tone: .critical,
+                text: model.errorMessage ?? voice(.microphoneUnavailable),
+                actionTitle: errorActionTitle,
+                actionIdentifier: "voice.restart",
+                action: errorAction
+            )
+        } else if let errorMessage = model.errorMessage {
+            VoiceMessageBox(tone: .critical, text: errorMessage)
+        } else if model.showsConnectionRecovery {
+            VoiceMessageBox(
+                tone: .caution,
+                text: voice(.connectionDropped),
+                actionTitle: model.connectionPresentationState == .lost
+                    ? JarvisNotesLocalization.string(.voiceRetryNow, language: language) : nil,
+                actionIdentifier: "voice.retryNow",
+                action: { Task { await model.retryNow() } }
+            )
+        }
+    }
+
+    private var errorActionTitle: String? {
+        if model.microphoneDenied { return voice(.openSettings) }
+        if model.signInRequired { return nil }
+        return voice(.startVoiceAgain)
+    }
+
+    private var errorAction: (() -> Void)? {
+        if model.signInRequired { return nil }
+        if model.microphoneDenied { return { model.openSettings() } }
+        return { Task { await startVoice() } }
+    }
+
+    @ViewBuilder
+    private func windowLayer(layout: VoiceStageLayout, size: CGSize, insets: EdgeInsets) -> some View {
+        if let workspaceRuntime {
+            let controlsBlock = controlsTopClearance(insets: insets)
+            let maximum = expandedWindow
+                ? max(0, size.height - controlsBlock) : CGFloat(layout.windowHeight)
+            VStack(spacing: 0) {
+                VoiceContentSlot(
+                    runtime: workspaceRuntime,
+                    language: language,
+                    maximumHeight: maximum,
+                    isPresent: $windowPresent,
+                    isExpanded: $expandedWindow
+                )
+                Spacer(minLength: 0)
+            }
+            .padding(.top, expandedWindow ? 0 : CGFloat(layout.windowTop))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .jarvisAnimation(VoiceScreenMetrics.panelMotion, value: expandedWindow)
+        }
+    }
+
+    /// From the bottom of the safe area to the top of the control row, plus the gap above it.
+    private func controlsTopClearance(insets: EdgeInsets) -> CGFloat {
+        max(0, VoiceDesign.controlBottom - insets.bottom) + VoiceDesign.controlSize + VoiceDesign.controlGap
+    }
+
+    private func controlsLayer(insets: EdgeInsets) -> some View {
+        let live = model.controlsLookLive
+        let dimmed = showsPlus
+        return HStack(spacing: VoiceDesign.controlGap) {
+            VoiceRoundButton(
+                title: JarvisNotesLocalization.string(
+                    model.isCaptionsEnabled ? .voiceHideCaptions : .voiceShowCaptions, language: language
+                ),
+                text: "CC",
+                tone: model.isCaptionsEnabled ? .on : .normal,
+                isEnabled: live,
+                identifier: "voice.captions"
+            ) { model.toggleCaptions() }
+            .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
+
+            VoiceRoundButton(
+                title: voice(model.isMuted ? .unmute : .mute),
+                systemImage: model.isMuted ? "mic.slash.fill" : "mic.fill",
+                tone: model.isMuted ? .caution : .normal,
+                isEnabled: live,
+                identifier: "voice.mic"
+            ) { Task { await model.toggleMute() } }
+
+            VoiceRoundButton(
+                title: voice(.add),
+                systemImage: "plus",
+                tone: showsPlus ? .on : .normal,
+                isEnabled: live,
+                identifier: "voice.add"
+            ) { showsPlus.toggle() }
+
+            VoiceEndButton(title: voice(.end), isEnabled: model.canEnd, action: endVoice)
+        }
+        .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(!fixtureMode)
+        .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
+        .opacity(hasEntered ? 1 : 0)
+        .jarvisAnimation(VoiceDesign.entranceAnimation.delay(VoiceDesign.entranceStagger), value: hasEntered)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var plusTransition: AnyTransition {
+        reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
+    }
+
+    private var plusLayer: some View {
+        ZStack(alignment: .bottom) {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { showsPlus = false }
+                .accessibilityHidden(true)
+            VoicePlusSheet(
+                rows: plusRows,
+                windowsTitle: JarvisWorkspaceLocalization.string(.voiceWindows, language: language),
+                windows: (workspaceRuntime?.voiceVisuals?.windows ?? []).map {
+                    VoiceWindowRow(id: $0.id, title: $0.view.workspaceTitle(language: language))
+                },
+                selectedWindowID: workspaceRuntime?.voiceVisuals?.selectedID,
+                onWindow: { id in
+                    if let window = workspaceRuntime?.voiceVisuals?.windows.first(where: { $0.id == id }) {
+                        workspaceRuntime?.reopenVoiceVisual(window)
+                    }
+                },
+                onClose: { showsPlus = false }
+            )
+            .padding(.horizontal, VoiceDesign.sheetSideInset)
+            .padding(.bottom, VoiceDesign.sheetBottom)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private var plusRows: [VoicePlusRow] {
+        var rows: [VoicePlusRow] = []
+        rows.append(VoicePlusRow(
+            id: "photo", title: voice(.camera), systemImage: "camera", isDisabled: model.visualInputUnavailable
+        ) {
+            showsCameraScreen = true
+        })
+        if model.isScreenSharing {
+            rows.append(VoicePlusRow(id: "share", title: voice(.stopSharing), systemImage: "stop.circle") {
+                model.requestStopScreenSharing()
+            })
+        } else {
+            rows.append(VoicePlusRow(
+                id: "share", title: voice(.shareScreen), systemImage: "rectangle.on.rectangle",
+                isDisabled: model.visualInputUnavailable
+            ) {
+                if VoiceBroadcastExtension.isInstalled {
+                    screenSharePickerToken += 1
+                } else {
+                    screenShareProblem = voice(.screenShareUnavailable)
+                }
+            })
+        }
+        rows.append(VoicePlusRow(
+            id: "video",
+            title: voice(model.isCameraEnabled ? .disableVideo : .enableVideo),
+            systemImage: model.isCameraEnabled ? "video.slash" : "video",
+            isDisabled: model.visualInputUnavailable
+        ) {
+            Task {
+                if model.isCameraEnabled { await model.stopCamera() } else { await model.startCamera() }
+            }
+        })
+        if model.isCameraEnabled, model.canSwitchCamera {
+            rows.append(VoicePlusRow(id: "switchCamera", title: voice(.cameraSwitch), systemImage: "arrow.triangle.2.circlepath.camera") {
+                model.switchCamera()
+            })
+        }
+        rows.append(VoicePlusRow(
+            id: "speaker", title: voice(.speaker),
+            systemImage: model.isOnSpeaker ? "speaker.wave.3.fill" : "speaker.wave.1",
+            isDisabled: !model.isAudioReady, isOn: model.isOnSpeaker
+        ) {
+            model.toggleSpeaker()
+        })
+        return rows
     }
 
     private var minimizeGesture: some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance)
+        DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
             .onEnded { value in
                 let direction = VoiceVerticalSwipe(
-                    translation: value.translation, minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance
+                    translation: value.translation, minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
                 )
                 if direction == .down { minimizeVoice() }
             }
@@ -602,10 +552,10 @@ struct VoiceScreenView: View {
     private func minimizeVoice() {
         guard model.isSessionActive, !model.showsConnectionRecovery else { return }
         if !reduceMotion {
-            withAnimation(.spring(
-                response: JarvisDesignTokens.voiceMinimizeSpringResponse,
-                dampingFraction: JarvisDesignTokens.voiceMinimizeSpringDamping
-            )) {
+            JarvisMotion.animate(.spring(
+                response: VoiceScreenMetrics.voiceMinimizeSpringResponse,
+                dampingFraction: VoiceScreenMetrics.voiceMinimizeSpringDamping
+            ), profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 model.minimize()
                 onMinimize()
             }
@@ -630,66 +580,44 @@ private struct VoiceMinimizeAction: ViewModifier {
     }
 }
 
-private struct VoiceControlButton: View {
-    let symbol: String?
-    let label: String
-    let isSelected: Bool
-    let disabled: Bool
-    var title: String? = nil
-    var identifier = ""
-    var isEnd = false
-    let action: () -> Void
+/// A call that ended or failed while minimised: the bar has gone and the composer is back, so this notice says why
+/// and offers Start voice again (which opens the voice screen). It stays until the owner acts or starts a new call.
+struct VoiceStoppedNotice: View {
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    let model: VoiceScreenModel
+    var announces = false
+    let onOpen: () -> Void
 
+    @ViewBuilder
     var body: some View {
-        JarvisIconButton(
-            title: label,
-            systemImage: title == nil ? symbol : nil,
-            identifier: identifier,
-            text: title,
-            isDisabled: disabled,
-            isSelected: isSelected,
-            tint: isEnd ? JarvisDesignTokens.voiceEndActionColor : nil,
-            action: action
-        )
-    }
-}
-
-private struct VoicePhotoViewfinder: View {
-    @Environment(\.dismiss) private var dismiss
-    let camera: VoiceCameraCapture
-    let onCapture: () -> Void
-
-    var body: some View {
-        ZStack {
-            JarvisScreenBackground()
-            VoiceCameraPreview(session: camera.session)
-                .ignoresSafeArea()
-            VStack {
-                HStack {
-                    JarvisIconButton(
-                        title: JarvisVoiceLocalization.string(.close),
-                        systemImage: "xmark",
-                        identifier: "voice.camera.close",
-                        action: { dismiss() }
-                    )
-                    Spacer()
+        if model.stoppedWhileMinimized {
+            JarvisToast(
+                text: model.stoppedNotice,
+                systemImage: "exclamationmark.triangle",
+                actionTitle: JarvisVoiceLocalization.string(.startVoiceAgain),
+                action: {
+                    model.acknowledgeStop()
+                    onOpen()
                 }
-                Spacer()
-                JarvisShutterButton(
-                    title: JarvisVoiceLocalization.string(.takePhoto),
-                    identifier: "voice.camera.shutter",
-                    action: onCapture
-                )
-                .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("voice.stopped")
+            .onAppear {
+                guard announces, voiceOverEnabled else { return }
+                AccessibilityNotification.Announcement(model.stoppedNotice).post()
             }
-            .padding(JarvisDesignTokens.voiceStatusSpacing)
         }
     }
 }
 
+/// The minimised call (`.jv-pq-vbar`). It takes the composer's place on Home and Chat, so the two are never shown
+/// together, and sits above the navigation on pages without a composer. The wave mark, the state with its looping
+/// icon and the call's time, the last line said, Mute and End. Tapping the bar goes back to the voice screen.
 struct VoiceMiniBar: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.colorScheme) private var colorScheme
     let model: VoiceScreenModel
     var announcesStatus = false
     let onRestore: () -> Void
@@ -705,35 +633,158 @@ struct VoiceMiniBar: View {
         }
     }
 
-    private var controls: some View {
-        HStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
-            JarvisLabelledButton(
-                title: model.statusText,
-                systemImage: "waveform",
-                identifier: "voice.mini.restore",
-                isFullWidth: true,
-                isLeading: true,
-                accessibilityTitle: "\(JarvisVoiceLocalization.string(.restore)). \(model.statusText)",
-                action: onRestore
-            )
+    /// The last line said in the call, newest words kept when it is too long.
+    private var lastLine: String? {
+        let line = model.captionEntries.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return line.isEmpty ? nil : line
+    }
 
-            JarvisIconButton(
-                title: JarvisVoiceLocalization.string(model.isMuted ? .unmute : .mute),
-                systemImage: model.isMuted ? "mic.slash.fill" : "mic.fill",
-                identifier: "voice.mini.mic",
-                isDisabled: !model.canUseControls,
-                isSelected: model.isMuted
-            ) { Task { await model.toggleMute() } }
+    /// "Camera on" (or "Video paused" while the system holds the camera): the camera keeps running while minimised.
+    private var cameraNote: String? {
+        guard model.isCameraEnabled || model.isCameraStarting else { return nil }
+        return JarvisVoiceLocalization.string(model.isCameraInterrupted ? .videoPaused : .videoOn)
+    }
 
-            JarvisIconButton(
-                title: JarvisVoiceLocalization.string(.end),
-                systemImage: "phone.down.fill",
-                identifier: "voice.mini.end",
-                tint: JarvisDesignTokens.voiceEndActionColor
-            ) { Task { await model.end() } }
+    /// The second line: the camera notice first, then the last line said.
+    @ViewBuilder
+    private var detailLine: some View {
+        let palette = design.palette
+        if cameraNote != nil || lastLine != nil {
+            HStack(spacing: VoiceDesign.miniNoteGap) {
+                if let cameraNote {
+                    HStack(spacing: VoiceDesign.miniCameraGap) {
+                        JarvisIcon(.videoFill)
+                            .font(JarvisFont.font(size: VoiceDesign.miniCameraIcon))
+                            .foregroundStyle(palette.accent)
+                        Text(cameraNote).foregroundStyle(palette.ink)
+                    }
+                    .fixedSize()
+                    if lastLine != nil {
+                        Rectangle()
+                            .fill(palette.lineStrong)
+                            .frame(width: VoiceDesign.controlRingWidth, height: VoiceDesign.miniNoteDivider)
+                    }
+                }
+                if let lastLine {
+                    Text(lastLine)
+                        .foregroundStyle(palette.inkMuted)
+                        .truncationMode(.head)
+                }
+            }
+            .font(JarvisFont.font(size: VoiceDesign.miniCaptionSize))
+            .lineLimit(1)
         }
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+    }
+
+    private var controls: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: VoiceDesign.miniRadius, style: .continuous)
+        return HStack(spacing: VoiceDesign.miniGap) {
+            Button(action: onRestore) {
+                HStack(spacing: VoiceDesign.miniGap) {
+                    JarvisIcon(.waveform)
+                        .font(JarvisFont.font(size: VoiceDesign.miniMarkIcon, weight: .medium))
+                        .foregroundStyle(palette.accentInk)
+                        .frame(width: VoiceDesign.miniButton, height: VoiceDesign.miniButton)
+                        .background(palette.accentSoft, in: Circle())
+                    VStack(alignment: .leading, spacing: 0) {
+                        stateLine
+                        detailLine
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(JarvisVoiceLocalization.string(.restore)). \(model.statusText)")
+            .accessibilityValue([cameraNote, lastLine].compactMap { $0 }.joined(separator: ". "))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("voice.mini.restore")
+
+            HStack(spacing: VoiceDesign.miniControlGap) {
+                Button { Task { await model.toggleMute() } } label: {
+                    JarvisIcon(model.isMuted ? .micSlashFill : .micFill)
+                        .font(JarvisFont.font(size: VoiceDesign.miniButtonIcon, weight: .medium))
+                        .frame(width: VoiceDesign.miniButton, height: VoiceDesign.miniButton)
+                        .background(model.isMuted ? palette.fillSelected : palette.fillControl, in: Circle())
+                        .overlay { Circle().strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth) }
+                        .frame(minWidth: VoiceDesign.miniHitTarget, minHeight: VoiceDesign.miniHitTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canUseControls)
+                .opacity(model.canUseControls ? 1 : VoiceDesign.controlDisabledOpacity)
+                .accessibilityLabel(JarvisVoiceLocalization.string(model.isMuted ? .unmute : .mute))
+                .accessibilityAddTraits(model.isMuted ? .isSelected : [])
+                .accessibilityIdentifier("voice.mini.mic")
+
+                Button { Task { await model.end() } } label: {
+                    HStack(spacing: VoiceDesign.miniEndGap) {
+                        JarvisIcon(.xmark).font(JarvisFont.font(size: VoiceDesign.miniButtonIcon, weight: .medium))
+                        Text(JarvisVoiceLocalization.string(.end))
+                            .font(JarvisFont.font(size: VoiceDesign.miniEndFontSize, weight: .medium))
+                    }
+                    .padding(.leading, VoiceDesign.miniEndLeading)
+                    .padding(.trailing, VoiceDesign.miniEndTrailing)
+                    .frame(height: VoiceDesign.miniButton)
+                    .background(palette.fillControl, in: Capsule())
+                    .overlay { Capsule().strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth) }
+                    .padding(.horizontal, -VoiceDesign.miniHitOverhang)
+                    .frame(minHeight: VoiceDesign.miniHitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canEnd)
+                .accessibilityLabel(JarvisVoiceLocalization.string(.end))
+                .accessibilityIdentifier("voice.mini.end")
+            }
+            .padding(.horizontal, VoiceDesign.miniHitOverhang)
+        }
+        .foregroundStyle(palette.ink)
+        .padding(.leading, VoiceDesign.miniPaddingLeading)
+        .padding(.trailing, VoiceDesign.miniPaddingTrailing)
+        .padding(.vertical, VoiceDesign.miniPaddingVertical)
+        .frame(minHeight: VoiceDesign.miniHeight)
+        .background(palette.surfaceRaised, in: shape)
+        .overlay {
+            shape.strokeBorder(palette.lineStrong, lineWidth: VoiceDesign.controlRingWidth)
+            shape.strokeBorder(palette.accent.opacity(VoiceDesign.miniRing), lineWidth: VoiceDesign.controlRingWidth)
+        }
+        .shadow(color: palette.shadowFloat, radius: VoiceDesign.miniShadowRadius, y: VoiceDesign.miniShadowY)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("voice.mini")
+    }
+
+    /// The state in words with its looping icon (a plain dot when muted or stopped), and the call's time.
+    private var stateLine: some View {
+        let palette = design.palette
+        return HStack(spacing: VoiceDesign.miniStateGap) {
+            if let kind = JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                     isMuted: model.isMuted) {
+                JarvisLiveIcon(kind: kind, size: VoiceDesign.miniLiveIcon, isAnimated: !model.isPreview)
+            } else {
+                Circle().fill(model.isMuted ? palette.caution : palette.inkFaint)
+                    .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
+            }
+            Text(model.statusText)
+                .font(JarvisFont.font(size: VoiceDesign.miniStateSize, weight: .semibold))
+                .lineLimit(1)
+            if let started = model.sessionStartedAt {
+                TimelineView(.periodic(from: started, by: 1)) { context in
+                    Text(Self.clock(from: started, to: context.date))
+                        .font(JarvisFont.font(size: VoiceDesign.miniTimeSize))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkFaint)
+                }
+            }
+        }
+    }
+
+    /// The call's time as `02:14`, or `1:02:14` past an hour.
+    static func clock(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        let minutes = String(format: "%02d:%02d", seconds / 60 % 60, seconds % 60)
+        return seconds >= 3600 ? "\(seconds / 3600):\(minutes)" : minutes
     }
 }

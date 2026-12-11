@@ -31,7 +31,8 @@ function GoalField({goal}:{goal:Goal}){
       window.dispatchEvent(new Event("chart-goal"));setError("");
     }catch{setError("Could not save this goal on this PC.");}
   }
-  return <label>{goal} ({spec[goal].unit})
+  // The unit is also on the label as data, so Settings can show it outside the field.
+  return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
     <input aria-label={goal+" goal"} className="ui-field" inputMode="decimal" value={text}
       aria-invalid={!!error} onChange={e=>{setText(e.target.value);setError("");}} onBlur={save}
       onKeyDown={e=>{
@@ -47,6 +48,9 @@ export function ChartGoals({metric}:{metric?:"sleep"|"nutrition"}){
     <div>{(Object.keys(spec) as Goal[]).filter(g=>!metric||(metric==="sleep")===(g==="Sleep")).map(g=><GoalField key={g} goal={g}/>)}</div>
   </section>;
 }
+
+/** A daily chart goal saved on this PC. */
+export const useChartGoal=(goal:Goal)=>useSyncExternalStore(subscribe,()=>read(goal));
 
 export const GoalBudget=createContext<Budget|null>(null);
 export function GoalBar({goal,value,day}:{goal:Goal|"Protein";value:unknown;day?:string}){

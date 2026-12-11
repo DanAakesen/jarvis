@@ -51,7 +51,7 @@ struct WatchMacroBar: View {
                                 RoundedRectangle(cornerRadius: 1)
                                     .fill(.white.opacity(0.18))
                                     .overlay(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 1).fill(WatchStyle.accent)
+                                        RoundedRectangle(cornerRadius: 1).fill(JarvisPalette.shared.primaryDarkColor)
                                             .frame(width: width * CGFloat(fill))
                                     }
                                     .frame(width: width)
@@ -59,14 +59,14 @@ struct WatchMacroBar: View {
                         }
                     }.frame(height: compact ? 9 : 13)
                 } else {
-                    Text("No goal").font(.caption2).foregroundStyle(.secondary)
+                    Text("No goal").font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     Spacer(minLength: 0)
                 }
                 Text("\(partial ? "≥" : "")\((partial ? floor(consumed) : consumed).formatted(.number.precision(.fractionLength(0))))g")
                     .font(.system(size: compact ? 10 : 12, weight: .medium, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.7)
             } else {
-                Text("—").foregroundStyle(.secondary)
+                Text("—").foregroundStyle(JarvisTextTone.secondary.style)
                 Spacer(minLength: 0)
             }
         }
@@ -86,7 +86,7 @@ struct WatchBriefText: View {
         result.foregroundColor = .white
         for term in highlightedTerms where !term.isEmpty {
             if let range = result.range(of: term, options: [.caseInsensitive]) {
-                result[range].foregroundColor = WatchStyle.accent
+                result[range].foregroundColor = JarvisPalette.shared.primaryDarkColor
             }
         }
         return result
@@ -94,24 +94,6 @@ struct WatchBriefText: View {
     var body: some View {
         Text(phrase).font(compact ? .system(size: 14, weight: .medium, design: .rounded) : .system(.body, design: .rounded, weight: .medium))
             .lineLimit(lines).frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-struct WatchTaskPreviewRows: View {
-    let titles: [String]
-    var compact = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 5 : 8) {
-            ForEach(Array(titles.enumerated()), id: \.offset) { _, title in
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "square").font(.system(size: compact ? 10 : 12, weight: .medium))
-                        .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
-                    Text(title).font(.system(size: compact ? 12 : 14, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white).lineLimit(compact ? 1 : 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
     }
 }
 
@@ -125,7 +107,7 @@ struct WatchBodyFatChart: View {
     private var upper: Double { min(100, max(lower + 5, ceil(((values.max() ?? 0) + 1) / 5) * 5)) }
     var body: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 4) {
+            JarvisThemeHStack(spacing: .xSmall) {
                 VStack(alignment: .trailing, spacing: 0) {
                     Text(percent(upper))
                     Spacer(minLength: 0)
@@ -134,8 +116,8 @@ struct WatchBodyFatChart: View {
                         Spacer(minLength: 0)
                     }
                     Text(percent(lower))
-                }.font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
-                Canvas { [accent = WatchStyle.accent] context, size in
+                }.font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(JarvisTextTone.secondary.style)
+                Canvas { [accent = JarvisPalette.shared.primaryDarkColor] context, size in
                     let inset: CGFloat = 3
                     let width = max(0, size.width - 2 * inset)
                     let height = max(0, size.height - 2 * inset)
@@ -181,7 +163,7 @@ struct WatchBodyFatChart: View {
                     Text(first, format: .dateTime.month(.abbreviated).day())
                     Spacer()
                     if first != last { Text(last, format: .dateTime.month(.abbreviated).day()) }
-                }.font(compact ? .system(size: 9, weight: .medium, design: .rounded) : .caption2).foregroundStyle(.secondary)
+                }.font(compact ? .system(size: 9, weight: .medium, design: .rounded) : .caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }.accessibilityHidden(true)
     }
@@ -211,131 +193,6 @@ enum WatchDashboardFormatting {
     }
 }
 
-struct WatchComplicationUnavailable: View {
-    let title: String
-    let message: String
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
-            Text(message).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    }
-}
-
-struct WatchNutritionComplicationView: View {
-    let entry: WatchEntry
-    var body: some View {
-        if let nutrition = entry.dashboard?.nutrition {
-            VStack(alignment: .leading, spacing: 5) {
-                WatchMacroBar(label: "CARB", consumed: nutrition.carbsGrams, goal: nutrition.carbsGoalGrams, compact: true,
-                              partial: WatchDashboardFormatting.isPartialNutrient("CARB", in: nutrition.partialNutrients))
-                WatchMacroBar(label: "FAT", consumed: nutrition.fatGrams, goal: nutrition.fatGoalGrams, compact: true,
-                              partial: WatchDashboardFormatting.isPartialNutrient("FAT", in: nutrition.partialNutrients))
-                WatchMacroBar(label: "PROT", consumed: nutrition.proteinGrams, goal: nutrition.proteinGoalGrams, compact: true,
-                              partial: WatchDashboardFormatting.isPartialNutrient("PROT", in: nutrition.partialNutrients))
-                if !nutrition.partialNutrients.isEmpty {
-                    Text("* Lower-bound intake").font(.system(size: 9)).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        } else {
-            WatchComplicationUnavailable(title: "Nutrition", message: entry.dashboardStale ? "Data expired. Open Jarvis on iPhone" : "Open Jarvis on iPhone")
-        }
-    }
-}
-
-struct WatchProteinLeftComplicationView: View {
-    let entry: WatchEntry
-
-    var body: some View {
-        let remaining = entry.dashboard?.nutrition?.proteinRemaining(at: entry.date, calendar: .current)
-        ZStack {
-            Circle().strokeBorder(.secondary.opacity(0.35), lineWidth: 3)
-            if let remaining, remaining.fraction > 0 {
-                Circle().inset(by: 1.5)
-                    .trim(from: 0, to: CGFloat(remaining.fraction))
-                    .stroke(WatchStyle.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .widgetAccentable()
-            }
-            Text(remaining.map { ($0.isUpperBound ? "≤" : "") + $0.grams.formatted() + "g" } ?? "—")
-                .font(.system(.headline, design: .rounded, weight: .semibold)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.55).padding(5)
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Protein left")
-        .accessibilityValue(Text(remaining.map {
-            if $0.grams == 0 { return "Daily goal reached" }
-            return ($0.isUpperBound ? "Up to " : "") + $0.grams.formatted() + " grams remaining today"
-        } ?? "Unavailable for today"))
-        .privacySensitive()
-    }
-}
-
-struct WatchHomeComplicationView: View {
-    let entry: WatchEntry
-    var body: some View {
-        if let brief = entry.dashboard?.brief, !brief.text.isEmpty {
-            WatchBriefText(text: brief.text, highlightedTerms: brief.highlights, lines: 4, compact: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .accessibilityLabel(brief.text)
-        } else {
-            WatchComplicationUnavailable(title: "Home", message: entry.dashboardStale || entry.dashboard?.brief != nil
-                                         ? "Brief expired. Open Jarvis on iPhone" : "Open Jarvis on iPhone for your brief")
-        }
-    }
-}
-
-struct WatchTasksComplicationView: View {
-    let entry: WatchEntry
-    var body: some View {
-        if let preview = entry.dashboard?.todayTasks {
-            if preview.totalCount == 0 {
-                WatchComplicationUnavailable(title: "Tasks", message: "No tasks due today")
-            } else if preview.tasks.isEmpty {
-                WatchComplicationUnavailable(title: "Tasks", message: "Open to see \(preview.totalCount) tasks")
-            } else {
-                WatchTaskPreviewRows(titles: Array(preview.tasks.prefix(3)).map(\.text), compact: true)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .accessibilityLabel("\(preview.totalCount) tasks today, including overdue. " + preview.tasks.prefix(3).map(\.text).joined(separator: ". "))
-            }
-        } else if let count = entry.health?.tasksToday {
-            WatchComplicationUnavailable(title: "Tasks", message: count == 0 ? "No tasks due today" : "\(count) today. Open for task titles")
-        } else {
-            WatchComplicationUnavailable(title: "Tasks", message: entry.dashboardStale ? "Data expired. Open Jarvis on iPhone" : "Open Jarvis on iPhone")
-        }
-    }
-}
-
-struct WatchBodyFatComplicationView: View {
-    let entry: WatchEntry
-    private var points: [WatchBodyFatPoint] { entry.dashboard?.bodyFat ?? [] }
-    var body: some View {
-        if let latest = points.last {
-            GeometryReader { proxy in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Body Fat").font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Spacer(minLength: 3)
-                        Text(WatchDashboardFormatting.percentage(latest.percent))
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
-                            .lineLimit(1).minimumScaleFactor(0.7)
-                    }
-                    WatchBodyFatChart(dates: points.compactMap { WatchDashboardFormatting.day($0.date) },
-                                      percentages: points.map(\.percent), showDates: true, compact: proxy.size.height < 76)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Body fat \(WatchDashboardFormatting.percentage(latest.percent)), measured \(latest.date). \(points.count) measurements, from \(points.first?.date ?? latest.date) to \(latest.date).")
-        } else {
-            WatchComplicationUnavailable(title: "Body Fat", message: entry.dashboardStale
-                                         ? "Data expired. Open Jarvis on iPhone"
-                                         : entry.dashboard?.bodyFat == nil ? "Open Jarvis on iPhone" : "No measurements")
-        }
-    }
-}
-
 struct WatchHealthView: View {
     let entry: WatchEntry
     /// Yesterday's count is not today's steps; before the first reading of the day the value is unavailable.
@@ -344,7 +201,7 @@ struct WatchHealthView: View {
     }
     private func number(_ value: Int?) -> String { value.map { $0.formatted() } ?? "—" }
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
             Text(number(health?.steps))
                 .font(.system(size: 34, weight: .bold, design: .rounded))
                 .minimumScaleFactor(0.75).lineLimit(1)
@@ -363,7 +220,7 @@ struct WatchStepsChart: View {
     var values: [Int]
     var goal: Int? = nil
     var body: some View {
-        Canvas { [accent = WatchStyle.accent, goalColor = WatchStyle.secondaryAccent] context, size in
+        Canvas { [accent = JarvisPalette.shared.primaryDarkColor, goalColor = JarvisPalette.shared.secondaryDarkColor] context, size in
             let plot = WatchStepsPlot(values: values, goal: goal)
             let inset: CGFloat = 1
             let width = max(0, size.width - 2 * inset)

@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   deploy:
-    # Set this after #11's infrastructure deployment. A skipped job makes the
+    # Skipped while JARVIS_INFRA_DEPLOYMENT_NAME is unset. The skip makes the
     # missing prerequisite visible without pretending Azure acceptance passed.
     if: github.ref == 'refs/heads/main' && vars.JARVIS_INFRA_DEPLOYMENT_NAME != ''
     runs-on: ubuntu-latest
@@ -71,4 +71,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          echo 'Runner deployment and Key Vault acceptance are pending issue #11. Set JARVIS_INFRA_DEPLOYMENT_NAME to its successful infrastructure deployment, then run this workflow from main.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Runner deployment and Key Vault acceptance are skipped because JARVIS_INFRA_DEPLOYMENT_NAME is unset. Set it to the name of a successful infrastructure deployment, then run this workflow from main.' >> "$GITHUB_STEP_SUMMARY"

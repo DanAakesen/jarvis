@@ -79,7 +79,21 @@ export interface VoiceRelayOptions {
   readonly connect?: VoiceConnectionFactory;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
   readonly drainTimeoutMs?: number;
+  readonly clock?: VoiceRelayClock;
 }
+
+/** Time source for the quiet windows and waits that decide when Dan's turn or a reply is closed. Tests supply one they advance by hand. */
+export interface VoiceRelayClock {
+  readonly now: () => number;
+  readonly setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
+  readonly clearTimeout: (timer: ReturnType<typeof setTimeout> | undefined) => void;
+}
+
+const realClock: VoiceRelayClock = {
+  now: () => performance.now(),
+  setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
+  clearTimeout: (timer) => clearTimeout(timer),
+};
 
 function closeSocket(socket: WebSocket, code: number, reason: string): void {
   if (socket.readyState === WebSocket.OPEN) socket.close(code, reason);
@@ -113,19 +127,19 @@ function upstreamErrorFields(event: Record<string, unknown>): Record<string, str
   };
 }
 
-function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
+function delay(clock: VoiceRelayClock, milliseconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason);
       return;
     }
-    const timer = setTimeout(() => {
+    const timer = clock.setTimeout(() => {
       signal.removeEventListener('abort', abort);
       resolve();
     }, Math.max(0, milliseconds));
     timer.unref();
     const abort = () => {
-      clearTimeout(timer);
+      clock.clearTimeout(timer);
       reject(signal.reason);
     };
     signal.addEventListener('abort', abort, { once: true });
@@ -160,6 +174,7 @@ function registerVoiceRoute(
   getToken: VoiceRelayOptions['getToken'],
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
+  clock: VoiceRelayClock = realClock,
 ): void {
   app.get('/voice', { websocket: true }, (browser, request) => {
     const controller = new AbortController();
@@ -228,7 +243,7 @@ function registerVoiceRoute(
     let inputWaitTimer: ReturnType<typeof setTimeout> | undefined;
     let waitingForDirectReply = false;
     const clearInputWait = () => {
-      clearTimeout(inputWaitTimer);
+      clock.clearTimeout(inputWaitTimer);
       waitingForDirectReply = false;
     };
     let commentaryAudioTimer: ReturnType<typeof setTimeout> | undefined;
@@ -278,7 +293,7 @@ function registerVoiceRoute(
       if (type === activityState) return;
       activityState = type === 'failed' || type === 'ended' ? null : type;
       // Lets a stuck "Speaking" be traced: what published it, how long since the last publish, and what held the others back.
-      const publishedAt = performance.now();
+      const publishedAt = clock.now();
       log.info({
         state: type,
         reason,
@@ -374,8 +389,8 @@ function registerVoiceRoute(
     const finishOutputGroup = (group: OutputGroup, terminal: 'completed' | 'cancelled' = 'completed') => {
       if (group.completed) return;
       group.completed = true;
-      if (group.quietTimer) clearTimeout(group.quietTimer);
-      if (group.persistenceTimer) clearTimeout(group.persistenceTimer);
+      if (group.quietTimer) clock.clearTimeout(group.quietTimer);
+      if (group.persistenceTimer) clock.clearTimeout(group.persistenceTimer);
       if (activeOutput === group) activeOutput = undefined;
       if (terminal === 'completed' && group.answers) group.answers.answered = true;
       // Work may continue after a spoken acknowledgement. Publish that before the player drains.
@@ -428,11 +443,11 @@ function registerVoiceRoute(
     };
 
     const scheduleOutputPersistence = (group: OutputGroup) => {
-      if (group.quietTimer) clearTimeout(group.quietTimer);
-      group.quietTimer = setTimeout(() => finishOutputGroup(group), OUTPUT_QUIET_MS);
+      if (group.quietTimer) clock.clearTimeout(group.quietTimer);
+      group.quietTimer = clock.setTimeout(() => finishOutputGroup(group), OUTPUT_QUIET_MS);
       group.quietTimer.unref();
       if (!group.persistenceTimer) {
-        group.persistenceTimer = setTimeout(() => {
+        group.persistenceTimer = clock.setTimeout(() => {
           delete group.persistenceTimer;
           void persistOutput(group);
           if (!group.completed && activeOutput === group) scheduleOutputPersistence(group);
@@ -449,8 +464,8 @@ function registerVoiceRoute(
         id: `voice_${randomUUID().replaceAll('-', '')}`,
         delegationId,
         text: '',
-        startedAt: performance.now(),
-        lastDeltaAt: performance.now(),
+        startedAt: clock.now(),
+        lastDeltaAt: clock.now(),
         // A delegation can precede its transcript, so its still-empty turn is already the one being answered.
         ...(owner && !owner.persisted && (owner.text.trim() || owner === pendingDelegationGroup)
           ? { answers: owner } : {}),
@@ -471,7 +486,7 @@ function registerVoiceRoute(
     };
 
     const clearCommentaryAudioWait = () => {
-      clearTimeout(commentaryAudioTimer);
+      clock.clearTimeout(commentaryAudioTimer);
       commentaryAudioTimer = undefined;
     };
 
@@ -490,7 +505,7 @@ function registerVoiceRoute(
       if (delegationId !== null) {
         // PI has handed off its words, but GPT-Live hasn't started voicing them yet.
         clearCommentaryAudioWait();
-        commentaryAudioTimer = setTimeout(() => {
+        commentaryAudioTimer = clock.setTimeout(() => {
           commentaryAudioTimer = undefined;
           refreshActivity('commentary_audio_timeout');
         }, VOICE_REPLY_WAIT_MS);
@@ -549,7 +564,7 @@ function registerVoiceRoute(
         ...(windowsOrigin ? { windowsOrigin } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
         text: '',
-        lastDeltaAt: performance.now(),
+        lastDeltaAt: clock.now(),
         quietSent: false,
         locked: false,
         nextEventSequence: 0,
@@ -582,7 +597,7 @@ function registerVoiceRoute(
         groupId: group.id,
         ...(group.delegationId ? { delegationId: group.delegationId } : {}),
         textLength: turnText.length,
-        quietMs: Math.round(performance.now() - group.lastDeltaAt),
+        quietMs: Math.round(clock.now() - group.lastDeltaAt),
         reason,
         language,
       }, 'voice.owner_group_persisted');
@@ -633,17 +648,17 @@ function registerVoiceRoute(
         closeSession(1009, 'Voice transcript too large');
         return;
       }
-      group.lastDeltaAt = performance.now();
+      group.lastDeltaAt = clock.now();
       // Direct replies can arrive as one audio burst. Reflect the wait after a quiet input
       // without closing the transcript or interrupting an ongoing delegated turn.
       const resumed = waitingForDirectReply;
       clearInputWait();
       if (resumed) refreshActivity('input_resumed');
       if (!activeOutput && !group.answered && !group.delegationId && group.text.trim()) {
-        inputWaitTimer = setTimeout(() => {
+        inputWaitTimer = clock.setTimeout(() => {
           waitingForDirectReply = true;
           refreshActivity('input_quiet');
-          inputWaitTimer = setTimeout(() => {
+          inputWaitTimer = clock.setTimeout(() => {
             waitingForDirectReply = false;
             refreshActivity('reply_wait_timeout');
           }, VOICE_REPLY_WAIT_MS);
@@ -662,29 +677,29 @@ function registerVoiceRoute(
     };
 
     const persistDelegatedTurn = async (group: InputGroup, delegationId: string, signal: AbortSignal) => {
-      const waitStartedAt = performance.now();
+      const waitStartedAt = clock.now();
       const deadline = waitStartedAt + VOICE_TRANSCRIPT_MAX_WAIT_MS;
       for (;;) {
         signal.throwIfAborted();
-        const now = performance.now();
+        const now = clock.now();
         if (now >= deadline) break;
         if (!group.text.trim()) {
           // The transcript can trail the delegation; an empty turn is not a quiet one.
-          await delay(Math.min(deadline - now, EMPTY_TRANSCRIPT_POLL_MS), signal);
+          await delay(clock, Math.min(deadline - now, EMPTY_TRANSCRIPT_POLL_MS), signal);
           continue;
         }
         // A turn that is already stored cannot grow, so there is nothing left to wait for.
         if (group.locked) break;
         const quietFor = now - group.lastDeltaAt;
         if (quietFor >= VOICE_TURN_QUIET_MS) break;
-        await delay(Math.min(deadline - now, VOICE_TURN_QUIET_MS - quietFor), signal);
+        await delay(clock, Math.min(deadline - now, VOICE_TURN_QUIET_MS - quietFor), signal);
       }
       signal.throwIfAborted();
       if (!group.text.trim()) {
         log.info({
           delegationId,
           groupId: group.id,
-          waitedMs: Math.round(performance.now() - waitStartedAt),
+          waitedMs: Math.round(clock.now() - waitStartedAt),
           language,
         }, 'voice.did_not_catch');
         sendCommentary(failureCopy.did_not_catch.voice, delegationId);
@@ -720,7 +735,7 @@ function registerVoiceRoute(
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
-        startedAt: performance.now(),
+        startedAt: clock.now(),
       });
     };
 
@@ -754,7 +769,7 @@ function registerVoiceRoute(
       const stored = !open && latestInput && (candidate === undefined || candidate === latestInput) &&
         (latestInput.persisted || latestInput.persistence) && !latestInput.delegationId && !latestInput.answered &&
         latestInput.text.trim() !== '' &&
-        performance.now() - latestInput.lastDeltaAt <= ADOPTABLE_TURN_MAX_AGE_MS
+        clock.now() - latestInput.lastDeltaAt <= ADOPTABLE_TURN_MAX_AGE_MS
         ? latestInput : undefined;
       const reusable = open ? candidate : stored;
       const group = reusable ?? newInputGroup();
@@ -814,7 +829,7 @@ function registerVoiceRoute(
     const persistDirectOwnerTurn = () => {
       const group = currentInput;
       if (!group?.text.trim() || group.persisted || group.persistence || group === pendingDelegationGroup) return;
-      if (performance.now() - group.lastDeltaAt < VOICE_TURN_QUIET_MS) return;
+      if (clock.now() - group.lastDeltaAt < VOICE_TURN_QUIET_MS) return;
       void persistDirectGroup(group, 'direct_quiet');
     };
 
@@ -822,7 +837,7 @@ function registerVoiceRoute(
     const settleOwnerTurnBefore = async (output: OutputGroup): Promise<void> => {
       const owner = output.answers;
       if (!owner) return;
-      const deadline = performance.now() + VOICE_TRANSCRIPT_MAX_WAIT_MS;
+      const deadline = clock.now() + VOICE_TRANSCRIPT_MAX_WAIT_MS;
       while (!owner.persisted) {
         if (owner.persistence) {
           await owner.persistence.catch(() => undefined);
@@ -836,7 +851,7 @@ function registerVoiceRoute(
         }
         // An empty turn that is no longer the pending delegation's has nothing to store.
         if (!hasText && !waiting) return;
-        const now = performance.now();
+        const now = clock.now();
         const quietFor = now - owner.lastDeltaAt;
         if (hasText && !waiting && quietFor >= VOICE_TURN_QUIET_MS) {
           void persistDirectGroup(owner, 'before_output');
@@ -849,11 +864,11 @@ function registerVoiceRoute(
         );
         await new Promise<void>(resolve => {
           const wake = () => {
-            clearTimeout(timer);
+            clock.clearTimeout(timer);
             controller.signal.removeEventListener('abort', wake);
             resolve();
           };
-          const timer = setTimeout(wake, pauseMs);
+          const timer = clock.setTimeout(wake, pauseMs);
           controller.signal.addEventListener('abort', wake, { once: true });
         });
       }
@@ -937,7 +952,7 @@ function registerVoiceRoute(
         persistDirectOwnerTurn();
         const group = ensureOutputGroup();
         group.text += event.delta;
-        group.lastDeltaAt = performance.now();
+        group.lastDeltaAt = clock.now();
         if (group.text.length > MAX_TRANSCRIPT_CHARACTERS) {
           closeSession(1009, 'Voice output transcript too large');
           return;
@@ -962,7 +977,7 @@ function registerVoiceRoute(
         if (!audible && !activeOutput) return;
         persistDirectOwnerTurn();
         const group = ensureOutputGroup();
-        group.lastDeltaAt = performance.now();
+        group.lastDeltaAt = clock.now();
         const audio = {
           type: 'jarvis.voice.audio.delta',
           responseId: group.id,
@@ -991,8 +1006,8 @@ function registerVoiceRoute(
     const finalizeSession = (allowWallClockFallback: boolean) => {
       finalization ??= (async () => {
         if (activeOutput && !activeOutput.completed) {
-          clearTimeout(activeOutput.quietTimer);
-          clearTimeout(activeOutput.persistenceTimer);
+          clock.clearTimeout(activeOutput.quietTimer);
+          clock.clearTimeout(activeOutput.persistenceTimer);
           activeOutput.completed = true;
           await persistOutput(activeOutput);
         }
@@ -1311,6 +1326,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         (_scope, signal) => credentialCache.get(signal),
         options.visionWatch,
         options.drainTimeoutMs,
+        options.clock,
       );
     },
   };

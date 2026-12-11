@@ -1,5 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
+import { readSettings, type SettingsStore } from '../../core/settings.js';
 import { canRunWithinBudget, effectiveProactiveBudget, estimateCost } from '../budget.js';
 import { automaticProactiveWorkAllowed } from '../policy.js';
 import type { ProactiveStore } from '../store.js';
@@ -23,8 +25,6 @@ const RETENTION_MS = 45 * 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
 /** Vault and backend memory plus the state of plans and repos: context the model judges events against. */
 const contextSourceIds: readonly SourceId[] = ['todos', 'calendar', 'factory', 'notes', 'memory', 'health', 'nutrition'];
-/** Health numbers change all day; they inform the model but must not make every timer review look new. */
-const volatileSourceIds: readonly string[] = ['health', 'nutrition'];
 const urgencyForTier = { low: 'fyi', medium: 'normal', high: 'time_critical' } as const;
 
 export interface EventPipelineLogger {
@@ -36,6 +36,7 @@ export interface EventPipelineOptions {
   queue: EventQueueStore;
   outreach: OutreachStore;
   store: Pick<ProactiveStore, 'settings' | 'items' | 'spend'>;
+  settingsStore?: SettingsStore | undefined;
   reasoner: EventReasoner;
   contextSources: readonly ProactiveSource[];
   channels: readonly OutreachChannel[];
@@ -52,16 +53,11 @@ export interface TickResult {
   outreach: number;
 }
 
-function digest(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
 export function createEventPipeline(options: EventPipelineOptions) {
   const { queue, outreach, store, reasoner, now } = options;
   let running: Promise<TickResult> | undefined;
   // The database is only read when something is due, so serverless SQL can still auto-pause.
   let nextWorkAt: Date | null = null;
-  let lastTimerFingerprint: string | undefined;
   let lastPurge = 0;
   const log = (level: 'info' | 'warn', data: Record<string, string | number>) => {
     try { options.logger?.[level]?.(data, 'proactive.events'); } catch { /* Logging cannot change the run. */ }
@@ -139,18 +135,12 @@ export function createEventPipeline(options: EventPipelineOptions) {
     if (settled.length) await queue.settle(settled, current);
     if (survivors.length === 0) return result('filtered', claimed.length, dropped);
 
-    const facts = await readContext(settings, signal);
-    let reviewedFingerprint: string | undefined;
-    if (survivors.every((event) => event.source === 'timer')) {
-      const fingerprint = digest(JSON.stringify(facts
-        .filter(({ source }) => !volatileSourceIds.includes(source)).map(({ source, text }) => [source, text]).sort()));
-      if (fingerprint === lastTimerFingerprint) {
-        await queue.settle(survivors.map(({ id }) => ({ id, outcome: 'rule: context_unchanged' })), now());
-        return result('filtered', claimed.length, dropped + survivors.length);
-      }
-      // Remembered only once the review has been handled; a failed attempt must be able to run again.
-      reviewedFingerprint = fingerprint;
-    }
+    const [facts, profile] = await Promise.all([
+      readContext(settings, signal),
+      options.settingsStore ? readSettings(options.settingsStore) : undefined,
+    ]);
+    const aboutMe = profile?.aboutMe.text ?? '';
+    const ownerContext = hasCredentialMarker(aboutMe) ? '' : aboutMe;
     // The month may have turned or another path may have spent budget while the context was read.
     if (!await withinBudget()) {
       const retryAt = new Date(now().getTime() + 15 * 60_000);
@@ -168,7 +158,7 @@ export function createEventPipeline(options: EventPipelineOptions) {
     // Counted before the call, so a failing or crashing model call still uses up the daily allowance.
     await queue.startBatch(batchId, now(), survivors.length);
     const response = await reasoner.reason({
-      now: current, guidance: settings.guidance, events: survivors, facts, feedback,
+      now: current, aboutMe: ownerContext, events: survivors, facts, feedback,
     }, signal);
     if (response.usage) {
       const at = now();
@@ -221,7 +211,6 @@ export function createEventPipeline(options: EventPipelineOptions) {
       await queue.retryLater(retry, retryAt);
       wake(retryAt);
     }
-    if (reviewedFingerprint !== undefined) lastTimerFingerprint = reviewedFingerprint;
     log('info', { reason: 'done', events: survivors.length, outreach: delivered, dropped });
     return result('done', claimed.length, dropped, delivered);
   }

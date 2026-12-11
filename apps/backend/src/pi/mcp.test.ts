@@ -1,14 +1,20 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
+import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
 import type { ConversationStore } from '../core/conversation-store.js';
+import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
+import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about, type ToolReceipt } from '../core/tool-receipt.js';
+import { bindWindowsTurn, releaseWindowsTurn } from '../core/windows-origin.js';
 import { createLogger } from '../logging.js';
+import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
 import { requestIdentity } from './mcp.js';
@@ -20,6 +26,7 @@ import { brainOnlyTools } from './brain/policy.js';
 import { createBrainTools } from './brain/tools.js';
 import { createSituationTools } from './situation-tools.js';
 import { createWatchTools } from './watch/tools.js';
+import { createPiAreaTools } from './area-tools.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const secret = 'A'.repeat(43);
@@ -42,7 +49,7 @@ const probe: JarvisTool = {
 
 function setup(
   bridges: RemoteMcpBridge[] = [],
-  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean } = {},
+  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore; approvalInterpreter?: ReturnType<typeof createApprovalInterpreter>; actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> } = {},
 ) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -64,6 +71,7 @@ function setup(
         monthlyCapDkk: 250,
         bridges,
         ...(options.situation ? { situation: options.situation } : {}),
+        ...(options.actionReceipts ? { actionReceipts: options.actionReceipts } : {}),
       }) }],
     auth: async (token) => {
       if (token === deployToken) return { kind: 'jarvis-deploy', objectId: config.auth.deployObjectId, tenantId: config.auth.tenantId };
@@ -74,6 +82,8 @@ function setup(
       if (options.auditDown === true) throw new Error('audit store is down');
       recorded.push({ messageId: call.messageId, tool: call.tool });
     } },
+    ...(options.conversationStore ? { conversationStore: options.conversationStore } : {}),
+    ...(options.approvalInterpreter ? { approvalInterpreter: options.approvalInterpreter } : {}),
     piAuth: auth,
   });
   apps.push(app);
@@ -110,6 +120,27 @@ const initialize = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo
 const live = () => new AbortController().signal;
 
 describe('PI MCP server', () => {
+  it('discovers the SQL PI note reader in interactive turns and wakes', async () => {
+    const area = { list: async () => [], read: async () => null };
+    const { registry, tool } = setup([], {
+      tools: createPiAreaTools(area as never, config.auth.ownerObjectId),
+    });
+    const chat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() });
+    const wake = registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000033', sent: [], wrote: [], looked: [] },
+    });
+    const discovered = async (turn: string, name: string) => {
+      const { result } = (await tool('find_tools', { turn, query: name })).body!;
+      return [...result.tools, ...result.otherMatches].some((entry: { name: string }) => entry.name === name);
+    };
+
+    for (const name of ['pi_notes_list', 'pi_note_read']) {
+      expect(await discovered(chat.turn, name)).toBe(true);
+      expect(await discovered(wake.turn, name)).toBe(true);
+    }
+  });
+
   it('opens only to the static PI credential, and only on its own route', async () => {
     const { rpc, app } = setup();
     expect((await rpc(undefined, 'initialize', initialize)).status).toBe(401);
@@ -439,6 +470,47 @@ describe('PI MCP server', () => {
     expect(unseen.body).toMatchObject({ outcome: 'refused' });
   });
 
+  it('reads the changed Gmail thread and primary calendar event through the regular background tool door', async () => {
+    const google = { request: async (_api: string, path: string) => {
+      if (path.startsWith('/users/me/threads/thread-1?')) return { messages: [{ id: 'm1' }] };
+      if (path === '/users/me/messages/m1?format=full') return { internalDate: '1750000000000',
+        payload: { headers: [], mimeType: 'text/plain', body: { data: Buffer.from('The room moved to 4B.').toString('base64url') } } };
+      if (path === '/calendars/primary/events/evt') return { id: 'evt', status: 'cancelled' };
+      throw new Error('Unexpected Google read');
+    } };
+    const longNote = { path: 'Loose Ends.md', sha: 'a'.repeat(40), content: 'x'.repeat(24_100) };
+    const vaultRead: JarvisTool = {
+      name: 'vault_read', description: 'Read one Vault note. Keyword: note.',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+      execution: { defaultEffect: 'read' }, execute: async () => longNote,
+    };
+    const tools = [...createGoogleModule(google, { timeZone: 'Europe/Copenhagen' }).tools
+      .filter(t => t.name === 'mail_search' || t.name === 'calendar_list_events'), vaultRead];
+    const { registry, tool } = setup([], { tools });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000001', sent: [], wrote: [], looked: [] },
+      activation: { id: '00000000-0000-4000-8000-000000000001', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
+    for (const [name, args, expected] of [
+      ['mail_search', { threadId: 'thread-1' }, { messages: [{ id: 'm1', body: 'The room moved to 4B.' }] }],
+      ['calendar_list_events', { eventId: 'evt' }, { event: { id: 'evt', status: 'cancelled' } }],
+    ] as const) {
+      await tool('find_tools', { turn: grant.turn, query: name });
+      const read = await tool('call_tool', { turn: grant.turn, name, arguments: args });
+      expect(read.body).toMatchObject({ outcome: 'ok', result: expected });
+    }
+    await tool('find_tools', { turn: grant.turn, query: 'vault_read' });
+    const noteRead = await tool('call_tool', { turn: grant.turn, name: 'vault_read', arguments: { path: longNote.path } });
+    expect(noteRead.body).toMatchObject({ outcome: 'ok', result: {
+      truncated: true, evidence: { source: 'notes', ref: expect.stringMatching(/^vault-revision:/u) },
+    } });
+    expect(grant.brain?.evidence).toMatchObject([
+      { source: 'mail', ref: 'gmail-message:m1', origin: 'direct' },
+      { source: 'calendar', ref: 'calendar-event:evt', origin: 'direct' },
+      { source: 'notes', ref: expect.stringMatching(/^vault-revision:/u), origin: 'direct' },
+    ]);
+  }, 30_000);
+
   it('hides and refuses automatic mail tools when Mail is disabled', async () => {
     const mail: JarvisTool = {
       name: 'mail_search',
@@ -552,7 +624,7 @@ describe('PI MCP server', () => {
     const wakeOnly = [...new Set([...brainTools.map(({ name }) => name), 'watch_look', ...brainOnlyTools])].sort();
     // A fresh precise location is available to an interactive turn. All passive Proactive sources are enabled here.
     expect({ 'only in a wake': missingFrom(inWake, inChat), 'only in chat': missingFrom(inChat, inWake) })
-      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': ['get_current_location'] });
+      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': ['get_current_location', 'update_profile'] });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
   });
@@ -657,6 +729,7 @@ function counting(
   name: string,
   execution: JarvisTool['execution'],
   work: (run: number) => unknown = (run) => ({ run, marker: 'result-secret-91bc' }),
+  receipt?: ToolReceipt,
 ) {
   const runs = { count: 0 };
   const probeTool: JarvisTool = {
@@ -667,10 +740,21 @@ function counting(
       properties: { text: { type: 'string' }, note: { type: 'string' }, operation: { type: 'string' } },
     },
     ...(execution ? { execution } : {}),
+    ...(receipt ? { receipt } : {}),
     execute: async () => { runs.count += 1; return work(runs.count); },
   };
   return { tool: probeTool, runs };
 }
+
+/** The declaration of an invented tool: a result that says `saved: true` changed the meeting named in `text`. */
+const meetingReceipt: ToolReceipt = {
+  intent: input => `rename ${about('meeting', input.text)}`,
+  changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : undefined),
+};
+const actionReceiptStore = () => ({
+  record: vi.fn(async () => undefined), settle: vi.fn(async () => undefined),
+  discard: vi.fn(async () => undefined), touch: vi.fn(async () => undefined),
+});
 
 describe('PI MCP door: replayed requests, repeated actions and the call ledger', () => {
   const open = (registry: ReturnType<typeof createPiTurnRegistry>, extra: Partial<Parameters<ReturnType<typeof createPiTurnRegistry>['open']>[0]> = {}) =>
@@ -678,6 +762,144 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
   const call = (turn: string, name: string, args: Record<string, unknown>) => ({ turn, name, arguments: args });
   /** A request that carries the harness's own call id in its `_meta`, as a replay of that request would carry it again. */
   const as = (callId: string) => ({ meta: { tool_call_id: callId } });
+
+  it('writes the receipt ahead of a durable action, then settles it to what the result showed, without naming the tool', async () => {
+    const actionReceipts = actionReceiptStore();
+    const stored: number[] = [];
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => {
+      stored.push(actionReceipts.record.mock.calls.length);
+      return { saved: true };
+    }, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000044', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    const actionResult = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(grant.actions.count).toBe(1);
+    // The row existed before the tool ran, with the honest text.
+    expect(stored).toEqual([1]);
+    expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({
+      id: grant.brain?.actions?.[0]?.id, runId: grant.brain?.runId, tool: 'calendar_update_event', certainty: 'unconfirmed',
+      confirmation: 'I tried to rename the meeting "Weekly sync", but I could not confirm that it went through. It may have happened, so please check.',
+    }));
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'calendar_update_event',
+      certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".',
+    })]);
+    expect(actionResult.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+    expect(actionReceipts.settle).toHaveBeenCalledWith(
+      config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id, { certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".' },
+    );
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+    expect(grant.brain?.actions?.[0]?.confirmation).not.toContain('calendar_update_event');
+  }, 15_000);
+
+  it.each([
+    ['a conflict', { status: 'conflict', saved: true }],
+    ['a plain pending status', { status: 'pending', saved: true }],
+  ])('leaves no receipt and discards the one written ahead for %s', async (_label, result) => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => result, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000046', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    expect((await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }))).body?.outcome).toBe('ok');
+    expect(write.runs.count).toBe(1);
+    expect(grant.brain?.actions).toEqual([]);
+    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
+    expect(actionReceipts.settle).not.toHaveBeenCalled();
+    expect(actionReceipts.discard).toHaveBeenCalledWith(config.auth.ownerObjectId, expect.stringMatching(/^[0-9a-f-]{36}$/iu));
+  }, 15_000);
+
+  it('makes no "I did X" claim for a tool that declares no receipt, such as an image or a queue read', async () => {
+    const actionReceipts = actionReceiptStore();
+    const undeclared = ['image_generation', 'azure_storage_queue_receive'].map(name =>
+      counting(name, { defaultEffect: 'action' }, () => ({ status: 'completed', items: [{ title: 'A result' }] })));
+    const { registry, tool } = setup([], { tools: undeclared.map(({ tool: probeTool }) => probeTool), actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000047', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    for (const { tool: probeTool } of undeclared) {
+      grant.discovered.add(probeTool.name);
+      expect((await tool('call_tool', call(grant.turn, probeTool.name, {}))).body?.outcome).toBe('ok');
+    }
+    expect(undeclared.map(({ runs }) => runs.count)).toEqual([1, 1]);
+    expect(grant.brain?.actions).toEqual([]);
+    expect(actionReceipts.record).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('keeps the honest receipt of an action whose outcome is unknown, and never settles it to done', async () => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => {
+      throw new ToolFailure('The calendar did not answer, so it may or may not have gone through.', { outcomeUnknown: true });
+    }, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000048', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    const answer = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(answer.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      certainty: 'unconfirmed', confirmation: expect.stringContaining('It may have happened, so please check.'),
+    })]);
+    expect(actionReceipts.settle).not.toHaveBeenCalled();
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('discards the receipt written ahead of a refused call, and keeps the in-memory receipt when the store is down', async () => {
+    const refusing = counting('calendar_delete_event', { defaultEffect: 'action' }, () => { throw new ToolRefusal('Not allowed right now.'); }, meetingReceipt);
+    const refusedStore = actionReceiptStore();
+    const first = setup([], { tools: [refusing.tool], actionReceipts: refusedStore });
+    const refusedGrant = open(first.registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000050', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    refusedGrant.discovered.add('calendar_delete_event');
+    expect((await first.tool('call_tool', call(refusedGrant.turn, 'calendar_delete_event', { text: 'Weekly sync' }))).body?.outcome).toBe('refused');
+    expect(refusedGrant.brain?.actions).toEqual([]);
+    expect(refusedStore.discard).toHaveBeenCalledTimes(1);
+
+    const down = { ...actionReceiptStore(), record: vi.fn(async () => { throw new Error('store is down'); }) };
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
+    const second = setup([], { tools: [write.tool], actionReceipts: down });
+    const grant = open(second.registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000051', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    await second.tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".', receiptPersisted: false,
+    })]);
+    expect(down.settle).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('records an explicitly classified successful remote write without reloading the bridge', async () => {
+    const write = {
+      name: 'gh_issue_write', description: 'Update a GitHub issue.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'action' as const }, execute: async () => ({}),
+    };
+    const bridge: RemoteMcpBridge = {
+      prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
+      tools: vi.fn(async () => [write]), call: async () => ({ outcome: 'ok', result: { accepted: true } }),
+    };
+    const { registry, tool } = setup([bridge]);
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000045', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    await tool('find_tools', { turn: grant.turn, query: 'GitHub issue write' });
+    const loadCalls = bridge.tools.mock.calls.length;
+    const result = await tool('call_tool', call(grant.turn, 'gh_issue_write', {}));
+    expect(bridge.tools).toHaveBeenCalledTimes(loadCalls);
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'gh_issue_write', certainty: 'reported',
+      confirmation: 'GitHub reported success for a change I asked for, but I could not verify it. Please check.',
+    })]);
+    expect(result.body?.result.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+  });
 
   it('runs identical actions under different call ids every time, and says on the ledger that they repeat', async () => {
     const write = counting('probe_write', { defaultEffect: 'action' });
@@ -975,9 +1197,19 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     const vault = createVaultModule({
       client: { read: async () => null, write, tree: async () => [] } as never,
       indexStore: { supportsVectorSearch: () => false } as never,
-      memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Add to my pergola note.' }) } as never,
+      memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Append “Build the pergola.” to Personal/Pergola.md.' }) } as never,
     });
-    const { registry, tool } = setup([], { tools: vault.tools.filter(({ name }) => name === 'vault_write') });
+    const conversations = {
+      getSession: async () => ({ id: '7', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getMessageSessionId: async () => '7',
+      getHistory: async () => ({ messages: [{
+        id: '42', sessionId: '7', role: 'dan', text: 'Append “Build the pergola.” to Personal/Pergola.md.', model: null, at: new Date(),
+      }] }),
+    } as unknown as ConversationStore;
+    const { registry, tool } = setup([], {
+      tools: vault.tools.filter(({ name }) => name === 'vault_write'), conversationStore: conversations,
+      approvalInterpreter: createApprovalInterpreter({ model: async () => JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
+    });
     const grant = open(registry);
     grant.discovered.add('vault_write');
     const append = { path: 'Personal/Pergola.md', append: 'Build the pergola.', reason: 'Dan asked for it', automaticCapture: false };
@@ -988,6 +1220,87 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(first.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
     expect(replay.body).toEqual({ ...first.body, duplicate: true });
     expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replay browser_do after an unconfirmed internal-browser open or post-action snapshot failure', async () => {
+    const owner = config.auth.ownerObjectId;
+    const clientId = randomUUID();
+    const tabId = 'web-' + randomUUID();
+    const tabGrant = randomUUID();
+    let mode: 'open_fail' | 'post_click_fail' = 'open_fail';
+    const openCalls: string[] = [];
+    const actCalls: string[] = [];
+
+    const agent = createBrowserAgent(
+      { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
+      { generateText: async () => null, verifyCompletion: async () => true },
+    );
+    const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
+    const { app, registry, tool } = setup([], { tools: [browserDo] });
+
+    const broker = app.workspaceCommands;
+    const conn = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        queueMicrotask(() => broker.acknowledge(owner, conn.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, false, clientId);
+    const disconnectBrowser = broker.windowsBrowser.connect(owner, conn.sessionId, (frame) => {
+      if (frame.kind === 'cancel') return true;
+      queueMicrotask(() => {
+        if (frame.kind === 'open') {
+          openCalls.push(frame.url);
+          broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, false, undefined);
+        } else if (frame.kind === 'inspect') {
+          if (mode === 'post_click_fail' && actCalls.length > 0) {
+            broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, false, undefined);
+          } else {
+            broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, true, {
+              tabId: frame.tabId,
+              snapshotId: randomUUID(),
+              title: 'Checkout',
+              url: 'https://example.org/checkout',
+              elements: [{ index: 0, role: 'button', name: 'Submit', value: '' }],
+            });
+          }
+        } else if (frame.kind === 'act') {
+          actCalls.push(frame.tabId);
+          broker.windowsBrowser.receipt(owner, conn.sessionId, frame.id, frame.tabId, true, { acted: true, action: 'click' });
+        }
+      });
+      return true;
+    });
+    broker.updateSnapshot(owner, conn.sessionId, {
+      device: { kind: 'desktop' },
+      contextPanelOpen: true,
+      windows: [{ viewId: tabId, title: 'Checkout' }],
+    }, clientId);
+
+    const turnGrant = open(registry);
+    turnGrant.discovered.add('browser_do');
+    bindWindowsTurn('42', { ownerId: owner, clientId, surface: 'browser', tabId, grant: tabGrant });
+    try {
+      // Case 1: unconfirmed internal open receipt -> outcomeUnknown: true, replay does NOT reopen.
+      const openArgs = { goal: 'Open YouTube', url: 'https://www.youtube.com/' };
+      const firstOpen = await tool('call_tool', call(turnGrant.turn, 'browser_do', openArgs), as('browser-open-1'));
+      const replayOpen = await tool('call_tool', call(turnGrant.turn, 'browser_do', openArgs), as('browser-open-1'));
+      expect(firstOpen.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect(replayOpen.body).toEqual({ ...firstOpen.body, duplicate: true });
+      expect(openCalls).toHaveLength(1);
+
+      // Case 2: click succeeded, then verification snapshot failed -> outcomeUnknown: true, replay does NOT double-click.
+      mode = 'post_click_fail';
+      const clickArgs = { goal: 'Click Submit' };
+      const firstClick = await tool('call_tool', call(turnGrant.turn, 'browser_do', clickArgs), as('browser-click-1'));
+      const replayClick = await tool('call_tool', call(turnGrant.turn, 'browser_do', clickArgs), as('browser-click-1'));
+      expect(firstClick.body).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect(replayClick.body).toEqual({ ...firstClick.body, duplicate: true });
+      expect(actCalls).toHaveLength(1);
+    } finally {
+      releaseWindowsTurn('42');
+      disconnectBrowser();
+      conn.close();
+    }
   });
 
   it('says an action may have gone through when the route fails after the tool could have run, and not when it was rejected before', async () => {

@@ -9,13 +9,13 @@ import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './cl
 import { PiGatewayError } from './errors.js';
 import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
 import { windowsPresentation } from '../core/windows-origin.js';
-import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
+import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalContextNote, voiceChannelNote } from './prompt.js';
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
 import { azureToolPrefix } from './remote-mcp.js';
 import {
   allTurnKinds, chatTurnKinds, type PiProactiveEvidence, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
-import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from './turns.js';
+import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
 import type { PiActivationService } from './activation.js';
 import type { PiActivationType } from './situation.js';
 import type { PiCapabilityNote } from './capabilities.js';
@@ -111,6 +111,10 @@ export interface PiGatewayOptions {
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   /** The owner-specific persona block; it is re-read each turn and sent only when it changed. */
   readonly context: (signal: AbortSignal) => Promise<string>;
+  readonly memoryContext?: (text: string, signal: AbortSignal) => Promise<{
+    readonly count: number; readonly context: string; readonly status: string;
+  }>;
+  readonly vaultContext?: (signal: AbortSignal) => Promise<string>;
   /** The environment note (Azure subscription and resource group, GitHub defaults); the smoke sends it on the turn that needs it. */
   readonly environment?: string | undefined;
   readonly recordUsage?: ((usage: { model: string; inputTokens: number; outputTokens: number; eventId: string }) => Promise<void>) | undefined;
@@ -142,6 +146,8 @@ export interface PiBrainRunResult {
   readonly totalMs: number;
   /** What each tool of the wake returned, as the MCP server recorded it. */
   readonly toolResults: PiTurnGrant['results'];
+  /** Model responses the wake took, when the provider said. */
+  readonly rounds?: number | undefined;
   readonly run: PiBrainRun;
   readonly error?: PiGatewayError | undefined;
 }
@@ -153,6 +159,17 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly deadlineAt?: number;
 }
 
+export interface BrainWakeInput {
+  readonly runId: string;
+  readonly body: string;
+  readonly activationType?: PiActivationType;
+  readonly activationSource?: string | null;
+  readonly slotKey?: string | null;
+  readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+  /** Background-only admission for another model response, based on completed response usage. */
+  readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
+}
+
 export interface PiGateway extends ConversationAgent {
   stream(input: PiTurnInput, authorization: string, signal: AbortSignal): AsyncIterable<ConversationAgentChunk>;
   /**
@@ -160,14 +177,14 @@ export interface PiGateway extends ConversationAgent {
    * (the same trusted context and tool overview) and spends against the brain's budget, not the chat cap; the caller has already
    * checked that budget. A failure is returned with what was billed.
    */
-  runBrain(input: {
-    readonly runId: string;
-    readonly body: string;
-    readonly activationType?: PiActivationType;
-    readonly activationSource?: string | null;
-    readonly slotKey?: string | null;
-    readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-  }, signal: AbortSignal): Promise<PiBrainRunResult>;
+  runBrain(input: BrainWakeInput, signal: AbortSignal): Promise<PiBrainRunResult>;
+  /**
+   * The same wake, for a rehearsal: same scratch conversation, context, agent, model and MCP door, but the run carries a rehearsal
+   * log, so the door stubs every tool that is not positively read-only and `message_dan` delivers nothing. The activation is not
+   * recorded in the situation store and no turn is written to the ledger; the caller records the cost. The brain's own loop only
+   * sees `runBrain`, so a real wake cannot become a rehearsal.
+   */
+  rehearseBrain?(input: BrainWakeInput, signal: AbortSignal): Promise<PiBrainRunResult>;
   /** Never spends when over the cap or after failures: it then returns `skipped` instead of calling the model. */
   warm(signal: AbortSignal): Promise<PiWarmResult>;
   status(signal: AbortSignal): Promise<PiStatus>;
@@ -997,6 +1014,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    */
   async function* respondRound(
     conversationId: string, input: readonly unknown[], signal: AbortSignal, round: number, turn: ResponseTurn | undefined,
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent, { readonly calls: HarnessCall[]; readonly overflow: boolean; readonly usage: PiUsage; readonly phase: StreamPhase; readonly attempt: number }> {
     const grant = turn?.grant;
     const baseline = grant ? toolProgress(grant) : 0;
@@ -1012,6 +1030,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         const result = yield* respondOnce(conversationId, input, signal, phase, attempt);
         return { ...result, phase, attempt };
       } catch (error) {
+        if (sent && phase.requestSent) sent.requestSent = true;
         if (signal.aborted) throw error;
         const terminal = phase.failure === 'foundry_response_failed' && phase.failureFields.event !== 'response.incomplete';
         const code = phase.failureFields.code ?? '';
@@ -1046,14 +1065,25 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
    * response's own usage for a turn that fails part-way.
    */
-  async function* respond(conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn): AsyncGenerator<PiEvent> {
+  async function* respond(
+    conversationId: string,
+    input: string,
+    signal: AbortSignal,
+    turn?: ResponseTurn,
+    authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+    /** Set when a request of this message reached Foundry and then failed, so the conversation may now hold the message unanswered. */
+    sent?: { requestSent: boolean },
+  ): AsyncGenerator<PiEvent> {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
     const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
     for (let round = 1; ; round += 1) {
+      if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
+        throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+      }
       // Delegation also closes the provider response if the consumer stops between chunks.
-      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
+      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn, sent);
       total.inputTokens += usage.inputTokens;
       total.cachedTokens += usage.cachedTokens;
       total.outputTokens += usage.outputTokens;
@@ -1138,6 +1168,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   const contextHash = (context: string) => createHash('sha256').update(context).digest('hex');
+  const emptyContextHash = contextHash('');
 
   /** Background spend stops after a failure. Derived from the ledger, so a backend restart does not forget it. */
   async function warmPause(signal: AbortSignal): Promise<'paused_after_failures' | 'recent_failure' | undefined> {
@@ -1168,7 +1199,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (paused) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: paused };
     // The context a turn sends: persona and situational state. The warm-up sends and records the same text, so a turn after it
     // repeats nothing, and a warm-up right after a turn finds the conversation warm instead of sending it all again.
-    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n');
+    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n').trim();
     const stored = await options.store.getConversation(options.owner, signal);
     const fresh = stored?.agentName === options.agentName && stored.warmedAt !== null && stored.contextHash === contextHash(context) &&
       now().getTime() - stored.warmedAt.getTime() < warmFreshMs;
@@ -1181,8 +1212,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       let firstTextMs: number | null = null;
       let outcome: PiTurnRecord['outcome'] = 'failed';
       let modelStarted = false;
+      const sent = { requestSent: false };
       try {
-        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline)) {
+        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline, undefined, undefined, sent)) {
           if (event.kind === 'delta') { firstTextMs ??= Math.round(performance.now() - started); modelStarted = true; }
           if (event.kind === 'done') usage = event.usage;
         }
@@ -1190,6 +1222,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         await options.store.markWarm(options.owner, contextHash(context), now(), signal);
       } catch (error) {
         outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
+        // A stopped warm-up can stay in the owner's conversation without its reply, right before Dan's next message, where the model
+        // reads it as part of that message. Forget the conversation, so the next turn starts a new one with full context.
+        if ((outcome === 'cancelled' || outcome === 'timeout') && sent.requestSent) {
+          await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
+        }
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
@@ -1211,10 +1248,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const deadlineAt = Math.min(started + turnTimeoutMs, input.deadlineAt ?? Infinity);
     const timedOut = () => deadline.reason instanceof DOMException && deadline.reason.name === 'TimeoutError';
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
-    const notes: string[] = channel === 'voice' ? [carPlay ? carPlayVoiceNote : voiceChannelNote] : [];
-    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
-    if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
-      notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
+    const notes = [personalContextNote];
+    if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
+    const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');
+    const typedTabShared = Boolean(input.windowsTabShared && input.windowsSurface === 'browser');
+    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface, typedTabShared || voiceTabShared));
+    if (voiceTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this call. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome). For look-only questions ("can you see?", "what is on this page"), make ONE call with mode "observe" and answer directly from its observed data without calling again. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
+    } else if (typedTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this turn. "The browser", "the browser window", "this page" and "what I’m looking at" mean that shared internal browser tab. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome) instead of switching silently. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use mode "act" (the default) when navigating, clicking, typing or changing the page. Do not use pc_browser_tabs or Chrome for that page. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
     }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
@@ -1281,9 +1323,30 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const spend = createSpendTracker();
     let clientItems = 0;
     let nativeCalls = 0;
+    let memoryRecall: { count: number; status: string } | undefined;
+    let contextAttachmentEvaluated = false;
+    let contextAttached = false;
+    let contextResent = false;
+    let conversationPrefix: string | undefined;
     try {
       const conversationId = await ensureConversation(deadline);
-      const context = await untilAborted(() => options.context(deadline), deadline);
+      const readMemory = options.memoryContext;
+      const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
+      const [context, recall, vaultContext] = await Promise.all([
+        untilAborted(() => options.context(deadline), deadline),
+        readMemory
+          ? untilAborted(() => readMemory(input.text, memoryDeadline), memoryDeadline)
+            .catch(() => ({ count: 0, context: '', status: 'unavailable' }))
+          : undefined,
+        options.vaultContext
+          ? untilAborted(() => options.vaultContext!(memoryDeadline), memoryDeadline).catch(() => '')
+          : '',
+      ]);
+      if (vaultContext) notes.push(vaultContext);
+      if (recall) {
+        memoryRecall = { count: recall.count, status: recall.status };
+        if (recall.context) notes.push(recall.context);
+      }
       const stored = await options.store.getConversation(options.owner, deadline);
       const activation = await options.activations.begin({
         type: input.channel === 'voice' ? 'voice' : 'chat',
@@ -1295,13 +1358,18 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       });
       grant = activation.grant;
       turn = responseTurn(grant, deadlineAt, input.requestId);
-      const activationContext = [context, activation.context].filter(Boolean).join('\n\n');
+      const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
       const activationHash = contextHash(activationContext);
+      const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
+      contextAttachmentEvaluated = true;
+      contextAttached = Boolean(attachedContext?.trim());
+      contextResent = contextAttached && Boolean(stored?.contextHash && stored.contextHash !== emptyContextHash);
+      conversationPrefix = contextHash(conversationId).slice(0, 8);
       const overview = overviewFor(conversationId);
       let overviewSent = overview?.sent;
       if (overview) notes.push(overview.text);
       const text = formatTurn({
-        ...(stored?.contextHash === activationHash ? {} : { context: activationContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
+        ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
       let segment = '';
       let boundaries = 0;
@@ -1408,6 +1476,10 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
+        ...(memoryRecall ? { memoryRecall } : {}),
+        personalContextTools: (grant?.results ?? [])
+          .filter(result => ['memory_search', 'vault_search', 'vault_read', 'conversation_search'].includes(result.tool)),
         activationType: grant?.activation?.type ?? (input.channel === 'voice' ? 'voice' : 'chat'),
         activationSource: grant?.activation?.source ?? 'chat',
         stateRevision: grant?.activation?.stateRevision ?? null,
@@ -1424,26 +1496,26 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
   }
 
-  async function runBrain(input: {
-    readonly runId: string;
-    readonly body: string;
-    readonly activationType?: PiActivationType;
-    readonly activationSource?: string | null;
-    readonly slotKey?: string | null;
-    readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-  }, signal: AbortSignal): Promise<PiBrainRunResult> {
+  const runBrain = (input: BrainWakeInput, signal: AbortSignal) => brainWake(input, signal, undefined);
+  const rehearseBrain = (input: BrainWakeInput, signal: AbortSignal) =>
+    brainWake(input, signal, { calls: [], messages: [] });
+
+  async function brainWake(input: BrainWakeInput, signal: AbortSignal, rehearsal: PiRehearsalLog | undefined): Promise<PiBrainRunResult> {
     const started = performance.now();
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
       runId: input.runId,
       sent: [],
+      actions: [],
       wrote: [],
       looked: [],
       evidence: input.evidence ? [...input.evidence] : [],
+      ...(rehearsal ? { rehearsal } : {}),
     };
     let grant: PiTurnGrant | undefined;
     let usage: PiUsage | undefined;
+    let rounds: number | undefined;
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'];
     let conversationId: string | undefined;
@@ -1463,6 +1535,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         sessionId: '',
         messageId: '',
         brain: run,
+        ...(rehearsal ? { rehearsal: true as const } : {}),
         signal: deadline,
       });
       grant = activation.grant;
@@ -1472,12 +1545,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.body,
         ...(overview ? { notes: [overview.text] } : {}),
       });
-      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs))) {
+      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs), input.authorizeContinuation)) {
         spend.note(event);
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           text += event.text;
-        } else if (event.kind === 'done') usage = event.usage;
+        } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; }
       }
       outcome = 'ok';
     } catch (error) {
@@ -1491,14 +1564,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
     }
     const toolResults = grant ? [...grant.results] : [];
-    if (outcome !== 'ok' && grant) {
+    if (outcome !== 'ok' && grant && !rehearsal) {
       await options.activations.failed(grant, now(), AbortSignal.timeout(10_000))
         .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }));
     }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
     const billed = usage ?? spend.estimate();
     const costDkk = billed ? piCostDkk(billed) : 0;
-    await record({
+    if (!rehearsal) await record({
       kind: 'brain', messageId: null, model: PI_MODEL, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
       outputTokens: billed?.outputTokens ?? 0, costDkk, firstTextMs, totalMs, outcome,
       ...(grant?.activation ? {
@@ -1526,11 +1599,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       staleSourceCount: grant?.activation?.staleSources ?? 0,
       actionCount: grant?.actions.count ?? 0,
       pushCount: grant?.brain?.sent.length ?? grant?.pushes.count ?? 0,
+      ...(grant?.brain?.holdCode ? { holdCode: grant.brain.holdCode } : {}),
+      ...(grant?.brain?.refusalCodes?.length ? { refusalCodes: grant.brain.refusalCodes.join(',') } : {}),
+      ...(rehearsal ? { rehearsal: true } : {}),
     });
-    reportRuntime('chat', outcome, 'brain');
+    if (!rehearsal) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
-      estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, ...(failure ? { error: failure } : {}),
+      estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, rounds,
+      ...(failure ? { error: failure } : {}),
     };
   }
 
@@ -1567,7 +1644,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   return {
-    stream, warm, status, runBrain,
+    stream, warm, status, runBrain, rehearseBrain,
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {

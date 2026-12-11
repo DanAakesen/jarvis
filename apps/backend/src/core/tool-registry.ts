@@ -1,7 +1,8 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { isBrainOnlyTool } from '../pi/brain/policy.js';
+import { isBrainOnlyTool, isInteractiveOnlyTool } from '../pi/brain/policy.js';
 import { gmailAccessGuard } from './gmail-access-policy.js';
 import { writingTools } from './tool-effects.js';
+import type { ToolReceipt } from './tool-receipt.js';
 
 // Kept as HTTP compatibility endpoints for older clients, but no longer
 // advertised to the assistant as part of normal owner-request execution.
@@ -10,17 +11,19 @@ const legacyConfirmationTools = new Set([
   'calendar_get_pending_change', 'calendar_confirm_change', 'mail_confirm_action',
 ]);
 const situationActivationTools = new Set(['situation_read', 'situation_lookup', 'situation_commit', 'situation_patch']);
+// The model has one lookup, search_web. These stay as HTTP endpoints and app screens but are no longer offered to chat, voice or wakes.
+const hiddenFromAssistantTools = new Set(['web_research', 'research', 'retry_job']);
 export function isSituationActivationTool(name: string): boolean {
   return situationActivationTools.has(name);
 }
 export function isCurrentAssistantTool(name: string): boolean {
   // The brain's own tools exist for background wakes only; chat and voice never see them.
-  return !legacyConfirmationTools.has(name) && !isBrainOnlyTool(name) && !isSituationActivationTool(name);
+  return !legacyConfirmationTools.has(name) && !hiddenFromAssistantTools.has(name) && !isBrainOnlyTool(name) && !isSituationActivationTool(name);
 }
 
 /** A fresh precise iPhone location is requested during an interactive turn. Wakes use passive observations. */
 export function isWakeTool(name: string): boolean {
-  return !legacyConfirmationTools.has(name) && name !== 'get_current_location';
+  return !legacyConfirmationTools.has(name) && !hiddenFromAssistantTools.has(name) && name !== 'get_current_location' && !isInteractiveOnlyTool(name);
 }
 
 export interface JarvisTool {
@@ -46,6 +49,13 @@ export interface JarvisTool {
   readonly explainInvalidInput?: (input: unknown, app: FastifyInstance) => string | undefined;
   /** Validates raw tool JSON before Fastify's AJV type coercion. */
   readonly validateInput?: (input: unknown) => boolean;
+  /** How a result of this tool becomes a receipt for an autonomous change. Without it the tool never produces an "I did X" claim. */
+  readonly receipt?: ToolReceipt;
+  /**
+   * Why a background wake may not make this call with these arguments, or undefined when it may. PI's tool door checks it before the
+   * call runs or is stubbed, so a rehearsal refuses what a real wake would; the tool checks it again itself.
+   */
+  readonly wakeRefusal?: (input: Record<string, unknown>) => string | undefined;
   /** The core dispatcher supplies validated input, the request and a cancellation signal. */
   readonly execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => Promise<unknown>;
 }
