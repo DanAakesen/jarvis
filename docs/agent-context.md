@@ -224,7 +224,7 @@ Normal Chat and Voice use PI. The [legacy hosted agent](../agents/jarvis/README.
 
 For production symptoms, use the [runbook](runbook.md#triage).
 
-Proactive X search requires a server-side `JARVIS_X_BEARER_TOKEN`, the X source switch and a root Vault note `X watchlist.md` with a public `query:` line. Only that query goes to X. Admitted reviews request up to ten posts; the process can reuse results or failures for the same query for an hour. Polling does not fetch from X. Reads may incur provider charges.
+Proactive X reads use one credential, the Key Vault secret `x-tibo-stream-bearer-token` (or `JARVIS_X_TIBO_STREAM_BEARER_TOKEN` locally): the filtered stream for saved people and topics, and the on-demand `search_x` tool. The source poller does not fetch from X; its `x` row reports the stream's state. Reads incur provider charges, capped for the stream by `global.xDailyPostCap`.
 
 ## Windows app
 

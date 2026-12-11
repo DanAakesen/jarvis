@@ -24,6 +24,7 @@ const postSchema = z.object({
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
+  'daily_cap',
 ] as const;
 type State = typeof tiboStreamStates[number];
 type StreamSourceStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
@@ -35,6 +36,7 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
     case 'awaiting_credential': return { state: 'unavailable', reason: 'no_provider' };
     case 'access_denied': return { state: 'unavailable', reason: 'not_authorised' };
     case 'rate_limited': return { state: 'unavailable', reason: 'rate_limited' };
+    case 'daily_cap': return { state: 'unavailable', reason: 'daily_cap_reached' };
     case 'delivery_retry': case 'received_reset': case 'received_post': return;
     default: return { state: 'unavailable', reason: 'read_failed' };
   }
@@ -45,8 +47,22 @@ interface Options {
   getWatchlist: () => Promise<XWatchlist>;
   receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal, liveText: string) => Promise<void>;
   log: (state: State) => void;
+  /**
+   * The owner's cap on posts received per UTC day (X bills each one) and the count already received today, from the daily
+   * accounting of unique post IDs. Without it nothing is capped.
+   */
+  dailyCap?: {
+    limit: () => Promise<number>;
+    receivedToday: (utcDay: string, signal: AbortSignal) => Promise<number>;
+  };
   fetcher?: typeof fetch;
+  now?: () => Date;
 }
+
+/** Posts received on one UTC day against the cap, as the stream last counted them. */
+export interface XDailyPosts { utcDay: string; received: number; cap: number }
+const utcDay = (at: Date) => at.toISOString().slice(0, 10);
+const untilNextUtcDay = (at: Date) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1) - at.getTime();
 
 class StreamError extends Error {
   constructor(readonly state: State, readonly delayMs = 0) { super(state); }
@@ -125,7 +141,14 @@ async function reconcileRules(desired: Map<string, WatchRule>, fetcher: typeof f
   return active;
 }
 
-async function readStream(options: Options, token: string, settings: XWatchlist, signal: AbortSignal, shutdown: AbortSignal) {
+interface DailyCount {
+  /** Reads today's count when the UTC day changed, and refuses to consume once the cap is reached. */
+  check(signal: AbortSignal): Promise<void>;
+  /** Counts one received post, after it was stored, and refuses to consume more once the cap is reached. */
+  received(postId: string, signal: AbortSignal): Promise<void>;
+}
+
+async function readStream(options: Options, token: string, settings: XWatchlist, daily: DailyCount, signal: AbortSignal, shutdown: AbortSignal) {
   const fetcher = options.fetcher ?? fetch;
   const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'user-agent': 'Jarvis-Tibo-Reset/1.0' };
   const rules = await reconcileRules(desiredWatchRules(settings), fetcher, headers, signal);
@@ -134,6 +157,8 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
     if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
     return;
   }
+  // Rules cost nothing; posts do. A reached cap keeps the stream closed until the next UTC day.
+  await daily.check(signal);
   const url = new URL(streamUrl);
   url.searchParams.set('tweet.fields', 'author_id,created_at,referenced_tweets,note_tweet');
   const idle = new AbortController();
@@ -198,6 +223,7 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
           }
           if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
           signal.throwIfAborted();
+          await daily.received(data.id, signal);
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
         arm();
@@ -223,12 +249,52 @@ export function createTiboResetStream(options: Options) {
   let cycle: AbortController | undefined;
   let settingsKey: string | undefined;
   let revision = 0;
+  let usage: XDailyPosts | null = null;
+  const now = options.now ?? (() => new Date());
+  async function readSettings() {
+    const [settings, cap] = await Promise.all([options.getWatchlist(), options.dailyCap?.limit()]);
+    return { settings, cap, key: JSON.stringify([settings.watches, cap ?? null]) };
+  }
+  function dailyCount(cap: number | undefined): DailyCount {
+    let day: string | undefined;
+    let seen = new Set<string>();
+    let received = 0;
+    const reached = () => {
+      if (cap === undefined || received < cap) return;
+      throw new StreamError('daily_cap', untilNextUtcDay(now()));
+    };
+    const count: DailyCount = {
+      async check(signal) {
+        if (!options.dailyCap || cap === undefined) return;
+        const today = utcDay(now());
+        if (today !== day) {
+          received = await options.dailyCap.receivedToday(today, signal)
+            .catch(() => { throw new StreamError('settings_error', 60_000); });
+          day = today;
+          seen = new Set();
+          usage = { utcDay: today, received, cap };
+        }
+        reached();
+      },
+      async received(postId, signal) {
+        if (cap === undefined || !day) return;
+        // A new UTC day: the stored count already includes this post.
+        if (utcDay(now()) !== day) return count.check(signal);
+        if (seen.has(postId)) return;
+        seen.add(postId);
+        received += 1;
+        usage = { utcDay: day, received, cap };
+        reached();
+      },
+    };
+    return count;
+  }
   async function refresh() {
     if (!running || controller?.signal.aborted) return;
     const check = ++revision;
     try {
-      const latest = await options.getWatchlist();
-      if (check === revision && JSON.stringify(latest.watches) !== settingsKey) cycle?.abort();
+      const latest = await readSettings();
+      if (check === revision && latest.key !== settingsKey) cycle?.abort();
     } catch { if (check === revision) cycle?.abort(); }
   }
   async function run(signal: AbortSignal) {
@@ -240,13 +306,13 @@ export function createTiboResetStream(options: Options) {
       const current = AbortSignal.any([signal, cycle.signal]);
       let error: StreamError;
       try {
-        const settings = await options.getWatchlist().catch(() => { throw new StreamError('settings_error', 60_000); });
-        settingsKey = JSON.stringify(settings.watches);
+        const { settings, cap, key } = await readSettings().catch(() => { throw new StreamError('settings_error', 60_000); });
+        settingsKey = key;
         current.throwIfAborted();
         const token = await options.token(AbortSignal.any([current, AbortSignal.timeout(10_000)]))
           .catch(() => { throw new StreamError('credential_error', 300_000); });
         if (!token?.trim()) throw new StreamError('awaiting_credential', 300_000);
-        await readStream({ ...options, log(state) { report(state); lastState = state; } }, token.trim(), settings, current, signal);
+        await readStream({ ...options, log(state) { report(state); lastState = state; } }, token.trim(), settings, dailyCount(cap), current, signal);
         error = new StreamError('disconnected');
       } catch (cause) { error = cause instanceof StreamError ? cause : new StreamError('disconnected'); }
       if (signal.aborted) return;
@@ -260,8 +326,10 @@ export function createTiboResetStream(options: Options) {
       lastState = error.state;
       if (Date.now() - started > 120_000) failures = 0;
       const base = error.state === 'rate_limited' ? 60_000 : 5000;
-      const delay = Math.max(error.delayMs, Math.min(error.state === 'rate_limited' ? 900_000 : 320_000, base * 2 ** Math.min(failures, 8)));
-      failures = error.state === 'awaiting_credential' ? 0 : failures + 1;
+      // After a deploy X refuses the new revision (429) until the old one has closed its connection: X itself allows only one,
+      // so retrying every two minutes cannot open a second. A provider reset header still sets the minimum wait.
+      const delay = Math.max(error.delayMs, Math.min(error.state === 'rate_limited' ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
+      failures = ['awaiting_credential', 'daily_cap'].includes(error.state) ? 0 : failures + 1;
       const providerBackoff = ['rate_limited', 'credits_required', 'access_denied'].includes(error.state);
       await wait(delay, providerBackoff ? signal : current);
     }
@@ -269,6 +337,8 @@ export function createTiboResetStream(options: Options) {
   return {
     refresh,
     status: () => status,
+    /** Today's received posts against the owner's cap, or null before the first count or without a cap. */
+    dailyPosts: () => usage && usage.utcDay === utcDay(now()) ? usage : null,
     start() { if (!running) { controller = new AbortController(); running = run(controller.signal); } },
     async stop() { controller?.abort(); await running; running = undefined; status = notRun; },
   };

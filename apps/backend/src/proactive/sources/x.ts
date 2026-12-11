@@ -1,11 +1,7 @@
-import type { createGitHubVaultClient } from '../../vault/github-client.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
-import type { ProactiveSource, SourceContext, SourceFact, SourceResult } from '../types.js';
+import type { ProactiveSource, SourceContext, SourceFact, SourceResult, SourceStatus } from '../types.js';
 import { readBoundedJson } from './bounded-json.js';
 import { cleanSourceText } from './shared.js';
-
-type Reader = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
-const reuseMs = 60 * 60_000;
 
 const unavailable = (now: Date, reason: string): SourceResult => ({
   source: 'x', state: 'unavailable', observedAt: now.toISOString(), reason, facts: [],
@@ -45,23 +41,18 @@ export async function searchRecentX(query: string, token: string, { now, signal 
   } catch { return unavailable(now, signal.aborted ? 'timeout' : 'read_failed'); }
 }
 
-export function createXSource(token?: string, vault?: Reader, fetcher: typeof fetch = fetch): ProactiveSource {
-  let cache: { query: string; at: number; result: Promise<SourceResult> } | undefined;
+type StreamStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
 
-  return { id: 'x', label: 'X', async read(context) {
-    const { now, signal, settings } = context;
-    if (!token || !vault) return unavailable(now, 'no_provider');
-    if (!settings.sources.x || settings.paused) return unavailable(now, 'disabled');
-    if (!cache && !context.admittedWake) return unavailable(now, 'awaiting_review');
-    try {
-      // Only this explicitly marked public search is sent to X. Other vault text stays local.
-      const note = await vault.read('X watchlist.md', signal);
-      const query = note?.content.match(/^query:[ \t]*(.+)$/imu)?.[1]?.trim();
-      if (!query || query.length > 512 || hasCredentialMarker(query)) return unavailable(now, 'no_search_query');
-      if (cache?.query === query && now.getTime() - cache.at < reuseMs) return cache.result;
-      if (!context.admittedWake) return unavailable(now, 'awaiting_review');
-      cache = { query, at: now.getTime(), result: searchRecentX(query, token, context, fetcher) };
-      return cache.result;
-    } catch { return unavailable(now, 'read_failed'); }
+/**
+ * The poller's X row reports the filtered stream's live state, so the stored status PI reads matches the app. It never calls X:
+ * posts arrive through the stream as events, and search_x makes its own reads.
+ */
+export function createXStreamSource(status?: () => StreamStatus | undefined): ProactiveSource {
+  return { id: 'x', label: 'X', async read({ now, settings }) {
+    if (!settings.sources.x) return unavailable(now, 'disabled');
+    const live = status?.();
+    if (!live) return unavailable(now, 'no_provider');
+    if (live.state === 'ok') return { source: 'x', state: 'ok', reason: null, observedAt: live.observedAt ?? now.toISOString(), facts: [] };
+    return unavailable(now, live.state === 'not_run' ? 'not_connected' : live.reason ?? 'read_failed');
   } };
 }
