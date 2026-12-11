@@ -998,6 +998,60 @@ describe('all-day and timed calendar event switching (#2422)', () => {
     }
   });
 
+  it('subtracts one day from UNTIL when switching a split timed series to all-day and preserves end-of-local-day UNTIL east and west of UTC', async () => {
+    const splitEast = {
+      id: 'split-east', etag: '"se1"', summary: 'Weekly Sync',
+      // Series split at 2026-03-02 09:00 Europe/Copenhagen (+01:00) -> untilBefore = 20260302T075959Z (08:59:59 local).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260302T075959Z'],
+      start: { dateTime: '2026-02-09T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-02-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const endOfDayEast = {
+      id: 'eod-east', etag: '"ee1"', summary: 'East EOD',
+      // 2026-03-01 23:59:59 Europe/Copenhagen (+01:00) = 20260301T225959Z.
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260301T225959Z'],
+      start: { dateTime: '2026-02-09T09:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-02-09T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+    };
+    const splitWest = {
+      id: 'split-west', etag: '"sw1"', summary: 'West Split',
+      // Series split at 2026-03-02 09:00 America/New_York (-05:00) -> untilBefore = 20260302T135959Z (08:59:59 local).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260302T135959Z'],
+      start: { dateTime: '2026-02-09T09:00:00-05:00', timeZone: 'America/New_York' },
+      end: { dateTime: '2026-02-09T10:00:00-05:00', timeZone: 'America/New_York' },
+    };
+    const endOfDayWest = {
+      id: 'eod-west', etag: '"ew1"', summary: 'West EOD',
+      // 2026-03-01 23:59:59 America/New_York (-05:00) = 20260302T045959Z (next UTC day, still March 1 local).
+      recurrence: ['RRULE:FREQ=WEEKLY;UNTIL=20260302T045959Z'],
+      start: { dateTime: '2026-02-09T09:00:00-05:00', timeZone: 'America/New_York' },
+      end: { dateTime: '2026-02-09T10:00:00-05:00', timeZone: 'America/New_York' },
+    };
+    const google = scriptedGoogle({ events: [splitEast, endOfDayEast, splitWest, endOfDayWest] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      for (const [id, etag, summary] of [
+        ['split-east', '"se1"', 'Weekly Sync'],
+        ['eod-east', '"ee1"', 'East EOD'],
+        ['split-west', '"sw1"', 'West Split'],
+        ['eod-west', '"ew1"', 'West EOD'],
+      ] as const) {
+        const res = await app.inject({
+          method: 'PATCH', url: `/calendar/events/${id}`, headers: { ...owner, 'if-match': etag },
+          payload: { subject: summary, start: '2026-02-09', end: '2026-02-10', allDay: true },
+        });
+        expect(res.statusCode).toBe(204);
+        const body = google.calls.filter((c) => c.method === 'PATCH').at(-1)!.body as Json;
+        expect(body.recurrence).toEqual(['RRULE:FREQ=WEEKLY;UNTIL=20260301']);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it('switches a following series split cleanly between all-day and timed in both directions', async () => {
     const timedMaster = {
       id: 'tm', iCalUID: 'tm@x', etag: '"tm1"', summary: 'Check-in',

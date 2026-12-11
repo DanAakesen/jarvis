@@ -194,8 +194,10 @@ export function registerCalendarEdits(
         }
         const rawLater = request.body.recurrence !== undefined ? request.body.recurrence
           : [...laterRecurrence(split.recurrence, split.splitDay, split.remainingCount), ...split.deleted];
+        const masterTimedStart = typeof (split.master.start as { dateTime?: unknown } | undefined)?.dateTime === 'string'
+          ? (split.master.start as { dateTime: string }).dateTime : undefined;
         const later = request.body.recurrence === undefined && rawLater.length && wasAllDay !== request.body.allDay
-          ? alignRecurrenceKind(rawLater, request.body.allDay, timeZone, request.body.allDay ? undefined : request.body.start)
+          ? alignRecurrenceKind(rawLater, request.body.allDay, timeZone, request.body.allDay ? masterTimedStart : request.body.start)
           : rawLater;
         if (later.length) body.recurrence = later; else delete body.recurrence;
         const note = (split.instance.extendedProperties as { private?: Record<string, unknown> } | undefined)?.private?.[noteProperty];
@@ -263,11 +265,12 @@ export function registerCalendarEdits(
       if (request.body.recurrence === undefined && kindChanged && Array.isArray(existing.recurrence)) {
         const existingRecurrence = existing.recurrence.filter((line): line is string => typeof line === 'string');
         if (existingRecurrence.length) {
+          const existingTimedStart = typeof existingStart?.dateTime === 'string' ? existingStart.dateTime : undefined;
           body.recurrence = alignRecurrenceKind(
             existingRecurrence,
             request.body.allDay,
             request.body.allDay ? existingZone : resolvedZone,
-            request.body.allDay ? undefined : request.body.start,
+            request.body.allDay ? existingTimedStart : request.body.start,
           );
         }
       }

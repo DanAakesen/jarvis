@@ -1537,11 +1537,13 @@ export function createGoogleModule(
             const existingRecurrence = (event.recurrence as unknown[]).filter((line): line is string => typeof line === 'string');
             if (existingRecurrence.length) {
               const alignZone = typeof eventZone === 'string' && eventZone !== 'UTC' ? eventZone : timeZone;
+              const existingTimedStart = typeof object(event.start)?.dateTime === 'string'
+                ? object(event.start)!.dateTime as string : undefined;
               patch.recurrence = alignRecurrenceKind(
                 existingRecurrence,
                 Boolean(allDayRange),
                 allDayRange ? alignZone : timeZoneForEdit,
-                start?.toISOString(),
+                allDayRange ? existingTimedStart : start?.toISOString(),
               );
             }
           }
@@ -1723,11 +1725,13 @@ export function createGoogleModule(
             const existingRecurrence = event.recurrence.filter((line): line is string => typeof line === 'string');
             if (existingRecurrence.length) {
               const alignZone = typeof zone === 'string' && zone !== 'UTC' ? zone : timeZone;
+              const existingTimedStart = typeof object(event.start)?.dateTime === 'string'
+                ? object(event.start)!.dateTime as string : undefined;
               moveBody.recurrence = alignRecurrenceKind(
                 existingRecurrence,
                 Boolean(allDayRange),
                 allDayRange ? alignZone : resolvedZone,
-                start?.toISOString(),
+                allDayRange ? existingTimedStart : start?.toISOString(),
               );
             }
           }

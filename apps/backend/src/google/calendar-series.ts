@@ -60,11 +60,22 @@ function localWallClock(dateTime: string, timeZone: string): string {
   return `${parts.hour ?? '00'}${parts.minute ?? '00'}${parts.second ?? '00'}`;
 }
 
-function localDateInZone(utcDate: Date, timeZone: string): string {
+function localPartsInZone(utcDate: Date, timeZone: string): { date: string; clock: string } {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
   }).formatToParts(utcDate).map(({ type, value }) => [type, value]));
-  return `${parts.year}${parts.month}${parts.day}`;
+  return {
+    date: `${parts.year}${parts.month}${parts.day}`,
+    clock: `${parts.hour ?? '00'}${parts.minute ?? '00'}${parts.second ?? '00'}`,
+  };
+}
+
+function previousCompactDate(compactDate: string): string {
+  const year = Number(compactDate.slice(0, 4));
+  const month = Number(compactDate.slice(4, 6));
+  const day = Number(compactDate.slice(6, 8));
+  return new Date(Date.UTC(year, month - 1, day - 1)).toISOString().slice(0, 10).replaceAll('-', '');
 }
 
 function parseCompactUtc(compact: string): Date | undefined {
@@ -107,13 +118,18 @@ export function alignRecurrenceKind(
   timeZone: string,
   timedStartDateTime?: string,
 ): string[] {
-  const clock = timedStartDateTime ? localWallClock(timedStartDateTime, timeZone) : '000000';
+  const startClock = timedStartDateTime ? localWallClock(timedStartDateTime, timeZone) : undefined;
+  const clock = startClock ?? '000000';
   return recurrence.map((line) => {
     if (line.startsWith('RRULE:')) {
       if (allDay) {
         return line.replace(/(^|;)UNTIL=(\d{8}T\d{6}Z?)(?=$|;)/u, (_match, prefix: string, value: string) => {
           const utc = parseCompactUtc(value);
-          return `${prefix}UNTIL=${utc ? localDateInZone(utc, timeZone) : value.slice(0, 8)}`;
+          const { date, clock: untilClock } = utc
+            ? localPartsInZone(utc, timeZone)
+            : { date: value.slice(0, 8), clock: value.slice(9, 15) };
+          const adjustedDate = startClock !== undefined && untilClock < startClock ? previousCompactDate(date) : date;
+          return `${prefix}UNTIL=${adjustedDate}`;
         });
       }
       return line.replace(/(^|;)UNTIL=(\d{8})(?=$|;)/u, (_match, prefix: string, compactDate: string) =>
@@ -126,7 +142,7 @@ export function alignRecurrenceKind(
     if (allDay) {
       const days = values.map((value) => {
         const utc = parseCompactUtc(value);
-        return utc ? localDateInZone(utc, timeZone) : value.slice(0, 8);
+        return utc ? localPartsInZone(utc, timeZone).date : value.slice(0, 8);
       });
       return `${dates[1]};VALUE=DATE:${days.join(',')}`;
     }
