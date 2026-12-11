@@ -46,8 +46,8 @@ final class JarvisNavigationUITests: XCTestCase {
         // The opening fades out over Home before it is gone; wait for Home's icon to be drawn as the active one.
         _ = waitUntil(timeout: 15) {
             let shot = XCUIScreen.main.screenshot()
-            return self.inkWeight(at: self.iconFrames["today"] ?? .zero, in: shot)
-                > 1.4 * self.inkWeight(at: self.iconFrames["chat"] ?? .zero, in: shot)
+            return self.inkContrast(at: self.iconFrames["today"] ?? .zero, in: shot)
+                > self.inkContrast(at: self.iconFrames["chat"] ?? .zero, in: shot) + Self.activeMargin
         }
         record("launch", page: .today)
     }
@@ -55,11 +55,11 @@ final class JarvisNavigationUITests: XCTestCase {
     private func exerciseNavigation() {
         tapNavigation("chat", opens: .chat)
         openMore()
+        openSettings("first")
+        tapNavigation("today", opens: .today)
+        openMore()
         scrollMore()
-        tap(element("navigation.settings"), "Settings")
-        XCTAssertTrue(screen(.settings).waitForExistence(timeout: 5), "Settings did not open from More")
-        XCTAssertTrue(waitUntil(timeout: 3) { !self.moreSheet.exists }, "More stayed open after Settings")
-        record("settings", page: .settings)
+        openSettings("after-scroll")
         tapNavigation("today", opens: .today)
         openMore()
         tapIcon("more")
@@ -69,10 +69,23 @@ final class JarvisNavigationUITests: XCTestCase {
         tapNavigation("today", opens: .today)
         tapNavigation("chat", opens: .chat)
         openMore()
-        tap(element("navigation.settings"), "Settings")
-        XCTAssertTrue(screen(.settings).waitForExistence(timeout: 5), "Settings did not open from More the second time")
-        record("settings-again", page: .settings)
+        openSettings("third")
         tapNavigation("today", opens: .today)
+    }
+
+    /// Taps the gear in the open More menu where a finger would, and expects Settings with More closed.
+    private func openSettings(_ attempt: String) {
+        let gear = element("navigation.settings")
+        guard gear.waitForExistence(timeout: 5) else {
+            attachTree("settings-\(attempt)-no-gear")
+            return XCTFail("[settings-\(attempt)] the Settings gear is not in the open More menu")
+        }
+        tapPoint(gear.frame)
+        let opened = screen(.settings).waitForExistence(timeout: 5)
+        if !opened { attachTree("settings-\(attempt)-not-opened") }
+        XCTAssertTrue(opened, "[settings-\(attempt)] Settings did not open from More")
+        XCTAssertTrue(waitUntil(timeout: 3) { !self.moreSheet.exists }, "[settings-\(attempt)] More stayed open")
+        record("settings-\(attempt)", page: .settings)
     }
 
     private func tapNavigation(_ id: String, opens page: Page) {
@@ -87,21 +100,27 @@ final class JarvisNavigationUITests: XCTestCase {
         record("more-open", page: nil)
     }
 
+    /// Drags the wheel up by three rows, as a finger does, from the Notes row in its middle. The menu must stay open,
+    /// no page may open, and Notes must move (or leave the lazy wheel).
     private func scrollMore() {
         let row = element("navigation.notes")
         guard row.waitForExistence(timeout: 3) else { return XCTFail("The More wheel has no Notes row") }
-        let before = row.frame.midY
-        row.swipeUp()
-        // The wheel is lazy: a row scrolled far enough away leaves the tree, which also counts as moved.
-        let moved = waitUntil(timeout: 3) { !row.exists || abs(row.frame.midY - before) > 20 }
-        XCTAssertTrue(moved, "The More wheel did not scroll (Notes stayed at \(before))")
+        let frame = row.frame
+        let start = point(frame.minX + 60, frame.midY)
+        start.press(forDuration: 0.05, thenDragTo: point(frame.minX + 60, frame.midY - 132),
+                    withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
+        let moved = waitUntil(timeout: 3) { !row.exists || abs(row.frame.midY - frame.midY) > 20 }
+        if !moved || !moreSheet.exists { attachTree("more-scrolled") }
+        XCTAssertTrue(moreSheet.exists, "Dragging the More wheel closed the menu")
+        XCTAssertFalse(screen(.notes).exists, "Dragging the More wheel opened Notes instead of scrolling")
+        XCTAssertTrue(moved, "The More wheel did not scroll (Notes stayed at \(frame.midY))")
         record("more-scrolled", page: nil)
     }
 
     // MARK: Checks
 
     private enum Page: String {
-        case today, chat, settings
+        case today, chat, settings, notes
     }
 
     /// Asserts the navigation for the page shown, or for the open More menu when `page` is nil, and attaches a picture.
@@ -129,23 +148,28 @@ final class JarvisNavigationUITests: XCTestCase {
                 XCTAssertFalse(isSelected, "[\(name)] navigation.\(id) should not be active")
             }
         }
-        // What is drawn: the active icon is ink, the others faint, so the active one stands out from the page behind.
-        let weights = icons.map { (id: $0, weight: inkWeight(at: iconFrames[$0] ?? .zero, in: shot)) }
+        // What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 below the page behind).
+        let weights = icons.map { (id: $0, weight: inkContrast(at: iconFrames[$0] ?? .zero, in: shot)) }
         let summary = weights.map { "\($0.id)=\(String(format: "%.3f", $0.weight))" }.joined(separator: " ")
         if let expected, let active = weights.first(where: { $0.id == expected }) {
             for other in weights where other.id != expected {
-                XCTAssertGreaterThan(active.weight, other.weight * 1.4,
+                XCTAssertGreaterThan(active.weight, other.weight + Self.activeMargin,
                                      "[\(name)] \(expected) is not drawn as the active icon (\(summary))")
             }
         } else {
             let top = weights.map(\.weight).max() ?? 0
             let low = weights.map(\.weight).min() ?? 0
-            XCTAssertLessThan(top, low * 1.4 + 0.002, "[\(name)] an icon is drawn active on a page without one (\(summary))")
+            XCTAssertLessThan(top - low, Self.activeMargin,
+                              "[\(name)] an icon is drawn active on a page without one (\(summary))")
         }
     }
 
-    /// The mean distance of each pixel's brightness from the region's median: an ink icon scores far above a faint one.
-    private func inkWeight(at frame: CGRect, in shot: XCUIScreenshot) -> Double {
+    /// How much darker the active icon's strokes are than an inactive icon's.
+    private static let activeMargin = 0.15
+
+    /// How far the darkest strokes in the region fall below its median (the page behind): the stroke colour, not
+    /// how much the icon covers, so Home's filled door does not count as active.
+    private func inkContrast(at frame: CGRect, in shot: XCUIScreenshot) -> Double {
         guard !frame.isEmpty, let image = shot.image.cgImage else { return 0 }
         let scale = CGFloat(image.width) / shot.image.size.width
         let rect = CGRect(x: frame.minX * scale, y: frame.minY * scale,
@@ -164,8 +188,9 @@ final class JarvisNavigationUITests: XCTestCase {
                 + 0.0722 * Double(pixels[index + 2])) / 255)
         }
         guard !luma.isEmpty else { return 0 }
-        let median = luma.sorted()[luma.count / 2]
-        return luma.reduce(0) { $0 + abs($1 - median) } / Double(luma.count)
+        luma.sort()
+        let darkest = luma.prefix(max(1, luma.count / 200))
+        return luma[luma.count / 2] - darkest.reduce(0, +) / Double(darkest.count)
     }
 
     // MARK: Elements
@@ -182,12 +207,21 @@ final class JarvisNavigationUITests: XCTestCase {
 
     private func tapIcon(_ id: String) {
         guard let frame = iconFrames[id], !frame.isEmpty else { return XCTFail("navigation.\(id) was not found at launch") }
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        tapPoint(frame)
     }
 
-    private func tap(_ element: XCUIElement, _ name: String) {
-        guard element.waitForExistence(timeout: 5) else { return XCTFail("\(name) is not on screen") }
-        element.tap()
+    private func tapPoint(_ frame: CGRect) { point(frame.midX, frame.midY).tap() }
+
+    private func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
+    }
+
+    /// Attaches the app's accessibility tree (frames included) to explain a failed step.
+    private func attachTree(_ name: String) {
+        let attachment = XCTAttachment(string: app.debugDescription)
+        attachment.name = String(format: "%02d-", step) + name + "-tree"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func waitUntil(timeout: TimeInterval, _ condition: @escaping () -> Bool) -> Bool {
