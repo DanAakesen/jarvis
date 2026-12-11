@@ -194,7 +194,8 @@ struct JarvisSettingsAppearancePage: View {
         JarvisSettingsGroupPanel(title: JarvisSettingsCopy.dials) {
             JarvisSettingsSliderRow(
                 title: JarvisSettingsCopy.corners, value: value("radius")?.numberValue ?? Double(Self.defaultRadius),
-                range: 0...24, step: 1, isUnsaved: isUnsaved("radius"), isDisabled: !canEdit, showsDivider: false,
+                range: 0...JarvisDesignTokens.Radius.maximumSetting, step: 1, isUnsaved: isUnsaved("radius"),
+                isDisabled: !canEdit, showsDivider: false,
                 identifier: "settings.appearance.radius"
             ) { change(["radius": .integer(Int($0.rounded()))], delayed: true) }
             ForEach(JarvisMaterialControl.allCases, id: \.self) { control in

@@ -667,11 +667,12 @@ struct JarvisToast: View {
     var actionTitle: String?
     var action: (() -> Void)?
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(14), style: .continuous)
         HStack(spacing: 8) {
             if let systemImage {
                 Image(systemName: systemImage).font(JarvisFont.font(size: 14, weight: .medium))
@@ -784,10 +785,11 @@ struct JarvisStatusBanner: View {
     var actionTitle: String?
     var action: (() -> Void)?
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
         HStack(spacing: 8) {
             Image(systemName: systemImage).font(JarvisFont.font(size: 13, weight: .medium))
                 .foregroundStyle(isBad ? palette.critical : palette.inkMuted).accessibilityHidden(true)
@@ -799,7 +801,7 @@ struct JarvisStatusBanner: View {
                 Button(action: action) {
                     Text(actionTitle).font(JarvisFont.font(size: 12, weight: .medium)).foregroundStyle(palette.ink)
                         .padding(.horizontal, 9).frame(height: 26)
-                        .background(palette.fillControl, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.fillControl, in: RoundedRectangle(cornerRadius: theme.radius.scaled(8), style: .continuous))
                         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .contentShape(Rectangle())
                 }
@@ -1829,11 +1831,12 @@ private struct JarvisLargeButtonBody: View {
     let configuration: ButtonStyleConfiguration
     let role: JarvisLargeButtonRole
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(14), style: .continuous)
         configuration.label
             .font(JarvisFont.font(size: role == .text ? 14.5 : 15.5, weight: role == .text ? .medium : .semibold))
             .foregroundStyle(ink)
@@ -1870,10 +1873,11 @@ struct JarvisNote: View {
     var message: String?
     var isCritical = false
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(14), style: .continuous)
         HStack(alignment: .top, spacing: 10) {
             if isCritical {
                 Image(systemName: "exclamationmark.circle")
@@ -1905,10 +1909,11 @@ struct JarvisNote: View {
 struct JarvisFaceTile: View {
     var label: String
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(22), style: .continuous)
         JarvisIcon(.faceID)
             .font(JarvisFont.font(size: 40))
             .foregroundStyle(palette.accentInk)
@@ -1931,10 +1936,11 @@ struct JarvisPermissionItem: Identifiable {
 struct JarvisPermissionList: View {
     let items: [JarvisPermissionItem]
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(16), style: .continuous)
         VStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 if index > 0 { JarvisDivider() }

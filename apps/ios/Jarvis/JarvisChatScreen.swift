@@ -228,7 +228,7 @@ struct JarvisChatScreen: View {
                     presentedSheet = nil
                 }
                     .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
-                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
+                    .presentationCornerRadius(theme.radius.scaled(JarvisChatScreenMetrics.chatSheetCornerRadius))
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -952,7 +952,7 @@ struct JarvisChatScreen: View {
             Task { await model.refreshActivity() }
         }
         .background {
-            RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.control, style: .continuous)
+            RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
                 .fill(design.palette.surface)
                 .frame(height: JarvisControlMetrics.controlHeight)
         }

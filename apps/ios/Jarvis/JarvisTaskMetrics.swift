@@ -33,7 +33,6 @@ enum JarvisTaskMetrics {
     static let swipeTrayPadding: CGFloat = 8
     static let swipePillWidth: CGFloat = 34
     static let swipePillHeight: CGFloat = 20
-    static let swipePillRadius: CGFloat = 10
     static let swipeCaptionGap: CGFloat = 3
     static let swipeIcon: CGFloat = 13
     static let swipeCaption: CGFloat = 10.5

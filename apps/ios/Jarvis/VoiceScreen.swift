@@ -622,6 +622,7 @@ struct VoiceMiniBar: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     let model: VoiceScreenModel
     var announcesStatus = false
@@ -683,7 +684,7 @@ struct VoiceMiniBar: View {
 
     private var controls: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: VoiceDesign.miniRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(VoiceDesign.miniRadius), style: .continuous)
         return HStack(spacing: VoiceDesign.miniGap) {
             Button(action: onRestore) {
                 HStack(spacing: VoiceDesign.miniGap) {

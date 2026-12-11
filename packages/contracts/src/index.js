@@ -75,7 +75,7 @@ export const appearanceFieldRegistry = Object.freeze({
   glow: scalar('advanced', 'Glow', 'Glød', 1, 0, 1),
   density: { ...choice('advanced', 'Density', 'Tæthed', 'comfortable', ['compact', 'comfortable']), nativeEditor: true },
   motion: { ...choice('advanced', 'Motion', 'Bevægelse', 'full', ['full', 'calm', 'reduced']), nativeEditor: true },
-  radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 18, 0, 24), nativeEditor: true },
+  radius: { ...scalar('advanced', 'Corner radius', 'Hjørneradius', 18, 0, 48), nativeEditor: true },
 });
 
 export const appearanceDefaults = Object.freeze(Object.fromEntries(

@@ -63,7 +63,7 @@ struct JarvisCalendarAgenda: View {
         let isSelected = format.isSameDay(day, model.selectedDay)
         let isToday = format.isSameDay(day, model.now)
         let slots = Array(Set(model.entries(on: day).map { model.colourSlot(for: $0) })).sorted().prefix(3)
-        let shape = RoundedRectangle(cornerRadius: JarvisCalendarMetrics.stripButtonRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
         return Button { model.selectedDay = day } label: {
             VStack(spacing: theme.spacing.xxSmall) {
                 Text(format.weekdayShort(day))

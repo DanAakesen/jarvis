@@ -124,7 +124,7 @@ struct JarvisCalendarWeek: View {
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, minHeight: JarvisCalendarMetrics.allDayChipHeight)
                                 .background(colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.blockMix),
-                                            in: RoundedRectangle(cornerRadius: JarvisCalendarMetrics.eventRadius, style: .continuous))
+                                            in: RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(entry.title), all day")
@@ -255,7 +255,7 @@ struct JarvisCalendarWeek: View {
         let entry = slot.entry
         let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: entry), palette: palette)
         let height = max(JarvisCalendarMetrics.minimumEventHeight, (slot.end - slot.start) * hour - JarvisCalendarMetrics.eventInset)
-        let shape = RoundedRectangle(cornerRadius: JarvisCalendarMetrics.eventRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
         let isPast = entry.end < model.now
         let isActive = dragging == entry.id
         return ZStack(alignment: .topLeading) {
@@ -383,7 +383,7 @@ struct JarvisCalendarWeek: View {
     }
 
     private func draftBlock(index: Int, minutes: Int, length: Int, column: CGFloat, label: String) -> some View {
-        let shape = RoundedRectangle(cornerRadius: JarvisCalendarMetrics.eventRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.eventRadius), style: .continuous)
         return Text(label)
             .font(JarvisFont.font(size: 9.5, weight: .medium))
             .foregroundStyle(palette.accentInk)

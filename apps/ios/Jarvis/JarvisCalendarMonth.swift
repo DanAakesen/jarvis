@@ -56,7 +56,7 @@ struct JarvisCalendarMonth: View {
         let isToday = format.isSameDay(day, model.now)
         let isSelected = format.isSameDay(day, model.selectedDay)
         let inMonth = format.isInMonth(day, of: model.selectedDay)
-        let shape = RoundedRectangle(cornerRadius: JarvisCalendarMetrics.monthCellRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(JarvisCalendarMetrics.monthCellRadius), style: .continuous)
         let extra = entries.count - JarvisCalendarMetrics.monthPills
         return Button { model.selectedDay = day } label: {
             VStack(spacing: theme.spacing.xxSmall) {
@@ -96,7 +96,7 @@ struct JarvisCalendarMonth: View {
             .padding(.horizontal, theme.spacing.xxSmall)
             .frame(maxWidth: .infinity, minHeight: JarvisCalendarMetrics.monthPillHeight, alignment: .leading)
             .background(colour.mix(with: palette.surface, by: 1 - JarvisCalendarMetrics.monthPillMix),
-                        in: RoundedRectangle(cornerRadius: JarvisCalendarMetrics.monthPillRadius, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous))
             .opacity(dimmed ? JarvisCalendarMetrics.pastOpacity : 1)
     }
 

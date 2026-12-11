@@ -76,7 +76,7 @@ it('shares appearance through the owner API, preserves concurrent edits, and rev
         fields: { glass: { minimum: 0, maximum: 100 }, 'app-icon': { enum: ['orange', 'red', 'teal', 'violet'] } },
         registry: {
           glass: { group: 'basic', default: 65, schema: { minimum: 0, maximum: 100 } },
-          radius: { group: 'advanced', label: { en: 'Corner radius' }, default: 18, schema: { minimum: 0, maximum: 24 } },
+          radius: { group: 'advanced', label: { en: 'Corner radius' }, default: 18, schema: { minimum: 0, maximum: 48 } },
         } },
     });
     expect(first.json().appearance).not.toHaveProperty('opening-screen');
