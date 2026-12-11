@@ -969,14 +969,23 @@ struct JarvisLabelledButton: View {
 /// A shared navigation row with a full accessible touch target.
 struct JarvisRowButton<Content: View>: View {
     let identifier: String
+    /// A compact row (tool activity) keeps its own height in the layout; its tap area still reaches the touch target
+    /// above and below it.
+    var isCompact = false
     let action: () -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         Button(action: action) {
-            content()
-                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
-                .contentShape(Rectangle())
+            if isCompact {
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle().inset(by: -JarvisSwiftUITheme.baseline.spacing.small))
+            } else {
+                content()
+                    .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)

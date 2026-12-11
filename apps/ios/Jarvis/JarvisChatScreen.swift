@@ -546,19 +546,22 @@ struct JarvisChatScreen: View {
     /// baseline, and the expanded list opens below the row, so the time never moves.
     private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String, time: String? = nil) -> some View {
         let expanded = expandedTools.contains(messageID)
-        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                JarvisRowButton(identifier: "chat.tools.\(messageID)", action: {
+        // The header is a tool row too: the same height, icon column and gap as the rows it opens (#2436).
+        return JarvisThemeVStack(alignment: .leading, spacing: .compact) {
+            HStack(alignment: .center, spacing: theme.spacing.small) {
+                JarvisRowButton(identifier: "chat.tools.\(messageID)", isCompact: true, action: {
                     if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
                 }) {
-                    JarvisThemeHStack(spacing: .small) {
+                    JarvisThemeHStack(spacing: .compact) {
                         JarvisIcon(.wrenchAndScrewdriver)
+                            .modifier(JarvisToolIconColumn())
                         Text(copy(.toolActivity))
                         JarvisIcon(expanded ? .chevronDown : .chevronRight)
                             .accessibilityHidden(true)
                     }
                     .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
                     .foregroundStyle(design.palette.inkFaint)
+                    .modifier(JarvisToolRowHeight())
                 }
                 .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
                 if let time {
@@ -617,10 +620,11 @@ struct JarvisChatScreen: View {
     }
 
     private var turnStatus: some View {
-        JarvisRowButton(identifier: "chat.turn.status", action: { liveToolsExpanded.toggle() }) {
+        JarvisRowButton(identifier: "chat.turn.status", isCompact: true, action: { liveToolsExpanded.toggle() }) {
             JarvisThemeHStack(spacing: .compact) {
                 JarvisLiveIcon(kind: model.isReconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
                                size: JarvisChatThreadMetrics.metaSize + 2, isAnimated: !model.fixtureMode)
+                    .modifier(JarvisToolIconColumn())
                 Text(model.isReconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
@@ -629,6 +633,7 @@ struct JarvisChatScreen: View {
             }
             .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
             .foregroundStyle(design.palette.inkFaint)
+            .modifier(JarvisToolRowHeight())
         }
         .accessibilityValue(copy(liveToolsExpanded ? .menuExpanded : .menuCollapsed))
     }
