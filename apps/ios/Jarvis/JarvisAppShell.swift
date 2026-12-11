@@ -304,6 +304,9 @@ struct JarvisMoreSheet: View {
     let onClose: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
     @State private var dragDown: CGFloat = 0
+    /// When the last lift ended. A row's tap is ignored while a title is lifted and just after, so releasing a held
+    /// title never also opens its page, whichever of the two gestures hears the finger leave first.
+    @State private var liftEndedAt = Date.distantPast
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -413,7 +416,10 @@ struct JarvisMoreSheet: View {
                 .opacity(1 - 0.72 * distance)
         }
         .contentShape(Rectangle())
-        .onTapGesture { if isEnabled { onNavigate(destination) } }
+        .onTapGesture {
+            guard isEnabled, shell?.lifted == nil, Date().timeIntervalSince(liftEndedAt) > 0.5 else { return }
+            onNavigate(destination)
+        }
         .gesture(lift(destination, isEnabled: isEnabled))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(JarvisMorePages.title(destination, language: language)
@@ -442,6 +448,7 @@ struct JarvisMoreSheet: View {
                 shell.isOverNavigation = location.y >= navigationTop - JarvisShellMetrics.touch / 2
             },
             onEnd: { location in
+                liftEndedAt = Date()
                 // A drop pins from the finger's own end location; a cancel (nil) only puts the lift back.
                 if let location, location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
                     pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw)
@@ -468,11 +475,12 @@ struct JarvisLiftRecognizer: UIGestureRecognizerRepresentable {
     let isEnabled: Bool
     /// Where the hold started and where the finger is now.
     let onMove: (_ start: CGPoint, _ location: CGPoint) -> Void
-    /// Where the finger was lifted, or nil when the lift was cancelled.
+    /// Where the finger was lifted, or nil when the lift was cancelled. Only for a hold that was recognised.
     let onEnd: (_ location: CGPoint?) -> Void
 
     final class Recognizer: UILongPressGestureRecognizer {
         var start = CGPoint.zero
+        var isLifting = false
     }
 
     func makeUIGestureRecognizer(context: Context) -> Recognizer {
@@ -492,12 +500,15 @@ struct JarvisLiftRecognizer: UIGestureRecognizerRepresentable {
         switch recognizer.state {
         case .began:
             recognizer.start = location
+            recognizer.isLifting = true
             onMove(location, location)
         case .changed:
             onMove(recognizer.start, location)
-        case .ended:
+        case .ended where recognizer.isLifting:
+            recognizer.isLifting = false
             onEnd(location)
-        case .cancelled, .failed:
+        case .cancelled where recognizer.isLifting, .failed where recognizer.isLifting:
+            recognizer.isLifting = false
             onEnd(nil)
         default:
             break

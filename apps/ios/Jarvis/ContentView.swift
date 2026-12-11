@@ -926,6 +926,12 @@ private struct JarvisWindowInsetsReader: UIViewRepresentable {
             report()
         }
 
+        /// Rotation and window resizes lay the view out again; `report` drops a value it has already sent.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            report()
+        }
+
         /// Read and delivered on the next turn of the main queue, so neither the read nor the state change lands
         /// inside a layout pass or a view update.
         private func report() {

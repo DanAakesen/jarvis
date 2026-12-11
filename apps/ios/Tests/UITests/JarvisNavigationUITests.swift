@@ -35,7 +35,19 @@ final class JarvisNavigationUITests: XCTestCase {
         tapNavigation("today", opens: .today)
         // Last, because a pin moves More along the bar: holding a title still lifts it and drops it onto the bar.
         openMore()
+        holdInPlace()
         pinNotes()
+    }
+
+    /// Holds Notes until it lifts and lets go where it is: no page opens and More stays open.
+    private func holdInPlace() {
+        let row = element("navigation.notes")
+        guard row.waitForExistence(timeout: 3) else { return XCTFail("The More wheel has no Notes row") }
+        point(row.frame.minX + 60, row.frame.midY).press(forDuration: 1.0)
+        _ = waitUntil(timeout: 2) { self.screen(.notes).exists }
+        XCTAssertFalse(screen(.notes).exists, "Letting go of a held title opened its page")
+        XCTAssertTrue(moreSheet.exists, "Letting go of a held title closed More")
+        record("hold-in-place", page: nil)
     }
 
     // MARK: Steps
@@ -131,11 +143,17 @@ final class JarvisNavigationUITests: XCTestCase {
         guard row.waitForExistence(timeout: 3), let bar = iconFrames["today"] else {
             return XCTFail("The More wheel has no Notes row")
         }
-        point(row.frame.minX + 60, row.frame.midY).press(forDuration: 0.8, thenDragTo: point(app.frame.midX, bar.midY),
-                                                         withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
+        let before = row.frame.midY
+        point(row.frame.minX + 60, before).press(forDuration: 0.8, thenDragTo: point(app.frame.midX, bar.midY),
+                                                 withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
         let pinned = element("navigation.pin.notes").waitForExistence(timeout: 5)
         if !pinned { attachTree("pin-notes") }
         XCTAssertTrue(pinned, "Holding Notes and dropping it on the navigation did not pin it")
+        // The lift holds the wheel still: Notes is back where it was, More is still open and no page opened.
+        XCTAssertTrue(moreSheet.exists, "Pinning closed More")
+        XCTAssertFalse(screen(.notes).exists, "Pinning Notes also opened it")
+        XCTAssertTrue(row.exists && abs(row.frame.midY - before) < 5,
+                      "The More wheel scrolled while a title was lifted (Notes \(before) -> \(row.exists ? row.frame.midY : -1))")
         // A picture only: the pin has moved More, so the icon positions read at launch no longer hold.
         step += 1
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -153,7 +171,13 @@ final class JarvisNavigationUITests: XCTestCase {
     /// Asserts the navigation for the page shown, or for the open More menu when `page` is nil, and attaches a picture.
     private func record(_ name: String, page: Page?) {
         step += 1
-        let shot = XCUIScreen.main.screenshot()
+        let expected: String? = page == nil ? "more" : (page == .settings ? nil : page?.rawValue)
+        // The icon tint animates on every change: wait (up to 3 s) for the drawing to settle, then judge that frame.
+        var shot = XCUIScreen.main.screenshot()
+        _ = waitUntil(timeout: 3) {
+            shot = XCUIScreen.main.screenshot()
+            return self.drawingProblems(in: shot, expected: expected, name: name).isEmpty
+        }
         let attachment = XCTAttachment(screenshot: shot)
         attachment.name = String(format: "%02d-", step) + name
         attachment.lifetime = .keepAlways
@@ -165,7 +189,6 @@ final class JarvisNavigationUITests: XCTestCase {
                                "[\(name)] there must be exactly one navigation.\(id) button")
             }
         }
-        let expected: String? = page == nil ? "more" : (page == .settings ? nil : page?.rawValue)
         for id in icons where navButton(id).exists {
             let isSelected = navButton(id).isSelected
             if id == expected {
@@ -175,20 +198,21 @@ final class JarvisNavigationUITests: XCTestCase {
                 XCTAssertFalse(isSelected, "[\(name)] navigation.\(id) should not be active")
             }
         }
-        // What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 below the page behind).
+        for problem in drawingProblems(in: shot, expected: expected, name: name) { XCTFail(problem) }
+    }
+
+    /// What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 below the page behind). With
+    /// no expected icon (Settings), no icon may stand out.
+    private func drawingProblems(in shot: XCUIScreenshot, expected: String?, name: String) -> [String] {
         let weights = icons.map { (id: $0, weight: inkContrast(at: iconFrames[$0] ?? .zero, in: shot)) }
         let summary = weights.map { "\($0.id)=\(String(format: "%.3f", $0.weight))" }.joined(separator: " ")
         if let expected, let active = weights.first(where: { $0.id == expected }) {
-            for other in weights where other.id != expected {
-                XCTAssertGreaterThan(active.weight, other.weight + Self.activeMargin,
-                                     "[\(name)] \(expected) is not drawn as the active icon (\(summary))")
-            }
-        } else {
-            let top = weights.map(\.weight).max() ?? 0
-            let low = weights.map(\.weight).min() ?? 0
-            XCTAssertLessThan(top - low, Self.activeMargin,
-                              "[\(name)] an icon is drawn active on a page without one (\(summary))")
+            return weights.filter { $0.id != expected && active.weight <= $0.weight + Self.activeMargin }
+                .map { _ in "[\(name)] \(expected) is not drawn as the active icon (\(summary))" }
         }
+        let top = weights.map(\.weight).max() ?? 0
+        let low = weights.map(\.weight).min() ?? 0
+        return top - low < Self.activeMargin ? [] : ["[\(name)] an icon is drawn active on a page without one (\(summary))"]
     }
 
     /// How much darker the active icon's strokes are than an inactive icon's.
