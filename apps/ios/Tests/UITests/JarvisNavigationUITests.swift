@@ -66,11 +66,8 @@ final class JarvisNavigationUITests: XCTestCase {
             add(shot)
             app.terminate()
         }
-        print("WHEELDIAG
-" + results.joined(separator: "
-"))
-        let summary = XCTAttachment(string: results.joined(separator: "
-"))
+        print("WHEELDIAG " + results.joined(separator: " | "))
+        let summary = XCTAttachment(string: results.joined(separator: " | "))
         summary.name = "wheel-variants"
         summary.lifetime = .keepAlways
         add(summary)
