@@ -386,19 +386,28 @@ describe('calendar event alerts (#2413)', () => {
     const current = () => new Date(clock.at);
     const settings = { eventAlerts: true };
     const calendar = new Map<string, FakeEvent>();
+    const team = new Map<string, FakeEvent>();
+    const unreadable = new Set<string>();
     const request = vi.fn(async (_api: string, path: string) => {
       if (path.startsWith('/users/me/calendarList?')) {
-        return { items: [{ id: 'main', primary: true, selected: true, accessRole: 'owner',
-          defaultReminders: [{ method: 'popup', minutes: 30 }, { method: 'email', minutes: 60 }] }] };
+        return { items: [
+          { id: 'team', selected: true, accessRole: 'reader' },
+          // The main calendar's real id is the owner's address; it is read and stored as `primary`.
+          { id: 'owner@example.com', primary: true, selected: true, accessRole: 'owner',
+            defaultReminders: [{ method: 'popup', minutes: 30 }, { method: 'email', minutes: 60 }] },
+        ] };
       }
-      if (path.startsWith('/calendars/main/events?')) return { timeZone: 'Europe/Copenhagen', items: [...calendar.values()] };
-      const single = /^\/calendars\/main\/events\/([^?]+)\?/u.exec(path);
-      const event = single ? calendar.get(decodeURIComponent(single[1]!)) : undefined;
+      const list = /^\/calendars\/(primary|team)\/events(?:\/([^?]+))?\?/u.exec(path);
+      if (!list || unreadable.has(list[2] ? 'single' : list[1]!)) throw new GoogleApiError('unavailable', 503);
+      const events = list[1] === 'team' ? team : calendar;
+      if (!list[2]) return { timeZone: 'Europe/Copenhagen', items: [...events.values()] };
+      const event = events.get(decodeURIComponent(list[2]));
       if (!event) throw new GoogleApiError('not-found', 404);
       return event;
     });
     const google = { request } as unknown as GoogleApiClient;
     const proactive = createMemoryProactiveStore(owner, current);
+    const upsertFinding = vi.spyOn(proactive.items, 'upsertFinding');
     const store = createMemoryOwnerReminderStore();
     const pushes: SystemPushRequest[] = [];
     const ticker = createReminderTicker({
@@ -426,7 +435,7 @@ describe('calendar event alerts (#2413)', () => {
     });
     const alerts = () => store.snapshot().filter(({ kind }) => kind === 'calendar_event');
     return {
-      ticker, planner, store, calendar, request, settings, pushes, alerts,
+      ticker, planner, store, calendar, team, unreadable, request, settings, pushes, alerts, upsertFinding,
       at: async (instant: string) => { clock.at = new Date(instant); await ticker.tick(); },
     };
   }
@@ -447,7 +456,7 @@ describe('calendar event alerts (#2413)', () => {
       // Overlapping runs and a restart plan each alert once.
       const first = fixture.planner();
       await Promise.all([first.run(), first.run()]);
-      expect(await fixture.planner().run()).toMatchObject({ state: 'planned', planned: 0, googleReads: 2 });
+      expect(await fixture.planner().run()).toMatchObject({ state: 'planned', planned: 0, googleReads: 3 });
       expect(fixture.alerts().map(({ fireAt }) => fireAt.toISOString()).sort()).toEqual([
         '2026-12-11T08:50:00.000Z', '2026-12-11T09:20:00.000Z', '2026-12-11T11:30:00.000Z', '2026-12-12T06:30:00.000Z',
       ]);
@@ -464,13 +473,15 @@ describe('calendar event alerts (#2413)', () => {
       expect(fixture.pushes).toHaveLength(1);
       expect(fixture.pushes[0]).toMatchObject({
         kind: 'owner_reminder', ownerRequested: true,
-        eventAlert: { title: 'Planning a1', body: 'Starts at 11:00 · Room 4', calendarId: 'main', eventId: 'a1' },
+        eventAlert: { title: 'Planning a1', body: 'Starts at 11:00 · Room 4', calendarId: 'primary', eventId: 'a1' },
       });
       expect(fixture.pushes[0]?.ownerReminderDelivery?.notificationId).toMatch(/^event-alert-[a-f0-9]{48}$/u);
 
       await fixture.at('2026-12-11T11:30:00.000Z');
       await fixture.at('2026-12-12T06:30:00.000Z');
       expect(fixture.pushes.map((pushed) => pushed.eventAlert?.eventId)).toEqual(['a1', 'series_20261211T120000Z', 'series_20261212T070000Z']);
+      // A delivered alert writes nothing to Chat.
+      expect(fixture.upsertFinding.mock.calls.some(([finding]) => finding.shareReminderInChat)).toBe(false);
       expect(fixture.alerts().map(({ state, reason }) => `${state}:${reason}`).sort()).toEqual([
         'cancelled:event_changed', 'cancelled:event_changed', 'completed:null', 'completed:null', 'completed:null',
       ]);
@@ -499,6 +510,46 @@ describe('calendar event alerts (#2413)', () => {
       await fixture.at('2026-12-11T09:20:00.000Z');
       expect(fixture.pushes).toHaveLength(0);
       expect(fixture.alerts().map(({ reason }) => reason).sort()).toEqual(['alerts_off', 'event_changed']);
+    } finally {
+      await fixture.ticker.stop();
+    }
+  });
+  it('waits for an unreadable event, then suppresses the alert and says so once in Chat', async () => {
+    const fixture = eventAlertSetup('2026-12-11T08:00:00.000Z');
+    fixture.calendar.set('a1', timed('a1', '2026-12-11T09:00:00.000Z', [10]));
+    await fixture.ticker.start();
+    try {
+      await fixture.planner().run();
+      fixture.unreadable.add('single');
+      for (const minute of ['50', '51', '52']) await fixture.at(`2026-12-11T08:${minute}:00.000Z`);
+      expect(fixture.pushes).toHaveLength(0);
+      expect(fixture.alerts()).toMatchObject([{ state: 'suppressed', reason: 'verification_exhausted', verifyAttempts: 3 }]);
+      const told = fixture.upsertFinding.mock.calls.map(([finding]) => finding).filter((finding) => finding.shareReminderInChat);
+      expect(told.map((finding) => finding.reminderChatText)).toEqual([
+        'Event alert not delivered: Planning a1 (Starts at 10:00 · Room 4). Reason: Google Calendar could not be read to check that the event was unchanged.',
+      ]);
+    } finally {
+      await fixture.ticker.stop();
+    }
+  });
+
+  it('plans nothing from another calendar while the main one cannot be read, so a shared event never alerts twice', async () => {
+    const fixture = eventAlertSetup('2026-12-11T08:00:00.000Z');
+    const shared = { iCalUID: 'shared-uid' };
+    fixture.calendar.set('a1', timed('a1', '2026-12-11T09:00:00.000Z', [10], shared));
+    fixture.team.set('t1', timed('t1', '2026-12-11T09:00:00.000Z', [10], shared));
+    fixture.team.set('t2', timed('t2', '2026-12-11T09:30:00.000Z', [10]));
+    await fixture.ticker.start();
+    try {
+      fixture.unreadable.add('primary');
+      expect(await fixture.planner().run()).toMatchObject({ state: 'planned', planned: 0, failedCalendars: 2 });
+      fixture.unreadable.delete('primary');
+      expect(await fixture.planner().run()).toMatchObject({ planned: 2, cancelled: 0 });
+      expect(fixture.alerts().map((alert) => alert.fireAt.toISOString()).sort())
+        .toEqual(['2026-12-11T08:50:00.000Z', '2026-12-11T09:20:00.000Z']);
+      expect(await Promise.all(fixture.alerts().map(({ id }) => fixture.store.calendarEventAlert(id))))
+        .toEqual(expect.arrayContaining([expect.objectContaining({ calendarId: 'primary', eventId: 'a1' }),
+          expect.objectContaining({ calendarId: 'team', eventId: 't2' })]));
     } finally {
       await fixture.ticker.stop();
     }

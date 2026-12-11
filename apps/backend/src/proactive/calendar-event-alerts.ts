@@ -43,7 +43,9 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 const calendarId = new RegExp(calendarIdPattern, 'u');
 
 export interface CalendarDefaults {
+  /** `primary` for the main calendar, so the owner's address is never stored or pushed. */
   id: string;
+  primary?: boolean;
   /** Popup reminders the calendar gives a timed event that uses its defaults. */
   defaultMinutes: readonly number[];
 }
@@ -188,15 +190,33 @@ export function eventAlertNotificationId(schedule: Pick<OwnerReminderSchedule, '
   return `event-alert-${sha256(`calendar-event-alert:${schedule.id}:${schedule.fireAt.toISOString()}`).slice(0, 48)}`;
 }
 
+/** Why an event alert did not reach a device; Chat says it once. */
+export type EventAlertMiss = 'missed_time' | 'verification_exhausted' | 'no_subscription' | 'delivery_failed';
+
+const MISS_REASONS: Readonly<Record<EventAlertMiss, string>> = {
+  missed_time: 'it was due after the event had started',
+  verification_exhausted: 'Google Calendar could not be read to check that the event was unchanged',
+  no_subscription: 'no phone is registered for notifications',
+  delivery_failed: 'the notification could not be delivered',
+};
+
+/**
+ * The finding behind an event alert: its delivery state and the outbox's item. A delivered alert writes nothing to Chat;
+ * with `miss` the same finding writes one short Chat line saying the alert did not reach a device and why.
+ */
 export function eventAlertFinding(
   schedule: Pick<OwnerReminderSchedule, 'id' | 'fireAt'>,
   text: { title: string; body: string },
   event: { start: Date },
   now: Date,
+  miss?: EventAlertMiss,
 ): FindingInput {
   return {
     dedupeKey: sha256(`calendar_event_alert|${schedule.id}|${schedule.fireAt.toISOString()}`).slice(0, 32),
-    shareReminderInChat: true,
+    ...(miss ? {
+      shareReminderInChat: true as const,
+      reminderChatText: `Event alert not delivered: ${text.title} (${text.body}). Reason: ${MISS_REASONS[miss]}.`,
+    } : {}),
     title: Array.from(`${text.title} · ${text.body}`).slice(0, 200).join(''),
     body: 'Alert before a calendar event.',
     category: 'deadline',
@@ -281,7 +301,11 @@ export function createCalendarEventAlertPlanner(options: {
       .map(record).filter((item): item is Row => item?.selected === true && typeof item.id === 'string' && calendarId.test(item.id))
       .sort((left, right) => Number(right.primary === true) - Number(left.primary === true))
       .slice(0, MAX_CALENDARS)
-      .map((item) => ({ id: item.id as string, defaultMinutes: popupMinutes(item.defaultReminders) }));
+      .map((item) => ({
+        id: item.primary === true ? 'primary' : item.id as string,
+        primary: item.primary === true,
+        defaultMinutes: popupMinutes(item.defaultReminders),
+      }));
     const unread = new Set<string>();
     const wanted = new Map<string, PlannedEventAlert>();
     const shared = new Set<string>();
@@ -317,6 +341,13 @@ export function createCalendarEventAlertPlanner(options: {
         unread.add(calendar.id);
       }
     }
+    const main = calendars.find((calendar) => calendar.primary);
+    if (main && unread.has(main.id)) {
+      // Another calendar's copy of a main-calendar event has its own key and would alert a second time, so this run plans
+      // nothing from the other calendars and cancels nothing on them.
+      for (const [key, alert] of wanted) if (alert.calendarId !== main.id) wanted.delete(key);
+      for (const calendar of calendars) unread.add(calendar.id);
+    }
     const sorted = [...wanted.values()].sort((left, right) => left.fireAt.getTime() - right.fireAt.getTime());
     const kept = sorted.slice(0, MAX_PLANNED);
     const cutoff = sorted.length > MAX_PLANNED ? kept.at(-1)!.fireAt.getTime() : Number.POSITIVE_INFINITY;
@@ -329,10 +360,21 @@ export function createCalendarEventAlertPlanner(options: {
       if (schedule.fireAt.getTime() <= now.getTime() || schedule.fireAt.getTime() > cutoff) continue;
       if (await options.store.cancelCalendarEventAlert(schedule.id, 'event_changed')) cancelled += 1;
     }
-    const known = new Set(scheduled.map(({ schedule }) => schedule.idempotencyKey));
+    const known = new Map(scheduled.map((row) => [row.schedule.idempotencyKey, row]));
     let planned = 0;
     for (const alert of kept) {
-      if (known.has(alert.idempotencyKey)) continue;
+      const current = known.get(alert.idempotencyKey);
+      if (current) {
+        // Same alert time, newer details (a move that kept the fire time, a new title or place): refresh what is stored,
+        // so the check before sending compares against the event as it is now.
+        const { schedule, details } = current;
+        if (schedule.taskTitle !== alert.title || details.eventStart.getTime() !== alert.eventStart.getTime() ||
+            details.allDay !== alert.allDay || details.minutesBefore !== alert.minutesBefore ||
+            details.usesDefault !== alert.usesDefault || details.place !== alert.place) {
+          await options.store.planCalendarEventAlert(alert, now);
+        }
+        continue;
+      }
       const { schedule, created } = await options.store.planCalendarEventAlert(alert, now);
       if (!created) continue;
       planned += 1;

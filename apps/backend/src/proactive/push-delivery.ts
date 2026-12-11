@@ -100,8 +100,10 @@ function countHeadline(request: SystemPushRequest): string {
 export function buildPushPayload(request: SystemPushRequest, now = new Date()): Buffer {
   if (request.eventAlert) {
     const { title, body, calendarId, eventId } = request.eventAlert;
+    // The main calendar is `primary` and is left out: its real id is the owner's e-mail address.
     return Buffer.from(JSON.stringify({ v: 2, title: shorten(singleLine(title), 60), body: shorten(singleLine(body), 80),
-      itemId: request.itemId, kind: request.kind, count: request.count, calendarId, calendarEventId: eventId }));
+      itemId: request.itemId, kind: request.kind, count: request.count, calendarEventId: eventId,
+      ...(calendarId === 'primary' ? {} : { calendarId }) }));
   }
   if (request.kind === 'insight') {
     const detail = request.details?.[0];

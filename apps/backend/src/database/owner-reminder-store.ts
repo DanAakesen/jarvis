@@ -726,6 +726,17 @@ export function createOwnerReminderStore(
             (previous.reason === 'event_changed' || previous.reason === 'alerts_off') &&
             previous.fireAt.getTime() > now.getTime();
           if (!reopen) {
+            if (previous.kind === 'calendar_event' && previous.state === 'scheduled') {
+              // The same alert time with newer event details (a move that kept the fire time, a new title or place).
+              await details(new sql.Request(transaction), previous.id)
+                .input('title', sql.NVarChar(300), candidate.title)
+                .query(`UPDATE dbo.owner_reminder_calendar_events
+                  SET event_start = @eventStart, all_day = @allDay, minutes_before = @minutes, uses_default = @usesDefault, place = @place
+                  WHERE reminder_id = @reminderId AND owner_object_id = @owner;
+                  UPDATE dbo.owner_reminder_schedules SET task_title = @title, updated_at = SYSUTCDATETIME()
+                  WHERE id = @reminderId AND owner_object_id = @owner AND state = N'scheduled';`);
+              previous.taskTitle = candidate.title;
+            }
             await transaction.commit();
             return { schedule: previous, created: false };
           }

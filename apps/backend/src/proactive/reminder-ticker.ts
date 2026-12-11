@@ -13,7 +13,9 @@ import type { FindingInput } from './store.js';
 import type { SuggestionScope } from './types.js';
 import { findingAllowed, proactiveSourceAllowed } from './policy.js';
 import type { CalendarEventAlertDetails, CalendarEventAlertStore, OwnerReminderSchedule, OwnerReminderStore } from './owner-reminder-store.js';
-import { eventAlertFinding, eventAlertNotificationId, eventAlertText, type EventAlertCheck } from './calendar-event-alerts.js';
+import {
+  eventAlertFinding, eventAlertNotificationId, eventAlertText, type EventAlertCheck, type EventAlertMiss,
+} from './calendar-event-alerts.js';
 import { reminderFailureEvent } from './events/producers.js';
 import type { ProactiveEventSink } from './events/types.js';
 
@@ -26,6 +28,8 @@ const maxPendingRows = 100;
 const maxHealthReminders = 8;
 const ownerClaimLeaseMs = 2 * 60_000;
 const eventCheckRetryMs = 60_000;
+// All event re-reads of one tick, well inside the two-minute claim lease.
+const eventCheckBudgetMs = 75_000;
 type VaultReader = Pick<ReturnType<typeof createGitHubVaultClient>, 'tree' | 'read'>;
 
 export interface ReminderTickerLogger {
@@ -397,6 +401,8 @@ export function createReminderTicker(options: {
     signal: AbortSignal;
     taskTitle?: string;
     eventAlert?: SystemPushRequest['eventAlert'];
+    /** An event alert that ended without a device says so in Chat, instead of the task reminders' brain signal. */
+    onUndelivered?: (miss: Extract<EventAlertMiss, 'no_subscription' | 'delivery_failed'>) => Promise<void>;
   }): Promise<boolean> {
     const schedules = options.ownerReminders!;
     const { schedule, next, now, signal } = input;
@@ -421,6 +427,7 @@ export function createReminderTicker(options: {
         acceptedRecipientCount: 0,
         sendAttempts: 0,
       });
+      if (!next) await input.onUndelivered?.('no_subscription');
       return true;
     }
     if (signal.aborted) return false;
@@ -504,8 +511,11 @@ export function createReminderTicker(options: {
         recipientCount,
         acceptedRecipientCount,
       });
-      // A retry is not the end of delivery. Once the row says it ended without a device, the brain is told, once.
-      if (finished && !retryAt) {
+      // A retry is not the end of delivery. Once the row says it ended without a device, the brain is told, once; an
+      // event alert says so in Chat instead.
+      if (finished && !retryAt && input.onUndelivered) {
+        await input.onUndelivered('delivery_failed');
+      } else if (finished && !retryAt) {
         await reportDeliveryFailed({
           scheduleId: schedule.id,
           occurrenceAt: schedule.fireAt,
@@ -515,11 +525,10 @@ export function createReminderTicker(options: {
           attempts: sendAttempts,
           recipients: recipientCount,
           accepted: acceptedRecipientCount,
-          ...(input.eventAlert ? { calendarEvent: true as const } : {}),
         });
       }
     } else if (outcome.reason === 'no_subscription') {
-      await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+      const finished = await schedules.finishClaim(schedule.id, schedule.claimToken!, {
         state: next ? 'scheduled' : 'suppressed',
         ...(next ? {fireAt: next} : {}),
         lastFireAt: schedule.fireAt,
@@ -533,31 +542,54 @@ export function createReminderTicker(options: {
         sendAttempts: outcome.deliveryEvidence?.attemptCount ?? schedule.sendAttempts,
         itemId: item.id,
       });
+      if (finished && !next) await input.onUndelivered?.('no_subscription');
     }
     return !signal.aborted;
   }
 
-  /** Alerts before calendar events (#2413): each one reads its event again and goes out only while it is unchanged. */
+  /**
+   * Alerts before calendar events (#2413): each one reads its event again and goes out only while it is unchanged. The
+   * reads share one budget well inside the claim lease; an alert the budget did not reach is handed back for the next tick.
+   * A delivered alert writes nothing to Chat; a missed or undelivered one leaves one short Chat line.
+   */
   async function processEventAlerts(claimed: readonly OwnerReminderSchedule[], now: Date, signal: AbortSignal): Promise<void> {
     const schedules = options.ownerReminders!;
     const alerts = options.eventAlerts;
+    const deadline = now.getTime() + eventCheckBudgetMs;
     // An unreadable setting is neither on nor off: the alert waits briefly like an unreadable event.
     const enabled = alerts === undefined ? false : await alerts.enabled().catch(() => undefined);
-    const waitBriefly = (schedule: OwnerReminderSchedule) => {
+    const tell = async (schedule: OwnerReminderSchedule, event: Parameters<typeof eventAlertText>[0], miss: EventAlertMiss) => {
+      try {
+        await options.store.items.upsertFinding(eventAlertFinding(schedule, eventAlertText(event, now), event, now, miss));
+      } catch {
+        log('warn', 'event_alert_chat_unavailable', options.now().getTime());
+      }
+    };
+    const stored = (schedule: OwnerReminderSchedule, details: CalendarEventAlertDetails) => ({
+      title: schedule.taskTitle, place: details.place, start: details.eventStart, allDay: details.allDay,
+    });
+    const waitBriefly = async (schedule: OwnerReminderSchedule, details: CalendarEventAlertDetails | null) => {
       const verifyAttempts = Math.min(255, schedule.verifyAttempts + 1);
-      return schedules.finishClaim(schedule.id, schedule.claimToken!, {
+      const finished = await schedules.finishClaim(schedule.id, schedule.claimToken!, {
         state: verifyAttempts < 3 ? 'retrying' : 'suppressed',
         reason: verifyAttempts < 3 ? 'event_unavailable' : 'verification_exhausted',
         verifyAttempts,
         ...(verifyAttempts < 3 ? { nextAttemptAt: new Date(now.getTime() + eventCheckRetryMs) } : { lastDelivery: 'suppressed' as const }),
       });
+      if (finished && verifyAttempts >= 3 && details) await tell(schedule, stored(schedule, details), 'verification_exhausted');
     };
     for (const schedule of claimed) {
       if (signal.aborted) return;
+      const remaining = deadline - options.now().getTime();
+      if (remaining <= 1_000) {
+        // Out of budget: back to the queue at once, with its counters, before the claim lease runs out.
+        await schedules.finishClaim(schedule.id, schedule.claimToken!, { state: 'retrying', nextAttemptAt: options.now() });
+        continue;
+      }
       const current = await schedules.get(schedule.id);
       if (current?.state !== 'sending' || current.claimToken !== schedule.claimToken) continue;
       if (enabled === undefined) {
-        await waitBriefly(schedule);
+        await waitBriefly(schedule, await alerts!.store.calendarEventAlert(schedule.id));
         continue;
       }
       const details = enabled ? await alerts!.store.calendarEventAlert(schedule.id) : null;
@@ -568,13 +600,13 @@ export function createReminderTicker(options: {
         continue;
       }
       if (now.getTime() >= details.eventStart.getTime()) {
-        // Late past the start is not an alert any more; the row says it was missed.
-        await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+        // Late past the start is not an alert any more; the row says it was missed and Chat says so once.
+        if (await schedules.finishClaim(schedule.id, schedule.claimToken!, {
           state: 'suppressed', reason: 'missed_time', lastDelivery: 'suppressed',
-        });
+        })) await tell(schedule, stored(schedule, details), 'missed_time');
         continue;
       }
-      const check = await alerts!.check(details, AbortSignal.any([signal, AbortSignal.timeout(verifyTimeoutMs)]));
+      const check = await alerts!.check(details, AbortSignal.any([signal, AbortSignal.timeout(Math.min(verifyTimeoutMs, remaining))]));
       if (signal.aborted) return;
       if (check.state === 'changed') {
         await schedules.finishClaim(schedule.id, schedule.claimToken!, { state: 'cancelled', reason: 'event_changed' });
@@ -582,7 +614,7 @@ export function createReminderTicker(options: {
       }
       if (check.state === 'unavailable') {
         // Without a fresh read the alert could name an old time, so it waits briefly and is not sent unchecked.
-        await waitBriefly(schedule);
+        await waitBriefly(schedule, details);
         continue;
       }
       const text = eventAlertText(check, now);
@@ -594,6 +626,7 @@ export function createReminderTicker(options: {
         now,
         signal,
         eventAlert: { ...text, calendarId: details.calendarId, eventId: details.eventId },
+        onUndelivered: (miss) => tell(schedule, check, miss),
       })) return;
     }
   }
@@ -612,10 +645,15 @@ export function createReminderTicker(options: {
       lastDelivery: 'suppressed',
     })));
     if (active.length === 0 || signal.aborted) return;
-    const eventAlerts = active.filter(({ kind }) => kind === 'calendar_event');
+    // Task reminders go first, so a slow calendar read never delays them.
     const tasks = active.filter(({ kind }) => kind !== 'calendar_event');
-    if (eventAlerts.length > 0) await processEventAlerts(eventAlerts, now, signal);
-    if (tasks.length === 0 || signal.aborted) return;
+    const eventAlerts = active.filter(({ kind }) => kind === 'calendar_event');
+    if (tasks.length > 0) await processOwnerTasks(tasks, now, signal);
+    if (eventAlerts.length > 0 && !signal.aborted) await processEventAlerts(eventAlerts, now, signal);
+  }
+
+  async function processOwnerTasks(tasks: readonly OwnerReminderSchedule[], now: Date, signal: AbortSignal): Promise<void> {
+    const schedules = options.ownerReminders!;
 
     let todos: Awaited<ReturnType<typeof readVaultTasks>>;
     try {

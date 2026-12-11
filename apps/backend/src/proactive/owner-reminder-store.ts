@@ -172,8 +172,9 @@ export const calendarEventAlertLimit = 200;
 
 export interface CalendarEventAlertStore {
   /**
-   * Plans the alert for one occurrence and fire time, or returns the one already planned (`created: false`). An alert
-   * cancelled because its event changed or alerts were switched off is planned again when that time is wanted again.
+   * Plans the alert for one occurrence and fire time, or returns the one already planned (`created: false`). A planned
+   * alert still waiting for its time takes the event's latest title, start, reminder and place. An alert cancelled because
+   * its event changed or alerts were switched off is planned again when that time is wanted again.
    */
   planCalendarEventAlert(candidate: NewCalendarEventAlert, now: Date): Promise<{ schedule: OwnerReminderSchedule; created: boolean }>;
   /** Alerts still waiting for their time (state `scheduled`), soonest first. */
@@ -661,7 +662,13 @@ export function createMemoryOwnerReminderStore(options: {
         const reopen = previous.state === 'cancelled' &&
           (previous.reason === 'event_changed' || previous.reason === 'alerts_off') &&
           previous.fireAt.getTime() > now.getTime();
-        if (!reopen) return { schedule: copy(previous), created: false };
+        if (!reopen) {
+          if (previous.kind === 'calendar_event' && previous.state === 'scheduled') {
+            previous.taskTitle = candidate.title;
+            eventDetails.set(previous.id, eventAlertDetails(candidate));
+          }
+          return { schedule: copy(previous), created: false };
+        }
         Object.assign(previous, {
           taskTitle: candidate.title, state: 'scheduled', reason: null, verifyAttempts: 0, sendAttempts: 0,
           nextAttemptAt: null, lastDelivery: null, lastProvider: null, lastProviderOutcome: null,

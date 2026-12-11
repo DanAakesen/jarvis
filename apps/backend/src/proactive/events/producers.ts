@@ -448,8 +448,6 @@ export function reminderFailureEvent(failure: {
   attempts: number;
   recipients: number;
   accepted: number;
-  /** An alert before a calendar event (#2413) rather than a task reminder. */
-  calendarEvent?: true;
 }, now: Date): ProactiveEventInput {
   const occurrence = failure.occurrenceAt.toISOString();
   return {
@@ -458,10 +456,10 @@ export function reminderFailureEvent(failure: {
     material: { occurrenceAt: occurrence },
     dedupeKey: `reminder:delivery_failed:${failure.scheduleId}:${occurrence}`,
     summary: summaryLine(
-      `${failure.calendarEvent ? 'Event alert' : 'Reminder'} "${oneLine(failure.title, 80)}" due ${localStamp(failure.occurrenceAt)} could not be delivered to a device (${failure.reason ?? 'delivery failed'}) after ${failure.attempts} attempt${failure.attempts === 1 ? '' : 's'}`,
+      `Reminder "${oneLine(failure.title, 80)}" due ${localStamp(failure.occurrenceAt)} could not be delivered to a device (${failure.reason ?? 'delivery failed'}) after ${failure.attempts} attempt${failure.attempts === 1 ? '' : 's'}`,
     ),
     detail: {
-      evidenceSources: [failure.calendarEvent ? 'calendar' : 'todos'],
+      evidenceSources: ['todos'],
       reminderId: failure.scheduleId, occurrenceAt: occurrence, reason: failure.reason,
       providerOutcome: failure.providerOutcome, attempts: failure.attempts,
       recipients: failure.recipients, accepted: failure.accepted,
