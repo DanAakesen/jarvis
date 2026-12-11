@@ -98,7 +98,10 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(read.count, JarvisSavedTheme.maximumCount)
         XCTAssertNil(JarvisThemeLibrary.saving(JarvisSavedTheme(id: "extra", name: "Extra", values: [:]), in: read))
         XCTAssertEqual(JarvisThemeLibrary.saving(JarvisSavedTheme(id: "Theme-2", name: "Renamed", values: [:]), in: read)?.count, 24)
-        XCTAssertEqual(JarvisThemeLibrary.newID(existing: Array(read.prefix(2))), "theme-3")
+        let fresh = JarvisThemeLibrary.newID(existing: read)
+        XCTAssertTrue(fresh.hasPrefix("theme-") && fresh.count == 14 && JarvisSavedTheme.isValidID(fresh))
+        XCTAssertEqual(JarvisSavedTheme.cleanName("	Night
+shift " + String(repeating: "é", count: 50)).unicodeScalars.count, 40)
         XCTAssertEqual(JarvisSavedTheme(id: "a", name: String(repeating: "n", count: 60), values: ["surface-card": .string("#FFFFFF")]).values, [:])
 
         let valid = JarvisThemeLibrary.encode(Array(read.prefix(3)))
@@ -107,5 +110,40 @@ final class JarvisAppearanceStateTests: XCTestCase {
                         .array([theme("a", accent: "#111111", extra: ["surface-card": .string("#FFFFFF")])])] {
             XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(.init(area: "appearance", key: "themes", value: invalid)))
         }
+    }
+
+    func testThemeEditsApplyToTheLatestServerListAndKeepADesktopTheme() throws {
+        var state = JarvisAppearanceState()
+        state.receive(["themes": .array([theme("theme-a", accent: "#334455")])])
+        state.editThemes([.upsert(JarvisSavedTheme(id: "theme-b", name: "Phone", values: ["accent": .string("#445566")])),
+                          .remove("theme-a")])
+        // The desktop saved theme-x before the phone's save went out.
+        state.receive(["themes": .array([theme("theme-a", accent: "#334455"), theme("theme-x", accent: "#556677")])])
+        let ids = JarvisThemeLibrary.themes(state.submission["themes"]).map(\.id)
+        XCTAssertEqual(ids, ["theme-x", "theme-b"])
+        let restored = try JSONDecoder().decode(JarvisAppearanceState.self, from: JSONEncoder().encode(state))
+        XCTAssertEqual(restored.themeOperations, state.themeOperations)
+        state.receive(["themes": .array([theme("theme-x", accent: "#556677"), theme("theme-b", accent: "#445566")])],
+                      themeOperations: 2)
+        XCTAssertFalse(state.hasUnsavedEdits)
+    }
+
+    func testRefusedSaveIsDroppedAndLaterChangesStillSave() throws {
+        var state = JarvisAppearanceState()
+        state.receive(["theme-id": .string("orange")])
+        state.edit(["theme-id": .string("theme-gone"), "accent": .string("#334455")])
+        state.editThemes([.remove("theme-gone")])
+        let refused = state.submission
+        state.edit(["frost": .integer(20)])
+        state.discard(refused, themeOperations: 1)
+        XCTAssertEqual(state.pending, ["frost": .integer(20)])
+        XCTAssertTrue(state.themeOperations.isEmpty)
+        XCTAssertEqual(state.rendered["theme-id"], .string("orange"))
+        let next = state.submission
+        state.receive(["theme-id": .string("orange"), "frost": .integer(20)], acknowledging: next)
+        XCTAssertFalse(state.hasUnsavedEdits)
+        XCTAssertTrue(JarvisSettingsClientError.httpStatus(422).isRefusal)
+        XCTAssertFalse(JarvisSettingsClientError.httpStatus(503).isRefusal)
+        XCTAssertFalse(JarvisSettingsClientError.offline.isRefusal)
     }
 }

@@ -2,6 +2,14 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+/// The server refused an appearance save. It was dropped and the server's values are shown again.
+struct JarvisAppearanceRefusal: Error, Equatable {
+    /// The refused save selected a theme (`theme-id`), most often one deleted on another device.
+    let selectedTheme: Bool
+    /// The refused save changed the saved themes.
+    let savedThemes: Bool
+}
+
 @MainActor @Observable final class JarvisNativeAppearance {
     static let shared = JarvisNativeAppearance()
     private static let migrationKey = "jarvis.appearance.migratedDevicePreferences.v1"
@@ -77,14 +85,19 @@ import UIKit
         return JarvisSettingsResponse(settings: .object(areas), options: .object(options), credentials: base?.credentials ?? [])
     }
 
-    func edit(_ fields: [String: JarvisSettingsValue], base: JarvisSettingsResponse?) throws {
-        try JarvisSettingsLogic.validateSettingsPatch(
-            .init(areas: ["appearance": fields]), appearanceRegistry: state.configuration?.options["registry"]
-        )
+    func edit(_ fields: [String: JarvisSettingsValue], themes operations: [JarvisThemeOperation] = [],
+              base: JarvisSettingsResponse?) throws {
+        guard !fields.isEmpty || !operations.isEmpty else { return }
+        if !fields.isEmpty {
+            try JarvisSettingsLogic.validateSettingsPatch(
+                .init(areas: ["appearance": fields]), appearanceRegistry: state.configuration?.options["registry"]
+            )
+        }
         if state.server == nil, case .object(let values)? = base?.settings["appearance"] {
             state.receive(values)
         }
         state.edit(fields)
+        state.editThemes(operations)
         persist()
         apply()
     }
@@ -121,13 +134,30 @@ import UIKit
             } else {
                 applyIconIfNeeded()
             }
-            while !state.pending.isEmpty {
-                let submitted = state.pending
-                let saved = try await client.saveSettings(
-                    .init(areas: ["appearance": submitted]), appearanceRegistry: state.configuration?.options["registry"]
-                )
-                try Task.checkCancellation()
-                try accept(saved, acknowledging: submitted)
+            while state.hasUnsavedEdits {
+                let operations = state.themeOperations.count
+                if operations > 0 {
+                    // `themes` replaces the whole list: apply the edits to the latest list, so a theme saved on the
+                    // desktop meanwhile is kept.
+                    try await refresh(client)
+                    try Task.checkCancellation()
+                }
+                let submitted = state.submission
+                do {
+                    let saved = try await client.saveSettings(
+                        .init(areas: ["appearance": submitted]), appearanceRegistry: state.configuration?.options["registry"]
+                    )
+                    try Task.checkCancellation()
+                    try accept(saved, acknowledging: submitted, themeOperations: operations)
+                } catch let failure as JarvisSettingsClientError where failure.isRefusal {
+                    // Sending it again cannot succeed: drop it, show the server's values again and say why.
+                    state.discard(submitted, themeOperations: operations)
+                    try? await refresh(client)
+                    persist()
+                    apply()
+                    throw JarvisAppearanceRefusal(selectedTheme: submitted["theme-id"] != nil,
+                                                  savedThemes: submitted["themes"] != nil)
+                }
                 persist()
                 apply()
                 await JarvisAppCache.invalidate(.settings)
@@ -148,12 +178,20 @@ import UIKit
     }
 
     private func accept(_ response: JarvisSettingsResponse,
-                        acknowledging submitted: [String: JarvisSettingsValue] = [:]) throws {
+                        acknowledging submitted: [String: JarvisSettingsValue] = [:], themeOperations: Int = 0) throws {
         guard case .object(let fields)? = response.settings["appearance"] else {
             throw JarvisSettingsClientError.invalidResponse
         }
-        state.receive(fields, acknowledging: submitted)
+        state.receive(fields, acknowledging: submitted, themeOperations: themeOperations)
         validator = nil
+    }
+
+    /// Reads the server's appearance now, without the cached validator.
+    private func refresh(_ client: JarvisSettingsClient) async throws {
+        if case .modified(let appearance, let tag) = try await client.fetchAppearance(validator: nil) {
+            state.receive(appearance)
+            validator = tag
+        }
     }
 
     private func persist() {

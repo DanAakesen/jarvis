@@ -19,8 +19,23 @@ public struct JarvisSavedTheme: Equatable, Sendable, Identifiable {
 
     public init(id: String, name: String, values: [String: JarvisSettingsValue]) {
         self.id = id
-        self.name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maximumNameLength))
+        self.name = Self.cleanName(name)
         self.values = values.filter { Self.valueKeys.contains($0.key) }
+    }
+
+    /// A name as the server counts it: control characters (tabs, new lines) removed, trimmed, and at most 40 Unicode
+    /// scalars.
+    public static func cleanName(_ name: String) -> String {
+        let visible = name.unicodeScalars.filter { $0.properties.generalCategory != .control }
+        let trimmed = String(String.UnicodeScalarView(visible)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let limited = String(String.UnicodeScalarView(trimmed.unicodeScalars.prefix(maximumNameLength)))
+        return limited.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func isValidName(_ name: String) -> Bool {
+        !name.unicodeScalars.contains { $0.properties.generalCategory == .control }
+            && name.unicodeScalars.count <= maximumNameLength
+            && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Reads one stored entry; anything that does not match the contract is skipped.
@@ -95,16 +110,19 @@ public enum JarvisThemeLibrary {
     }
 
     /// Everything a selection writes in one save: `theme-id`, both colours explicitly and every other look value the
-    /// theme carries. Nil when the id is neither built in nor in the list.
+    /// theme carries. Colours or an icon the theme lacks are the built-in theme's own, or Orange's for a saved
+    /// theme, so the flat keys never keep the previous theme's colour. Nil when the id is neither built in nor in the
+    /// list.
     public static func selectionFields(_ id: String, themes: [JarvisSavedTheme]) -> [String: JarvisSettingsValue]? {
         let saved = entry(id, in: themes)
         let builtIn = Self.builtIn(id)
         guard saved != nil || builtIn != nil else { return nil }
         var fields: [String: JarvisSettingsValue] = [:]
-        if let builtIn, let pair = builtIn.storedPair {
+        let base = builtIn ?? JarvisThemeID.orange
+        if let pair = base.storedPair {
             fields["accent"] = .string(pair.primary)
             fields["accent-secondary"] = .string(pair.secondary)
-            if let icon = iconSetting(builtIn) { fields["app-icon"] = .string(icon) }
+            if let icon = iconSetting(base) { fields["app-icon"] = .string(icon) }
         }
         for (key, value) in saved?.values ?? [:] where value != .null || key == "card-glow-color" {
             if key == "app-icon" {
@@ -161,11 +179,50 @@ public enum JarvisThemeLibrary {
         themes.filter { $0.id.lowercased() != id.lowercased() }
     }
 
-    /// A short id that is not taken: `theme-1`, `theme-2` and so on.
+    /// A new id that another device cannot also pick: `theme-` and 8 random lowercase hex digits.
     public static func newID(existing themes: [JarvisSavedTheme]) -> String {
         let taken = Set(themes.map { $0.id.lowercased() })
-        var number = themes.count + 1
-        while taken.contains("theme-\(number)") { number += 1 }
-        return "theme-\(number)"
+        while true {
+            let id = "theme-" + String(format: "%08x", UInt32.random(in: .min ... .max))
+            if !taken.contains(id) { return id }
+        }
+    }
+
+    /// The owner's edits applied to a list, in order. A new theme past the limit is skipped.
+    public static func applying(_ operations: [JarvisThemeOperation], to themes: [JarvisSavedTheme]) -> [JarvisSavedTheme] {
+        operations.reduce(themes) { list, operation in
+            switch operation {
+            case .upsert(let theme): saving(theme, in: list) ?? list
+            case .remove(let id): removing(id, from: list)
+            }
+        }
+    }
+}
+
+/// One edit of the saved themes. The phone keeps edits, not a whole list, and applies them to the server's latest
+/// list right before it saves, so a theme saved on the desktop in the meantime is kept.
+public enum JarvisThemeOperation: Equatable, Sendable, Codable {
+    case upsert(JarvisSavedTheme)
+    case remove(String)
+
+    private enum CodingKeys: String, CodingKey { case upsert, remove }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        if let id = try values.decodeIfPresent(String.self, forKey: .remove) {
+            self = .remove(id)
+        } else if let theme = JarvisSavedTheme(try values.decode(JarvisSettingsValue.self, forKey: .upsert)) {
+            self = .upsert(theme)
+        } else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid theme"))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .upsert(let theme): try values.encode(theme.settingsValue, forKey: .upsert)
+        case .remove(let id): try values.encode(id, forKey: .remove)
+        }
     }
 }

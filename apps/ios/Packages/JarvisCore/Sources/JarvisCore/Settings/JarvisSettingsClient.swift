@@ -356,6 +356,18 @@ public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case httpStatus(Int)
 }
 
+public extension JarvisSettingsClientError {
+    /// The server, or the client's own check, refused the change itself: sending it again cannot succeed. Network
+    /// failures, time-outs, an unavailable service and 5xx answers are not refusals and are retried.
+    var isRefusal: Bool {
+        switch self {
+        case .invalidRequest, .notFound, .conflict: true
+        case .httpStatus(let status): (400..<500).contains(status)
+        default: false
+        }
+    }
+}
+
 public struct JarvisSettingsClient: Sendable {
     private let client: JarvisClient
 
@@ -923,7 +935,7 @@ public enum JarvisSettingsLogic {
             guard case .object(let fields) = entry, Set(fields.keys) == ["id", "name", "values"],
                   let theme = JarvisSavedTheme(entry), case .object(let values)? = fields["values"],
                   values.keys.allSatisfy(JarvisSavedTheme.valueKeys.contains),
-                  let name = fields["name"]?.stringValue, name.count <= JarvisSavedTheme.maximumNameLength,
+                  let name = fields["name"]?.stringValue, JarvisSavedTheme.isValidName(name),
                   seen.insert(theme.id.lowercased()).inserted else { return false }
         }
         return true

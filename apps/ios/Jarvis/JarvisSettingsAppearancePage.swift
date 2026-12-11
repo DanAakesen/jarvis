@@ -17,7 +17,7 @@ struct JarvisSettingsAppearancePage: View {
     let language: JarvisAppLanguage
     let onFailure: (Error) -> Void
 
-    private enum Notice: Equatable { case none, syncing, synced, phoneOnly, failed(String) }
+    private enum Notice: Equatable { case none, syncing, synced, phoneOnly, failed(String), refused(String) }
 
     /// The theme being created or edited in the box under the swatches. Nothing is written until Save.
     private struct ThemeDraft: Equatable {
@@ -32,6 +32,8 @@ struct JarvisSettingsAppearancePage: View {
     }
 
     @State private var draft: [String: JarvisSettingsValue] = [:]
+    /// Theme edits not yet handed to `JarvisNativeAppearance`. Themes are saved as edits, never as a whole list.
+    @State private var draftThemes: [JarvisThemeOperation] = []
     @State private var editor: ThemeDraft?
     @State private var notice: Notice = .none
     @State private var savedAt: Date?
@@ -81,7 +83,9 @@ struct JarvisSettingsAppearancePage: View {
         values.map { (value: $0, title: optionTitle($0)) }
     }
 
-    private var savedThemes: [JarvisSavedTheme] { JarvisThemeLibrary.themes(value("themes")) }
+    private var savedThemes: [JarvisSavedTheme] {
+        JarvisThemeLibrary.applying(draftThemes, to: JarvisThemeLibrary.themes(value("themes")))
+    }
 
     private var primaryHex: String {
         value("accent")?.stringValue.flatMap(JarvisRGBA.init(hex:))?.hex ?? JarvisThemeSelection.standard.primaryHex
@@ -118,11 +122,11 @@ struct JarvisSettingsAppearancePage: View {
 
     var body: some View {
         JarvisSettingsPage(title: JarvisSettingsCopy.appearance, model: nil, onLeave: { flushEdits() }) {
-            noticeLine
             themePanel
             modePanel
             dialsPanel
             switchesPanel
+            noticeLine
             resetPanel
         }
         .jarvisMotion(.fast, value: editor)
@@ -142,6 +146,8 @@ struct JarvisSettingsAppearancePage: View {
             case .failed(let message):
                 JarvisStatusMark(kind: .critical, title: message)
                 retryButton
+            case .refused(let message):
+                JarvisStatusMark(kind: .caution, title: message)
             }
             Spacer(minLength: 0)
         }
@@ -191,9 +197,9 @@ struct JarvisSettingsAppearancePage: View {
 
     private func themeEditor(_ current: ThemeDraft) -> some View {
         let nameBinding = Binding(get: { editor?.name ?? "" }, set: { new in
-            editor?.name = String(new.prefix(JarvisSavedTheme.maximumNameLength))
+            editor?.name = String(String.UnicodeScalarView(new.unicodeScalars.prefix(JarvisSavedTheme.maximumNameLength)))
         })
-        let trimmed = current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = JarvisSavedTheme.cleanName(current.name)
         let isFull = current.id == nil && current.builtIn == nil && savedThemes.count >= JarvisSavedTheme.maximumCount
         return JarvisSettingsInPlaceBox {
             JarvisField(label: JarvisSettingsCopy.themeName, text: nameBinding, placeholder: JarvisSettingsCopy.themeNamePlaceholder,
@@ -432,36 +438,35 @@ struct JarvisSettingsAppearancePage: View {
         let id = current.id ?? JarvisThemeLibrary.newID(existing: themes)
         let saved = JarvisSavedTheme(id: id, name: current.name, values: values)
         guard let list = JarvisThemeLibrary.saving(saved, in: themes),
-              var fields = JarvisThemeLibrary.selectionFields(id, themes: list) else {
+              let fields = JarvisThemeLibrary.selectionFields(id, themes: list) else {
             notice = .failed(JarvisSettingsCopy.themesFull)
             return
         }
-        fields["themes"] = JarvisThemeLibrary.encode(list)
         editor = nil
-        change(fields)
+        change(fields, themes: [.upsert(saved)])
     }
 
     private func deleteTheme() {
         guard canEdit, let id = editor?.id else { return }
         let list = JarvisThemeLibrary.removing(id, from: savedThemes)
-        var fields: [String: JarvisSettingsValue] = ["themes": JarvisThemeLibrary.encode(list)]
+        var fields: [String: JarvisSettingsValue] = [:]
         if selectedThemeID?.lowercased() == id.lowercased(),
            let fallback = JarvisThemeLibrary.selectionFields(JarvisThemeID.orange.rawValue, themes: list) {
-            fields.merge(fallback) { _, new in new }
+            fields = fallback
         }
         editor = nil
-        change(fields)
+        change(fields, themes: [.remove(id)])
     }
 
     private func resetBuiltIn() {
         guard canEdit, let builtIn = editor?.builtIn else { return }
         let list = JarvisThemeLibrary.removing(builtIn.rawValue, from: savedThemes)
-        var fields: [String: JarvisSettingsValue] = ["themes": JarvisThemeLibrary.encode(list)]
+        var fields: [String: JarvisSettingsValue] = [:]
         if selectedThemeID == builtIn.rawValue, let original = JarvisThemeLibrary.selectionFields(builtIn.rawValue, themes: list) {
-            fields.merge(original) { _, new in new }
+            fields = original
         }
         editor = nil
-        change(fields)
+        change(fields, themes: [.remove(builtIn.rawValue)])
     }
 
     // MARK: Changing
@@ -471,11 +476,13 @@ struct JarvisSettingsAppearancePage: View {
         return (left ?? .null) == (right ?? .null)
     }
 
-    private func change(_ fields: [String: JarvisSettingsValue], delayed: Bool = false) {
+    private func change(_ fields: [String: JarvisSettingsValue], themes operations: [JarvisThemeOperation] = [],
+                        delayed: Bool = false) {
         guard canEdit else { return }
         let changed = fields.filter { !Self.same(draft[$0.key] ?? source?.value(area: "appearance", key: $0.key), $0.value) }
-        guard !changed.isEmpty else { return }
+        guard !changed.isEmpty || !operations.isEmpty else { return }
         draft.merge(changed) { _, new in new }
+        draftThemes.append(contentsOf: operations)
         editTask?.cancel()
         editTask = Task {
             if delayed {
@@ -489,13 +496,16 @@ struct JarvisSettingsAppearancePage: View {
     private func flushEdits() {
         editTask?.cancel()
         let fields = draft
-        guard !fields.isEmpty else { return }
+        let operations = draftThemes
+        guard !fields.isEmpty || !operations.isEmpty else { return }
         do {
-            try JarvisNativeAppearance.shared.edit(fields, base: model.response)
+            try JarvisNativeAppearance.shared.edit(fields, themes: operations, base: model.response)
             draft = draft.filter { fields[$0.key] != $0.value }
-            scheduleSync(delay: !fields.isEmpty)
+            draftThemes.removeFirst(min(operations.count, draftThemes.count))
+            scheduleSync(delay: true)
         } catch {
             draft = draft.filter { fields[$0.key] != $0.value }
+            draftThemes.removeFirst(min(operations.count, draftThemes.count))
             notice = .failed(JarvisSettingsCopy.saveFailedRestored)
             onFailure(error)
         }
@@ -524,6 +534,10 @@ struct JarvisSettingsAppearancePage: View {
             notice = .synced
         } catch let failure as JarvisSettingsClientError where [.offline, .timedOut, .unavailable].contains(failure) {
             notice = .phoneOnly
+        } catch let refusal as JarvisAppearanceRefusal {
+            // The refused change was dropped and the saved values are shown again; later changes save as usual.
+            notice = .refused(refusal.selectedTheme ? JarvisSettingsCopy.themeGone
+                : refusal.savedThemes ? JarvisSettingsCopy.themeNotSaved : JarvisSettingsCopy.changeRefused)
         } catch {
             notice = .failed(JarvisSettingsCopy.notSyncedKept)
             onFailure(error)
