@@ -5,7 +5,7 @@ import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
 import {
-  appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
+  appearanceBuiltInThemeAccents, appearanceBuiltInThemeIds, appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
   calendarSettingsSchema, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, isValidAppearanceThemeId, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
@@ -1116,7 +1116,12 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     return {
       appearance,
       effective: { ...nullDefaults, ...appearanceDefaults, ...appearance },
-      options: { orbPresets: appearanceOrbPresets, fields: appearanceFieldSchemas, registry: appearanceFieldRegistry },
+      options: {
+        orbPresets: appearanceOrbPresets,
+        builtInThemeAccents: appearanceBuiltInThemeAccents,
+        fields: appearanceFieldSchemas,
+        registry: appearanceFieldRegistry,
+      },
     };
   });
 

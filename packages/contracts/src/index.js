@@ -17,12 +17,18 @@ export {
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
 export const appearanceBuiltInThemeIds = Object.freeze(['orange', 'red', 'teal', 'blue']);
-// Orb presets change the primary accent and app icon. The secondary accent is an independent preference.
+export const appearanceBuiltInThemeAccents = Object.freeze({
+  orange: Object.freeze({ accent: '#FFB45C', 'accent-secondary': '#5F9FF9' }),
+  red: Object.freeze({ accent: '#F66E5D', 'accent-secondary': '#5F9FF9' }),
+  teal: Object.freeze({ accent: '#14CBA5', 'accent-secondary': '#F0B24F' }),
+  blue: Object.freeze({ accent: '#629DFD', 'accent-secondary': '#FFB45C' }),
+});
+// Built-in theme presets pair the orb/app icon with primary and secondary accent colours.
 export const appearanceOrbPresets = Object.freeze([
-  { id: 'orange', label: 'Orange', primary: '#FFB45C' },
-  { id: 'red', label: 'Red', primary: '#FF0000' },
-  { id: 'teal', label: 'Teal', primary: '#14CBA5' },
-  { id: 'blue', label: 'Blue', primary: '#4C8DF6' },
+  Object.freeze({ id: 'orange', label: 'Orange', primary: appearanceBuiltInThemeAccents.orange.accent, secondary: appearanceBuiltInThemeAccents.orange['accent-secondary'] }),
+  Object.freeze({ id: 'red', label: 'Red', primary: appearanceBuiltInThemeAccents.red.accent, secondary: appearanceBuiltInThemeAccents.red['accent-secondary'] }),
+  Object.freeze({ id: 'teal', label: 'Teal', primary: appearanceBuiltInThemeAccents.teal.accent, secondary: appearanceBuiltInThemeAccents.teal['accent-secondary'] }),
+  Object.freeze({ id: 'blue', label: 'Blue', primary: appearanceBuiltInThemeAccents.blue.accent, secondary: appearanceBuiltInThemeAccents.blue['accent-secondary'] }),
 ]);
 export const appearanceThemesMaxCount = 24;
 export const appearanceThemesMaxBytes = 32 * 1024;
@@ -72,8 +78,8 @@ const appearanceThemeValueKeySet = new Set(appearanceThemeValueKeys);
 const baseAppearanceFields = {
   theme: choice('basic', 'Theme', 'Tema', 'system', ['light', 'dark', 'system']),
   'app-icon': choice('basic', 'Orb and icon', 'Kugle og ikon', 'orange', [...appearanceBuiltInThemeIds, 'violet']),
-  accent: color('basic', 'Primary colour', 'Primær farve', '#FFB45C'),
-  'accent-secondary': color('basic', 'Secondary colour', 'Sekundær farve', '#5F9FF9'),
+  accent: color('basic', 'Primary colour', 'Primær farve', appearanceBuiltInThemeAccents.orange.accent),
+  'accent-secondary': color('basic', 'Secondary colour', 'Sekundær farve', appearanceBuiltInThemeAccents.orange['accent-secondary']),
   gradient: scalar('basic', 'Gradient', 'Farveovergang', 85, 0, 100, true),
   frost: scalar('basic', 'Frost', 'Frost', 60, 0, 100, true),
   glass: scalar('basic', 'Glass', 'Glas', 48, 0, 100, true),

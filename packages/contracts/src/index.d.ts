@@ -17,7 +17,17 @@ export type AppearanceBuiltInThemeId = typeof appearanceBuiltInThemeIds[number];
 export declare const appearanceSurfaceKeys: readonly ['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda'];
 export type AppearanceAppIcon = AppearanceBuiltInThemeId | 'violet';
 export type AppearanceDensity = 'compact' | 'cosy' | 'standard' | 'spacious' | 'comfortable';
-export declare const appearanceOrbPresets: readonly { readonly id: AppearanceBuiltInThemeId; readonly label: string; readonly primary: string }[];
+export type AppearanceBuiltInThemeAccentPair = Readonly<{
+  accent: string;
+  'accent-secondary': string;
+}>;
+export declare const appearanceBuiltInThemeAccents: Readonly<Record<AppearanceBuiltInThemeId, AppearanceBuiltInThemeAccentPair>>;
+export declare const appearanceOrbPresets: readonly {
+  readonly id: AppearanceBuiltInThemeId;
+  readonly label: string;
+  readonly primary: string;
+  readonly secondary: string;
+}[];
 export declare const appearanceThemesMaxCount: 24;
 export declare const appearanceThemesMaxBytes: 32768;
 export type AppearanceSurfaceKey = typeof appearanceSurfaceKeys[number];
@@ -103,6 +113,7 @@ export interface AppearanceSnapshot {
   effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id', string | null>;
   options: {
     orbPresets: typeof appearanceOrbPresets;
+    builtInThemeAccents?: typeof appearanceBuiltInThemeAccents;
     fields: typeof appearanceFieldSchemas;
     registry?: typeof appearanceFieldRegistry;
   };

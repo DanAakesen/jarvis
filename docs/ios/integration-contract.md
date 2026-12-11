@@ -276,7 +276,8 @@ Use the authenticated owner's API base and existing Settings credentials. `GET /
 | --- | --- |
 | `appearance` | Saved settings. A missing optional colour means the owner has no override. |
 | `effective` | Values to render, including display mode (`theme`, default `system`), primary (`#FFB45C`) and secondary (`#5F9FF9`) colours, finish percentages (`gradient` 85, `frost` 60, `glass` 48), corner radius (`radius` 24, range 0–48), four-step `density` (`compact`, `cosy` default, `standard`, `spacious`; legacy `comfortable` accepted as stored), Card glow, `app-icon` (`orange`, `red`, `teal`, `blue`; legacy `violet` accepted as stored), opening screen, background motion, saved `themes` (default `[]`) and selected `theme-id` (default `null`). A null surface tint uses the native material. Individual cards inherit the shared card tint unless overridden. |
-| `options.orbPresets` | Each built-in preset’s ID (`orange`, `red`, `teal`, `blue`), display label and primary hex colour. Use the ID to select the platform artwork. |
+| `options.orbPresets` | Each built-in preset’s ID (`orange`, `red`, `teal`, `blue`), display label, `primary` accent hex and `secondary` accent hex. Use the ID to select the platform artwork. |
+| `options.builtInThemeAccents` | Map keyed by built-in ID (`orange`, `red`, `teal`, `blue`) to `{accent, 'accent-secondary'}` (`orange`: `#FFB45C`/`#5F9FF9`, `red`: `#F66E5D`/`#5F9FF9`, `teal`: `#14CBA5`/`#F0B24F`, `blue`: `#629DFD`/`#FFB45C`). Selecting a built-in theme writes both flat keys explicitly (never `null`). |
 | `options.fields` | Supported keys, allowed values and numeric bounds for editors. |
 | `options.registry` | Field definitions with Basic or Advanced grouping, editor labels, defaults and schemas. The same registry supplies backend validation and `set_theme` input constraints. |
 

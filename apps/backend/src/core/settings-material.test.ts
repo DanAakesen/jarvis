@@ -73,10 +73,19 @@ it('shares appearance through the owner API, preserves concurrent edits, and rev
       effective: { 'app-icon': 'orange', accent: '#FFB45C', 'accent-secondary': '#5F9FF9', 'surface-sleep': null,
         gradient: 85, frost: 60, glass: 48, radius: 24, density: 'cosy', 'background-motion': true, 'opening-screen': true,
         themes: [], 'theme-id': null },
-      options: { orbPresets: expect.arrayContaining([
-        { id: 'teal', label: 'Teal', primary: '#14CBA5' },
-        { id: 'blue', label: 'Blue', primary: '#4C8DF6' },
-      ]),
+      options: {
+        orbPresets: [
+          { id: 'orange', label: 'Orange', primary: '#FFB45C', secondary: '#5F9FF9' },
+          { id: 'red', label: 'Red', primary: '#F66E5D', secondary: '#5F9FF9' },
+          { id: 'teal', label: 'Teal', primary: '#14CBA5', secondary: '#F0B24F' },
+          { id: 'blue', label: 'Blue', primary: '#629DFD', secondary: '#FFB45C' },
+        ],
+        builtInThemeAccents: {
+          orange: { accent: '#FFB45C', 'accent-secondary': '#5F9FF9' },
+          red: { accent: '#F66E5D', 'accent-secondary': '#5F9FF9' },
+          teal: { accent: '#14CBA5', 'accent-secondary': '#F0B24F' },
+          blue: { accent: '#629DFD', 'accent-secondary': '#FFB45C' },
+        },
         fields: {
           glass: { minimum: 0, maximum: 100 },
           'app-icon': { enum: ['orange', 'red', 'teal', 'blue', 'violet'] },
@@ -114,7 +123,7 @@ it('shares appearance through the owner API, preserves concurrent edits, and rev
 describe('saved themes, theme-id, blue/violet compatibility, and four-step density', () => {
   const validThemes = [
     { id: 'sunset_1', name: '  Warm Sunset  ', values: { accent: '#FFB45C', 'accent-secondary': '#5F9FF9', 'card-glow': 'custom', 'card-glow-color': null, gradient: 85, frost: 60, glass: 48, glow: 0.7, radius: 24, background: 'living-aurora', 'app-icon': 'blue' } },
-    { id: 'blue', name: 'My Blue', values: { accent: '#4C8DF6', 'app-icon': 'violet' } },
+    { id: 'blue', name: 'My Blue', values: { accent: '#629DFD', 'app-icon': 'violet' } },
   ];
 
   it('validates appearance.themes entries, forbidden keys, limits, duplicates, and byte size', () => {
