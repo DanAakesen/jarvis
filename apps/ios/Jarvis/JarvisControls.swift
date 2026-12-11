@@ -110,8 +110,8 @@ struct JarvisDockSurface: ViewModifier {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .circular)
         content.background {
-            shape.fill(.ultraThinMaterial)
-                .overlay { shape.fill(palette.surfaceRaised.opacity(1 - design.glass * 0.58)) }
+            JarvisFrostFill(shape: shape)
+                .overlay { shape.fill(design.floating(palette.surfaceRaised, opacity: 0.72)) }
                 .overlay {
                     shape.strokeBorder(isFocused ? palette.focus : palette.lineStrong,
                                        lineWidth: JarvisControlMetrics.hairline)
@@ -542,7 +542,7 @@ struct JarvisComposerTrailingButton: View {
                         .keyframeAnimator(initialValue: Burst(), trigger: sends) { ring, burst in
                             ring.scaleEffect(burst.scale).opacity(burst.opacity)
                         } keyframes: { _ in
-                            let duration = 0.6 * max(0.05, theme.motion.scale)
+                            let duration = 0.6 * max(0.05, JarvisDesignTokens.Motion.durationFactor(scale: theme.motion.scale))
                             KeyframeTrack(\.scale) {
                                 MoveKeyframe(1)
                                 CubicKeyframe(1.7, duration: duration)
@@ -701,10 +701,11 @@ struct JarvisCheckMark: View {
     var tint: Color?
     var size: CGFloat = 16
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(4), style: .continuous)
         ZStack {
             if isChecked {
                 shape.fill(tint ?? palette.accent)

@@ -1,11 +1,5 @@
 import Foundation
 
-public enum JarvisSurfaceSettings {
-    public static let roles = ["page", "card", "control", "selected", "field"]
-    public static let cards = ["next", "activity", "schedule", "training", "steps", "sleep", "nutrition", "calendar", "agenda"]
-    public static let keys = (roles + cards).map { "surface-" + $0 }
-}
-
 public indirect enum JarvisSettingsValue: Codable, Equatable, Sendable {
     case object([String: JarvisSettingsValue])
     case array([JarvisSettingsValue])
@@ -360,6 +354,18 @@ public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case invalidRequest
     case invalidResponse
     case httpStatus(Int)
+}
+
+public extension JarvisSettingsClientError {
+    /// The server, or the client's own check, refused the change itself: sending it again cannot succeed. Network
+    /// failures, time-outs, an unavailable service and 5xx answers are not refusals and are retried.
+    var isRefusal: Bool {
+        switch self {
+        case .invalidRequest, .notFound, .conflict: true
+        case .httpStatus(let status): (400..<500).contains(status)
+        default: false
+        }
+    }
 }
 
 public struct JarvisSettingsClient: Sendable {
@@ -742,7 +748,7 @@ public enum JarvisSettingsLogic {
                 }
             } else {
                 for (key, newValue) in editedValues where oldValues[key] != newValue {
-                    if area == "appearance", (["accent", "accent-secondary", "card-glow-color"] + JarvisSurfaceSettings.keys).contains(key),
+                    if area == "appearance", ["accent", "accent-secondary", "card-glow-color"].contains(key),
                        oldValues[key] == nil, newValue == .null { continue }
                     if area == "appearance", oldValues[key] == nil,
                        let control = JarvisMaterialControl(rawValue: key), newValue.integerValue == control.defaultPercent { continue }
@@ -813,12 +819,16 @@ public enum JarvisSettingsLogic {
             for (key, value) in fields {
                 let valid: Bool
                 switch (area, key) {
+                case ("appearance", "themes"):
+                    valid = validSavedThemes(value)
+                case ("appearance", "theme-id"):
+                    valid = value == .null || value.stringValue.map(JarvisSavedTheme.isValidID) == true
                 case ("appearance", _) where appearanceRegistry != nil:
                     valid = validAppearanceValue(value, schema: appearanceRegistry?[key]?["schema"])
                 case ("appearance", _) where JarvisMaterialControl(rawValue: key) != nil:
                     valid = value.integerValue.map { (0...100).contains($0) } == true
                 case ("appearance", "app-icon"):
-                    valid = value.stringValue.map { ["orange", "red", "teal", "violet"].contains($0) } == true
+                    valid = value.stringValue.map { ["orange", "red", "teal", "blue", "violet"].contains($0) } == true
                 case ("appearance", "opening-screen"), ("appearance", "background-motion"):
                     valid = value.booleanValue != nil
                 case ("appearance", "card-glow"):
@@ -826,12 +836,17 @@ public enum JarvisSettingsLogic {
                 case ("appearance", "radius"):
                     valid = validSettingsFieldValue(value, numericBounds: 0...JarvisDesignTokens.Radius.maximumSetting)
                 case ("appearance", "density"):
-                    valid = validSettingsFieldValue(value, options: ["comfortable", "compact"], allowEmpty: false)
+                    valid = validSettingsFieldValue(value, options: ["compact", "cosy", "standard", "spacious", "comfortable"],
+                                                    allowEmpty: false)
+                case ("appearance", "glow"):
+                    valid = validSettingsFieldValue(value, numericBounds: 0...1)
+                case ("appearance", "background"):
+                    valid = validSettingsFieldValue(value, options: ["living-aurora", "daylight-studio"], allowEmpty: false)
                 case ("appearance", "motion"):
                     valid = validSettingsFieldValue(value, options: ["full", "calm", "reduced"], allowEmpty: false)
                 case ("appearance", "theme"):
                     valid = validSettingsFieldValue(value, options: ["light", "dark", "system"])
-                case ("appearance", _) where (["accent", "accent-secondary", "card-glow-color"] + JarvisSurfaceSettings.keys).contains(key):
+                case ("appearance", _) where ["accent", "accent-secondary", "card-glow-color"].contains(key):
                     valid = value == .null || value.stringValue.map {
                         $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
                     } == true
@@ -910,6 +925,20 @@ public enum JarvisSettingsLogic {
                 guard valid else { throw JarvisSettingsClientError.invalidRequest }
             }
         }
+    }
+
+    /// `appearance.themes`: at most 24 well-formed entries with unique ids (ignoring case) and look values only.
+    static func validSavedThemes(_ value: JarvisSettingsValue) -> Bool {
+        guard case .array(let entries) = value, entries.count <= JarvisSavedTheme.maximumCount else { return false }
+        var seen = Set<String>()
+        for entry in entries {
+            guard case .object(let fields) = entry, Set(fields.keys) == ["id", "name", "values"],
+                  let theme = JarvisSavedTheme(entry), case .object(let values)? = fields["values"],
+                  values.keys.allSatisfy(JarvisSavedTheme.valueKeys.contains),
+                  let name = fields["name"]?.stringValue, JarvisSavedTheme.isValidName(name),
+                  seen.insert(theme.id.lowercased()).inserted else { return false }
+        }
+        return true
     }
 
     private static func validAppearanceValue(_ value: JarvisSettingsValue, schema: JarvisSettingsValue?) -> Bool {

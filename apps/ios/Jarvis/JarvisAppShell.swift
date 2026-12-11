@@ -349,8 +349,8 @@ struct JarvisMoreSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                palette.page.opacity(0.8)
+                JarvisFrostFill(shape: Rectangle())
+                design.floating(palette.page, opacity: 0.8)
             }
             .ignoresSafeArea()
             .onTapGesture(perform: onClose)
@@ -613,9 +613,10 @@ struct JarvisFloatingBarChrome: View {
 
     var body: some View {
         let palette = design.palette
-        Capsule()
-            .fill(isOpaque ? AnyShapeStyle(palette.surfaceRaised) : AnyShapeStyle(.ultraThinMaterial))
-            .overlay { Capsule().fill(palette.surfaceRaised.opacity(isOpaque ? 0 : 0.84)) }
+        ZStack {
+            if isOpaque { Capsule().fill(palette.surfaceRaised) } else { JarvisFrostFill(shape: Capsule()) }
+        }
+            .overlay { Capsule().fill(isOpaque ? Color.clear : design.floating(palette.surfaceRaised, opacity: 0.84)) }
             .overlay { Capsule().strokeBorder(palette.lineStrong, lineWidth: 1) }
             .shadow(color: .black.opacity(colorScheme == .dark ? 0.75 : 0.18), radius: 14, y: 14)
     }
@@ -876,6 +877,7 @@ struct JarvisHeaderSearchButton: View {
     @Environment(\.jarvisShell) private var shell
 
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         if let shell {
@@ -885,7 +887,7 @@ struct JarvisHeaderSearchButton: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(palette.accentInk)
                     .frame(width: 28, height: 28)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: theme.radius.scaled(7), style: .continuous))
                     .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
                     .contentShape(Rectangle())
             }

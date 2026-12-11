@@ -270,7 +270,7 @@ struct JarvisActivitySheet: View {
                 ForEach(tasks) { task in
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(task.title).font(.body)
-                        if let detail = task.detail { Text(detail).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                        if let detail = task.detail { Text(detail).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                     }
                     .jarvisListRow(separator: task.id != tasks.last?.id)
                 }
@@ -299,7 +299,7 @@ struct JarvisActivitySheet: View {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(copy(.failedChecksTitle)).font(.headline)
                 Text(String(format: copy(.failedChecksSummary), tasks.count))
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }

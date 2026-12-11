@@ -9,28 +9,32 @@ extension JarvisSettingsResponse {
             values[control.rawValue] = (value(area: "appearance", key: control.rawValue)
                 ?? options["appearanceDefaults"]?[control.rawValue])?.integerValue
         }
+        func stored(_ key: String) -> JarvisSettingsValue? {
+            let raw = self.value(area: "appearance", key: key)
+            return raw == nil || raw == .null ? options["appearanceDefaults"]?[key] : raw
+        }
         return JarvisMaterialSettings(values,
-            glow: string(area: "appearance", key: "card-glow").flatMap(JarvisCardGlow.init(rawValue:)) ?? .primary,
-            customHex: string(area: "appearance", key: "card-glow-color") ?? JarvisPalette.defaultPrimaryHex)
+            glow: stored("card-glow")?.stringValue.flatMap(JarvisCardGlow.init(rawValue:)) ?? .primary,
+            customHex: stored("card-glow-color")?.stringValue ?? JarvisPalette.defaultPrimaryHex,
+            glowStrength: stored("glow")?.numberValue ?? 1,
+            background: stored("background")?.stringValue.flatMap(JarvisBackgroundStyle.init(rawValue:)) ?? .livingAurora)
     }
 
     @MainActor
     func applyNativePalette(profileChanged: Bool) {
         guard case .object? = settings["appearance"] else { return }
-        // A built-in theme keeps the design's canonical pair (the old cyan second accent is dropped); any other
-        // pair is the owner's Custom theme and stays as stored.
-        let theme = JarvisThemeSelection(storedPrimary: string(area: "appearance", key: "accent"),
-                                         storedSecondary: string(area: "appearance", key: "accent-secondary"))
-        let primary = theme.primaryHex
-        let secondary = theme.secondaryHex
-        JarvisSurfacePalette.shared.apply(self)
+        // The theme is applied by `theme-id`: a built-in id with its own pair uses the design's table, any other
+        // selected theme is drawn from the stored colours. Without a `theme-id` (older data) the colours decide.
+        let theme = JarvisThemeLibrary.selection(themeID: string(area: "appearance", key: "theme-id"),
+                                                 primary: string(area: "appearance", key: "accent"),
+                                                 secondary: string(area: "appearance", key: "accent-secondary"))
         let material = JarvisMaterialPreferences.shared
         let previousMaterial = material.current
         material.apply(materialSettings)
         let palette = JarvisPalette.shared
-        let previous = (palette.primaryHex, palette.secondaryHex)
-        palette.set(primaryHex: primary, secondaryHex: secondary)
-        guard profileChanged || previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
+        let previous = palette.designSelection
+        palette.set(primaryHex: theme.primaryHex, secondaryHex: theme.secondaryHex, theme: theme.id)
+        guard profileChanged || previous != palette.designSelection || previousMaterial != material.current else { return }
         WidgetCenter.shared.reloadAllTimelines()
         JarvisWatchBridge.shared.syncPalette()
     }

@@ -541,7 +541,7 @@ struct JarvisTargetsSettingsView: View {
                         .accessibilityHint(targets?.bounds[key] == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
                     if let bound = targets?.bounds[key] {
                             Text("\(bound.min)–\(bound.max) \(localizedUnit(bound.unit))")
-                                .font(.footnote)
+                                .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                     } else if loading {
                         JarvisLoadingView(title: copy(.loading))

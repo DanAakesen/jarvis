@@ -49,7 +49,7 @@ struct JarvisXWatchView: View {
     @ViewBuilder private var content: some View {
         if let watches {
             if watches.count >= 50 {
-                Text("Remove an entry to add another. The limit is 50.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text("Remove an entry to add another. The limit is 50.").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if watches.isEmpty {
                 JarvisInsightsCard {
@@ -94,11 +94,11 @@ struct JarvisXWatchView: View {
                     }
                     Label(watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused",
                         systemImage: watch.enabled ? (watch.delivery == .push ? "bell" : "tray") : "pause.circle")
-                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                        .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
+                JarvisIcon(.chevronRight).font(JarvisFont.font(.subheading))
                     .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
             }
             .foregroundStyle(JarvisTextTone.primary.style)
@@ -113,7 +113,7 @@ struct JarvisXWatchView: View {
 
     @ViewBuilder private func usageDetails(_ watches: [JarvisXWatch]) -> some View {
         if let usage {
-            Text(usage.month).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+            Text(usage.month).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             ForEach(watches) { watch in
                 let entry = usage.watches.first { $0.id == watch.id }
                 let reads = entry?.postReads ?? 0
@@ -122,13 +122,13 @@ struct JarvisXWatchView: View {
                     Text(watch.handle.map { "@\($0)" } ?? interestPreview(watch))
                         .font(.subheadline).lineLimit(2)
                     Text(reads == 1 ? "1 post read · \(cost) estimated" : "\(reads) post reads · \(cost) estimated")
-                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                        .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
         }
         if usageFailed {
             Text(usage == nil ? "Monthly usage is unavailable." : "Couldn't refresh monthly usage.")
-                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             JarvisLabelledButton(title: "Retry usage", systemImage: "arrow.clockwise") {
                 usageFailed = false
                 Task { await loadUsage() }
@@ -277,7 +277,7 @@ private struct JarvisXWatchEditor: View {
                         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                         .accessibilityIdentifier("proactive.xWatch.handle")
                     if !handle.isEmpty, JarvisXWatch.normalizedHandle(handle) == nil {
-                        Text("Use 1–15 letters, numbers or underscores.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Use 1–15 letters, numbers or underscores.").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 Divider()
@@ -300,12 +300,12 @@ private struct JarvisXWatchEditor: View {
                     .accessibilityIdentifier("proactive.xWatch.interest")
                 if !draft.interest.isEmpty && JarvisXWatch.normalizedInterest(draft.interest) == nil {
                     Text("Describe the updates you want Jarvis to find.")
-                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                        .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             if !person {
                 Text("Specific topics limit how many posts X charges you to read.")
-                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                    .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }

@@ -282,6 +282,7 @@ struct JarvisBulletMeter: View {
     var goalText: String?
     var color: Color?
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         let palette = design.palette
@@ -292,8 +293,8 @@ struct JarvisBulletMeter: View {
             GeometryReader { proxy in
                 let width = proxy.size.width
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2).fill(palette.track)
-                    RoundedRectangle(cornerRadius: 2).fill(color ?? palette.data1)
+                    RoundedRectangle(cornerRadius: theme.radius.scaled(2)).fill(palette.track)
+                    RoundedRectangle(cornerRadius: theme.radius.scaled(2)).fill(color ?? palette.data1)
                         .frame(width: width * CGFloat(min(1, value / top)))
                     RoundedRectangle(cornerRadius: 1).fill(palette.ink)
                         .frame(width: 2, height: 14)
@@ -318,6 +319,7 @@ struct JarvisBulletMeter: View {
 /// that gives each part's value.
 struct JarvisSplitBar: View {
     let parts: [(value: Double, color: Color)]
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         GeometryReader { proxy in
@@ -325,7 +327,7 @@ struct JarvisSplitBar: View {
             let gaps = CGFloat(max(0, parts.count - 1)) * 2
             HStack(spacing: 2) {
                 ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
-                    RoundedRectangle(cornerRadius: 2).fill(part.color)
+                    RoundedRectangle(cornerRadius: theme.radius.scaled(2)).fill(part.color)
                         .frame(width: max(2, (proxy.size.width - gaps) * CGFloat(part.value / total)))
                 }
             }
@@ -346,6 +348,7 @@ struct JarvisHeatmap: View {
     var columnLabels: [String] = []
     var cellHeight: CGFloat = 16
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
 
     /// The row-label column; labels scale down rather than wrap or widen the page.
     private static let labelWidth: CGFloat = 30
@@ -390,7 +393,7 @@ struct JarvisHeatmap: View {
 
     @ViewBuilder private func cell(_ value: Double?) -> some View {
         let palette = design.palette
-        let shape = RoundedRectangle(cornerRadius: 2, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(2), style: .continuous)
         if let value {
             shape.fill(palette.track.mix(with: palette.data1, by: min(1, max(0, value)), in: .perceptual))
                 .frame(height: cellHeight)

@@ -249,7 +249,7 @@ private struct ListRenderer: View {
             ForEach(Array(data.items.enumerated()), id: \.offset) { index, item in
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     Text(item.title)
-                        .font(.title3.weight(.semibold))
+                        .font(JarvisFont.font(.title))
                     if let description = item.description {
                         Text(description)
                             .foregroundStyle(JarvisTextTone.secondary.style)
@@ -646,7 +646,7 @@ private struct StatusRenderer: View {
                 .accessibilityHidden(true)
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(data.label)
-                    .font(.title3.weight(.semibold))
+                    .font(JarvisFont.font(.title))
                 if let value = data.value {
                     Text(value)
                         .font(.body)
@@ -816,7 +816,7 @@ private struct CodeRenderer: View {
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .accessibilityHidden(true)
                     Text("\(line.number)")
-                        .font(.system(.caption, design: .monospaced))
+                        .font(JarvisFont.font(.code))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(minWidth: GeneratedWorkspaceMetrics.codeLineNumberWidth, alignment: .trailing)
                     Text(line.text.isEmpty ? " " : line.text)

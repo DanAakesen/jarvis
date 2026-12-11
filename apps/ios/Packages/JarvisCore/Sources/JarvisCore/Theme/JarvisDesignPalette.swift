@@ -25,11 +25,10 @@ public struct JarvisDesignPalette: Equatable, Sendable {
 
     public static func == (lhs: Self, rhs: Self) -> Bool { lhs.selection == rhs.selection }
 
-    /// The palette for the theme the user picked (the server's `accent` and `accent-secondary`, mirrored into
-    /// `JarvisPalette`). Reading it inside a view body follows later changes.
+    /// The palette for the theme the user picked (the server's `theme-id`, `accent` and `accent-secondary`, mirrored
+    /// into `JarvisPalette`). Reading it inside a view body follows later changes.
     public static var current: JarvisDesignPalette {
-        let stored = JarvisPalette.shared.selection
-        return cache.palette(JarvisThemeSelection(storedPrimary: stored.primaryHex, storedSecondary: stored.secondaryHex))
+        cache.palette(JarvisPalette.shared.designSelection)
     }
 
     private static let cache = Cache()

@@ -92,7 +92,7 @@ struct JarvisTaskRowContent: View {
                 }
                 if task.priority != .normal {
                     Label(JarvisTaskFormat.priority(task.priority, copy: copy), systemImage: "flag")
-                        .font(.footnote)
+                        .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(task.priority == .high ? JarvisStatusRole.highPriority.color : JarvisPalette.shared.primaryColor)
                 }
             }
@@ -109,7 +109,7 @@ struct JarvisTaskRowContent: View {
 
     private var source: some View {
         Label(JarvisTaskFormat.sourceName(task), systemImage: "doc.text")
-            .font(.footnote)
+            .font(JarvisFont.font(.bodySmall))
             .foregroundStyle(JarvisTextTone.secondary.style)
             .lineLimit(1)
     }
@@ -118,7 +118,7 @@ struct JarvisTaskRowContent: View {
     private var dueLabel: some View {
         if let due {
             Text(due)
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                         .foregroundStyle(overdue ? JarvisStatusRole.overdue.color : Color.secondary)
         }
     }
@@ -219,7 +219,7 @@ struct JarvisTaskDetailSheet: View {
                         .accessibilityIdentifier("task.title")
                     }
                     if let error {
-                        Text(error).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("task.error")
+                        Text(error).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("task.error")
                     }
                     JarvisRowGroup {
                         JarvisDetailRow(
@@ -322,7 +322,7 @@ struct JarvisTaskDetailSheet: View {
                     DatePicker(copy.dueTime, selection: Binding(
                         get: { JarvisTaskFormat.time(time) ?? Date() }, set: { time = JarvisTaskFormat.timeString($0) }
                     ), displayedComponents: .hourAndMinute)
-                    if priority == .high { Text(copy[.reminderAutoHint]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                    if priority == .high { Text(copy[.reminderAutoHint]).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
             }
         }
@@ -510,7 +510,7 @@ struct JarvisTaskEditorSheet: View {
                 ) { titleFocused = false; optionsOpen = true }
             }
             if let blockedReason {
-                Text(blockedReason).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).accessibilityIdentifier("taskeditor.blocked")
+                Text(blockedReason).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style).accessibilityIdentifier("taskeditor.blocked")
             }
             if let problem { banner(problem) }
             Spacer(minLength: 0)

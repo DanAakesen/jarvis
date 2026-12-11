@@ -66,7 +66,7 @@ struct JarvisChatBlockView<Lead: View>: View {
             preview
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
             if showsData, let table = dataTable {
@@ -176,7 +176,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 .font(.body)
                 .foregroundStyle(JarvisTextTone.primary.style)
             Label(text(.blockUnsupported), systemImage: "exclamationmark.circle")
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityElement(children: .combine)
@@ -475,7 +475,7 @@ private struct ChatBlockChartPanelView: View {
                 plot
             } else {
                 Label(JarvisChatLocalization.string(.blockNoValues, language: language), systemImage: "chart.xyaxis.line")
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
