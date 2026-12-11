@@ -15,6 +15,7 @@ struct JarvisCalendarEditorBox: View {
     @State private var showsMore = false
     @State private var showsCalendarPicker = false
     @State private var confirmsDelete = false
+    @State private var confirmsDiscardDraft = false
     @State private var fieldsHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
 
@@ -56,6 +57,14 @@ struct JarvisCalendarEditorBox: View {
         .confirmationDialog(deleteTitle, isPresented: $confirmsDelete, titleVisibility: .visible) {
             Button(deleteTitle, role: .destructive) { Task { await session.delete() } }
             Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "Discard the unsaved changes?", isPresented: $confirmsDiscardDraft, titleVisibility: .visible
+        ) {
+            Button("Discard changes", role: .destructive) { model.closeEditorDiscarding() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The copy kept on this phone is deleted. The event in the calendar does not change.")
         }
     }
 
@@ -571,9 +580,19 @@ struct JarvisCalendarEditorBox: View {
         }
         if let failure = session.failure {
             JarvisFailureNotice(
-                title: failure, message: session.phase == .failed ? nil : "The change is kept here until it is sent.",
+                title: failure, message: session.phase == .failed || !session.draftStored ? nil : "Kept on this phone until it is sent.",
                 actionTitle: "Retry"
             ) { Task { if session.phase == .failed { await session.load() } else { await session.save() } } }
+        }
+        if session.deletedOnServer {
+            JarvisStatusBanner(
+                systemImage: "trash", title: "This event was deleted in the calendar",
+                message: "Your changes are kept on this phone. Discard them, or create the event again yourself.",
+                isBad: true
+            )
+        }
+        if session.draftStored, session.failure == nil, session.conflict == nil, !session.deletedOnServer {
+            JarvisInlineTag(title: "Kept on this phone, waiting to be sent", isAccent: true)
         }
         if let latest = session.conflict {
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
@@ -602,10 +621,17 @@ struct JarvisCalendarEditorBox: View {
                 Text("Saving").font(JarvisFont.font(size: 12)).foregroundStyle(palette.inkFaint)
             }
             Spacer()
-            if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
+            if session.draftStored {
+                JarvisTextButton(title: "Discard changes", identifier: "calendar.editor.discardDraft") {
+                    confirmsDiscardDraft = true
+                }
+                JarvisTextButton(title: "Close", identifier: "calendar.editor.keep") {
+                    model.closeEditorKeepingDraft()
+                }
+            } else if session.isNew || session.needsDone || session.failure != nil || session.refusal != nil
                 || session.invalid != nil || session.scopeNotice != nil {
                 JarvisTextButton(title: "Close without saving", identifier: "calendar.editor.discard") {
-                    model.discardEditor()
+                    model.closeEditorDiscarding()
                 }
             }
             JarvisLabelledButton(title: "Done", identifier: "calendar.editor.done", isBusy: session.isSaving,

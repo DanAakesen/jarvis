@@ -211,6 +211,57 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         editor = nil
     }
 
+    // MARK: Drafts
+
+    /// Edits kept on this phone that the calendar has not confirmed yet, newest first.
+    var waitingDrafts: [JarvisDraftRecord] = []
+
+    func reloadDrafts() {
+        waitingDrafts = JarvisDraftStore.shared.all(.event).sorted { $0.savedAt > $1.savedAt }
+    }
+
+    func hasDraft(_ entry: JarvisTodayCalendarEntry) -> Bool {
+        waitingDrafts.contains { $0.key == entry.id }
+    }
+
+    /// Opens a stored edit in the editor; the session restores it from the store by the id it edits.
+    @MainActor func openDraft(_ record: JarvisDraftRecord) async {
+        guard let body = record.body(JarvisEventDraftBody.self) else { return }
+        guard await prepareForNewEditor() else { return }
+        editor = makeSession(body.occurrence, readOnly: false, entry: nil)
+    }
+
+    /// Writes the open edit to disk before the page goes away or the app is suspended.
+    func persistEditorDraft() {
+        editor?.persistDraft()
+    }
+
+    /// Closes the editor and keeps what is stored; it stays open when the edit could not be stored.
+    @MainActor func closeEditorKeepingDraft() {
+        guard let session = editor else { return }
+        session.cancelPending()
+        guard session.keepDraft() else {
+            show(JarvisCalendarToast(text: "Could not keep the change on this phone.",
+                                     systemImage: "exclamationmark.circle"))
+            return
+        }
+        editor = nil
+        reloadDrafts()
+    }
+
+    /// Closes the editor and deletes the stored copy: the owner asked for it.
+    @MainActor func closeEditorDiscarding() {
+        editor?.discardDraft()
+        discardEditor()
+        reloadDrafts()
+    }
+
+    func discardStoredDraft(_ record: JarvisDraftRecord) {
+        if editor?.occurrence.id == record.key { editor?.discardDraft(); discardEditor() }
+        JarvisDraftStore.shared.remove(.event, key: record.key)
+        reloadDrafts()
+    }
+
     func isReadOnly(_ entry: JarvisTodayCalendarEntry) -> Bool {
         entry.readOnly == true || info(for: entry)?.isReadOnly == true
     }
@@ -383,10 +434,18 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         }
         if let current = editor, current.needsDone {
             current.cancelPending()
+            // A change that is safe on disk needs no question: the owner finds it again in the list.
+            if current.keepDraft() {
+                let kept = current.draftStored
+                discardEditor()
+                if kept { show(JarvisCalendarToast(text: "Kept on this phone", systemImage: "tray.and.arrow.down")) }
+                return await closeEditor()
+            }
             switch await askAboutUnsaved(current) {
             case .keepEditing:
                 return false
             case .discard:
+                current.discardDraft()
                 discardEditor()
             case .save:
                 guard await current.save() else { return false }
@@ -415,7 +474,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
                              entry: JarvisTodayCalendarEntry?) -> JarvisCalendarEditSession {
         JarvisCalendarEditSession(
             draft: draft, source: source, calendar: calendar, readOnly: readOnly,
-            calendarName: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name,
+            calendarName: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name, drafts: JarvisDraftStore.shared,
             onSaved: { [weak self] in await self?.didChange() },
             onDeleted: { [weak self] undo in
                 guard let self else { return }

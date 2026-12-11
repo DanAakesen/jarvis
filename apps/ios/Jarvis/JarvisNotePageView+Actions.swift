@@ -12,7 +12,7 @@ extension JarvisNotePageView {
     /// without a title waits; when the owner is leaving it is saved under a title from its first line.
     @MainActor
     func save(leaving: Bool = false, explicit: Bool = false) async {
-        guard !saving, !deleted, isDirty else { return }
+        guard !saving, !deleted, !discarding, isDirty else { return }
         guard let target = pendingWrite(leaving: leaving) else {
             saveState = .needsTitle
             return
@@ -21,23 +21,28 @@ extension JarvisNotePageView {
             saveState = .failed
             return
         }
+        // Write-ahead: the text is on disk before the request leaves, so a crash or a lost answer cannot lose it.
+        storeDraft(createPath: baseline == nil ? target.path : nil)
         saving = true
         saveState = .saving
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
         await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: explicit)
+        followDraftKey()
+        if !storeDraft() { showToast(copy.draftNotKept) }
         saving = false
         if isDirty, case .saved = saveState { autosaveTick += 1 }
     }
 
     @MainActor
     private func write(path: String, submitted: String, title: String, body: String, explicit: Bool) async {
-        let retriedCreate = baseline == nil && unconfirmedCreate == path
+        let retriedCreate = baseline == nil && unconfirmedCreate == path && createAttempted
         do {
             if let baseline {
                 _ = try await client.saveNote(path: baseline.path, content: submitted, sha: baseline.sha)
             } else {
                 unconfirmedCreate = path
+                createAttempted = true
                 _ = try await client.createNote(path: path, content: submitted)
             }
             await rebase(path: path, title: title, body: body)
@@ -101,13 +106,22 @@ extension JarvisNotePageView {
     /// else is a different note with this name.
     @MainActor
     private func adoptExisting(path: String, submitted: String, ours: Bool) async {
-        if let existing = try? await client.readNote(path: path), ours || existing.content == submitted {
+        guard let existing = try? await client.readNote(path: path) else {
+            if !ours { unconfirmedCreate = nil }
+            fail(copy[.noteExists])
+            return
+        }
+        if ours || existing.content == submitted {
             await JarvisAppCache.invalidateAll(.notes)
             baseline = existing
             unconfirmedCreate = nil
             saveState = .saved(Date())
+        } else if restoredCreate == path, heldConflictSha != existing.sha {
+            // A restored draft chose this file before the app was closed: a different note there is the owner's call.
+            saveState = .failed
+            conflict = existing
         } else {
-            if !ours { unconfirmedCreate = nil }
+            unconfirmedCreate = nil
             fail(copy[.noteExists])
         }
     }
@@ -149,6 +163,7 @@ extension JarvisNotePageView {
         heldConflictSha = nil
         conflict = nil
         saveState = .saved(Date())
+        dropDraft()
     }
 
     // MARK: Move, duplicate, delete
@@ -174,6 +189,7 @@ extension JarvisNotePageView {
             // and version, and a later save then writes the new path instead of failing as "note missing".
             baseline = VaultNote(path: destination, content: current.content, sha: current.sha, url: current.url)
             if let fresh = try? await client.readNote(path: destination) { baseline = fresh }
+            followDraftKey()
             showToast(copy.movedTo(target.isEmpty ? copy.vaultRoot : target), actionTitle: copy.undo) {
                 Task { await move(to: previous) }
             }
