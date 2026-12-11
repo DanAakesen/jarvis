@@ -184,6 +184,9 @@ struct JarvisCalendarAgenda: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if model.hasDraft(entry) {
+                    JarvisInlineTag(title: "Waiting to be sent", isAccent: true)
+                }
                 if entry.isRepeating {
                     JarvisIcon(systemName: "repeat").foregroundStyle(palette.inkFaint)
                         .accessibilityLabel("Repeats")

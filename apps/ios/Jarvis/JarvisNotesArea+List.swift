@@ -45,6 +45,7 @@ extension JarvisNotesArea {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                 folderChips
+                if !noteDrafts.isEmpty { draftsSection }
                 if loadError != nil, !notes.isEmpty { listProblem }
                 if isLoading {
                     loadingRows
@@ -94,6 +95,61 @@ extension JarvisNotesArea {
         .scrollIndicators(.hidden)
     }
 
+    // MARK: Drafts
+
+    /// One line saying how many changes are waiting, and the drafts that have no row in the list: notes that exist only
+    /// as a draft so far, and edits of a note the list does not show (deleted elsewhere). A note that is in the list
+    /// carries its own mark.
+    @ViewBuilder
+    private var draftsSection: some View {
+        JarvisStatusBanner(systemImage: "clock.arrow.circlepath", title: copy.changesWaiting(noteDrafts.count))
+        let listed = Set(listNotes.map(\.path))
+        let listLoaded = graph != nil || !directoryNotes.isEmpty
+        let fresh = noteDrafts.filter { $0.isNew || (!listed.contains($0.key) && (listLoaded || $0.needsOwner)) }
+        if !fresh.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                JarvisGroupHeading(title: copy.newNoteDraftsTitle, count: fresh.count)
+                JarvisPanel(isFlush: true) {
+                    ForEach(Array(fresh.enumerated()), id: \.element.id) { index, record in
+                        draftRow(record, isLast: index == fresh.count - 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func draftRow(_ record: JarvisDraftRecord, isLast: Bool) -> some View {
+        let palette = design.palette
+        let saved = record.body(JarvisNoteDraftBody.self)
+        let typed = saved?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let firstLine = saved?.content.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let title: String
+        if record.isNew {
+            title = typed.isEmpty ? (firstLine.isEmpty ? copy.untitled : firstLine) : typed
+        } else {
+            title = JarvisNoteTitle.title(content: saved?.content ?? "", path: record.key)
+        }
+        let discard = JarvisSwipeAction(
+            id: "notes.draft.\(record.key).discard", title: copy.discardDraft, systemImage: "arrow.uturn.backward",
+            isDestructive: true
+        ) { discardingDraft = record }
+        return VStack(spacing: 0) {
+            JarvisRowButton(identifier: "notes.draft.\(record.key)", action: { openDraft(record) }) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(JarvisFont.font(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.ink).lineLimit(1)
+                    JarvisInlineTag(title: record.needsOwner ? copy.draftNeedsYou : copy.waitingToBeSent, isAccent: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, NoteSpace.s3).padding(.horizontal, NoteSpace.s3)
+            }
+            .accessibilityLabel(title)
+            .jarvisSwipeRow(trailing: [discard], isEnabled: true)
+            if !isLast { JarvisDivider() }
+        }
+    }
+
     // MARK: Rows
 
     private func listRow(_ note: VaultNoteSummary, isPinned: Bool, isLast: Bool) -> some View {
@@ -101,7 +157,9 @@ extension JarvisNotesArea {
         let meta = [JarvisNotesGrouping.location(note), JarvisNotesGrouping.stamp(note.updatedAt)]
             .compactMap { $0 }.joined(separator: " \u{00B7} ")
         let busy = openingNotePaths.contains(note.path)
-        let actions = [
+        let hasDraft = noteDrafts.contains { !$0.isNew && $0.key == note.path }
+        let needsOwner = noteDrafts.contains { !$0.isNew && $0.key == note.path && $0.needsOwner }
+        var actions = [
             JarvisSwipeAction(id: "notes.note.\(note.path).pin", title: isPinned ? copy.unpin : copy.pin,
                               systemImage: isPinned ? "pin.slash" : "pin") {
                 Task { await setPinned(note.path, pinned: !isPinned) }
@@ -111,6 +169,12 @@ extension JarvisNotesArea {
                 Task { await deleteNoteWithUndo(path: note.path) }
             },
         ]
+        if hasDraft {
+            actions.insert(JarvisSwipeAction(id: "notes.note.\(note.path).discardDraft", title: copy.discardDraft,
+                                             systemImage: "arrow.uturn.backward", isDestructive: true) {
+                discardingDraft = noteDrafts.first { !$0.isNew && $0.key == note.path }
+            }, at: 0)
+        }
         return VStack(spacing: 0) {
             JarvisRowButton(identifier: "notes.note.\(note.path)", action: { Task { await openNote(path: note.path) } }) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -121,6 +185,9 @@ extension JarvisNotesArea {
                         if isPinned {
                             Image(systemName: JarvisNoteGlyph.pin).font(JarvisFont.font(size: 10, weight: .medium))
                                 .foregroundStyle(palette.accentInk).accessibilityHidden(true)
+                        }
+                        if hasDraft {
+                            JarvisInlineTag(title: needsOwner ? copy.draftNeedsYou : copy.waitingToBeSent, isAccent: true)
                         }
                     }
                     Text(meta).font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
@@ -211,6 +278,7 @@ extension JarvisNotesArea {
 
     func startNewNote() {
         guard client != nil else { return }
+        newNoteDraft = nil
         newNoteFolder = selectedFolder
         newNotePresented = true
     }
@@ -229,10 +297,11 @@ extension JarvisNotesArea {
     }
 
     /// The open note, for an existing note or a new one. Delete leaves the page, then offers Undo here on the list.
-    func notePage(client: JarvisNotesClient, initial: VaultNote?, startFolder: String?) -> some View {
+    func notePage(client: JarvisNotesClient, initial: VaultNote?, startFolder: String?, draft: JarvisDraftRecord? = nil) -> some View {
         JarvisNotePageView(
             client: client, copy: copy, initial: initial, startFolder: startFolder ?? "", graph: graph,
             folders: JarvisNotesGrouping.moveTargets(notes: listNotes, directories: tree?.directories ?? []),
+            draft: draft,
             onChanged: { refreshVersion += 1 },
             onDeleted: { path, content, wasPinned in
                 Task {
