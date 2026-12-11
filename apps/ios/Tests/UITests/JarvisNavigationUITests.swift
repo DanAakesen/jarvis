@@ -2,8 +2,10 @@ import XCTest
 
 /// Taps the iPhone bottom navigation the way a finger does (#2395) and checks after every step that exactly one icon
 /// is active, that it is the icon of the page on screen (by its accessibility state and by what is drawn), and that
-/// More opens, scrolls, reaches Settings and opens again. #2395 was an AttributeGraph cycle at launch that froze the
-/// shell: the page changed under a bar that kept Home active, and More never opened. Synthetic fixture data only.
+/// More opens, its wheel scrolls under a finger, its gear opens Settings every time, and a held title still pins.
+/// #2395 was two faults: an AttributeGraph cycle at launch froze the shell (the page changed under a bar that kept
+/// Home active, and More never opened), and the wheel's lift gesture took every touch, so the wheel never scrolled.
+/// Synthetic fixture data only.
 final class JarvisNavigationUITests: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
@@ -31,46 +33,9 @@ final class JarvisNavigationUITests: XCTestCase {
         tapIcon("more")
         XCTAssertTrue(waitUntil(timeout: 3) { !self.moreSheet.exists }, "More did not close after the background")
         tapNavigation("today", opens: .today)
-    }
-
-    // TEMPORARY (#2395): the same wheel drag on four sets of row gestures.
-    func testWheelVariants() {
-        var results = [String]()
-        for variant in 0...3 {
-            app = XCUIApplication()
-            app.launchArguments = ["--ui-test-navigation", "--ui-test-today", "--wheel-diag=\(variant)"]
-            app.launch()
-            guard navButton("more").waitForExistence(timeout: 30) else { results.append("v\(variant): no bar"); continue }
-            navButton("more").tap()
-            let row = element("navigation.notes")
-            guard row.waitForExistence(timeout: 5) else { results.append("v\(variant): no wheel"); continue }
-            let frame = row.frame
-            point(frame.minX + 60, frame.midY).press(forDuration: 0.05, thenDragTo: point(frame.minX + 60, frame.midY - 132),
-                                                     withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
-            _ = waitUntil(timeout: 2) { !row.exists || abs(row.frame.midY - frame.midY) > 20 }
-            let drag = row.exists ? String(format: "%.0f", row.frame.midY - frame.midY) : "gone"
-            let sheetAfterDrag = moreSheet.exists
-            var swipe = "-"
-            if sheetAfterDrag, let wheel = app.scrollViews.allElementsBoundByIndex.last(where: { $0.frame.minX > 20 }) {
-                let health = element("navigation.health")
-                let before = health.exists ? health.frame.midY : 0
-                wheel.swipeDown()
-                _ = waitUntil(timeout: 2) { !health.exists || abs(health.frame.midY - before) > 20 }
-                swipe = health.exists ? String(format: "%.0f", health.frame.midY - before) : "gone"
-            }
-            let line = "v\(variant): drag moved Notes \(drag), sheet open \(sheetAfterDrag), wheel swipeDown moved Health \(swipe), notes page \(screen(.notes).exists)"
-            results.append(line)
-            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-            shot.name = "wheel-v\(variant)"
-            shot.lifetime = .keepAlways
-            add(shot)
-            app.terminate()
-        }
-        print("WHEELDIAG " + results.joined(separator: " | "))
-        let summary = XCTAttachment(string: results.joined(separator: " | "))
-        summary.name = "wheel-variants"
-        summary.lifetime = .keepAlways
-        add(summary)
+        // Last, because a pin moves More along the bar: holding a title still lifts it and drops it onto the bar.
+        openMore()
+        pinNotes()
     }
 
     // MARK: Steps
@@ -158,6 +123,25 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertFalse(screen(.notes).exists, "Dragging the More wheel opened Notes instead of scrolling")
         XCTAssertTrue(moved, "The More wheel did not scroll (Notes stayed at \(frame.midY))")
         record("more-scrolled", page: nil)
+    }
+
+    /// Holds Notes in the wheel until it lifts, drags it onto the navigation and expects it pinned there.
+    private func pinNotes() {
+        let row = element("navigation.notes")
+        guard row.waitForExistence(timeout: 3), let bar = iconFrames["today"] else {
+            return XCTFail("The More wheel has no Notes row")
+        }
+        point(row.frame.minX + 60, row.frame.midY).press(forDuration: 0.8, thenDragTo: point(app.frame.midX, bar.midY),
+                                                         withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
+        let pinned = element("navigation.pin.notes").waitForExistence(timeout: 5)
+        if !pinned { attachTree("pin-notes") }
+        XCTAssertTrue(pinned, "Holding Notes and dropping it on the navigation did not pin it")
+        // A picture only: the pin has moved More, so the icon positions read at launch no longer hold.
+        step += 1
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = String(format: "%02d-", step) + "pin-notes"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     // MARK: Checks

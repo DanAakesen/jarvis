@@ -304,8 +304,6 @@ struct JarvisMoreSheet: View {
     let onClose: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
     @State private var dragDown: CGFloat = 0
-    @State private var liftStart: CGPoint?
-    @GestureState private var isLifting = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -358,10 +356,6 @@ struct JarvisMoreSheet: View {
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, onClose)
         .accessibilityIdentifier("navigation.moreSheet")
-        .onChange(of: isLifting) { _, active in
-            // Catches a cancelled gesture; a drop has already pinned from its own end value.
-            if !active { resetLift() }
-        }
         .onDisappear { resetLift() }
     }
 
@@ -419,8 +413,8 @@ struct JarvisMoreSheet: View {
                 .opacity(1 - 0.72 * distance)
         }
         .contentShape(Rectangle())
-        .modifier(WheelDiagGestures(variant: Self.wheelDiagVariant, isEnabled: isEnabled,
-                                    onTap: { if isEnabled { onNavigate(destination) } }, lift: lift(destination)))
+        .onTapGesture { if isEnabled { onNavigate(destination) } }
+        .gesture(lift(destination, isEnabled: isEnabled))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(JarvisMorePages.title(destination, language: language)
             + (note.map { ", " + $0.text } ?? ""))
@@ -431,44 +425,30 @@ struct JarvisMoreSheet: View {
     }
 
     /// Hold a title (380 ms), then drag: it lifts as a tile and shrinks to the page's icon on the way down. Dropped
-    /// on the navigation it is pinned; anywhere else it goes back. `isLifting` resets itself when the gesture ends
-    /// or is cancelled, and that is what puts the lift state back (`onEnded` does not run on a cancel).
-    private func lift(_ destination: JarvisDestination) -> some Gesture {
-        LongPressGesture(minimumDuration: JarvisShellMetrics.liftDelay)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .updating($isLifting) { value, state, _ in
-                if case .second(true, _) = value { state = true }
-            }
-            .onChanged { value in
-                guard let shell, case .second(true, let drag) = value else { return }
-                guard let drag else {
-                    if shell.lifted == nil { shell.lifted = destination }
-                    return
-                }
-                if liftStart == nil { liftStart = drag.startLocation }
-                let start = liftStart ?? drag.startLocation
+    /// on the navigation it is pinned; anywhere else it goes back. A UIKit long press (`JarvisLiftRecognizer`), not
+    /// a SwiftUI long press sequenced into a drag: that one claimed every touch on the wheel, so the wheel did not
+    /// scroll (#2395). Now a finger that moves first scrolls the wheel and a finger that holds still lifts the title.
+    private func lift(_ destination: JarvisDestination, isEnabled: Bool) -> JarvisLiftRecognizer {
+        JarvisLiftRecognizer(
+            minimumDuration: JarvisShellMetrics.liftDelay,
+            isEnabled: isEnabled,
+            onMove: { start, location in
+                guard let shell else { return }
                 shell.lifted = destination
-                shell.liftLocation = drag.location
+                shell.liftLocation = location
                 let travel = max(1, navigationTop - start.y)
-                let t = min(1, max(0, (drag.location.y - start.y) / travel))
+                let t = min(1, max(0, (location.y - start.y) / travel))
                 shell.liftProgress = t * t * (3 - 2 * t)
-                shell.isOverNavigation = drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2
-            }
-            .onEnded { value in
-                // The drop is decided from this gesture's own end value, not from shell state the reset below may
-                // already have cleared, so the order of onEnded and the isLifting reset does not matter.
-                if case .second(true, let drag?) = value,
-                   drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
+                shell.isOverNavigation = location.y >= navigationTop - JarvisShellMetrics.touch / 2
+            },
+            onEnd: { location in
+                // A drop pins from the finger's own end location; a cancel (nil) only puts the lift back.
+                if let location, location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
                     pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw)
                 }
                 resetLift()
             }
-    }
-
-    // TEMPORARY (#2395): which row gestures the wheel gets, to find what stops it scrolling.
-    static var wheelDiagVariant: Int {
-        ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--wheel-diag=") }
-            .flatMap { Int($0.dropFirst("--wheel-diag=".count)) } ?? 0
+        )
     }
 
     /// Puts the lift state back. It never pins, so running it before or after a drop, or on a cancel, is harmless.
@@ -478,7 +458,50 @@ struct JarvisMoreSheet: View {
             shell.liftProgress = 0
             shell.isOverNavigation = false
         }
-        liftStart = nil
+    }
+}
+
+/// The lift on a More wheel title: a UIKit long press, which UIKit resolves against the wheel's own scrolling. It
+/// reports the finger in window coordinates (the shell fills the window) from the moment the hold is recognised.
+struct JarvisLiftRecognizer: UIGestureRecognizerRepresentable {
+    let minimumDuration: TimeInterval
+    let isEnabled: Bool
+    /// Where the hold started and where the finger is now.
+    let onMove: (_ start: CGPoint, _ location: CGPoint) -> Void
+    /// Where the finger was lifted, or nil when the lift was cancelled.
+    let onEnd: (_ location: CGPoint?) -> Void
+
+    final class Recognizer: UILongPressGestureRecognizer {
+        var start = CGPoint.zero
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> Recognizer {
+        let recognizer = Recognizer()
+        recognizer.minimumPressDuration = minimumDuration
+        recognizer.isEnabled = isEnabled
+        return recognizer
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
+        recognizer.minimumPressDuration = minimumDuration
+        recognizer.isEnabled = isEnabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
+        let location = recognizer.location(in: nil)
+        switch recognizer.state {
+        case .began:
+            recognizer.start = location
+            onMove(location, location)
+        case .changed:
+            onMove(recognizer.start, location)
+        case .ended:
+            onEnd(location)
+        case .cancelled, .failed:
+            onEnd(nil)
+        default:
+            break
+        }
     }
 }
 
@@ -858,23 +881,6 @@ struct JarvisHeaderSearchButton: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Search")
             .accessibilityIdentifier("search.open")
-        }
-    }
-}
-
-// TEMPORARY (#2395): 0 as shipped, 1 tap only, 2 no row gestures, 3 lift as a simultaneous gesture.
-private struct WheelDiagGestures<Lift: Gesture>: ViewModifier {
-    let variant: Int
-    let isEnabled: Bool
-    let onTap: () -> Void
-    let lift: Lift
-
-    @ViewBuilder func body(content: Content) -> some View {
-        switch variant {
-        case 1: content.onTapGesture(perform: onTap)
-        case 2: content
-        case 3: content.onTapGesture(perform: onTap).simultaneousGesture(lift, including: isEnabled ? .all : .subviews)
-        default: content.onTapGesture(perform: onTap).gesture(lift, including: isEnabled ? .all : .subviews)
         }
     }
 }
