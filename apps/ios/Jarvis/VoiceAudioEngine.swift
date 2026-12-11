@@ -25,9 +25,56 @@ final class VoiceAudioEngine: @unchecked Sendable {
         defer { lock.unlock() }
         return playbackLedger.isPlayingSpeech
     }
+
+    /// How loud the microphone and Jarvis's own playback are right now (0 to 1), for the orb. Never audio or text.
+    var captureLevel: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return Double(captureLevelValue)
+    }
+
+    var playbackLevel: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return Double(playbackLevelValue)
+    }
+
+    /// RMS of the first channel, scaled so ordinary speech reaches the middle of the range.
+    private static func level(_ buffer: AVAudioPCMBuffer) -> Float {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        var sum: Float = 0
+        for frame in 0..<Int(buffer.frameLength) { sum += channel[frame] * channel[frame] }
+        return min(1, (sum / Float(buffer.frameLength)).squareRoot() * 5)
+    }
+
+    private func installPlaybackTap() {
+        guard !hasPlaybackTap else { return }
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1_024, format: nil) { [weak self] buffer, _ in
+            let value = Self.level(buffer)
+            self?.lock.lock()
+            self?.playbackLevelValue = value
+            self?.lock.unlock()
+        }
+        hasPlaybackTap = true
+    }
+
+    private func removePlaybackTap() {
+        if hasPlaybackTap {
+            engine.mainMixerNode.removeTap(onBus: 0)
+            hasPlaybackTap = false
+        }
+        lock.lock()
+        captureLevelValue = 0
+        playbackLevelValue = 0
+        lock.unlock()
+    }
     private var hasCaptureTap = false
+    private var hasPlaybackTap = false
+    private var captureLevelValue: Float = 0
+    private var playbackLevelValue: Float = 0
     private var hasPlaybackGraph = false
     private var ownsActiveSession = false
+    private var isInterrupted = false
     private let controlLock = NSLock()
     private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchAudio")
     private var stats = CaptureStats()
@@ -90,6 +137,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
     ) throws -> AsyncStream<Data> {
         controlLock.lock()
         defer { controlLock.unlock() }
+        isInterrupted = false
         let token = generation.begin()
         let stream = AsyncStream<Data>(bufferingPolicy: tolerateDrops ? .bufferingNewest(16) : .bufferingOldest(16)) { continuation in
             lock.lock()
@@ -120,7 +168,11 @@ final class VoiceAudioEngine: @unchecked Sendable {
 
     /// Session, graph, tap and engine start. Shared by the first start and the silence recovery, which keeps the
     /// consumer's stream: it only ever sees audio, never the restart.
-    private func attachInput(mode: AVAudioSession.Mode, configureAudioSession: Bool = true) throws {
+    private func attachInput(
+        mode: AVAudioSession.Mode,
+        configureAudioSession: Bool = true,
+        preferSpeakerOnBareHandset: Bool = true
+    ) throws {
         // Activating playAndRecord can change the hardware route on first use.
         // Build the graph only after that, rather than against the previous session.
         if configureAudioSession { try configureSession(mode: mode) }
@@ -141,7 +193,8 @@ final class VoiceAudioEngine: @unchecked Sendable {
         }
         // Voice I/O can renegotiate the route. Pick speaker only at call start on the bare handset.
         let session = AVAudioSession.sharedInstance()
-        if configureAudioSession && session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+        if configureAudioSession && preferSpeakerOnBareHandset
+            && session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
             do { try session.overrideOutputAudioPort(.speaker) }
             catch { log.notice("Built-in speaker override unavailable; using the active call route") }
         }
@@ -193,12 +246,14 @@ final class VoiceAudioEngine: @unchecked Sendable {
             }
         }
         hasCaptureTap = true
+        installPlaybackTap()
         engine.prepare()
         do {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
             hasCaptureTap = false
+            removePlaybackTap()
             throw error
         }
         #if os(watchOS)
@@ -263,7 +318,48 @@ final class VoiceAudioEngine: @unchecked Sendable {
         stopCaptureGraph()
         drainPlayback()
         replaceGraph()
-        try attachInput(mode: activeMode, configureAudioSession: false)
+        try attachInput(mode: activeMode, configureAudioSession: false, preferSpeakerOnBareHandset: false)
+    }
+
+    /// A system interruption (phone call, Siri, navigation prompt) suspends audio. Stop the graph while
+    /// keeping the capture stream alive so the session can resume cleanly when the interruption ends.
+    func pauseForInterruption() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard ownsActiveSession else { return }
+        isInterrupted = true
+        stopCaptureGraph()
+        drainPlayback()
+    }
+
+    /// Rebuilds the capture graph after an interruption ends, preserving the owner's chosen output route.
+    /// When `reactivateSession` is false (missing `.shouldResume`), tries the same graph rebuild as a
+    /// configuration change and fails only if rebuilding throws.
+    func resumeAfterInterruption(reactivateSession: Bool) throws {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard isInterrupted else { return }
+        isInterrupted = false
+        guard ownsActiveSession else { return }
+        stopCaptureGraph()
+        drainPlayback()
+        replaceGraph()
+        do {
+            try attachInput(
+                mode: activeMode,
+                configureAudioSession: reactivateSession,
+                preferSpeakerOnBareHandset: false
+            )
+        } catch where !reactivateSession {
+            stopCaptureGraph()
+            drainPlayback()
+            replaceGraph()
+            try attachInput(
+                mode: activeMode,
+                configureAudioSession: true,
+                preferSpeakerOnBareHandset: false
+            )
+        }
     }
     #endif
 
@@ -272,6 +368,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
             engine.inputNode.removeTap(onBus: 0)
             hasCaptureTap = false
         }
+        removePlaybackTap()
         engine.stop()
     }
 
@@ -291,7 +388,9 @@ final class VoiceAudioEngine: @unchecked Sendable {
                 for frame in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channels[channel][frame])) }
             }
         }
+        let level = Self.level(buffer)
         lock.lock()
+        captureLevelValue = level
         stats.buffers += 1
         stats.channels = Int(buffer.format.channelCount)
         stats.sampleRate = buffer.format.sampleRate
@@ -433,6 +532,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
     func stop() {
         controlLock.lock()
         defer { controlLock.unlock() }
+        isInterrupted = false
         generation.end()
         stopCaptureGraph()
         if hasPlaybackGraph { player.stop() }

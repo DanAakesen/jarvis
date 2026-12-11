@@ -19,7 +19,7 @@ import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry, type PiBrainRun } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
-import { formatRehearsal, holdWhileRehearsing, rehearse } from './rehearsal.js';
+import { formatRehearsal, holdWhileRehearsing, parseRehearsalRequest, rehearse } from './rehearsal.js';
 import { isLocalRequest } from './rehearsal-server.js';
 import { createBrainTools } from './tools.js';
 
@@ -81,6 +81,40 @@ describe('PI rehearsal', () => {
     expect(report.costDkk).toBeGreaterThan(0);
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'scoring')).toBe(0);
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'turn')).toBe(85);
+  });
+
+  it('rehearses the scheduled look at a given time with the real look message, and writes no run row, turn or Chat message', async () => {
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
+    const morning = new Date('2026-11-16T06:00:00Z'); // 07:00 in Copenhagen
+    const live = createMemoryEventQueueStore();
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => morning });
+    const report = await rehearse({
+      recorded: [], at: morning, look: true, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      policies: createMemoryPriorityPolicyStore(), slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
+      wallClock: () => morning,
+      async wake(input): Promise<PiBrainRunResult> {
+        return {
+          ok: true, text: JSON.stringify({ title: 'Invented title', message: 'Invented check-in' }), outcome: 'ok', estimated: false,
+          usage: { inputTokens: 100, cachedTokens: 0, outputTokens: 10 }, costDkk: 0.01, firstTextMs: 1, totalMs: 1, toolResults: [],
+          run: { runId: input.runId, sent: [], actions: [], wrote: [], looked: [] },
+        };
+      },
+    });
+
+    expect(report).toMatchObject({ look: '2026-11-16T07:00', tick: 'done', claimed: 0 });
+    expect(report.wake).toMatchObject({ activationType: 'scheduled', activationSource: 'timer' });
+    expect(report.wake?.body).toContain('Why: a scheduled look or Check now. No new events.');
+    // The 07:00 check-in the server would deliver is reported, not delivered.
+    expect(report.messages).toEqual([expect.objectContaining({ from: 'look', chat: 'Invented check-in' })]);
+    expect(formatRehearsal(report)).toContain('Scheduled look of slot 2026-11-16T07:00');
+    expect(await proactive.runs.latest()).toBeNull();
+    expect(piStore.messages).toHaveLength(0);
+    expect(piStore.turns).toHaveLength(0);
+    expect(await proactive.spend.monthTotalOfKind(monthKey(morning), 'rehearsal')).toBeCloseTo(0.01, 8);
+    expect(() => parseRehearsalRequest({ look: true })).toThrow('--look needs --at');
+    expect(parseRehearsalRequest({ look: true, at: morning.toISOString() })).toMatchObject({ look: true, at: morning });
   });
 
   it('runs a dry wake through the real MCP door: reads run, writes, paid and on-screen tools are stubbed, message_dan is checked, nothing is delivered', async () => {
@@ -185,6 +219,43 @@ describe('PI rehearsal', () => {
     expect(report.costDkk).toBeGreaterThanOrEqual(0.05);
   });
 
+  it('reports that a wake ending held gives its event back, and the notice the server would send once the tries run out, sending nothing', async () => {
+    const live = createMemoryEventQueueStore();
+    const proactive = createMemoryProactiveStore(owner);
+    const piStore = createMemoryPiStore(() => at);
+    await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
+    await live.enqueue({
+      source: 'mail', kind: 'message.new', dedupeKey: 'invented:held', summary: 'Inbox new: Invented booking confirmed — Front Desk',
+      occurredAt: minutes(-5), signals: { ownerDirect: true },
+    }, minutes(-5));
+    const recorded = (await live.peekDue(at, 10)).map((event) => ({ event, processedAt: null, outcome: null }));
+    const before = await live.explain({ limit: 10 });
+    const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
+    const report = await rehearse({
+      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      policies: createMemoryPriorityPolicyStore(), wallClock: () => at,
+      slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
+      async wake(input): Promise<PiBrainRunResult> {
+        const run: PiBrainRun = {
+          runId: input.runId, sent: [], wrote: [], looked: [], outreachHeld: 'missing_evidence', holdCode: 'no_match',
+          rehearsal: { calls: [], messages: [] },
+        };
+        return {
+          ok: true, text: 'Held.', usage: { inputTokens: 1, cachedTokens: 0, outputTokens: 1 }, costDkk: 0, estimated: false, outcome: 'ok',
+          firstTextMs: 1, totalMs: 2, toolResults: [{ tool: 'message_dan', outcome: 'refused' }], run,
+        } as PiBrainRunResult;
+      },
+    });
+    expect(report.events.map(({ rehearsal }) => rehearsal)).toEqual(['in the wake (#1), would return for another wake: its message was held by no_match']);
+    expect(report.messages).toEqual([{
+      from: 'held_notice', pushTitle: 'Please check this yourself', pushBody: expect.any(String),
+      chat: 'I could not complete my message to you about this mail item, so please look at it yourself: Inbox new: Invented booking confirmed — Front Desk',
+    }]);
+    expect(formatRehearsal(report)).toContain('Only if the message about these events is still held after 4 tries');
+    expect(await live.explain({ limit: 10 })).toEqual(before);
+    expect(piStore.messages).toHaveLength(0);
+  });
+
   it('leaves a real wake as it was: the same door runs the write and paid tools, stores the lookup authority and delivers the message', async () => {
     const door = createDoor();
     const run: PiBrainRun = { runId: 'real', sent: [], wrote: [], looked: [], evidence: [deployEvidence] };
@@ -202,6 +273,48 @@ describe('PI rehearsal', () => {
     expect(door.pushes).toHaveLength(1);
     expect(door.conversations.messages).toHaveLength(door.messagesBefore + 1);
     expect(run.rehearsal).toBeUndefined();
+  });
+
+  it('shows a would-be calendar entry, the travel to it and a would-be task with their full arguments, the travel referring to a stand-in event id', async () => {
+    const door = createDoor();
+    const run: PiBrainRun = { runId: 'rehearsed', sent: [], wrote: [], looked: [], actions: [], evidence: [deployEvidence], rehearsal: { calls: [], messages: [] } };
+    const grant = door.registry.open({
+      ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, activation: await door.activation(), signal: new AbortController().signal,
+    });
+    await door.tool('find_tools', { turn: grant.turn, query: 'probe calendar_create_event calendar_add_travel_buffer vault_task_create' });
+    await door.tool('find_tools', { turn: grant.turn, query: 'message dan' });
+    const stay = { subject: 'Invented stay', startDate: '2026-11-17', endDate: '2026-11-19', location: 'Invented place', description: 'From the confirmation mail in thread invented-1.' };
+    const created = await door.tool('call_tool', { turn: grant.turn, name: 'calendar_create_event', arguments: stay });
+    expect(created).toMatchObject({ outcome: 'ok', result: { done: true, eventId: expect.stringMatching(/^rehearsal-event-\d+$/u) } });
+    // A block the server refuses in a wake, here one with an unknown end, is refused in the rehearsal too, not stubbed (#2267).
+    const placeholder = {
+      toEventId: created.result.eventId, summary: 'Travel to Invented stay (30-minute placeholder)', from: 'origin unknown',
+      startDateTime: '2026-11-17T14:30:00+01:00', endDateTime: '2026-11-17T15:00:00+01:00',
+    };
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'calendar_add_travel_buffer', arguments: placeholder }))
+      .toMatchObject({ outcome: 'refused', result: { refused: 'Name both ends.' } });
+    const travel = { ...placeholder, summary: 'Travel to Invented stay (estimate)', from: 'Invented Home Town', startDateTime: '2026-11-17T13:00:00+01:00' };
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'calendar_add_travel_buffer', arguments: travel })).toMatchObject({ outcome: 'ok' });
+    const task = { text: 'Pay the invented invoice', due: '2026-11-30', notes: 'From the mail in thread invented-2.' };
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'vault_task_create', arguments: task })).toMatchObject({ outcome: 'ok' });
+    expect(door.calls).toEqual([]);
+    expect(run.rehearsal?.calls.map(({ tool, arguments: args, handling }) => [tool, args, handling])).toEqual([
+      ['calendar_create_event', stay, 'stubbed'],
+      ['calendar_add_travel_buffer', placeholder, 'ran'],
+      ['calendar_add_travel_buffer', travel, 'stubbed'],
+      ['vault_task_create', task, 'stubbed'],
+    ]);
+    // The would-be calendar changes are told as real ones are: in the wake's one message, recorded as covering them, so the end of
+    // the wake does not tell them again.
+    expect(run.actions?.map(({ confirmation }) => confirmation)).toEqual([
+      'I added "Invented stay" to your calendar.', 'I added "Travel to Invented stay (estimate)" to your calendar.',
+    ]);
+    const told = await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) });
+    expect(told).toMatchObject({ outcome: 'ok' });
+    expect(run.rehearsal?.messages.map(({ text }) => text)).toEqual([
+      'The deploy failed.\n\nWhat I changed on my own:\n• I added "Invented stay" to your calendar.\n• I added "Travel to Invented stay (estimate)" to your calendar.',
+    ]);
+    expect(run.sent[0]?.actionIds).toEqual(run.actions?.map(({ id }) => id));
   });
 
   it('holds the real brain while a rehearsal runs, and only answers on loopback without forwarding headers', async () => {
@@ -244,14 +357,20 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 
 /**
  * The real PI MCP door with the real message_dan and situation tools, over in-memory Chat, push, receipts and situation store, and
- * invented probes under the names of a read, a write, a paid read and a PC read.
+ * invented probes under the names of a read, a write, a paid read, a PC read, two calendar writes and a task write.
  */
 function createDoor() {
   const calls: string[] = [];
-  const probes: JarvisTool[] = ['list_projects', 'create_issue', 'search_x', 'pc_clipboard_read'].map((name) => ({
+  const probes: JarvisTool[] = ['list_projects', 'create_issue', 'search_x', 'pc_clipboard_read', 'calendar_create_event', 'calendar_add_travel_buffer', 'vault_task_create'].map((name) => ({
     name, description: `Probe ${name}. Keyword: probe.`,
     ...(name === 'search_x' ? { execution: { defaultEffect: 'read' as const } } : {}),
     inputSchema: { type: 'object', properties: { title: { type: 'string' }, query: { type: 'string' } }, additionalProperties: false },
+    ...(name.startsWith('calendar_') ? { receipt: {
+      intent: () => 'add to your calendar',
+      changed: (result: Record<string, unknown>, input: Record<string, unknown>) =>
+        result.status === 'completed' ? `I added "${String(input.subject ?? input.summary)}" to your calendar.` : undefined,
+    } } : {}),
+    ...(name === 'calendar_add_travel_buffer' ? { wakeRefusal: (input: Record<string, unknown>) => /unknown/u.test(String(input.from)) ? 'Name both ends.' : undefined } : {}),
     execute: async () => { calls.push(name); return { ok: true }; },
   }));
   const proactive = createMemoryProactiveStore(doorConfig.auth.ownerObjectId);

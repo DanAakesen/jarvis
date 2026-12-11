@@ -3,8 +3,6 @@ import UserNotifications
 import UIKit
 
 extension Notification.Name {
-    static let jarvisProactiveNotificationOpened = Notification.Name("JarvisProactiveNotificationOpened")
-    static let jarvisReplyNotificationOpened = Notification.Name("JarvisReplyNotificationOpened")
     static let jarvisApprovalActionCompleted = Notification.Name("JarvisApprovalActionCompleted")
 }
 
@@ -14,20 +12,42 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     static let actionResultKey = "jarvis.lockScreenApprovalAction"
 
     private static let categoryID = "jarvis.approval"
-    static let pendingProactiveItemKey = "jarvis.proactive.pendingItemID"
     private static let proactiveCategoryID = "jarvis.proactive"
     private static let replyCategoryID = "jarvis.reply"
     private static let privateCategoryID = "jarvis.approval.private"
     private static let approveActionID = "jarvis.approval.approve"
     private static let declineActionID = "jarvis.approval.decline"
     static let requestTimeout: Duration = .seconds(8)
+    /// What the Lock Screen shows for an approval when iPhone hides previews.
+    private static let hiddenPreviewText = "Jarvis needs an answer"
 
     private let center = UNUserNotificationCenter.current()
     private var approvalsClient: JarvisApprovalsClient?
     private var deviceToken: String?
-
+    /// Set by the root view: whether the Chat screen is the one the owner is looking at.
+    var isChatOpen = false
+    /// Where a tapped proactive or reply notification goes: the unlock gate, which is the only owner of it. The gate
+    /// attaches when it is created, before any unlock. A tap that arrives earlier (a cold start from the notification)
+    /// waits here in memory, never in storage, with the time it was tapped, and is handed over as soon as the gate
+    /// attaches unless it is older than a held item may be. A newer tap replaces an older one that was not yet handed over.
+    var tapHandler: ((JarvisNotificationTarget, Date) -> Void)? {
+        didSet { deliverTap() }
+    }
+    private var undeliveredTap: (target: JarvisNotificationTarget, receivedAt: Date)?
     private override init() {
         super.init()
+    }
+
+    private func tapped(_ target: JarvisNotificationTarget) {
+        undeliveredTap = (target, Date())
+        deliverTap()
+    }
+
+    private func deliverTap() {
+        guard let tapHandler, let tap = undeliveredTap else { return }
+        undeliveredTap = nil
+        guard Date().timeIntervalSince(tap.receivedAt) <= JarvisHeldLink<JarvisGateItem>.lifetime else { return }
+        tapHandler(tap.target, tap.receivedAt)
     }
 
     func activate() {
@@ -59,12 +79,14 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
                     ),
                 ],
                 intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewText,
                 options: []
             ),
             UNNotificationCategory(
                 identifier: Self.privateCategoryID,
                 actions: [],
                 intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: Self.hiddenPreviewText,
                 options: []
             ),
         ])
@@ -122,6 +144,13 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.removeDeliveredNotifications(withIdentifiers: staleIDs)
     }
 
+    /// What iPhone has decided; asks nothing.
+    func notificationAccess() async -> JarvisNotificationAccess {
+        let status = (await center.notificationSettings()).authorizationStatus
+        if status == .notDetermined { return .undecided }
+        return Self.notificationsAllowed(status) ? .allowed : .denied
+    }
+
     func requestAuthorizationIfNeeded() async -> Bool {
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .notDetermined else {
@@ -136,13 +165,19 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         UIApplication.shared.registerForRemoteNotifications()
     }
 
+    /// For when the app becomes active: notifications switched on in iPhone Settings after an earlier refusal have
+    /// no token yet. A registration already made is left alone.
+    func registerForRemoteNotificationsIfTokenMissing() async {
+        guard deviceToken == nil else { return }
+        await registerForRemoteNotificationsIfAuthorized()
+    }
+
     func didRegisterForRemoteNotifications(deviceToken data: Data) async {
         deviceToken = data.map { String(format: "%02x", $0) }.joined()
         await refresh(language: Self.currentLanguage)
     }
 
     func unregisterDeviceToken() async {
-        JarvisReplyNotificationTarget.pending()?.clear()
         guard let deviceToken else { return }
         try? await approvalsClient?.unregisterDeviceToken(deviceToken)
     }
@@ -163,50 +198,79 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.removePendingNotificationRequests(withIdentifiers: pendingIDs)
     }
 
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        if notification.request.content.categoryIdentifier == Self.categoryID ||
-            notification.request.content.categoryIdentifier == Self.privateCategoryID {
-            completionHandler([])
-            return
+        // UserNotifications calls this off the main thread; the notice centre and chat flag are main-actor state.
+        let content = notification.request.content
+        let category = content.categoryIdentifier
+        let startedByJarvis = content.userInfo["proactive"] as? Bool == true
+        let text = content.body.isEmpty ? content.title : content.body
+        Task { @MainActor in
+            completionHandler(
+                self.foregroundOptions(category: category, startedByJarvis: startedByJarvis, text: text)
+            )
         }
-        // A reply push is only for a backgrounded app: in the foreground the chat already shows it live.
-        if notification.request.content.categoryIdentifier == Self.replyCategoryID {
-            completionHandler([])
-            return
-        }
-        completionHandler([.banner, .list, .sound])
     }
 
-    func userNotificationCenter(
+    private func foregroundOptions(
+        category: String,
+        startedByJarvis: Bool,
+        text: String
+    ) -> UNNotificationPresentationOptions {
+        let presentation = JarvisForegroundNotificationPolicy.presentation(
+            category: category,
+            startedByJarvis: startedByJarvis,
+            chatIsOpen: isChatOpen,
+            toastHostAvailable: JarvisInAppNoticeCenter.shared.isHostAvailable,
+            preferences: JarvisInAppNoticePreferences()
+        )
+        switch presentation {
+        case .none:
+            return []
+        case .system:
+            return [.banner, .list, .sound]
+        case .toast:
+            // The toast stands in for the banner; the list keeps the notification until it is read.
+            guard let kind = JarvisNotificationKind(category: category), !text.isEmpty else {
+                return [.banner, .list, .sound]
+            }
+            JarvisInAppNoticeCenter.shared.post(text: text, kind: kind)
+            return [.list, .sound]
+        }
+    }
+
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        // UserNotifications calls this off the main thread; copy the plain values here and use them on the main actor.
+        let actionID = response.actionIdentifier
+        let content = response.notification.request.content
+        let category = content.categoryIdentifier
+        let replyTarget = JarvisReplyNotificationTarget(userInfo: content.userInfo)
+        let proactiveItemID = content.userInfo["proactiveItemID"] as? String
+        let confirmationID = content.userInfo["confirmationID"] as? String
         Task { @MainActor in
             defer { completionHandler() }
-            if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-               response.notification.request.content.categoryIdentifier == Self.replyCategoryID,
-               let target = JarvisReplyNotificationTarget(
-                   userInfo: response.notification.request.content.userInfo
-               ) {
-                target.store()
-                NotificationCenter.default.post(name: .jarvisReplyNotificationOpened, object: nil)
+            if actionID == UNNotificationDefaultActionIdentifier,
+               category == Self.replyCategoryID,
+               let target = replyTarget {
+                tapped(.reply(target))
                 return
             }
-            if response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-               response.notification.request.content.categoryIdentifier == Self.proactiveCategoryID,
-               let id = response.notification.request.content.userInfo["proactiveItemID"] as? String,
-               UUID(uuidString: id) != nil {
-                UserDefaults.standard.set(id, forKey: Self.pendingProactiveItemKey)
-                NotificationCenter.default.post(name: .jarvisProactiveNotificationOpened, object: nil)
+            if actionID == UNNotificationDefaultActionIdentifier,
+               category == Self.proactiveCategoryID,
+               let id = proactiveItemID,
+               let target = JarvisNotificationTarget(proactiveItemID: id) {
+                tapped(target)
                 return
             }
-            guard let decision = Self.decision(for: response.actionIdentifier),
-                  let id = response.notification.request.content.userInfo["confirmationID"] as? String else {
+            guard let decision = Self.decision(for: actionID),
+                  let id = confirmationID else {
                 return
             }
             guard let approvalsClient else {

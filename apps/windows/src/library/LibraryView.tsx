@@ -1,70 +1,27 @@
 import { readLifts, liftError, gymSession, sessions, sessionTitle } from "./gym-note";
 import { NoteBody } from "./NoteBody";
-import { useNoteSearch } from "./useNoteSearch";
-import { LibraryOrganize, RemoveRecord } from "./LibraryActions";
+import { RemoveRecord } from "./LibraryActions";
+import { NotesDesktop } from "./NotesDesktop";
+import { TasksDesktop } from "./TasksDesktop";
+import { WidgetNotes, WidgetTasks } from "./WidgetLibrary";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import {
-  CalendarBlank,
-  CaretRight,
   CheckCircle,
   Circle,
-  FileText,
-  Flag,
-  FolderSimple, FolderOpen,
   CaretUp,
   ArrowUpRight,
   PushPin,
 } from "@phosphor-icons/react";
-import { Button, IconButton, SearchDock, SelectField } from "../ui/Controls";
+import { Button, IconButton, SelectField } from "../ui/Controls";
 import {
-  formatDate,
-  localDate,
   type Library,
   type Note,
-  type Scope,
   type Task,
 } from "./useLibrary";
 import "./library.css";
 
-function navigateVault(event: React.KeyboardEvent<HTMLElement>) {
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  const row = event.target;
-  if (!(row instanceof HTMLButtonElement) || !row.matches(".vault-folder, [data-record-id]")) return;
-  const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button.vault-folder, button[data-record-id]"));
-  const index = rows.indexOf(row);
-  const folder = row.matches(".vault-folder");
-  const open = row.ariaExpanded === "true";
-  switch (event.key) {
-    case "ArrowDown": rows[index+1]?.focus(); break;
-    case "ArrowUp": rows[index-1]?.focus(); break;
-    case "Home": rows[0]?.focus(); break;
-    case "End": rows.at(-1)?.focus(); break;
-    case "ArrowRight":
-      if (folder && !open) row.click();
-      else if (folder && row.nextElementSibling?.contains(rows[index+1] ?? null)) rows[index+1]?.focus();
-      break;
-    case "ArrowLeft": {
-      const parent = row.closest(".vault-branch")?.previousElementSibling;
-      if (folder && open) row.click();
-      else if (parent instanceof HTMLButtonElement && parent.matches(".vault-folder")) parent.focus();
-      break;
-    }
-    default: return;
-  }
-  event.preventDefault();
-}
-
 const folderName = (folder: string) =>
   folder ? folder.split("/").join(" / ") : "Vault";
-
-function Group({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="library-group">
-      <h2>{title}</h2>
-      <div className="library-rows">{children}</div>
-    </section>
-  );
-}
 
 function RecordFields({
   kind,
@@ -219,26 +176,15 @@ function RecordFields({
     </form>
   );
 }
-function DesktopRecord({ kind, children, create }: { kind: "note" | "task"; children: ReactNode; create: () => void }) {
-  const Icon = kind === "note" ? FileText : CheckCircle;
-  return <section className="desktop-record" aria-label={kind === "note" ? "Note detail" : "Task detail"}>
-    {children || <div className="desktop-record-empty"><Icon size={34} weight="light" />
-      <h2>Select a {kind}</h2><Button variant="quiet" onClick={create}>Create a {kind}</Button>
-    </div>}
-  </section>;
-}
+// The full window has its own pages (NotesDesktop, TasksDesktop) and the widget its own lists (WidgetLibrary). The views
+// below are the single record shown beside another page.
 export function NotesView({ library, full = false, detail }: { library: Library; full?: boolean; detail?:()=>void }) {
-  const { notes, folder, setFolder, newNote } = library;
-  const { draft, anchor, query } = notes;
-  const indexed = useNoteSearch(library.account, detail?"":query, library.revision);
-  const fromPin=useRef("");
-  function toggle(path:string) {
-    const expanded=new Set(library.branches);
-    if(expanded.delete(path)){
-      if(folder===path||folder.startsWith(path+"/"))setFolder(parent(path));
-    }else{expanded.add(path);setFolder(path);}
-    library.setBranches(expanded);
-  }
+  if (detail) return <RecordNote library={library} detail={detail} />;
+  return full ? <NotesDesktop library={library} /> : <WidgetNotes library={library} />;
+}
+function RecordNote({ library, detail }: { library: Library; detail:()=>void }) {
+  const { notes, setFolder } = library;
+  const { draft, anchor } = notes;
   function fields(note: Note, existing: boolean) {
     const lifts=readLifts(note), session=gymSession(note);
     const problem=lifts.map(l=>liftError(l.values)).find(Boolean);
@@ -319,155 +265,16 @@ export function NotesView({ library, full = false, detail }: { library: Library;
       </RecordFields>
     );
   }
-  if (detail) return draft ? fields(draft, !!anchor) : null;
-  if (!full && draft && !anchor) return fields(draft, false);
-  const search = query.trim().toLowerCase();
-  const parent=(path:string)=>path.split("/").slice(0,-1).join("/");
-  const pinned=notes.rows.filter(n=>n.pinned).sort((a,b)=>library.prefs.pinnedNotePaths.indexOf(a.id)-library.prefs.pinnedNotePaths.indexOf(b.id));
-  const displayed=search
-    ?library.remote&&indexed.connected?indexed.rows.map(n=>({...n,pinned:library.prefs.pinnedNotePaths.includes(n.id)}))
-      :notes.rows.filter(n=>[n.title,n.body,n.folder].some(v=>v.toLowerCase().includes(search)))
-    :[...notes.rows];
-  if(library.prefs.noteSort==="title")displayed.sort((a,b)=>a.title.localeCompare(b.title));
-  const dirs=new Set<string>();
-  for(const directory of [...library.directories,...notes.rows.map(n=>n.folder)]){
-    for(let path=directory;path&&!dirs.has(path);path=parent(path))dirs.add(path);
-  }
-  const children=new Map<string,string[]>(),files=new Map<string,Note[]>();
-  for(const path of dirs){
-    const key=parent(path);
-    if(!children.has(key))children.set(key,[]);
-    children.get(key)!.push(path);
-  }
-  for(const [key,rows] of children){
-    const ranks=new Map((library.orders[key]??[]).map((id,i)=>[id,i]));
-    rows.sort((a,b)=>(ranks.get(a)??Infinity)-(ranks.get(b)??Infinity)||a.localeCompare(b));
-  }
-  for(const note of displayed){
-    if(!files.has(note.folder))files.set(note.folder,[]);
-    files.get(note.folder)!.push(note);
-  }
-  function visible(path:string):boolean{
-    return !path||library.branches.has(path)&&visible(parent(path));
-  }
-  const pinnedEditor=!search&&anchor&&pinned.some(n=>n.id===anchor.id)&&
-    (fromPin.current===anchor.id||!visible(anchor.folder));
-  function noteRow(note:Note,pin=false) {
-    if(!full&&draft&&note.id===anchor?.id&&pin===!!pinnedEditor)return fields(draft,true);
-    return (
-      <Button
-        variant="row"
-        key={note.id}
-        data-record-id={note.id}
-        aria-expanded={note.id === anchor?.id}
-        onClick={() => {fromPin.current=pin?note.id:"";if(!pin)setFolder(note.folder);void notes.open(note.id);}}
-        aria-label={`Open note: ${note.title}`}
-      >
-        <FileText size={19} />
-        <span className="library-row-text">
-          <strong>{note.title}</strong>
-          {(pin || search) && <small>{folderName(note.folder)}</small>}
-        </span>
-        {note.pinned && (
-          <PushPin className="trailing-pin" size={15} weight="fill" />
-        )}
-      </Button>
-    );
-  }
-  function branch(path:string,depth=0):ReactNode{
-    const folders=children.get(path)??[],records=files.get(path)??[];
-    return <div className="vault-branch" data-nested={depth>0&&depth<6}>
-      {folders.map(f=><div key={f}>
-        <Button variant="row" className="vault-folder" aria-expanded={library.branches.has(f)}
-          aria-label={"Folder: "+f} title={f} data-current={folder===f} onClick={()=>toggle(f)}>
-          <CaretRight size={13}/>{library.branches.has(f)?<FolderOpen size={18}/>:<FolderSimple size={18}/>}
-          <span className="library-row-text">{f.split("/").at(-1)}</span>
-        </Button>
-        {library.branches.has(f)&&branch(f,depth+1)}
-      </div>)}
-      {records.map(n=>noteRow(n))}
-      {path&&!folders.length&&!records.length&&<small>{library.loading?"Loading notes…":library.error?"Notes unavailable":"Empty folder"}</small>}
-    </div>;
-  }
-  const listTools=full&&<LibraryOrganize library={library} kind="note" folders={children.get(folder)??[]}/>;
-  return (
-    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
-    <div className="library-view">
-      {!full&&listTools}
-      <div className="library-scroll">
-        {full&&listTools}
-        {[...notes.edits.keys()].some(id=>id!==draft?.id)&&<Group title="Unsaved changes">
-          {[...notes.edits.values()].filter(e=>e.draft.id!==draft?.id).map(e=>
-            <Button variant="row" key={e.draft.id} onClick={()=>{
-              setFolder(e.anchor?.folder??e.draft.folder);notes.setQuery("");void notes.open(e.draft.id);
-            }}>{e.draft.title||"Untitled note"}</Button>)}
-        </Group>}
-        {!full&&draft&&anchor&&!pinnedEditor&&!displayed.some(n=>n.id===anchor.id&&(search||visible(n.folder)))&&fields(draft,true)}
-        {!search&&!!pinned.length&&<Group title="Pinned">{pinned.map(n=>noteRow(n,true))}</Group>}
-        {!search&&<section className="vault-tree" onKeyDown={navigateVault} aria-label="Vault folders and notes">
-          <Button variant="quiet" aria-label="Select Vault root" onClick={()=>setFolder("")}>Vault</Button>
-          {library.loading&&<small role="status">Updating notes…</small>}
-          {branch("")}
-        </section>}
-        {!!search&&!!displayed.length&&<Group title="Search results">{displayed.map(n=>noteRow(n))}</Group>}
-        {search && indexed.error && <p role="alert">{indexed.error} <Button variant="quiet" onClick={indexed.retry}>Retry search</Button></p>}
-        {indexed.pending && <p className="library-empty" role="status">Searching notes…</p>}
-        {!library.loading && !library.error && !indexed.pending && !indexed.error && !displayed.length &&
-          (search || (!dirs.size && !pinned.length)) && (
-            <p className="library-empty">
-              {search ? "No matching notes." : "No notes in this folder yet."}
-            </p>
-          )}
-      </div>
-      <SearchDock
-        label="Search notes"
-        query={query}
-        onChange={(value) => {
-          notes.setQuery(value);
-        }}
-        createLabel="New note"
-        onCreate={newNote}
-      />
-    </div>
-    {full && <DesktopRecord kind="note" create={newNote}>{draft && fields(draft, !!anchor)}</DesktopRecord>}
-    </div>
-  );
+  return draft ? fields(draft, !!anchor) : null;
 }
 
-const groupNames = [
-  "Overdue",
-  "Today",
-  "Upcoming",
-  "No date",
-  "Completed",
-] as const;
-function groupOf(task: Task, today: string) {
-  if (task.done) return "Completed";
-  if (!task.due) return "No date";
-  return task.due === today
-    ? "Today"
-    : task.due < today
-      ? "Overdue"
-      : "Upcoming";
+export function TasksView({ library, showSource, detail, full = false }: { detail?:()=>void; full?: boolean; library: Library; showSource: (id: string) => void }) {
+  if (detail) return <RecordTask library={library} showSource={showSource} detail={detail} />;
+  return full ? <TasksDesktop library={library} showSource={showSource} /> : <WidgetTasks library={library} showSource={showSource} />;
 }
-
-export function TasksView({
-  library,
-  showSource,
-  detail,
-  full = false,
-}: {
-  detail?:()=>void;
-  full?: boolean;
-  library: Library;
-  showSource: (id: string) => void;
-}) {
-  const { tasks, notes, scope, setScope, taskScope, toggleTask, newTask } =
-    library;
-  const { anchor, draft, query } = tasks;
-  const today = localDate();
-  const sourceName = (id: string) =>
-    notes.items.find((n) => n.id === id)?.title ?? "Vault";
+function RecordTask({ library, showSource, detail }: { detail:()=>void; library: Library; showSource: (id: string) => void }) {
+  const { tasks, notes, scope, setScope, taskScope } = library;
+  const { anchor, draft } = tasks;
   function fields(task: Task, existing: boolean) {
     const stale=existing&&library.remote&&!tasks.items.some(t=>t.id===task.id&&t.version===anchor?.version);
     return (
@@ -579,130 +386,5 @@ export function TasksView({
       </RecordFields>
     );
   }
-  if (detail) return draft ? fields(draft, !!anchor) : null;
-  if (!full && draft && !anchor) return fields(draft, false);
-  const needle = query.trim().toLowerCase();
-  const filtered = tasks.rows
-    .filter(
-      (t) =>
-        (scope === "All" || taskScope(t) === scope) &&
-        [t.title, sourceName(t.noteId)].some((s) =>
-          s.toLowerCase().includes(needle),
-        ),
-    )
-    .sort((a, b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
-  if(library.prefs.taskSort==="priority"){
-    const ranks:Record<string,number>={High:0,Medium:1,Normal:2};
-    filtered.sort((a,b)=>ranks[a.priority]-ranks[b.priority]);
-  }
-  const listTools=<>
-      {full&&<LibraryOrganize library={library} kind="task"/>}
-      <div className="library-filters" role="group" aria-label="Task scope">
-        {(["All", "Work", "Personal"] as Scope[]).map((s) => (
-          <Button
-            variant="pill"
-            key={s}
-            aria-pressed={scope === s}
-            onClick={() => {
-              tasks.close();
-              setScope(s);
-            }}
-          >
-            {s}
-          </Button>
-        ))}
-      </div>
-  </>;
-  return (
-    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
-    <div className="library-view">
-      {!full&&listTools}
-      <div className="library-scroll">
-        {full&&listTools}
-        {[...tasks.edits.keys()].some(id=>id!==draft?.id)&&<Group title="Unsaved changes">
-          {[...tasks.edits.values()].filter(e=>e.draft.id!==draft?.id).map(e=>
-            <Button variant="row" key={e.draft.id} onClick={()=>{
-              setScope("All");tasks.setQuery("");tasks.open(e.draft.id);
-            }}>{e.draft.title||"Untitled task"}</Button>)}
-        </Group>}
-        {!full&&draft&&anchor&&!filtered.some(t=>t.id===anchor.id)&&fields(draft,true)}
-        {(["Pinned", ...groupNames] as const).map((name) => {
-          const rows = filtered.filter(t => library.taskPinned(t) ? name==="Pinned" : groupOf(t,today)===name);
-          if(name==="Pinned")rows.sort((a,b)=>library.prefs.pinnedTaskIds.indexOf(library.taskPinId(a))-library.prefs.pinnedTaskIds.indexOf(library.taskPinId(b)));
-          if (!rows.length) return null;
-          return (
-            <Group key={name} title={name}>
-              {rows.map((t) =>
-                !full && draft && t.id === anchor?.id ? (
-                  fields(draft, true)
-                ) : (
-                  <div className="task-row" key={t.id} data-done={t.done}>
-                    <IconButton
-                      variant="ring"
-                      label={`${t.done ? "Reopen" : "Complete"} task: ${t.title}`}
-                      onClick={() => toggleTask(t.id)}
-                    >
-                      {t.done ? (
-                        <CheckCircle size={21} />
-                      ) : (
-                        <Circle size={21} />
-                      )}
-                    </IconButton>
-                    <Button
-                      variant="quiet"
-                      className="task-open"
-                      data-record-id={t.id}
-                      aria-expanded={t.id === anchor?.id}
-                      aria-label={`Open task: ${t.title}`}
-                      onClick={() => tasks.open(t.id)}
-                    >
-                      <span className="library-row-text">
-                        <strong>{t.title}</strong>
-                        <small>
-                          <FileText size={13} />
-                          {sourceName(t.noteId)}
-                        </small>
-                      </span>
-                      <span className="task-meta">
-                        {t.priority !== "Normal" && (
-                          <span>
-                            <Flag size={13} />
-                            {t.priority}
-                          </span>
-                        )}
-                        {t.due !== today && t.due && (
-                          <span>
-                            <CalendarBlank size={13} />
-                            {formatDate(t.due)}
-                          </span>
-                        )}
-                        {t.time && <span>{t.time}</span>}
-                      </span>
-                    </Button>
-                  </div>
-                ),
-              )}
-            </Group>
-          );
-        })}
-        {!filtered.length && (
-          <p className="library-empty">
-            {needle ? "No matching tasks." : "No tasks in this view."}
-          </p>
-        )}
-      </div>
-      <SearchDock
-        label="Search tasks"
-        query={query}
-        onChange={(value) => {
-          tasks.close();
-          tasks.setQuery(value);
-        }}
-        createLabel="New task"
-        onCreate={newTask}
-      />
-    </div>
-    {full && <DesktopRecord kind="task" create={newTask}>{draft && fields(draft, !!anchor)}</DesktopRecord>}
-    </div>
-  );
+  return draft ? fields(draft, !!anchor) : null;
 }

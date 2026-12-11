@@ -2,14 +2,18 @@ import JarvisCore
 import SwiftUI
 
 private enum JarvisActivitySheetMetrics {
-    static let chatSheetRowSpacing: CGFloat = 16
+    static let titleSize: CGFloat = 20
+    static let bodySize: CGFloat = 14.5
+    static let noteSize: CGFloat = 12.5
 }
 
 struct JarvisActivitySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
     @State private var expandedGroups = Set<String>()
+    @State private var tab: Tab = .needsYou
     @ObservedObject var model: JarvisChatModel
     let kind: ActivitySheetKind
     let onOpenTask: (String) -> Void
@@ -25,81 +29,18 @@ struct JarvisActivitySheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                header
                 ScrollView {
-                VStack(alignment: .leading, spacing: JarvisActivitySheetMetrics.chatSheetRowSpacing) {
-                    pageHead(model.nowFeed)
-                    let presentation = model.backgroundPresentation
-                    if model.nowFeed == nil {
-                        if !presentation.actionable.isEmpty { failedTaskSection(presentation.actionable) }
-                        if !presentation.running.isEmpty { backgroundTaskSection }
-                        if !presentation.quiet.isEmpty { quietFailureGroup(presentation.quiet) }
+                    VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                        tabBar
+                        content
                     }
-                    if let error = model.activityError, model.nowFeed == nil {
-                        JarvisStateView(
-                            title: copy(.activityUnavailable),
-                            detail: error,
-                            systemImage: "wifi.slash",
-                            identifier: "activity.error",
-                            action: AnyView(JarvisIconButton(
-                                title: copy(.activityRetry),
-                                systemImage: "arrow.clockwise",
-                                identifier: "activity.retry"
-                            ) { Task { await model.refreshActivity() } }
-                            )
-                        )
-                    } else if let feed = model.nowFeed {
-                        let hasActivity = model.shouldShowNowBar
-                        if let error = model.activityError {
-                            HStack {
-                                Text(error)
-                                    .font(.footnote)
-                                    .foregroundStyle(JarvisStatusRole.failure.color)
-                                Spacer()
-                                JarvisIconButton(
-                                    title: copy(.activityRetry),
-                                    systemImage: "arrow.clockwise",
-                                    identifier: "activity.retry"
-                                ) { Task { await model.refreshActivity() } }
-                            }
-                        }
-                        if let message = model.activityMessage {
-                            Text(message)
-                                .font(.footnote)
-                                .foregroundStyle(JarvisTextTone.secondary.style)
-                                .accessibilityAddTraits(.updatesFrequently)
-                        }
-                        if !feed.running.isEmpty {
-                            runningSection(feed.running)
-                        }
-                        if !presentation.actionable.isEmpty { failedTaskSection(presentation.actionable) }
-                        if !presentation.running.isEmpty { backgroundTaskSection }
-                        ForEach(NowFeedActivityCategory.allCases, id: \.self) { category in
-                            let items = feed.items.filter { $0.category == category }
-                            if !items.isEmpty {
-                                activitySection(category, items: items)
-                            }
-                        }
-                        if !presentation.quiet.isEmpty {
-                            quietFailureGroup(presentation.quiet)
-                        }
-                        if !hasActivity {
-                            JarvisStateView(
-                                title: copy(.activityEmpty),
-                                systemImage: "checkmark.circle",
-                                identifier: "activity.empty"
-                            )
-                        }
-                    } else {
-                        JarvisLoadingView(title: copy(.activityLoading))
-                            .accessibilityIdentifier("notifications.loading")
-                    }
+                    .padding(.horizontal, theme.spacing.large)
+                    .padding(.bottom, theme.spacing.large)
                 }
-                .jarvisPadding(.large)
-            }
-            .scrollIndicators(.visible)
-            .accessibilityIdentifier("activity.list")
-            .refreshable { await model.refreshActivity() }
-            .jarvisPageHeader { header }
+                .scrollIndicators(.visible)
+                .accessibilityIdentifier("activity.list")
+                .refreshable { await model.refreshActivity() }
             }
             .jarvisAmbientBackground()
             .toolbar(.hidden, for: .navigationBar)
@@ -112,60 +53,211 @@ struct JarvisActivitySheet: View {
         }
     }
 
-    /// Title level with the shared glass buttons, inside the content so the sheet has one background and the
-    /// close button sits centred in its own circle rather than in a second toolbar capsule.
+    private enum Tab: String, CaseIterable {
+        case needsYou, running, updates
+    }
+
+    private static let needsYouCategories: Set<NowFeedActivityCategory> = [.attention, .credential, .alert]
+
+    private var feedItems: [NowFeedActivityItem] { model.nowFeed?.items ?? [] }
+    private var needsYouItems: [NowFeedActivityItem] {
+        feedItems.filter { Self.needsYouCategories.contains($0.category) }
+    }
+    private var updateItems: [NowFeedActivityItem] {
+        feedItems.filter { !Self.needsYouCategories.contains($0.category) }
+    }
+    private var confirmations: [PendingConfirmation] { model.nowFeed?.confirmations ?? [] }
+
+    private var needsYouCount: Int { model.needsYouCount }
+    private var runningCount: Int {
+        (model.nowFeed?.running.count ?? 0) + model.backgroundPresentation.running.count
+    }
+    private var updatesCount: Int { updateItems.count + model.backgroundPresentation.quiet.count }
+
+    /// The sheet title and its actions: Clear all (Updates tab only, update items only) and the accent Done. Items
+    /// that need you, and pending approvals, are never cleared in bulk.
     private var header: some View {
-        JarvisThemeHStack(alignment: .center, spacing: .medium) {
-            Text(copy(.activityTitle))
-                .font(.system(size: JarvisSwiftUITheme.baseline.typography.title, weight: .bold))
-                .foregroundStyle(JarvisTextTone.primary.style)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
+        let palette = design.palette
+        let items = updateItems
+        return HStack(spacing: theme.spacing.small) {
+            Text(copy(.activityNeedsYou))
+                .font(JarvisFont.font(size: JarvisActivitySheetMetrics.titleSize, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("page.title")
-            JarvisThemeHStack(spacing: .small) {
-                let items = model.nowFeed?.items ?? []
+            if tab == .updates {
                 JarvisIconButton(
                     title: copy(.clearAll),
                     systemImage: "trash",
                     identifier: "activity.clearAll",
                     isDisabled: items.isEmpty || !model.dismissingActivityIDs.isEmpty
                 ) { Task { await model.dismissActivities(items) } }
-                .accessibilityHint(model.nowFeed == nil
-                    ? copy(model.activityError == nil ? .activityLoading : .activityUnavailable)
-                    : (items.isEmpty ? copy(.activityEmpty) : ""))
-                JarvisIconButton(
-                    title: copy(.done),
-                    systemImage: "xmark",
-                    identifier: "chat.notifications.done"
-                ) { dismiss() }
             }
+            Button { dismiss() } label: {
+                Text(copy(.done)).foregroundStyle(palette.accentInk)
+            }
+            .buttonStyle(JarvisDesignButtonStyle(.ghost))
+            .accessibilityIdentifier("chat.notifications.done")
         }
-        .jarvisPadding(.horizontal, .large)
-        .jarvisPadding(.vertical, .small)
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.top, theme.spacing.small)
     }
 
-    private func pageHead(_ feed: JarvisNowFeed?) -> some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            if let feed {
-                JarvisPageHeadline(phrase: JarvisNotificationsPagePhrase.make(
-                    needsYou: model.backgroundPresentation.actionable.count,
-                    running: feed.running.count + model.backgroundPresentation.running.count,
-                    updates: feed.items.count,
-                    language: appLanguage
-                ))
+    private var tabBar: some View {
+        JarvisSegmentedBar(
+            title: copy(.activityTitle),
+            identifierPrefix: "activity.tab",
+            items: [
+                JarvisTabItem(tag: Tab.needsYou, title: "\(copy(.activityNeedsYou)) \(needsYouCount)",
+                              identifier: "activity.tab.needsYou"),
+                JarvisTabItem(tag: Tab.running, title: "\(copy(.activityRunning)) \(runningCount)",
+                              identifier: "activity.tab.running"),
+                JarvisTabItem(tag: Tab.updates, title: "\(copy(.activityUpdates)) \(updatesCount)",
+                              identifier: "activity.tab.updates"),
+            ],
+            selection: $tab
+        )
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        let presentation = model.backgroundPresentation
+        if let error = model.activityError, model.nowFeed == nil {
+            JarvisFailureNotice(
+                title: copy(.activityUnavailable),
+                message: error,
+                actionTitle: copy(.activityRetry)
+            ) { Task { await model.refreshActivity() } }
+            .accessibilityIdentifier("activity.error")
+        } else if model.nowFeed == nil && presentation.isEmpty {
+            JarvisLoadingView(title: copy(.activityLoading))
+                .accessibilityIdentifier("notifications.loading")
+        } else {
+            if let error = model.activityError {
+                JarvisFailureNotice(
+                    title: copy(.activityUnavailable),
+                    message: error,
+                    actionTitle: copy(.activityRetry)
+                ) { Task { await model.refreshActivity() } }
+                .accessibilityIdentifier("activity.error")
             }
-            JarvisPageHeroCard(title: copy(.activityOverview)) {
-                JarvisPageStatGrid(
-                    stats: [
-                        JarvisPageStat(id: "needs", value: feed.map { _ in model.backgroundPresentation.actionable.count }, label: copy(.activityNeedsYou), systemImage: "bell", tint: JarvisPalette.shared.primaryColor, isLoading: model.activityError == nil),
-                        JarvisPageStat(id: "running", value: feed.map { $0.running.count + model.backgroundPresentation.running.count }, label: copy(.activityRunning), systemImage: "bolt", tint: JarvisPalette.shared.primaryColor, isLoading: model.activityError == nil),
-                        JarvisPageStat(id: "updates", value: feed.map { $0.items.count }, label: copy(.activityUpdates), systemImage: "tray", isLoading: model.activityError == nil),
-                    ],
-                    language: appLanguage
-                )
+            if let message = model.activityMessage {
+                Text(message)
+                    .font(JarvisFont.font(size: JarvisActivitySheetMetrics.noteSize))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .accessibilityAddTraits(.updatesFrequently)
             }
-            .accessibilityIdentifier("notifications.hero")
+            switch tab {
+            case .needsYou: needsYouContent(presentation)
+            case .running: runningContent(presentation)
+            case .updates: updatesContent(presentation)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func needsYouContent(_ presentation: BackgroundTaskPresentation) -> some View {
+        if needsYouCount == 0 {
+            emptyState(title: "Nothing needs you.", message: "Jarvis lists it here when something does.",
+                       identifier: "activity.empty")
+        } else {
+            ForEach(confirmations, id: \.id) { confirmation in approvalCard(confirmation) }
+            if !presentation.actionable.isEmpty { failedTaskSection(presentation.actionable) }
+            ForEach(NowFeedActivityCategory.allCases.filter { Self.needsYouCategories.contains($0) }, id: \.self) { category in
+                let items = needsYouItems.filter { $0.category == category }
+                if !items.isEmpty { activitySection(category, items: items) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func runningContent(_ presentation: BackgroundTaskPresentation) -> some View {
+        if runningCount == 0 {
+            emptyState(title: "Nothing is running.", message: "Work Jarvis does in the background shows here.",
+                       identifier: "activity.empty")
+        } else {
+            if let running = model.nowFeed?.running, !running.isEmpty { runningSection(running) }
+            if !presentation.running.isEmpty { backgroundTaskSection }
+        }
+    }
+
+    @ViewBuilder
+    private func updatesContent(_ presentation: BackgroundTaskPresentation) -> some View {
+        if updatesCount == 0 {
+            emptyState(title: "No updates.", message: "Releases and other finished work show here.",
+                       identifier: "activity.empty")
+        } else {
+            ForEach(NowFeedActivityCategory.allCases.filter { !Self.needsYouCategories.contains($0) }, id: \.self) { category in
+                let items = updateItems.filter { $0.category == category }
+                if !items.isEmpty { activitySection(category, items: items) }
+            }
+            if !presentation.quiet.isEmpty { quietFailureGroup(presentation.quiet) }
+        }
+    }
+
+    private func emptyState(title: String, message: String, identifier: String) -> some View {
+        JarvisPanel(isFlush: true) {
+            JarvisEmptyState(title: title, message: message)
+        }
+        .accessibilityIdentifier(identifier)
+    }
+
+    /// One pending confirmation (the approval card): what Jarvis wants to do, when the request lapses, and
+    /// Decline / Approve. The backend takes only approve or reject, so there is no Change button.
+    private func approvalCard(_ confirmation: PendingConfirmation) -> some View {
+        let palette = design.palette
+        let busy = model.isResolving(confirmation)
+        return JarvisPanel(
+            title: approvalKindTitle(confirmation.actionKind),
+            subtitle: String(format: JarvisApprovalLocalization.string(.expires, language: appLanguage),
+                             locale: appLanguage.locale, arguments: [timeOnlyString(confirmation.expiresAt)])
+        ) {
+            Text(confirmation.summary)
+                .font(JarvisFont.font(size: JarvisActivitySheetMetrics.bodySize, weight: .medium))
+                .foregroundStyle(palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: theme.spacing.small) {
+                Spacer(minLength: 0)
+                Button {
+                    Task { await model.resolve(confirmation, decision: .reject) }
+                } label: {
+                    Text(model.isResolving(confirmation, decision: .reject)
+                        ? JarvisApprovalLocalization.string(.sending, language: appLanguage)
+                        : JarvisApprovalLocalization.string(.decline, language: appLanguage))
+                }
+                .buttonStyle(JarvisDesignButtonStyle(.standard))
+                .accessibilityIdentifier("activity.confirmation.decline.\(confirmation.id)")
+                Button {
+                    Task { await model.resolve(confirmation, decision: .approve) }
+                } label: {
+                    Text(model.isResolving(confirmation, decision: .approve)
+                        ? JarvisApprovalLocalization.string(.sending, language: appLanguage)
+                        : JarvisApprovalLocalization.string(.approve, language: appLanguage))
+                }
+                .buttonStyle(JarvisDesignButtonStyle(.primary))
+                .accessibilityIdentifier("activity.confirmation.approve.\(confirmation.id)")
+            }
+            .disabled(model.fixtureMode || busy)
+            if model.fixtureMode {
+                Text(copy(.activityFixtureApproval))
+                    .font(JarvisFont.font(size: JarvisActivitySheetMetrics.noteSize))
+                    .foregroundStyle(palette.inkFaint)
+            }
+        }
+        .accessibilityIdentifier("activity.confirmation.\(confirmation.id)")
+    }
+
+    private func approvalKindTitle(_ kind: ConfirmationActionKind) -> String {
+        switch kind {
+        case .merge: "Merge"
+        case .delete: "Delete"
+        case .sendMail: "Send email"
+        case .calendarChange: copy(.activityCalendarChange)
+        case .createRepository: "Create repository"
+        case .computerUse: "Computer use"
+        case .spendMoney: "Spend money"
+        case .other: "Approval"
         }
     }
 
@@ -392,6 +484,16 @@ struct JarvisActivitySheet: View {
         case .credential: copy(.activityCredential)
         case .alert: copy(.activityAlert)
         }
+    }
+
+    private func timeOnlyString(_ value: String) -> String {
+        var parser = ISO8601DateFormatter()
+        let date = parser.date(from: value) ?? {
+            parser.formatOptions.insert(.withFractionalSeconds)
+            return parser.date(from: value)
+        }()
+        guard let date else { return value }
+        return DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .short)
     }
 
     private func timeString(_ value: String) -> String {

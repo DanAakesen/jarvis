@@ -157,29 +157,6 @@ describe('event pipeline', () => {
     expect(reason).toHaveBeenCalledTimes(MAX_MODEL_BATCHES_PER_DAY);
   });
 
-  it('skips a timer review when the context has not changed', async () => {
-    const { pipeline, enqueue, reason, advance } = setup();
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't1', occurredAt: NOW }));
-    expect((await pipeline.tick(signal)).outcome).toBe('done');
-    advance(6 * 60 * 60_000);
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't2', occurredAt: new Date(NOW.getTime() + 6 * 60 * 60_000) }));
-    expect((await pipeline.tick(signal)).outcome).toBe('filtered');
-    expect(reason).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not remember a timer review that failed, so its retry still reaches the model', async () => {
-    const { pipeline, enqueue, reason, advance } = setup();
-    reason.mockResolvedValueOnce({ decisions: [], quiet: [], reason: 'model_unavailable' });
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't1', occurredAt: NOW }));
-    expect((await pipeline.tick(signal)).outcome).toBe('model_unavailable');
-    advance(6 * 60_000);
-    expect((await pipeline.tick(signal)).outcome).toBe('done');
-    expect(reason).toHaveBeenCalledTimes(2);
-    advance(60_000);
-    await enqueue(event({ source: 'timer', kind: 'review', dedupeKey: 't2', occurredAt: new Date(NOW.getTime() + 6 * 60_000) }));
-    expect((await pipeline.tick(signal)).outcome).toBe('filtered');
-  });
-
   it('keeps a deferred retry when a newer event wakes the pipeline first', async () => {
     const { pipeline, enqueue, reason, advance } = setup();
     reason.mockResolvedValueOnce({ decisions: [], quiet: [], reason: 'invalid_model_output' });

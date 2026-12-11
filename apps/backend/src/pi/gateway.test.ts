@@ -1,6 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
@@ -456,7 +456,7 @@ describe('PI gateway', () => {
 
     it('shares the trusted context, environment, compact situation and tool overview with the first chat turn', async () => {
       const environment = buildPiEnvironment({ BACKEND_CONTAINER_APP_RESOURCE_ID: containerApp });
-      const context = buildPiContext(defaultSettings, defaultAwayModeState, environment);
+      const context = buildPiContext(defaultSettings, environment);
       const { gateway, calls, run, setSituation } = setup([reply, reply], { context: async () => context });
       const situation = '[Current PI situational state from Jarvis.]\n{"revision":2,"freshSources":["calendar"]}';
       setSituation(situation);
@@ -478,7 +478,7 @@ describe('PI gateway', () => {
       const context = buildPiContext({
         ...defaultSettings,
         identity: { ...defaultSettings.identity, description },
-      }, defaultAwayModeState);
+      });
       const soul = context.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
       expect(soul).toContain(description);
 
@@ -503,6 +503,33 @@ describe('PI gateway', () => {
       expect(turnLogs.slice(0, 2).map(({ channel, contextAttached, contextResent }) => [channel, contextAttached, contextResent]))
         .toEqual([['voice', true, false], ['chat', false, false]]);
       expect(JSON.stringify(turnLogs)).not.toContain(description);
+    });
+
+    it('adds shared internal-browser hints on Windows Chat and Voice turns and uses the internal-browser default when unshared', async () => {
+      const { gateway, calls } = setup([reply, reply, reply]);
+      const signal = new AbortController().signal;
+      for await (const chunk of gateway.stream({
+        messageId: '61', sessionId: '7', text: 'Can you see the browser window?', windowsSurface: 'browser', windowsTabShared: true,
+      }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({
+        messageId: '62', sessionId: '7', text: 'Open the browser', windowsSurface: 'browser',
+      }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({
+        messageId: '63', sessionId: '7', text: 'What is on this page?', channel: 'voice', windowsSurface: 'browser', windowsVoiceTabShared: true,
+      }, '', signal)) void chunk;
+
+      const texts = turnTexts(calls);
+      expect(texts).toHaveLength(3);
+      expect(texts[0]).toContain('The owner shared the originating internal browser tab for this turn.');
+      expect(texts[0]).toContain('make ONE call with mode "observe"');
+      expect(texts[0]).toContain('ONLY when Dan explicitly asks for the external browser (Chrome)');
+      expect(texts[0]).not.toContain('ask Dan to share the tab before reading');
+      expect(texts[1]).not.toContain('The owner shared the originating internal browser tab for this turn.');
+      expect(texts[1]).toContain('By default, web navigation');
+      expect(texts[1]).toContain('internal browser');
+      expect(texts[2]).toContain('The owner shared the originating internal browser tab for this call.');
+      expect(texts[2]).toContain('explicitly shared with this turn');
+      expect(texts[2]).toContain('make ONE call with mode "observe"');
     });
   });
 
@@ -616,6 +643,63 @@ describe('PI gateway', () => {
     turnFirst.setSituation('NEWER SITUATION');
     expect(await turnFirst.gateway.warm(new AbortController().signal)).toMatchObject({ alreadyWarm: false });
     expect(inputs(turnFirst.calls)[1]).toContain('NEWER SITUATION');
+  });
+
+  it('hands Chat and Voice their live turn reference on the first line, where the instructions say it is, after a warm-up too', async () => {
+    const instructions = readFileSync(new URL('../../../../agents/pi/instructions.md', import.meta.url), 'utf8');
+    expect(instructions).toContain('Each message from Dan starts with one line: `[Turn jt-... | local time]`.');
+    expect(instructions).toContain('Only the first line of a message counts');
+    const live: boolean[] = [];
+    const answer = (text: string) => (call: Call) => { live.push(registry.resolve(turnOf(call)) !== undefined); return sse(delta(text), completed(1, 0, 1)); };
+    const { gateway, calls, registry, setSituation } = setup([() => sse(delta('ready'), completed(1, 0, 1)), answer('Sunny'), answer('Sunny')]);
+    await gateway.warm(new AbortController().signal);
+    // New situation: the turn carries the whole context between its turn line and Dan's words.
+    setSituation('SITUATION BLOCK');
+    const replies: ConversationAgentChunk[] = [];
+    for (const channel of ['chat', 'voice'] as const) {
+      for await (const chunk of gateway.stream({
+        messageId: '42', sessionId: '7', text: 'Weather tomorrow?', channel, proactiveContext: 'PI told Dan about the calendar.',
+      }, 'Bearer x', new AbortController().signal)) replies.push(chunk);
+    }
+    expect(replies).toEqual(['Sunny', 'Sunny']);
+    const [warmup, ...turns] = calls.filter(call => call.url.includes('/responses'))
+      .map(call => (call.body!.input as Array<{ content: string }>)[0]!.content.split('\n'));
+    // The warm-up is a message in the owner's conversation too: its own marker comes first, and it has no turn line.
+    expect(warmup![0]).toBe('[Session start | 2026-11-15 17:00 Europe/Copenhagen]');
+    expect(warmup!.slice(0, 2).join('\n')).toContain('Each message from Dan starts with its own [Turn jt-... | local time] line.');
+    expect(warmup!.some(line => line.startsWith('[Turn '))).toBe(false);
+    expect(turns).toHaveLength(2);
+    for (const lines of turns) {
+      expect(lines[0]).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]$/u);
+      expect(lines.filter(line => line.startsWith('[Turn ')).length).toBe(1);
+      expect(lines.at(-1)).toBe('Weather tomorrow?');
+    }
+    expect(turns[0]).toContain('SITUATION BLOCK');
+    expect(live).toEqual([true, true]);
+  });
+
+  it('forgets the conversation after a warm-up stopped mid-stream, so the next turn starts fresh with its turn line first', async () => {
+    const started = Promise.withResolvers<void>();
+    const { gateway, calls, store, run } = setup([
+      () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode(frame({ type: 'response.created', response: { id: 'resp_warm' } }))); },
+        pull() { started.resolve(); },
+      }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } }),
+      () => sse(delta('Sunny'), completed(1, 0, 1)),
+    ]);
+    const stop = new AbortController();
+    const warming = gateway.warm(stop.signal);
+    await started.promise;
+    stop.abort();
+    await expect(warming).rejects.toThrow();
+    expect(calls.some(call => call.url.includes('/responses/resp_warm/cancel'))).toBe(true);
+    expect(await store.getConversation(owner, new AbortController().signal)).toBeNull();
+    expect(await run('Weather tomorrow?')).toEqual(['Sunny']);
+    const turn = calls.filter(call => call.url.includes('/responses?')).at(-1)!;
+    expect(turn.body!.conversation).toBe('conv_2');
+    const lines = (turn.body!.input as Array<{ content: string }>)[0]!.content.split('\n');
+    expect(lines[0]).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]$/u);
+    expect(lines).toContain('CONTEXT BLOCK');
   });
 
   it('never lets a warm-up and a chat turn overlap on the one conversation, whichever starts first', async () => {

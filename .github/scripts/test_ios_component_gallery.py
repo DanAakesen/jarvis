@@ -16,8 +16,24 @@ VISIBLE_COMPONENTS = (
     "JarvisPeriodSelector", "JarvisHistoryPeriodSelector", "JarvisTextButton", "JarvisStatusPill",
     "JarvisLabelledMenu", "JarvisPanelGrabber", "JarvisSettingsSwitch", "JarvisShutterButton",
     "JarvisSheetConfirmButton", "JarvisSheetCloseButton", "JarvisOrb", "JarvisOrbButton",
-    "JarvisComposerIconButton", "JarvisComposerMenuButton", "JarvisWaveform",
+    "JarvisComposerIconButton", "JarvisComposerMenuButton", "JarvisComposerTrailingButton", "JarvisComposerLights",
+    "JarvisLiveIcon", "JarvisWaveform",
     "JarvisList", "JarvisForm", "JarvisScrollPageScaffold", "JarvisStateView",
+    # The approved design's components (JarvisDesignComponents, JarvisCharts, JarvisAppShell).
+    "JarvisChip", "JarvisCount", "JarvisStatusMark", "JarvisDelta", "JarvisFreshness", "JarvisNotSentMark",
+    "JarvisField", "JarvisToggleStyle", "JarvisCheckMark", "JarvisSlider", "JarvisUnderlineTabs",
+    "JarvisDesignButtonStyle", "JarvisPanel", "JarvisGroupHeading", "JarvisKpiTile", "JarvisSparkline",
+    "JarvisBarChart", "JarvisTimeSeries", "JarvisLegend", "JarvisBulletMeter", "JarvisSplitBar", "JarvisHeatmap",
+    "JarvisStackedBarChart",
+    "JarvisToast", "JarvisEmptyState", "JarvisFailureNotice", "JarvisStatusBanner", "JarvisSkeletonLine",
+    "JarvisTaskRow", "JarvisMessageBubble", "JarvisReply", "JarvisComposer", "JarvisThemePicker",
+    "JarvisAppearanceRow", "JarvisStatusDot", "JarvisStatusStrip", "JarvisKeyValueRow", "JarvisShareBarRow",
+    "JarvisInlineTag", "JarvisOpsOpenCard", "JarvisOpsRow", "JarvisOpsTable", "JarvisFeedbackPair",
+    "JarvisFloatingBar", "JarvisFloatingBarTabs", "JarvisFloatingBarMenu", "JarvisSearchBar",
+    "JarvisBottomNavigation",
+    # First run and the gate (JarvisDesignComponents).
+    "JarvisBrandMark", "JarvisGateText", "JarvisLargeButton", "JarvisNote", "JarvisFaceTile", "JarvisPermissionList",
+    "JarvisGatePage",
 )
 
 

@@ -1,6 +1,6 @@
 import type { BrowserDecision, BrowserJevPlanner, BrowserTextModel } from '../../../core/browser-agent.js';
 import type { WorkspaceCommandBroker } from '../../../core/workspace-commands.js';
-import type { PcActDecision, PcActPlanner, PcActVisionModel } from '../../../pc-bridge/pc-act.js';
+import type { PcActDecision, PcActPlanner, PcActVisionModel } from '../../../pc/pc-act.js';
 import type { ScreenFrameUsageStore, ScreenVisionModel } from '../../../vision/screen.js';
 import type { VisionWatchUsageStore } from '../../../vision/watch.js';
 

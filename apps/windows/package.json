@@ -11,16 +11,16 @@
   "scripts": {
     "setup:electron": "install-electron",
     "dev": "vite --host 127.0.0.1 --port 5178 --strictPort",
-    "build": "tsc --noEmit && vite build && node scripts/build-dictation.mjs",
+    "build": "tsc --noEmit && vite build && node scripts/build-dictation.mjs && node scripts/build-pc-host.mjs",
     "package:windows": "npm run build && node scripts/package-windows.mjs",
     "start": "node scripts/start-electron.mjs --production",
     "start:dev": "node scripts/build-dictation.mjs && node scripts/start-electron.mjs",
-    "test": "node --test tests/*.test.mjs",
-    "check:orb": "node scripts/sync-orb.mjs --check",
-    "sync:orb": "node scripts/sync-orb.mjs"
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@azure/msal-node": "7.2.3",
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
     "@jarvis/contracts": "file:../../packages/contracts",
     "@phosphor-icons/react": "2.1.10",
     "motion": "14.10.1",

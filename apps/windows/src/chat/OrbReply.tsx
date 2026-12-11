@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUpRight, Stop, X } from "@phosphor-icons/react";
+import { Check, Stop, X } from "@phosphor-icons/react";
 import { Activity } from "./ChatView";
-import { Button, IconButton } from "../ui/Controls";
+import { write } from "../ui/CopyAction";
 import type { PreviewChat } from "./usePreviewChat";
+/** What Jarvis says while the widget is folded: one card with the newest replies, beside the orb or under the mini bar. */
 export function OrbReply({
   chat,
   rows,
   layout,
   reduced,
   onOpen,
+  bar,
 }: {
+  /** Under the mini bar, which has its own field to answer in. */
+  bar: boolean;
   chat: PreviewChat;
   rows: {id:string;kind:string;text:string}[];
   layout: {
@@ -25,13 +29,16 @@ export function OrbReply({
 }) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
+  const [copied, setCopied] = useState("");
+  const newest = rows.filter(row => row.kind === "reply" && row.id !== "streaming").at(-1);
   const remaining = useRef(5000);
   const { busy, dispatch, state } = chat;
   useEffect(() => {
     remaining.current = 5000;
   }, [state.request, busy]);
   useEffect(() => {
-    if (busy || hovered || focused) return;
+    // Under the mini bar the reply stays until it is dismissed or answered; beside the orb it folds away by itself.
+    if (bar || busy || hovered || focused) return;
     const started = performance.now();
     const timer = window.setTimeout(
       () => dispatch({ type: "dismiss-reply", request: state.request }),
@@ -44,13 +51,13 @@ export function OrbReply({
         remaining.current - (performance.now() - started),
       );
     };
-  }, [busy, state.request, hovered, focused, dispatch]);
+  }, [bar, busy, state.request, hovered, focused, dispatch]);
   const footerStatus =
     rows.some((row: { kind: string }) => row.kind === "reply") &&
     (chat.busy || chat.state.phase === "stopped");
   return (
     <motion.aside
-      className="orb-reply"
+      className="jv jv-wpop orb-reply"
       data-interactive
       data-above={layout.above}
       aria-label="Jarvis replies"
@@ -125,34 +132,23 @@ export function OrbReply({
           ))}
         </AnimatePresence>
       </ol>
-      <div className="orb-reply-actions">
+      <div className="jv-wpop__row">
         {footerStatus ? (
           <Activity chat={chat} />
         ) : (
           <>
-            <Button variant="quiet" onClick={()=>onOpen()}>
-              Open chat
-              <ArrowUpRight size={14} />
-            </Button>
-            {!chat.live && <span className="reply-preview">Preview</span>}
+            <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => onOpen(newest?.id)}>Open chat</button>
+            {bar
+              ? <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" disabled={!newest?.text} title={copied === "failed" ? "Copy failed. Open the chat and select the text." : undefined}
+                  onClick={() => { void write(newest!.text).then(() => "done", () => "failed").then(mark => { setCopied(mark); window.setTimeout(() => setCopied(""), 2400); }); }}>
+                  {copied === "done" && <Check size={13} aria-hidden="true" />}{copied === "done" ? "Copied" : copied === "failed" ? "Copy failed" : "Copy"}</button>
+              : <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => onOpen()}>Reply</button>}
+            {!chat.live && <span className="jv-faint">Preview</span>}
           </>
         )}
-        <span className="orb-reply-controls">
-          {chat.busy && (
-            <IconButton
-              label="Stop reply"
-              onClick={() => chat.dispatch({ type: "stop" })}
-            >
-              <Stop size={15} />
-            </IconButton>
-          )}
-          <IconButton
-            label="Dismiss reply rows"
-            onClick={() => chat.dispatch({ type: "dismiss-reply" })}
-          >
-            <X size={15} />
-          </IconButton>
-        </span>
+        <span className="jv-grow" />
+        {chat.busy && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Stop reply" title="Stop reply" onClick={() => chat.dispatch({ type: "stop" })}><Stop size={14} aria-hidden="true" /></button>}
+        <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Dismiss reply rows" title="Dismiss" onClick={() => chat.dispatch({ type: "dismiss-reply" })}><X size={14} aria-hidden="true" /></button>
       </div>
     </motion.aside>
   );

@@ -8,6 +8,45 @@ export const healthViewIds = Object.freeze({
 export const healthModuleId = 'health';
 export const healthContractVersion = 1;
 
+/** Fixed muscle groups recorded on a workout entry; Cardio is included alongside strength groups. */
+export const workoutMuscleGroups = Object.freeze([
+  'Chest',
+  'Back',
+  'Shoulders',
+  'Biceps',
+  'Triceps',
+  'Forearms',
+  'Core',
+  'Glutes',
+  'Quads',
+  'Hamstrings',
+  'Calves',
+  'Cardio',
+]);
+const workoutMuscleGroupSet = new Set(workoutMuscleGroups);
+export function isWorkoutMuscleGroup(value) {
+  return typeof value === 'string' && workoutMuscleGroupSet.has(value);
+}
+
+/** Legacy single-session workout categories retained for installed clients and older rows. */
+export const workoutSessionTypes = Object.freeze([
+  'chest_triceps_core',
+  'back_biceps_core',
+  'arms_shoulders',
+  'legs_core',
+  'cardio',
+  'other',
+]);
+
+/** Supported day-window query values and row-limit bounds for GET /health/workouts. */
+export const workoutHistoryDays = Object.freeze([7, 14, 30, 90, 182, 365]);
+const workoutHistoryDaysSet = new Set(workoutHistoryDays);
+export function isWorkoutHistoryDays(value) {
+  return typeof value === 'number' && workoutHistoryDaysSet.has(value);
+}
+export const workoutHistoryDefaultLimit = 50;
+export const workoutHistoryMaxLimit = 500;
+
 const legacyQuerySources = Object.freeze({
   metrics: 'daily.health.metrics',
   sleep: 'daily.health.sleep',

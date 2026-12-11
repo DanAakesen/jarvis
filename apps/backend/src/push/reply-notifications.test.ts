@@ -276,6 +276,8 @@ describe('reply notification contract', () => {
         alert: { title: 'Jarvis', body: 'Design review moved to 10:30' },
       },
     });
+    // Only a message Jarvis started may show a banner in an open app.
+    expect(payload).not.toHaveProperty('proactive');
   });
 
   it('keeps a full multiline proactive message in the alert and deep-links to the exact message', () => {
@@ -285,7 +287,7 @@ describe('reply notification contract', () => {
       ...delivery(), messageId, proactiveText, notificationTitle: 'Morning check-in',
     }).toString('utf8'));
     expect(payload).toEqual({
-      kind: 'reply', sessionID: '41', messageID: messageId,
+      kind: 'reply', proactive: true, sessionID: '41', messageID: messageId,
       aps: {
         'thread-id': 'jarvis.reply', category: 'jarvis.reply', sound: 'default',
         alert: { title: 'Morning check-in', body: proactiveText },

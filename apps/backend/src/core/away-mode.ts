@@ -1,6 +1,4 @@
-import type { FastifyRequest } from 'fastify';
 import { presenceModes, type PresenceMode, type PresenceSource } from '@jarvis/contracts';
-import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 
 export { presenceModes };
 export type { PresenceMode };
@@ -97,62 +95,3 @@ export function updatePresenceMode(
   }
   return { state: setPresenceMode(previous, mode, source, at) };
 }
-
-interface SetPresenceModeInput {
-  mode: PresenceMode;
-}
-
-function validPresenceModeInput(value: unknown): value is SetPresenceModeInput {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const input = value as Record<string, unknown>;
-  return Object.keys(input).length === 1 && isPresenceMode(input.mode);
-}
-
-interface SetAwayModeInput {
-  mode: 'on' | 'off';
-}
-
-function validAwayModeInput(value: unknown): value is SetAwayModeInput {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const input = value as Record<string, unknown>;
-  return Object.keys(input).length === 1 && (input.mode === 'on' || input.mode === 'off');
-}
-
-function presenceModeTool(name: string, legacy = false): JarvisTool {
-  const modes = legacy ? ['on', 'off'] : presenceModes;
-  return {
-    name,
-    description: legacy
-      ? 'Compatibility alias for set_presence_mode. Use it only to set away or present.'
-      : 'Use away for heading out, on_the_move for driving, and present when Dan is back. The change is reversible, needs no confirmation, and should be announced.',
-    inputSchema: {
-      type: 'object',
-      properties: { mode: { type: 'string', enum: [...modes] } },
-      required: ['mode'],
-      additionalProperties: false,
-    },
-    async execute(input: unknown, request: FastifyRequest) {
-      if (legacy ? !validAwayModeInput(input) : !validPresenceModeInput(input)) {
-        throw new ToolRefusal(legacy ? 'Choose away mode on or off.' : 'Choose present, away, or on the move.');
-      }
-      if (!request.principal && !request.agentPrincipal) {
-        throw new ToolRefusal('Dan’s identity could not be verified.');
-      }
-      const store = request.server.awayModeStore;
-      if (!store) throw new ToolRefusal('Presence mode is unavailable.');
-      const mode = legacy
-        ? (input as SetAwayModeInput).mode === 'on' ? 'away' : 'present'
-        : (input as SetPresenceModeInput).mode;
-      const state = await store.set(mode, 'manual');
-      const label = mode === 'on_the_move' ? 'On the move' : mode === 'present' ? 'Present' : 'Away';
-      return {
-        mode: state.mode,
-        away: state.mode !== 'present',
-        message: `Dan is now ${label.toLowerCase()}.`,
-      };
-    },
-  };
-}
-
-export const setPresenceModeTool = presenceModeTool('set_presence_mode');
-export const setAwayModeTool = presenceModeTool('set_away_mode', true);

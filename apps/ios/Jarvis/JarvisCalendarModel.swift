@@ -1,0 +1,530 @@
+import JarvisCore
+import SwiftUI
+
+enum JarvisCalendarMode: String, CaseIterable, Identifiable {
+    case agenda, week, month
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .agenda: "Agenda"
+        case .week: "Week"
+        case .month: "Month"
+        }
+    }
+}
+
+/// What a load of the visible window ended in. `stale` keeps the earlier events on screen with their time.
+enum JarvisCalendarLoadState: Equatable {
+    case idle, loading, loaded
+    case offline
+    case failed
+}
+
+/// One short message above the bottom of the page, with an optional action (Undo, Retry).
+struct JarvisCalendarToast: Identifiable {
+    let id = UUID()
+    var text: String
+    var systemImage: String?
+    var actionTitle: String?
+    var action: (() -> Void)?
+}
+
+/// A moved repeating event waits here until the owner says whether the change is for this one or all.
+struct JarvisCalendarPendingMove: Identifiable {
+    let id = UUID()
+    let entry: JarvisTodayCalendarEntry
+    let start: Date
+}
+
+enum JarvisCalendarMoveScope { case occurrence, all }
+
+/// Asked when a new event or a "this and later" change is still unsent and another editor is about to replace it.
+struct JarvisCalendarUnsavedPrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    let isNew: Bool
+}
+
+enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
+
+/// The Calendar page's state: the window being shown, the calendars and which of them are on, the editor that is
+/// open, search and the short messages. Reads and writes go through `JarvisBackendCalendarSource`.
+@MainActor @Observable final class JarvisCalendarModel {
+    private static let visibilityKey = "jarvis.calendar.visibility"
+    private static let newEventKey = "jarvis.calendar.newEventCalendar"
+
+    let source: JarvisBackendCalendarSource?
+    let calendar: Calendar
+    let format: JarvisCalendarFormat
+    private let onChanged: () async -> Void
+
+    var mode: JarvisCalendarMode = .agenda
+    var selectedDay: Date
+    var now = Date()
+
+    var calendars: [JarvisCalendarInfo] = []
+    var needsConsent = false
+    var calendarsLoaded = false
+    var calendarsFailed = false
+    private var visibility: [String: Bool]
+    private var preferredNewCalendar: String?
+
+    var events: [JarvisTodayCalendarEntry] = []
+    var state = JarvisCalendarLoadState.idle
+    var lastSynced: Date?
+    var truncated = false
+    var failedCalendarIds: [String] = []
+    @ObservationIgnored private var loadToken = 0
+    var refreshStamp = 0
+
+    var isSearching = false
+    var searchText = ""
+    var searchResults: [JarvisTodayCalendarEntry] = []
+    var searchState = JarvisCalendarLoadState.idle
+    @ObservationIgnored private var searchToken = 0
+
+    var editor: JarvisCalendarEditSession?
+    var toast: JarvisCalendarToast?
+    var pendingMove: JarvisCalendarPendingMove?
+    /// A new event or a "this and later" change is waiting for the owner to choose before another editor opens.
+    var unsavedPrompt: JarvisCalendarUnsavedPrompt?
+    var isCalendarsPresented = false
+    @ObservationIgnored private var movingIds: Set<String> = []
+    @ObservationIgnored private var unsavedAnswer: CheckedContinuation<JarvisCalendarUnsavedChoice, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var isReplacingEditor = false
+    /// DEBUG launch arguments run once, after the first load.
+    @ObservationIgnored var launchApplied = false
+
+    init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage, calendar: Calendar,
+         onChanged: @escaping () async -> Void) {
+        self.source = source
+        self.calendar = calendar
+        self.format = JarvisCalendarFormat(calendar: calendar, language: language)
+        self.onChanged = onChanged
+        selectedDay = calendar.startOfDay(for: Date())
+        visibility = UserDefaults.standard.dictionary(forKey: Self.visibilityKey) as? [String: Bool] ?? [:]
+        preferredNewCalendar = UserDefaults.standard.string(forKey: Self.newEventKey)
+    }
+
+    // MARK: Window
+
+    /// The days the current view needs, as a half-open interval.
+    var window: DateInterval {
+        switch mode {
+        case .agenda:
+            let first = format.weekStart(selectedDay)
+            return DateInterval(start: first, end: format.addDays(JarvisCalendarMetrics.agendaDays, to: first))
+        case .week:
+            let first = format.weekStart(selectedDay)
+            return DateInterval(start: first, end: format.addDays(7, to: first))
+        case .month:
+            let grid = format.monthGrid(of: selectedDay)
+            let first = grid.first ?? selectedDay
+            return DateInterval(start: first, end: format.addDays(grid.count, to: first))
+        }
+    }
+
+    /// Changes whenever something the load depends on changes; the page reloads on it.
+    var loadKey: String {
+        "\(window.start.timeIntervalSince1970)-\(window.end.timeIntervalSince1970)-\(visibleIdsKey)-\(refreshStamp)"
+    }
+
+    func goToToday() {
+        selectedDay = calendar.startOfDay(for: Date())
+        now = Date()
+    }
+
+    func shift(by steps: Int) {
+        switch mode {
+        case .agenda, .week:
+            selectedDay = format.addDays(steps * 7, to: selectedDay)
+        case .month:
+            selectedDay = calendar.date(byAdding: .month, value: steps, to: selectedDay) ?? selectedDay
+        }
+    }
+
+    func entries(on day: Date) -> [JarvisTodayCalendarEntry] {
+        events.filter { $0.covers(day, calendar: calendar) }
+            .sorted { first, second in
+                if first.isAllDay != second.isAllDay { return first.isAllDay }
+                return (first.start, first.id) < (second.start, second.id)
+            }
+    }
+
+    // MARK: Calendars
+
+    var visibleCalendarIds: [String] {
+        calendars.filter { isShown($0) }.map(\.id)
+    }
+
+    private var visibleIdsKey: String { visibleCalendarIds.joined(separator: ",") }
+
+    func isShown(_ info: JarvisCalendarInfo) -> Bool {
+        visibility[info.id] ?? info.selected
+    }
+
+    func setShown(_ info: JarvisCalendarInfo, _ shown: Bool) {
+        visibility[info.id] = shown
+        UserDefaults.standard.set(visibility, forKey: Self.visibilityKey)
+    }
+
+    var writableCalendars: [JarvisCalendarInfo] { calendars.filter { !$0.isReadOnly } }
+
+    /// Where a new event goes: the calendar Dan chose, else the main one.
+    var newEventCalendar: JarvisCalendarInfo? {
+        if let preferredNewCalendar, let match = writableCalendars.first(where: { $0.id == preferredNewCalendar }) {
+            return match
+        }
+        return JarvisCalendarList(needsConsent: needsConsent, calendars: calendars).defaultWritable
+    }
+
+    func setNewEventCalendar(_ info: JarvisCalendarInfo) {
+        preferredNewCalendar = info.id
+        UserDefaults.standard.set(info.id, forKey: Self.newEventKey)
+    }
+
+    func info(for entry: JarvisTodayCalendarEntry) -> JarvisCalendarInfo? {
+        if let id = entry.calendarId, let match = calendars.first(where: { $0.id == id }) { return match }
+        return calendars.first(where: \.primary)
+    }
+
+    func colourSlot(for entry: JarvisTodayCalendarEntry) -> Int {
+        let index = calendars.firstIndex { $0.id == (entry.calendarId ?? info(for: entry)?.id) } ?? 0
+        return JarvisCalendarColour.slot(forHex: info(for: entry)?.colour, fallbackIndex: index)
+    }
+
+    func colourSlot(for info: JarvisCalendarInfo) -> Int {
+        JarvisCalendarColour.slot(forHex: info.colour, fallbackIndex: calendars.firstIndex { $0.id == info.id } ?? 0)
+    }
+
+    func colourSlot(calendarId: String?) -> Int {
+        guard let match = calendars.first(where: { $0.id == calendarId }) ?? calendars.first(where: \.primary) else {
+            return 0
+        }
+        return colourSlot(for: match)
+    }
+
+    func discardEditor() {
+        editor?.cancelPending()
+        editor = nil
+    }
+
+    func isReadOnly(_ entry: JarvisTodayCalendarEntry) -> Bool {
+        entry.readOnly == true || info(for: entry)?.isReadOnly == true
+    }
+
+    func name(of entry: JarvisTodayCalendarEntry) -> String? { info(for: entry)?.name }
+
+    @MainActor func loadCalendars() async {
+        guard let source else { return }
+        do {
+            let list = try await source.calendars()
+            calendars = list.calendars
+            needsConsent = list.needsConsent
+            calendarsFailed = false
+        } catch {
+            calendarsFailed = true
+        }
+        calendarsLoaded = true
+    }
+
+    func retryCalendars() {
+        Task {
+            await loadCalendars()
+            refresh()
+        }
+    }
+    // MARK: Events
+
+    @MainActor func load() async {
+        guard let source else {
+            state = .failed
+            return
+        }
+        if !calendarsLoaded { await loadCalendars() }
+        let range = window
+        let ids = needsConsent ? [] : visibleCalendarIds
+        if !calendars.isEmpty, ids.isEmpty {
+            events = []
+            state = .loaded
+            return
+        }
+        loadToken += 1
+        let token = loadToken
+        state = .loading
+        do {
+            let page = try await source.fetch(from: range.start, to: range.end, calendarIds: ids)
+            try Task.checkCancellation()
+            guard token == loadToken else { return }
+            events = page.entries
+            truncated = page.truncated
+            failedCalendarIds = page.failedCalendarIds
+            lastSynced = Date()
+            state = .loaded
+        } catch {
+            if Task.isCancelled || token != loadToken { return }
+            if case JarvisTodayDataError.offline = error { state = .offline } else { state = .failed }
+        }
+    }
+
+    /// Events from an earlier load are on screen but the last try failed.
+    var isStale: Bool { (state == .offline || state == .failed) && lastSynced != nil }
+
+    func refresh() { refreshStamp += 1 }
+
+    func didChange() async {
+        refresh()
+        await onChanged()
+    }
+
+    // MARK: Search
+
+    func beginSearch() {
+        isSearching = true
+        searchText = ""
+        searchResults = []
+        searchState = .idle
+    }
+
+    func endSearch() {
+        isSearching = false
+        searchText = ""
+        searchResults = []
+        searchState = .idle
+        searchToken += 1
+    }
+
+    @MainActor func runSearch() async {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let source, !query.isEmpty else {
+            searchResults = []
+            searchState = .idle
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(350))
+        if Task.isCancelled { return }
+        searchToken += 1
+        let token = searchToken
+        searchState = .loading
+        let today = calendar.startOfDay(for: Date())
+        let from = format.addDays(-JarvisCalendarMetrics.searchDaysBefore, to: today)
+        let to = format.addDays(JarvisCalendarMetrics.searchDays, to: from)
+        do {
+            let page = try await source.fetch(from: from, to: to, query: query,
+                                              calendarIds: needsConsent ? [] : visibleCalendarIds)
+            guard token == searchToken, !Task.isCancelled else { return }
+            searchResults = page.entries.sorted { $0.start < $1.start }
+            searchState = .loaded
+        } catch {
+            if Task.isCancelled || token != searchToken { return }
+            if case JarvisTodayDataError.offline = error { searchState = .offline } else { searchState = .failed }
+        }
+    }
+
+    // MARK: Editing
+
+    func open(_ entry: JarvisTodayCalendarEntry) {
+        Task { await openEditor(entry) }
+    }
+
+    func create(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) {
+        Task { await createEditor(on: day, minutes: minutes, endMinutes: endMinutes) }
+    }
+
+    @MainActor func openEditor(_ entry: JarvisTodayCalendarEntry) async {
+        if let current = editor, !current.isNew, current.occurrence.id == entry.id { return }
+        guard await prepareForNewEditor() else { return }
+        let day = calendar.startOfDay(for: entry.start)
+        let shown: Bool = switch mode {
+        case .agenda: true
+        case .week: format.weekDays(of: selectedDay).contains(day)
+        case .month: format.monthGrid(of: selectedDay).contains(day)
+        }
+        if shown { selectedDay = day }
+        editor = makeSession(CalendarEventDraft(entry), readOnly: isReadOnly(entry), entry: entry)
+    }
+
+    @MainActor func createEditor(on day: Date, minutes: Int? = nil, endMinutes: Int? = nil) async {
+        guard await prepareForNewEditor() else { return }
+        let start = format.dateSetting(day: day, minutes: minutes ?? JarvisCalendarMetrics.creationHour * 60)
+        var draft = CalendarEventDraft(start: start)
+        if let endMinutes { draft.end = format.dateSetting(day: day, minutes: endMinutes) }
+        draft.calendarId = newEventCalendar?.id
+        editor = makeSession(draft, readOnly: false, entry: nil)
+    }
+
+    /// An open editor is saved before another one replaces it; when it cannot be saved it stays and says why. A new
+    /// event or a "this and later" change is not sent on its own: the owner chooses Save, Discard or Keep editing.
+    private func prepareForNewEditor() async -> Bool {
+        guard !isReplacingEditor else { return false }
+        isReplacingEditor = true
+        defer { isReplacingEditor = false }
+        if isSearching { endSearch() }
+        // A new event with nothing typed has nothing to lose.
+        if let current = editor, current.isNew,
+           current.occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            discardEditor()
+        }
+        if let current = editor, current.needsDone {
+            current.cancelPending()
+            switch await askAboutUnsaved(current) {
+            case .keepEditing:
+                return false
+            case .discard:
+                discardEditor()
+            case .save:
+                guard await current.save() else { return false }
+            }
+        }
+        return await closeEditor()
+    }
+
+    private func askAboutUnsaved(_ session: JarvisCalendarEditSession) async -> JarvisCalendarUnsavedChoice {
+        await withCheckedContinuation { continuation in
+            unsavedAnswer = continuation
+            unsavedPrompt = JarvisCalendarUnsavedPrompt(
+                title: session.occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines), isNew: session.isNew
+            )
+        }
+    }
+
+    func answerUnsaved(_ choice: JarvisCalendarUnsavedChoice) {
+        unsavedPrompt = nil
+        let waiting = unsavedAnswer
+        unsavedAnswer = nil
+        waiting?.resume(returning: choice)
+    }
+
+    private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
+                             entry: JarvisTodayCalendarEntry?) -> JarvisCalendarEditSession {
+        JarvisCalendarEditSession(
+            draft: draft, source: source, calendar: calendar, readOnly: readOnly,
+            calendarName: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name,
+            onSaved: { [weak self] in await self?.didChange() },
+            onDeleted: { [weak self] undo in
+                guard let self else { return }
+                self.editor = nil
+                if let undo {
+                    self.show(JarvisCalendarToast(
+                        text: "Event deleted. Undo brings it back without guests.", systemImage: "trash",
+                        actionTitle: "Undo", action: { [weak self] in
+                            Task {
+                                do {
+                                    try await undo()
+                                    await self?.didChange()
+                                } catch {
+                                    self?.show(JarvisCalendarToast(
+                                        text: "Could not bring the event back.", systemImage: "exclamationmark.circle"))
+                                }
+                            }
+                        }))
+                }
+                await self.didChange()
+            }
+        )
+    }
+
+    /// Saves what is pending and closes the editor. False means it stays open: the change could not be saved, or it is
+    /// a new event or a "this and later" change that waits for the owner's Done (`confirmed`).
+    @discardableResult
+    func closeEditor(confirmed: Bool = false) async -> Bool {
+        guard let session = editor else { return true }
+        let closes = await session.finish(confirmed: confirmed)
+        if closes {
+            if editor === session { editor = nil }
+            await didChange()
+        }
+        return closes
+    }
+
+    // MARK: Move
+
+    func requestMove(_ entry: JarvisTodayCalendarEntry, to start: Date) {
+        guard !isReadOnly(entry), start != entry.start else { return }
+        if entry.isRepeating {
+            pendingMove = JarvisCalendarPendingMove(entry: entry, start: start)
+        } else {
+            Task { await move(entry, to: start, scope: .occurrence) }
+        }
+    }
+
+    @MainActor func move(_ entry: JarvisTodayCalendarEntry, to start: Date, scope: JarvisCalendarMoveScope) async {
+        guard let source else { return }
+        let key = entry.recurringEventId ?? entry.id
+        guard movingIds.insert(key).inserted else { return }
+        defer { movingIds.remove(key) }
+        let delta = JarvisCalendarWallClock.delta(from: entry.start, to: start, calendar: calendar)
+        let record: JarvisCalendarMoveRecord
+        do {
+            record = try await source.move(
+                id: entry.id, seriesId: scope == .all ? entry.recurringEventId : nil, calendarId: entry.calendarId,
+                expectedStart: entry.start, expectedEnd: entry.end, by: delta, calendar: calendar
+            )
+        } catch {
+            await moveFailed(error, fallback: "Could not move the event.")
+            return
+        }
+        await didChange()
+        show(JarvisCalendarToast(
+            text: "Moved to \(format.time(start))", systemImage: "arrow.uturn.backward", actionTitle: "Undo",
+            action: { [weak self] in
+                guard let self else { return }
+                Task { await self.undoMove(record, key: key) }
+            }))
+    }
+
+    /// Undo puts the event back to the exact times it had, not to a shift by the opposite amount.
+    @MainActor private func undoMove(_ record: JarvisCalendarMoveRecord, key: String) async {
+        guard let source, movingIds.insert(key).inserted else { return }
+        defer { movingIds.remove(key) }
+        do {
+            try await source.undo(record, calendar: calendar)
+            await didChange()
+        } catch {
+            await moveFailed(error, fallback: "Could not undo the move.")
+        }
+    }
+
+    /// A move is never offered again: if its answer was lost it may already have happened, and sending it twice would
+    /// move the event twice. The page is read again so it shows where the event is now.
+    private func moveFailed(_ error: Error, fallback: String) async {
+        refresh()
+        var text = Self.reason(error, fallback: fallback)
+        switch error {
+        case JarvisCalendarSourceError.refused, JarvisCalendarSourceError.readOnly, JarvisCalendarSourceError.conflict,
+             JarvisCalendarSourceError.notFound, JarvisCalendarSourceError.changed:
+            break
+        default:
+            text += " Check where it is now."
+        }
+        show(JarvisCalendarToast(text: text, systemImage: "exclamationmark.circle"))
+    }
+
+    static func reason(_ error: Error, fallback: String) -> String {
+        switch error {
+        case JarvisCalendarSourceError.refused(let reason): return reason
+        case JarvisCalendarSourceError.readOnly: return "This calendar is read only."
+        case JarvisCalendarSourceError.conflict: return "The event changed in the calendar. Open it again."
+        case JarvisCalendarSourceError.changed: return "The event is not where it was. Nothing was moved."
+        case JarvisCalendarSourceError.notFound: return "The event is gone from the calendar."
+        case JarvisTodayDataError.offline: return fallback + " You are offline."
+        default: return fallback
+        }
+    }
+
+    // MARK: Toast
+
+    func show(_ message: JarvisCalendarToast, seconds: Double = 6) {
+        toast = message
+        toastTask?.cancel()
+        let id = message.id
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled, self?.toast?.id == id { self?.toast = nil }
+        }
+    }
+
+    func dismissToast() { toast = nil }
+}

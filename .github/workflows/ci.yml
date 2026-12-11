@@ -5,7 +5,8 @@
 # with main and green, so the merged tree was already tested. Copilot PR ready
 # dispatches this workflow after marking a PR ready.
 # "CI result" is the single check to require on main before merging a PR. It covers
-# only quick jobs; there is no iOS Simulator or UI test run.
+# the quick jobs and, for iOS changes, a compile-only build of the full iPhone app on
+# macOS; there is no iOS Simulator or UI test run.
 # Component workflows are reusable (workflow_call) so each check runs once.
 name: CI
 
@@ -103,7 +104,8 @@ jobs:
     name: iOS
     needs: plan
     if: needs.plan.outputs.ios == 'true'
-    # Only the quick Linux job runs on pull requests. There is no Simulator or UI test run.
+    # The Linux JarvisCore job and the compile-only macOS iPhone app build. A failed job in the called workflow fails
+    # `ios`, which fails CI result; a skipped `ios` (no iOS change) is what pipeline_impact.py expects.
     permissions:
       contents: read
     uses: ./.github/workflows/ios-ci.yml

@@ -399,6 +399,7 @@ public final class JarvisClient: Sendable {
                 throw JarvisClientError.invalidBaseURL
             }
             components.queryItems = queryItems
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let queryURL = components.url else { throw JarvisClientError.invalidBaseURL }
             url = queryURL
         }

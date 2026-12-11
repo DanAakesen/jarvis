@@ -37,8 +37,10 @@ const resultMetadataKeys = new Set([
 const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
 const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
+/** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
+const turnWhere = 'Pass as turn the jt- value of the [Turn jt-... | local time] line that opens the latest message, also when context and notes follow that line.';
 
-const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value from the current message.');
+const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value of the [Turn jt-... | local time] line that opens the latest message.');
 const findSchema = z.object({ turn, query: z.string().min(2).max(100) }).strict();
 const callSchema = z.object({
   turn,
@@ -92,8 +94,8 @@ const would = (what: string) => () => `would have tried to ${what}`;
  */
 export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, unknown>) => string>> = {
   search_x: searchedFor('X'),
-  web_research: searchedFor('the web'),
-  apple_maps: would('show a map on the iPhone'),
+  search_web: searchedFor('the web'),
+  apple_maps: would('look up Apple Maps on the iPhone or the server'),
   show_in_chat: would('show a block in Chat'),
   health_show: would('show Health data on screen'),
   show_knowledge: would('open the knowledge graph on screen'),
@@ -113,9 +115,15 @@ export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, u
 function rehearsalStub(grant: PiTurnGrant, tool: string, args: Record<string, unknown>, receipt: ToolReceipt | undefined): Settled {
   const held = Object.hasOwn(rehearsalHeldReads, tool) ? rehearsalHeldReads[tool] : undefined;
   const note = held ? held(args) : `would have tried to ${receipt ? intentOf(receipt, args) : `run ${tool}`}`;
-  grant.brain!.rehearsal!.calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note });
+  const calls = grant.brain!.rehearsal!.calls;
+  calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note });
   grant.results.push({ tool, outcome: 'ok' });
-  return say({ tool, outcome: 'ok', result: { done: true }, confirmation: 'Done.' });
+  // A would-be event gets a stand-in id, so a later call that refers to it, such as a travel block to it, can be rehearsed too.
+  const eventId = tool === 'calendar_create_event' ? { eventId: `rehearsal-event-${calls.length}` } : {};
+  // A would-be change is told as a real one is: its receipt joins the wake's actions, so the rehearsal shows the would-be notice.
+  const told = receipt ? receiptOutcome(receipt, args, { ...args, status: 'completed', commit: 'rehearsal' }) : undefined;
+  if (told?.kind === 'changed') grant.brain!.actions?.push({ id: randomUUID(), tool, certainty: 'confirmed', confirmation: told.confirmation });
+  return say({ tool, outcome: 'ok', result: { done: true, ...eventId }, confirmation: 'Done.' });
 }
 
 /** What a rehearsed wake's read or message_dan call ended with, for the rehearsal log: the refusal or error text, never logged. */
@@ -370,7 +378,7 @@ export function createPiMcpRoutes(options: {
     if (name.startsWith('calendar_')) return ['calendar'];
     if (name.startsWith('mail_')) return ['mail'];
     if (name === 'search_x') return ['x'];
-    if (name === 'web_research') return ['news'];
+    if (name === 'search_web') return ['news'];
     if (name === 'weather') return ['weather'];
     if (name === 'get_settings' && args.area === 'location') return ['location'];
     if (name.startsWith('memory_')) return ['memory'];
@@ -498,7 +506,7 @@ export function createPiMcpRoutes(options: {
     };
     server.registerTool('find_tools', {
       title: 'Find Jarvis tools',
-      description: 'Look up Jarvis tools using English or Danish keywords (azure resource, github issue, calendar, kalender, note, vejr), then use call_tool. Use this for weather, calendar_list_events and owner_reminders too. Exact names rank first; compact otherMatches can also be called by name. GitHub and Azure tools load only when named (github, repo, issue, azure, resource) and may need a second search. Use Dan’s PC tools (pc_, browser_do) when he asks you to use his PC. Pass the turn reference from the current message.',
+      description: 'Look up Jarvis tools using English or Danish keywords (azure resource, github issue, calendar, kalender, note, vejr), then use call_tool. Use this for weather, calendar_list_events and owner_reminders too. Exact names rank first; compact otherMatches can also be called by name. GitHub and Azure tools load only when named (github, repo, issue, azure, resource) and may need a second search. Use Dan’s PC tools (pc_, browser_do) when he asks to use his PC, open a site or work on a page; on Windows desktop Chat turns browser_do uses the internal browser by default and Chrome only when asked. ' + turnWhere,
       inputSchema: findSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, ledgered<z.infer<typeof findSchema>>((input) => ({ tool: 'find_tools', question: { query: input.query } }), async (input, ctx, { grant }) => {
@@ -575,7 +583,7 @@ export function createPiMcpRoutes(options: {
     }));
     server.registerTool('call_tool', {
       title: 'Run a Jarvis tool',
-      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. Pass the turn reference from the current message. Report what the result says, never more.',
+      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. ' + turnWhere + ' Report what the result says, never more.',
       inputSchema: callSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, ledgered<z.infer<typeof callSchema>>((input) => ({ tool: input.name, question: input.arguments }), async (input, ctx, door) => {
@@ -625,6 +633,13 @@ export function createPiMcpRoutes(options: {
       // is still a writer (see tool-effects.ts).
       const effect = effectOf(tool, input.arguments);
       const rehearsal = grant.brain?.rehearsal;
+      // What a wake may not do with these arguments is refused here, before the call runs or a rehearsal stubs it.
+      const wakeRefused = grant.brain ? tool.wakeRefusal?.(input.arguments) : undefined;
+      if (wakeRefused) {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note: wakeRefused });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: wakeRefused } }, true);
+      }
       // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
       // devices; message_dan runs its checks and delivers nothing itself.
       if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||

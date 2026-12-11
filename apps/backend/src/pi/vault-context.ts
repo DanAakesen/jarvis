@@ -60,7 +60,8 @@ export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'sear
     return refresh;
   }
 
-  async function read(signal: AbortSignal): Promise<string> {
+  /** `priorities: false` leaves out the p0.md chunks, for a reader that already carries p0.md (the brain's wake). */
+  async function read(signal: AbortSignal, { priorities = true }: { priorities?: boolean } = {}): Promise<string> {
     signal.throwIfAborted();
     if (Date.now() >= mapRefreshAt) {
       // The first turn still receives its priorities while the shared cache warms.
@@ -71,7 +72,7 @@ export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'sear
     const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
     const [mapResult, prioritiesResult] = await Promise.allSettled([
       index.searchByPath(MANAGED_VAULT_MAP_PATH, 1, mapSignal),
-      index.searchByPath('p0.md', 4, signal),
+      priorities ? index.searchByPath('p0.md', 4, signal) : [],
     ]);
     if (signal.aborted) throw new DOMException('Vault context read aborted', 'AbortError');
     if (mapResult.status === 'fulfilled') managedMap = indexedManagedVaultMap(mapResult.value);

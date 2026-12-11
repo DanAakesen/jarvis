@@ -12,20 +12,15 @@
 .insight-controls>.ui-icon:last-child { margin-left:auto; }
 .insight-card { min-width:0; border:1px solid var(--control-line); border-radius:16px; background:var(--surface-card,var(--surface)); padding:clamp(16px,2vw,26px); }
 .insight-card h2 { font-size:16px; font-weight:600; margin:0 0 12px; }
-.insight-card p,.insight-card small,.chart-range { color:var(--muted); font-size:13px; }
+.insight-card p,.insight-card small { color:var(--muted); font-size:13px; }
 .insight-total { display:block; font-size:clamp(26px,3vw,48px); line-height:1.15; font-weight:540; letter-spacing:-.04em; font-variant-numeric:tabular-nums; }
 .insight-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:14px; align-items:start; }
-.insight-pair,.chart-range { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+.insight-pair { display:flex; justify-content:space-between; align-items:center; gap:12px; }
 .insight-pair { padding:10px 0; border-bottom:1px solid var(--control-line); font-size:14px; }
 .insight-pair:last-child { border-bottom:0; }
 .insight-pair strong { font-variant-numeric:tabular-nums; }
 .insight-pair small { display:block; margin-top:3px; }
-.usage-bars { display:flex; align-items:stretch; height:108px; gap:2px; margin:22px 0 6px; border-bottom:1px solid var(--control-line); }
-.usage-bars button { display:flex; flex:1; min-width:0; align-items:flex-end; padding:0; border:0; background:transparent; }
-.usage-bars i { width:100%; min-height:2px; border-radius:5px 5px 0 0; background:linear-gradient(to top,color-mix(in srgb,var(--amber) 43%,var(--surface)),var(--amber)); transition:height .25s ease-out; }
-.usage-bars button:is(:hover,:focus-visible,[aria-pressed=true]) i { background:var(--secondary,var(--amber)); }
 .insight-card summary { cursor:pointer; padding:4px 0; }
-@media(prefers-reduced-motion:reduce){.usage-bars i{transition:none;}}
 
 .service-row { border-top:1px solid var(--control-line); }
 .service-row summary { display:flex; gap:10px; align-items:center; min-height:42px; }

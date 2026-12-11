@@ -9,7 +9,8 @@ import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { gmailMessageContent } from './message-content.js';
-import { registerCalendarEdits } from './calendar-edit-routes.js';
+import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
+import { calendarIdPattern, eventsPath } from './calendar-series.js';
 import { PendingGoogleActions, type GoogleActionScope } from './pending-actions.js';
 import { classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
@@ -88,6 +89,13 @@ function string(value: unknown, name: string, min: number, max: number, allowLin
   return value.trim();
 }
 
+/** An event id as PI may copy it from a wake's calendar row, `calendar-event:<id>` (#2269); the prefix is not part of the id. */
+function eventIdInput(value: unknown, name: string): string {
+  const id = string(value, name, 1, 512).replace(/^calendar-event:/u, '');
+  if (!id) throw new ToolRefusal(`${name} must name an event.`);
+  return id;
+}
+
 const offsetDateTime = /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/u;
 
 function providerPathId(value: unknown, name: string): string {
@@ -140,6 +148,7 @@ function createEvent(raw: unknown, timeZone: string) {
   const recurrence = input?.recurrence === undefined ? undefined : recurrenceRules(input.recurrence);
   let start: Date | undefined;
   let end: Date | undefined;
+  let window: { start: Date; end: Date };
   let eventStart: Record<string, unknown>;
   let eventEnd: Record<string, unknown>;
   if (allDay) {
@@ -152,10 +161,15 @@ function createEvent(raw: unknown, timeZone: string) {
     if (days > 14) throw new ToolRefusal('The time window can be at most 14 days long.');
     eventStart = { date: input.startDate };
     eventEnd = { date: input.endDate };
+    window = {
+      start: calendarDateBoundary(input.startDate, 'startDate', false, timeZone),
+      end: calendarDateBoundary(input.endDate, 'endDate', false, timeZone),
+    };
   } else {
     start = dateTime(input?.startDateTime, 'startDateTime');
     end = dateTime(input?.endDateTime, 'endDateTime');
     validateWindow(start, end, 14);
+    window = { start, end };
     eventStart = dateTimeBody(start, recurrence ? timeZone : 'UTC');
     eventEnd = dateTimeBody(end, recurrence ? timeZone : 'UTC');
   }
@@ -163,6 +177,7 @@ function createEvent(raw: unknown, timeZone: string) {
   const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
   const description = input?.description === undefined ? undefined : string(input.description, 'description', 0, 8000, true);
   return {
+    subject, window,
     summary: `Create "${subject}" ${allDay ? `as an all-day event from ${input!.startDate} through ${input!.endDate} (exclusive end)` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
     body: {
       summary: subject, start: eventStart, end: eventEnd,
@@ -181,6 +196,39 @@ function recurrenceRules(value: unknown): string[] {
     throw new ToolRefusal('recurrence must contain between 1 and 10 Google Calendar RRULE, RDATE, EXRULE or EXDATE lines.');
   }
   return value;
+}
+
+const wakeGuestRefusal = 'Background calendar changes cannot change guests or send invitations.';
+
+/** What a background wake never does for Dan; each says so in plain words, before any Google call. */
+function refuseInWake(request: FastifyRequest, refusal: string): void {
+  if (isPiWake(request)) throw new ToolRefusal(refusal);
+}
+
+/** The private event property that ties an event a wake created to the mail thread it came from. */
+const mailThreadProperty = 'jarvisMailThread';
+
+/** A wake adds an event from a mail thread once: any event that thread already produced, even one Dan deleted, is the one to keep. */
+async function refuseThreadDuplicate(google: GoogleApiClient, threadId: string, signal: AbortSignal): Promise<void> {
+  const params = new URLSearchParams({
+    privateExtendedProperty: `${mailThreadProperty}=${threadId}`, showDeleted: 'true', maxResults: '10',
+    fields: 'items(id,status,extendedProperties)',
+  });
+  const payload = await google.request('calendar', `/calendars/primary/events?${params}`, { signal });
+  if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
+  // Google filtered on the thread key already, and a deleted event can come back without its properties: any item is a match.
+  if (payload.items.length) {
+    throw new ToolRefusal('Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.');
+  }
+}
+
+/** A wake adds an event once: an event with the same title already in that time is the one to keep, in any form. */
+async function refuseWakeDuplicate(google: GoogleApiClient, subject: string, window: { start: Date; end: Date }, signal: AbortSignal): Promise<void> {
+  const title = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const payload = await google.request('calendar', calendarViewPath(window.start, window.end, 100), { signal });
+  if (calendarEvents(payload, 100).some((event) => event.status !== 'cancelled' && title(event.summary) === title(subject))) {
+    throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+  }
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
@@ -335,6 +383,14 @@ function travelEventId(identity: string): string {
   return createHash('sha256').update(`jarvis-primary-travel:${identity}`).digest('hex');
 }
 
+/**
+ * The ids of the one-sided travel legs this tool writes for an entry: `there` ends at it (toEventId), `back` leaves it
+ * (fromEventId). The wake's calendar uses them to show which entries already have PI's travel (#2269).
+ */
+export function travelLegIds(eventId: string, originalStart = ''): { readonly there: string; readonly back: string } {
+  return { there: travelEventId(`to:${eventId}:${originalStart}`), back: travelEventId(`from:${eventId}:${originalStart}`) };
+}
+
 function eventTimes(event: Record<string, unknown>, timeZone: string): { start: Date; end: Date } | undefined {
   const start = object(event.start);
   const end = object(event.end);
@@ -350,6 +406,85 @@ function eventTimes(event: Record<string, unknown>, timeZone: string): { start: 
   } else return undefined;
   return Number.isFinite(startDate.getTime()) && Number.isFinite(endDate.getTime()) && endDate > startDate
     ? { start: startDate, end: endDate } : undefined;
+}
+
+/** A calendar entry's time as Dan reads it in a receipt line: `12 Dec 14:00–15:30`, or the days of an all-day entry. */
+function whenText(value: Record<string, unknown>, timeZone: string): string | undefined {
+  const start = object(value.start);
+  const end = object(value.end);
+  const day = (date: Date, zone: string) => new Intl.DateTimeFormat('en-GB', { timeZone: zone, day: 'numeric', month: 'short' }).format(date);
+  const clock = (date: Date) => new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date);
+  if (typeof start?.dateTime === 'string' && typeof end?.dateTime === 'string') {
+    const from = new Date(start.dateTime);
+    const to = new Date(end.dateTime);
+    if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime())) return undefined;
+    return day(from, timeZone) === day(to, timeZone)
+      ? `${day(from, timeZone)} ${clock(from)}–${clock(to)}` : `${day(from, timeZone)} ${clock(from)}–${day(to, timeZone)} ${clock(to)}`;
+  }
+  if (typeof start?.date === 'string' && typeof end?.date === 'string') {
+    const first = new Date(`${start.date}T00:00:00Z`);
+    // Google's all-day end date is exclusive.
+    const last = new Date(new Date(`${end.date}T00:00:00Z`).getTime() - 86_400_000);
+    if (!Number.isFinite(first.getTime()) || !Number.isFinite(last.getTime()) || last < first) return undefined;
+    return last.getTime() === first.getTime() ? `${day(first, 'UTC')} (all day)` : `${day(first, 'UTC')}–${day(last, 'UTC')} (all day)`;
+  }
+  return undefined;
+}
+
+/**
+ * What a calendar write changed, from what to what, for the receipt Dan gets (#2267): one phrase per field the patch sets that
+ * differs from the event as it was read. Without the event as it was (a rehearsal's stand-in result) each phrase says only what it
+ * was set to. Long text such as a description is named, not quoted.
+ */
+function calendarChanges(before: Record<string, unknown> | undefined, patch: Record<string, unknown>, timeZone: string): string[] {
+  const quoted = (value: unknown) => { const name = receiptName(value, 60); return name === undefined ? 'none' : `"${name}"`; };
+  const fromTo = (field: string, was: string, now: string) => before ? `${field} from ${was} to ${now}` : `${field} to ${now}`;
+  const was = before ?? {};
+  const changes: string[] = [];
+  if (patch.summary !== undefined && patch.summary !== was.summary) changes.push(fromTo('title', quoted(was.summary), quoted(patch.summary)));
+  if (patch.start !== undefined && patch.end !== undefined) {
+    const then = whenText(was, timeZone);
+    const now = whenText(patch, timeZone);
+    if (now !== undefined && then !== now) changes.push(fromTo('time', then ?? 'unknown', now));
+  }
+  if (patch.location !== undefined && (patch.location || '') !== (was.location ?? '')) changes.push(fromTo('place', quoted(was.location), quoted(patch.location)));
+  if (patch.description !== undefined && (patch.description || '') !== (was.description ?? '')) changes.push('the description');
+  if (patch.recurrence !== undefined && !isDeepStrictEqual(patch.recurrence, Array.isArray(was.recurrence) ? was.recurrence : [])) changes.push('the repeat schedule');
+  if (patch.attendees !== undefined) changes.push('the guests');
+  return changes;
+}
+
+/** `, 12 Dec 14:00–15:30` for the time a create request asks for, or nothing when it names none. */
+function requestedWhen(input: Record<string, unknown>, timeZone: string): string {
+  const when = whenText(typeof input.startDateTime === 'string'
+    ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
+    : { start: { date: input.startDate }, end: { date: input.endDate } }, timeZone);
+  return when === undefined ? '' : `, ${when}`;
+}
+
+/** `: time from … to …; place from … to …` for a receipt, or nothing when the result names no change. */
+function changesText(value: unknown): string {
+  const changes = Array.isArray(value) ? value.filter((change): change is string => typeof change === 'string' && change.length > 0) : [];
+  return changes.length ? `: ${changes.slice(0, 5).join('; ')}` : '';
+}
+
+/** A travel block's stated end that names no place, such as "unknown", "?" or a bare "home". */
+const unknownPlace = /\?|\b(?:unknown|ukendt|placeholder|tbd|n\/a)\b|^\s*(?:home|hjem(?:me)?)\s*$/iu;
+
+/**
+ * A background wake writes a travel block only between two known places (#2267): it names both ends, and neither is a stand-in for
+ * an unknown one. Without them it adds no block and tells Dan why. Checked before the tool runs, in a rehearsal too.
+ */
+function travelWakeRefusal(input: Record<string, unknown>): string | undefined {
+  const from = typeof input.from === 'string' ? input.from.trim() : '';
+  const to = typeof input.to === 'string' ? input.to.trim() : '';
+  if (!from || !to) {
+    return 'In a background check a travel block needs from and to: the place or town at each end. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
+  }
+  if (unknownPlace.test(from) || unknownPlace.test(to)) {
+    return 'from and to must name real places, such as Dan’s home town from his records and the destination’s town. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
+  }
+  return undefined;
 }
 
 function sameTravelBody(event: Record<string, unknown>, body: Record<string, unknown>): boolean {
@@ -560,6 +695,8 @@ export function calendarViewPath(
   maxResults = 50,
   searchQuery?: string,
   pageToken?: string,
+  /** Reads another calendar than `primary`; the response then also names the owner's access role on it. */
+  calendarId?: string,
 ): string {
   const params = new URLSearchParams({
     timeMin: start.toISOString(),
@@ -567,11 +704,11 @@ export function calendarViewPath(
     maxResults: String(maxResults),
     singleEvents: 'true',
     orderBy: 'startTime',
-    fields: 'items(id,etag,summary,start,end,location,recurringEventId,transparency,status,attendees(responseStatus,self)),nextPageToken',
+    fields: `items(id,etag,summary,start,end,location,recurringEventId,originalStartTime,transparency,status,attendees(responseStatus,self)),nextPageToken${calendarId ? ',accessRole' : ''}`,
   });
   if (searchQuery) params.set('q', searchQuery);
   if (pageToken) params.set('pageToken', pageToken);
-  return `/calendars/primary/events?${params}`;
+  return `/calendars/${encodeURIComponent(calendarId ?? 'primary')}/events?${params}`;
 }
 
 function validateWindow(start: Date, end: Date, maximumDays: number): void {
@@ -631,17 +768,21 @@ async function pagedCalendarEvents(
   maxResults: number,
   signal: AbortSignal,
   query?: string,
-): Promise<{ events: Record<string, unknown>[]; truncated: boolean }> {
+  calendarId?: string,
+): Promise<{ events: Record<string, unknown>[]; truncated: boolean; accessRole?: string }> {
   const events: Record<string, unknown>[] = [];
   const seenTokens = new Set<string>();
   const pageSize = Math.min(50, maxResults);
   let pageToken: string | undefined;
+  let accessRole: string | undefined;
+  const result = (truncated: boolean) => ({ events, truncated, ...(accessRole ? { accessRole } : {}) });
   for (let page = 0; page < 100; page += 1) {
     const payload = await google.request(
       'calendar',
-      calendarViewPath(start, end, pageSize, query, pageToken),
+      calendarViewPath(start, end, pageSize, query, pageToken, calendarId),
       { signal },
     );
+    if (typeof payload.accessRole === 'string') accessRole = payload.accessRole;
     const rawItems = Array.isArray(payload.items) ? payload.items : undefined;
     if (!rawItems) throw new ToolFailure('Google Calendar returned an invalid response.');
     const pageEvents = calendarEvents(payload, Math.min(pageSize, maxResults - events.length));
@@ -650,14 +791,12 @@ async function pagedCalendarEvents(
       ? payload.nextPageToken
       : undefined;
     const hasUnreturnedItems = rawItems.length > pageEvents.length;
-    if (!next) return { events, truncated: hasUnreturnedItems };
-    if (events.length >= maxResults || hasUnreturnedItems || seenTokens.has(next)) {
-      return { events, truncated: true };
-    }
+    if (!next) return result(hasUnreturnedItems);
+    if (events.length >= maxResults || hasUnreturnedItems || seenTokens.has(next)) return result(true);
     seenTokens.add(next);
     pageToken = next;
   }
-  return { events, truncated: true };
+  return result(true);
 }
 
 function declinedByDan(event: Record<string, unknown>): boolean {
@@ -886,16 +1025,26 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested.',
-      inputSchema: createEventSchema,
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId so it is never added twice.',
+      inputSchema: {
+        ...createEventSchema,
+        properties: { ...createEventSchema.properties, mailThreadId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' } },
+      },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       receipt: {
         intent: (input) => `add ${about('event', input.subject)} to your calendar`,
-        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.subject)} to your calendar.` : undefined,
+        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
+        const wake = isPiWake(request);
+        if (wake && 'attendees' in event.body) throw new ToolRefusal(wakeGuestRefusal);
+        const threadId = object(raw)?.mailThreadId;
+        if (threadId !== undefined && (typeof threadId !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/u.test(threadId))) {
+          throw new ToolRefusal('mailThreadId must be the Gmail thread id.');
+        }
+        const body = threadId ? { ...event.body, extendedProperties: { private: { [mailThreadProperty]: threadId } } } : event.body;
         const source = await currentDanMessage(request);
         return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -905,12 +1054,15 @@ export function createGoogleModule(
           summary: event.summary,
           execute: async (signal) => {
             try {
-              await google.request('calendar', isPiWake(request) ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
+              if (wake && threadId) await refuseThreadDuplicate(google, threadId, signal);
+              if (wake) await refuseWakeDuplicate(google, event.subject, event.window, signal);
+              const created = await google.request('calendar', wake ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
                 method: 'POST',
                 signal,
-                body: event.body,
+                body,
               });
-              return { status: 'completed', detail: 'The event was created in Google Calendar.' };
+              // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
+              return { status: 'completed', detail: 'The event was created in Google Calendar.', ...(typeof created.id === 'string' ? { eventId: created.id } : {}) };
             } catch (error) { googleFailure(error); }
           },
         });
@@ -918,13 +1070,15 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events.',
       inputSchema: {
         type: 'object',
         properties: {
           fromEventId: { type: 'string', minLength: 1, maxLength: 512 },
           toEventId: { type: 'string', minLength: 1, maxLength: 512 },
           legKey: { type: 'string', minLength: 1, maxLength: 256 },
+          from: { type: 'string', minLength: 1, maxLength: 200 },
+          to: { type: 'string', minLength: 1, maxLength: 200 },
           summary: { type: 'string', minLength: 1, maxLength: 200 },
           description: { type: 'string', maxLength: 8000 },
           location: { type: 'string', maxLength: 500 },
@@ -937,9 +1091,20 @@ export function createGoogleModule(
       },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
+      wakeRefusal: travelWakeRefusal,
       receipt: {
         intent: (input) => `add ${about('travel block', input.summary)} to your calendar`,
-        changed: (result, input) => result.status === 'completed' ? `I added ${about('travel block', input.summary)} to your calendar.` : undefined,
+        changed: (result, input) => {
+          if (result.status !== 'completed') return undefined;
+          const changes = changesText(result.changes);
+          if (changes) return `I changed ${about('travel block', input.summary)} on your calendar${changes}.`;
+          // The title usually names the route already; the ends are added only when it does not, so the route is said once.
+          const from = receiptName(input.from, 60);
+          const to = receiptName(input.to, 60);
+          const title = String(input.summary ?? '').toLowerCase();
+          const route = from && to && !(title.includes(from.toLowerCase()) && title.includes(to.toLowerCase())) ? `, ${from} to ${to}` : '';
+          return `I added ${about('travel block', input.summary)} to your calendar${route}${requestedWhen(input, timeZone)}.`;
+        },
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
@@ -949,10 +1114,17 @@ export function createGoogleModule(
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
         validateWindow(start, end, 14);
-        const fromEventId = input?.fromEventId === undefined ? undefined : string(input.fromEventId, 'fromEventId', 1, 512);
-        const toEventId = input?.toEventId === undefined ? undefined : string(input.toEventId, 'toEventId', 1, 512);
+        const fromEventId = input?.fromEventId === undefined ? undefined : eventIdInput(input.fromEventId, 'fromEventId');
+        const toEventId = input?.toEventId === undefined ? undefined : eventIdInput(input.toEventId, 'toEventId');
         const legKey = input?.legKey === undefined ? undefined : string(input.legKey, 'legKey', 1, 256);
         if (!fromEventId && !toEventId && !legKey) throw new ToolRefusal('Provide a source event ID or stable legKey for repeat-safe writes.');
+        const refusal = isPiWake(request) && input ? travelWakeRefusal(input) : undefined;
+        if (refusal) throw new ToolRefusal(refusal);
+        const from = input?.from === undefined ? undefined : string(input.from, 'from', 1, 200);
+        const to = input?.to === undefined ? undefined : string(input.to, 'to', 1, 200);
+        // The two ends go into the entry, so the calendar shows what the estimate is between.
+        const route = from && to ? `From ${from} to ${to}.` : undefined;
+        const text = route && description ? `${route}\n${description}` : route ?? description;
         const source = await currentDanMessage(request);
         const execute = async (executeSignal: AbortSignal): Promise<Record<string, unknown>> => {
           try {
@@ -973,12 +1145,14 @@ export function createGoogleModule(
             const id = travelEventId(identity);
             const body: Record<string, unknown> = {
               summary, start: dateTimeBody(start, timeZone), end: dateTimeBody(end, timeZone),
-              ...(description !== undefined ? { description } : {}),
+              ...(text !== undefined ? { description: text } : {}),
               ...(location !== undefined ? { location } : {}),
             };
             let existing = await getCalendarEvent(google, id, executeSignal);
             if (existing?.status === 'cancelled') {
-              return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }] };
+              // Dan deleted this block (#2269): it stays deleted, and the wake leaves it unmentioned.
+              return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }],
+                detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
             }
             const conflicts: Record<string, unknown>[] = [];
             const tokens = new Set<string>();
@@ -988,7 +1162,8 @@ export function createGoogleModule(
               const payload = await google.request('calendar', calendarViewPath(start, end, 100, undefined, pageToken), { signal: executeSignal });
               if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an incomplete conflict window.');
               for (const event of calendarEvents(payload, 100)) {
-                if (event.id === id || event.status === 'cancelled' || event.transparency === 'transparent' || declinedByDan(event)) continue;
+                // The leg's own endpoints are not in its way, such as an all-day stay on the day of the journey to it.
+                if (event.id === id || event.id === fromEvent?.id || event.id === toEvent?.id || event.status === 'cancelled' || event.transparency === 'transparent' || declinedByDan(event)) continue;
                 const times = eventTimes(event, timeZone);
                 if (!times || times.start >= end || times.end <= start) continue;
                 conflicts.push({
@@ -1011,6 +1186,8 @@ export function createGoogleModule(
             }
 
             const path = `/calendars/primary/events/${id}?sendUpdates=none`;
+            // The block as it was before this write; a failed write below re-reads `existing`.
+            const previous = existing;
             try {
               if (existing) {
                 await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body });
@@ -1028,8 +1205,10 @@ export function createGoogleModule(
             if (!readback || readback.status === 'cancelled' || !sameTravelBody(readback, body)) {
               throw new ToolFailure('The travel block write could not be verified. Read the primary calendar before retrying.', { outcomeUnknown: true });
             }
+            // A block that was already there and is now patched says what changed in it, from what to what.
+            const changes = previous ? calendarChanges(previous, body, timeZone) : [];
             return { status: 'completed', detail: 'The PI-selected travel block was saved and verified.', eventId: id,
-              start: object(body.start)?.dateTime, end: object(body.end)?.dateTime };
+              start: object(body.start)?.dateTime, end: object(body.end)?.dateTime, ...(changes.length ? { changes } : {}) };
           } catch (error) { googleFailure(error, 'travel block'); }
         };
         return pendingActions.executeRequested({
@@ -1070,6 +1249,7 @@ export function createGoogleModule(
         if (!Array.isArray(input?.events) || input.events.length < 2 || input.events.length > 10) {
           throw new ToolRefusal('Provide between 2 and 10 calendar events in one request.');
         }
+        refuseInWake(request, 'A background check adds Google Calendar events one at a time with calendar_create_event, so each is checked against the calendar first. Nothing was created.');
         const events = input.events.map((item) => createEvent(item, timeZone));
         const keys = events.map((event) => JSON.stringify(event.body));
         if (new Set(keys).size !== keys.length) {
@@ -1151,11 +1331,17 @@ export function createGoogleModule(
       },
       receipt: {
         intent: () => 'change a calendar event',
-        changed: (result) => result.status === 'completed' ? `I updated ${about('event', result.event)} on your calendar.` : undefined,
+        // The result names each change from what to what; without one (a rehearsal's stand-in result) the request says what it set.
+        changed: (result, input) => result.status === 'completed'
+          ? `I changed ${about('event', result.event)} on your calendar${changesText(result.changes ?? calendarChanges(undefined, {
+            summary: input.title, location: input.location, description: input.description, recurrence: input.recurrence,
+            ...(typeof input.startDateTime === 'string' && typeof input.endDateTime === 'string'
+              ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } } : {}),
+          }, timeZone))}.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
-        const eventId = string(input?.eventId, 'eventId', 1, 512);
+        const eventId = eventIdInput(input?.eventId, 'eventId');
         const hasStart = input?.startDateTime !== undefined;
         const hasEnd = input?.endDateTime !== undefined;
         if (hasStart !== hasEnd) {
@@ -1178,9 +1364,7 @@ export function createGoogleModule(
             description === undefined && recurrence === undefined) {
           throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.');
         }
-        if (isPiWake(request) && attendees !== undefined) {
-          throw new ToolRefusal('Background calendar changes cannot change guests or send invitations.');
-        }
+        if (isPiWake(request) && attendees !== undefined) throw new ToolRefusal(wakeGuestRefusal);
         const patch: Record<string, unknown> = {};
         if (title !== undefined) patch.summary = title;
         if (location !== undefined) patch.location = location;
@@ -1237,6 +1421,7 @@ export function createGoogleModule(
             description === undefined ? undefined : `description to ${JSON.stringify(description)}`,
             recurrence === undefined ? undefined : `repeat schedule to ${recurrence.length ? recurrence.join(', ') : 'none'}`,
           ].filter((change): change is string => change !== undefined);
+          const changedFields = calendarChanges(event, patch, timeZone);
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
             scope: 'calendar',
@@ -1274,7 +1459,8 @@ export function createGoogleModule(
                     (patch.attendees !== undefined || isDeepStrictEqual(readback.attendees, event.attendees));
                   if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
                 }
-                return { status: 'completed', detail: 'The event was updated in Google Calendar.', event: title ?? event.summary };
+                return { status: 'completed', detail: 'The event was updated in Google Calendar.', event: event.summary ?? title,
+                  ...(changedFields.length ? { changes: changedFields } : {}) };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
           });
@@ -1302,8 +1488,9 @@ export function createGoogleModule(
         changed: (result) => result.status === 'completed' ? `I moved ${about('event', result.event)} to a new time on your calendar.` : undefined,
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never moves events on Dan’s Google Calendar. Nothing was moved.');
         const input = object(raw);
-        const eventId = string(input?.eventId, 'eventId', 1, 512);
+        const eventId = eventIdInput(input?.eventId, 'eventId');
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
         validateWindow(start, end, 14);
@@ -1356,7 +1543,8 @@ export function createGoogleModule(
         changed: (result) => result.status === 'completed' ? `I deleted ${about('event', result.event)} from your calendar.` : undefined,
       },
       execute: async (raw, request, signal) => {
-        const eventId = string(object(raw)?.eventId, 'eventId', 1, 512);
+        refuseInWake(request, 'A background check never deletes events from Dan’s Google Calendar. Nothing was deleted.');
+        const eventId = eventIdInput(object(raw)?.eventId, 'eventId');
         const scope = object(raw)?.scope;
         if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
         const source = await currentDanMessage(request);
@@ -1604,6 +1792,7 @@ export function createGoogleModule(
         changed: (result) => result.status === 'completed' ? `I deleted ${about('email draft', result.subject)}.` : undefined,
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never deletes drafts in Dan’s Google mail. Nothing was deleted.');
         const draftId = string(object(raw)?.draftId, 'draftId', 1, 512);
         const source = await currentDanMessage(request);
         const path = `/users/me/drafts/${encodeURIComponent(draftId)}`;
@@ -1843,6 +2032,7 @@ export function createGoogleModule(
         },
       },
       execute: async (raw, request, signal) => {
+        refuseInWake(request, 'A background check never sends mail from Dan’s Google account. Nothing was sent.');
         const input = object(raw);
         const recipients = input?.to;
         const subject = string(input?.subject, 'subject', 1, 200);
@@ -1892,12 +2082,52 @@ export function createGoogleModule(
     },
     registerRoutes: async (app) => {
       registerCalendarEdits(app, google, timeZone);
-      // The phone reads Dan's primary calendar here (the same read the agenda tool uses). Dan-only by default.
-      app.get<{ Querystring: { from?: string; to?: string } }>('/calendar/events', {
+      // The calendars the owner's Google account lists. A token granted before the calendar-list scope was added gets a 403 here.
+      app.get('/calendar/calendars', async (request, reply) => {
+        try {
+          const params = new URLSearchParams({
+            minAccessRole: 'freeBusyReader', maxResults: '250',
+            fields: 'items(id,summary,summaryOverride,backgroundColor,accessRole,primary,selected)',
+          });
+          const payload = await google.request('calendar', `/users/me/calendarList?${params}`, { signal: AbortSignal.timeout(20_000) });
+          if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
+          const calendars = payload.items.flatMap((raw) => {
+            const item = object(raw);
+            if (typeof item?.id !== 'string' || !item.id) return [];
+            const name = [item.summaryOverride, item.summary].find((value): value is string => typeof value === 'string' && value !== '');
+            return [{
+              id: item.id,
+              name: name ?? item.id,
+              ...(typeof item.backgroundColor === 'string' ? { colour: item.backgroundColor } : {}),
+              accessRole: typeof item.accessRole === 'string' ? item.accessRole : 'reader',
+              primary: item.primary === true,
+              selected: item.selected === true,
+            }];
+          });
+          reply.header('Cache-Control', 'private, no-store');
+          return { status: 'ok', calendars };
+        } catch (error) {
+          if (error instanceof GoogleApiError) {
+            request.log.warn({ kind: error.kind }, 'calendar.list_failed');
+            if (error.kind === 'forbidden') {
+              reply.header('Cache-Control', 'private, no-store');
+              return { status: 'needs_consent', calendars: [] };
+            }
+            return reply.code(error.kind === 'throttled' ? 429 : 502).send({ error: googleFailureReason(error, 'calendar list') });
+          }
+          if (error instanceof ToolFailure) return reply.code(502).send({ error: error.message });
+          throw error;
+        }
+      });
+      // The phone reads Dan's calendars here (the same read the agenda tool uses): `primary` unless `calendarIds` names others. Dan-only by default.
+      app.get<{ Querystring: { from?: string; to?: string; q?: string; calendarIds?: string } }>('/calendar/events', {
         schema: {
           querystring: {
             type: 'object',
-            properties: { from: { type: 'string', maxLength: 40 }, to: { type: 'string', maxLength: 40 } },
+            properties: {
+              from: { type: 'string', maxLength: 40 }, to: { type: 'string', maxLength: 40 },
+              q: { type: 'string', minLength: 1, maxLength: 200 }, calendarIds: { type: 'string', maxLength: 5000 },
+            },
             additionalProperties: false,
           },
         },
@@ -1906,14 +2136,44 @@ export function createGoogleModule(
         const dayStart = zonedMidnightUtc(today.year, today.month, today.day, timeZone);
         const controller = new AbortController();
         reply.raw.once('close', () => { if (!reply.raw.writableFinished) controller.abort(); });
+        const requested = request.query.calendarIds === undefined ? undefined
+          : [...new Set(request.query.calendarIds.split(',').map((id) => id.trim()).filter(Boolean))];
+        const idPattern = new RegExp(calendarIdPattern, 'u');
+        if (requested && (requested.length < 1 || requested.length > 20 || requested.some((id) => !idPattern.test(id)))) {
+          return reply.code(400).send({ error: 'calendarIds must list between 1 and 20 calendar ids separated by commas.' });
+        }
         try {
           const from = request.query.from ? dateTime(request.query.from, 'from') : dayStart;
           const to = request.query.to ? dateTime(request.query.to, 'to') : new Date(from.getTime() + 24 * 60 * 60_000);
-          validateWindow(from, to, 42 + 1);
-          const page = await pagedCalendarEvents(google, from, to, 200, controller.signal);
-          const events = page.events.map(event => ({ ...eventSummary(event, timeZone), etag: event.etag }));
+          validateWindow(from, to, request.query.q ? 366 : 42 + 1);
+          const ids: (string | undefined)[] = requested ?? [undefined];
+          const results = await Promise.allSettled(ids.map((id) => pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id)));
+          if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
+          const events: Record<string, unknown>[] = [];
+          const failedCalendarIds: string[] = [];
+          let truncated = false;
+          results.forEach((result, index) => {
+            const calendarId = ids[index] ?? 'primary';
+            if (result.status === 'rejected') {
+              request.log.warn({ kind: result.reason instanceof GoogleApiError ? result.reason.kind : 'error' }, 'calendar.events_partial_failure');
+              failedCalendarIds.push(calendarId);
+              return;
+            }
+            truncated ||= result.value.truncated;
+            const readOnly = result.value.accessRole === 'reader' || result.value.accessRole === 'freeBusyReader';
+            for (const event of result.value.events) {
+              events.push({
+                ...eventSummary(event, timeZone), etag: event.etag, calendarId, readOnly,
+                transparency: event.transparency === 'transparent' ? 'free' : 'busy',
+              });
+            }
+          });
+          if (ids.length > 1) {
+            const startOf = (event: Record<string, unknown>) => Date.parse(String(event.start));
+            events.sort((left, right) => startOf(left) - startOf(right));
+          }
           reply.header('Cache-Control', 'private, no-store');
-          return { timeZone, events, truncated: page.truncated };
+          return { timeZone, events, truncated, ...(failedCalendarIds.length ? { failedCalendarIds } : {}) };
         } catch (error) {
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           if (error instanceof GoogleApiError) {
@@ -1924,15 +2184,21 @@ export function createGoogleModule(
           throw error;
         }
       });
-      app.get<{ Params: { id: string } }>('/calendar/events/:id', {
-        schema: { params: {
-          type: 'object', required: ['id'],
-          properties: { id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,1024}$' } },
-        } },
+      app.get<{ Params: { id: string }; Querystring: { calendarId?: string } }>('/calendar/events/:id', {
+        schema: {
+          params: {
+            type: 'object', required: ['id'],
+            properties: { id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,1024}$' } },
+          },
+          querystring: {
+            type: 'object', additionalProperties: false,
+            properties: { calendarId: { type: 'string', pattern: calendarIdPattern } },
+          },
+        },
       }, async (request, reply) => {
         try {
           const event = requiredEvent(await google.request(
-            'calendar', `/calendars/primary/events/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
+            'calendar', `${eventsPath(request.query.calendarId)}/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
           ));
           reply.header('Cache-Control', 'private, no-store');
           const eventTimeZone = object(event.start)?.timeZone;
@@ -1940,6 +2206,8 @@ export function createGoogleModule(
           return {
             event: {
               ...summary,
+              calendarId: request.query.calendarId ?? 'primary',
+              ...eventExtras(event),
               ...(typeof event.etag === 'string' ? { etag: event.etag } : {}),
               ...(typeof event.description === 'string' ? { description: event.description } : {}),
               ...(Array.isArray(event.recurrence) ? { recurrence: event.recurrence } : {}),

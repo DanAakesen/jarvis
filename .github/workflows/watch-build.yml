@@ -1,21 +1,79 @@
 name: Apple Watch build
 on:
   pull_request:
+    # Only what the Watch targets are built from. iPhone-only changes under apps/ios/Jarvis do not start this job,
+    # so they do not hold a Mac runner.
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
     paths:
-      - 'apps/ios/**'
+      - 'apps/ios/Watch/**'
+      - 'apps/ios/WatchWidgets/**'
+      - 'apps/ios/Shared/**'
+      - 'apps/ios/project.yml'
       - '.github/workflows/watch-build.yml'
+  workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: watch-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 jobs:
   watch:
+    # Draft PRs do not start a Mac runner. Adding a label other than `screenshots` does not rebuild.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'screenshots'))
+    concurrency:
+      group: watch-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
     runs-on: macos-26
-    # Leave time for checkout cleanup after the native builds and screenshot upload.
-    timeout-minutes: 80
+    # Screenshots run only when the `screenshots` label is added or by hand (workflow_dispatch), not on later pushes
+    # while the label stays on. Every other run is the three native builds only: about 30 minutes, 45 as the limit. A
+    # capture run gets 70: the capture steps have their own limits and stop starting after 50 minutes, so a stuck
+    # simulator cannot hold a Mac runner for the old 80 minutes.
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'screenshots')) && 70 || 45 }}
+    env:
+      CAPTURE: ${{ github.event_name == 'workflow_dispatch' || (github.event.action == 'labeled' && github.event.label.name == 'screenshots') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare bounded simulator helpers
+        if: env.CAPTURE == 'true'
+        run: |
+          date +%s > "$RUNNER_TEMP/job-start"
+          cat > "$RUNNER_TEMP/sim-helpers.sh" <<'HELPERS'
+          # Every simctl call is bounded, so one stuck simulator call cannot use up the whole job.
+          # A timeout marks that simulator as stuck: later calls and capture steps skip it at once.
+          # Callers set SIM_ID (the simulator) and OUT (the screenshot folder).
+          bounded_for() {
+            local seconds="$1"; shift
+            if [[ -n "${SIM_ID:-}" && -e "$RUNNER_TEMP/sim-stuck-$SIM_ID" ]]; then return 1; fi
+            perl -e 'alarm shift; exec @ARGV' "$seconds" "$@"
+            local rc=$?
+            if [[ $rc -eq 142 ]]; then
+              echo "::warning::Timed out after ${seconds}s: $*"
+              if [[ -n "${SIM_ID:-}" ]]; then touch "$RUNNER_TEMP/sim-stuck-$SIM_ID"; fi
+            fi
+            return $rc
+          }
+          bounded() { bounded_for 90 "$@"; }
+          shot() { bounded xcrun simctl io "$SIM_ID" screenshot "$OUT/$1.png" || echo "::warning::Screenshot $1 failed."; }
+          launch() { bounded xcrun simctl launch --terminate-running-process "$SIM_ID" "$@" || echo "::warning::Launch $* failed."; }
+          boot_and_install() {
+            bounded xcrun simctl boot "$SIM_ID" || true
+            bounded_for 300 xcrun simctl bootstatus "$SIM_ID" -b || true
+            bounded_for 240 xcrun simctl install "$SIM_ID" "$1" || echo "::warning::Install of $1 failed."
+          }
+          phone_id() {
+            bounded_for 60 xcrun simctl list devices available --json \
+              | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty' || true
+          }
+          watch_id() {
+            bounded_for 60 xcrun simctl list devices available --json \
+              | jq -r '[.devices | to_entries[] | select(.key | contains("watchOS-26-")) | .value[] | select(.name | contains("Apple Watch"))] | sort_by(.name | (capture("(?<mm>[0-9]+)mm").mm | tonumber) // 99) | .[0].udid // empty' || true
+          }
+          # Capture steps only start while the job has time left and the simulator still answers.
+          sim_gate() {
+            if [[ -e "$RUNNER_TEMP/sim-stuck-$1" ]]; then echo "::warning::A simulator call timed out earlier; skipping $2."; return 1; fi
+            if (( $(date +%s) - $(cat "$RUNNER_TEMP/job-start") > 3000 )); then echo "::warning::The job has used 50 minutes; skipping $2."; return 1; fi
+          }
+          HELPERS
       - name: Select Xcode
         run: sudo xcode-select --switch /Applications/Xcode_26.6.app
       - name: Install pinned XcodeGen
@@ -30,69 +88,57 @@ jobs:
           set -o pipefail
           xcodegen generate
           xcodebuild -project Jarvis.xcodeproj -scheme JarvisWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath "$RUNNER_TEMP/WatchBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/watch-build.log"
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -n "$PHONE_ID" ]]; then xcrun simctl boot "$PHONE_ID" || true; fi
       - name: Compile release for physical Watch architectures
         working-directory: apps/ios
         run: |
           set -o pipefail
           xcodebuild -project Jarvis.xcodeproj -scheme JarvisWatch -destination 'generic/platform=watchOS' -configuration Release -derivedDataPath "$RUNNER_TEMP/WatchDeviceBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/watch-device-build.log"
       - name: Capture isolated Watch previews
+        if: env.CAPTURE == 'true'
         # Screenshots are evidence, not a gate: a flaky simulator launch must not turn the build red.
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 8
         run: |
-          set -euo pipefail
-          WATCH_ID="$(xcrun simctl list devices available --json | jq -r '[.devices | to_entries[] | select(.key | contains("watchOS-26-")) | .value[] | select(.name | contains("Apple Watch"))] | sort_by(.name | (capture("(?<mm>[0-9]+)mm").mm | tonumber) // 99) | .[0].udid // empty')"
-          if [[ -z "$WATCH_ID" ]]; then
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(watch_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No Watch simulator is available; Watch screenshots were not captured."
             exit 0
           fi
-          mkdir -p "$RUNNER_TEMP/watch-screenshots"
-          xcrun simctl boot "$WATCH_ID" || true
-          xcrun simctl bootstatus "$WATCH_ID" -b
-          xcrun simctl install "$WATCH_ID" "$RUNNER_TEMP/WatchBuild/Build/Products/Debug-watchsimulator/JarvisWatch.app"
-          xcrun simctl launch "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture
-          sleep 3
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/home.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=chat
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/chat.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=actions
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/menu.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=chat --watch-chat-long
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/chat-ready.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=chat --watch-chat-draft
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/chat-draft.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=chat --watch-chat-long --watch-chat-reading
-          sleep 3
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/chat-reading.png"
+          sim_gate "$SIM_ID" "the Watch screenshots" || exit 0
+          OUT="$RUNNER_TEMP/watch-screenshots"
+          mkdir -p "$OUT"
+          boot_and_install "$RUNNER_TEMP/WatchBuild/Build/Products/Debug-watchsimulator/JarvisWatch.app"
+          snap() { local name="$1" wait="$2"; shift 2; launch com.danaakesen.jarvis.watchkitapp --watch-fixture "$@"; sleep "$wait"; shot "$name"; }
+          snap home 3
+          snap home-lower 3 --watch-dashboard-section=pages
+          snap home-offline 2 --watch-home-state=offline
+          snap home-signedout 2 --watch-home-state=signedout
+          snap home-failed 2 --watch-home-state=failed
+          snap home-loading 2 --watch-home-state=loading
+          snap home-empty 2 --watch-home-state=empty
+          snap start-chat 2 --watch-screen=start-chat
+          snap chat 2 --watch-screen=chat
+          snap chat-offline 2 --watch-screen=chat --watch-chat-state=offline
+          snap chat-signedout 2 --watch-screen=chat --watch-chat-state=signedout
+          snap chat-failed 2 --watch-screen=chat --watch-chat-state=failed
+          snap chat-loading 2 --watch-screen=chat --watch-chat-state=loading
+          snap chat-empty 2 --watch-screen=chat --watch-chat-state=empty
+          snap chat-notsent 2 --watch-screen=chat --watch-chat-state=notsent
+          snap menu 2 --watch-screen=actions
+          snap chat-ready 2 --watch-screen=chat --watch-chat-long
+          snap chat-draft 2 --watch-screen=chat --watch-chat-draft
+          snap chat-reading 3 --watch-screen=chat --watch-chat-long --watch-chat-reading
           for state in listening speaking muted; do
-            xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=chat --watch-voice-fixture=$state
-            sleep 3
-            xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/voice-$state.png"
+            snap "voice-$state" 3 --watch-screen=chat --watch-voice-fixture=$state
           done
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=health
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/health.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=lifts
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/lifts.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=new-lift
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/new-lift.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=new-lift --watch-picker=reps
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/reps-picker.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=new-task
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/new-task.png"
-          xcrun simctl launch --terminate-running-process "$WATCH_ID" com.danaakesen.jarvis.watchkitapp --watch-fixture --watch-screen=project
-          sleep 2
-          xcrun simctl io "$WATCH_ID" screenshot "$RUNNER_TEMP/watch-screenshots/project-tasks.png"
+          snap health 2 --watch-screen=health
+          snap lifts 2 --watch-screen=lifts
+          snap new-lift 2 --watch-screen=new-lift
+          snap reps-picker 2 --watch-screen=new-lift --watch-picker=reps
+          snap new-task 2 --watch-screen=new-task
+          snap project-tasks 2 --watch-screen=project
       - name: Build paired iPhone bridge without signing
         if: ${{ !cancelled() }}
         working-directory: apps/ios
@@ -100,129 +146,125 @@ jobs:
           set -o pipefail
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
       - name: Capture iPhone opening screen
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 6
         run: |
-          set -euo pipefail
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$PHONE_ID" ]]; then
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No iPhone Pro simulator is available; iPhone screenshots were not captured."
             exit 0
           fi
+          sim_gate "$SIM_ID" "the iPhone screenshots" || exit 0
           APP="$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
           OUT="$RUNNER_TEMP/iphone-screenshots"
           mkdir -p "$OUT"
-          xcrun simctl boot "$PHONE_ID" || true
-          xcrun simctl bootstatus "$PHONE_ID" -b
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          xcrun simctl install "$PHONE_ID" "$APP"
-          shot() { xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png"; }
+          boot_and_install "$APP"
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
           # Opening screen, held on screen by the debug preview flag: several instants show the network moving.
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" com.danaakesen.jarvis --opening-preview
-          xcrun simctl io "$PHONE_ID" recordVideo --codec=h264 "$OUT/opening.mp4" & RECORDING=$!
+          launch com.danaakesen.jarvis --opening-preview
+          perl -e 'alarm shift; exec @ARGV' 60 xcrun simctl io "$SIM_ID" recordVideo --codec=h264 "$OUT/opening.mp4" & RECORDING=$!
           sleep 3; shot opening-3s
           sleep 1.6; shot opening-5s
-          sleep 1; kill -INT "$RECORDING"; wait "$RECORDING" || true
-
+          sleep 1; kill -INT "$RECORDING" 2>/dev/null; wait "$RECORDING" || true
       - name: Capture measured opening progress
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 4
         run: |
-          set -euo pipefail
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$PHONE_ID" ]]; then
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No iPhone Pro simulator; skipping the measured screenshot."
             exit 0
           fi
+          sim_gate "$SIM_ID" "the measured screenshot" || exit 0
           OUT="$RUNNER_TEMP/iphone-screenshots"
           mkdir -p "$OUT"
-          shot() { xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png"; }
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --opening-preview --opening-progress=0.4
+          launch com.danaakesen.jarvis --opening-preview --opening-progress=0.4
           sleep 10; shot opening-measured
 
       - name: Capture iPhone orb gallery
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 5
         run: |
-          set -euo pipefail
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$PHONE_ID" ]]; then
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No iPhone Pro simulator; skipping orb-gallery screenshots."
             exit 0
           fi
+          sim_gate "$SIM_ID" "the orb gallery screenshots" || exit 0
           OUT="$RUNNER_TEMP/iphone-screenshots"
           mkdir -p "$OUT"
-          shot() { xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png"; }
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --component-gallery
+          launch com.danaakesen.jarvis --component-gallery
           sleep 3; shot orb-gallery-3s
           sleep 2.7; shot orb-gallery-5s
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --component-gallery --theme-profile=compact
+          launch com.danaakesen.jarvis --component-gallery --theme-profile=compact
           sleep 3; shot orb-gallery-compact
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --component-gallery --theme-profile=spacious
+          launch com.danaakesen.jarvis --component-gallery --theme-profile=spacious
           sleep 3; shot orb-gallery-spacious
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --component-gallery --gallery-appearance=light \
+          launch com.danaakesen.jarvis --component-gallery --gallery-appearance=light \
             --gallery-reduce-transparency --gallery-accessibility-size
           sleep 3; shot orb-gallery-light-reduce-transparency-accessibility
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --component-gallery --gallery-appearance=dark
+          launch com.danaakesen.jarvis --component-gallery --gallery-appearance=dark
           sleep 3; shot orb-gallery-dark
 
       - name: Capture Home widget layouts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 4
         run: |
-          set -euo pipefail
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$PHONE_ID" ]]; then
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No iPhone Pro simulator; skipping Home widget layouts."
             exit 0
           fi
+          sim_gate "$SIM_ID" "the Home widget layouts" || exit 0
           OUT="$RUNNER_TEMP/iphone-screenshots"
           mkdir -p "$OUT"
-          shot() { xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png"; }
-          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
-            com.danaakesen.jarvis --widget-layout-gallery
+          launch com.danaakesen.jarvis --widget-layout-gallery
           sleep 3; shot widget-gallery
-          xcrun simctl terminate "$PHONE_ID" com.danaakesen.jarvis || true
+          bounded xcrun simctl terminate "$SIM_ID" com.danaakesen.jarvis || true
       - name: Capture Notes redesign states
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         continue-on-error: true
-        timeout-minutes: 14
+        timeout-minutes: 12
         run: |
           set -uo pipefail
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$PHONE_ID" ]]; then
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No iPhone Pro simulator; skipping Notes captures."
             exit 0
           fi
+          sim_gate "$SIM_ID" "the Notes captures" || exit 0
           OUT="$RUNNER_TEMP/iphone-screenshots"
           mkdir -p "$OUT"
           APP=com.danaakesen.jarvis
-          xcrun simctl boot "$PHONE_ID" || true
-          xcrun simctl bootstatus "$PHONE_ID" -b || true
+          bounded xcrun simctl boot "$SIM_ID" || true
+          bounded_for 300 xcrun simctl bootstatus "$SIM_ID" -b || true
           # Synthetic fixture data only: the navigation fixture, no network and no owner data.
           capture() {
             local name="$1"; shift
-            xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" \
+            bounded xcrun simctl launch --terminate-running-process "$SIM_ID" "$APP" \
               --ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board "$@" || return 0
             sleep 9
-            xcrun simctl io "$PHONE_ID" screenshot "$OUT/notes-$name.png" || true
+            bounded xcrun simctl io "$SIM_ID" screenshot "$OUT/notes-$name.png" || true
           }
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          xcrun simctl ui "$PHONE_ID" content_size large || true
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
+          bounded xcrun simctl ui "$SIM_ID" content_size large || true
           for state in notes folder tasks graph search reader new-note new-task new-folder folder-scope graph-list pins folders-manual folders-reorder task-detail; do
             capture "$state" --screenshot-notes-state="$state"
           done
@@ -231,51 +273,50 @@ jobs:
           capture save-failed --screenshot-notes-state=reader --screenshot-notes-open-editor --screenshot-notes-edit-save --ui-test-notes-save-failure
           capture swipe-actions --screenshot-notes-swipe
           # Large text and light appearance on the busiest pages.
-          xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
+          bounded xcrun simctl ui "$SIM_ID" content_size accessibility-extra-large || true
           capture tasks-large-text --screenshot-notes-state=tasks
           capture notes-large-text --screenshot-notes-state=notes
-          xcrun simctl ui "$PHONE_ID" content_size large || true
-          xcrun simctl ui "$PHONE_ID" appearance light
+          bounded xcrun simctl ui "$SIM_ID" content_size large || true
+          bounded xcrun simctl ui "$SIM_ID" appearance light || true
           capture tasks-light --screenshot-notes-state=tasks
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
+          bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
       - name: Capture app polish states
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
         continue-on-error: true
-        timeout-minutes: 14
+        timeout-minutes: 15
         run: |
           set -uo pipefail
-          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
-          if [[ -z "$PHONE_ID" ]]; then
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
             echo "::warning::No iPhone Pro simulator; skipping app polish captures."
             exit 0
           fi
+          sim_gate "$SIM_ID" "the app polish captures" || exit 0
           OUT="$RUNNER_TEMP/iphone-screenshots"
           mkdir -p "$OUT"
           APP=com.danaakesen.jarvis
-          xcrun simctl boot "$PHONE_ID" || true
-          xcrun simctl bootstatus "$PHONE_ID" -b || true
-          bounded() { perl -e 'alarm shift; exec @ARGV' 45 "$@"; }
+          bounded xcrun simctl boot "$SIM_ID" || true
+          bounded_for 300 xcrun simctl bootstatus "$SIM_ID" -b || true
           audit() {
             local mode="$1" name="$2"; shift 2
-            if ! bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" \
-              --ui-test-navigation "--appearance-audit=$mode" "$@"; then
-              echo "::warning::Could not launch the $mode/$name Appearance fixture."
-              return
-            fi
+            bounded xcrun simctl launch --terminate-running-process "$SIM_ID" "$APP" \
+              --ui-test-navigation "--appearance-audit=$mode" "$@" \
+              || { echo "::warning::Could not launch the $mode/$name Appearance fixture."; return; }
             sleep 5
-            bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/appearance-$mode-$name.png" \
+            bounded xcrun simctl io "$SIM_ID" screenshot "$OUT/appearance-$mode-$name.png" \
               || echo "::warning::Could not capture the $mode/$name Appearance fixture."
           }
           # Synthetic fixture data only. Each page now carries the orb and glass list rows.
           polish() {
             local name="$1"; shift
-            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || return 0
+            bounded xcrun simctl launch --terminate-running-process "$SIM_ID" "$APP" "$@" || return 0
             sleep 9
-            bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/polish-$name.png" || true
+            bounded xcrun simctl io "$SIM_ID" screenshot "$OUT/polish-$name.png" || true
           }
-          bounded xcrun simctl ui "$PHONE_ID" appearance dark
-          bounded xcrun simctl ui "$PHONE_ID" content_size large || true
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
+          bounded xcrun simctl ui "$SIM_ID" content_size large || true
           audit dark-composer-radius composer-chat --screenshot-chat-fixture --ui-test-chat-bubble
           audit dark-composer-radius composer-home --ui-test-today
           CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week --screenshot-calendar-event-editor)
@@ -284,19 +325,19 @@ jobs:
           VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
           # Capture the comparable Appearance matrix before the supplementary screen states.
           for mode in light-compact dark-spacious; do
-            bounded xcrun simctl ui "$PHONE_ID" appearance "${mode%%-*}" || continue
+            bounded xcrun simctl ui "$SIM_ID" appearance "${mode%%-*}" || continue
             audit "$mode" home --ui-test-today
             audit "$mode" chat --screenshot-chat-fixture
             audit "$mode" voice "${VOICE[@]}"
             audit "$mode" notes --screenshot-screen=notes --screenshot-notes-swipe
             audit "$mode" health --screenshot-screen=health --screenshot-health-fixture
-            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=board
+            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=floor
             audit "$mode" usage --screenshot-screen=usage
             audit "$mode" status --screenshot-screen=status
             audit "$mode" proactive --screenshot-screen=proactive
             audit "$mode" settings --screenshot-settings-fixture --screenshot-surface-appearance
           done
-          bounded xcrun simctl ui "$PHONE_ID" appearance dark
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
           NOTES=(--ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board)
           polish graph-search "${NOTES[@]}" --screenshot-notes-state=graph-search
           polish notes-pinned "${NOTES[@]}" --screenshot-notes-state=pinned
@@ -316,11 +357,47 @@ jobs:
           polish chat-blocks --screenshot-chat-fixture --ui-test-chat-blocks
           polish voice-panel "${VOICE[@]}"
           polish voice-panel-chart "${VOICE[@]}" --screenshot-voice-chart
-          bounded xcrun simctl ui "$PHONE_ID" appearance light
+          bounded xcrun simctl ui "$SIM_ID" appearance light || true
           polish voice-panel-fullscreen-light "${VOICE[@]}" --screenshot-voice-fullscreen
           polish notes-pinned-light "${NOTES[@]}" --screenshot-notes-state=pinned
           polish today-light --ui-test-navigation --ui-test-today
-          bounded xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
+      - name: Capture Factory states
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator; skipping Factory captures."
+            exit 0
+          fi
+          sim_gate "$SIM_ID" "the Factory captures" || exit 0
+          OUT="$RUNNER_TEMP/iphone-screenshots"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          bounded xcrun simctl boot "$SIM_ID" || true
+          bounded_for 300 xcrun simctl bootstatus "$SIM_ID" -b || true
+          # Made-up fixture data only: the Factory fixture transport, no network and no owner data.
+          capture() {
+            local name="$1" state="$2"
+            bounded xcrun simctl launch --terminate-running-process "$SIM_ID" "$APP" \
+              --ui-test-navigation --screenshot-screen=factory --screenshot-factory-fixture \
+              "--screenshot-factory-state=$state" || return 0
+            sleep 9
+            bounded xcrun simctl io "$SIM_ID" screenshot "$OUT/factory-$name.png" || true
+          }
+          bounded xcrun simctl ui "$SIM_ID" content_size large || true
+          for mode in dark light; do
+            bounded xcrun simctl ui "$SIM_ID" appearance "$mode" || continue
+            for state in floor board needs tasks detail steer merge release newtask search empty loading error offline stale; do
+              capture "$mode-$state" "$state"
+            done
+          done
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
+          bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

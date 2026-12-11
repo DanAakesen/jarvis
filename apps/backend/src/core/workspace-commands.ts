@@ -1,3 +1,4 @@
+import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserRequest } from './windows-browser.js';
 import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -182,11 +183,13 @@ export class WorkspaceCommandBroker {
   private readonly locationReplies = new Map<string, (receipt: CurrentLocationReceipt) => void>();
   private snapshotClock = 0;
   readonly windowsBrowser = new WindowsBrowserChannel();
+  /** The desktop app as the PC: apps, Chrome, clipboard, media and other windows. */
+  readonly desktopPc = new DesktopPcChannel();
 
   requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal) {
     const connection = this.originatingConnection(origin);
     if (!connection?.snapshot || (origin.tabId && request.tabId !== origin.tabId)) {
-      throw new ToolRefusal('The originating Windows browser tab is unavailable.');
+      throw new ToolRefusal('The originating internal browser tab is unavailable.');
     }
     return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant);
   }
@@ -311,6 +314,12 @@ export class WorkspaceCommandBroker {
     }, signal);
     if (!receipt) throw new ToolFailure('Apple Maps did not acknowledge the lookup.');
     return { lookupId, ...receipt };
+  }
+
+  /** Whether an iPhone that runs Apple Maps lookups is connected; the nearby and nearest capabilities are checked at dispatch. */
+  hasAppleMapsPhone(ownerId: string): boolean {
+    return [...this.connections.get(ownerId)?.values() ?? []]
+      .some((connection) => connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true);
   }
 
   async currentLocation(ownerId: string, signal: AbortSignal): Promise<CurrentLocationReceipt> {
@@ -543,6 +552,7 @@ export class WorkspaceCommandBroker {
     }
     this.connections.clear();
     this.records.clear();
+    this.desktopPc.dispose();
   }
 
   /**
@@ -590,6 +600,7 @@ import {registerMapHandoff} from "./map-handoff.js";
 export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
   registerMapHandoff(app);
   registerWindowsBrowserReceipt(app);
+  registerDesktopPcRoutes(app, app.workspaceCommands.desktopPc);
   app.post<{ Body: WorkspaceSnapshot & { sessionId: string } }>('/now/workspace/state', {
     schema: {
       body: {

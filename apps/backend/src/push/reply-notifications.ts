@@ -111,6 +111,7 @@ function replyPayload(input: {
   readonly sessionId: string;
   readonly messageId: string;
   readonly alert: { readonly title: string; readonly body: string };
+  readonly proactive?: boolean;
 }): Buffer {
   return Buffer.from(JSON.stringify({
     aps: {
@@ -120,6 +121,8 @@ function replyPayload(input: {
       sound: 'default',
     },
     kind: 'reply',
+    // Lets the app show the banner of a message Jarvis started, while it is open on another screen.
+    ...(input.proactive ? { proactive: true } : {}),
     sessionID: input.sessionId,
     messageID: input.messageId,
   }));
@@ -130,12 +133,12 @@ function boundedProactivePayload(input: {
   readonly messageId: string;
   readonly alert: { readonly title: string; readonly body: string };
 }): Buffer {
-  const fullPayload = replyPayload(input);
+  const fullPayload = replyPayload({ ...input, proactive: true });
   if (fullPayload.length <= maxApnsPayloadBytes) return fullPayload;
 
   const body = shortenAtWord(input.alert.body, (candidate) =>
-    replyPayload({ ...input, alert: { ...input.alert, body: candidate } }).length <= maxApnsPayloadBytes);
-  return replyPayload({ ...input, alert: { ...input.alert, body } });
+    replyPayload({ ...input, proactive: true, alert: { ...input.alert, body: candidate } }).length <= maxApnsPayloadBytes);
+  return replyPayload({ ...input, proactive: true, alert: { ...input.alert, body } });
 }
 
 export function serializeReplyNotificationEvidence(

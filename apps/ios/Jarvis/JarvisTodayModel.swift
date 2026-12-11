@@ -7,6 +7,15 @@ enum JarvisTodayFailure: Equatable, Error {
     case failed
 }
 
+/// The outcome of saving a workout or max lift.
+enum JarvisTrainingLogResult: Equatable {
+    case saved
+    /// Kept on the iPhone; `rejected` is true when the server refused it.
+    case notSent(rejected: Bool)
+    /// There is no connection to the server in this build, so nothing was kept.
+    case unavailable
+}
+
 /// One block of Today: what was last loaded, whether a load is running and why the last one failed.
 struct JarvisTodaySection<Value: Equatable>: Equatable {
     var value: Value?
@@ -41,6 +50,9 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var dailyActivity = JarvisTodaySection<JarvisDailyActivitySnapshot>()
     @Published private(set) var workouts = JarvisTodaySection<[JarvisGymLogEntry]>()
     @Published private(set) var brief = JarvisTodaySection<JarvisHomeBrief>()
+    @Published private(set) var sleep = JarvisTodaySection<JarvisHomeSleep>()
+    @Published private(set) var energy = JarvisTodaySection<JarvisTodayNutritionBudget>()
+    @Published private(set) var lastLoadedAt: Date?
     private var briefGeneration = 0
     @Published private(set) var now: Date
     @Published var activity = JarvisTodayActivityState(range: .week)
@@ -56,6 +68,9 @@ final class JarvisTodayModel: ObservableObject {
     var healthClient: JarvisHealthClient? { dependencies.healthClient }
     var notesClient: JarvisNotesClient? { dependencies.notes }
     var isFixture: Bool { dependencies.fixture != nil }
+    private lazy var trainingOutbox: JarvisTrainingOutbox? = dependencies.healthClient.map {
+        JarvisTrainingOutbox(sender: $0, storage: JarvisUserDefaultsTrainingStorage())
+    }
 
     @Published private(set) var pinnedNotePaths: [String] = []
     @Published private(set) var pinnedNoteTitles: [String: String] = [:]
@@ -181,14 +196,26 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedSteps: Void = loadSteps()
         async let loadedWorkouts: Void = loadWorkouts()
         async let loadedActivity: Void = loadActivity()
+        async let loadedSleep: Void = loadSleep()
+        async let loadedEnergy: Void = loadEnergy()
+        async let loadedBrief: Void = refreshBrief(force: false)
         trainingTargets = try? await dependencies.healthClient?.trainingTargets()
-        _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity)
+        _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity, loadedSleep, loadedEnergy,
+                   loadedBrief)
+        lastLoadedAt = dependencies.now()
     }
 
     func refreshWorkouts() async {
         guard !isFixture else { return }
         now = dependencies.now()
         await loadWorkouts()
+    }
+
+    /// The saved workouts since `since` for Health's longer window, which Home's 30 days do not cover. nil when
+    /// there is no connection to read them or the read failed.
+    func savedWorkouts(since: Date) async -> JarvisSavedWorkouts? {
+        guard !isFixture, let client = dependencies.healthClient else { return nil }
+        return try? await JarvisManualWorkoutSource(client: client).saved(since: since)
     }
 
     func refreshTasks() async {
@@ -219,44 +246,102 @@ final class JarvisTodayModel: ObservableObject {
         await loadTasks(force: true)
     }
 
-    /// Saves a gym log on `day`, at the current time of day, through the vault path.
-    func saveGymLog(session: JarvisGymSessionType, lift: JarvisGymLift?, on day: Date) async throws {
-        let calendar = Calendar.current
-        let time = calendar.dateComponents([.hour, .minute], from: dependencies.now())
-        var parts = calendar.dateComponents([.year, .month, .day], from: day)
-        parts.hour = time.hour
-        parts.minute = time.minute
-        let entry = JarvisGymLogEntry(
-            performedAt: calendar.date(from: parts) ?? day, session: session, lift: lift
-        )
-        try await dependencies.gym.save(entry)
+    /// Saves a workout or max lift through the on-device outbox: the entry is stored first, so it is never lost and
+    /// never counted as saved before the server has accepted it.
+    func logTraining(_ payload: JarvisPendingTraining.Payload) async -> JarvisTrainingLogResult {
         if isFixture {
-            workouts.value = (workouts.value ?? []) + [entry]
-        } else {
+            if case let .workout(groups, minutes, startedAt) = payload {
+                let entry = JarvisGymLogEntry(
+                    performedAt: startedAt, session: .strength, muscleGroups: groups, durationMinutes: Double(minutes ?? 0)
+                )
+                workouts.value = (workouts.value ?? []) + [entry]
+            }
+            return .saved
+        }
+        guard let outbox = trainingOutbox else { return .unavailable }
+        switch await outbox.submit(payload) {
+        case .saved:
             await loadWorkouts()
+            return .saved
+        case .notSent(let rejected):
+            return .notSent(rejected: rejected)
         }
     }
+
+    /// Sends what is waiting on this iPhone and reloads the workouts when something went through.
+    @discardableResult
+    func flushTrainingOutbox() async -> Int {
+        guard let outbox = trainingOutbox else { return 0 }
+        let saved = await outbox.flush()
+        if saved > 0 { await loadWorkouts() }
+        return saved
+    }
+
+    func pendingTraining() async -> [JarvisPendingTraining] { await trainingOutbox?.entries ?? [] }
+
+    func retryPendingTraining(_ id: UUID) async {
+        guard let outbox = trainingOutbox else { return }
+        if await outbox.retry(id) == .saved { await loadWorkouts() }
+    }
+
+    func discardPendingTraining(_ id: UUID) async { await trainingOutbox?.discard(id) }
 
     // MARK: Private
 
     private func apply(_ fixture: JarvisTodayFixture) {
-        calendar = JarvisTodaySection(value: JarvisTodayAgenda.upcoming(fixture.entries, now: now), isLoading: false)
+        calendar = JarvisTodaySection(value: fixture.entries.sorted { $0.start < $1.start }, isLoading: false)
         taskData = JarvisTodaySection(value: fixture.tasks, isLoading: false)
         notes = JarvisTodaySection(value: fixture.notes, isLoading: false)
         steps = JarvisTodaySection(value: fixture.steps, isLoading: false)
         workouts = JarvisTodaySection(value: fixture.gymEntries, isLoading: false)
         dailyActivity = JarvisTodaySection(value: fixture.dailyActivity, isLoading: false)
+        sleep = JarvisTodaySection(value: fixture.sleep, isLoading: false)
+        energy = JarvisTodaySection(value: fixture.energy, isLoading: false)
+        brief = JarvisTodaySection(value: fixture.brief(), isLoading: false)
+        lastLoadedAt = now
+    }
+
+    /// Last night and the night before from the health query. No client or no recorded night is "unavailable".
+    private func loadSleep() async {
+        guard let client = dependencies.healthClient else {
+            sleep = Self.merged(sleep, .failure(.unavailable))
+            return
+        }
+        let now = self.now
+        let result: Result<JarvisHomeSleep, JarvisTodayFailure> = await fetch {
+            let period = JarvisHealthPeriod.make(.sevenDays, now: now, timeZone: self.timeCalendar.timeZone)
+            let query = try JarvisHealthQuery(source: .sleep, period: period, limit: 50)
+            let nights = JarvisHealthSleepNight.nights(from: try await client.query(query).items)
+            let recorded = nights.values.filter { $0.total != nil }.sorted { $0.date > $1.date }
+            guard let last = recorded.first else { throw JarvisTodayDataError.unavailable }
+            return JarvisHomeSleep(last: last, previousTotal: recorded.dropFirst().first?.total)
+        }
+        sleep = Self.merged(sleep, result)
+    }
+
+    private func loadEnergy() async {
+        guard let client = dependencies.healthClient else {
+            energy = Self.merged(energy, .failure(.unavailable))
+            return
+        }
+        do {
+            switch try await client.fetchTodayNutritionBudget(validator: nil) {
+            case .modified(let budget, _): energy = Self.merged(energy, .success(budget))
+            case .notModified: break
+            }
+        } catch {
+            energy = Self.merged(energy, .failure(Self.failure(for: error)))
+        }
     }
 
     private func loadCalendar(force: Bool) async {
         let start = timeCalendar.startOfDay(for: now)
         let end = timeCalendar.date(byAdding: .day, value: 30, to: start) ?? start
         let source = dependencies.calendar
-        let currentNow = now
         await load(
             .calendar, scope: "month-" + String(Int(start.timeIntervalSince1970)), force: force, into: \.calendar,
             fetch: { _ in .modified(try await source.entries(from: start, to: end), validator: nil) },
-            map: { JarvisTodayAgenda.upcoming($0, now: currentNow) }
+            map: { $0.sorted { $0.start < $1.start } }
         )
         guard let client = dependencies.notes else { return }
         await load(
@@ -334,6 +419,7 @@ final class JarvisTodayModel: ObservableObject {
     }
 
     private func loadWorkouts() async {
+        await trainingOutbox?.flush()
         let today = timeCalendar.startOfDay(for: now)
         let since = timeCalendar.date(byAdding: .day, value: -29, to: today) ?? today
         let result = await fetch { try await self.dependencies.gym.entries(since: since) }

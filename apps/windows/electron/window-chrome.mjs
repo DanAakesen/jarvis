@@ -1,7 +1,7 @@
 const WM_NCLBUTTONDBLCLK = 0x00a3;
 const HTCAPTION = 2;
 
-function setExactBounds(window, target) {
+export function setExactBounds(window, target) {
   let requested = { ...target };
   // Frameless transparent windows can round their invisible frame outwards
   // at fractional DPI. Correct the readback once so repeated restores don't grow.

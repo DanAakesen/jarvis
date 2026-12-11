@@ -74,10 +74,8 @@ import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
-import { createJevPcActPlanner } from './pc-bridge/pc-act.js';
-import { createJevRecipePlanner } from './core/task-recipes.js';
+import { createJevPcActPlanner } from './pc/pc-act.js';
 import { createRecipeModule } from './core/recipe-management.js';
-import { createRecipeStore } from './database/recipe-store.js';
 import { SandboxHeartbeat } from './factory/heartbeat.js';
 import { TaskDispatcher } from './factory/dispatcher.js';
 import { runCodexRenewalOnce, startHealthCodexRenewalJob } from './credentials/codex-renewal.js';
@@ -102,9 +100,10 @@ import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
 import { createGitHubDeliveryHandler } from './github/delivery.js';
-import { createPcBridgeModule } from './pc-bridge/bridge.js';
+import { createPcModule } from './pc/pc-tools.js';
+import { PcBridgeConnection } from './pc-bridge/bridge.js';
 import { createStatusEvidenceStore } from './database/status-evidence-store.js';
-import { createPcBridgeStatusStore } from './database/pc-bridge-status-store.js';
+import { createPcStatusStore } from './database/pc-status-store.js';
 import { createAlertNotifier, notifyAlert } from './alerts.js';
 import type { NowFeedUpdate } from './core/now.js';
 import { createAlertActivityStore } from './database/alert-store.js';
@@ -156,7 +155,6 @@ import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createWatches } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
-import { defaultAwayModeState } from './core/away-mode.js';
 import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
@@ -183,6 +181,8 @@ import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
 import { createWebResearchModule } from './core/web-research.js';
+import { createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule } from './core/web-search.js';
+import { createWebSearchStore } from './database/web-search-store.js';
 import { createResearchSmokeProbe, researchSmokeFailureReason } from './core/research-smoke.js';
 import { createHtmlResearchModule } from './core/research.js';
 import { HtmlArtifactStore } from './database/html-artifact-store.js';
@@ -215,6 +215,7 @@ import { createBackendLogsModule } from './operations/backend-logs.js';
 import { createPushStore } from './database/push-store.js';
 import { createActivityRegistrationStore } from './database/activitykit-store.js';
 import { createActivityPushSender, loadActivityKitConfig } from './push/activitykit.js';
+import { createAppleMapsServer, loadAppleMapsServerConfig } from './core/apple-maps-server.js';
 import { createApprovalNotificationStore } from './database/approval-notification-store.js';
 import { createReplyNotificationStore } from './database/reply-notification-store.js';
 import {
@@ -269,6 +270,8 @@ try {
   const activityKit = activityKitConfig && database
     ? { store: createActivityRegistrationStore(database.pool), sender: await createActivityPushSender(activityKitConfig) }
     : undefined;
+  const appleMapsServerConfig = loadAppleMapsServerConfig();
+  const appleMapsServer = appleMapsServerConfig ? await createAppleMapsServer(appleMapsServerConfig) : undefined;
   const approvalNotificationConfig = loadApprovalNotificationConfig();
   if (approvalNotificationConfig && !database) {
     throw new ConfigurationError('JARVIS_APPROVAL_NOTIFICATIONS_ENABLED requires the existing SQL pool');
@@ -361,13 +364,7 @@ try {
     const event = workerEvent(taskEvent, new Date());
     if (event) enqueueProactiveEvent(event);
   });
-  const awayModeStore = database
-    ? createAwayModeStore(database.pool, (state) => nowEventHub.publish({
-      type: 'mode_changed',
-      mode: state.mode,
-      away: state.mode !== 'present',
-    }))
-    : undefined;
+  const awayModeStore = database ? createAwayModeStore(database.pool) : undefined;
   const alertNotifier = createAlertNotifier(telemetry);
   const credentialStatusStore = database ? createCredentialStatusStore(database.pool, {
     alertNotifier,
@@ -529,10 +526,6 @@ try {
   const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
   const decisionsAvailable = Boolean(jevSecretClient || (credential && decisionHosts.length > 0));
   const pcActPlanner = decisionsAvailable ? createJevPcActPlanner(decisions.resolve, decisions.fetch) : undefined;
-  const recipeStore = database ? createRecipeStore(database.pool) : undefined;
-  const recipes = recipeStore && decisionsAvailable
-    ? { store: recipeStore, planner: createJevRecipePlanner(decisions.resolve, decisions.fetch) }
-    : undefined;
   const browserAgent = decisionsAvailable && config.foundryProjectEndpoint && credential
     ? createBrowserAgent(
       createJevBrowserPlanner(decisions.resolve, decisions.fetch),
@@ -541,7 +534,6 @@ try {
         if (!token) throw new Error('Foundry browser identity unavailable');
         return token.token;
       }),
-      { ...(recipes ? { recipes } : {}) },
     )
     : undefined;
   let webhookSecret: string | undefined;
@@ -679,7 +671,6 @@ try {
       },
       context: async () => buildPiContext(
         await readSettings(settingsStore, await modelCatalogue.read()),
-        await awayModeStore?.read() ?? defaultAwayModeState,
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
@@ -730,6 +721,7 @@ try {
     logger.info({ runId: null, durationMs: 0, reason: 'vault_push_planner_unconfigured' }, 'proactive.reminder_plan');
   };
   const notesPreferencesStore = database ? createNotesPreferencesStore(database.pool) : undefined;
+  const notesFolderOrderStore = database ? createNotesFolderOrderStore(database.pool) : undefined;
   const vaultModule = memoryStore && vaultIndexStore && vaultClient
     ? createVaultModule({
       client: vaultClient,
@@ -742,6 +734,11 @@ try {
       memoryStore,
       apiMemoryStore: memoryStore,
       ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
+      ...(notesFolderOrderStore ? {
+        onFolderChange: change => change.op === 'rename'
+          ? notesFolderOrderStore.moveFolder(config.auth.ownerObjectId, change.from, change.to, AbortSignal.timeout(30_000))
+          : notesFolderOrderStore.removeFolder(config.auth.ownerObjectId, change.path, AbortSignal.timeout(30_000)),
+      } : {}),
       ...(database ? { watchTaskSubmissions: createWatchTaskSubmissionStore(database.pool) } : {}),
       ...(approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage ? {
         watchTaskModel: createFoundryJsonCompletion({
@@ -910,6 +907,13 @@ try {
   const webResearchModule = database && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createWebResearchModule(() => clientFor(config.foundryRunnerAgentName!), config.codexToolModel, { onResult: recordRunnerResult })
     : undefined;
+  // Without a key the module still registers: the tool then reports itself unavailable and the backend starts as usual.
+  const webSearchModule = createWebSearchModule({
+    provider: config.webSearch.tavilyApiKey ? createTavilyProvider({ apiKey: config.webSearch.tavilyApiKey }) : undefined,
+    store: database ? createWebSearchStore(database.pool) : createMemoryWebSearchStore(),
+    monthlyCreditCap: config.webSearch.monthlyCreditCap,
+    dailyCreditCap: config.webSearch.dailyCreditCap,
+  });
   const htmlResearchModule = htmlArtifactStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createHtmlResearchModule(
       () => clientFor(config.foundryRunnerAgentName!),
@@ -1007,8 +1011,8 @@ try {
       onError: (error) => logger.warn(safeErrorFields(error), 'project_policy.recheck_failed'),
     })
     : undefined;
-  const pcBridgeStatusStore = database
-    ? createPcBridgeStatusStore(database.pool, () => nowEventHub.publish({ type: 'refresh' }))
+  const pcStatusStore = database
+    ? createPcStatusStore(database.pool, () => nowEventHub.publish({ type: 'refresh' }))
     : undefined;
   const dispatcher = database && taskStore && settingsStore && sandboxHeartbeat && config.foundryEndpoints
     ? new TaskDispatcher(
@@ -1116,21 +1120,21 @@ try {
       }),
     })
     : undefined;
-  const pcBridgeModule = createPcBridgeModule({
+  const pcModule = createPcModule({
+    legacyBridge: (onChange) => new PcBridgeConnection({ onChange }),
     ...(screenVisionModel ? { pcActVisionModel: screenVisionModel } : {}),
     ...(pcActPlanner ? {
       pcActPlanner,
-      ...(recipes ? { recipes } : {}),
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
     } : {}),
-    ...(pcBridgeStatusStore ? {
-      onStatusChange: (online, controlPaused) => pcBridgeStatusStore.setStatus(online, controlPaused),
+    ...(pcStatusStore ? {
+      onStatusChange: (online, controlPaused) => pcStatusStore.setStatus(online, controlPaused),
     } : {}),
     ...(ownerInteractions ? {
       runRequested: (summary, action, signal) =>
         ownerInteractions.runRequested('computer_use', summary, action, signal),
     } : {}),
-    onStatusError: (error) => logger.warn(safeErrorFields(error), 'pc_bridge.status_update_failed'),
+    onStatusError: (error) => logger.warn(safeErrorFields(error), 'pc.status_update_failed'),
   });
   const frameStore = new FrameStore();
   let vaultWatchRefreshHandler = () => {};
@@ -1209,8 +1213,8 @@ try {
     ? createWorkspacesModule(workspaceItemsStore, workspaceHtmlArtifactStore, workspaceArtifacts)
     : undefined;
   const workspacePinsModule = workspacePinStore ? createWorkspacePinsModule(workspacePinStore) : undefined;
-  const notesFolderOrderModule = database
-    ? createNotesFolderOrderModule(createNotesFolderOrderStore(database.pool))
+  const notesFolderOrderModule = notesFolderOrderStore
+    ? createNotesFolderOrderModule(notesFolderOrderStore)
     : undefined;
   let visionWatch: VisionWatchService | undefined;
   let screenVision: ScreenVisionService | undefined;
@@ -1370,15 +1374,16 @@ try {
     conversation: createConversationModule(frameStore),
     factory: factoryModule,
     sleep: createSleepModule(containerAppScaler),
-    recipes: createRecipeModule(recipeStore),
+    recipes: createRecipeModule(),
     vault: vaultModule,
     inbox: inboxModule,
     pi: piModule,
     webResearch: webResearchModule,
+    webSearch: webSearchModule,
     htmlResearch: htmlResearchModule,
     google: googleModule,
     githubWebhook: githubWebhookModule,
-    pcBridge: pcBridgeModule,
+    pc: pcModule,
     phoneCall: undefined,
     phoneStatus: phoneStatusModule,
     browserAgent: browserAgentModule,
@@ -1412,7 +1417,7 @@ try {
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
         }),
       } : {}),
-      ...(vaultClient ? { gymVault: { vault: vaultClient, logger } } : {}),
+      ...(vaultClient ? { gymVault: { vault: vaultClient } } : {}),
     }),
     proactive: proactiveToolsModule,
   });
@@ -1587,22 +1592,24 @@ try {
     },
     google: async () => {
       if (!googleApiClient) return { status: 'down', details: { configured: false } };
-      // Jarvis holds calendar.events only; calendarList needs a broader scope and always 403s (L125).
+      // Jarvis holds calendar.events only; this probe stays on it. The calendar list needs a separate scope (see /calendar/calendars).
       await googleApiClient.request('calendar', '/calendars/primary/events?maxResults=1&singleEvents=true', {
         signal: AbortSignal.timeout(5_000),
       });
       return { status: 'ok', details: { configured: true, check: 'calendar_read' } };
     },
     pc_bridge: async () => {
-      const bridge = pcBridgeModule.connection.readStatus();
+      const pc = pcModule.pc.readStatus();
       return {
-        status: bridge.connected ? 'ok' : 'down',
+        status: pc.connected ? 'ok' : 'down',
         details: {
-          connected: bridge.connected,
-          controlPaused: bridge.controlPaused,
-          bridgeVersion: bridge.bridgeVersion,
-          chromeExtensionVersion: bridge.chromeExtensionVersion,
-          wakeWordEnabled: bridge.wakeWordEnabled,
+          connected: pc.connected,
+          host: pc.host,
+          controlPaused: pc.controlPaused,
+          appVersion: pc.appVersion,
+          chromeExtensionVersion: pc.chromeExtensionVersion,
+          wakeWordEnabled: pc.wakeWordEnabled,
+          capabilities: pc.capabilities.join(','),
         },
       };
     },
@@ -1634,6 +1641,7 @@ try {
   watchSpeechToken?.warm();
   const app = buildApp(config, logger, {
     piAuth,
+    ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
     ...(database ? { watchCredentials: new WatchCredentials(createWatchCredentialStore(database.pool), config.auth.ownerObjectId) } : {}),
     ...(inboxModule ? { inboxCapture: { ...(inboxCredentials ? { credentials: inboxCredentials } : {}) } } : {}),
@@ -1901,7 +1909,7 @@ try {
             const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
             if (!selected) throw new Error('The reflection model is unavailable');
             const reservation = await slots.reserve({
-              runId, eventCount: 0, activationType: 'scheduled', satisfiedSlot: null,
+              runId, eventCount: 0, activationType: 'scheduled',
               // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
               digestWindow: dayKey(at) + 'T21:00',
               policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
@@ -2031,18 +2039,19 @@ try {
   }
   // The brain's context readers and scorer, shared by the real brain and the PI rehearsal (#2249), so a rehearsed wake reads what a real one would.
   const brainContext: BrainContextReaders = {
-    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
+    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient),
     takeLiveSourceContext: liveXContext.take,
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
-    ...(vaultPiContext ? { readIndexedContext: vaultPiContext.read } : {}),
+    // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
+    ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false }) } : {}),
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
       const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
       const result = await readFusedRecallContext(memoryStore, '', text, signal);
       return result.count ? [result.context] : [];
     } } : {}),
     readOwnerContext: async () => settingsStore
-      ? buildPiOwnerContext(await readSettings(settingsStore), await awayModeStore?.read() ?? defaultAwayModeState)
+      ? buildPiOwnerContext(await readSettings(settingsStore))
       : '',
   };
   const priorityScorer = createFoundryPriorityScorer({
@@ -2061,7 +2070,8 @@ try {
       ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
       // The live X text is peeked, never taken: taking it would leave the real review of that post without its text.
-      scorer: priorityScorer, context: { ...brainContext, takeLiveSourceContext: liveXContext.peek }, wake: piGateway.rehearseBrain,
+      scorer: priorityScorer, wake: piGateway.rehearseBrain,
+      context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
       brainBusy: () => heldBrain?.busy ?? false,
     })
     : undefined;

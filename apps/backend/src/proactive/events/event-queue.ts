@@ -3,7 +3,8 @@ import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX, isOwnerEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
-import { monthKey, pacedBackgroundTurns, type BackgroundPace } from '../time.js';
+import { dayBudget } from '../budget.js';
+import { monthKey } from '../time.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
 import { decayFactor } from './priority/scoring.js';
@@ -34,9 +35,11 @@ const outreachRefusalReasons = {
   secret_marker: 'missing_evidence',
   future_time: 'missing_evidence',
   too_old: 'missing_evidence',
+  // No longer raised (#2263); kept so outcomes stored with it still read back as a known code.
   sources_mismatch: 'missing_evidence',
   no_identity_time: 'missing_evidence',
   no_evidence: 'missing_evidence',
+  event_unnamed: 'missing_evidence',
   followup_unverified: 'missing_evidence',
   source_off_since: 'missing_evidence',
   no_match: 'missing_evidence',
@@ -60,6 +63,26 @@ export const outreachRefusalReason = (code: OutreachRefusalCode): OutreachHoldRe
 function knownRefusalCode(reason: OutreachHoldReason, code: string | undefined): OutreachRefusalCode | undefined {
   return code !== undefined && Object.hasOwn(outreachRefusalReasons, code) &&
     outreachRefusalReasons[code as OutreachRefusalCode] === reason ? code as OutreachRefusalCode : undefined;
+}
+
+/** Holds PI can correct (its evidence, its message, a failed delivery) give events back for another wake (#2263); the owner's own switches and limits do not. */
+const correctableHolds: ReadonlySet<OutreachHoldReason> = new Set(['missing_evidence', 'invalid_message', 'delivery_error']);
+export const isCorrectableHold = (reason: OutreachHoldReason): boolean => correctableHolds.has(reason);
+
+/** The hold a waiting event carries back from the wake that held it: its stored receipt, read back. Anything else is no hold. */
+export function returnedHold(stored: string | null | undefined): { reason: OutreachHoldReason; code?: OutreachRefusalCode; label: string } | undefined {
+  const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
+  if (prefix !== 'background_outreach' || outcome !== 'held' || extra.length > 0 || !reason || !Object.hasOwn(outreachHoldLabels, reason)) return undefined;
+  const held = reason as OutreachHoldReason;
+  const known = knownRefusalCode(held, code);
+  if (code !== undefined && !known) return undefined;
+  return { reason: held, ...(known ? { code: known } : {}), label: outreachHoldLabels[held] };
+}
+
+/** How an event that came back held ended, with its hold kept: the server told the owner after the tries, or a later wake sent nothing. */
+export function afterHoldReceipt(ending: 'held_notice_sent' | 'quiet_after_hold', hold: { reason: OutreachHoldReason; code?: OutreachRefusalCode }): string {
+  const known = knownRefusalCode(hold.reason, hold.code);
+  return `${ending}:${hold.reason}${known ? `:${known}` : ''}`;
 }
 
 export interface DigestDecision {
@@ -164,7 +187,6 @@ export interface PriorityQueueStore {
 export interface EventBatchReservation {
   readonly at: Date;
   readonly activationType: 'event' | 'scheduled';
-  readonly satisfiedSlot: string | null;
 }
 
 export interface EventBatchReserveInput {
@@ -174,16 +196,12 @@ export interface EventBatchReserveInput {
     readonly at: Date;
     readonly dayStart: Date;
     readonly quiet: boolean;
-    readonly satisfiedSlot: string | null;
-    /** Where `at` sits in its day, for pacing background-only wakes. Without it they use the full allowance. */
-    readonly pace?: BackgroundPace;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
   /**
-   * Every event in this wake is background class. Such a wake may use only the paced share of the day's turns
-   * (`pacedBackgroundTurns`), so owner events, the scheduled runs and the owner reserve keep their turns. Other reservations use
-   * the full allowance.
+   * Only background events woke PI. Such a wake is also refused once today's wake and scoring spend reaches the daily allowance
+   * (`dayBudget`). Owner-class wakes and scheduled looks answer only to the monthly cap and the daily turn fuse.
    */
   readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
@@ -199,11 +217,14 @@ export interface EventBatchReserveInput {
   readonly fallbackBudgetDkk?: number;
   readonly fallbackSpentDkk?: number;
   readonly fallbackSpentDkkForMonth?: (month: string) => Promise<number>;
+  /** Memory-store fallback for the daily allowance of a background-only wake; SQL reads the spend rows in its transaction. */
+  readonly fallbackDayTotals?: (month: string, dayStart: Date) => Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 
 export interface EventBatchReserveResult {
   readonly allowed: boolean;
-  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
+  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
+    | 'digest_reserved';
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -233,13 +254,14 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
-  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred'): Promise<void>;
+  /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
     now: Date,
     eventCount: number,
-    metadata?: { readonly activationType?: 'event' | 'scheduled'; readonly satisfiedSlot?: string | null },
+    metadata?: { readonly activationType?: 'event' | 'scheduled' },
   ): Promise<void>;
   /** Atomically checks the owner allowance and persists the model batch. */
   reserveBatch(input: EventBatchReserveInput): Promise<EventBatchReserveResult>;
@@ -364,6 +386,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     ...(row.priority ? { priority: row.priority } : {}),
     ...(row.collapsedCount ? { collapsedCount: row.collapsedCount } : {}),
     ...(row.priorityProtected ? { priorityProtected: true } : {}),
+    ...(row.processedAt === null && row.outcome !== null ? { heldOutreach: row.outcome } : {}),
   });
   const due = (row: MemoryRow, now: Date, digestBefore?: Date) => row.processedAt === null &&
     (!digestBefore || row.detail.digest === true) &&
@@ -553,11 +576,12 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt, reason) {
+    async retryLater(ids, retryAt, reason, held) {
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || row.processedAt) continue;
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
+        if (held !== undefined) row.outcome = held.slice(0, 400);
         row.claimedUntil = null;
         row.retryAt = retryAt;
       }
@@ -567,7 +591,6 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const reservation = {
         at: new Date(now),
         activationType: metadata?.activationType ?? 'event',
-        satisfiedSlot: metadata?.satisfiedSlot ?? null,
       } as const;
       batches.push(reservation);
       batchIds.set(batchId, reservation);
@@ -577,7 +600,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       const existing = batchIds.get(input.batchId);
       const last = batches.at(-1) ?? null;
       const sampled = input.sampleTime();
-      const { at, dayStart, quiet, satisfiedSlot } = sampled;
+      const { at, dayStart, quiet } = sampled;
       const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
       const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
         allowed: false,
@@ -618,14 +641,14 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
-      if (input.backgroundOnly && sampled.pace && used >= pacedBackgroundTurns(input.fallbackAllowed, sampled.pace)) {
-        return denied('daily_cap');
-      }
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
+      if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
+          dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
+        return denied('daily_budget');
+      }
       const reservation = {
         at: new Date(at),
         activationType: input.activationType,
-        satisfiedSlot,
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);

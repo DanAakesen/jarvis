@@ -21,7 +21,7 @@ import {
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
 import type { ProactiveStore } from '../../proactive/store.js';
-import { outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
+import { isCorrectableHold, outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
@@ -53,20 +53,23 @@ function offeredEvents(brain: PiBrainRun, source?: string): string {
   return listed.length > 0 ? listed.join(', ') + (ids.size > listed.length ? ', …' : '') : 'none';
 }
 
+/** How every refusal PI can correct ends: what to do next, in this wake. */
+const correctAndRetry = 'Nothing was sent; correct it and call message_dan again in this wake.';
+
 /** What to change for a claimed tuple that matches nothing the server offered. Names fields and server-held IDs only. */
 function noMatchAdvice(offered: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence, brain: PiBrainRun): string {
-  const lead = `The ${claimed.source} evidence does not match this wake or the current situation.`;
+  const lead = `The ${claimed.source} evidence does not match`;
   const sameSource = offered.filter(entry => entry.source === claimed.source);
   if (sameSource.some(entry => namesMatch(entry, claimed))) {
-    return `${lead} Its ref and identity are known but observedAt or verifiedAt differ: copy both exactly from the printed wake line or the read result, or cite the event in eventIds. Nothing was sent.`;
+    return `${lead}: its ref is known but observedAt or verifiedAt differ. Copy both exactly, or cite the event in eventIds. ${correctAndRetry}`;
   }
   if (sameSource.some(entry => sameInstant(entry.observedAt, claimed.observedAt) && sameInstant(entry.verifiedAt, claimed.verifiedAt))) {
-    return `${lead} Its times are known but the ref or identity differ: use the event ID at the start of the wake line as ref, or cite the event in eventIds. Nothing was sent.`;
+    return `${lead}: its times are known but the ref or identity differ. Use the event ID as ref, or cite the event in eventIds. ${correctAndRetry}`;
   }
   const events = offeredEvents(brain, claimed.source);
   return events === 'none'
-    ? `${lead} This wake offered no ${claimed.source} event; offered events: ${offeredEvents(brain)}. Cite one of them in eventIds, or read the ${claimed.source} record and copy the evidence tuple it returns. Nothing was sent.`
-    : `${lead} Offered ${claimed.source} events: ${events}. Cite one in eventIds, or read the record again and copy the evidence tuple it returns. Nothing was sent.`;
+    ? `${lead} this wake. Offered events: ${offeredEvents(brain)}. Cite one in eventIds, or copy the tuple a ${claimed.source} read returns. ${correctAndRetry}`
+    : `${lead} this wake. Offered ${claimed.source} events: ${events}. Cite one in eventIds, or read the record again and copy its tuple. ${correctAndRetry}`;
 }
 
 /** The evidence fields that fail validation, so a refusal can name what to correct. */
@@ -137,7 +140,7 @@ export function createBrainTools(options: {
       `Send the useful findings from this review, grouping related changes. Explain what you established, why it matters and what Dan can do, in his language (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters). Check prior outreach for duplicates.`,
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
-      'For wake evidence, pass the IDs printed next to the events in eventIds. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
+      'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
@@ -197,9 +200,17 @@ export function createBrainTools(options: {
       // The hold describes the latest call: a retry that succeeds must leave nothing held.
       delete brain.outreachHeld;
       delete brain.holdCode;
+      delete brain.heldEventIds;
+      // The wake's events this call is about, so a hold gives back only those (#2263). Set once the call's evidence is known.
+      let concerned: string[] = [];
       const hold = (code: OutreachRefusalCode) => {
         brain.outreachHeld = outreachRefusalReason(code);
         brain.holdCode = code;
+        brain.heldEventIds = concerned;
+        for (const id of concerned) {
+          if (isCorrectableHold(outreachRefusalReason(code))) (brain.heldEvents ??= {})[id] = code;
+          else delete brain.heldEvents?.[id];
+        }
         const seen = (brain.refusalCodes ??= []);
         if (seen.length < 16) seen.push(code);
       };
@@ -227,6 +238,9 @@ export function createBrainTools(options: {
         ? input.evidence
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
+      // A refusal of the named IDs themselves still holds the wake's events among them.
+      concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
       if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
         return refuse('event_repeat', `Use each offered event ID at most once, and at most ${MAX_WAKE_EVENTS} in total. Nothing was sent.`);
       }
@@ -234,12 +248,22 @@ export function createBrainTools(options: {
       for (const eventId of eventIds) {
         const refs = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === eventId);
         if (!refs?.length) {
-          return refuse('event_unknown', `That event ID is not in this wake. Offered event IDs: ${offeredEvents(brain)}. Copy one exactly from the start of a wake line, before its first "|". Nothing was sent.`);
+          return refuse('event_unknown', `That event ID is not in this wake. Offered event IDs: ${offeredEvents(brain)}. Copy one exactly from the start of a wake line. ${correctAndRetry}`);
         }
         citedEvents.push(...refs);
       }
-      const evidence: PiProactiveEvidence[] = [];
-      for (const value of [...submittedEvidence, ...citedEvents]) {
+      // An event wake with one event is about that event, so the server cites it itself when the model did not (#2263). It is the
+      // server's own tuple, never one the model wrote; one that fails a guard below is left out rather than refused, as the model
+      // did not cite it. A scheduled look takes events along, so there the model still names what its message is about, and an X
+      // watch match keeps its own delivery choice, so it is cited only by name.
+      const autoCited: readonly unknown[] = grant.activation?.type !== 'scheduled' && wakeEventIds.size === 1 && eventIds.length === 0
+        ? (brain.evidence ?? []).filter(entry => entry.origin === 'event' && entry.xDelivery === undefined) : [];
+      const claims = (entry: PiProactiveEvidence, value: unknown) => isRecord(value) && [value.ref, value.identity].some(name =>
+        typeof name === 'string' && (name === entry.ref || name === entry.identity || entry.names?.includes(name) === true));
+      concerned = [...new Set([...citedEvents, ...autoCited as PiProactiveEvidence[],
+        ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
+      ].flatMap(entry => entry.ref ?? []))];
+      const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
         if (!isRecord(value) ||
             typeof value.source !== 'string' || !sourceIds.includes(value.source as SourceId) ||
             (value.ref !== null && typeof value.ref !== 'string') ||
@@ -249,30 +273,45 @@ export function createBrainTools(options: {
               !Number.isFinite(Date.parse(value.observedAt)))) ||
             typeof value.verifiedAt !== 'string' ||
             !Number.isFinite(Date.parse(value.verifiedAt))) {
-          return refuse('evidence_invalid', `The evidence field(s) ${invalidEvidenceFields(value)} are invalid. Copy each tuple exactly as printed or returned (source, ref, identity, label, observedAt, verifiedAt; ref, identity and observedAt may be null), or cite the waking events in eventIds. Nothing was sent.`);
+          return ['evidence_invalid', `The evidence field(s) ${invalidEvidenceFields(value)} are invalid. Copy each tuple exactly as printed or returned, or cite the event in eventIds. ${correctAndRetry}`];
         }
         // The aliases of a cited event are server-held and never stored; only what is displayed and stored is checked.
         if (shouldRedact(JSON.stringify({ ...value, names: undefined }))) {
-          return refuse('secret_marker', `The ${value.source} evidence text looks like a credential or one-time code, so it cannot be cited. Cite other evidence, or do not message about this item. Nothing was sent.`);
+          return ['secret_marker', `The ${value.source} evidence looks like a credential or one-time code and cannot be cited. Leave it out and cite other evidence. ${correctAndRetry}`];
         }
         if (Date.parse(value.verifiedAt) > options.now().getTime() + 5 * 60_000) {
-          return refuse('future_time', `The ${value.source} evidence claims a verifiedAt in the future. Copy verifiedAt exactly from the wake line or the read result. Nothing was sent.`);
+          return ['future_time', `The ${value.source} evidence has a verifiedAt in the future. Copy verifiedAt exactly from the wake line or the read result. ${correctAndRetry}`];
         }
         const maxAge = value.source === 'location'
           ? 6 * 60 * 60_000
           : 24 * 60 * 60_000;
         if (options.now().getTime() - Date.parse(value.verifiedAt) > maxAge) {
-          return refuse('too_old', `The ${value.source} evidence was verified more than ${maxAge / 3_600_000} hours ago and is too old to use proactively. Read the source again and cite the new tuple, or leave this evidence out. Nothing was sent.`);
+          return ['too_old', `The ${value.source} evidence was verified over ${maxAge / 3_600_000} hours ago. Read the source again and cite the new tuple, or leave it out. ${correctAndRetry}`];
         }
-        evidence.push({
-          source: value.source,
-          ref: value.ref,
-          identity: value.identity,
-          label: value.label.trim(),
-          observedAt: value.observedAt,
-          verifiedAt: value.verifiedAt,
-        });
+        return undefined;
+      };
+      const evidence: PiProactiveEvidence[] = [];
+      const serverCited = new Set<PiProactiveEvidence>();
+      for (const value of [...submittedEvidence, ...citedEvents, ...autoCited]) {
+        const refusal = evidenceRefusal(value);
+        if (refusal && autoCited.includes(value)) continue;
+        if (refusal) return refuse(...refusal);
+        const { source, ref, identity, label, observedAt, verifiedAt } = value as PiProactiveEvidence;
+        const entry: PiProactiveEvidence = { source, ref, identity, label: label.trim(), observedAt, verifiedAt };
+        evidence.push(entry);
+        if (autoCited.includes(value)) serverCited.add(entry);
       }
+      // The message's sources are what it cites: a source of a cited tuple is added, and a declared source nothing cites (the model
+      // read the calendar to say an entry is missing) is dropped with a note, rather than refusing the message (#2263). The owner's
+      // source switches are still checked against everything declared and cited.
+      const citedSources = [...new Set(evidence.map(({ source }) => source as SourceId))];
+      const checkedSources = [...new Set([...evidenceSources, ...citedSources])];
+      const droppedSources = evidenceSources.filter(source => !citedSources.includes(source));
+      const addedSources = citedSources.filter(source => !evidenceSources.includes(source));
+      const sourceNote = evidence.length === 0 || droppedSources.length + addedSources.length === 0 ? {} : { sourcesNote: [
+        addedSources.length ? `Added ${addedSources.join(', ')} to evidenceSources from the cited evidence.` : '',
+        droppedSources.length ? `Left ${droppedSources.join(', ')} out of evidenceSources: nothing cited comes from it.` : '',
+      ].filter(Boolean).join(' ') };
       const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
         ? input.followUpIds.filter((value): value is string => typeof value === 'string')
         : [];
@@ -299,30 +338,21 @@ export function createBrainTools(options: {
           options.proactive.settings.read(),
           options.proactive.sources.list(),
         ]);
-        const sourcesAllowed = proactiveEvidenceSourcesAllowed(settings, evidenceSources);
+        const sourcesAllowed = proactiveEvidenceSourcesAllowed(settings, checkedSources);
         if (!sourcesAllowed || !findingAllowed(settings, category, suggestionScope, relatedCategories)) {
           return refuse('policy_off', sourcesAllowed
             ? 'The current Proactive settings turn off this category or suggestion scope (including a related Travel or Weather category). Nothing was sent; choose a category and scope the settings allow, or do not send.'
             : 'The current Proactive settings turn off one of the sources in evidenceSources. Nothing was sent; do not send a message that relies on a switched-off source.');
         }
         if (evidence.length > 0) {
-          const represented = new Set(evidence.map(({ source }) => source));
-          const uncovered = evidenceSources.filter((source) => !represented.has(source));
-          const undeclared = [...represented].filter((source) => !evidenceSources.includes(source as SourceId));
-          if (uncovered.length > 0 || undeclared.length > 0) {
-            return refuse('sources_mismatch', [
-              'The exact evidence and declared evidence sources do not match.',
-              uncovered.length > 0 ? `evidenceSources lists ${uncovered.join(', ')} but no evidence is cited from it: cite evidence from that source, or remove it from evidenceSources.` : '',
-              undeclared.length > 0 ? `Evidence is cited from ${undeclared.join(', ')} but evidenceSources does not list it: add it to evidenceSources.` : '',
-              'Nothing was sent.',
-            ].filter(Boolean).join(' '));
-          }
           if (evidence.some((entry) =>
             (entry.ref === null && entry.identity === null) || entry.observedAt === null)) {
-            return refuse('no_identity_time', 'Each evidence tuple needs a ref or identity and an observedAt. Copy them from the printed wake line or the read result, or cite the waking events in eventIds. Nothing was sent.');
+            return refuse('no_identity_time', `Each evidence tuple needs a ref or identity and an observedAt. Copy them as printed or returned, or cite the event in eventIds. ${correctAndRetry}`);
           }
+        } else if (wakeEventIds.size > 1) {
+          return refuse('event_unnamed', `This wake has several events: ${offeredEvents(brain)}. Name the one this message is about in eventIds. ${correctAndRetry}`);
         } else {
-          return refuse('no_evidence', 'Exact source evidence is required for a proactive message: pass the IDs of the waking events in eventIds, or an evidence tuple copied from a read result. Nothing was sent.');
+          return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
         }
         const findEvidence = (pool: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence) =>
           pool.find((candidate) =>
@@ -338,7 +368,7 @@ export function createBrainTools(options: {
             : undefined
           : undefined;
         if (followUpIds.length > 0 && !view) {
-          return refuse('followup_unverified', 'The pending follow-ups could not be verified right now. Send again without followUpIds, or later. Nothing was sent.');
+          return refuse('followup_unverified', `The pending follow-ups could not be verified right now. Leave followUpIds out. ${correctAndRetry}`);
         }
         const statusBySource = new Map(sourceStatuses.map((status) => [status.id, status]));
         const offeredEvidence: PiProactiveEvidence[] = [
@@ -359,36 +389,45 @@ export function createBrainTools(options: {
           return !invalidatedAt ||
             Date.parse(entry.verifiedAt) > Date.parse(invalidatedAt);
         });
-        const canonicalEvidence = evidence.map((claimed) => {
+        const canonicalEvidence = evidence.flatMap((claimed): Omit<PiProactiveEvidence, 'names'>[] => {
           const known = findEvidence(authoritativeEvidence, claimed);
+          // The server's own citation of the waking event is left out when its source was switched off since; the model's is refused.
+          if (!known && serverCited.has(claimed)) return [];
           if (!known) {
             // Evidence the server did offer, but verified before its source was switched off, is not a made-up tuple.
             return findEvidence(offeredEvidence, claimed)
-              ? refuse('source_off_since', `The ${claimed.source} evidence was verified before that source was last switched off in Proactive settings, so it can no longer be cited; only a newer observation can. Read the record again and cite the new tuple, or leave this evidence out. Nothing was sent.`)
+              ? refuse('source_off_since', `The ${claimed.source} evidence was verified before that source was last switched off. Read it again and cite the new tuple, or leave it out. ${correctAndRetry}`)
               : refuse('no_match', noMatchAdvice(offeredEvidence, claimed, brain));
           }
           // The aliases only helped to find the entry; stored evidence is the server's own tuple.
           const { names, ...canonical } = known;
           void names;
-          return canonical;
-        });
+          return [canonical];
+        }).filter((entry, index, all) => all.findIndex(other =>
+          // The same tuple cited twice (by the model, then by the server for the waking event) is stored once.
+          other.source === entry.source && other.ref === entry.ref && other.identity === entry.identity &&
+          other.verifiedAt === entry.verifiedAt && other.observedAt === entry.observedAt) === index);
+        if (canonicalEvidence.length === 0) {
+          return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
+        }
+        const declaredSources = [...new Set(canonicalEvidence.map(({ source }) => source as SourceId))];
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
           return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
         }
         if (canonicalEvidence.every(entry => entry.xDelivery === 'already_notified')) {
           return refuse('x_notified', 'This X alert has already been delivered. Add context to its Inbox item, or cite additional evidence for a new finding.');
         }
-        if (category === 'weather' || relatedCategories.includes('weather') || evidenceSources.includes('weather')) {
+        if (category === 'weather' || relatedCategories.includes('weather') || checkedSources.includes('weather')) {
           const forecast = await options.weather?.read({ now: options.now(), settings, signal });
           if (!forecast || !supportsWeatherMessage(forecast.facts, canonicalEvidence)) {
-            return refuse('weather_unsupported', 'Weather outreach needs evidence from both the upcoming calendar event (source calendar) and its stored adverse forecast (source weather). Cite both and list both in evidenceSources, or send without weather. Nothing was sent.');
+            return refuse('weather_unsupported', `Weather outreach needs both the calendar event and its stored adverse forecast as evidence. Cite both, or send without weather. ${correctAndRetry}`);
           }
         }
         if (followUpIds.length > 0 && view) {
           const available = new Set(view.state?.followUps.map(({ id }) => id) ?? []);
           const stale = followUpIds.filter((id) => !available.has(id));
           if (stale.length > 0) {
-            return refuse('followup_stale', `Pending follow-up ${stale.slice(0, 4).join(', ')} is stale, disabled or no longer current. Remove ${stale.length > 1 ? 'them' : 'it'} from followUpIds and send again. Nothing was sent.`);
+            return refuse('followup_stale', `Pending follow-up ${stale.slice(0, 4).join(', ')} is stale, disabled or no longer current. Remove ${stale.length > 1 ? 'them' : 'it'} from followUpIds. ${correctAndRetry}`);
           }
         }
         const watches = canonicalEvidence.filter(entry => entry.xDelivery === 'inbox' || entry.xDelivery === 'push');
@@ -402,14 +441,14 @@ export function createBrainTools(options: {
           // A rehearsal stops before the watch item is written; the watch's own Inbox or push choice decides the rest.
           const title = notificationTitle?.trim() || 'X watch update';
           brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
-          return { delivery: 'inbox', pushed: false };
+          return { delivery: 'inbox', pushed: false, ...sourceNote };
         }
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
           const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
           if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
-          if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false };
+          if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
@@ -432,8 +471,9 @@ export function createBrainTools(options: {
             proactiveRunId: deliveryRun.runId, proactiveCategory: category,
           });
           brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
-          brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal' });
-          return { sent: true, messageId: 'rehearsal' };
+          brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal',
+            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}) });
+          return { sent: true, messageId: 'rehearsal', ...sourceNote };
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
@@ -448,13 +488,14 @@ export function createBrainTools(options: {
             category,
             suggestionScope,
             relatedCategories,
-            evidenceSources,
+            evidenceSources: declaredSources,
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
         return {
           sent: true,
           messageId: sent.messageId,
+          ...sourceNote,
           ...(pendingActions.length && !watches.length
             ? { changesListed: coveredActions.length, changesSentSeparately: pendingActions.length - coveredActions.length } : {}),
         };

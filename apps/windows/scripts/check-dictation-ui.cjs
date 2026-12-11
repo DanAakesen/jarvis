@@ -34,14 +34,15 @@ void app.whenReady().then(async()=>{
      sendChat:async()=>{sends++},resumeChat:async()=>false
    },{get:(o,key)=>o[key]??(String(key).startsWith("on")?()=>()=>{}:async()=>{})});
    const tasks=[];
-   for(const full of [false,true]){
+   // The dock of the widget and of the full window, then the ask field of the mini bar.
+   for(const [full,bar] of [[false,false],[true,false],[false,true]]){
      const host=document.createElement("div");document.body.append(host);
      const root=dom.createRoot(host);
      const original="Plan: replace. Thanks";
      server={text:original,revision:1};
      function Test(){
        const chat=usePreviewChat(tasks,"sample");
-       return React.createElement(ChatComposer,{chat,full,reduced:true,composer:React.useRef(null),onVoice:()=>{}});
+       return React.createElement(ChatComposer,{chat,full,bar,reduced:true,composer:React.useRef(null),onVoice:()=>{}});
      }
      root.render(React.createElement(Test));
      const input=()=>host.querySelector("textarea");

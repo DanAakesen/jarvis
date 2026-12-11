@@ -2,29 +2,211 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-/// The sidebar button every page carries: the shared icon button.
-struct JarvisSidebarMenuButton: View {
-    @EnvironmentObject private var navigation: JarvisNavigationModel
-    let language: JarvisAppLanguage
+// The shared design layer of the approved design (`.agents/skills/jarvis-design`): the theme and appearance in the
+// environment, the Geist type scale, the motion curve and the flat page with its drifting dot grid. Screens take
+// colours, type and motion from here and from the shared components; they never draw their own background.
 
-    var body: some View {
-        JarvisIconButton(
-            title: JarvisNotesLocalization.string(.openSidebar, language: language),
-            systemImage: "sidebar.trailing",
-            identifier: "navigation.openSidebar"
-        ) {
-            navigation.openSidebar()
+// MARK: - Design environment
+
+/// The approved design for the user's theme and appearance settings. `jarvisDesignRoot()` sets it at the root of
+/// every window; components read it with `@Environment(\.jarvisDesign)`.
+struct JarvisDesign: Equatable, Sendable {
+    var palette: JarvisDesignPalette
+    /// Appearance > Gradient (0–1): how strongly the accent glows and fades. 0 is flat.
+    var gradient: Double
+    /// Appearance > Glass (0–1): how much a floating surface lets the page through.
+    var glass: Double
+    /// Appearance > Frost (0–1): how much the page behind a floating surface is blurred.
+    var frost: Double
+    var cardGlow: JarvisCardGlow
+    var cardGlowHex: String
+
+    static let standard = JarvisDesign(palette: JarvisDesignPalette(.standard), material: JarvisMaterialSettings())
+
+    init(palette: JarvisDesignPalette, material: JarvisMaterialSettings) {
+        self.palette = palette
+        gradient = material[.gradient]
+        glass = material[.glass]
+        frost = material[.frost]
+        cardGlow = material.glow
+        cardGlowHex = material.customHex
+    }
+
+    /// The colour of a panel's corner glow: the accent, the second accent or the custom colour the user picked.
+    var glowColor: Color {
+        switch cardGlow {
+        case .primary: palette.accent
+        case .secondary: palette.accent2
+        case .custom: JarvisRGBA(hex: cardGlowHex)?.color ?? palette.accent
+        }
+    }
+
+    /// A floating surface (the More sheet, the floating bar, the dock): the colour mixed with the page as glass
+    /// asks, at the given opacity.
+    func floating(_ color: Color, opacity: Double) -> Color {
+        color.opacity(min(1, max(0.55, opacity + (1 - glass) * 0.12)))
+    }
+
+    /// The blur behind a floating surface, scaled by Frost.
+    func frostRadius(_ radius: CGFloat) -> CGFloat { radius * CGFloat(0.4 + frost)  }
+}
+
+private struct JarvisDesignKey: EnvironmentKey {
+    static let defaultValue = JarvisDesign.standard
+}
+
+extension EnvironmentValues {
+    var jarvisDesign: JarvisDesign {
+        get { self[JarvisDesignKey.self] }
+        set { self[JarvisDesignKey.self] = newValue }
+    }
+}
+
+extension JarvisPalette {
+    /// The old cyan second accent (#52DCFA) is not part of the design: a stored built-in theme keeps its canonical
+    /// pair (Orange is #FFB45C with blue #5F9FF9). A custom pair is the user's choice and stays as it is.
+    @MainActor func normalizeToDesign() {
+        let theme = JarvisThemeSelection(storedPrimary: primaryHex, storedSecondary: secondaryHex)
+        guard theme.id != .custom else { return }
+        set(primaryHex: theme.primaryHex, secondaryHex: theme.secondaryHex)
+    }
+}
+
+private struct JarvisDesignRoot: ViewModifier {
+    /// Simulator screenshots pick a theme with `--design-theme=orange|red|teal|blue|custom` without writing the
+    /// owner's setting (Custom uses a fixed sample pair).
+    private static var launchTheme: JarvisThemeSelection? {
+        #if DEBUG && targetEnvironment(simulator)
+        guard let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--design-theme=") })?
+            .split(separator: "=", maxSplits: 1).last.map(String.init),
+            let id = JarvisThemeID(rawValue: value) else { return nil }
+        return id == .custom
+            ? JarvisThemeSelection(customPrimary: "#E0B341", secondary: "#4C8DF6")
+            : JarvisThemeSelection(id: id)
+        #else
+        return nil
+        #endif
+    }
+
+    func body(content: Content) -> some View {
+        let palette = Self.launchTheme.map(JarvisDesignPalette.init) ?? JarvisDesignPalette.current
+        let design = JarvisDesign(palette: palette, material: JarvisMaterialPreferences.shared.current)
+        content
+            .environment(\.jarvisDesign, design)
+            .tint(palette.accent)
+            .font(JarvisFont.font(.body))
+            .task { JarvisPalette.shared.normalizeToDesign() }
+    }
+}
+
+extension View {
+    /// The root of every window: the theme, the appearance, the accent tint and Geist as the default type.
+    func jarvisDesignRoot() -> some View {
+        modifier(JarvisDesignRoot())
+    }
+}
+
+// MARK: - Type
+
+/// Geist and Geist Mono (SIL Open Font License, bundled in `Jarvis/Fonts`), on the design's type scale. Numbers use
+/// tabular figures so they line up and do not jump while they update.
+enum JarvisFont {
+    typealias Role = JarvisDesignTokens.TypeRole
+
+    static func name(_ weight: JarvisFontWeight, mono: Bool = false) -> String {
+        weight.fontFaceName(mono: mono)
+    }
+
+    static func font(_ role: Role) -> Font {
+        let style = JarvisDesignTokens.typeStyle(role)
+        let font = Font.custom(name(style.weight, mono: style.isMono), size: CGFloat(style.size),
+                               relativeTo: textStyle(role))
+        return style.isNumeral ? font.monospacedDigit() : font
+    }
+
+    /// A size the scale does not name (the More wheel's 30 pt titles, an icon-sized glyph).
+    static func font(size: CGFloat, weight: JarvisFontWeight = .regular, mono: Bool = false,
+                     relativeTo style: Font.TextStyle = .body) -> Font {
+        Font.custom(name(weight, mono: mono), size: size, relativeTo: style)
+    }
+
+    private static func textStyle(_ role: Role) -> Font.TextStyle {
+        switch role {
+        case .numXL, .watchNum: .largeTitle
+        case .numLG: .title
+        case .numMD, .title: .title3
+        case .heading, .watchTitle: .headline
+        case .subheading, .numSM: .subheadline
+        case .body, .watchBody: .body
+        case .bodySmall: .callout
+        case .caption, .watchCaption, .code: .caption
+        case .micro: .caption2
         }
     }
 }
 
-private enum JarvisNeuralBackgroundMetrics {
-    /// The opening screen's near-black navy under the neural network, with the established light page colour.
-    static let pageColor = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark
-            ? UIColor(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255, alpha: 1)
-            : UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1)
-    })
+extension View {
+    /// Text on the design's type scale: Geist at the role's size and weight, its tracking, tabular figures for numbers.
+    func jarvisType(_ role: JarvisDesignTokens.TypeRole) -> some View {
+        let style = JarvisDesignTokens.typeStyle(role)
+        return font(JarvisFont.font(role)).tracking(CGFloat(style.size * style.tracking))
+    }
+}
+
+// MARK: - Motion
+
+/// The design's one curve (cubic-bezier .2, .8, .2, 1) at fast 120 ms, base 200 ms and slow 420 ms, multiplied by
+/// Appearance > Motion. Reduce Motion always wins: the change happens without animation.
+enum JarvisDesignMotion {
+    enum Speed {
+        case fast, base, slow
+
+        var seconds: Double {
+            switch self {
+            case .fast: JarvisDesignTokens.Motion.fast
+            case .base: JarvisDesignTokens.Motion.base
+            case .slow: JarvisDesignTokens.Motion.slow
+            }
+        }
+    }
+
+    static func animation(_ speed: Speed, scale: Double, reduceMotion: Bool) -> Animation? {
+        guard let duration = JarvisDesignTokens.Motion.duration(speed.seconds, scale: scale, reduceMotion: reduceMotion)
+        else { return nil }
+        let curve = JarvisDesignTokens.Motion.curve
+        return .timingCurve(curve.0, curve.1, curve.2, curve.3, duration: duration)
+    }
+}
+
+private struct JarvisDesignAnimation<Value: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
+    let speed: JarvisDesignMotion.Speed
+    let value: Value
+
+    func body(content: Content) -> some View {
+        content.animation(JarvisDesignMotion.animation(speed, scale: theme.motion.scale, reduceMotion: reduceMotion),
+                          value: value)
+    }
+}
+
+extension View {
+    /// Animates changes of `value` on the design's curve at `speed`, honouring Motion and Reduce Motion.
+    func jarvisMotion<Value: Equatable>(_ speed: JarvisDesignMotion.Speed, value: Value) -> some View {
+        modifier(JarvisDesignAnimation(speed: speed, value: value))
+    }
+}
+
+// MARK: - Retired chrome
+
+/// The drawer button is retired: the bottom navigation and the More wheel replace the sidebar. Kept so existing
+/// pages compile; it draws nothing.
+struct JarvisSidebarMenuButton: View {
+    let language: JarvisAppLanguage
+
+    var body: some View {
+        EmptyView()
+    }
 }
 
 private enum JarvisFormMetrics {
@@ -32,7 +214,7 @@ private enum JarvisFormMetrics {
     static let rowMinimumHeight: CGFloat = 40
 }
 
-/// Row button without chrome: the row dims while pressed. The only custom button style besides the glass ones.
+/// Row button without chrome: the row dims while pressed.
 struct JarvisPressableRowButtonStyle: ButtonStyle {
     private static let pressedOpacity = 0.58
 
@@ -43,8 +225,8 @@ struct JarvisPressableRowButtonStyle: ButtonStyle {
     }
 }
 
-/// Set by the gate while it covers the app (the opening, Face ID, the privacy cover): every neural background
-/// under it holds still instead of drawing frames nobody can see.
+/// Set by the gate while it covers the app (the opening, Face ID, the privacy cover): every background under it
+/// holds still instead of drawing frames nobody can see.
 private struct JarvisBackgroundPausedKey: EnvironmentKey {
     static let defaultValue = false
 }
@@ -58,20 +240,69 @@ extension EnvironmentValues {
 
 /// Where the orb is on a screen that shows one.
 enum JarvisNeuralOrbPlacement: Equatable {
-    /// No orb: the lines dissolve into a faint ember.
     case hidden
-    /// The orb's centre and radius in the background's own coordinates.
     case local(center: CGPoint, radius: CGFloat)
-    /// The orb's frame on screen (`.global`), measured where the orb is laid out; the background converts it.
     case screen(CGRect)
 }
 
-/// The app's one background: the opening screen's sparse cyan network, with neurons that fire out from the orb and
-/// return (`JarvisNeuralBackgroundView`, JarvisCore). Voice, chat and the opening ask for `.full` effects with the
-/// orb's activity; every other screen gets the same network `.calm` (a few slow, faint signals) through
-/// `jarvisAmbientBackground`. Never draw a second background in a screen file.
-/// `orb` says where the orb is, so the network fans out from it and is cut out behind it; `intensity` dims the
-/// lines and signals behind text.
+// MARK: - The page
+
+/// The faint dot grid of Background motion: ink at 11 % every 24 pt, drifting 24 pt diagonally over 60 s (divided by
+/// Appearance > Motion). It holds still under Reduce Motion and while the app is covered, and is absent when
+/// Background motion is off.
+struct JarvisDotGrid: View {
+    var isMoving = true
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisBackgroundPaused) private var isCovered
+    @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var motionEnabled = true
+
+    private static let step: CGFloat = 24
+    private static let dotRadius: CGFloat = 1.05
+    private static let opacity = 0.11
+    private static let period: TimeInterval = 60
+
+    var body: some View {
+        if motionEnabled {
+            if isMoving, !reduceMotion, !isCovered, theme.motion.scale > 0 {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
+                    grid(offset: offset(at: context.date))
+                }
+            } else {
+                grid(offset: 0)
+            }
+        }
+    }
+
+    private func offset(at date: Date) -> CGFloat {
+        let period = Self.period / min(2, max(0.05, theme.motion.scale))
+        let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
+        return CGFloat(phase) * Self.step
+    }
+
+    private func grid(offset: CGFloat) -> some View {
+        Canvas { context, size in
+            var dots = Path()
+            let step = Self.step
+            var y = offset - step
+            while y < size.height + step {
+                var x = offset - step
+                while x < size.width + step {
+                    dots.addEllipse(in: CGRect(x: x - Self.dotRadius, y: y - Self.dotRadius,
+                                               width: Self.dotRadius * 2, height: Self.dotRadius * 2))
+                    x += step
+                }
+                y += step
+            }
+            context.fill(dots, with: .color(design.palette.ink.opacity(Self.opacity)))
+        }
+    }
+}
+
+/// The app's one background: the flat page colour with the dot grid of Background motion. The names are the old
+/// neural background's, so every screen keeps compiling; `activity`, `orb` and `intensity` no longer draw anything.
 struct JarvisNeuralBackground: View {
     var activity: JarvisOrbActivity = .calm
     var effects: JarvisNeuralEffects = .calm
@@ -79,49 +310,25 @@ struct JarvisNeuralBackground: View {
     var isPaused = false
     var intensity = 1.0
 
-    @Environment(\.jarvisBackgroundPaused) private var isCovered
+    @Environment(\.jarvisDesign) private var design
 
     var body: some View {
         ZStack {
-            JarvisNeuralBackgroundMetrics.pageColor
-                .overlay(JarvisSurfacePalette.shared.color("page")?.opacity(0.32) ?? .clear)
-            GeometryReader { proxy in
-                JarvisNeuralBackgroundView(
-                    activity: activity, effects: effects, orb: resolvedOrb(in: proxy),
-                    isPaused: isPaused || isCovered, intensity: intensity
-                )
-            }
+            design.palette.page
+            JarvisDotGrid(isMoving: effects != .still && !isPaused)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
-
-    private func resolvedOrb(in proxy: GeometryProxy) -> JarvisNeuralOrb {
-        switch orb {
-        case .hidden:
-            return .hidden
-        case .local(let center, let radius):
-            return .shown(center: center, radius: radius)
-        case .screen(let frame):
-            guard frame.width > 0 else { return .hidden }
-            let origin = proxy.frame(in: .global).origin
-            return .shown(
-                center: CGPoint(x: frame.midX - origin.x, y: frame.midY - origin.y), radius: frame.width / 2
-            )
-        }
-    }
 }
 
-/// The living background with its orb placed in it, behind every page: the same network and states as Voice, a
-/// little quieter so text stays legible on top. Chat passes `.full` effects; every other page `.calm`, so the orb
-/// and the signals are slower and rarer. Reduce Motion, the Background motion switch and Low Power Mode are
-/// honoured here for the orb as well as the network.
+/// The page with the orb placed on it, for the screens that show the orb (Voice, Chat): the same flat page, the orb
+/// at the top third. Reduce Motion, the Background motion switch and Low Power Mode are honoured for the orb.
 struct JarvisNeuralStage: View {
     var activity: JarvisOrbActivity
     var effects: JarvisNeuralEffects = .full
     var intensity = 0.7
-    /// The dark glass orb turns muddy on the light page when it is thin, so light mode keeps it denser.
     var orbOpacity: (dark: Double, light: Double) = (0.42, 0.62)
 
     @Environment(\.jarvisBackgroundPaused) private var isCovered
@@ -137,19 +344,14 @@ struct JarvisNeuralStage: View {
     var body: some View {
         GeometryReader { proxy in
             let frame = Self.orbFrame(in: proxy.size)
-            let diameter = frame.width
-            let center = CGPoint(x: frame.midX, y: frame.midY)
             ZStack {
-                JarvisNeuralBackground(
-                    activity: activity, effects: effects, orb: .local(center: center, radius: diameter / 2),
-                    intensity: intensity
-                )
+                JarvisNeuralBackground(effects: effects)
                 JarvisOrb(
-                    activity: activity, size: diameter, isStatic: !motionEnabled, isPaused: isCovered,
+                    activity: activity, size: frame.width, isStatic: !motionEnabled, isPaused: isCovered,
                     adaptsToLowPower: true
                 )
                     .opacity(colorScheme == .dark ? orbOpacity.dark : orbOpacity.light)
-                    .position(center)
+                    .position(x: frame.midX, y: frame.midY)
             }
         }
         .ignoresSafeArea()
@@ -158,24 +360,28 @@ struct JarvisNeuralStage: View {
     }
 }
 
-/// The still pose of the same background, for layers nobody watches move: under a page, behind a sheet, in the
-/// drawer, while a camera preview covers it.
+/// The still page, for layers nobody watches move: under a page, behind a sheet, while a camera preview covers it.
 struct JarvisScreenBackground: View {
     var body: some View {
         JarvisNeuralBackground(effects: .still)
     }
 }
 
+/// A plain surface (the old glass surface's name).
 struct JarvisGlassSurface: View {
+    @Environment(\.jarvisDesign) private var design
+
     var body: some View {
-        Color.clear.jarvisGlassSurface(in: Rectangle())
+        design.palette.surface
     }
 }
 
-/// The background of a row in a native List or Form: the shared row surface (the glass of the glass buttons).
+/// The background of a row in a native List or Form: the surface colour.
 struct JarvisGlassRowBackground: View {
+    @Environment(\.jarvisDesign) private var design
+
     var body: some View {
-        Color.clear.jarvisGlassSurface(in: Rectangle())
+        design.palette.surface
     }
 }
 
@@ -201,7 +407,7 @@ struct JarvisList<Head: View, Content: View>: View {
     private let head: Head
     private let content: Content
 
-    /// `head` is the page's headline and hero: the first row, with no glass behind it.
+    /// `head` is the page's headline: the first row, with no surface behind it.
     init(
         customRowBackgrounds: Bool = false,
         scrollBackground: Visibility = .hidden,
@@ -245,7 +451,7 @@ extension JarvisList where Head == EmptyView {
     }
 }
 
-/// Shared native sheet presentation chrome. Apply explicit sizing only for sheets that supply detents.
+/// Shared native sheet presentation chrome: the page colour. Apply explicit sizing only for sheets that supply detents.
 private struct JarvisSheetChrome: ViewModifier {
     let detents: Set<PresentationDetent>?
     let dragIndicator: Visibility?
@@ -281,15 +487,12 @@ extension View {
 }
 
 extension View {
-    /// A page's background: the neural network with the orb behind the content, the same on every page. The page
-    /// chrome owns this, so no screen draws its own orb. Sheets and forms use `jarvisAmbientBackground()`, which
-    /// has no orb.
+    /// A page's background: the flat page with the dot grid. The page chrome owns this; no screen draws its own.
     func jarvisPageBackground(activity: JarvisOrbActivity = .calm) -> some View {
-        jarvisAmbientBackground(stage: JarvisNeuralStage(activity: activity, effects: .calm))
+        jarvisAmbientBackground()
     }
 
-    /// The background of a sheet or form: the neural network without the orb, calm unless the screen passes a
-    /// `stage` (chat's live orb).
+    /// The background of a sheet or form: the flat page, or the screen's `stage` (chat's live orb).
     func jarvisAmbientBackground(
         transparentNavigationBar: Bool = true,
         stage: JarvisNeuralStage? = nil

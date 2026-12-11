@@ -44,7 +44,7 @@ void app.whenReady().then(async()=>{
  const target=await run(()=>{
    const row=document.querySelector('[data-message="7"]');
    const r=row?.getBoundingClientRect();
-   const feed=document.querySelector(".chat-messages").getBoundingClientRect();
+   const feed=document.querySelector(".jv-chatscroll").getBoundingClientRect();
    return {id:document.activeElement.dataset.message, visible:r&&r.bottom>feed.top&&r.top<feed.bottom};
  });
  assert.deepEqual(target,{id:"7",visible:true});

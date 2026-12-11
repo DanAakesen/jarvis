@@ -31,7 +31,7 @@ export function useAppearance() {
     nutrition: settingsDraft<Record<string,{base:number|null;text:string}>>({}),
     settings: settingsDraft<Record<string,Scalar>>({}),
   }),[account?.name]);
-  useExitGuard(()=>Object.values(drafts).some(draft=>Object.keys(draft.get()).length>0));
+  useExitGuard(()=>Object.values(drafts).some(draft=>Object.keys(draft.get()).length>0)&&"Settings you changed but did not save");
   const [signInPending,setSignInPending]=useState(false);
   const [connecting,setConnecting]=useState(false);
   useEffect(()=>native?.onAuthStage(stage=>{

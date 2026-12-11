@@ -28,6 +28,8 @@ export function useRecovery(account:string|null,notes:Collection<Note>,tasks:Col
   const [error,setError]=useState("");
   const [lease,setLease]=useState("");
   const previous=useRef<Drafts|null>(null);
+  // The copy that is known to be on disk. Unsaved edits that match it come back at the next start, so closing does not lose them.
+  const stored=useRef<Drafts|null>(null);
   const timer=useRef<number|undefined>(undefined);
   const epoch=useRef(0);
   useEffect(()=>{
@@ -37,7 +39,7 @@ export function useRecovery(account:string|null,notes:Collection<Note>,tasks:Col
     void api.loadLibraryDrafts().then(result=>{
       if(run!==epoch.current)return;
       restore(notes,result.data.notes);restore(tasks,result.data.tasks);
-      previous.current=result.data;
+      previous.current=stored.current=result.data;
       setLease(result.lease);
     }).catch(()=>{
       if(run===epoch.current)setError("Local draft recovery is unavailable. Save before closing Jarvis.");
@@ -56,7 +58,7 @@ export function useRecovery(account:string|null,notes:Collection<Note>,tasks:Col
     const run=epoch.current;
     const persist=()=>{
       void api.storeLibraryDrafts(lease,data).then(()=>{
-        if(run===epoch.current)setError("");
+        if(run===epoch.current){stored.current=data;setError("");}
       }).catch(()=>{
         if(run===epoch.current)setError("Could not update local recovery copies. Check your drafts before closing.");
       });
@@ -70,6 +72,12 @@ export function useRecovery(account:string|null,notes:Collection<Note>,tasks:Col
     const data:Drafts={format:1,notes:[...notes.edits.values()],tasks:[...tasks.edits.values()]};
     previous.current=data;
     await api.storeLibraryDrafts(lease,data);
+    stored.current=data;
   }
-  return {error,persistNow,ready:!!lease};
+  const kept=()=>{
+    const data=stored.current;
+    return !!data&&data===previous.current&&data.notes.length===notes.edits.size&&data.tasks.length===tasks.edits.size&&
+      data.notes.every(e=>notes.edits.get(e.draft.id)===e)&&data.tasks.every(e=>tasks.edits.get(e.draft.id)===e);
+  };
+  return {error,persistNow,kept,ready:!!lease};
 }

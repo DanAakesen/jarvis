@@ -134,6 +134,91 @@ export type HealthViewKind = keyof typeof healthViewIds;
 export type HealthViewId = typeof healthViewIds[HealthViewKind];
 export const healthModuleId: 'health';
 export const healthContractVersion: 1;
+export const workoutMuscleGroups: readonly [
+  'Chest', 'Back', 'Shoulders', 'Biceps', 'Triceps', 'Forearms', 'Core',
+  'Glutes', 'Quads', 'Hamstrings', 'Calves', 'Cardio',
+];
+export type WorkoutMuscleGroup = typeof workoutMuscleGroups[number];
+export function isWorkoutMuscleGroup(value: unknown): value is WorkoutMuscleGroup;
+export const workoutSessionTypes: readonly [
+  'chest_triceps_core', 'back_biceps_core', 'arms_shoulders', 'legs_core', 'cardio', 'other',
+];
+export type WorkoutSessionType = typeof workoutSessionTypes[number];
+export const workoutHistoryDays: readonly [7, 14, 30, 90, 182, 365];
+export type WorkoutHistoryDays = typeof workoutHistoryDays[number];
+export function isWorkoutHistoryDays(value: unknown): value is WorkoutHistoryDays;
+export const workoutHistoryDefaultLimit: 50;
+export const workoutHistoryMaxLimit: 500;
+export interface TrainingWorkoutEntry {
+  readonly id: string;
+  readonly sessionType: WorkoutSessionType;
+  readonly muscleGroups: readonly WorkoutMuscleGroup[];
+  readonly title: string | null;
+  readonly startedAt: string;
+  readonly durationMinutes: number | null;
+  readonly note: string | null;
+  readonly deletedAt: string | null;
+  readonly updatedAt: string;
+  readonly revision: number;
+  readonly vault: 'synced' | 'pending';
+}
+export interface TrainingWorkoutsResponse {
+  readonly items: readonly TrainingWorkoutEntry[];
+  readonly hasMore: boolean;
+}
+export interface MaxLiftEntry {
+  readonly id: string;
+  readonly exerciseName: string;
+  readonly weightKg: number;
+  readonly reps: number;
+  readonly sets: number;
+  readonly performedAt: string;
+  readonly deletedAt: string | null;
+  readonly updatedAt: string;
+  readonly revision: number;
+  readonly workoutId: string | null;
+  readonly isBest: boolean;
+}
+export interface MaxLiftWriteEntry {
+  readonly id: string;
+  readonly exerciseName: string;
+  readonly weightKg: number;
+  readonly reps: number;
+  readonly sets: number;
+  readonly performedAt: string;
+  readonly deletedAt: string | null;
+  readonly updatedAt: string;
+  readonly revision: number;
+  readonly workoutId: string | null;
+  readonly isBest: boolean;
+  readonly vault: 'synced' | 'pending';
+}
+export interface ExerciseSummary {
+  readonly exerciseName: string;
+  readonly exerciseKey: string;
+  readonly weightKg: number;
+  readonly reps: number;
+  readonly sets: number;
+  readonly performedAt: string;
+}
+export interface GymNoteImportDryRunResult {
+  readonly mode: 'dry-run';
+  readonly notesRead: number;
+  readonly workoutsToCreate: number;
+  readonly workoutsWithoutMuscleGroups: number;
+  readonly liftsToCreate: number;
+  readonly unparsedLines: number;
+  readonly duplicatesSkipped: number;
+}
+export interface GymNoteImportApplyResult {
+  readonly mode: 'apply';
+  readonly notesRead: number;
+  readonly workoutsCreated: number;
+  readonly liftsCreated: number;
+  readonly unparsedLines: number;
+  readonly duplicatesSkipped: number;
+}
+export type GymNoteImportResult = GymNoteImportDryRunResult | GymNoteImportApplyResult;
 export const healthQuerySources: Readonly<{
   metrics: 'daily.health.metrics'; sleep: 'daily.health.sleep'; workouts: 'daily.health.workouts';
   workout: 'daily.health.workout'; heartRate: 'daily.health.heart-rate';
@@ -686,7 +771,7 @@ export interface UsageCostTotal {
 }
 
 export interface UsageToolCallCount {
-  tool: 'research' | 'web_research' | 'image_generation';
+  tool: 'research' | 'web_research' | 'search_web' | 'image_generation';
   count: string;
   costStatus: 'unverified';
 }
@@ -1134,6 +1219,14 @@ export interface FactoryFlowStage {
   url?: string;
 }
 
+export type FactoryGitHubActionKind =
+  | 'close_issue_done'
+  | 'close_issue_not_planned'
+  | 'reopen_issue'
+  | 'close_pull_request'
+  | 'reopen_pull_request'
+  | 'delete_branch';
+
 export interface FactoryDeliverySummary {
   flowStep: FactoryFlowStep;
   flowStages?: FactoryFlowStage[];
@@ -1145,6 +1238,18 @@ export interface FactoryDeliverySummary {
   headline: string;
   explanation: string | null;
   checkedAt: string;
+  issue?: {
+    number: number;
+    url: string;
+    state: 'open' | 'closed' | null;
+    stateReason?: 'completed' | 'not_planned' | 'reopened' | null;
+  } | null;
+  branch?: {
+    name: string;
+    exists: boolean | null;
+    isDefault: boolean;
+    hasOpenPullRequest: boolean | null;
+  } | null;
   pullRequest: {
     number: number;
     url: string;
@@ -1158,6 +1263,48 @@ export interface FactoryDeliverySummary {
   deployment: { status: 'verified' | 'failed' | 'pending' | 'unknown'; url: string | null } | null;
   canMerge: boolean;
   canRerun: boolean;
+  canStartAgain?: boolean;
+  githubActions?: FactoryGitHubActionKind[];
+}
+
+export interface FactoryCleanupItem {
+  taskId: string;
+  projectId: string;
+  projectName: string;
+  repo: string;
+  title: string;
+  state: string;
+  stoppedReason: string;
+  stoppedAt: string;
+  issueOpen: boolean;
+  pullRequestOpen: boolean;
+  branchExists: boolean;
+  issue: {
+    number: number;
+    url: string;
+  } | null;
+  pullRequest: {
+    number: number;
+    url: string;
+    state: 'open' | 'closed' | 'merged' | null;
+  } | null;
+  branch: string | null;
+  githubActions: FactoryGitHubActionKind[];
+}
+
+export interface FactoryCleanupProjectError {
+  projectId: string;
+  projectName: string;
+  repo: string;
+  reason: string;
+}
+
+export interface FactoryCleanupResponse {
+  fetchedAt: string;
+  stale: boolean;
+  partial: boolean;
+  incompleteProjects: FactoryCleanupProjectError[];
+  items: FactoryCleanupItem[];
 }
 
 export interface WorkStatus {

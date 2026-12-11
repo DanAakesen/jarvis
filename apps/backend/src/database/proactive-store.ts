@@ -167,6 +167,20 @@ function itemSelect(prefix = ''): string {
   return itemColumns.map((column) => prefix ? `${prefix}.${column}` : column).join(', ');
 }
 
+/** The month's spend before `dayStart`, and wake and scoring spend since; the reservation passes its transaction's request. */
+export async function readDayTotals(request: sql.Request, owner: string, month: string, dayStart: Date) {
+  const { recordset } = await request
+    .input('owner', sql.UniqueIdentifier, owner)
+    .input('month', sql.Char(7), month)
+    .input('dayStart', sql.DateTime2, dayStart)
+    .query<{ before_day: number | null; day: number | null }>(`SELECT
+        SUM(CASE WHEN created_at < @dayStart THEN estimated_dkk END) AS before_day,
+        SUM(CASE WHEN created_at >= @dayStart AND kind IN ('turn', 'scoring') THEN estimated_dkk END) AS day
+      FROM dbo.proactive_spend
+      WHERE owner_object_id = @owner AND month_key = @month;`);
+  return { beforeDay: Number(recordset[0]?.before_day ?? 0), day: Number(recordset[0]?.day ?? 0) };
+}
+
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
   const defaults = defaultProactiveSettings();
@@ -831,6 +845,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             WHERE owner_object_id = @owner AND month_key = @month AND kind = @kind;`);
         return recordset[0]?.total ?? 0;
       },
+      dayTotals: (month, dayStart) => readDayTotals(databaseReadRequest(pool), owner, month, dayStart),
     },
     priorities: createSqlPriorityPolicyStore(pool, owner),
   };

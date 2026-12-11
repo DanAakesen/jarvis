@@ -5,7 +5,7 @@ import { createMemoryEventQueueStore } from './event-queue.js';
 import { contentField, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
 import { groupKey } from './priority/signals.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
-import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
+import { createCostSpikeProducer, createSourceChangePoller, detectCostSpike } from './scheduled-producers.js';
 import { EVENT_DETAIL_MAX_BYTES, eventClass, type ProactiveEventInput } from './types.js';
 import { defaultProactiveSettings } from '../store.js';
 import { formatWake } from '../../pi/brain/wake.js';
@@ -75,7 +75,7 @@ describe('GitHub and alert producers', () => {
     ]) expect(eventClass(owned), `${owned.source}:${owned.kind}`).toBe('owner');
     for (const background of [
       input('mail', 'message.read'), input('mail', 'message.archived'), input('github', 'push'), input('github', 'release.published'),
-      input('weather', 'observation.changed'), input('timer', 'review'), input('worker', 'task.done'), input('cost', 'spike.daily'),
+      input('weather', 'observation.changed'), input('worker', 'task.done'), input('cost', 'spike.daily'),
     ]) expect(eventClass(background), `${background.source}:${background.kind}`).toBe('background');
   });
 
@@ -269,25 +269,22 @@ describe('cost spike detection', () => {
   });
 });
 
-describe('timer producer', () => {
-  it('queues one review per slot and a spend event when spend spikes', async () => {
+describe('cost spike producer', () => {
+  it('queues only a spend event when spend spikes', async () => {
     const sink = { enqueue: vi.fn<(event: ProactiveEventInput) => Promise<void>>(async () => undefined) };
     const usageStore = { totalCostDkk: vi.fn().mockResolvedValueOnce(50).mockResolvedValueOnce(14) };
-    const timer = createTimerProducer({ sink, usageStore, now: () => NOW });
-    await timer.fire(new Date('2026-11-15T06:00:00.000Z'));
-    const kinds = sink.enqueue.mock.calls.map(([event]) => `${event.source}:${event.kind}`);
-    expect(kinds).toEqual(['timer:review', 'cost:spike.daily']);
-    expect(sink.enqueue.mock.calls[0]![0].dedupeKey).toBe('timer:review:2026-11-15T06:00:00.000Z');
+    await createCostSpikeProducer({ sink, usageStore, now: () => NOW }).fire();
+    expect(sink.enqueue.mock.calls.map(([event]) => `${event.source}:${event.kind}`)).toEqual(['cost:spike.daily']);
   });
 
   it('uses disjoint Copenhagen ledger windows even when the week includes a clock change', async () => {
     const now = new Date('2026-10-26T06:00:00Z');
     const sink = { enqueue: vi.fn<(event: ProactiveEventInput) => Promise<void>>().mockResolvedValue(undefined) };
     const totalCostDkk = vi.fn().mockResolvedValueOnce(8).mockResolvedValueOnce(175);
-    await createTimerProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire(now);
+    await createCostSpikeProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire();
     const midnight = new Date('2026-10-25T23:00:00Z');
     expect(totalCostDkk.mock.calls).toEqual([[midnight, now], [new Date('2026-10-18T22:00:00Z'), midnight]]);
-    expect(sink.enqueue.mock.calls.map(([event]) => event.kind)).toEqual(['review']);
+    expect(sink.enqueue).not.toHaveBeenCalled();
   });
 
   it('keeps the first cost crossing after settlement and permits a new one the next day', async () => {
@@ -296,7 +293,7 @@ describe('timer producer', () => {
     let cost = 50;
     const totalCostDkk = async (_from: Date, to: Date) => to === now ? cost : 14;
     const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
-    const fire = () => createTimerProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire(now);
+    const fire = () => createCostSpikeProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire();
     await fire();
     const initial = await queue.claim(now, 10, 1000);
     expect(initial.filter(event => event.kind === 'spike.daily')).toHaveLength(1);
@@ -304,7 +301,7 @@ describe('timer producer', () => {
     now = new Date(NOW.getTime() + 6 * 3_600_000);
     cost = 60;
     await Promise.all([fire(), fire()]);
-    expect((await queue.claim(now, 10, 1000)).map(event => event.kind)).toEqual(['review']);
+    expect(await queue.claim(now, 10, 1000)).toEqual([]);
     now = new Date('2026-11-15T23:30:00Z');
     await fire();
     expect((await queue.claim(now, 10, 1000)).filter(event => event.kind === 'spike.daily')).toHaveLength(1);

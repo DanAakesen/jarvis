@@ -1,80 +1,279 @@
-import { useCallback, useState } from "react";
-import {resolveTask} from "./resolve-task";
-import type {FactoryLocation} from "./factory-navigation";
-import { ArrowClockwise, ArrowUpRight } from "@phosphor-icons/react";
-import { Button, IconButton, SelectField } from "../ui/Controls";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowClockwise, ArrowUpRight, ChartBar } from "@phosphor-icons/react";
+import { resolveTask } from "./resolve-task";
+import type { FactoryLocation } from "./factory-navigation";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import "./desktop-insights.css";
-
-import {periods, summarize, validCosts, type Period, type Group, type Entry, type Report, type Tool} from "./usage-report";
+import { Empty, Failed, Fresh, Loading, clock } from "../design/Widget";
+import { CostChart, FlowChart, groupColour, type Bucket } from "../usage/UsageCharts";
+import { periods, summarize, validCosts, type Currency, type Entry, type Group, type Period, type Report, type Tool } from "./usage-report";
+import "../design/usage.css";
 
 const dayMs = 86_400_000;
-const money = new Intl.NumberFormat(undefined,{style:"currency",currency:"DKK",maximumFractionDigits:2});
-const number = new Intl.NumberFormat(undefined,{maximumFractionDigits:2});
-function valid(r:Report) {
-  return !!r && r.period in periods && typeof r.to==="string" && (r.from===null || typeof r.from==="string" && Date.parse(r.from)<=Date.parse(r.to)) && validCosts(r) && Number.isFinite(Date.parse(r.to)) && Array.isArray(r.entries) && r.entries.length<=1000 &&
-    r.entries.every(e=>e && typeof e.source==="string" && typeof e.agent==="string" && typeof e.metric==="string" &&
-      Number.isFinite(Date.parse(e.at)) && Number.isFinite(e.quantity) && (e.costDkk===null || Number.isFinite(e.costDkk))) &&
-    [r.toolCalls,r.healthToolUsage?.tools,r.codexToolCallsToday].every(group=>group==null || Array.isArray(group) && group.every(t=>typeof t?.tool==="string" && /^\d+$/.test(t.count)));
+const fixed = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const whole = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+const human = (s: string) => s.replaceAll("_", " ");
+const sources: Record<string, string> = { jarvis_model: "Foundry models", sandbox: "Sandboxes", voice: "Voice" };
+const sourceName = (source: string) => sources[source] ?? human(source);
+const groups: Record<Group, { label: string; of: (e: Entry) => string }> = {
+  source: { label: "Source", of: e => sourceName(e.source) },
+  model: { label: "Model", of: e => e.model ?? "No model" },
+  role: { label: "Role", of: e => e.role ? human(e.role) : "No role" },
+  agent: { label: "Agent", of: e => human(e.agent) },
+  project: { label: "Project", of: e => e.projectName ?? "Unassigned" },
+};
+const shortPeriods: Record<Period, string> = { current_month: "This month", last_month: "Last month", "7d": "7 d", "30d": "30 d", "90d": "90 d", all: "All time" };
+const isTokens = (metric: string) => metric.endsWith("_tokens");
+/** A quantity short enough for a table cell: millions and thousands keep one decimal. */
+const compact = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 1 : 2) + " M" : n >= 1e4 ? (n / 1e3).toFixed(1) + " k" : number.format(n);
+const plural = (n: number | string | undefined) => String(n) === "1" ? "entry" : "entries";
+const share = (part: number, total: number) => total > 0 ? Math.round(100 * part / total) : 0;
+const bar = (value: number, colour?: string) => ({ "--v": Math.max(0, Math.min(100, value)), ...(colour ? { "--c": colour } : {}) }) as React.CSSProperties;
+
+function valid(r: Report) {
+  return !!r && r.period in periods && typeof r.to === "string" && (r.from === null || typeof r.from === "string" && Date.parse(r.from) <= Date.parse(r.to)) && validCosts(r) && Number.isFinite(Date.parse(r.to)) && Array.isArray(r.entries) && r.entries.length <= 1000 &&
+    r.entries.every(e => e && typeof e.source === "string" && typeof e.agent === "string" && typeof e.metric === "string" &&
+      Number.isFinite(Date.parse(e.at)) && Number.isFinite(e.quantity) && (e.costDkk === null || Number.isFinite(e.costDkk)) && (e.costUsd == null || Number.isFinite(e.costUsd)) &&
+      (e.model == null || typeof e.model === "string") && (e.role == null || typeof e.role === "string")) &&
+    [r.toolCalls, r.healthToolUsage?.tools, r.codexToolCallsToday].every(group => group == null || Array.isArray(group) && group.every(t => typeof t?.tool === "string" && /^\d+$/.test(t.count)));
 }
-function demo(period:Period):Report {
-  const today=new Date(), year=today.getUTCFullYear(),month=today.getUTCMonth();
-  const now=period==="last_month"?Date.UTC(year,month,1)-1:+today;
-  const from=period==="last_month"?Date.UTC(year,month-1,1):period==="current_month"?Date.UTC(year,month,1)
-    :now-(period==="all"?120:parseInt(period))*dayMs;
-  const days=Math.max(1,Math.ceil((now-from)/dayMs));
-  const entries:Entry[]=Array.from({length:Math.min(96,days*2)},(_,i)=>({
-    at:new Date(now-i*(now-from)/Math.min(96,days*2)).toISOString(),
-    agent:i%4?"jarvis":"codex",source:i%4===0?"sandbox":i%3===0?"voice":"jarvis_model",
-    projectName:i%4===0?"Release review":null,taskId:i%4===0?"31":null,taskTitle:i%4===0?"Restore keyboard focus":null,
-    metric:i%4===0?"minutes":"input_tokens",quantity:i%4===0?2:1150+i*26,
-    costDkk:(i%13+1)*0.07,estimated:i%3===0
-  }));
-  return {period,from:new Date(from).toISOString(),to:new Date(now).toISOString(),entries,totalEntries:String(entries.length),truncated:false,toolCalls:[{tool:"read_note",count:"18"},{tool:"calendar_list_events",count:"6"}]};
+function demo(period: Period): Report {
+  const today = new Date(), year = today.getUTCFullYear(), month = today.getUTCMonth();
+  const now = period === "last_month" ? Date.UTC(year, month, 1) - 1 : +today;
+  const from = period === "last_month" ? Date.UTC(year, month - 1, 1) : period === "current_month" ? Date.UTC(year, month, 1)
+    : now - (period === "all" ? 120 : parseInt(period)) * dayMs;
+  const days = Math.max(1, Math.ceil((now - from) / dayMs));
+  const entries: Entry[] = Array.from({ length: Math.min(96, days * 2) }, (_, i) => {
+    const sandbox = i % 4 === 0, voice = !sandbox && i % 3 === 0, small = !sandbox && !voice && i % 5 === 1;
+    const costDkk = (i % 13 + 1) * 0.07;
+    return {
+      at: new Date(now - i * (now - from) / Math.min(96, days * 2)).toISOString(),
+      agent: sandbox ? "codex" : "jarvis", source: sandbox ? "sandbox" : voice ? "voice" : "jarvis_model",
+      model: sandbox ? null : voice ? "sample-realtime" : small ? "sample-mini" : "sample-large", role: sandbox ? null : voice ? "voice" : small ? "tools" : "chat",
+      projectName: sandbox ? "Release review" : null, taskId: sandbox ? "31" : null, taskTitle: sandbox ? "Restore keyboard focus" : null,
+      metric: sandbox || voice ? "minutes" : i % 2 ? "input_tokens" : "output_tokens", quantity: sandbox || voice ? 2 + i % 3 : 1150 + i * 26,
+      costDkk, costUsd: costDkk / 7, estimated: i % 3 === 0,
+    };
+  });
+  return { period, from: new Date(from).toISOString(), to: new Date(now).toISOString(), entries, totalEntries: String(entries.length), truncated: false, toolCalls: [{ tool: "research", count: "18" }, { tool: "image_generation", count: "6" }] };
 }
-const human=(s:string)=>s.replaceAll("_"," ");
-function toolList(title:string,tools:Tool[]|undefined|null) {
-  if(!tools)return null;
-  return <section className="insight-card"><h2>{title}</h2>{tools.length?tools.map(t=><div className="insight-pair" key={t.tool}><span>{human(t.tool)}</span><strong>{BigInt(t.count).toLocaleString()}</strong></div>):<p>No calls recorded.</p>}</section>;
-}
-export function DesktopUsage({account,openTask}:{account:string|null;openTask:(location:FactoryLocation)=>void}) {
-  const [busy,setBusy]=useState(false),[error,setError]=useState("");
-  async function inspect(entry:Entry,button:HTMLButtonElement) {
-    const taskId=entry.taskId;
-    if(!taskId || busy)return;
-    setBusy(true);setError("");
-    try{
-      const projectId=await resolveTask(taskId);
-      if(!button.getClientRects().length)return;
-      if(entry.projectId && projectId!==entry.projectId)throw Error("This task belongs to a different project.");
-      openTask({projectId,taskId,commandId:crypto.randomUUID()});
-    }catch(e){if(button.isConnected)setError(e instanceof Error?e.message:"Could not open this task.");}
-    finally{setBusy(false);}
+
+/** Sums the entries under each name, largest first. */
+function tally(entries: Entry[], of: (e: Entry) => string, measure: (e: Entry) => number) {
+  const sum = new Map<string, { name: string; value: number; entries: number }>();
+  for (const e of entries) {
+    const name = of(e), row = sum.get(name) ?? { name, value: 0, entries: 0 };
+    row.value += measure(e); row.entries++;
+    sum.set(name, row);
   }
-  const [period,setPeriod]=useState<Period>("current_month"),[group,setGroup]=useState<Group>("source"),[selected,setSelected]=useState<number|null>(null);
-  const sample=useCallback(()=>demo(period),[period]);
-  const check=useCallback((r:Report)=>valid(r)&&r.period===period,[period]);
-  const read=useWorkspaceRead(account,"usage",{period},sample,check);
-  const report=read.data;
-  const {rows,usesCost,measure,total,aggregate,estimated,bars,folded}=summarize(report,period,selected);
-  const format=(n:number)=>usesCost?money.format(n):number.format(n);
-  const max=Math.max(0.01,...bars.map(([,v])=>v));
-  const groups=new Map<string,number>();
-  for(const e of rows){const key=group==="project"?e.projectName??"Unassigned":human(e[group]);groups.set(key,(groups.get(key)??0)+measure(e));}
-  const dateLabel=(at:number)=>(at===bars[0]?.[0] && folded?"Through ":"")+new Date(at).toLocaleDateString(undefined,{timeZone:"UTC",day:period==="all"?undefined:"numeric",month:"short",year:period==="all"?"numeric":undefined});
-  return <div className="insights-page">
-    <div className="insight-controls">{(Object.keys(periods) as Period[]).map(p=><Button variant="pill" aria-pressed={p===period} key={p} onClick={()=>{setPeriod(p);setSelected(null);}}>{periods[p]}</Button>)}<IconButton label="Refresh usage" onClick={read.refresh}><ArrowClockwise size={18}/></IconButton></div>
-    {read.error&&<p role="alert">{read.error}</p>}{read.loading&&<p role="status">Loading usage…</p>}
-    {report&&<><section className="insight-card usage-hero"><h2>{usesCost?"Recorded cost":"Activity entries"}</h2><strong className="insight-total">{format(total)}</strong>
-      <p>{selected===null?periods[period]:dateLabel(selected)} · UTC · {selected===null&&aggregate?report.totalEntries:rows.length} {selected!==null&&report.truncated?"visible entries":"entries"}{usesCost&&estimated?" · Includes estimates":""}</p>
-      <div className="usage-bars" aria-label="Usage over time">{bars.map(([at,v])=><button type="button" aria-pressed={selected===at} title={dateLabel(at)+" · "+format(v)} aria-label={dateLabel(at)+" · "+format(v)} key={at} onClick={()=>setSelected(selected===at?null:at)}><i style={{height:Math.max(2,100*v/max)+"%"}}/></button>)}</div>
-      {bars.length>0&&<div className="chart-range"><span>{dateLabel(bars[0][0])}</span><span>{dateLabel(bars[bars.length-1][0])}</span></div>}
-      {selected!==null&&<Button variant="quiet" onClick={()=>setSelected(null)}>Show whole period</Button>}
-      {report.truncated&&<p>Showing {report.entries.length} of {report.totalEntries} entries. {aggregate?"The chart includes all recorded costs. Groups and details cover only the returned entries.":"Totals cover only the returned entries."}</p>}
-    </section>
-    <div className="insight-grid"><section className="insight-card"><SelectField label="Group by" value={group} onChange={v=>setGroup(v as Group)}>{(["source","agent","project"] as const).map(v=><option key={v} value={v}>{v[0].toUpperCase()+v.slice(1)}</option>)}</SelectField>
-      {Array.from(groups).sort((a,b)=>b[1]-a[1]).map(([label,v])=><div className="insight-pair" key={label}><span>{label}</span><strong>{format(v)}</strong></div>)}{!groups.size&&<p>No detail entries available in this interval.</p>}</section>
-      {toolList("Tool calls this period",report.toolCalls)}{toolList("Health tools · "+(report.healthToolUsage?.date??""),report.healthToolUsage?.tools)}{toolList("Codex tools today",report.codexToolCallsToday)}
-    </div><details className="insight-card"><summary>Activity details</summary>{error&&<p role="alert">{error}</p>}{rows.map((e,i)=><div className="insight-pair" key={period+":"+selected+":"+i+":"+e.taskId}><span>{e.taskId?<Button variant="quiet" disabled={busy} onClick={event=>void inspect(e,event.currentTarget)}>{e.taskTitle??"Open Factory task"} <ArrowUpRight size={15}/></Button>:e.taskTitle??human(e.source)}<small>{new Date(e.at).toLocaleString()} · {e.agent}</small></span><span>{number.format(e.quantity)} {human(e.metric)}<small>{e.costDkk===null?"Cost unavailable":money.format(e.costDkk)}</small></span></div>)}</details></>}
+  return [...sum.values()].sort((a, b) => b.value - a.value || b.entries - a.entries);
+}
+
+function ToolRows({ title, tools }: { title: string; tools: Tool[] | undefined | null }) {
+  if (!tools) return null;
+  return <>
+    <tr className="jv-table__group"><td colSpan={2}>{title}</td></tr>
+    {tools.length ? tools.map(t => <tr key={t.tool}><td className="is-main">{human(t.tool)}</td><td className="is-num">{BigInt(t.count).toLocaleString()}</td></tr>)
+      : <tr><td className="is-dim" colSpan={2}>No calls recorded.</td></tr>}
+  </>;
+}
+
+/** Usage: what Jarvis recorded of its own running cost, by interval, source, model, meter, agent and task. */
+export function DesktopUsage({ account, openTask }: { account: string | null; openTask: (location: FactoryLocation) => void }) {
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  async function inspect(entry: Entry, button: HTMLButtonElement) {
+    const taskId = entry.taskId;
+    if (!taskId || busy) return;
+    setBusy(true); setError("");
+    try {
+      const projectId = await resolveTask(taskId);
+      if (!button.getClientRects().length) return;
+      if (entry.projectId && projectId !== entry.projectId) throw Error("This task belongs to a different project.");
+      openTask({ projectId, taskId, commandId: crypto.randomUUID() });
+    } catch (e) { if (button.isConnected) setError(e instanceof Error ? e.message : "Could not open this task."); }
+    finally { setBusy(false); }
+  }
+  const [period, setPeriod] = useState<Period>("current_month"), [group, setGroup] = useState<Group>("source"), [selected, setSelected] = useState<number | null>(null);
+  const [wanted, setCurrency] = useState<Currency>("dkk"), [limit, setLimit] = useState(120), [readAt, setReadAt] = useState<Date>();
+  const sample = useCallback(() => demo(period), [period]);
+  const check = useCallback((r: Report) => valid(r) && r.period === period, [period]);
+  const read = useWorkspaceRead(account, "usage", { period }, sample, check);
+  const report = read.data;
+  useEffect(() => { if (report) setReadAt(new Date()); }, [report]);
+
+  const hasUsd = !!report && (report.entries.some(e => typeof e.costUsd === "number") || [...report.healthCostTotals ?? [], ...report.monthlyCostTotals ?? []].some(c => typeof c.usd === "number"));
+  const currency: Currency = hasUsd ? wanted : "dkk";
+  const { rows, usesCost, measure, total, aggregate, estimated, bars, folded, key } = summarize(report, period, selected, currency);
+  const unit = usesCost ? currency.toUpperCase() : "entries";
+  const format = (n: number) => usesCost ? fixed.format(n) : whole.format(n);
+  const dateLabel = (at: number) => (at === bars[0]?.[0] && folded ? "Through " : "") + new Date(at).toLocaleDateString(undefined, { timeZone: "UTC", day: period === "all" ? undefined : "numeric", month: "short", year: period === "all" ? "numeric" : undefined });
+  const interval = period === "all" ? "month" : period === "90d" ? "week" : "day";
+
+  // Colours follow a group's rank over the whole period, so they hold still while one interval is selected.
+  const entries = report?.entries;
+  const chart = (() => {
+    const ranked = tally(entries ?? [], groups[group].of, measure);
+    const rank = new Map(ranked.map((row, i) => [row.name, i]));
+    const named = ranked.slice(0, 4).map((row, i) => ({ name: row.name, colour: groupColour(i) }));
+    const other = ranked.length > 4, parts = new Map<number, number[]>();
+    for (const e of entries ?? []) {
+      const at = key(Date.parse(e.at)), list = parts.get(at) ?? Array(6).fill(0) as number[];
+      list[Math.min(4, rank.get(groups[group].of(e)) ?? 4)] += measure(e);
+      parts.set(at, list);
+    }
+    // The totals count every recorded cost; the detail rows can be cut short. What they do not explain is its own part.
+    let unexplained = false;
+    const buckets = bars.map(([at, value]) => {
+      const list = parts.get(at) ?? Array(6).fill(0) as number[];
+      const known = list.reduce((sum, v) => sum + v, 0);
+      if (value - known > .005) { list[5] = value - known; unexplained = true; }
+      return { at, list, total: Math.max(value, known) };
+    });
+    const series = [...named, ...(other ? [{ name: "Other", colour: "var(--data-6)" }] : []), ...(unexplained ? [{ name: "Not in the detail rows", colour: "var(--data-4)" }] : [])];
+    const pick = [...named.map((_, i) => i), ...(other ? [4] : []), ...(unexplained ? [5] : [])];
+    return { rank, series, buckets: buckets.map(({ at, list, total }): Bucket => ({ at, total, parts: pick.map(i => list[i]), label: dateLabel(at), tick: new Date(at).toLocaleDateString(undefined, { timeZone: "UTC", day: period === "all" ? undefined : "numeric", month: "short" }) })) };
+  })();
+
+  // The flow starts at the source, so its bands take the same source colours as the chart.
+  const sourceRank = new Map(tally(entries ?? [], groups.source.of, measure).map((row, i) => [row.name, i]));
+  const detail = rows.reduce((sum, e) => sum + measure(e), 0);
+  const breakdown = tally(rows, groups[group].of, measure);
+  const bySource = tally(rows, groups.source.of, measure);
+  const tokens = (list: Entry[], metric?: string) => list.reduce((sum, e) => sum + ((metric ? e.metric === metric : isTokens(e.metric)) ? e.quantity : 0), 0);
+  const periodTotal = bars.reduce((sum, [, v]) => sum + v, 0);
+  const peak = bars.reduce<[number, number] | null>((best, b) => !best || b[1] > best[1] ? b : best, null);
+  const estimatedCost = rows.reduce((sum, e) => sum + (e.costDkk !== null && (e.estimated || e.costStatus === "estimated") ? measure(e) : 0), 0);
+  const unpriced = rows.filter(e => e.costDkk === null).length;
+
+  const models = (() => {
+    const sum = new Map<string, { name: string; roles: Set<string>; input: number; output: number; other: Map<string, number>; entries: number; value: number }>();
+    for (const e of rows) {
+      if (!e.model) continue;
+      const row = sum.get(e.model) ?? { name: e.model, roles: new Set<string>(), input: 0, output: 0, other: new Map<string, number>(), entries: 0, value: 0 };
+      if (e.role) row.roles.add(human(e.role));
+      if (e.metric === "input_tokens") row.input += e.quantity; else if (e.metric === "output_tokens") row.output += e.quantity; else row.other.set(e.metric, (row.other.get(e.metric) ?? 0) + e.quantity);
+      row.entries++; row.value += measure(e);
+      sum.set(e.model, row);
+    }
+    return [...sum.values()].sort((a, b) => b.value - a.value);
+  })();
+  const meters = (() => {
+    const sum = new Map<string, { id: string; metric: string; source: string; quantity: number; value: number; priced: boolean }>();
+    for (const e of rows) {
+      const id = e.source + "\n" + e.metric, row = sum.get(id) ?? { id, metric: e.metric, source: e.source, quantity: 0, value: 0, priced: false };
+      row.quantity += e.quantity; row.value += measure(e); row.priced ||= e.costDkk !== null;
+      sum.set(id, row);
+    }
+    return [...sum.values()].sort((a, b) => b.value - a.value || b.quantity - a.quantity);
+  })();
+  // The flow lays itself out again only when the rows or the measure change, not on every render.
+  const paths = useMemo(() => rows.map(e => ({ keys: [sourceName(e.source), e.model ?? "No model", human(e.metric)], value: measure(e) })), [entries, selected, currency, period]);
+
+  const title = usesCost ? "Cost per " + interval : "Entries per " + interval;
+  const scope = selected === null ? shortPeriods[period] : dateLabel(selected);
+  const count = selected === null && aggregate ? report?.totalEntries : rows.length;
+  return <div className="jv jv-page jv-usage-page">
+    <header className="jv-pagehead"><h1>Usage</h1>
+      {report && <Fresh state={read.error ? "failed" : report.truncated || estimated ? "partial" : undefined}>
+        {read.error ? "Couldn't refresh · showing the read from " + (readAt ? clock(readAt) : "earlier") : "Jarvis's own count" + (usesCost && estimated ? ", with estimates" : "") + (readAt ? " · read " + clock(readAt) : "")}</Fresh>}
+      {read.loading && report && <span className="jv-sub" role="status">Refreshing…</span>}
+      <span className="jv-grow" />
+      <div className="jv-seg" role="group" aria-label="Currency">{(["dkk", "usd"] as const).map(c => <button type="button" key={c} aria-pressed={currency === c} disabled={c === "usd" && !hasUsd}
+        title={c === "usd" && !hasUsd ? "This report has no US dollar amounts" : undefined} onClick={() => setCurrency(c)}>{c.toUpperCase()}</button>)}</div>
+      <div className="jv-seg" role="group" aria-label="Period">{(Object.keys(periods) as Period[]).map(p => <button type="button" key={p} aria-pressed={p === period} aria-label={periods[p]}
+        onClick={() => { setPeriod(p); setSelected(null); setLimit(120); }}>{shortPeriods[p]}</button>)}</div>
+      <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh usage" data-tip="Refresh" data-tip-side="bottom" onClick={read.refresh}><ArrowClockwise size={16} aria-hidden="true" /></button>
+    </header>
+    {!report ? <section className="jv-panel jv-usage-state">{read.error ? <Failed what="usage" error={read.error} retry={read.refresh} /> : <Loading rows={5} />}</section>
+    : <div className="jv-page__body jv-usage-body">
+      {read.error && <p className="jv-usage-note" role="alert">{read.error}</p>}
+      <section className="jv-panel" aria-label="Summary"><div className="jv-usage-kpis">
+        <div className="jv-kpi"><div className="jv-kpi__label">{usesCost ? "Recorded cost" : "Activity entries"}</div>
+          <div className="jv-kpi__value"><span className="num-lg">{format(total)}</span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
+          <div className="jv-kpi__foot"><span>{scope} · UTC · {count} {selected !== null && report.truncated ? "visible " + plural(count) : plural(count)}</span></div></div>
+        <div className="jv-kpi"><div className="jv-kpi__label">Average per {interval}</div>
+          <div className="jv-kpi__value"><span className="num-lg">{format(bars.length ? periodTotal / bars.length : 0)}</span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
+          <div className="jv-kpi__foot"><span>{peak && peak[1] > 0 ? "highest " + format(peak[1]) + " on " + dateLabel(peak[0]) : shortPeriods[period]}</span></div></div>
+        {bySource.slice(0, 3).map(source => <div className="jv-kpi" key={source.name}><div className="jv-kpi__label">{source.name}</div>
+          <div className="jv-kpi__value"><span className="num-lg">{format(source.value)}</span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
+          <div className="jv-kpi__foot"><span>{share(source.value, detail)}% · {whole.format(source.entries)} {plural(source.entries)}</span></div></div>)}
+        <div className="jv-kpi"><div className="jv-kpi__label">Tokens</div>
+          <div className="jv-kpi__value"><span className="num-lg">{compact(tokens(rows))}</span></div>
+          <div className="jv-kpi__foot"><span>{compact(tokens(rows, "input_tokens"))} in · {compact(tokens(rows, "output_tokens"))} out</span></div></div>
+        {usesCost && <div className="jv-kpi"><div className="jv-kpi__label">Estimated</div>
+          <div className="jv-kpi__value"><span className="num-lg">{format(estimatedCost)}</span><span className="jv-unit">{unit}</span></div>
+          <div className="jv-kpi__foot"><span>{share(estimatedCost, detail)}% of the detail rows{unpriced ? " · " + whole.format(unpriced) + " without a price" : ""}</span></div></div>}
+      </div></section>
+      {report.truncated && <p className="jv-usage-note">Showing {report.entries.length} of {report.totalEntries} entries. {aggregate ? "The totals and the chart include all recorded costs. Breakdowns and details cover only the returned entries." : "Totals cover only the returned entries."}</p>}
+      <div className="jv-usage-grid">
+        <section className="jv-panel is-chart" aria-label={title}>
+          <header className="jv-panel__head"><h3>{title}</h3><span className="jv-sub">UTC {interval}s · {unit}</span><span className="jv-grow" />
+            {selected !== null && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setSelected(null)}>Show whole period</button>}
+            <div className="jv-seg" role="group" aria-label="Group by">{(Object.keys(groups) as Group[]).map(g => <button type="button" key={g} aria-pressed={g === group} onClick={() => setGroup(g)}>{groups[g].label}</button>)}</div>
+          </header>
+          <div className="jv-panel__body">
+            <div className="jv-legend">{chart.series.map(s => <span key={s.name}><i className="jv-key" style={{ "--c": s.colour } as React.CSSProperties} />{s.name}</span>)}</div>
+            <CostChart buckets={chart.buckets} series={chart.series} unit={unit} format={format} selected={selected} onSelect={setSelected} label={title + ", " + periods[period]} />
+          </div>
+        </section>
+        <section className="jv-panel is-side" aria-label={"By " + groups[group].label.toLowerCase()}>
+          <header className="jv-panel__head"><h3>By {groups[group].label.toLowerCase()}</h3><span className="jv-sub">{scope}</span></header>
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{breakdown.length ? <table className="jv-table">
+            <thead><tr><th>{groups[group].label}</th><th className="is-num">Entries</th><th className="is-num">{unit}</th><th>Share</th></tr></thead>
+            <tbody>{breakdown.map(row => <tr key={row.name}><td className="is-main"><i className="jv-key" style={{ "--c": groupColour(chart.rank.get(row.name) ?? 4) } as React.CSSProperties} />{row.name}</td>
+              <td className="is-num is-dim">{whole.format(row.entries)}</td><td className="is-num">{format(row.value)}</td>
+              <td className="is-dim"><span className="jv-cellbar" style={bar(share(row.value, detail), groupColour(chart.rank.get(row.name) ?? 4))} /> {share(row.value, detail)}%</td></tr>)}</tbody>
+          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No detail entries in this interval" />}</div>
+        </section>
+        <section className="jv-panel is-flow" aria-label="Where the recorded cost went">
+          <header className="jv-panel__head"><h3>{usesCost ? "Where the recorded cost went" : "Where the entries went"}</h3><span className="jv-sub">source → model → meter · {format(detail)} {unit} · {scope}</span></header>
+          <div className="jv-panel__body jv-scroll">{detail > 0 ? <FlowChart paths={paths} heads={["Source", "Model", "Meter"]} unit={unit} format={format} colour={name => groupColour(sourceRank.get(name) ?? 4)} label="Recorded cost from source through model to meter" />
+            : <Empty icon={<ChartBar aria-hidden="true" />} title="Nothing to break down in this interval" />}</div>
+        </section>
+        <section className="jv-panel is-models" aria-label="Models">
+          <header className="jv-panel__head"><h3>Models</h3><span className="jv-sub">per model · {scope}</span></header>
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{models.length ? <table className="jv-table">
+            <thead><tr><th>Model</th><th className="is-num">In</th><th className="is-num">Out</th><th className="is-num">Other</th><th className="is-num">Entries</th><th className="is-num">{unit}</th></tr></thead>
+            <tbody>{models.map(m => <tr key={m.name}><td className="is-main"><span className="jv-usage-two"><b>{m.name}</b>{m.roles.size > 0 && <small className="jv-sub">{[...m.roles].join(", ")}</small>}</span></td>
+              <td className="is-num">{m.input ? compact(m.input) : "–"}</td><td className="is-num">{m.output ? compact(m.output) : "–"}</td>
+              <td className="is-num is-dim">{m.other.size ? [...m.other].map(([metric, quantity]) => compact(quantity) + " " + human(metric)).join(", ") : "–"}</td>
+              <td className="is-num is-dim">{whole.format(m.entries)}</td><td className="is-num">{format(m.value)}</td></tr>)}</tbody>
+          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No model usage in this interval" />}</div>
+          <footer className="jv-panel__foot">In and Out are tokens. Counted from Jarvis's own log.</footer>
+        </section>
+        <section className="jv-panel is-meters" aria-label="Meters">
+          <header className="jv-panel__head"><h3>Meters</h3><span className="jv-sub">{meters.length} · {scope}</span></header>
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{meters.length ? <table className="jv-table">
+            <thead><tr><th>Meter</th><th>Source</th><th className="is-num">Quantity</th>{usesCost && <th className="is-num">Average price</th>}<th className="is-num">{unit}</th></tr></thead>
+            <tbody>{meters.map(m => <tr key={m.id}><td className="is-main">{human(m.metric)}</td><td className="is-dim">{sourceName(m.source)}</td><td className="is-num">{compact(m.quantity)}</td>
+              {usesCost && <td className="is-num is-dim">{m.priced && m.quantity > 0 ? isTokens(m.metric) ? fixed.format(m.value / m.quantity * 1e6) + " / M" : number.format(m.value / m.quantity) + " / " + human(m.metric).replace(/s$/, "") : "–"}</td>}
+              <td className="is-num">{m.priced || !usesCost ? format(m.value) : "–"}</td></tr>)}</tbody>
+          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No meters in this interval" />}</div>
+        </section>
+        <section className="jv-panel is-tools" aria-label="Tool calls">
+          <header className="jv-panel__head"><h3>Tool calls</h3><span className="jv-sub">counts, no price</span></header>
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{report.toolCalls || report.healthToolUsage || report.codexToolCallsToday ? <table className="jv-table">
+            <thead><tr><th>Tool</th><th className="is-num">Calls</th></tr></thead>
+            <tbody><ToolRows title={"Metered tools · " + shortPeriods[period]} tools={report.toolCalls} />
+              <ToolRows title={"Health tools · " + (report.healthToolUsage?.date ?? "")} tools={report.healthToolUsage?.tools} />
+              <ToolRows title="Codex tools · today" tools={report.codexToolCallsToday} /></tbody>
+          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No tool counts in this report" />}</div>
+        </section>
+        <section className="jv-panel is-activity" aria-label="Activity">
+          <header className="jv-panel__head"><h3>Activity</h3><span className="jv-count">{rows.length}</span><span className="jv-sub">{scope} · tasks, agents and entries</span></header>
+          {error && <p className="jv-usage-note" role="alert">{error}</p>}
+          <div className="jv-panel__body jv-panel__body--flush jv-scroll">{rows.length ? <table className="jv-table">
+            <thead><tr><th>Item</th><th>When</th><th>Agent</th><th>Project</th><th>Model</th><th className="is-num">Quantity</th><th className="is-num">{usesCost ? unit : "Cost"}</th></tr></thead>
+            <tbody>{rows.slice(0, limit).map((e, i) => <tr key={period + ":" + selected + ":" + i + ":" + e.taskId}>
+              <td className="is-main">{e.taskId ? <button type="button" className="jv-link jv-usage-task" disabled={busy} aria-label={"Open Factory task " + (e.taskTitle ?? e.taskId)} onClick={event => void inspect(e, event.currentTarget)}>{e.taskTitle ?? "Open Factory task"}<ArrowUpRight size={13} aria-hidden="true" /></button> : e.taskTitle ?? sourceName(e.source)}</td>
+              <td className="is-dim">{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</td>
+              <td>{human(e.agent)}</td><td className="is-dim">{e.projectName ?? "–"}</td><td className="is-dim">{e.model ?? "–"}</td>
+              <td className="is-num">{compact(e.quantity)} <span className="jv-faint">{human(e.metric)}</span></td>
+              <td className="is-num">{e.costDkk === null ? <span className="jv-faint">No price</span> : <>{fixed.format((currency === "usd" ? e.costUsd : e.costDkk) ?? 0)}{(e.estimated || e.costStatus === "estimated") && <span className="jv-faint"> est.</span>}</>}</td></tr>)}</tbody>
+          </table> : <Empty icon={<ChartBar aria-hidden="true" />} title="No detail entries in this interval" />}</div>
+          {rows.length > limit && <footer className="jv-panel__foot"><span>Showing {limit} of {rows.length}</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => setLimit(rows.length)}>Show all</button></footer>}
+        </section>
+      </div>
+    </div>}
   </div>;
 }

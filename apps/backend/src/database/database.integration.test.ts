@@ -30,7 +30,7 @@ import { buildFullSituationState } from '../pi/situation.testkit.js';
 import { createPiTurnRegistry } from '../pi/turns.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveStore } from './proactive-store.js';
-import { createPiBackgroundSlotService } from '../pi/activation-slots.js';
+import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation-slots.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 
 const configuration = loadDatabaseConfig();
@@ -393,6 +393,12 @@ describe('real SQL Server migration contract', () => {
       await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
+
+      const linkSource = 'Work/Links.md';
+      await store.replaceFile(linkSource, sha, 'Links', [], ['Work/Beta/a.md', 'Work/Betamax/a.md', 'Work/Beta/b.md'], signal);
+      await store.renameLinkTargets!([{ from: 'Work/Beta/a.md', to: 'Work/Gamma/a.md' }, { from: 'Work/Beta/b.md', to: 'Work/Gamma/b.md' }], signal);
+      const linkRows = await pool.request().query<{ target_path: string }>('SELECT target_path FROM dbo.vault_links ORDER BY target_path');
+      expect(linkRows.recordset.map((row) => row.target_path)).toEqual(['Work/Betamax/a.md', 'Work/Gamma/a.md', 'Work/Gamma/b.md']);
     } finally {
       await pool.request().batch('DROP TABLE IF EXISTS dbo.vault_notes, dbo.vault_links, dbo.vault_chunks;');
     }
@@ -796,51 +802,37 @@ describe('real SQL Server migration contract', () => {
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
 
-        // A background-only wake gets only its paced share of the day's turns; owner-class and scheduled reserves use the full allowance.
+        // A background-only wake answers to the daily allowance in the same transaction; owner-class and scheduled reserves do not.
+        // 2026-11-21 in Copenhagen leaves ten days in November: (31 - 11 spent before today) / 10 = 2 DKK.
         const classOwner = randomUUID();
         const classStore = createProactiveStore(pool, classOwner);
-        await classStore.settings.patch({ backgroundTurnsPerDay: 6 });
-        // The Copenhagen day of 2026-11-19 starts at 23:00Z on the 18th.
-        let classNow = new Date('2026-11-18T23:00:00.000Z');
+        // This schema stops at migration 0090, so the turn setting is 1 to 12 and spend kinds are 'turn' and 'scoring' only.
+        await classStore.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 12 });
+        let classNow = new Date('2026-11-21T10:00:00.000Z');
         const classSlots = createPiBackgroundSlotService({
           queue: createProactiveEventStore(pool, classOwner),
           proactive: classStore,
           now: () => classNow,
         });
-        const classAt = (time: string) => { classNow = new Date(`2026-11-19T${time}:00.000Z`); };
-        const classBackground = () => classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
+        const classSpend = (estimatedDkk: number, createdAt: string, runId = randomUUID(), kind?: 'scoring') => classStore.spend.record({
+          runId, month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt), ...(kind ? { kind } : {}),
         });
-        // Six turns leave an owner reserve of one. Right after the reset and before 07:00 local no background turn is paced in:
-        // floor(2 x 6.5 / 24) is 0.
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
-        // From 07:00 local the budget is 3 of 6 and floor(3 x 7 / 24) is still 0; at 08:00 local it is 1, and the next one is not
-        // paced in ten minutes later.
-        classAt('06:00');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
-        classAt('07:00');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
-        classAt('07:10');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 1 } });
-        classAt('07:20');
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
-        classAt('07:30');
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
-        // 17:50 local: floor(3 x 17.8 / 24) is 2 and three are used, so only an owner-class event and the 18:00 run get a turn.
-        classAt('16:50');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 3 } });
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 4 } });
-        classAt('17:00');
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
-        await expect(classSlots.status()).resolves.toMatchObject({ used: 5, allowed: 6 });
+        await classSpend(11, '2026-11-05T10:00:00.000Z');
+        await classSpend(0.5, '2026-11-21T08:00:00.000Z');
+        await classSpend(0.3, '2026-11-21T08:30:00.000Z', randomUUID(), 'scoring');
+        await expect(classSlots.status()).resolves.toMatchObject({ day: { todayDkk: 0.8, dailyAllowanceDkk: 2, spent: false } });
+        const classReserve = (activationType: 'event' | 'scheduled', backgroundOnly = false, runId = randomUUID()) => classSlots.reserve({
+          runId, eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8, ...(backgroundOnly ? { backgroundOnly } : {}),
+        });
+        const classWake = randomUUID();
+        await expect(classReserve('event', true, classWake)).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        await classSpend(1.2, '2026-11-21T10:05:00.000Z', classWake);
+        classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
+        // Today's 2 DKK has reached the allowance.
+        await expect(classReserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget', status: { used: 1 } });
+        await expect(classReserve('event')).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
+        classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
+        await expect(classReserve('scheduled')).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
 
         const digestOwner = randomUUID();
         const digestSlots = createPiBackgroundSlotService({
@@ -873,7 +865,6 @@ describe('real SQL Server migration contract', () => {
               at: budgetAt,
               dayStart: new Date('2026-11-14T23:00:00.000Z'),
               quiet: false,
-              satisfiedSlot: null,
             }),
             eventCount: 1,
             activationType: 'event',
@@ -889,7 +880,6 @@ describe('real SQL Server migration contract', () => {
               at: budgetAt,
               dayStart: new Date('2026-11-14T23:00:00.000Z'),
               quiet: false,
-              satisfiedSlot: null,
             }),
             eventCount: 1,
             activationType: 'event',
@@ -1010,7 +1000,6 @@ describe('real SQL Server migration contract', () => {
             at: budgetAt,
             dayStart: new Date('2026-11-14T23:00:00.000Z'),
             quiet: false,
-            satisfiedSlot: null,
           }),
           eventCount: 1,
           activationType: 'event',
@@ -2014,6 +2003,38 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch(down);
       }
       expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.notes_folder_order', N'U') AS id")).recordset).toEqual([{ id: null }]);
+    });
+
+    it('moves and removes a folder with its subfolders and never touches a prefix sibling', async () => {
+      const schema = await readFile(new URL('../../../../db/migrations/0089_notes_folder_order.sql', import.meta.url), 'utf8');
+      const down = await readFile(new URL('../../../../db/migrations/down/0089_notes_folder_order.sql', import.meta.url), 'utf8');
+      await pool.request().batch(schema);
+      const store = createNotesFolderOrderStore(pool);
+      const owner = randomUUID();
+      const other = randomUUID();
+      const signal = new AbortController().signal;
+      const folders = async (id: string, parent: string) => (await store.read(id, signal)).find((row) => row.parent === parent)?.folders;
+      try {
+        await store.replace(owner, 'Work', ['Work/Beta', 'Work/Betamax'], signal);
+        await store.replace(owner, 'Work/Beta', ['Work/Beta/Two', 'Work/Beta/One'], signal);
+        await store.replace(owner, 'Work/Betamax', ['Work/Betamax/Keep'], signal);
+        await store.replace(other, 'Work', ['Work/Beta'], signal);
+
+        await store.moveFolder(owner, 'Work/Beta', 'Work/Gamma', signal);
+        expect(await folders(owner, 'Work')).toEqual(['Work/Gamma', 'Work/Betamax']);
+        expect(await folders(owner, 'Work/Gamma')).toEqual(['Work/Gamma/Two', 'Work/Gamma/One']);
+        expect(await folders(owner, 'Work/Beta')).toBeUndefined();
+        expect(await folders(owner, 'Work/Betamax')).toEqual(['Work/Betamax/Keep']);
+        expect(await folders(other, 'Work')).toEqual(['Work/Beta']);
+
+        await store.removeFolder(owner, 'Work/Gamma', signal);
+        expect(await folders(owner, 'Work')).toEqual(['Work/Betamax']);
+        expect(await folders(owner, 'Work/Gamma')).toBeUndefined();
+        expect(await folders(owner, 'Work/Betamax')).toEqual(['Work/Betamax/Keep']);
+        expect(await folders(other, 'Work')).toEqual(['Work/Beta']);
+      } finally {
+        await pool.request().batch(down);
+      }
     });
   });
   describe('inbox capture credentials', () => {

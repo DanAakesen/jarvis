@@ -1014,6 +1014,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    */
   async function* respondRound(
     conversationId: string, input: readonly unknown[], signal: AbortSignal, round: number, turn: ResponseTurn | undefined,
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent, { readonly calls: HarnessCall[]; readonly overflow: boolean; readonly usage: PiUsage; readonly phase: StreamPhase; readonly attempt: number }> {
     const grant = turn?.grant;
     const baseline = grant ? toolProgress(grant) : 0;
@@ -1029,6 +1030,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         const result = yield* respondOnce(conversationId, input, signal, phase, attempt);
         return { ...result, phase, attempt };
       } catch (error) {
+        if (sent && phase.requestSent) sent.requestSent = true;
         if (signal.aborted) throw error;
         const terminal = phase.failure === 'foundry_response_failed' && phase.failureFields.event !== 'response.incomplete';
         const code = phase.failureFields.code ?? '';
@@ -1069,6 +1071,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     signal: AbortSignal,
     turn?: ResponseTurn,
     authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+    /** Set when a request of this message reached Foundry and then failed, so the conversation may now hold the message unanswered. */
+    sent?: { requestSent: boolean },
   ): AsyncGenerator<PiEvent> {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
@@ -1079,7 +1083,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
       }
       // Delegation also closes the provider response if the consumer stops between chunks.
-      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
+      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn, sent);
       total.inputTokens += usage.inputTokens;
       total.cachedTokens += usage.cachedTokens;
       total.outputTokens += usage.outputTokens;
@@ -1208,8 +1212,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       let firstTextMs: number | null = null;
       let outcome: PiTurnRecord['outcome'] = 'failed';
       let modelStarted = false;
+      const sent = { requestSent: false };
       try {
-        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline)) {
+        for await (const event of respond(conversationId, formatWarmup({ context, now: now(), timeZone: options.timeZone }), deadline, undefined, undefined, sent)) {
           if (event.kind === 'delta') { firstTextMs ??= Math.round(performance.now() - started); modelStarted = true; }
           if (event.kind === 'done') usage = event.usage;
         }
@@ -1217,6 +1222,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         await options.store.markWarm(options.owner, contextHash(context), now(), signal);
       } catch (error) {
         outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
+        // A stopped warm-up can stay in the owner's conversation without its reply, right before Dan's next message, where the model
+        // reads it as part of that message. Forget the conversation, so the next turn starts a new one with full context.
+        if ((outcome === 'cancelled' || outcome === 'timeout') && sent.requestSent) {
+          await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
+        }
         throw error;
       } finally {
         lastTurnEnd = { outcome, at: performance.now() };
@@ -1240,9 +1250,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes = [personalContextNote];
     if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
-    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
-    if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
-      notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
+    const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');
+    const typedTabShared = Boolean(input.windowsTabShared && input.windowsSurface === 'browser');
+    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface, typedTabShared || voiceTabShared));
+    if (voiceTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this call. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome). For look-only questions ("can you see?", "what is on this page"), make ONE call with mode "observe" and answer directly from its observed data without calling again. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
+    } else if (typedTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this turn. "The browser", "the browser window", "this page" and "what I’m looking at" mean that shared internal browser tab. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome) instead of switching silently. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use mode "act" (the default) when navigating, clicking, typing or changing the page. Do not use pc_browser_tabs or Chrome for that page. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
     }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {

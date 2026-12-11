@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons } from './pi/brain/outcomes.js';
+import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -37,7 +37,7 @@ const failureEvents = new Set([
   'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing', 'factory_worker.mailbox_failed',
   'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
   'project_policy.recheck_failed',
-  'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc_bridge.status_update_failed',
+  'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
   'daily.health_processing_retry',
@@ -129,7 +129,7 @@ const events = new Set([
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.smoke_failed', 'pi.watches', 'pi.rehearsal', 'pi.rehearsal_failed', 'pi.rehearsal_listener_unavailable',
   'weather.phase',
-  'pc_bridge.command_timing', 'pc_bridge.wake_word',
+  'pc.command_timing', 'pc.wake_word',
   'voice.session_stage', 'voice.stage_timeout', 'voice.session_summary', 'voice.late_session_ended',
   'voice.late_session_cleanup_failed', 'watch_transcription.stage',
   'voice.tool_budget_attempt', 'voice.tool_budget_selected', 'voice.tool_budget_exhausted',
@@ -199,7 +199,6 @@ const reconciliationDecisions = new Set([
 ]);
 const chatLatencyPhases = new Set([
   'reflex_targets', 'jev', 'agent_first_byte', 'turn_first_token', 'turn_complete',
-  'recipe_select', 'recipe_verify', 'recipe_plan', 'recipe_run',
   'chat_history_verification', 'chat_context', 'tool_catalogue', 'settings',
   'turn_context', 'prompt_build', 'model_coordination', 'model_request', 'model_first_delta',
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
@@ -242,6 +241,7 @@ const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
+const piWakeRefusals = new Set<string>(Object.values(wakeRefusals));
 const piBrainNotificationStates = new Set(['queued', 'disabled', 'existing']);
 const piOutreachRefusalCodes = new Set<string>(outreachRefusalCodes);
 /** Where a proactive scheduler or manual check failed: the only vocabulary `proactive.failed` may carry as a stage. */
@@ -684,6 +684,8 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.wakesToday, 10_000)) fields.wakesToday = input.wakesToday;
       if (count(input.nextDueInSec, 7 * 86_400)) fields.nextDueInSec = input.nextDueInSec;
       if (amount(input.spendMonthDkk, 1_000_000)) fields.spendMonthDkk = input.spendMonthDkk;
+      for (const key of ['spendTodayDkk', 'allowanceTodayDkk']) if (amount(input[key], 1_000_000)) fields[key] = input[key];
+      if (typeof input.refusedBy === 'string' && piWakeRefusals.has(input.refusedBy)) fields.refusedBy = input.refusedBy;
     } else if (input.msg === 'pi.reflection') {
       if (['completed', 'held', 'failed'].includes(String(input.outcome))) fields.outcome = input.outcome;
       if (input.outcome === 'failed' && reflectionFailureReasons.has(String(input.reason))) fields.reason = input.reason;
@@ -1067,7 +1069,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       });
     }
   }
-  if (input.msg === 'pc_bridge.command_timing') {
+  if (input.msg === 'pc.command_timing') {
     if (typeof input.command === 'string' && /^[a-z][a-z0-9_]{0,63}$/u.test(input.command)) {
       fields.command = input.command;
     }

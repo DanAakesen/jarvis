@@ -1,0 +1,405 @@
+import JarvisCore
+import SwiftUI
+
+// The pieces of the phone Voice screen (ScreenVoicePhone, ScreenVoicePhoneStates). They take their colours from the
+// design palette and their numbers from `VoiceDesign`; the screen puts them together.
+
+enum VoiceTone {
+    case neutral, accent, caution, critical
+}
+
+/// The orb, on the filament renderer. It feeds the live level every frame while the orb moves and holds still while
+/// it is covered.
+struct VoiceOrbView: View {
+    let model: VoiceScreenModel
+    let diameter: CGFloat
+    let isPaused: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let colors = JarvisFilamentOrbColors(tokens: design.palette.tokens(colorScheme))
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: isPaused || reduceMotion)) { _ in
+            JarvisFilamentOrb(
+                state: model.orbState,
+                audioLevel: model.orbAudioLevel(),
+                isMicMuted: model.isMuted,
+                colors: colors,
+                isPaused: isPaused
+            )
+        }
+        .frame(width: diameter, height: diameter)
+    }
+}
+
+/// The line under the orb: a 6 pt dot in the state's colour, the state, an optional faint detail ("try 2 of 8")
+/// and, while the screen is shared, what is being shared.
+struct VoiceStateLine: View {
+    let text: String
+    var detail: String?
+    var sharing: String?
+    /// "Camera on" (or "Camera paused") after a thin divider while the live video runs.
+    var cameraNote: String?
+    let tone: VoiceTone
+    var isWaiting = false
+    /// The looping icon for the state (listening, thinking, speaking, connecting); nil keeps the plain dot.
+    var live: JarvisLiveIcon.Kind?
+    var isAnimated = true
+
+    @Environment(\.jarvisDesign) private var design
+
+    private var dot: Color {
+        switch tone {
+        case .neutral: design.palette.inkFaint
+        case .accent: design.palette.accent
+        case .caution: design.palette.caution
+        case .critical: design.palette.critical
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: VoiceDesign.stateGap) {
+            if let live {
+                JarvisLiveIcon(kind: live, size: VoiceDesign.stateLiveIcon, isAnimated: isAnimated)
+            } else {
+                Circle()
+                    .fill(dot)
+                    .frame(width: VoiceDesign.stateDot, height: VoiceDesign.stateDot)
+                    .jarvisMotion(.base, value: tone)
+                    .accessibilityHidden(true)
+            }
+            Text(text)
+                .jarvisShimmer(isActive: isWaiting)
+                .foregroundStyle(design.palette.inkMuted)
+            if let detail {
+                Text(detail).foregroundStyle(design.palette.inkFaint)
+            }
+            if let sharing {
+                HStack(spacing: VoiceDesign.pagerGap) {
+                    JarvisIcon(.rectangleOnRectangle).foregroundStyle(design.palette.accent)
+                    Text(sharing)
+                }
+                .foregroundStyle(design.palette.inkMuted)
+                .jarvisPadding(.leading, .small)
+            }
+            if let cameraNote {
+                Rectangle()
+                    .fill(design.palette.lineStrong)
+                    .frame(width: VoiceDesign.controlRingWidth, height: VoiceDesign.stateDividerHeight)
+                    .accessibilityHidden(true)
+                HStack(spacing: VoiceDesign.pagerGap) {
+                    JarvisIcon(.videoFill).foregroundStyle(design.palette.accent)
+                    Text(cameraNote)
+                }
+                .foregroundStyle(design.palette.inkMuted)
+            }
+        }
+        .font(JarvisFont.font(size: VoiceDesign.stateFontSize))
+        .lineLimit(1)
+        .frame(height: VoiceDesign.stateHeight)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+}
+
+/// A caution or critical note under the state line, with an optional small action.
+struct VoiceMessageBox: View {
+    let tone: VoiceTone
+    let text: String
+    var actionTitle: String?
+    var actionIdentifier = ""
+    var action: (() -> Void)?
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    private var color: Color { tone == .critical ? design.palette.critical : design.palette.caution }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: VoiceDesign.pagerGap) {
+            HStack(alignment: .firstTextBaseline, spacing: VoiceDesign.stateGap) {
+                JarvisIcon(.exclamationmarkTriangle).foregroundStyle(color)
+                Text(text).foregroundStyle(design.palette.ink)
+            }
+            if let actionTitle, let action {
+                JarvisLabelledButton(title: actionTitle, identifier: actionIdentifier, isCompact: true, action: action)
+            }
+        }
+        .font(JarvisFont.font(size: VoiceDesign.messageFontSize))
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, VoiceDesign.messagePaddingX)
+        .padding(.vertical, VoiceDesign.messagePaddingY)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous)
+            shape.fill(design.palette.surfaceRaised)
+                .overlay(shape.fill(color.opacity(VoiceDesign.messageTint)))
+                .overlay(shape.strokeBorder(color.opacity(VoiceDesign.messageRing), lineWidth: VoiceDesign.controlRingWidth))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.updatesFrequently)
+    }
+}
+
+enum VoiceButtonTone {
+    case normal, on, caution
+}
+
+/// One of the round 52 pt buttons under the captions: surface fill, a 1 pt ring; lit in the accent (captions on) or
+/// caution (muted).
+struct VoiceRoundButton: View {
+    let title: String
+    var systemImage: String?
+    var text: String?
+    var tone: VoiceButtonTone = .normal
+    var isEnabled = true
+    var identifier = ""
+    let action: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    private var lit: Color {
+        tone == .caution ? design.palette.caution : design.palette.accent
+    }
+
+    private var foreground: Color {
+        switch tone {
+        case .normal: design.palette.ink
+        case .on: design.palette.accentInk
+        case .caution: design.palette.caution
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if let systemImage {
+                    JarvisIcon(systemName: systemImage)
+                        .font(JarvisFont.font(size: VoiceDesign.controlIconSize, weight: .medium))
+                } else if let text {
+                    Text(text).font(JarvisFont.font(size: VoiceDesign.controlFontSize, weight: .semibold))
+                }
+            }
+            .foregroundStyle(foreground)
+            .frame(width: VoiceDesign.controlSize, height: VoiceDesign.controlSize)
+            .voiceControlSurface(Circle(), tone: tone, lit: lit)
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : VoiceDesign.controlDisabledOpacity)
+        .jarvisMotion(.base, value: isEnabled)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(tone == .normal ? [] : .isSelected)
+    }
+}
+
+/// The End pill: a cross and the word, in the same surface as the round buttons.
+struct VoiceEndButton: View {
+    let title: String
+    var isEnabled = true
+    let action: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: VoiceDesign.endGap) {
+                JarvisIcon(.xmark)
+                Text(title)
+            }
+            .font(JarvisFont.font(size: VoiceDesign.endFontSize, weight: .medium))
+            .foregroundStyle(design.palette.ink)
+            .padding(.leading, VoiceDesign.endPaddingLeading)
+            .padding(.trailing, VoiceDesign.endPaddingTrailing)
+            .frame(height: VoiceDesign.controlSize)
+            .voiceControlSurface(Capsule(), tone: .normal, lit: design.palette.accent)
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .disabled(!isEnabled)
+        .padding(.leading, VoiceDesign.endLeading)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("voice.end")
+    }
+}
+
+private extension View {
+    func voiceControlSurface<S: InsettableShape>(_ shape: S, tone: VoiceButtonTone, lit: Color) -> some View {
+        modifier(VoiceControlSurface(shape: shape, tone: tone, lit: lit))
+    }
+}
+
+private struct VoiceControlSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let tone: VoiceButtonTone
+    let lit: Color
+    @Environment(\.jarvisDesign) private var design
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(design.palette.surfaceRaised.opacity(VoiceDesign.controlFill))
+                    .overlay { if tone != .normal { shape.fill(lit.opacity(VoiceDesign.controlOnFill)) } }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    tone == .normal ? design.palette.lineStrong : lit.opacity(VoiceDesign.controlOnRing),
+                    lineWidth: VoiceDesign.controlRingWidth
+                )
+            }
+            .jarvisMotion(.fast, value: tone)
+    }
+}
+
+/// Dots for the window in view (the one in view is long and in the accent) and "Close" for the window in view.
+struct VoiceWindowPager: View {
+    let count: Int
+    let selectedIndex: Int
+    let closeTitle: String
+    let onClose: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        ZStack {
+            if count > 1 {
+                HStack(spacing: VoiceDesign.pagerGap) {
+                    ForEach(0..<count, id: \.self) { index in
+                        Capsule()
+                            .fill(index == selectedIndex ? design.palette.accent : design.palette.lineStrong)
+                            .frame(width: index == selectedIndex ? VoiceDesign.pagerDotSelectedWidth : VoiceDesign.pagerDot,
+                                   height: VoiceDesign.pagerDot)
+                    }
+                }
+                .jarvisMotion(.base, value: selectedIndex)
+                .accessibilityHidden(true)
+            }
+            HStack {
+                Spacer(minLength: 0)
+                JarvisLabelledButton(
+                    title: closeTitle, systemImage: "xmark", identifier: "voice.window.close",
+                    isCompact: true, role: .ghost, action: onClose
+                )
+            }
+            .padding(.trailing, VoiceDesign.pagerCloseInset)
+        }
+        .frame(height: VoiceDesign.pagerHeight)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// What a row of the plus sheet does.
+struct VoicePlusRow: Identifiable {
+    let id: String
+    let title: String
+    let systemImage: String
+    var isDisabled = false
+    var isOn = false
+    let action: () -> Void
+}
+
+/// The plus sheet (`.jv-vx__menu` on the phone): a bottom sheet with a grabber and rows of 46 pt, no scrim. After a
+/// window has been shown, an expandable "Windows" row lists them.
+struct VoicePlusSheet: View {
+    let rows: [VoicePlusRow]
+    let windowsTitle: String
+    let windows: [VoiceWindowRow]
+    let selectedWindowID: String?
+    let onWindow: (String) -> Void
+    let onClose: () -> Void
+
+    @Environment(\.jarvisDesign) private var design
+    @State private var windowsExpanded = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(design.palette.lineStrong)
+                .frame(width: VoiceDesign.sheetGrabberWidth, height: VoiceDesign.sheetGrabberHeight)
+                .padding(.top, VoiceDesign.sheetGrabberTop)
+                .padding(.bottom, VoiceDesign.sheetGrabberBottom)
+                .accessibilityHidden(true)
+            ForEach(rows) { row in
+                rowButton(title: row.title, systemImage: row.systemImage, isOn: row.isOn, isDisabled: row.isDisabled) {
+                    row.action()
+                    onClose()
+                }
+                .accessibilityIdentifier("voice.plus.\(row.id)")
+            }
+            if !windows.isEmpty {
+                Rectangle().fill(design.palette.line).frame(height: VoiceDesign.controlRingWidth)
+                    .padding(.vertical, VoiceDesign.pagerGap)
+                Button {
+                    windowsExpanded.toggle()
+                } label: {
+                    HStack(spacing: VoiceDesign.sheetRowGap) {
+                        JarvisIcon(.rectangleOnRectangle).frame(width: VoiceDesign.sheetRowIconWidth)
+                        Text(windowsTitle)
+                        Spacer(minLength: 0)
+                        Text("\(windows.count)").foregroundStyle(design.palette.inkFaint)
+                        JarvisIcon(.chevronRight).foregroundStyle(design.palette.inkFaint)
+                            .rotationEffect(.degrees(windowsExpanded ? 90 : 0))
+                    }
+                    .font(JarvisFont.font(size: VoiceDesign.sheetRowFontSize))
+                    .foregroundStyle(design.palette.ink)
+                    .frame(minHeight: VoiceDesign.sheetRowHeight)
+                }
+                .buttonStyle(JarvisPressableRowButtonStyle())
+                .accessibilityIdentifier("voice.plus.windows")
+                if windowsExpanded {
+                    ForEach(windows) { window in
+                        rowButton(
+                            title: window.title,
+                            systemImage: window.id == selectedWindowID ? "checkmark" : "macwindow",
+                            isOn: window.id == selectedWindowID, isDisabled: false
+                        ) {
+                            onWindow(window.id)
+                            onClose()
+                        }
+                        .padding(.leading, VoiceDesign.sheetNestedInset)
+                    }
+                }
+            }
+        }
+        .jarvisMotion(.base, value: windowsExpanded)
+        .padding(.horizontal, VoiceDesign.sheetSideInset)
+        .padding(.top, VoiceDesign.sheetPaddingTop)
+        .padding(.bottom, VoiceDesign.sheetPaddingBottom)
+        .jarvisGlassSurface(cornerRadius: VoiceDesign.sheetRadius)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape, onClose)
+        .gesture(
+            DragGesture(minimumDistance: VoiceDesign.sheetDismissDistance)
+                .onEnded { value in
+                    if value.translation.height > VoiceDesign.sheetDismissDistance { onClose() }
+                }
+        )
+    }
+
+    private func rowButton(
+        title: String, systemImage: String, isOn: Bool, isDisabled: Bool, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: VoiceDesign.sheetRowGap) {
+                JarvisIcon(systemName: systemImage)
+                    .foregroundStyle(isOn ? design.palette.accentInk : design.palette.inkMuted)
+                    .frame(width: VoiceDesign.sheetRowIconWidth)
+                Text(title)
+                Spacer(minLength: 0)
+            }
+            .font(JarvisFont.font(size: VoiceDesign.sheetRowFontSize))
+            .foregroundStyle(design.palette.ink)
+            .frame(maxWidth: .infinity, minHeight: VoiceDesign.sheetRowHeight, alignment: .leading)
+        }
+        .buttonStyle(JarvisPressableRowButtonStyle())
+        .disabled(isDisabled)
+        .opacity(isDisabled ? VoiceDesign.controlDisabledOpacity : 1)
+    }
+}
+
+struct VoiceWindowRow: Identifiable {
+    let id: String
+    let title: String
+}

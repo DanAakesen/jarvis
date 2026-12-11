@@ -1,13 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
-import type { ConversationAgent } from './chat-agent.js';
+import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
 import { forgetSharedScreen, rememberSharedScreen, sharedScreenForMessage, type SharedScreenContext } from './shared-screen.js';
 import type { JarvisTool } from './tool-registry.js';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const ownerToken = 'owner.token.fixture';
@@ -121,18 +123,46 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
       getDanMessageIdBySourceItemId: async () => null,
       readRecentUserMessages: async () => [],
     } as unknown as ConversationStore;
-    const seen: { messageId: string; page: SharedScreenContext | undefined }[] = [];
+    const seen: { messageId: string; page: SharedScreenContext | undefined; agentInput: ConversationAgentInput }[] = [];
     const agent: ConversationAgent = {
-      stream: async function* (input) { seen.push({ messageId: input.messageId, page: sharedScreenForMessage(input.messageId) }); yield 'Done.'; },
+      stream: async function* (input) {
+        seen.push({ messageId: input.messageId, page: sharedScreenForMessage(input.messageId), agentInput: input });
+        yield 'Done.';
+      },
     };
+    const broker = new WorkspaceCommandBroker();
+    const clientId = randomUUID();
+    const tabId = `web-${randomUUID()}`;
+    const connected = broker.connect(config.auth.ownerObjectId, () => true, false, clientId);
+    broker.updateSnapshot(config.auth.ownerObjectId, connected.sessionId, {
+      device: { kind: 'desktop' },
+      contextPanelOpen: true,
+      windows: [{ viewId: tabId, title: 'Fixture tab' }],
+    }, clientId);
     const app = buildApp(config, undefined, {
       modules: [createConversationModule()],
       auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
-      conversationStore: store, piAgent: agent,
+      conversationStore: store, piAgent: agent, workspaceCommands: broker,
     });
     apps.push(app);
+    const resolvedBody = body.withWindowsBrowserOrigin
+      ? {
+          ...body,
+          withWindowsBrowserOrigin: undefined,
+          windowsOrigin: { sessionId: connected.sessionId, surface: 'browser', tabId },
+          ...(body.withWindowsTabGrant
+            ? {
+                withWindowsTabGrant: undefined,
+                sharedScreenContext: {
+                  screenDescription: 'The owner shared the tab.',
+                  windowsTab: { id: tabId, grant: body.withWindowsTabGrant as string },
+                },
+              }
+            : {}),
+        }
+      : body;
     const response = await app.inject({
-      method: 'POST', url: '/conversation/sessions/7/turns', payload: { text: 'Click the Search button on this page', ...body },
+      method: 'POST', url: '/conversation/sessions/7/turns', payload: { text: 'Can you see the browser window?', ...resolvedBody },
       headers: { authorization: bearer(ownerToken), 'content-type': 'application/json' },
     });
     expect(response.statusCode).toBe(200);
@@ -140,11 +170,24 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
   }
 
   it('has the page ready for the agent\'s tool calls while the turn runs, and forgets it when the turn ends', async () => {
-    expect(await chatTurn({ sharedScreenContext: page })).toEqual([{ messageId: '41', page }]);
+    expect(await chatTurn({ sharedScreenContext: page })).toMatchObject([{ messageId: '41', page }]);
     expect(sharedScreenForMessage('41')).toBeUndefined();
   });
 
   it('keeps nothing for a turn that shared no page', async () => {
-    expect(await chatTurn({})).toEqual([{ messageId: '41', page: undefined }]);
+    expect(await chatTurn({})).toMatchObject([{ messageId: '41', page: undefined }]);
+  });
+
+  it('gives PI a boolean hint on a typed Windows shared-tab turn, never the grant, and omits the hint when unshared', async () => {
+    const grant = randomUUID();
+    const [shared] = await chatTurn({ withWindowsBrowserOrigin: true, withWindowsTabGrant: grant });
+    expect(shared?.agentInput.windowsSurface).toBe('browser');
+    expect(shared?.agentInput.windowsTabShared).toBe(true);
+    expect(JSON.stringify(shared?.agentInput)).not.toContain(grant);
+    expect(sharedScreenForMessage('41')).toBeUndefined();
+
+    const [unshared] = await chatTurn({ withWindowsBrowserOrigin: true });
+    expect(unshared?.agentInput.windowsSurface).toBe('browser');
+    expect(unshared?.agentInput.windowsTabShared).toBeUndefined();
   });
 });

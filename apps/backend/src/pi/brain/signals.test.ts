@@ -362,12 +362,12 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
   /** One batch with the new mail and its read event, as the incident had; `decide` is the model's turn. */
   async function wakeAbout(decide: (wake: ScriptedWake, tell: Tell, mail: ReturnType<typeof printedEvent>) => Promise<void>) {
     const answers: Array<{ outcome: string; result: Record<string, unknown> }> = [];
-    const runs: Array<{ held?: string; code?: string; codes?: string[] }> = [];
+    const runs: Array<{ held?: string; code?: string; codes?: string[]; about?: string[] }> = [];
     const t = setup(async (wake, tell) => {
       const track: Tell = async arguments_ => {
         const answer = await tell({ ...message, ...arguments_ });
         answers.push(answer);
-        runs.push({ held: wake.run.outreachHeld, code: wake.run.holdCode, codes: [...(wake.run.refusalCodes ?? [])] });
+        runs.push({ held: wake.run.outreachHeld, code: wake.run.holdCode, codes: [...(wake.run.refusalCodes ?? [])], about: wake.run.heldEventIds });
         return answer;
       };
       await decide(wake, track, printedEvent(wake.body, 'message.new'));
@@ -410,14 +410,14 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     expect(refusalText(answers[0])).toContain('does not match');
     expect(refusalText(answers[0])).toContain('ref or identity differ');
     expect(runs).toEqual([
-      { held: 'missing_evidence', code: 'no_match', codes: ['no_match'] },
+      { held: 'missing_evidence', code: 'no_match', codes: ['no_match'], about: [] },
       { held: undefined, code: undefined, codes: ['no_match'] },
     ]);
     expect(stored).toEqual(['background_outreach:sent', 'background_outreach:sent']);
     expect(t.pushes).toHaveLength(1);
   });
 
-  it('stores which refusal held the mail when the model does not retry', async () => {
+  it('keeps which refusal held the mail on the events it gives back when the model does not retry', async () => {
     const { t, answers, stored } = await wakeAbout(async (_wake, tell, mail) => {
       // The ref is the record's own, but the instants are not the ones the wake printed.
       await tell({ evidence: [{
@@ -427,24 +427,43 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     });
     expect(answers.map(answer => answer.outcome)).toEqual(['refused']);
     expect(refusalText(answers[0])).toContain('observedAt or verifiedAt differ');
-    expect(stored).toEqual(Array(2).fill('background_outreach:held:missing_evidence:no_match'));
+    expect(refusalText(answers[0])).toMatch(/correct it and call message_dan again in this wake\.$/u);
+    // A hold PI can correct is not final: both events wait for another wake with the refusal on them.
+    expect(stored).toEqual([]);
+    expect((await t.queue.explain({ limit: 2 })).map(row => [row.processedAt, row.outcome]))
+      .toEqual(Array(2).fill([null, 'background_outreach:held:missing_evidence:no_match']));
     expect(t.pushes).toHaveLength(0);
+  });
+
+  it('cites the only waking event itself and leaves out a declared source nothing cites, where both used to refuse', async () => {
+    const answers: Array<{ outcome: string; result: Record<string, unknown> }> = [];
+    const t = setup(async (_wake, tell) => { answers.push(await tell({ ...message, evidenceSources: ['mail', 'calendar'] })); });
+    await t.offer(mailEvent('message.new'));
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(answers).toMatchObject([{ outcome: 'ok', result: {
+      sent: true, sourcesNote: 'Left calendar out of evidenceSources: nothing cited comes from it.',
+    } }]);
+    const [receipt] = [...t.conversations.proactiveReceipts.values()];
+    expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event', label: mailEvent('message.new').summary }]);
+    expect(t.pushes).toHaveLength(1);
   });
 
   it.each([
     ['an event ID outside the wake', () => ({ eventIds: ['00000000-0000-4000-8000-00000000dead'] }), 'missing_evidence', 'event_unknown', 'Offered event IDs'],
-    ['a declared source nothing cites', (mail: { id: string }) => ({ eventIds: [mail.id], evidenceSources: ['mail', 'calendar'] }), 'missing_evidence', 'sources_mismatch', 'calendar'],
-    ['no evidence at all', () => ({}), 'missing_evidence', 'no_evidence', 'eventIds'],
+    ['no evidence on a wake with two events', () => ({}), 'missing_evidence', 'event_unnamed', 'Name the one this message is about in eventIds'],
     ['a message with a credential in its text', (mail: { id: string }) => ({ eventIds: [mail.id], text: 'The portal password is hunter2, please log in.' }), 'invalid_message', 'text_invalid', 'credentials'],
   ] as const)('names the refusal for %s and lets the model correct it', async (_name, wrong, held, code, advice) => {
+    let mailId = '';
     const { answers, runs, stored } = await wakeAbout(async (_wake, tell, mail) => {
+      mailId = mail.id;
       await tell(wrong(mail));
       await tell({ eventIds: [mail.id] });
     });
     expect(answers.map(answer => answer.outcome)).toEqual(['refused', 'ok']);
     expect(refusalText(answers[0])).toContain(advice);
     expect(refusalText(answers[0])).toContain('Nothing was sent');
-    expect(runs[0]).toMatchObject({ held, code });
+    // Which of the wake's events the refused call was about: only those return; none named means the whole batch.
+    expect(runs[0]).toMatchObject({ held, code, about: code === 'text_invalid' ? [mailId] : [] });
     expect(runs[1]).toMatchObject({ held: undefined, code: undefined });
     expect(stored.every(outcome => outcome === 'background_outreach:sent')).toBe(true);
   });

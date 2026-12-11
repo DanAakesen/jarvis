@@ -16,38 +16,6 @@ public enum JarvisOpeningProgress: Equatable, Sendable {
     public var percent: Int? { fraction.map { Int(($0 * 100).rounded()) } }
 }
 
-/// Where the opening screen puts things, for any screen size and safe area. Points, y down.
-public struct JarvisOpeningLayout: Equatable, Sendable {
-    public let orbDiameter: Double
-    public let orbCenterY: Double
-    public let wordmarkCenterY: Double
-    public let wordmarkFontSize: Double
-    public let barWidth: Double
-    public let barHeight: Double
-    public let barCenterY: Double
-
-    public static let barHeightPoints = 3.0
-    public static let barWidthFraction = 0.4
-
-    public init(width: Double, height: Double, safeTop: Double, safeBottom: Double) {
-        let fontSize = max(30, min(40, width * 0.085))
-        let diameter = max(120, min(width * 0.56, height * 0.32))
-        // The orb sits a little above the middle; never under the status bar.
-        let centerY = max(safeTop + 24 + diameter / 2, height * 0.39)
-        let gap = max(26, height * 0.045)
-        let wordmarkY = centerY + diameter / 2 + gap + fontSize / 2
-        // The bar clears the home indicator and the wordmark.
-        let barY = min(height - max(safeBottom + 32, height * 0.1), height - safeBottom - 24)
-        orbDiameter = diameter
-        orbCenterY = centerY
-        wordmarkFontSize = fontSize
-        wordmarkCenterY = min(wordmarkY, barY - 28 - fontSize / 2)
-        barWidth = width * Self.barWidthFraction
-        barHeight = Self.barHeightPoints
-        barCenterY = barY
-    }
-}
-
 /// When the opening screen is on screen. Cold start only, never on a warm resume; it ends when authentication and
 /// the first fresh data are ready, and gives up waiting for data after a cap so a slow service cannot trap the user.
 public enum JarvisOpeningPolicy {

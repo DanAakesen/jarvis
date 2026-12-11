@@ -1,10 +1,8 @@
 import { EventEmitter } from 'node:events';
-import type { FastifyRequest } from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
-import { createPcBridgeModule, PcBridgeConnection, type PcBridgeConnectionOptions } from './bridge.js';
+import { PcBridgeConnection, type PcBridgeConnectionOptions } from './bridge.js';
 
-const logger = { info: () => undefined };
 const live = () => new AbortController().signal;
 const mute = { name: 'media', arguments: { action: 'mute' } } as const;
 const tab = { tabId: 'tab_1204118371', snapshotId: '2ed79a11-b638-5283-84d6-a362ee8fc50f' };
@@ -46,31 +44,31 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
   throw new Error('The command did not fail');
 }
 
-describe('a command whose outcome the bridge cannot tell', () => {
+describe('a command whose outcome the older tray app cannot tell', () => {
   const outcomeUnknown = (error: Error) => error instanceof ToolFailure && error.outcomeUnknown;
 
   it('is a failure that says it may not have happened when the PC does not answer in time, drops the line or answers unreadably', async () => {
     const { connection: slow } = connect({ timeoutMs: 10 });
-    const timedOut = await rejection(slow.execute(mute, live(), logger));
+    const timedOut = await rejection(slow.execute(mute, live()));
     expect(timedOut.message).toMatch(/may not have happened/u);
     expect(outcomeUnknown(timedOut)).toBe(true);
 
     const dropped = connect();
-    const lost = rejection(dropped.connection.execute(mute, live(), logger));
+    const lost = rejection(dropped.connection.execute(mute, live()));
     dropped.socket.close();
     const disconnected = await lost;
     expect(disconnected.message).toMatch(/may not have happened/u);
     expect(outcomeUnknown(disconnected)).toBe(true);
 
     const garbled = connect();
-    const unreadable = rejection(garbled.connection.execute(mute, live(), logger));
+    const unreadable = rejection(garbled.connection.execute(mute, live()));
     garbled.socket.answer({ type: 'result', result: { unexpected: true } });
     expect(outcomeUnknown(await unreadable)).toBe(true);
   });
 
   it('is not marked when the PC itself said the command failed', async () => {
     const { connection, socket } = connect();
-    const failed = rejection(connection.execute(mute, live(), logger));
+    const failed = rejection(connection.execute(mute, live()));
     socket.answer({ type: 'error', error: 'failed' });
     const error = await failed;
     expect(error).toBeInstanceOf(ToolFailure);
@@ -81,42 +79,15 @@ describe('a command whose outcome the bridge cannot tell', () => {
 describe('a keystroke the PC refuses', () => {
   it('says what blocked it: Chrome not in front, not a password', async () => {
     const { connection, socket } = connect();
-    const keys = rejection(connection.execute(pressEnter, live(), logger));
+    const keys = rejection(connection.execute(pressEnter, live()));
     socket.answer({ type: 'error', error: 'blocked' });
     const keysError = await keys;
     expect(keysError).toBeInstanceOf(ToolRefusal);
     expect(keysError.message).toBe('Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.');
     expect(keysError.message).not.toMatch(/password/iu);
 
-    const field = rejection(connection.execute(typeText, live(), logger));
+    const field = rejection(connection.execute(typeText, live()));
     socket.answer({ type: 'error', error: 'blocked' });
     expect((await field).message).toBe('Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.');
-  });
-});
-
-describe('codex_prompt', () => {
-  const owner = '11111111-2222-4333-8444-555555555555';
-  const request = { log: logger, agentPrincipal: null, principal: { objectId: owner }, server: { ownerObjectId: owner } } as unknown as FastifyRequest;
-
-  function setup() {
-    const module = createPcBridgeModule({ pcActPlanner: { decide: async () => { throw new Error('unused'); } } as never });
-    const socket = new PcSocket();
-    module.connection.attach(socket as never);
-    return { codex: module.tools.find((tool) => tool.name === 'codex_prompt')!, connection: module.connection, socket };
-  }
-
-  it('refuses a prompt the PC goal rules refuse before it opens Codex', async () => {
-    const { codex, connection, socket } = setup();
-    expect(await rejection(codex.execute({ prompt: 'What are the key goals for 2026?' }, request, live()) as Promise<unknown>)).toBeInstanceOf(ToolRefusal);
-    expect(socket.sent).toEqual([]);
-    await connection.close();
-  });
-
-  it('opens Codex first for a prompt that passes', async () => {
-    const { codex, connection, socket } = setup();
-    const running = rejection(codex.execute({ prompt: 'Summarise the open pull requests in dan/jarvis' }, request, live()) as Promise<unknown>);
-    await vi.waitFor(() => expect(socket.sent.map((sent) => sent.command)).toEqual(['open_app']));
-    await connection.close();
-    expect(await running).toBeInstanceOf(ToolFailure);
   });
 });

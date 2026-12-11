@@ -10,6 +10,22 @@ struct JarvisApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
                 JarvisComponentGallery()
+                    .jarvisDesignRoot()
+                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+            } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
+                JarvisOrbPreviewScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--graph-preview") {
+                JarvisNotesGraphPreviewScreen()
+                    .jarvisDesignRoot()
+                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+            } else if ProcessInfo.processInfo.arguments.contains("--widgets-preview") {
+                JarvisWidgetsPreviewScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
+                JarvisActivitiesPreviewScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
+                JarvisHealthCardPreviewScreen()
+                    .jarvisDesignRoot()
+                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
             } else {
                 #if targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
@@ -30,7 +46,7 @@ struct JarvisApp: App {
     @ViewBuilder
     private var appRoot: some View {
         let root = Group {
-            #if targetEnvironment(simulator)
+            #if DEBUG && targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") {
                 VoiceActivityScreenshotView()
             } else {
@@ -40,7 +56,7 @@ struct JarvisApp: App {
             JarvisGateRootView()
             #endif
         }
-        .tint(JarvisPalette.shared.primaryColor)
+        .jarvisDesignRoot()
         #if DEBUG && targetEnvironment(simulator)
         if let appearance = JarvisAppearanceAudit.launchArgument {
             root

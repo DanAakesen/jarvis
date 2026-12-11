@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 import JarvisCore
 import PhotosUI
@@ -18,8 +17,6 @@ enum JarvisChatScreenMetrics {
     static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
-    static let chatVideoTileWidth: CGFloat = 156
-    static let chatVideoTileHeight: CGFloat = 208
     static let chatPhotoCompressionQuality: CGFloat = 0.88
 }
 
@@ -32,14 +29,10 @@ enum ActivitySheetKind: String, Identifiable {
 
 private enum ChatSheet: Identifiable {
     case activity(ActivitySheetKind)
-    case camera
-    case runtimeTest
 
     var id: String {
         switch self {
         case .activity(let kind): "activity-\(kind.id)"
-        case .camera: "camera"
-        case .runtimeTest: "runtimeTest"
         }
     }
 }
@@ -55,6 +48,7 @@ private struct JarvisChatComposerEditor<Content: View>: View {
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
@@ -63,14 +57,7 @@ struct JarvisChatScreen: View {
     @StateObject private var dictation = ChatDictation()
     @State private var fileImporterPresented = false
     @State private var photosPickerPresented = false
-    @State private var cameraCapture: VoiceCameraCapture?
-    @State private var placeholderCamera = VoiceCameraCapture()
-    @State private var isVideoEnabled = false
-    @State private var stopCameraAfterPhoto = false
-    @State private var isCapturingPhoto = false
-    @State private var isPreparingCamera = false
-    @State private var cameraPreparationID = UUID()
-    @State private var photoCaptureID = UUID()
+    @State private var showsCameraScreen = false
     @State private var screenShare = ScreenShareSession()
     private var isScreenSharing: Bool { screenShare.state == .live }
     @State private var screenSharePickerToken = 0
@@ -84,10 +71,6 @@ struct JarvisChatScreen: View {
     let onNavigate: (JarvisDestination) -> Void
     @Binding private var handoff: JarvisChatHandoff?
     @EnvironmentObject private var navigation: JarvisNavigationModel
-    private var onBackToToday: (() -> Void)? {
-        navigation.cameFromToday ? { navigation.navigate(to: .today) } : nil
-    }
-    private let runtimeTestClient: JarvisChatClient?
     private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var expandedTools = Set<String>()
@@ -121,7 +104,6 @@ struct JarvisChatScreen: View {
             replyTarget: replyTarget
         )
         _model = StateObject(wrappedValue: chatModel)
-        runtimeTestClient = client.map { JarvisChatClient(client: $0) }
         dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
@@ -156,39 +138,16 @@ struct JarvisChatScreen: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
-        .overlay(alignment: .topTrailing) {
-            videoTile
-        }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if let onBackToToday {
-                ToolbarItem(placement: .topBarLeading) {
-                    JarvisIconButton(
-                        title: JarvisTodayLocalization.string(.backToToday, language: appLanguage),
-                        systemImage: "house",
-                        identifier: "chat.backToToday",
-                        action: onBackToToday
-                    )
-                }
-                .sharedBackgroundVisibility(.hidden)
+        .toolbar(.hidden, for: .navigationBar)
+        .jarvisPageHeader {
+            JarvisChatHeader(
+                title: JarvisDestination.chat.localizedTitle(language: appLanguage),
+                needsYouCount: displayedNeedsYouCount
+            ) {
+                presentedSheet = .activity(.activity)
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisIconButton(
-                    title: displayedNeedsYouCount > 0 ? "Needs you, \(displayedNeedsYouCount)" : "Needs you",
-                    systemImage: "bell",
-                    identifier: "chat.notifications",
-                    badge: displayedNeedsYouCount
-                ) {
-                    presentedSheet = .activity(.activity)
-                }
-            }
-            .sharedBackgroundVisibility(.hidden)
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisSidebarMenuButton(language: appLanguage)
-            }
-            .sharedBackgroundVisibility(.hidden)
         }
         .onChange(of: notificationContextError, initial: true) { _, error in
             if let error { model.actionError = error }
@@ -258,6 +217,9 @@ struct JarvisChatScreen: View {
             guard !selection.isEmpty else { return }
             Task { await importPhotos(selection) }
         }
+        .fullScreenCover(isPresented: $showsCameraScreen) {
+            JarvisCameraScreen { completeCameraPhoto($0) }
+        }
         .sheet(item: $presentedSheet, onDismiss: activitySheetDismissed) { sheet in
             switch sheet {
             case .activity(let kind):
@@ -267,25 +229,6 @@ struct JarvisChatScreen: View {
                 }
                     .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
                     .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
-            case .runtimeTest:
-                JarvisRuntimeTestSheet(client: runtimeTestClient, appLanguage: appLanguage, fixtureMode: model.fixtureMode)
-                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
-            case .camera:
-                // Always built, so the shutter and lens buttons exist even without a capture device.
-                JarvisChatCameraSheet(
-                    camera: cameraCapture ?? placeholderCamera,
-                    language: appLanguage,
-                    copyText: copy,
-                    closeTitle: copy(.close),
-                    takePhotoTitle: copy(.takePhoto),
-                    takingPhotoTitle: copy(.takingPhoto),
-                    isCapturingPhoto: isCapturingPhoto,
-                    onCapture: captureCameraPhoto,
-                    onCancel: cancelCameraPhoto
-                )
-                .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-                .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -295,7 +238,6 @@ struct JarvisChatScreen: View {
                 return
             }
             if phase == .background { model.suspendObservation() }
-            stopVideo()
         }
     }
 
@@ -307,7 +249,9 @@ struct JarvisChatScreen: View {
                 leadIsTitle: false, isExpanded: true, toggleWindow: { expandedChatBlock = nil }
             ) { EmptyView() }
         }
-        .jarvisAmbientBackground(transparentNavigationBar: true, stage: JarvisNeuralStage(activity: orbActivity))
+        .jarvisAmbientBackground(transparentNavigationBar: true)
+        .jarvisComposerCovered(presentedSheet != nil || expandedChatBlock != nil || showsCameraScreen
+            || fileImporterPresented || photosPickerPresented)
         .onAppear {
             model.warmPiIfNeeded()
         }
@@ -345,34 +289,12 @@ struct JarvisChatScreen: View {
             dictation.stop()
             model.suspendObservation()
             model.stopLiveStream()
-            stopVideo()
             if isScreenSharing { stopScreenSharing() }
         }
         .jarvisAnimation(
             reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
             value: model.messages.count
         )
-    }
-
-    /// What the chat's living orb shows: Jarvis working, using a tool or writing; the microphone only while dictating.
-    private var orbActivity: JarvisOrbActivity {
-#if targetEnvironment(simulator)
-        // Simulator captures only: `--screenshot-chat-state=listening|thinking|tool|speaking` shows a state without a turn.
-        if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-chat-state=") }) {
-            switch String(argument.dropFirst("--screenshot-chat-state=".count)) {
-            case "listening": return .listening
-            case "thinking": return .thinking
-            case "tool": return .tool
-            case "speaking": return .speaking
-            default: break
-            }
-        }
-#endif
-        if dictation.isListening { return .listening }
-        if model.isReconnecting { return .reconnecting }
-        guard model.isSending else { return .calm }
-        if model.liveTools.contains(where: { $0.outcome == nil }) { return .tool }
-        return model.streamingText.isEmpty ? .thinking : .speaking
     }
 
     private func activitySheetDismissed() {
@@ -418,7 +340,7 @@ struct JarvisChatScreen: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: theme.spacing.small) {
+                    LazyVStack(spacing: theme.spacing.large) {
                         if let error = model.historyError {
                             HStack {
                                 Text(error)
@@ -442,7 +364,11 @@ struct JarvisChatScreen: View {
                             .frame(maxWidth: .infinity)
                             .jarvisPadding(.bottom, .medium)
                         }
-                        ForEach(model.renderedRows) { row in
+                        ForEach(Array(model.renderedRows.enumerated()), id: \.element.id) { index, row in
+                            if let label = dayDividerLabel(at: index) {
+                                JarvisChatDayDivider(label: label)
+                                    .accessibilityIdentifier("chat.day.\(row.id)")
+                            }
                             messageRow(row)
                                 .id(row.message.id)
                             if !row.unansweredTools.isEmpty && !model.isSending {
@@ -483,7 +409,7 @@ struct JarvisChatScreen: View {
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectHidden()
+                .scrollEdgeEffectHidden(true, for: .bottom)
                 .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
@@ -513,6 +439,14 @@ struct JarvisChatScreen: View {
         }
     }
 
+    private func dayDividerLabel(at index: Int) -> String? {
+        let rows = model.renderedRows
+        guard rows.indices.contains(index), let date = JarvisChatTime.date(rows[index].message.at) else { return nil }
+        let previous = index > 0 ? JarvisChatTime.date(rows[index - 1].message.at) : nil
+        guard JarvisChatTime.startsDay(date, after: previous) else { return nil }
+        return JarvisChatTime.dayLabel(date)
+    }
+
     @ViewBuilder
     private func messageRow(_ row: RenderedChatRow) -> some View {
         let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
@@ -520,15 +454,7 @@ struct JarvisChatScreen: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
         let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
-        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.compact) {
-            if selectedTimestampID == row.id {
-                Text(timeString(row.message.at))
-                    .font(.caption2)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-                    .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
-                    .accessibilityLabel("Message time, \(timeString(row.message.at))")
-                    .accessibilityIdentifier("chat.timestamp.\(row.id)")
-            }
+        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
             if hasText && !textBesideMenu {
                 messageText(row)
             }
@@ -586,6 +512,12 @@ struct JarvisChatScreen: View {
                 }
                 .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
             }
+            if row.message.role == .jarvis || selectedTimestampID == row.id {
+                JarvisChatMeta(text: timeString(row.message.at))
+                    .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+                    .accessibilityLabel("Message time, \(timeString(row.message.at))")
+                    .accessibilityIdentifier("chat.timestamp.\(row.id)")
+            }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
     }
@@ -613,8 +545,8 @@ struct JarvisChatScreen: View {
                     JarvisIcon(expanded ? .chevronDown : .chevronRight)
                         .accessibilityHidden(true)
                 }
-                .font(.caption)
-                .foregroundStyle(JarvisTextTone.secondary.style)
+                .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                .foregroundStyle(design.palette.inkFaint)
             }
             .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
             if expanded {
@@ -633,46 +565,26 @@ struct JarvisChatScreen: View {
         onTap: (() -> Void)? = nil
     ) -> some View {
         let isUser = role == .dan
-        let userBubbleShape = RoundedRectangle(
-            cornerRadius: theme.radius.surface,
-            style: .continuous
-        )
         let content = JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisThemeHStack(alignment: .center, spacing: .small) {
                 messageText(text, role: role, messageID: messageID, onTap: onTap)
-                    .font(.body)
-                    .foregroundStyle(JarvisTextTone.primary.style)
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))
+                    .foregroundStyle(design.palette.ink)
                     .textSelection(.enabled)
                     .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
             }
             if let note {
                 Text(note)
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(design.palette.inkFaint)
             }
         }
         return Group {
             if isUser {
-                content
-                    .jarvisPadding(.medium)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .jarvisGlassSurface(
-                        in: userBubbleShape,
-                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisChatScreenMetrics.chatGlassOpacity),
-                        hasAccentOutline: true
-                    )
-                    .overlay {
-                        userBubbleShape.strokeBorder(
-                            JarvisPalette.shared.primaryColor.opacity(
-                                JarvisChatScreenMetrics.chatUserBubbleBorderOpacity
-                            ),
-                            lineWidth: JarvisChatScreenMetrics.chatUserBubbleBorderWidth
-                        )
-                    }
+                JarvisChatUserBubble { content }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("You: \(text)")
                     .accessibilityIdentifier("chat.message.user")
-                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .trailing)
             } else {
                 content
                     .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
@@ -680,7 +592,6 @@ struct JarvisChatScreen: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-        .padding(.vertical, JarvisChatScreenMetrics.chatBubbleVerticalInset)
     }
 
     private func messageText(_ text: String, role: ConversationRole, messageID: String, onTap: (() -> Void)?) -> some View {
@@ -691,14 +602,16 @@ struct JarvisChatScreen: View {
     private var turnStatus: some View {
         JarvisRowButton(identifier: "chat.turn.status", action: { liveToolsExpanded.toggle() }) {
             JarvisThemeHStack(spacing: .compact) {
+                JarvisLiveIcon(kind: model.isReconnecting ? .connect : (!model.streamingText.isEmpty ? .wave : .think),
+                               size: JarvisChatThreadMetrics.metaSize + 2, isAnimated: !model.fixtureMode)
                 Text(model.isReconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
                 JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
                     .accessibilityHidden(true)
             }
-            .font(.footnote)
-            .foregroundStyle(JarvisTextTone.secondary.style)
+            .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+            .foregroundStyle(design.palette.inkFaint)
         }
         .accessibilityValue(copy(liveToolsExpanded ? .menuExpanded : .menuCollapsed))
     }
@@ -707,8 +620,8 @@ struct JarvisChatScreen: View {
         VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             if let status = screenShareStatus {
                 Label(status.text, systemImage: status.symbol)
-                    .font(.footnote)
-                    .foregroundStyle(status.isError ? JarvisStatusRole.failure.color : Color.secondary)
+                    .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                    .foregroundStyle(status.isError ? design.palette.critical : design.palette.inkMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .jarvisPadding(.horizontal, .large)
                     .accessibilityAddTraits(.updatesFrequently)
@@ -728,8 +641,8 @@ struct JarvisChatScreen: View {
             if let feedback = model.actionError ?? model.turnNotice {
                 JarvisThemeHStack(spacing: .small) {
                     Text(feedback)
-                        .font(.footnote)
-                        .foregroundStyle(model.actionError == nil ? Color.secondary : JarvisStatusRole.failure.color)
+                        .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                        .foregroundStyle(model.actionError == nil ? design.palette.inkMuted : design.palette.critical)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
                     if model.actionError != nil && model.failedTurn != nil {
@@ -751,11 +664,6 @@ struct JarvisChatScreen: View {
                 .jarvisPadding(.horizontal, .large)
                 .accessibilityElement(children: .contain)
             }
-            if let voiceModel {
-                VoiceMiniBar(model: voiceModel, announcesStatus: presentedSheet == nil && !navigation.isSidebarOpen) {
-                    onNavigate(.voice)
-                }
-            }
             if model.shouldShowNowBar {
                 nowBar
             }
@@ -771,6 +679,10 @@ struct JarvisChatScreen: View {
                     rimState: rimState,
                     isRimAnimated: !model.fixtureMode,
                     waveformLevels: dictation.isListening ? dictation.levels : nil,
+                    voice: voiceModel,
+                    announcesVoiceStatus: presentedSheet == nil && !navigation.isSidebarOpen,
+                    onRestoreVoice: { onNavigate(.voice) },
+                    sends: sendRevision,
                     onSubmit: sendMessage,
                     header: { composerAttachments },
                     leading: { plusMenu },
@@ -858,85 +770,41 @@ struct JarvisChatScreen: View {
         }
     }
 
-    /// One slot, one size: Voice while the field is empty, Send once there is text, Stop while Jarvis answers.
-    @ViewBuilder
+    /// One ring, one slot: Voice while the field is empty, Send once there is text, Stop while Jarvis answers. It is
+    /// one button whose slot changes, so the icons swap inside the ring instead of a new button replacing it.
     private var trailingButton: some View {
-        if model.isSending && !model.canSend {
-            JarvisComposerIconButton(
-                title: model.isCancelling ? "Cancelling turn" : "Stop response",
-                systemImage: "stop.fill",
-                identifier: "chat.stop",
-                hint: model.fixtureMode ? "Cancellation is disabled with fixture data." : "",
-                isDisabled: model.fixtureMode || model.isCancelling || !model.canCancel,
-                isBusy: model.isCancelling,
-                iconSize: JarvisSwiftUITheme.baseline.size.icon - 4,
-                action: { Task { await model.cancel() } }
-            )
-        } else if model.canSend {
-            JarvisComposerIconButton(
-                title: copy(.sendMessage),
-                systemImage: "paperplane.fill",
-                identifier: "chat.send",
-                hint: sendHint,
-                action: {
+        let stops = model.isSending && !model.canSend
+        let slot: JarvisComposerTrailingButton.Slot = stops ? .stop : (model.canSend ? .send : .voice)
+        return JarvisComposerTrailingButton(
+            slot: slot,
+            title: stops ? (model.isCancelling ? "Cancelling turn" : "Stop response")
+                : copy(model.canSend ? .sendMessage : .voiceMode),
+            identifier: stops ? "chat.stop" : (model.canSend ? "chat.send" : "chat.mode"),
+            hint: stops ? (model.fixtureMode ? "Cancellation is disabled with fixture data." : "")
+                : (model.canSend ? sendHint : ""),
+            isDisabled: stops && (model.fixtureMode || model.isCancelling || !model.canCancel),
+            isBusy: stops && model.isCancelling,
+            action: {
+                // Read the state at the tap, as the two buttons did before.
+                if model.isSending && !model.canSend {
+                    Task { await model.cancel() }
+                } else {
                     dictation.stop()
-                    sendMessage()
+                    if model.canSend { sendMessage() } else { onNavigate(.voice) }
                 }
-            )
-        } else {
-            JarvisComposerIconButton(
-                title: copy(.voiceMode),
-                systemImage: "waveform",
-                identifier: "chat.mode",
-                action: {
-                    dictation.stop()
-                    onNavigate(.voice)
-                }
-            )
-        }
-    }
-
-    @ViewBuilder
-    private var videoTile: some View {
-        if isVideoEnabled, let cameraCapture {
-            ZStack(alignment: .topTrailing) {
-                VoiceCameraPreview(session: cameraCapture.session)
-                    .accessibilityLabel(copy(.videoOn))
-                JarvisIconButton(
-                    title: copy(.disableVideo),
-                    systemImage: "xmark",
-                    identifier: "video.stop",
-                    action: stopVideo
-                )
-                VStack {
-                    Spacer()
-                    JarvisCameraControls(camera: cameraCapture, language: appLanguage, usesTorch: true)
-                        .jarvisPadding(.bottom, .compact)
-                }
-                .frame(maxWidth: .infinity)
             }
-            .frame(
-                width: JarvisChatScreenMetrics.chatVideoTileWidth,
-                height: JarvisChatScreenMetrics.chatVideoTileHeight
-            )
-            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
-            .jarvisPadding(.trailing, .large)
-            .jarvisPadding(.top, .small)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("chat.videoTile")
-        }
+        )
     }
 
     private var plusMenu: some View {
         let attachmentsFull = model.pendingAttachments.count >= ChatAttachmentLimits.maximumCount
         return JarvisComposerPlusMenu(
             title: copy(.plusMenuLabel),
-            hint: copy(isPreparingCamera ? .cameraStarting : .plusMenuHint),
+            hint: copy(.plusMenuHint),
             identifier: "chat.plus",
-            isDisabled: model.isSending || isPreparingCamera,
+            isDisabled: model.isSending,
             copy: copy,
             isScreenSharing: isScreenSharing,
-            isVideoEnabled: isVideoEnabled,
             screenShareDisabled: model.fixtureMode || screenShare.state == .starting,
             videoDisabled: model.fixtureMode,
             attachDisabled: model.fixtureMode || attachmentsFull,
@@ -947,8 +815,6 @@ struct JarvisChatScreen: View {
 
     private func performPlusAction(_ action: JarvisComposerPlusAction) {
         switch action {
-        case .testRuntime:
-            deferred { presentedSheet = .runtimeTest }
         case .shareScreen:
             deferred {
                 if isScreenSharing { stopScreenSharing() } else { openScreenSharePicker() }
@@ -982,7 +848,7 @@ struct JarvisChatScreen: View {
         }
     }
 
-    /// UI tests run in the simulator without a camera; they present the real sheet over an idle session.
+    /// UI tests run in the simulator without a camera; they open the real camera screen from fixture mode.
     private var usesCameraStub: Bool {
 #if targetEnvironment(simulator)
         model.fixtureMode && ProcessInfo.processInfo.arguments.contains("--ui-test-camera-sheet")
@@ -993,144 +859,30 @@ struct JarvisChatScreen: View {
 
     private func openCameraForPhoto() {
         guard !model.fixtureMode || usesCameraStub else { return }
-        if usesCameraStub {
-            stopCameraAfterPhoto = true
-            cameraCapture = VoiceCameraCapture()
-            presentedSheet = .camera
-            return
-        }
         if isScreenSharing { stopScreenSharing() }
-        stopCameraAfterPhoto = cameraCapture == nil
-        if cameraCapture != nil {
-            presentedSheet = .camera
-            return
-        }
-        let requestID = UUID()
-        cameraPreparationID = requestID
-        isPreparingCamera = true
-        Task {
-            let capture = await makeCameraCapture()
-            guard cameraPreparationID == requestID else {
-                capture?.stop()
-                return
-            }
-            isPreparingCamera = false
-            guard let capture else { return }
-            cameraCapture = capture
-            presentedSheet = .camera
-        }
+        showsCameraScreen = true
     }
 
     private func toggleVideo() {
         guard !model.fixtureMode else { return }
-        if isVideoEnabled {
-            stopVideo()
-            return
-        }
         if isScreenSharing { stopScreenSharing() }
-        let requestID = UUID()
-        cameraPreparationID = requestID
-        isPreparingCamera = true
-        Task {
-            let capture = await makeCameraCapture()
-            guard cameraPreparationID == requestID else {
-                capture?.stop()
-                return
-            }
-            isPreparingCamera = false
-            guard let capture else { return }
-            cameraCapture = capture
-            isVideoEnabled = true
-        }
-    }
-
-    private func makeCameraCapture() async -> VoiceCameraCapture? {
-        guard await VoiceCameraCapture.requestAccess() else {
-            model.actionError = copy(.cameraPermissionDenied)
-            return nil
-        }
-        let capture = VoiceCameraCapture()
-        do {
-            try capture.start()
-            model.actionError = nil
-            return capture
-        } catch {
-            capture.stop()
-            model.actionError = copy(.cameraUnavailable)
-            return nil
-        }
-    }
-
-    private func captureCameraPhoto() {
-        guard !isCapturingPhoto else { return }
-        guard let capture = cameraCapture else {
-            model.actionError = copy(.cameraFrameUnavailable)
-            return
-        }
-        guard model.pendingAttachments.count < ChatAttachmentLimits.maximumCount else {
-            model.actionError = copy(.attachmentLimitReached)
-            cancelCameraPhoto()
-            return
-        }
-        let captureID = UUID()
-        photoCaptureID = captureID
-        isCapturingPhoto = true
-        Task {
-            do {
-                let data = try await capture.captureStillPhoto()
-                guard photoCaptureID == captureID, cameraCapture === capture else { return }
-                completeCameraPhoto(data)
-            } catch {
-                guard photoCaptureID == captureID, cameraCapture === capture else { return }
-                isCapturingPhoto = false
-                model.actionError = copy(.cameraFrameUnavailable)
-                cancelCameraPhoto()
-            }
-        }
+        // Live video lives in Voice now; open it with the camera already on.
+        voiceModel?.startsWithCamera = true
+        onNavigate(.voice)
+        // Navigation can be refused; the flag must not wait for a later, unrelated Voice open.
+        if navigation.currentDestination != .voice { voiceModel?.startsWithCamera = false }
     }
 
     private func completeCameraPhoto(_ data: Data) {
-        photoCaptureID = UUID()
-        isCapturingPhoto = false
         model.addAttachment(
             name: "Photo \(model.pendingAttachments.count + 1).jpg",
             contentType: "image/jpeg",
             data: data
         )
-        presentedSheet = nil
-        if stopCameraAfterPhoto {
-            cameraCapture?.stop()
-            cameraCapture = nil
-        }
-        stopCameraAfterPhoto = false
-    }
-
-    private func cancelCameraPhoto() {
-        photoCaptureID = UUID()
-        isCapturingPhoto = false
-        presentedSheet = nil
-        if stopCameraAfterPhoto {
-            cameraCapture?.stop()
-            cameraCapture = nil
-        }
-        stopCameraAfterPhoto = false
-    }
-
-    private func stopVideo() {
-        guard !usesCameraStub else { return }
-        cameraPreparationID = UUID()
-        isPreparingCamera = false
-        isVideoEnabled = false
-        if case .camera? = presentedSheet { presentedSheet = nil }
-        stopCameraAfterPhoto = false
-        isCapturingPhoto = false
-        cameraCapture?.stop()
-        cameraCapture = nil
     }
 
     private func openScreenSharePicker() {
         guard !model.fixtureMode else { return }
-        stopVideo()
         if screenShare.requestStart(extensionInstalled: VoiceBroadcastExtension.isInstalled) {
             screenSharePickerToken += 1
         }
@@ -1145,9 +897,8 @@ struct JarvisChatScreen: View {
         guard model.canSend else { return }
         dictation.stop()
         if !model.isSending, let source = liveSource {
-            let frame = source == .screen ? screenShareBridge.latestFrame() : cameraCapture?.latestFrame()
-            guard let frame else {
-                model.actionError = copy(source == .screen ? .screenFrameUnavailable : .cameraFrameUnavailable)
+            guard let frame = screenShareBridge.latestFrame() else {
+                model.actionError = copy(.screenFrameUnavailable)
                 return
             }
             sendRevision += 1
@@ -1158,21 +909,15 @@ struct JarvisChatScreen: View {
         model.send()
     }
 
-    /// The live input Jarvis is receiving, if any: a screen share or the camera video.
+    /// The live input Jarvis is receiving, if any: a screen share. Live video runs in Voice.
     private var liveSource: VoiceScreenSource? {
-        if isScreenSharing { return .screen }
-        if isVideoEnabled { return .camera }
-        return nil
+        isScreenSharing ? .screen : nil
     }
 
     private func updateLiveStream() {
-        switch liveSource {
-        case .screen?:
+        if liveSource == .screen {
             model.startLiveStream(source: .screen) { VoiceScreenShareBridge().latestFrame() }
-        case .camera?:
-            guard let camera = cameraCapture else { return }
-            model.startLiveStream(source: .camera) { camera.latestFrame() }
-        case nil:
+        } else {
             model.stopLiveStream()
         }
     }
@@ -1205,6 +950,11 @@ struct JarvisChatScreen: View {
         ) {
             presentedSheet = .activity(.activity)
             Task { await model.refreshActivity() }
+        }
+        .background {
+            RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.control, style: .continuous)
+                .fill(design.palette.surface)
+                .frame(height: JarvisControlMetrics.controlHeight)
         }
         .jarvisPadding(.horizontal, .large)
     }
@@ -1295,268 +1045,3 @@ struct JarvisChatScreen: View {
     .environmentObject(JarvisNavigationModel())
 }
 
-/// Camera state shared by the video-tile controls and the camera sheet, so flipping or changing lens updates both.
-@MainActor
-@Observable
-private final class JarvisCameraControlsModel {
-    let camera: VoiceCameraCapture
-    var flash: AVCaptureDevice.FlashMode
-    var torchOn = false
-    var position: AVCaptureDevice.Position
-    var lens: VoiceCameraLens
-    var lenses: [VoiceCameraLens]
-
-    init(camera: VoiceCameraCapture) {
-        self.camera = camera
-        flash = camera.flashMode
-        position = camera.position
-        lens = camera.lens
-        lenses = VoiceCameraCapture.availableLenses(position: camera.position)
-    }
-
-    var flipTarget: AVCaptureDevice.Position { position == .front ? .back : .front }
-
-    func toggleFlash() {
-        flash = flash == .auto ? .on : (flash == .on ? .off : .auto)
-        camera.flashMode = flash
-    }
-
-    func toggleTorch() {
-        torchOn.toggle()
-        camera.setTorch(torchOn)
-    }
-
-    func flip() {
-        let target = flipTarget
-        let available = VoiceCameraCapture.availableLenses(position: target)
-        let preferred = available.contains(lens) ? lens : (available.contains(.wide) ? .wide : available.first)
-        guard let preferred else { return }
-        select(position: target, lens: preferred)
-    }
-
-    func select(lens newLens: VoiceCameraLens) {
-        select(position: position, lens: newLens)
-    }
-
-    private func select(position newPosition: AVCaptureDevice.Position, lens newLens: VoiceCameraLens) {
-        do {
-            try camera.select(position: newPosition, lens: newLens)
-            position = camera.position
-            lens = camera.lens
-            lenses = VoiceCameraCapture.availableLenses(position: position)
-            torchOn = false
-        } catch {
-            position = camera.position
-            lens = camera.lens
-        }
-    }
-
-    func magnificationTitle(_ option: VoiceCameraLens) -> String {
-        let factor = VoiceCameraCapture.magnification(of: option, position: position)
-        let number = factor.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(factor)) : String(factor)
-        return number + "×"
-    }
-}
-
-private struct JarvisCameraControls: View {
-    let language: JarvisAppLanguage
-    var usesTorch = false
-    @State private var model: JarvisCameraControlsModel
-
-    init(camera: VoiceCameraCapture, language: JarvisAppLanguage, usesTorch: Bool = false) {
-        self.language = language
-        self.usesTorch = usesTorch
-        _model = State(initialValue: JarvisCameraControlsModel(camera: camera))
-    }
-
-    private func copy(_ key: JarvisChatLocalizationKey) -> String {
-        JarvisChatLocalization.string(key, language: language)
-    }
-
-    private var lightSymbol: String {
-        if usesTorch { return model.torchOn ? "bolt.fill" : "bolt.slash" }
-        switch model.flash {
-        case .on: return "bolt.fill"
-        case .off: return "bolt.slash"
-        default: return "bolt.badge.automatic"
-        }
-    }
-
-    private var lightLabel: String {
-        if usesTorch { return copy(model.torchOn ? .torchOff : .torchOn) }
-        switch model.flash {
-        case .on: return copy(.flashOn)
-        case .off: return copy(.flashOff)
-        default: return copy(.flashAuto)
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if usesTorch ? model.camera.hasTorch : model.camera.hasFlash {
-                JarvisIconButton(
-                    title: lightLabel,
-                    systemImage: lightSymbol,
-                    identifier: "camera.flash",
-                    action: usesTorch ? model.toggleTorch : model.toggleFlash
-                )
-            }
-            if VoiceCameraCapture.hasCamera(position: model.flipTarget) {
-                JarvisIconButton(
-                    title: copy(.flipCamera),
-                    systemImage: "camera.rotate",
-                    identifier: "camera.flip",
-                    action: model.flip
-                )
-            }
-            if model.lenses.count > 1 {
-                JarvisMenuButton(
-                    title: copy(.cameraLens),
-                    systemImage: "camera.metering.matrix",
-                    identifier: "camera.lens",
-                    text: model.magnificationTitle(model.lens),
-                    value: copy(model.lens.localizationKey)
-                ) {
-                    Picker(copy(.cameraLens), selection: Binding(get: { model.lens }, set: { model.select(lens: $0) })) {
-                        ForEach(model.lenses) { option in
-                            Text(copy(option.localizationKey)).tag(option)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Picture-only camera. Like the stock Camera app, the lens buttons sit just above the shutter row, with flash
-/// and switch camera on either side of the shutter, so every control is within thumb reach.
-private struct JarvisChatCameraSheet: View {
-    let camera: VoiceCameraCapture
-    let language: JarvisAppLanguage
-    let copyText: (JarvisChatLocalizationKey) -> String
-    let closeTitle: String
-    let takePhotoTitle: String
-    let takingPhotoTitle: String
-    let isCapturingPhoto: Bool
-    let onCapture: () -> Void
-    let onCancel: () -> Void
-    @State private var model: JarvisCameraControlsModel
-
-    init(
-        camera: VoiceCameraCapture,
-        language: JarvisAppLanguage,
-        copyText: @escaping (JarvisChatLocalizationKey) -> String,
-        closeTitle: String,
-        takePhotoTitle: String,
-        takingPhotoTitle: String,
-        isCapturingPhoto: Bool,
-        onCapture: @escaping () -> Void,
-        onCancel: @escaping () -> Void
-    ) {
-        self.camera = camera
-        self.language = language
-        self.copyText = copyText
-        self.closeTitle = closeTitle
-        self.takePhotoTitle = takePhotoTitle
-        self.takingPhotoTitle = takingPhotoTitle
-        self.isCapturingPhoto = isCapturingPhoto
-        self.onCapture = onCapture
-        self.onCancel = onCancel
-        _model = State(initialValue: JarvisCameraControlsModel(camera: camera))
-    }
-
-    private var flashSymbol: String {
-        switch model.flash {
-        case .on: "bolt.fill"
-        case .off: "bolt.slash"
-        default: "bolt.badge.automatic"
-        }
-    }
-
-    private var flashLabel: String {
-        switch model.flash {
-        case .on: copyText(.flashOn)
-        case .off: copyText(.flashOff)
-        default: copyText(.flashAuto)
-        }
-    }
-
-    private var hasDevice: Bool { !camera.session.inputs.isEmpty }
-
-    var body: some View {
-        VStack {
-            HStack {
-                Spacer()
-                JarvisIconButton(
-                    title: closeTitle,
-                    systemImage: "xmark",
-                    identifier: "camera.close",
-                    action: onCancel
-                )
-            }
-            Spacer()
-            lensButtons
-            HStack {
-                sideControl(visible: camera.hasFlash) {
-                    JarvisIconButton(
-                        title: flashLabel,
-                        systemImage: flashSymbol,
-                        identifier: "camera.flash",
-                        action: model.toggleFlash
-                    )
-                }
-                JarvisShutterButton(
-                    title: isCapturingPhoto ? takingPhotoTitle : takePhotoTitle,
-                    isBusy: isCapturingPhoto,
-                    isDisabled: !hasDevice,
-                    action: onCapture
-                )
-                .frame(maxWidth: .infinity)
-                sideControl(visible: VoiceCameraCapture.hasCamera(position: model.flipTarget)) {
-                    JarvisIconButton(
-                        title: copyText(.flipCamera),
-                        systemImage: "camera.rotate",
-                        identifier: "camera.flip",
-                        action: model.flip
-                    )
-                }
-            }
-            .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
-        }
-        .jarvisPadding(.medium)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            ZStack {
-                JarvisScreenBackground()
-                VoiceCameraPreview(session: camera.session)
-            }
-            .ignoresSafeArea()
-            .accessibilityHidden(true)
-        }
-    }
-
-    private var lensButtons: some View {
-        HStack(spacing: 10) {
-            ForEach(model.lenses.isEmpty ? [VoiceCameraLens.wide] : model.lenses) { option in
-                JarvisIconButton(
-                    title: copyText(option.localizationKey),
-                    systemImage: nil,
-                    identifier: "camera.lens.\(option.rawValue)",
-                    text: model.magnificationTitle(option),
-                    isDisabled: !hasDevice,
-                    isSelected: option == model.lens
-                ) { model.select(lens: option) }
-                .accessibilityValue(model.magnificationTitle(option))
-            }
-        }
-        .jarvisPadding(.bottom, .large)
-    }
-
-    @ViewBuilder
-    private func sideControl<Content: View>(visible: Bool, @ViewBuilder _ content: () -> Content) -> some View {
-        Group {
-            if visible { content() } else { Color.clear }
-        }
-        .frame(maxWidth: .infinity)
-    }
-}

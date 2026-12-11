@@ -1,27 +1,26 @@
 import JarvisCore
 import SwiftUI
 
-/// The Proactive page: when Jarvis last checked and will next check, the suggestions it found, which sources it
-/// reads and the monthly budget. Status and open items refresh every 10 seconds while the page is on screen
-/// and the app is active, and stop otherwise.
-/// HIG: Disclosure controls, Segmented controls, Sheets, Loading, Notifications. API: Task, ScenePhase, ProgressView.
+/// Proactive page in the approved iPhone design: Log and Checks tabs in the bottom floating bar,
+/// passive freshness in the header, day-grouped findings with in-place open cards and thumbs
+/// feedback, and a Checks tab with Latest, Checks and Sources.
 struct JarvisProactiveArea: View {
-    private static let disclosureIndicatorHeight: CGFloat = 24
-
     let client: JarvisProactiveClient?
     let notesClient: JarvisNotesClient?
     let settingsClient: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
-    /// Turns a suggestion into a task through the Notes client; the backend has no proactive route for it.
+    /// Turns a finding into a task through the Notes client; the backend has no proactive route for it.
     let addTask: (JarvisProactiveItem) async throws -> Void
+    var onOpenChat: () -> Void = {}
+    var onOpenSettings: () -> Void = {}
     var liveUpdates = true
     /// A fixed clock for fixtures; `nil` follows the real time.
     var fixedNow: Date?
 
     private enum Tab: String, CaseIterable, Identifiable {
-        case open
-        case earlier
+        case log
+        case checks
 
         var id: String { rawValue }
     }
@@ -31,133 +30,861 @@ struct JarvisProactiveArea: View {
         let token: Int
     }
 
-    private enum CheckMessage {
+    private enum CheckFeedback {
         case started
         case failed
     }
 
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
+
+    @State private var tab: Tab = .log
+    @State private var filter: JarvisProactiveFilter = .all
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
-    @State private var itemsLoaded = false
-    @State private var visibleOpenCount = 3
-    @State private var statusRefreshFailed = false
+    @State private var statusRefreshFailure: JarvisInsightsFailure?
     @State private var openItems: [JarvisProactiveItem] = []
+    @State private var openItemsLoaded = false
+    @State private var allItems: [JarvisProactiveItem] = []
+    @State private var allItemsLoaded = false
     @State private var itemsFailure: JarvisInsightsFailure?
-    @State private var earlierItems: JarvisInsightsLoad<[JarvisProactiveItem]> = .loading
     @State private var runs: [JarvisProactiveRun] = []
     @State private var runsLoaded = false
     @State private var runsFailure: JarvisInsightsFailure?
-    @State private var earlierFailure: JarvisInsightsFailure?
-    @State private var tab = Tab.open
-    @AppStorage(JarvisApprovalNotificationCoordinator.pendingProactiveItemKey) private var pendingNotificationID = ""
-    @State private var notificationItem: JarvisProactiveItem?
-    @State private var notificationFailure: JarvisInsightsFailure?
-    @State private var notificationRetryID = ""
+    @State private var showAllRuns = false
+
     @State private var expandedID: String?
     @State private var busyIDs: Set<String> = []
     @State private var addedTaskIDs: Set<String> = []
-    @State private var actionFailed = false
+    @State private var openingChatID: String?
+    @State private var actionFailure: String?
     @State private var checkingNow = false
-    @State private var checkMessage: CheckMessage?
+    @State private var checkFeedback: CheckFeedback?
+    @State private var togglingPause = false
     @State private var reloadToken = 0
     @State private var showsXWatches = false
-    @State private var inboxItems: JarvisInsightsLoad<[JarvisInboxItem]> = .loading
-    @State private var inboxScope: JarvisInboxScope?
 
     private var now: Date { fixedNow ?? Date() }
+
+    private var itemsLoaded: Bool {
+        openItemsLoaded || allItemsLoaded
+    }
+
     private var loadedStatus: JarvisProactiveStatus? {
         if case .loaded(let value) = status { return value }
         return nil
     }
-    private var isStatusLoading: Bool {
-        if case .loading = status { return true }
+
+    private var isInitialLoading: Bool {
+        if case .loading = status, !itemsLoaded { return true }
         return false
     }
-    private var statusAvailabilityText: String {
-        switch status {
-        case .loading: text(.loading)
-        case .failed(let failure): text(failure.localizationKey)
-        case .loaded: ""
-        }
+
+    private var isStale: Bool {
+        statusRefreshFailure != nil || (itemsFailure != nil && itemsLoaded)
     }
 
-    private func text(_ key: JarvisInsightsLocalizationKey) -> String {
-        jarvisInsightsText(key, language)
+    private var canCheckNow: Bool {
+        guard let loadedStatus else { return false }
+        return JarvisProactiveLogic.canCheckNow(loadedStatus)
+    }
+
+    private var mergedItems: [JarvisProactiveItem] {
+        JarvisProactiveLogic.merge(open: openItems, all: allItems)
+    }
+
+    private var filteredItems: [JarvisProactiveItem] {
+        JarvisProactiveLogic.filter(mergedItems, by: filter, now: now)
+    }
+
+    private var dayGroups: [JarvisProactiveDayGroup] {
+        JarvisProactiveLogic.dayGroups(filteredItems, now: now, language: language)
     }
 
     var body: some View {
-        JarvisScrollPageScaffold(
-            title: JarvisDestination.proactive.localizedTitle(language: language),
-            language: language,
-            scrollIdentifier: "proactive.scroll",
-            actions: {}
-        ) {
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                if let notificationItem {
-                    itemRow(notificationItem, actionable: notificationItem.state == .new || notificationItem.state == .seen)
+        JarvisPageChromeScaffold(
+            header: {
+                JarvisPageHeader(
+                    title: JarvisDestination.proactive.localizedTitle(language: language),
+                    language: language
+                ) {
+                    headerFreshness
                 }
-                if let notificationFailure {
-                    JarvisInsightsStateView(kind: .failure(notificationFailure), language: language, identifier: "proactive.notification.error") {
-                        pendingNotificationID = notificationRetryID
+            },
+            content: {
+                ScrollView {
+                    JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                        if client == nil {
+                            JarvisPanel {
+                                JarvisFailureNotice(
+                                    title: text(.notConfigured),
+                                    message: text(.proactiveSignInConnect),
+                                    actionTitle: text(.retry),
+                                    action: onRetryConfiguration
+                                )
+                            }
+                            .accessibilityIdentifier("proactive.unconfigured")
+                        } else if isInitialLoading {
+                            loadingSkeleton
+                        } else if case .failed(let failure) = status, !itemsLoaded {
+                            JarvisPanel {
+                                JarvisFailureNotice(
+                                    title: failureTitle(failure),
+                                    message: failureMessage(failure),
+                                    actionTitle: canRetry(failure) ? text(.retry) : nil,
+                                    action: canRetry(failure) ? { reloadToken += 1 } : nil
+                                )
+                            }
+                            .accessibilityIdentifier("proactive.error")
+                        } else {
+                            topBanners
+                            if tab == .log {
+                                logBody
+                            } else {
+                                checksBody
+                            }
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .jarvisPadding(.horizontal, .large)
+                    .jarvisPadding(.top, .xSmall)
+                    .jarvisPadding(.bottom, .large)
                 }
-                content
+                .accessibilityIdentifier("proactive.scroll")
+                .refreshable {
+                    await refreshAll()
+                }
+            },
+            footer: {
+                floatingBar
             }
-                .padding(.horizontal)
-                .jarvisPadding(.bottom, .large)
-        }
+        )
         .navigationDestination(isPresented: $showsXWatches) {
             JarvisXWatchView(client: settingsClient, language: language)
         }
-        #if DEBUG && targetEnvironment(simulator)
-        .task {
+        .onAppear {
+            #if DEBUG && targetEnvironment(simulator)
             let arguments = ProcessInfo.processInfo.arguments
             if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-watches") {
                 showsXWatches = true
             }
+            #endif
         }
-        #endif
-        .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) { await poll() }
-        .task(id: tab) { await loadEarlierIfNeeded() }
-        .task(id: "\(reloadToken):\(inboxScope?.rawValue ?? "all")") { await loadInbox() }
-        .task(id: pendingNotificationID) { await openNotification() }
+        .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) {
+            await poll()
+        }
+        .task(id: tab) {
+            if tab == .checks, let client, !runsLoaded {
+                await loadRuns(client, force: false)
+            }
+        }
     }
 
-    // MARK: Loading
+    // MARK: Header & floating bar
+
+    @ViewBuilder
+    private var headerFreshness: some View {
+        if client == nil || isInitialLoading {
+            EmptyView()
+        } else if let failure = statusRefreshFailure ?? statusFailureOnly {
+            JarvisFreshness(
+                state: failure == .offline || failure == .timedOut ? .stale : .failed,
+                text: failure == .offline || failure == .timedOut
+                    ? text(.statusOfflineShort)
+                    : text(.statusErrorShort)
+            )
+        } else if let loadedStatus {
+            switch JarvisProactiveLogic.statusLine(loadedStatus) {
+            case .checking:
+                JarvisFreshness(state: .partial, text: text(.proactiveChecking))
+            case .off:
+                JarvisFreshness(
+                    state: .stale,
+                    text: loadedStatus.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff)
+                )
+            case .unavailable:
+                JarvisFreshness(state: .stale, text: text(.proactiveStateOff))
+            case .quietHours(let next):
+                let detail = next.map { formatted(.proactiveQuietUntil, shortTime($0)) } ?? text(.proactiveQuietHours)
+                JarvisFreshness(state: .stale, text: detail)
+            case .nextCheck(let next):
+                JarvisFreshness(state: .live, text: formatted(.proactiveNextCheckShort, shortTime(next)))
+            case .none:
+                JarvisFreshness(state: .live, text: text(.proactiveStateActive))
+            }
+        }
+    }
+
+    private var statusFailureOnly: JarvisInsightsFailure? {
+        if case .failed(let failure) = status { return failure }
+        return nil
+    }
+
+    private var floatingBar: some View {
+        JarvisFloatingBar(isHug: true) {
+            JarvisFloatingBarTabs(
+                title: JarvisDestination.proactive.localizedTitle(language: language),
+                items: [
+                    JarvisTabItem(tag: Tab.log, title: text(.proactiveTabLog)),
+                    JarvisTabItem(tag: Tab.checks, title: text(.proactiveTabChecks)),
+                ],
+                selection: $tab,
+                isHug: true
+            )
+            JarvisFloatingBarSeparator()
+            if tab == .log {
+                JarvisFloatingBarMenu(
+                    title: filter.title(language: language),
+                    systemImage: "line.3.horizontal.decrease",
+                    showsTitle: filter != .all,
+                    isActive: filter != .all,
+                    identifier: "proactive.filter"
+                ) {
+                    Picker(text(.statusFilterLabel), selection: $filter) {
+                        ForEach(JarvisProactiveFilter.allCases) { option in
+                            Text(option.title(language: language)).tag(option)
+                        }
+                    }
+                }
+            }
+            JarvisFloatingBarButton(
+                title: text(.proactiveCheckNow),
+                systemImage: "arrow.clockwise",
+                isDisabled: !canCheckNow || checkingNow,
+                identifier: "proactive.checkNow"
+            ) {
+                Task { await checkNow() }
+            }
+        }
+        .jarvisPadding(.bottom, .small)
+    }
+
+    // MARK: Banners & loading
+
+    @ViewBuilder
+    private var topBanners: some View {
+        if let failure = statusRefreshFailure ?? itemsFailure {
+            JarvisStatusBanner(
+                systemImage: failure == .offline || failure == .timedOut ? "wifi.slash" : "exclamationmark.triangle",
+                title: failureTitle(failure),
+                message: failureMessage(failure),
+                isBad: failure != .offline && failure != .timedOut,
+                actionTitle: canRetry(failure) ? text(.retry) : nil,
+                action: canRetry(failure) ? { reloadToken += 1 } : nil
+            )
+            .accessibilityIdentifier("proactive.refreshFailed")
+        }
+        if let actionFailure {
+            JarvisStatusBanner(
+                systemImage: "exclamationmark.circle",
+                title: actionFailure,
+                isBad: true
+            )
+        }
+        if let checkFeedback {
+            switch checkFeedback {
+            case .started:
+                JarvisStatusBanner(
+                    systemImage: "checkmark.circle",
+                    title: text(.proactiveCheckStarted)
+                )
+            case .failed:
+                JarvisStatusBanner(
+                    systemImage: "exclamationmark.triangle",
+                    title: text(.proactiveCheckFailed),
+                    isBad: true,
+                    actionTitle: text(.retry),
+                    action: { Task { await checkNow() } }
+                )
+            }
+        }
+    }
+
+    private var loadingSkeleton: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            JarvisPanel {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisSkeletonLine(width: theme.spacing.large * 9)
+                    JarvisSkeletonLine(width: theme.spacing.large * 12)
+                    JarvisSkeletonLine()
+                }
+            }
+            JarvisPanel {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisSkeletonLine(width: theme.spacing.large * 10)
+                    JarvisSkeletonLine()
+                    JarvisSkeletonLine(width: theme.spacing.large * 7)
+                }
+            }
+            JarvisPanel {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisSkeletonLine(width: theme.spacing.large * 8)
+                    JarvisSkeletonLine()
+                }
+            }
+        }
+        .accessibilityIdentifier("proactive.loading")
+    }
+
+    // MARK: Log tab
+
+    private var logBody: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            if let loadedStatus {
+                summaryPanel(loadedStatus)
+                    .jarvisStale(isStale)
+            }
+            findingsSection
+                .jarvisStale(isStale)
+        }
+    }
+
+    private func summaryPanel(_ status: JarvisProactiveStatus) -> some View {
+        let palette = design.palette
+        let todayCount = JarvisProactiveLogic.todayCount(mergedItems, now: now)
+        let summaryState = summaryInfo(status)
+        let spent = status.background?.budget.spentDkk ?? status.budget.estimatedSpendDkk
+        let limit = status.background?.budget.limitDkk ?? status.budget.monthlyLimitDkk
+        let turns = status.background?.today
+
+        return JarvisPanel(isFlush: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                    HStack(alignment: .top, spacing: theme.spacing.medium) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                            HStack(spacing: theme.spacing.xSmall) {
+                                JarvisStatusDot(tone: summaryState.tone)
+                                Text(summaryState.label)
+                                    .jarvisType(.subheading)
+                                    .foregroundStyle(palette.ink)
+                                if let lastCheck = lastCheckText(status) {
+                                    Text("·")
+                                        .jarvisType(.caption)
+                                        .foregroundStyle(palette.inkFaint)
+                                    Text(lastCheck)
+                                        .jarvisType(.caption)
+                                        .foregroundStyle(palette.inkMuted)
+                                }
+                            }
+                            Text(todaySummaryText(todayCount))
+                                .jarvisType(.bodySmall)
+                                .foregroundStyle(palette.inkMuted)
+                        }
+                        Spacer(minLength: theme.spacing.small)
+                        if status.background?.available == true {
+                            let isActive = status.background?.allowsProactiveWakes == true
+                            JarvisLabelledButton(
+                                title: isActive ? text(.proactivePause) : text(.proactiveResume),
+                                systemImage: isActive ? "pause" : "play",
+                                identifier: "proactive.pauseResume",
+                                isBusy: togglingPause,
+                                isDisabled: togglingPause
+                            ) {
+                                Task { await togglePause(currentlyActive: isActive, status: status) }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: theme.spacing.large) {
+                        let budgetValue = limit > 0
+                            ? formatted(
+                                .proactiveBudgetSpend,
+                                formatNumber(spent),
+                                "\(formatNumber(limit)) \(text(.currencyUnit))"
+                            )
+                            : "\(formatNumber(spent)) \(text(.currencyUnit))"
+                        metricPair(
+                            label: text(.usagePeriodThisMonth),
+                            value: budgetValue,
+                            isWarn: status.budget.state != .ok
+                        )
+                        if let turns {
+                            let turnsValue = turns.allowedTurns > 0
+                                ? formatted(.usageProactiveTurnsCount, turns.usedTurns, turns.allowedTurns)
+                                : "\(turns.usedTurns)"
+                            metricPair(
+                                label: text(.proactiveTurnsToday),
+                                value: turnsValue,
+                                isWarn: turns.allowedTurns > 0 && turns.usedTurns >= turns.allowedTurns
+                            )
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .jarvisPadding(.large)
+
+                JarvisOpsRow(
+                    title: text(.proactiveSettings),
+                    note: text(.proactiveConfigureNote),
+                    showsChevron: true,
+                    showsTopDivider: true,
+                    identifier: "proactive.settings",
+                    action: onOpenSettings
+                )
+            }
+        }
+        .accessibilityIdentifier("proactive.status")
+    }
+
+    private func metricPair(label: String, value: String, isWarn: Bool) -> some View {
+        let palette = design.palette
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            Text(label)
+                .jarvisType(.caption)
+                .foregroundStyle(palette.inkMuted)
+            Text(value)
+                .jarvisType(.numSM)
+                .foregroundStyle(isWarn ? palette.caution : palette.ink)
+        }
+    }
+
+    @ViewBuilder
+    private var findingsSection: some View {
+        if !itemsLoaded && itemsFailure == nil {
+            JarvisPanel {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisSkeletonLine(width: theme.spacing.large * 10)
+                    JarvisSkeletonLine()
+                }
+            }
+        } else if dayGroups.isEmpty {
+            JarvisPanel {
+                JarvisEmptyState(
+                    title: emptyTitle,
+                    message: emptyMessage,
+                    actionTitle: filter != .all ? text(.showAll) : (canCheckNow ? text(.proactiveCheckNow) : nil),
+                    action: emptyAction
+                )
+            }
+            .accessibilityIdentifier("proactive.empty")
+        } else {
+            ForEach(dayGroups) { group in
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                    JarvisGroupHeading(title: group.title, count: group.items.count)
+                    ForEach(group.items) { item in
+                        if expandedID == item.id {
+                            openFindingCard(item)
+                        } else {
+                            compactFindingCard(item)
+                        }
+                    }
+                }
+            }
+            .accessibilityIdentifier("proactive.log")
+        }
+    }
+
+    private func compactFindingCard(_ item: JarvisProactiveItem) -> some View {
+        let palette = design.palette
+        let tags = sourceTags(for: item)
+        let added = item.todoAdded || addedTaskIDs.contains(item.id)
+        let busy = busyIDs.contains(item.id)
+
+        return JarvisPanel {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                Button {
+                    openItem(item)
+                } label: {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                        HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                            if let time = itemTimeText(item) {
+                                Text(time)
+                                    .jarvisType(.code)
+                                    .foregroundStyle(palette.inkFaint)
+                            }
+                            Text(item.title)
+                                .jarvisType(.subheading)
+                                .foregroundStyle(palette.ink)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            if let dot = itemDot(item) {
+                                JarvisStatusDot(tone: dot)
+                            }
+                        }
+                        if !item.body.isEmpty {
+                            Text(item.body)
+                                .jarvisType(.bodySmall)
+                                .foregroundStyle(palette.inkMuted)
+                                .lineLimit(3)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("proactive.item.\(item.id)")
+
+                HStack(alignment: .center, spacing: theme.spacing.xSmall) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: theme.spacing.xSmall) {
+                            ForEach(tags, id: \.self) { tag in
+                                JarvisInlineTag(title: tag)
+                            }
+                            if added {
+                                JarvisInlineTag(title: text(.proactiveInTasks), isAccent: true)
+                            }
+                            if let stateTag = stateTagText(item) {
+                                JarvisInlineTag(title: stateTag)
+                            }
+                        }
+                    }
+                    Spacer(minLength: theme.spacing.xSmall)
+                    JarvisFeedbackPair(
+                        selection: feedbackSelection(for: item),
+                        isDisabled: busy,
+                        usefulLabel: text(.proactiveUsefulShort),
+                        wrongLabel: text(.proactiveNotUsefulShort),
+                        identifierPrefix: "proactive.feedback.\(item.id)",
+                        onUseful: { Task { await sendFeedback(.useful, on: item) } },
+                        onWrong: { Task { await sendFeedback(.wrong, on: item) } }
+                    )
+                }
+
+                if item.feedback == "wrong" || item.fewerLikeThis == true {
+                    HStack(spacing: theme.spacing.small) {
+                        Text(item.fewerLikeThis == true ? text(.proactiveFewerNoted) : text(.proactiveMissNoted))
+                            .jarvisType(.caption)
+                            .foregroundStyle(palette.inkMuted)
+                        Spacer(minLength: 0)
+                        Button {
+                            let next = !(item.fewerLikeThis == true)
+                            Task { await perform(.fewer(next), on: item) }
+                        } label: {
+                            Text(item.fewerLikeThis == true ? text(.undo) : text(.proactiveFewerShort))
+                                .jarvisType(.caption)
+                                .foregroundStyle(palette.accentInk)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .accessibilityIdentifier("proactive.fewer.\(item.id)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func openFindingCard(_ item: JarvisProactiveItem) -> some View {
+        let palette = design.palette
+        let added = item.todoAdded || addedTaskIDs.contains(item.id)
+        let busy = busyIDs.contains(item.id)
+        let actionable = JarvisProactiveLogic.isEffectivelyOpen(item, now: now)
+        let selection = feedbackSelection(for: item)
+
+        return JarvisOpsOpenCard(
+            title: item.title,
+            subtitle: openSubtitle(item),
+            leadingDot: itemDot(item),
+            closeTitle: text(.closeSheet),
+            closeIdentifier: "proactive.item.\(item.id).close",
+            onClose: { expandedID = nil }
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                if !item.body.isEmpty {
+                    Text(item.body)
+                        .jarvisType(.bodySmall)
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("proactive.body.\(item.id)")
+                }
+
+                if !item.evidence.isEmpty {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                        Text(text(.proactiveWhy))
+                            .jarvisType(.caption)
+                            .foregroundStyle(palette.inkMuted)
+                        ForEach(Array(item.evidence.prefix(5).enumerated()), id: \.offset) { _, evidence in
+                            HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+                                JarvisInlineTag(title: sourceDisplayName(evidence.source))
+                                Text(evidence.label)
+                                    .jarvisType(.caption)
+                                    .foregroundStyle(palette.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: theme.spacing.xSmall)
+                                if let observed = JarvisInsightsDates.parse(evidence.observedAt) {
+                                    Text(shortTime(observed))
+                                        .jarvisType(.code)
+                                        .foregroundStyle(palette.inkFaint)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if added || stateTagText(item) != nil {
+                    HStack(spacing: theme.spacing.xSmall) {
+                        if added { JarvisInlineTag(title: text(.proactiveInTasks), isAccent: true) }
+                        if let stateTag = stateTagText(item) { JarvisInlineTag(title: stateTag) }
+                    }
+                }
+
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                    Text(text(.proactiveWasThisRight))
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkMuted)
+                    HStack(spacing: theme.spacing.small) {
+                        JarvisChip(
+                            title: text(.proactiveUsefulShort),
+                            systemImage: selection == .useful ? "hand.thumbsup.fill" : "hand.thumbsup",
+                            isOn: selection == .useful,
+                            isLarge: false,
+                            identifier: "proactive.open.useful.\(item.id)"
+                        ) {
+                            Task { await sendFeedback(.useful, on: item) }
+                        }
+                        JarvisChip(
+                            title: text(.proactiveNotUsefulShort),
+                            systemImage: selection == .wrong ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                            isOn: selection == .wrong,
+                            isLarge: false,
+                            identifier: "proactive.open.wrong.\(item.id)"
+                        ) {
+                            Task { await sendFeedback(.wrong, on: item) }
+                        }
+                        if selection == .wrong || item.fewerLikeThis == true {
+                            JarvisChip(
+                                title: item.fewerLikeThis == true
+                                    ? text(.proactiveFewerChipNoted)
+                                    : text(.proactiveFewerShort),
+                                isOn: item.fewerLikeThis == true,
+                                isLarge: false,
+                                identifier: "proactive.open.fewer.\(item.id)"
+                            ) {
+                                let next = !(item.fewerLikeThis == true)
+                                Task { await perform(.fewer(next), on: item) }
+                            }
+                        }
+                    }
+                    .disabled(busy)
+                }
+
+                if actionable {
+                    HStack(spacing: theme.spacing.small) {
+                        JarvisLabelledButton(
+                            title: added ? text(.proactiveInTasks) : text(.proactiveAddToTasks),
+                            systemImage: added ? "checkmark" : "checklist",
+                            identifier: "proactive.addTask.\(item.id)",
+                            isDisabled: added || busy
+                        ) {
+                            Task { await addToTasks(item) }
+                        }
+                        JarvisLabelledMenu(
+                            title: text(.proactiveSnoozeMenu),
+                            identifier: "proactive.snooze.\(item.id)",
+                            isDisabled: busy
+                        ) {
+                            ForEach(JarvisProactiveSnoozeOption.allCases) { option in
+                                Button(option.title(language: language)) {
+                                    Task { await perform(.snooze(until: option.timestamp(after: now)), on: item) }
+                                }
+                            }
+                        }
+                        JarvisLabelledButton(
+                            title: text(.proactiveDismiss),
+                            systemImage: "xmark",
+                            identifier: "proactive.dismiss.\(item.id)",
+                            isDisabled: busy
+                        ) {
+                            Task { await perform(.dismiss, on: item) }
+                        }
+                    }
+                }
+
+                JarvisLabelledButton(
+                    title: text(.proactiveTalkInChat),
+                    systemImage: "bubble.left",
+                    identifier: "proactive.chat.\(item.id)",
+                    isBusy: openingChatID == item.id,
+                    isDisabled: openingChatID != nil,
+                    isFullWidth: true,
+                    isEmphasised: true
+                ) {
+                    Task { await talkInChat(item) }
+                }
+            }
+        }
+    }
+
+    // MARK: Checks tab
+
+    private var checksBody: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            if let loadedStatus {
+                latestPanel(loadedStatus)
+                    .jarvisStale(isStale)
+            }
+            checksSection
+                .jarvisStale(isStale)
+            if let loadedStatus {
+                sourcesSection(loadedStatus.sources)
+                    .jarvisStale(isStale)
+            }
+        }
+    }
+
+    private func latestPanel(_ status: JarvisProactiveStatus) -> some View {
+        let brain = status.background
+        return JarvisPanel(title: text(.proactiveLatest)) {
+            VStack(alignment: .leading, spacing: 0) {
+                JarvisKeyValueRow(
+                    label: text(.proactiveLastWake),
+                    value: lastWakeValue(status),
+                    isMono: true
+                )
+                JarvisKeyValueRow(
+                    label: text(.proactiveLastOutcome),
+                    value: lastOutcomeValue(status),
+                    tone: lastOutcomeTone(status),
+                    showsTopDivider: true
+                )
+                if let digest = brain?.lastDigest {
+                    JarvisKeyValueRow(
+                        label: text(.proactiveMorningDigest),
+                        value: digestSummary(digest),
+                        showsTopDivider: true
+                    )
+                }
+                if let reflection = brain?.lastReflection {
+                    JarvisKeyValueRow(
+                        label: text(.proactiveLastReflectionLabel),
+                        value: reflectionSummary(reflection),
+                        showsTopDivider: true
+                    )
+                }
+                if let queue = brain?.slots.queue {
+                    let queued = queue.pending + queue.retrying
+                    JarvisKeyValueRow(
+                        label: text(.proactiveInTheQueue),
+                        value: queued == 0 ? text(.empty) : formatted(.proactiveWaitingCount, queued),
+                        isMono: queued > 0,
+                        showsTopDivider: true
+                    )
+                }
+            }
+        }
+    }
+
+    private var checksSection: some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisGroupHeading(title: text(.proactiveTabChecks), count: runsLoaded ? runs.count : nil)
+            if let runsFailure, runs.isEmpty {
+                JarvisPanel {
+                    JarvisFailureNotice(
+                        title: failureTitle(runsFailure),
+                        message: failureMessage(runsFailure),
+                        actionTitle: canRetry(runsFailure) ? text(.retry) : nil,
+                        action: canRetry(runsFailure) ? {
+                            Task { if let client { await loadRuns(client, force: true) } }
+                        } : nil
+                    )
+                }
+                .accessibilityIdentifier("proactive.runs.error")
+            } else if !runsLoaded {
+                JarvisPanel {
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        JarvisSkeletonLine(width: theme.spacing.large * 9)
+                        JarvisSkeletonLine()
+                    }
+                }
+                .accessibilityIdentifier("proactive.runs.loading")
+            } else if runs.isEmpty {
+                JarvisPanel {
+                    JarvisEmptyState(
+                        title: text(.proactiveNoRuns),
+                        message: text(.proactiveNoChecksDetail)
+                    )
+                }
+                .accessibilityIdentifier("proactive.runs.empty")
+            } else {
+                let visibleRuns = showAllRuns ? runs : Array(runs.prefix(5))
+                JarvisPanel(isFlush: true) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(visibleRuns.enumerated()), id: \.element.id) { index, run in
+                            JarvisOpsRow(
+                                title: runTriggerTitle(run),
+                                note: runNote(run),
+                                trailing: runTimeText(run),
+                                isTrailingMono: true,
+                                dot: runDot(run),
+                                showsTopDivider: index > 0
+                            )
+                        }
+                        if !showAllRuns, runs.count > 5 {
+                            JarvisOpsRow(
+                                title: formatted(.proactiveMoreChecks, runs.count - 5),
+                                showsChevron: true,
+                                showsTopDivider: true,
+                                identifier: "proactive.runs.more"
+                            ) {
+                                showAllRuns = true
+                            }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("proactive.runs")
+            }
+        }
+    }
+
+    private func sourcesSection(_ sources: [JarvisProactiveSourceStatus]) -> some View {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisGroupHeading(title: text(.proactiveSources), count: sources.count)
+            JarvisPanel(isFlush: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
+                        JarvisOpsRow(
+                            title: text(source.id.localizationKey),
+                            note: sourceNote(source),
+                            trailing: sourceTrailing(source),
+                            isTrailingMono: source.state != "disabled",
+                            dot: sourceDot(source),
+                            showsTopDivider: index > 0
+                        )
+                    }
+                }
+            }
+            .accessibilityIdentifier("proactive.sources")
+        }
+    }
+
+    // MARK: Data loading & actions
 
     private func poll() async {
-        guard scenePhase == .active else { return }
-        await refresh(initial: true, force: reloadToken > 0)
-        guard liveUpdates else { return }
+        guard let client else { return }
+        await loadAll(client, force: reloadToken > 0)
+        guard liveUpdates, scenePhase == .active else { return }
         while !Task.isCancelled {
-            try? await Task.sleep(for: JarvisProactiveLogic.refreshInterval)
-            if Task.isCancelled { return }
-            await refresh(initial: false, force: true)
+            do { try await Task.sleep(for: JarvisProactiveLogic.refreshInterval) } catch { return }
+            guard !Task.isCancelled, scenePhase == .active else { return }
+            await loadAll(client, force: false)
         }
     }
 
-    /// Reads through the repository: cached data first, a quiet refresh when stale. The 10-second live loop and
-    /// writes pass `force`, so live updates stay live while a plain page open reuses fresh cached data.
-    private func refresh(initial: Bool, force: Bool = false) async {
-        guard let client else {
-            status = .failed(.notConfigured)
-            itemsFailure = .notConfigured
-            runsFailure = .notConfigured
-            return
+    private func refreshAll() async {
+        guard let client else { return }
+        await loadAll(client, force: true)
+        if tab == .checks || runsLoaded {
+            await loadRuns(client, force: true)
         }
-        if case .loaded = status {} else { status = .loading }
+    }
+
+    private func loadAll(_ client: JarvisProactiveClient, force: Bool) async {
         let statusRepository: JarvisRepository<JarvisProactiveStatus> = await JarvisAppCache.repository(
             .proactive, scope: "status"
         ) { try await client.fetchStatus(validator: $0) }
-        let itemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
+        let openItemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
             .proactive, scope: "items"
         ) { try await client.fetchItems(validator: $0) }
+        let allItemsRepository: JarvisRepository<[JarvisProactiveItem]> = await JarvisAppCache.repository(
+            .proactive, scope: "all-items"
+        ) { try await client.fetchAllItems(validator: $0) }
+
         async let statusDone: Void = consumeStatus(statusRepository, client: client, force: force)
-        async let itemsDone: Void = consumeItems(itemsRepository, force: force)
-        async let runsDone: Void = loadRuns(client, force: initial && force, onlyIfMissing: !initial)
-        _ = await (statusDone, itemsDone, runsDone)
+        async let openDone: Void = consumeOpenItems(openItemsRepository, force: force)
+        async let allDone: Void = consumeAllItems(allItemsRepository, force: force)
+        _ = await (statusDone, openDone, allDone)
     }
 
     private func consumeStatus(
@@ -165,50 +892,88 @@ struct JarvisProactiveArea: View {
         client: JarvisProactiveClient,
         force: Bool
     ) async {
-        var last: JarvisProactiveStatus?
-        if case .loaded(let value) = status { last = value }
+        var last = loadedStatus
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
             case .cached(let value, _), .fresh(let value):
                 let runChanged = last != nil && last?.lastRun != value.lastRun
                 status = .loaded(value)
-                statusRefreshFailed = false
-                if runChanged { await loadRuns(client, force: true) }
-                if checkMessage == .started, value.lastRun?.status != .running { checkMessage = nil }
+                statusRefreshFailure = nil
+                if runChanged, runsLoaded || tab == .checks {
+                    await loadRuns(client, force: true)
+                }
+                if checkFeedback == .started, value.lastRun?.status != .running {
+                    checkFeedback = nil
+                }
                 last = value
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                statusRefreshFailed = true
                 let failure = JarvisInsightsFailure(error)
-                if cached == nil && last == nil {
+                if let cached {
+                    status = .loaded(cached)
+                    statusRefreshFailure = failure
+                } else if last != nil {
+                    statusRefreshFailure = failure
+                } else {
                     status = .failed(failure)
                 }
             }
         }
     }
 
-    private func consumeItems(_ repository: JarvisRepository<[JarvisProactiveItem]>, force: Bool) async {
+    private func consumeOpenItems(
+        _ repository: JarvisRepository<[JarvisProactiveItem]>,
+        force: Bool
+    ) async {
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
-            case .cached where itemsLoaded:
+            case .cached where openItemsLoaded:
                 continue
             case .cached(let value, _), .fresh(let value):
                 openItems = value
-                itemsLoaded = true
+                openItemsLoaded = true
                 itemsFailure = nil
             case .refreshing:
                 break
-            case .failed(let error, _):
+            case .failed(let error, let cached):
+                if let cached {
+                    openItems = cached
+                    openItemsLoaded = true
+                }
                 itemsFailure = JarvisInsightsFailure(error)
             }
         }
     }
 
-    private func loadRuns(_ client: JarvisProactiveClient, force: Bool, onlyIfMissing: Bool = false) async {
-        if onlyIfMissing && runsLoaded { return }
+    private func consumeAllItems(
+        _ repository: JarvisRepository<[JarvisProactiveItem]>,
+        force: Bool
+    ) async {
+        for await update in repository.updates(force: force) {
+            if Task.isCancelled { return }
+            switch update {
+            case .cached where allItemsLoaded:
+                continue
+            case .cached(let value, _), .fresh(let value):
+                allItems = value
+                allItemsLoaded = true
+                itemsFailure = nil
+            case .refreshing:
+                break
+            case .failed(let error, let cached):
+                if let cached {
+                    allItems = cached
+                    allItemsLoaded = true
+                }
+                itemsFailure = JarvisInsightsFailure(error)
+            }
+        }
+    }
+
+    private func loadRuns(_ client: JarvisProactiveClient, force: Bool) async {
         let repository: JarvisRepository<[JarvisProactiveRun]> = await JarvisAppCache.repository(
             .proactive, scope: "runs"
         ) { try await client.fetchRuns(validator: $0) }
@@ -219,662 +984,324 @@ struct JarvisProactiveArea: View {
                 runs = value
                 runsLoaded = true
                 runsFailure = nil
-            case .refreshing: break
-            case .failed(let error, _): runsFailure = JarvisInsightsFailure(error)
+            case .refreshing:
+                break
+            case .failed(let error, let cached):
+                if let cached {
+                    runs = cached
+                    runsLoaded = true
+                }
+                runsFailure = JarvisInsightsFailure(error)
             }
         }
-    }
-
-    private func loadEarlierIfNeeded(force: Bool = false) async {
-        guard tab == .earlier, let client else { return }
-        if case .loaded = earlierItems {
-            if !force { return }
-        } else { earlierItems = .loading }
-        earlierFailure = nil
-        do {
-            let items = try await client.earlierItems()
-            if Task.isCancelled || tab != .earlier { return }
-            earlierItems = .loaded(items)
-        } catch {
-            if Task.isCancelled || tab != .earlier { return }
-            let failure = JarvisInsightsFailure(error)
-            if case .loaded = earlierItems { earlierFailure = failure }
-            else { earlierItems = .failed(failure) }
-        }
-    }
-
-    private func settingsSaved() async {
-        await refresh(initial: false, force: true)
-        if tab == .earlier { await loadEarlierIfNeeded(force: true) }
     }
 
     private func checkNow() async {
-        guard let client else { return }
+        guard let client, !checkingNow else { return }
         checkingNow = true
+        checkFeedback = nil
         defer { checkingNow = false }
         do {
             try await client.checkNow()
-            checkMessage = .started
+            checkFeedback = .started
+            await loadAll(client, force: true)
+            if tab == .checks || runsLoaded {
+                await loadRuns(client, force: true)
+            }
         } catch {
-            checkMessage = .failed
-        }
-        await refresh(initial: false, force: true)
-    }
-
-    // MARK: Content
-
-    @ViewBuilder private var content: some View {
-        JarvisThemeVStack(spacing: .large) {
-            itemsCard
-            inboxCard
-            if (loadedStatus != nil && statusRefreshFailed) || (itemsLoaded && itemsFailure != nil) {
-                HStack {
-                    Text(text(.refreshFailedShowingSaved)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
-                    JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "proactive.refresh.retry") {
-                        reloadToken += 1
-                    }
-                }
-            }
-            JarvisRowButton(identifier: "proactive.xWatch.open", action: {
-                showsXWatches = true
-            }) {
-                JarvisThemeHStack(spacing: .medium) {
-                    JarvisIcon(.at).foregroundStyle(JarvisPalette.shared.primaryColor).accessibilityHidden(true)
-                    Text("People and topics on X").font(.headline)
-                    Spacer(minLength: 0)
-                    JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
-                        .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
-                }
-                .jarvisPadding(.horizontal, .large)
-                .jarvisPadding(.vertical, .listRowVertical)
-            }
-            .jarvisDashboardSurface()
-            JarvisProactiveInlineSettings(client: client, language: language, status: loadedStatus,
-                sourceLine: sourceLine, onSaved: { Task { await settingsSaved() } }) {
-                nextCheckCard(loadedStatus)
-            }
-            runsCard
+            checkFeedback = .failed
         }
     }
 
-    private var inboxCard: some View {
-        JarvisInsightsCard(title: "Inbox") {
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                Picker("Scope", selection: $inboxScope) {
-                    Text("All").tag(JarvisInboxScope?.none)
-                    Text("Work").tag(JarvisInboxScope?.some(.work))
-                    Text("Personal").tag(JarvisInboxScope?.some(.personal))
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("proactive.inbox.scope")
-                switch inboxItems {
-                case .loading:
-                    JarvisInsightsStateView(kind: .loading, language: language, identifier: "proactive.inbox.loading")
-                case .failed(let failure):
-                    JarvisInsightsStateView(kind: .failure(failure), language: language, identifier: "proactive.inbox.error") {
-                        Task { await loadInbox() }
-                    }
-                case .loaded(let items):
-                    if items.isEmpty {
-                        JarvisInsightsStateView(kind: .empty, emptyTitle: "No open Inbox items in this scope.", language: language,
-                            identifier: "proactive.inbox.empty")
-                    } else {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(items) { item in
-                                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                                    JarvisThemeHStack(spacing: .small) {
-                                        Text(item.title).font(.headline).fixedSize(horizontal: false, vertical: true)
-                                        Spacer(minLength: 0)
-                                        Text(item.scope.map { $0 == .work ? "Work" : "Personal" } ?? "Unscoped")
-                                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                                    }
-                                    if !item.excerpt.isEmpty {
-                                        Text(item.excerpt).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .jarvisListRow(separator: item.id != items.last?.id)
-                            }
-                        }
-                        .accessibilityIdentifier("proactive.inbox.items")
-                    }
-                }
-            }
-        }
-    }
-
-    private func loadInbox() async {
-        guard let notesClient else {
-            inboxItems = .failed(.notConfigured)
-            return
-        }
-        inboxItems = .loading
+    private func togglePause(currentlyActive: Bool, status: JarvisProactiveStatus) async {
+        guard let client, !togglingPause else { return }
+        togglingPause = true
+        actionFailure = nil
+        defer { togglingPause = false }
         do {
-            inboxItems = .loaded(try await notesClient.inboxItems(scope: inboxScope))
-        } catch {
-            inboxItems = .failed(JarvisInsightsFailure(error))
-        }
-    }
-
-    @ViewBuilder private func statusDataState(_ identifier: String) -> some View {
-        switch status {
-        case .loading:
-            JarvisInsightsStateView(kind: .loading, language: language, identifier: "\(identifier).loading")
-        case .failed(let failure):
-            JarvisInsightsStateView(
-                kind: .failure(failure),
-                message: failureMessage(failure),
-                language: language,
-                identifier: "\(identifier).error"
-            ) {
-                if client == nil { onRetryConfiguration() }
-                reloadToken += 1
-            }
-        case .loaded: EmptyView()
-        }
-    }
-
-    private func failureMessage(_ failure: JarvisInsightsFailure) -> String? {
-        switch failure {
-        case .unavailable: text(.proactiveUnavailable)
-        case .signInRequired: text(.proactiveSignIn)
-        default: nil
-        }
-    }
-
-    // MARK: Next check
-
-    private func dateTime(_ date: Date) -> String {
-        let sameDay = JarvisInsightsDates.dayKey(date) == JarvisInsightsDates.dayKey(now)
-        return JarvisInsightsDates.format(date, language: language, dateStyle: sameDay ? .none : .short, timeStyle: .short)
-    }
-
-    private func sentence(_ status: JarvisProactiveStatus) -> String {
-        switch JarvisProactiveLogic.statusLine(status) {
-        case .checking:
-            return text(.proactiveSentenceChecking)
-        case .off:
-            return text(.proactiveBackgroundOff)
-        case .unavailable:
-            return text(.proactiveUnavailable)
-        case .quietHours(let next):
-            guard let next else { return text(.proactiveSentenceQuietNoSlot) }
-            return JarvisInsightsLocalization.format(.proactiveSentenceQuiet, language: language, dateTime(next))
-        case .nextCheck(let date):
-            return JarvisInsightsLocalization.format(.proactiveSentenceNext, language: language, dateTime(date))
-        case .none:
-            return text(.proactiveSentenceNone)
-        }
-    }
-
-    private func lastCheckLine(_ status: JarvisProactiveStatus) -> String {
-        guard let run = status.lastRun,
-              let when = JarvisInsightsDates.parse(run.occurredAt) else { return text(.proactiveNoCheckYet) }
-        let elapsed = JarvisInsightsDates.elapsed(from: when, now: now, language: language)
-        var line = JarvisInsightsLocalization.format(.proactiveLastCheck, language: language, elapsed)
-        if run.status == .done {
-            line += " · " + findings(run.findingCount)
-        } else {
-            line += " · " + text(run.status.localizationKey)
-        }
-        return line
-    }
-
-    private func findings(_ count: Int) -> String {
-        count == 1
-            ? text(.proactiveFinding)
-            : JarvisInsightsLocalization.format(.proactiveFindings, language: language, count)
-    }
-
-    private func nextCheckCard(_ loaded: JarvisProactiveStatus?) -> some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            JarvisThemeHStack(spacing: .medium) {
-                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    if let loaded {
-                        Text(sentence(loaded))
-                            .font(.subheadline.weight(.medium))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("proactive.sentence")
-                        Text(lastCheckLine(loaded))
-                            .font(.caption)
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("proactive.lastCheck")
-                    } else { statusDataState("proactive") }
-                }
-                Spacer(minLength: 0)
-                JarvisIconButton(
-                    title: checkingNow ? text(.proactiveChecking) : text(.proactiveCheckNow),
-                    systemImage: "arrow.clockwise",
-                    identifier: "proactive.checkNow",
-                    isBusy: checkingNow,
-                    isDisabled: loaded.map { !JarvisProactiveLogic.canCheckNow($0) } ?? true
-                ) {
-                    Task { await checkNow() }
-                }
-                .accessibilityHint(statusAvailabilityText)
-            }
-            if let digest = loaded?.background?.lastDigest,
-               let date = JarvisInsightsDates.parse(digest.at) {
-                switch digest.outcome {
-                case "digest sent outreach":
-                    Text("Digest sent an update · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                case "digest chose silence":
-                    Text("Digest reviewed changes and stayed quiet · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                case "digest outreach held":
-                    Text("Digest reviewed changes. \(digest.reason ?? "Delivery was held.") · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                default: EmptyView()
-                }
-            }
-            if let outreach = loaded?.background?.lastOutreach,
-               let date = JarvisInsightsDates.parse(outreach.at),
-               let label = outreachLabel(outreach) {
-                Text("Latest proactive outreach · \(label) · \(dateTime(date))")
-                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                    .accessibilityIdentifier("proactive.lastOutreach")
-            }
-            if let reflection = loaded?.background?.lastReflection,
-               let date = JarvisInsightsDates.parse(reflection.at) {
-                Text(String(format: text(reflection.profileChanged ? .lastReflectionChanged : .lastReflection), dateTime(date)))
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-                    .accessibilityIdentifier("proactive.lastReflection")
-            }
-            if let loaded, case .quietHours = JarvisProactiveLogic.statusLine(loaded) {
-                JarvisInsightsBadge(title: text(.proactiveQuietBanner), systemImage: "moon.zzz")
-                    .accessibilityIdentifier("proactive.quiet")
-            }
-            if let checkMessage {
-                Text(checkMessage == .started ? text(.proactiveCheckStarted) : text(.proactiveCheckFailed))
-                    .font(.caption)
-                    .foregroundStyle(checkMessage == .started ? Color.secondary : JarvisStatusRole.failure.color)
-                    .accessibilityIdentifier("proactive.checkMessage")
-            }
-        }
-        .accessibilityIdentifier("proactive.hero")
-    }
-
-    // MARK: Items
-
-    private var itemsCard: some View {
-        JarvisInsightsCard(title: text(.findingsTitle)) {
-            JarvisSegmentedBar(
-                title: text(.proactiveTabs),
-                identifierPrefix: "proactive.tabs",
-                items: [
-                    JarvisTabItem(tag: Tab.open, title: text(.proactiveTabOpen)),
-                    JarvisTabItem(tag: Tab.earlier, title: text(.proactiveTabEarlier)),
-                ],
-                selection: $tab
-            )
-            if actionFailed {
-                JarvisInsightsBadge(
-                    title: text(.proactiveActionFailed),
-                    systemImage: "exclamationmark.triangle",
-                    tint: .red
-                )
-                .accessibilityIdentifier("proactive.actionFailed")
-            }
-            if tab == .open {
-                openList
+            if currentlyActive {
+                let current = try await client.settings()
+                var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                patch.paused = true
+                _ = try await client.updateSettings(patch)
+            } else if status.background?.enabled == false {
+                _ = try await client.setBackgroundEnabled(true)
             } else {
-                earlierList
+                let current = try await client.settings()
+                var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                patch.paused = false
+                _ = try await client.updateSettings(patch)
             }
-        }
-    }
-
-    @ViewBuilder private var openList: some View {
-        if !itemsLoaded, itemsFailure == nil {
-            JarvisInsightsStateView(kind: .loading, language: language, identifier: "proactive.items.loading")
-        } else if openItems.isEmpty, let itemsFailure {
-            JarvisInsightsStateView(kind: .failure(itemsFailure), language: language, identifier: "proactive.items.error") {
-                reloadToken += 1
-            }
-        } else if openItems.isEmpty {
-            JarvisInsightsStateView(
-                kind: .empty,
-                emptyTitle: text(.proactiveEmpty),
-                language: language,
-                identifier: "proactive.empty"
-            )
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                let rows = openItems.filter { $0.id != notificationItem?.id }
-                ForEach(rows.prefix(visibleOpenCount)) { item in itemRow(item, actionable: true) }
-                if rows.count > visibleOpenCount {
-                    let additional = min(5, rows.count - visibleOpenCount)
-                    JarvisTextButton(title: JarvisInsightsLocalization.format(.showMore, language: language, additional),
-                        identifier: "proactive.showMore") { visibleOpenCount += additional }
-                        .jarvisListRow(separator: false)
-                } else if visibleOpenCount > 3, rows.count > 3 {
-                    JarvisTextButton(title: text(.showLess), identifier: "proactive.showLess") { visibleOpenCount = 3 }
-                        .jarvisListRow(separator: false)
-                }
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("proactive.items")
-        }
-    }
-
-    @ViewBuilder private var earlierList: some View {
-        if let earlierFailure {
-            JarvisInsightsStateView(kind: .failure(earlierFailure), language: language, identifier: "proactive.earlier.refreshFailed") {
-                Task { await loadEarlierIfNeeded(force: true) }
-            }
-        }
-        switch earlierItems {
-        case .loading:
-            JarvisInsightsStateView(kind: .loading, language: language, identifier: "proactive.earlier.loading")
-        case .failed(let failure):
-            JarvisInsightsStateView(kind: .failure(failure), language: language, identifier: "proactive.earlier.error") {
-                earlierItems = .loading
-                Task { await loadEarlierIfNeeded() }
-            }
-        case .loaded(let items):
-            if items.isEmpty {
-                JarvisInsightsStateView(
-                    kind: .empty,
-                    emptyTitle: text(.proactiveEmptyEarlier),
-                    language: language,
-                    identifier: "proactive.earlier.empty"
-                )
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(items) { item in itemRow(item, actionable: false) }
-                }
-                .accessibilityIdentifier("proactive.earlier")
-            }
-        }
-    }
-
-    private func meta(_ item: JarvisProactiveItem, actionable: Bool) -> String {
-        var parts: [String] = []
-        if actionable, item.state == .new { parts.append(text(.proactiveNew)) }
-        parts.append(text(item.urgency.localizationKey))
-        if let category = item.category { parts.append(text(category.localizationKey)) }
-        if let due = item.dueAt.flatMap(JarvisInsightsDates.parse) {
-            parts.append(JarvisInsightsLocalization.format(.proactiveDue, language: language, dateTime(due)))
-        }
-        if !actionable, item.state == .snoozed, let until = item.snoozedUntil.flatMap(JarvisInsightsDates.parse) {
-            parts.append(JarvisInsightsLocalization.format(.proactiveSnoozedUntil, language: language, dateTime(until)))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func urgencySymbol(_ urgency: JarvisProactiveUrgency) -> (name: String, tint: Color) {
-        switch urgency {
-        case .timeCritical: ("exclamationmark.circle.fill", JarvisPalette.shared.primaryColor)
-        case .normal: ("circle", JarvisPalette.shared.secondaryColor)
-        case .fyi: ("info.circle", JarvisPalette.shared.secondaryColor)
-        }
-    }
-
-    private func outreachLabel(_ outreach: PiBrainStatus.OutreachStatus) -> String? {
-        switch outreach.outcome {
-        case "sent": "Sent an update"
-        case "quiet": "Chose silence"
-        case "held": "Delivery held. \(outreach.reason ?? "The update could not be sent.")"
-        default: nil
-        }
-    }
-
-    private func itemRow(_ item: JarvisProactiveItem, actionable: Bool) -> some View {
-        let isExpanded = expandedID == item.id
-        let symbol = urgencySymbol(item.urgency)
-        let summary = meta(item, actionable: actionable)
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                toggle(item, actionable: actionable)
-            } label: {
-                JarvisThemeHStack(alignment: .top, spacing: .listRowVertical) {
-                    JarvisIcon(systemName: symbol.name)
-                        .font(dynamicTypeSize.isAccessibilitySize ? .system(size: theme.spacing.xLarge) : .body)
-                        .imageScale(dynamicTypeSize.isAccessibilitySize ? .small : .medium)
-                        .foregroundStyle(symbol.tint)
-                        .frame(width: theme.spacing.xLarge, height: theme.spacing.xLarge)
-                        .accessibilityHidden(true)
-                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                        Text(item.title)
-                            .font(.body)
-                            .foregroundStyle(JarvisTextTone.primary.style)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(isExpanded || dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                        Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                    }
-                    Spacer(minLength: 8)
-                    JarvisIcon(.chevronDown)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                        .rotationEffect(.degrees(isExpanded ? 0 : -90))
-                        .frame(height: Self.disclosureIndicatorHeight)
-                        .accessibilityHidden(true)
-                }
-                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(item.title + ", " + summary)
-            .accessibilityValue(isExpanded ? "1" : "0")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier("proactive.item.\(item.id)")
-            if isExpanded {
-                expanded(item, actionable: actionable)
-                    .padding(.leading, theme.spacing.xLarge + theme.spacing.listRowVertical)
-                    .jarvisPadding(.bottom, .listRowVertical)
-            }
-        }
-        .jarvisSwipeRow(trailing: actionable ? [
-            .init(id: "proactive.swipe.dismiss.\(item.id)", title: text(.proactiveDismiss), systemImage: "xmark") {
-                Task { await perform(.dismiss, on: item) }
-            },
-        ] : [], isEnabled: !busyIDs.contains(item.id))
-        .jarvisListRow()
-    }
-
-    private func expanded(_ item: JarvisProactiveItem, actionable: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(item.body)
-                .font(.subheadline)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("proactive.body.\(item.id)")
-            ForEach(Array(item.evidence.prefix(3).enumerated()), id: \.offset) { _, evidence in
-                Text(evidence.label)
-                    .font(.caption)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-                    .lineLimit(2)
-            }
-            if actionable {
-                let added = item.todoAdded || addedTaskIDs.contains(item.id)
-                let busy = busyIDs.contains(item.id)
-                let useful = item.feedback == "useful"
-                let fewer = item.fewerLikeThis == true
-                let buttonSize = JarvisControlMetrics.iconButtonDiameter
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: buttonSize, maximum: buttonSize), spacing: 8)],
-                          alignment: .leading, spacing: 8) {
-                    JarvisIconButton(title: text(.proactiveUseful),
-                                     systemImage: useful ? "hand.thumbsup.fill" : "hand.thumbsup",
-                                     identifier: "proactive.useful.\(item.id)", isDisabled: busy, isSelected: useful) {
-                        if !useful { Task { await perform(.useful, on: item) } }
-                    }
-                    JarvisIconButton(title: text(fewer ? .proactiveUndoFewer : .proactiveFewer),
-                                     systemImage: fewer ? "hand.thumbsdown.fill" : "hand.thumbsdown",
-                                     identifier: "proactive.fewer.\(item.id)", isDisabled: busy, isSelected: fewer) {
-                        Task { await perform(.fewer(!fewer), on: item) }
-                    }
-                    JarvisIconButton(
-                        title: added ? text(.proactiveTodoAdded) : text(.proactiveAddToTasks),
-                        systemImage: added ? "checkmark.circle" : "checklist",
-                        identifier: "proactive.addTask.\(item.id)",
-                        isDisabled: added || busy
-                    ) { Task { await addToTasks(item) } }
-                    JarvisIconButton(
-                        title: text(.proactiveSnooze),
-                        systemImage: "moon.zzz",
-                        identifier: "proactive.snooze.\(item.id)",
-                        isDisabled: busy
-                    ) {
-                        Task {
-                            await perform(.snooze(until: JarvisProactiveLogic.snoozeTimestamp(now: now)), on: item)
-                        }
-                    }
-                    JarvisIconButton(
-                        title: text(.proactiveDismiss),
-                        systemImage: "xmark",
-                        identifier: "proactive.dismiss.\(item.id)",
-                        isDisabled: busy
-                    ) { Task { await perform(.dismiss, on: item) } }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func openNotification() async {
-        let id = pendingNotificationID
-        guard !id.isEmpty, let client else { return }
-        notificationItem = nil
-        notificationFailure = nil
-        notificationRetryID = ""
-        do {
-            let value = try await client.item(id: id)
-            guard pendingNotificationID == id else { return }
-            notificationItem = value
-            expandedID = value.id
-            if value.state == .new { await perform(.seen, on: value) }
+            await JarvisAppCache.invalidate(.proactive, scope: "status")
+            await loadAll(client, force: true)
         } catch {
-            if Task.isCancelled || pendingNotificationID != id { return }
-            notificationRetryID = id
-            notificationFailure = JarvisInsightsFailure(error)
+            actionFailure = currentlyActive ? text(.proactivePauseFailed) : text(.proactiveResumeFailed)
         }
-        if pendingNotificationID == id { pendingNotificationID = "" }
     }
 
-    private func toggle(_ item: JarvisProactiveItem, actionable: Bool) {
-        if expandedID == item.id {
-            expandedID = nil
-            return
-        }
+    private func openItem(_ item: JarvisProactiveItem) {
         expandedID = item.id
-        if actionable, item.state == .new {
+        if item.state == .new {
             Task { await perform(.seen, on: item) }
+        }
+    }
+
+    private func sendFeedback(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {
+        switch action {
+        case .useful where item.feedback == "useful": return
+        case .wrong where item.feedback == "wrong": return
+        default: await perform(action, on: item)
         }
     }
 
     private func perform(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {
         guard let client, !busyIDs.contains(item.id) else { return }
         busyIDs.insert(item.id)
+        actionFailure = nil
         defer { busyIDs.remove(item.id) }
         do {
             let updated = try await client.apply(action, to: item.id)
+            await JarvisAppCache.invalidate(.proactive, scope: "all-items")
             await JarvisAppCache.invalidate(.proactive, scope: "items")
-            switch action {
-            case .seen, .fewer, .useful:
-                if let index = openItems.firstIndex(where: { $0.id == item.id }) { openItems[index] = updated }
-                if notificationItem?.id == item.id { notificationItem = updated }
-            case .dismiss, .snooze:
-                openItems.removeAll { $0.id == item.id }
-                if notificationItem?.id == item.id { notificationItem = nil }
-                if expandedID == item.id { expandedID = nil }
-                earlierItems = .loading
+            if let index = allItems.firstIndex(where: { $0.id == item.id }) {
+                allItems[index] = updated
+            } else {
+                allItems.insert(updated, at: 0)
             }
-            actionFailed = false
+            if JarvisProactiveLogic.isEffectivelyOpen(updated, now: now) {
+                if let index = openItems.firstIndex(where: { $0.id == item.id }) {
+                    openItems[index] = updated
+                }
+            } else {
+                openItems.removeAll { $0.id == item.id }
+            }
+            switch action {
+            case .dismiss, .snooze:
+                if expandedID == item.id { expandedID = nil }
+            default:
+                break
+            }
         } catch {
-            actionFailed = true
+            actionFailure = text(.proactiveActionFailed)
         }
     }
 
     private func addToTasks(_ item: JarvisProactiveItem) async {
         guard !busyIDs.contains(item.id) else { return }
         busyIDs.insert(item.id)
+        actionFailure = nil
         defer { busyIDs.remove(item.id) }
         do {
             try await addTask(item)
             addedTaskIDs.insert(item.id)
-            actionFailed = false
         } catch {
-            actionFailed = true
+            actionFailure = text(.proactiveActionFailed)
         }
     }
 
-    // MARK: Sources, budget and runs
-
-    private func sourceLine(_ source: JarvisProactiveSourceStatus) -> String {
-        let observed = source.observedAt.flatMap(JarvisInsightsDates.parse)
-            .map { JarvisInsightsDates.elapsed(from: $0, now: now, language: language) }
-        switch source.state {
-        case "disabled":
-            return text(.proactiveSourceOff)
-        case "not_run":
-            return text(.proactiveSourceNotRun)
-        case "unavailable":
-            return JarvisInsightsLocalization.format(
-                .proactiveSourceUnavailable,
-                language: language,
-                text(JarvisProactiveLogic.sourceReason(source.reason))
-            )
-        case "stale":
-            return observed.map { JarvisInsightsLocalization.format(.proactiveSourceStale, language: language, $0) }
-                ?? text(.proactiveSourceStale).replacingOccurrences(of: "%@", with: "")
-        case "ok":
-            return observed.map { JarvisInsightsLocalization.format(.proactiveSourceRead, language: language, $0) }
-                ?? text(.proactiveSourceReadRecently)
-        default:
-            return text(.proactiveReasonUnknown)
+    private func talkInChat(_ item: JarvisProactiveItem) async {
+        guard let client, openingChatID == nil else { return }
+        openingChatID = item.id
+        actionFailure = nil
+        defer { openingChatID = nil }
+        do {
+            try await client.openConversation(id: item.id)
+            onOpenChat()
+        } catch {
+            actionFailure = text(.proactiveChatFailed)
         }
     }
 
-    private var runsCard: some View {
-        JarvisInsightsDisclosure(title: text(.proactiveRecentChecks)) {
-            if let runsFailure {
-                JarvisInsightsStateView(kind: .failure(runsFailure), language: language, identifier: "proactive.runs.error") {
-                    Task { if let client { await loadRuns(client, force: true) } }
-                }
+    // MARK: Formatting & copy helpers
+
+    private func text(_ key: JarvisInsightsLocalizationKey) -> String {
+        jarvisInsightsText(key, language)
+    }
+
+    private func formatted(_ key: JarvisInsightsLocalizationKey, _ args: CVarArg...) -> String {
+        String(format: text(key), locale: language.locale, arguments: args)
+    }
+
+    private func shortTime(_ date: Date) -> String {
+        JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short)
+    }
+
+    private func itemTimeText(_ item: JarvisProactiveItem) -> String? {
+        JarvisInsightsDates.parse(item.createdAt).map(shortTime)
+    }
+
+    private func summaryInfo(_ status: JarvisProactiveStatus) -> (label: String, tone: JarvisStatusDot.Tone) {
+        switch JarvisProactiveLogic.statusLine(status) {
+        case .checking: (text(.proactiveChecking), .accent)
+        case .off: (status.paused ? text(.proactiveStatePaused) : text(.proactiveStateOff), .neutral)
+        case .unavailable: (text(.unavailable), .neutral)
+        case .quietHours: (text(.proactiveQuietHours), .neutral)
+        case .nextCheck, .none: (text(.proactiveStateActive), .ok)
+        }
+    }
+
+    private func lastCheckText(_ status: JarvisProactiveStatus) -> String? {
+        let raw = status.background?.lastWake?.at ?? status.lastRun?.occurredAt
+        guard let raw, let date = JarvisInsightsDates.parse(raw) else { return nil }
+        return formatted(.proactiveLastCheck, shortTime(date))
+    }
+
+    private func todaySummaryText(_ count: Int) -> String {
+        if count == 0 { return text(.proactiveNothingToday) }
+        if count == 1 { return text(.proactiveFoundOneToday) }
+        return formatted(.proactiveFoundManyToday, count)
+    }
+
+    private var emptyAction: (() -> Void)? {
+        if filter != .all {
+            return { filter = .all }
+        }
+        guard canCheckNow else { return nil }
+        return {
+            _ = Task { await checkNow() }
+        }
+    }
+
+    private var emptyTitle: String {
+        switch filter {
+        case .all: text(.proactiveEmptyAllTitle)
+        case .open: text(.proactiveEmpty)
+        case .snoozed: text(.proactiveEmptySnoozedTitle)
+        case .dismissed: text(.proactiveEmptyDismissedTitle)
+        }
+    }
+
+    private var emptyMessage: String {
+        switch filter {
+        case .all: text(.proactiveEmptyAllMessage)
+        case .open: text(.proactiveEmptyOpenMessage)
+        case .snoozed: text(.proactiveEmptySnoozedMessage)
+        case .dismissed: text(.proactiveEmptyDismissedMessage)
+        }
+    }
+
+    private func itemDot(_ item: JarvisProactiveItem) -> JarvisStatusDot.Tone? {
+        if item.state == .dismissed { return .neutral }
+        if JarvisProactiveLogic.isActiveSnooze(item, now: now) { return .warn }
+        if item.urgency == .timeCritical { return .accent }
+        return item.state == .new ? .accent : nil
+    }
+
+    private func openSubtitle(_ item: JarvisProactiveItem) -> String {
+        var parts: [String] = []
+        if let created = JarvisInsightsDates.parse(item.createdAt) {
+            parts.append(shortTime(created))
+        }
+        if let category = item.category {
+            parts.append(text(category.localizationKey))
+        }
+        if item.urgency == .timeCritical {
+            parts.append(text(item.urgency.localizationKey))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func stateTagText(_ item: JarvisProactiveItem) -> String? {
+        if item.state == .dismissed {
+            return text(.proactiveDismissedTag)
+        }
+        if JarvisProactiveLogic.isActiveSnooze(item, now: now) {
+            if let raw = item.snoozedUntil, let date = JarvisInsightsDates.parse(raw) {
+                return formatted(
+                    .proactiveSnoozedTo,
+                    JarvisInsightsDates.format(date, language: language, dateStyle: .short, timeStyle: .short)
+                )
             }
-            if !runsLoaded, runsFailure == nil {
-                JarvisInsightsStateView(kind: .loading, language: language, identifier: "proactive.runs.loading")
-            } else if runsLoaded && runs.isEmpty {
-                Text(text(.proactiveNoRuns))
-                    .font(.subheadline)
-                    .foregroundStyle(JarvisTextTone.secondary.style)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(runs.prefix(5)) { run in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(runTrigger(run))
-                                    .font(.subheadline)
-                                    .layoutPriority(1)
-                                Spacer(minLength: 8)
-                                Text(text(run.status.localizationKey))
-                                    .font(.caption)
-                                    .foregroundStyle(JarvisTextTone.secondary.style)
-                            }
-                            Text(runDetail(run))
-                                .font(.caption)
-                                .foregroundStyle(JarvisTextTone.secondary.style)
-                                .lineLimit(2)
-                        }
-                        .jarvisPadding(.vertical, .compact)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityElement(children: .combine)
-                    }
-                }
-                .accessibilityIdentifier("proactive.runs")
-            }
+            return text(.proactiveFilterSnoozed)
         }
+        return nil
     }
 
-    private func runTrigger(_ run: JarvisProactiveRun) -> String {
+    private func sourceTags(for item: JarvisProactiveItem) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for evidence in item.evidence {
+            let name = sourceDisplayName(evidence.source)
+            if seen.insert(name).inserted {
+                result.append(name)
+            }
+        }
+        if result.isEmpty, let category = item.category {
+            result.append(text(category.localizationKey))
+        }
+        return result
+    }
+
+    private func sourceDisplayName(_ raw: String) -> String {
+        if let id = JarvisProactiveSourceID(rawValue: raw) {
+            return text(id.localizationKey)
+        }
+        return JarvisStatusLogic.readable(raw)
+    }
+
+    private func feedbackSelection(for item: JarvisProactiveItem) -> JarvisFeedbackPair.Selection {
+        if item.feedback == "useful" { return .useful }
+        if item.feedback == "wrong" || item.fewerLikeThis == true { return .wrong }
+        return .none
+    }
+
+    private func lastWakeValue(_ status: JarvisProactiveStatus) -> String {
+        if let wake = status.background?.lastWake, let date = JarvisInsightsDates.parse(wake.at) {
+            let seconds = Double(wake.totalMs) / 1000.0
+            let duration = seconds >= 1 ? String(format: "%.1f s", seconds) : "\(wake.totalMs) ms"
+            return "\(shortTime(date)) · \(duration)"
+        }
+        if let run = status.lastRun, let date = JarvisInsightsDates.parse(run.occurredAt) {
+            return shortTime(date)
+        }
+        return text(.never)
+    }
+
+    private func lastOutcomeValue(_ status: JarvisProactiveStatus) -> String {
+        if let outreach = status.background?.lastOutreach {
+            return readableOutcome(outreach.outcome, reason: outreach.reason)
+        }
+        if let wake = status.background?.lastWake {
+            return readableOutcome(wake.outcome, reason: nil)
+        }
+        if let run = status.lastRun {
+            return text(run.status.localizationKey)
+        }
+        return "—"
+    }
+
+    private func lastOutcomeTone(_ status: JarvisProactiveStatus) -> JarvisStatusDot.Tone? {
+        let outcome = status.background?.lastOutreach?.outcome ?? status.background?.lastWake?.outcome
+        if outcome == "ok" || outcome == "sent" { return .ok }
+        if outcome == "failed" || outcome == "error" { return .bad }
+        if status.lastRun?.status == .failed { return .bad }
+        if status.lastRun?.status == .done { return .ok }
+        return nil
+    }
+
+    private func readableOutcome(_ outcome: String, reason: String?) -> String {
+        let base = JarvisStatusLogic.readable(outcome)
+        if let reason, !reason.isEmpty {
+            return "\(base) · \(JarvisStatusLogic.readable(reason))"
+        }
+        return base
+    }
+
+    private func digestSummary(_ digest: PiBrainStatus.DigestDecision) -> String {
+        let when = JarvisInsightsDates.parse(digest.at).map(shortTime) ?? ""
+        let outcome = readableOutcome(digest.outcome, reason: digest.reason)
+        return when.isEmpty ? outcome : "\(when) · \(outcome)"
+    }
+
+    private func reflectionSummary(_ reflection: PiBrainStatus.ProfileReflection) -> String {
+        let when = JarvisInsightsDates.parse(reflection.at).map(shortTime) ?? ""
+        let detail = reflection.memoriesSaved > 0
+            ? formatted(.proactiveMemoriesSaved, reflection.memoriesSaved)
+            : (reflection.profileChanged ? text(.proactiveReflectionUpdated) : text(.proactiveReflectionNoChange))
+        return when.isEmpty ? detail : "\(when) · \(detail)"
+    }
+
+    private func runTriggerTitle(_ run: JarvisProactiveRun) -> String {
         switch run.trigger {
         case "manual": text(.proactiveRunManual)
         case "catchup": text(.proactiveRunCatchup)
@@ -882,12 +1309,94 @@ struct JarvisProactiveArea: View {
         }
     }
 
-    private func runDetail(_ run: JarvisProactiveRun) -> String {
-        var parts: [String] = []
-        if let when = JarvisInsightsDates.parse(run.occurredAt) {
-            parts.append(JarvisInsightsDates.elapsed(from: when, now: now, language: language))
+    private func runNote(_ run: JarvisProactiveRun) -> String {
+        switch run.status {
+        case .done:
+            if run.findingCount == 0 { return text(.proactiveNoFindings) }
+            return run.findingCount == 1
+                ? text(.proactiveFinding)
+                : formatted(.proactiveFindings, run.findingCount)
+        case .running:
+            return text(.proactiveRunRunning)
+        case .failed:
+            return run.reason.map(JarvisStatusLogic.readable) ?? text(.proactiveRunFailed)
+        case .skipped:
+            return run.reason.map(JarvisStatusLogic.readable) ?? text(.proactiveRunSkipped)
+        case .cancelled:
+            return text(.proactiveRunCancelled)
         }
-        if run.status == .done { parts.append(findings(run.findingCount)) }
-        return parts.joined(separator: " · ")
+    }
+
+    private func runTimeText(_ run: JarvisProactiveRun) -> String? {
+        JarvisInsightsDates.parse(run.occurredAt).map(shortTime)
+    }
+
+    private func runDot(_ run: JarvisProactiveRun) -> JarvisStatusDot.Tone {
+        switch run.status {
+        case .done: run.findingCount > 0 ? .accent : .ok
+        case .running: .accent
+        case .failed: .bad
+        case .skipped, .cancelled: .neutral
+        }
+    }
+
+    private func sourceDot(_ source: JarvisProactiveSourceStatus) -> JarvisStatusDot.Tone {
+        switch source.state {
+        case "disabled": .off
+        case "ok": .ok
+        case "stale", "not_run": .warn
+        case "unavailable": .bad
+        default: .neutral
+        }
+    }
+
+    private func sourceNote(_ source: JarvisProactiveSourceStatus) -> String? {
+        switch source.state {
+        case "disabled":
+            return nil
+        case "not_run":
+            return text(.proactiveSourceNotRun)
+        case "unavailable":
+            return text(JarvisProactiveLogic.sourceReason(source.reason))
+        case "stale":
+            return text(.statusStale)
+        case "ok":
+            return nil
+        default:
+            return text(.proactiveReasonUnknown)
+        }
+    }
+
+    private func sourceTrailing(_ source: JarvisProactiveSourceStatus) -> String {
+        if source.state == "disabled" { return text(.proactiveSourceOff) }
+        if let raw = source.observedAt, let date = JarvisInsightsDates.parse(raw) {
+            return shortTime(date)
+        }
+        return "—"
+    }
+
+    private func formatNumber(_ value: Double) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = language.locale
+        formatter.numberStyle = .decimal
+        formatter.maximumFractionDigits = value.truncatingRemainder(dividingBy: 1) == 0 ? 0 : 1
+        return formatter.string(from: NSNumber(value: value)) ?? String(format: "%.1f", value)
+    }
+
+    private func failureTitle(_ failure: JarvisInsightsFailure) -> String {
+        switch failure {
+        case .offline, .timedOut: text(.statusOfflineShort)
+        case .signInRequired: text(.signInNeeded)
+        case .unavailable, .notConfigured: text(.unavailable)
+        default: text(.proactiveLoadFailed)
+        }
+    }
+
+    private func failureMessage(_ failure: JarvisInsightsFailure) -> String {
+        text(failure.localizationKey)
+    }
+
+    private func canRetry(_ failure: JarvisInsightsFailure) -> Bool {
+        failure != .signInRequired && failure != .unavailable
     }
 }

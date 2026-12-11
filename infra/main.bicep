@@ -37,6 +37,9 @@ param factorySandboxConfiguration object = {}
 @description('Preserve native APNs delivery after the owner provisions the three protected APNs secrets and primary activates it.')
 param nativePushEnabled bool = false
 
+@description('Apple Maps Server API for routes and place searches without an iPhone. Turn on only after the owner stores the three apple-maps-* Key Vault secrets (infra/README.md#apple-maps-server-setup).')
+param appleMapsServerEnabled bool = false
+
 @description('Loose Ends inbox tools, capture endpoint and MCP server. Owner switch-on; apply migrations 0081 to 0085 first (docs/inbox-loop/acceptance.md).')
 param inboxEnabled bool = false
 
@@ -867,6 +870,22 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
           keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apns-signing-key'
           identity: backendIdentity.id
         }
+      ] : [], appleMapsServerEnabled ? [
+        {
+          name: 'apple-maps-team-id'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apple-maps-team-id'
+          identity: backendIdentity.id
+        }
+        {
+          name: 'apple-maps-key-id'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apple-maps-key-id'
+          identity: backendIdentity.id
+        }
+        {
+          name: 'apple-maps-private-key'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apple-maps-private-key'
+          identity: backendIdentity.id
+        }
       ] : [], piAgentConfigured ? [
         {
           name: 'pi-mcp-secret'
@@ -877,7 +896,13 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
           name: 'pi-github-token'
           value: piAgentConfiguration.githubToken
         }
-      ] : [])
+      ] : [], [
+        {
+          name: 'tavily-api-key'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/tavily-api-key'
+          identity: backendIdentity.id
+        }
+      ])
     }
     template: {
       scale: {
@@ -1104,7 +1129,13 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             { name: 'APNS_TEAM_ID', secretRef: 'apns-team-id' }
             { name: 'APNS_KEY_ID', secretRef: 'apns-key-id' }
             { name: 'APNS_SIGNING_KEY', secretRef: 'apns-signing-key' }
-          ] : [], empty(jarvisAgentObjectId) ? [] : [
+          ] : [], appleMapsServerEnabled ? [
+            { name: 'APPLE_MAPS_TEAM_ID', secretRef: 'apple-maps-team-id' }
+            { name: 'APPLE_MAPS_KEY_ID', secretRef: 'apple-maps-key-id' }
+            { name: 'APPLE_MAPS_PRIVATE_KEY', secretRef: 'apple-maps-private-key' }
+          ] : [], [
+            { name: 'TAVILY_API_KEY', secretRef: 'tavily-api-key' }
+          ], empty(jarvisAgentObjectId) ? [] : [
             {
               name: 'ENTRA_JARVIS_AGENT_OBJECT_ID'
               value: jarvisAgentObjectId

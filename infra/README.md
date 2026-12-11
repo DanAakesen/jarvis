@@ -164,9 +164,12 @@ Dockerfile, image, digest, App ID or invalid cap fails the infrastructure job
 before Bicep; the release cannot silently call a partial result successful.
 Leave `JARVIS_VAULT_MIRROR_WRITE_BACK` as `dry-run` for initial runs.
 
-Review the Deploy **Deterministic runtime readiness** job. With the switch on,
-the read-only probe verifies the schedule, digest-pinned image, one fresh
-terminal execution and the runner's bounded outcome summary. It starts no
+Review the Deploy **Deterministic runtime readiness** job. With the switch on
+and a deploy that applied infrastructure (or follows a release that was not
+accepted), the read-only probe verifies the schedule, digest-pinned image, one
+fresh terminal execution and the runner's bounded outcome summary. A
+backend-only deploy after an accepted release skips the probe and records a
+notice, because the mirror image and job did not change. It starts no
 manual execution and changes no resource. An ordinary `needs-attention`
 outcome is printed as a warning; `needs-attention / guard-tripped` fails
 readiness because the planner applied nothing. Missing executions,
@@ -235,6 +238,21 @@ client ID, client secret, and refresh token only in the deployed Key Vault, then
 removes the temporary Key Vault Secrets Officer assignment. It sets
 `JARVIS_GOOGLE_TIME_ZONE` as a nonsecret GitHub Actions variable; deploy `main`
 afterwards to enable the tools. The setup script lists the required consent scopes.
+
+## Apple Maps server setup
+
+The `apple_maps` tool answers a route between two given places and a named place search on the backend when it has an Apple Maps key, so they work with no iPhone open. It uses the Apple Maps Server API, included in the Apple Developer Program membership (25,000 calls a day per team, shared with MapKit JS; no paid tier). Dan does this once:
+
+1. In the Apple Developer account, under Certificates, Identifiers & Profiles → Identifiers, create a **Maps ID** (for example `maps.<reverse-domain>.jarvis`).
+2. Under Keys, create a key with **MapKit JS** enabled and configured for that Maps ID. Download the `.p8` file (it can be downloaded only once) and note its 10-character Key ID. The Team ID is shown under Membership.
+3. Store three Key Vault secrets in the deployed vault, each from a protected file with `az keyvault secret set --vault-name <vault> --name <name> --file <file> --output none`: `apple-maps-team-id` (Team ID), `apple-maps-key-id` (Key ID) and `apple-maps-private-key` (the whole `.p8` PEM). Delete the local files afterwards.
+4. Set the GitHub Actions variable `JARVIS_APPLE_MAPS_SERVER_ENABLED` to `true` and deploy `main`. The deploy adds the three Key Vault references to the backend as `APPLE_MAPS_TEAM_ID`, `APPLE_MAPS_KEY_ID` and `APPLE_MAPS_PRIVATE_KEY`.
+
+Leaving the variable unset or `false` removes the references and keeps Maps iPhone-only, as before. A malformed key stops backend startup with a configuration error that names the setting, not its value. To rotate, write the new key to `apple-maps-private-key` (and `apple-maps-key-id`), then restart the backend revision; revoke the old key in the Apple Developer account afterwards.
+
+## Web search setup
+
+The `search_web` tool looks things up through Tavily. The deploy always adds one Key Vault reference, the secret `tavily-api-key`, to the backend as `TAVILY_API_KEY` (the reference is unconditional, so **the secret must exist in the vault before you deploy**, or the deploy fails). Store it from a protected file with `az keyvault secret set --vault-name <vault> --name tavily-api-key --file <file> --output none`, then delete the file. An empty or invalid key does not stop the backend: it starts and `search_web` reports that search is unavailable. Jarvis stops calling Tavily once it has used 800 provider credits in a UTC month or 100 in a UTC day (a basic search costs one credit; the free Tavily plan gives 1,000 a month); change the limits with the optional environment variables `JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP` and `JARVIS_WEB_SEARCH_DAILY_CREDIT_CAP`. To rotate, write the new key to `tavily-api-key` and restart the backend revision.
 
 ## Azure access through PI
 

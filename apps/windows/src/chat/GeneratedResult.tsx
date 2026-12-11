@@ -15,12 +15,21 @@ type Asset={id:string;url?:string;error?:string;loaded:boolean};
 export function HostedAsset({id,source,kind,title}:{id:string;source:string;kind:"html"|"image"|"saved-image"|"attachment";title:string}) {
   const [attempt,retry]=useState(0);
   const [asset,setAsset]=useState<Asset>({id:source,loaded:false});
+  // A generated document is drawn in the app's theme, and again when the theme changes.
+  const [theme,setTheme]=useState(()=>document.documentElement.dataset.theme??"dark");
+  useEffect(()=>{
+    if(kind!=="html")return;
+    const watch=new MutationObserver(()=>setTheme(document.documentElement.dataset.theme??"dark"));
+    watch.observe(document.documentElement,{attributes:true,attributeFilter:["data-theme"]});
+    return ()=>watch.disconnect();
+  },[kind]);
   useEffect(()=>{
     let current=true,url="";
     const api=window.jarvisWindow;
     setAsset({id:source,loaded:false});
     if(api){
-      void api.prepareArtifact(kind,source).then(receipt=>{
+      const look=getComputedStyle(document.querySelector(".jv")??document.documentElement), tone=(name:string)=>look.getPropertyValue(name).trim();
+      void api.prepareArtifact(kind,source,kind==="html"?{dark:theme!=="light",ink:tone("--ink"),accent:tone("--accent"),surface:tone("--surface")}:undefined).then(receipt=>{
         url=receipt.url;
         if(!current){void api.releaseArtifact(url).catch(()=>{});return;}
         setAsset({id:source,url,loaded:false});
@@ -28,7 +37,7 @@ export function HostedAsset({id,source,kind,title}:{id:string;source:string;kind
     }else if(kind==="image")setAsset({id:source,url:"./orb-orange.png",loaded:false});
     else setAsset({id:source,url:"./sample-report.html",loaded:false});
     return ()=>{current=false;if(api&&url)void api.releaseArtifact(url).catch(()=>{});};
-  },[source,kind,attempt]);
+  },[source,kind,attempt,theme]);
   const ready=asset.id===source&&asset.loaded;
   const fail=()=>setAsset(a=>({...a,error:"This artifact could not be displayed."}));
   const loaded=()=>setAsset(a=>({...a,loaded:true}));

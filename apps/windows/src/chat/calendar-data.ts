@@ -6,6 +6,10 @@ export type CalendarEntry = {
   allDay: boolean;
   etag?: string;
   location?: string;
+  /** Set on one occurrence of a repeating event. */
+  recurringEventId?: string;
+  /** Repeat rules sent with a save; the calendar read does not return them. */
+  recurrence?: string[];
 };
 
 let sample: CalendarEntry[] | undefined;

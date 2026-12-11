@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { registerProactiveRoutes } from '../../routes.js';
 import { createMemoryProactiveStore } from '../../store.js';
-import { monthKey } from '../../time.js';
+import { daysLeftInMonth, monthKey } from '../../time.js';
 import { createMemoryOutreachStore } from '../outreach-store.js';
 import { explainEvents } from './explain.js';
 import { memoryQueue, NOW } from './priority.testkit.js';
@@ -55,7 +55,7 @@ describe('priorities policy over the settings API', () => {
 });
 
 describe('scoring spend in the status', () => {
-  it('reports the scoring part of the month separately from the total', async () => {
+  it('reports the scoring part of the month separately from the total, and the spend of today against the daily allowance', async () => {
     const { app, store } = await build();
     const month = monthKey(NOW);
     const call = { runId: 'run-a', month, inputTokens: 1000, outputTokens: 100, createdAt: NOW };
@@ -64,6 +64,10 @@ describe('scoring spend in the status', () => {
     const { budget } = (await app.inject({ method: 'GET', url: '/proactive/status' })).json();
     expect(budget.estimatedSpendDkk).toBeCloseTo(1.5);
     expect(budget.scoringSpendDkk).toBeCloseTo(0.4);
+    // Both calls fall on today, so they are today's spend; nothing was spent before today, so the allowance is the cap shared
+    // over the days left in the month.
+    expect(budget.todayDkk).toBeCloseTo(1.5);
+    expect(budget.dailyAllowanceDkk).toBeCloseTo(budget.monthlyLimitDkk / daysLeftInMonth(NOW), 4);
     await app.close();
   });
 });

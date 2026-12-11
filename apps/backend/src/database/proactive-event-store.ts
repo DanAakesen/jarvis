@@ -25,11 +25,11 @@ import {
   piSituationHash,
   type PiSituationFollowUpAction,
 } from '../pi/situation.js';
-import { proactiveSettingsFromRow, type ProactiveSettingsRow } from './proactive-store.js';
+import { proactiveSettingsFromRow, readDayTotals, type ProactiveSettingsRow } from './proactive-store.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
-import { effectiveProactiveBudget } from '../proactive/budget.js';
+import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
-import { backgroundTurnBudget, monthKey } from '../proactive/time.js';
+import { monthKey } from '../proactive/time.js';
 import { LOCATION_FRESHNESS_MS } from '../proactive/sources/location.js';
 
 interface EventRow {
@@ -45,6 +45,8 @@ interface EventRow {
   identity_key: string | null;
   material_hash: string | null;
   not_before_at: Date | string | null;
+  /** Only on an unprocessed row: the receipt of the wake that held a message about it and gave it back (`retryLater`). */
+  outcome?: string | null;
 }
 
 function date(value: Date | string): Date {
@@ -56,7 +58,7 @@ const PRIORITY_COLUMN_LIST = [
   'id', 'source', 'kind', 'dedupe_key', 'summary', 'detail_json', 'occurred_at', 'received_at', 'attempts',
   'identity_key', 'material_hash', 'not_before_at', 'signal_owner_direct', 'signal_subject_at', 'signal_importance',
   'signal_group', 'priority_score', 'priority_reasons', 'priority_policy_version', 'priority_method', 'priority_scored_at',
-  'burst_count', 'priority_protected',
+  'burst_count', 'priority_protected', 'outcome',
 ] as const;
 const PRIORITY_OUTPUT_COLUMNS = PRIORITY_COLUMN_LIST.map((name) => `inserted.${name}`).join(', ');
 
@@ -119,6 +121,7 @@ function mapRow(row: EventRow): QueuedEvent {
     detail, occurredAt: date(row.occurred_at), receivedAt: date(row.received_at), attempts: row.attempts,
     identity: row.identity_key, materialHash: row.material_hash?.trim() ?? null,
     notBeforeAt: row.not_before_at ? date(row.not_before_at) : null,
+    ...(row.outcome ? { heldOutreach: row.outcome } : {}),
   };
 }
 
@@ -305,16 +308,17 @@ export async function readRecordedEvents(
     .input('until', sql.DateTime2, query.until ?? null)
     .input('ids', sql.NVarChar(sql.MAX), query.ids ? JSON.stringify(query.ids) : null)
     .query<PriorityEventRow & { processed_at: Date | string | null; outcome: string | null }>(`SELECT TOP (@limit)
-        ${PRIORITY_COLUMN_LIST.join(', ')}, processed_at, outcome
+        ${PRIORITY_COLUMN_LIST.join(', ')}, processed_at
       FROM dbo.proactive_events
       WHERE owner_object_id = @owner
         AND (@since IS NULL OR received_at >= @since) AND (@until IS NULL OR received_at < @until)
         AND (@ids IS NULL OR id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids)))
       ORDER BY received_at, id;`);
   return recordset.map((row) => ({
-    event: mapPriorityRow(row),
+    // The outcome of a processed row is its own field, not a hold the event carries.
+    event: mapPriorityRow(row.processed_at ? { ...row, outcome: null } : row),
     processedAt: row.processed_at ? date(row.processed_at) : null,
-    outcome: row.outcome,
+    outcome: row.outcome ?? null,
   }));
 }
 
@@ -656,7 +660,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit).input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`SELECT TOP (@limit) id, source, kind, dedupe_key, summary, detail_json, occurred_at,
-          received_at, attempts, identity_key, material_hash, not_before_at FROM dbo.proactive_events
+          received_at, attempts, identity_key, material_hash, not_before_at, outcome FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapRow);
     },
@@ -689,7 +693,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             UPDATE due SET claimed_until = @until, attempts = attempts + 1
             OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
               inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
-              inserted.identity_key, inserted.material_hash, inserted.not_before_at;`);
+              inserted.identity_key, inserted.material_hash, inserted.not_before_at, inserted.outcome;`);
         await transaction.commit();
         return recordset.map(mapRow).sort(compareEventsForClaim);
       } catch (error) {
@@ -870,14 +874,15 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }));
     },
 
-    async retryLater(ids, retryAt, reason) {
+    async retryLater(ids, retryAt, reason, held) {
       for (const id of ids) {
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('retryAt', sql.DateTime2, retryAt).input('deferred', sql.Bit, reason === 'deferred')
+          .input('held', sql.NVarChar(400), held?.slice(0, 400) ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
-            claimed_until = NULL, retry_at = @retryAt
+            claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
       }
     },
@@ -889,10 +894,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('now', sql.DateTime2, now)
         .input('count', sql.Int, eventCount)
         .input('activationType', sql.VarChar(10), metadata?.activationType ?? 'event')
-        .input('satisfiedSlot', sql.NVarChar(16), metadata?.satisfiedSlot ?? null)
         .query(`INSERT dbo.proactive_event_batches (
-            id, owner_object_id, created_at, event_count, activation_type, satisfied_slot
-          ) VALUES (@id, @owner, @now, @count, @activationType, @satisfiedSlot);`);
+            id, owner_object_id, created_at, event_count, activation_type
+          ) VALUES (@id, @owner, @now, @count, @activationType);`);
     },
 
     // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
@@ -930,6 +934,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         // The same allowance the statement below settles on: the owner's setting, or the fallback when it is below 1.
         const configuredTurns = Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay);
         const allowedTurns = configuredTurns < 1 ? input.fallbackAllowed : configuredTurns;
+        const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+        // Read under the same lock and transaction; a background-only wake is refused once today's spend reaches the allowance.
+        const allowanceSpent = input.backgroundOnly === true && input.continuationObservedDkk === undefined && dayBudget(budgetLimit,
+          await readDayTotals(new sql.Request(transaction), owner, monthKey(sampled.at), sampled.dayStart), sampled.at).spent;
         const { recordset } = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, input.batchId)
@@ -937,21 +945,16 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('dayStart', sql.DateTime2, sampled.dayStart)
           .input('count', sql.Int, input.eventCount)
           .input('activationType', sql.VarChar(10), input.activationType)
-          .input('satisfiedSlot', sql.NVarChar(16), sampled.satisfiedSlot)
           .input('allowQuiet', sql.Bit, input.allowQuiet)
           .input('quiet', sql.Bit, sampled.quiet)
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
-          .input('backgroundOnly', sql.Bit, input.backgroundOnly === true)
-          .input('backgroundBudget', sql.Int, sampled.pace
-            ? backgroundTurnBudget(allowedTurns, sampled.pace.scheduledSlotsAhead) : allowedTurns)
-          .input('dayElapsedMs', sql.Int, sampled.pace?.elapsedMs ?? 1)
-          .input('dayLengthMs', sql.Int, sampled.pace?.lengthMs ?? 1)
+          .input('allowanceSpent', sql.Bit, allowanceSpent)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
-          .input('budgetLimit', sql.Decimal(9, 4), effectiveProactiveBudget(settings.monthlyBudgetDkk))
+          .input('budgetLimit', sql.Decimal(9, 4), budgetLimit)
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
@@ -964,7 +967,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             allowed_turns: number;
             last_at: Date | string | null;
             activation_type: 'event' | 'scheduled' | null;
-            satisfied_slot: string | null;
           }>(`IF @allowedTurns < 1 SET @allowedTurns = @fallbackAllowed;
             IF @allowedTurns > @fallbackAllowed SET @allowedTurns = @fallbackAllowed;
 
@@ -974,8 +976,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             );
             DECLARE @lastAt datetime2(7);
             DECLARE @lastType varchar(10);
-            DECLARE @lastSlot nvarchar(16);
-            SELECT TOP (1) @lastAt = created_at, @lastType = activation_type, @lastSlot = satisfied_slot
+            SELECT TOP (1) @lastAt = created_at, @lastType = activation_type
               FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
               WHERE owner_object_id = @owner
               ORDER BY created_at DESC, id DESC;
@@ -1035,38 +1036,35 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'quiet_hours';
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
-            ELSE IF @backgroundOnly = 1 AND @used >=
-                (CAST(@backgroundBudget AS bigint) * @dayElapsedMs) / @dayLengthMs
-              SET @reason = 'daily_cap';
             ELSE IF @lastAt IS NOT NULL
                 AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs
               SET @reason = 'spaced';
             ELSE IF @spent + @reserved + @worstCase > @budgetLimit
               SET @reason = 'budget_exhausted';
+            ELSE IF @allowanceSpent = 1
+              SET @reason = 'daily_budget';
             ELSE
             BEGIN
               INSERT dbo.proactive_event_batches (
-                id, owner_object_id, created_at, event_count, activation_type, satisfied_slot,
+                id, owner_object_id, created_at, event_count, activation_type,
                 policy_revision, month_key, reserved_dkk, digest_window
               ) VALUES (
-                @id, @owner, @at, @count, @activationType, @satisfiedSlot,
+                @id, @owner, @at, @count, @activationType,
                 @policyRevision, @monthKey, @worstCase, @digestWindow
               );
               SET @used += 1;
               SET @lastAt = @at;
               SET @lastType = @activationType;
-              SET @lastSlot = @satisfiedSlot;
             END;
 
             SELECT CAST(CASE WHEN @reason IS NULL THEN 1 ELSE 0 END AS bit) AS allowed,
               @reason AS reason, @used AS used, @allowedTurns AS allowed_turns,
-              @lastAt AS last_at, @lastType AS activation_type, @lastSlot AS satisfied_slot;`);
+              @lastAt AS last_at, @lastType AS activation_type;`);
         await transaction.commit();
         const row = recordset[0]!;
         const last = row.last_at ? {
           at: date(row.last_at),
           activationType: row.activation_type!,
-          satisfiedSlot: row.satisfied_slot,
         } : null;
         return {
           allowed: row.allowed,
@@ -1091,8 +1089,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     async lastBatch() {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
-        .query<{ last_at: Date | string; activation_type: 'event' | 'scheduled'; satisfied_slot: string | null }>(
-          `SELECT TOP (1) created_at AS last_at, activation_type, satisfied_slot
+        .query<{ last_at: Date | string; activation_type: 'event' | 'scheduled' }>(
+          `SELECT TOP (1) created_at AS last_at, activation_type
             FROM dbo.proactive_event_batches
             WHERE owner_object_id=@owner
             ORDER BY created_at DESC, id DESC;`);
@@ -1100,7 +1098,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return row ? {
         at: date(row.last_at),
         activationType: row.activation_type,
-        satisfiedSlot: row.satisfied_slot,
       } : null;
     },
 
