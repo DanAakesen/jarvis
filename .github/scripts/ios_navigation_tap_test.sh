@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Taps the iPhone bottom navigation in the Simulator (JarvisUITests, #2395) and fails when a tap does not move the
 # active icon, More does not open or Settings cannot be reached. iOS CI runs it for pull requests that change the
-# navigation shell; iOS TestFlight runs it before every upload. Needs the generated Xcode project in apps/ios.
+# app's Swift sources; the pull request check is the gate, TestFlight does not run it. Needs the generated Xcode
+# project in apps/ios.
 #
 # Usage: ios_navigation_tap_test.sh <derived-data-path> <output-folder> [--built]
 #   --built  the app and its UI test were already built for testing into <derived-data-path>.
