@@ -28,7 +28,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, workDeclinedRule } from './wake.js';
+import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
@@ -1518,6 +1518,42 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.pushes).toEqual([]);
     expect(t.log()).toContain('Told Dan: nothing.');
   });
+
+  it('messages about a mail only when the wake acted or the mail needs Dan, and the run log counts which (#2412)', async () => {
+    const logs = captureLogs();
+    // A scripted model: the server's part is what is checked, the model's judgement is the wake text's rule.
+    const t = setup({ logger: logs.logger, decide: async ({ body, run }) => {
+      expect(body).toContain(quietMailRule);
+      if (body.includes('Invented booking confirmed')) {
+        run.actions!.push({ id: 'action-stay', tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'I added "Invented stay" to your calendar.' });
+      } else if (body.includes('Invented invoice due')) {
+        run.actions!.push({ id: 'action-task', tool: 'vault_task_create', certainty: 'confirmed', confirmation: 'I added the task "Pay the invented invoice".' });
+      } else if (body.includes('Invented unclear request')) {
+        await t.comms.send({ text: 'An invented sender asks for an answer by Friday; I was not sure whether to act.', needs: 'unsure' }, run, signal());
+      }
+      return { text: body.includes('Invented newsletter') ? 'quiet: newsletter' : 'Handled.' };
+    } });
+    const mail = (n: number, subject: string): ProactiveEventInput => ({
+      source: 'mail', kind: 'message.new', dedupeKey: `gmail:${n}`, summary: `Inbox new: ${subject} — Invented Sender`,
+      detail: { messageId: `m${n}`, ref: `gmail-message:m${n}` }, occurredAt: t.now(),
+    });
+    const outcomes: unknown[] = [];
+    for (const [n, subject] of [[1, 'Invented newsletter'], [2, 'Invented booking confirmed'], [3, 'Invented invoice due'], [4, 'Invented unclear request']] as const) {
+      await t.enqueue(mail(n, subject));
+      expect((await t.tick()).outcome).toBe('done');
+      outcomes.push((await t.queue.lastOutreach())?.outcome);
+      t.advance(MIN_WAKE_GAP_MS + 60_000);
+    }
+    // The newsletter ends quiet with nothing sent; the booking and the invoice are told by their receipt line; the doubt in one line.
+    expect(outcomes).toEqual(['quiet', 'sent', 'sent', 'sent']);
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I added "Invented stay" to your calendar.', 'I added the task "Pay the invented invoice".',
+      'An invented sender asks for an answer by Friday; I was not sure whether to act.',
+    ]);
+    expect(logs.named('pi.brain').filter(({ data }) => data.reason === 'done').map(({ data }) => [data.mail, data.actions, data.needs])).toEqual([[1, 0, 0], [1, 1, 0], [1, 1, 0], [1, 0, 1]]);
+    expect(t.log()).toContain('needs Dan: unsure.');
+    expect(t.log()).toContain('Changed: 1 (told by receipt).');
+  });
 });
 
 describe('priority screening before a wake', () => {
@@ -1838,9 +1874,12 @@ describe('seeing the brain: what it logs and reports about itself', () => {
   });
 
   it('carries Coming up in mail, its comparison, the travel check, the action rule and what Dan was already told in an event wake, a scheduled look and a manual look alike', async () => {
+    const after: number[] = [];
     const google: GoogleApiClient = {
       async request(api, path) {
         if (api === 'calendar') return { items: [{ id: 'e1', summary: 'Invented stay', start: { date: '2026-11-01' }, end: { date: '2026-12-31' } }] };
+        const since = /after:(\d+)/u.exec(decodeURIComponent(path))?.[1];
+        if (since) after.push(Number(since));
         if (path.startsWith('/users/me/messages?')) return { messages: path.includes('AROUND') ? [] : [{ id: 'm1', threadId: 't1' }] };
         return {
           id: 'm1', internalDate: '1795000000000', snippet: 'Invented booking for the next day',
@@ -1867,6 +1906,13 @@ describe('seeing the brain: what it logs and reports about itself', () => {
       expect(body).toContain('Already told (what PI sent Dan in the last 3 days, newest first, for deduplication only)');
       expect(body).toContain('Invented earlier message');
     }
+    // Only the looks list the mail since the previous look (#2412): sender, subject and arrival, no snippet. The 18:00 look found no
+    // earlier look and went back a day; the Check now after it starts where that look started.
+    expect(t.gateway.wakes.map(({ body }) => body.includes('Mail since the previous look (source data'))).toEqual([false, true, true]);
+    const listed = t.gateway.wakes[1]!.body.split('\n').find(line => line.startsWith('Mail since the previous look'))!;
+    expect(JSON.parse(/: (\[.*?\])/u.exec(listed)![1]!)).toEqual([{ from: 'Invented Travel', subject: 'Booking confirmed', arrived: new Date(1795000000000).toISOString() }]);
+    const lookStart = Date.parse((await t.proactive.runs.list(5)).find(run => run.slot === '2026-11-16T18:00')!.startedAt);
+    expect(after).toEqual([(lookStart - 24 * 60 * 60_000) / 1_000, lookStart / 1_000]);
   });
 
   it('settles an expired coarse location without a paid turn or push', async () => {
@@ -1980,9 +2026,13 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);
     expect(t.gateway.wakes).toHaveLength(batch + 1);
+    // A wake with a mail event also carries the mail rule (#2412); everything else in it must fit the same envelope.
     expect(t.gateway.wakes[batch]!.estimatedInputTokens).toBeLessThanOrEqual(
-      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3),
+      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3) +
+        (input.source === 'mail' ? Math.ceil(Buffer.byteLength(`
+${quietMailRule}`) / 3) : 0),
     );
+    if (input.source === 'mail') expect(t.gateway.wakes[batch]!.body).toContain(quietMailRule);
     t.advance(MIN_WAKE_GAP_MS);
   }
   expect(t.conversations.messages.filter(message => message.role === 'jarvis')).toHaveLength(messages.reduce((a, b) => a + b, 0));

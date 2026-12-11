@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 173 |
-| Visible to chat and voice | 156 |
+| Registered tools | 176 |
+| Visible to chat and voice | 159 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
-| Static contract ok | 173 |
-| Discoverable, top 3 | 164 |
+| Static contract ok | 176 |
+| Discoverable, top 3 | 167 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 162 |
+| Callable: ok | 165 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -50,7 +50,7 @@ and when this file no longer matches the registry.
 | 8 | `health_show` | 498 | 498 | 1065 |
 | 9 | `health_saved_food` | 489 | 489 | 686 |
 | 10 | `health_nutrition_history` | 447 | 447 | 686 |
-| 11 | `message_dan` | 441 | 441 | 847 |
+| 11 | `message_dan` | 444 | 444 | 890 |
 | 12 | `health_query` | 391 | 391 | 1182 |
 | 13 | `health_food` | 340 | 340 | 542 |
 | 14 | `proactive_preferences` | 340 | 340 | 431 |
@@ -104,6 +104,9 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 302 |  |
 | `create_project` | factory | chat and voice | action | ok | "Create and scaffold a new managed project from its name and descripti…" (derived, #1) | ok | 69 |  |
 | `create_task` | factory | chat and voice | action | ok | "create a coding task to update the docs" (en, #1) | ok (2 calls) | 100 |  |
+| `drive_read` | google-drive | chat and voice | read | ok | "what does the contract in my Drive say about notice" (en, #1) | ok | 51 |  |
+| `drive_save_attachment` | google-drive | chat and voice | action | ok | "save the attachment from the mail to Drive" (en, #1) | ok | 87 |  |
+| `drive_search` | google-drive | chat and voice | read | ok | "find my insurance policy in Google Drive" (en, #1) | ok | 136 |  |
 | `folio_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #1) | ok (4 calls) | 105 |  |
 | `folio_open` | workspace | chat and voice | unclassified | ok | "reopen the report from last week" (en, #1) | ok (4 calls) | 77 |  |
 | `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #1) | ok (3 calls) | 53 |  |
@@ -162,7 +165,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `memory_list` | notes | chat and voice | read | ok | "List up to 25 current saved memories with their original source messa…" (derived, #1) | ok (2 calls) | 29 |  |
 | `memory_remember` | notes | chat and voice | action | ok | "remember that I prefer my coffee black" (en, #1) | ok (3 calls) | 85 |  |
 | `memory_search` | notes | chat and voice | read | ok | "what do you remember about my sister" (en, #2) | ok (2 calls) | 35 |  |
-| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 441 |  |
+| `message_dan` | pi | background wake | action | ok | "The server attaches the source link and routes it to the selected Inb…" (derived, #1) | ok | 444 |  |
 | `owner_reminders` | notes | chat and voice | unclassified | ok | "remind me in 20 minutes to call mum" (en, #1) | ok (6 calls) | 1305 |  |
 | `pause_task` | factory | chat and voice | action | ok | "pause task 5" (en, #1) | ok | 39 |  |
 | `pc_act` | pc | chat and voice | action | ok | "click the Run button in VS Code" (en, #2) | ok (2 calls) | 35 |  |
@@ -180,7 +183,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pi_notes_list` | pi | chat and voice | read | ok | "List a page of PI private working notes, watches or decision logs fro…" (derived, #1) | ok | 70 |  |
 | `pin_restore` | workspace | chat and voice | unclassified | ok | "bring back my pinned spending window" (en, #2) | ok (2 calls) | 54 |  |
 | `pins_list` | workspace | chat and voice | unclassified | ok | "what do I have pinned" (en, #2) | ok | 16 |  |
-| `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build file review" (derived, #2) | ok (2 calls) | 103 |  |
+| `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build review file" (derived, #2) | ok (2 calls) | 103 |  |
 | `pr_get` | factory | chat and voice | unclassified | ok | "pull request summary and linked issues" (en, #2) | ok (2 calls) | 89 |  |
 | `pr_reviews` | factory | chat and voice | unclassified | ok | "Read bounded pull request review threads and comments, including reso…" (derived, #2) | ok | 89 |  |
 | `proactive_item_feedback` | notes | chat and voice | action | ok | "that finding was not useful" (en, #1) | ok (3 calls) | 106 |  |

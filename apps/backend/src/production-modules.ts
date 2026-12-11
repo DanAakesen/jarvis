@@ -14,6 +14,7 @@ export interface ProductionModules {
   readonly webSearch?: BackendModule | undefined;
   readonly htmlResearch: BackendModule | undefined;
   readonly google: BackendModule | undefined;
+  readonly googleDrive?: BackendModule | undefined;
   readonly githubWebhook: BackendModule;
   readonly pc: BackendModule;
   readonly phoneCall: BackendModule | undefined;
@@ -49,6 +50,7 @@ export function createProductionModules(modules: ProductionModules): BackendModu
     ...(modules.webSearch ? [modules.webSearch] : []),
     ...(modules.htmlResearch ? [modules.htmlResearch] : []),
     ...(modules.google ? [modules.google] : []),
+    ...(modules.googleDrive ? [modules.googleDrive] : []),
     modules.githubWebhook,
     modules.pc,
     ...(modules.phoneCall ? [modules.phoneCall] : []),

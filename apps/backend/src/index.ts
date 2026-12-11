@@ -177,6 +177,7 @@ import { createGoogleApiClient } from './google/api-client.js';
 import { runWorkCalendarMirrorBackfill, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
+import { createGoogleDriveModule } from './google/drive-tools.js';
 import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
@@ -450,6 +451,7 @@ try {
       ...(settingsStore ? { settingsStore } : {}),
     })
     : undefined;
+  const googleDriveModule = googleApiClient ? createGoogleDriveModule(googleApiClient, config.googleDrive) : undefined;
   const getGitHubAppPrivateKey = async () => {
     if (!githubAppKeyVault) throw new Error('GitHub App private key is unavailable');
     const secret = await githubAppKeyVault.getSecret('github-app-private-key');
@@ -1402,6 +1404,7 @@ try {
     webSearch: webSearchModule,
     htmlResearch: htmlResearchModule,
     google: googleModule,
+    googleDrive: googleDriveModule,
     githubWebhook: githubWebhookModule,
     pc: pcModule,
     phoneCall: undefined,
@@ -2221,6 +2224,8 @@ try {
       ...(vaultClient ? { vaultClient } : {}),
       settingsStore,
     }),
+    // The brief names mail waiting for a reply only while the owner's Proactive Mail switch is on (#2412).
+    ...(proactiveStore ? { mailEnabled: async () => (await proactiveStore.settings.read()).sources.mail } : {}),
     ...(approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
       model: createFoundryJsonCompletion({
         endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE,
