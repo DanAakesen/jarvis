@@ -63,7 +63,7 @@ struct VoiceCaptionsView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: VoiceDesign.captionsHeight)
+        .frame(minHeight: VoiceDesign.captionsHeight, maxHeight: .infinity)
         .mask {
             VStack(spacing: 0) {
                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)

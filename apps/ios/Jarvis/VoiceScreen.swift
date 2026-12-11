@@ -41,7 +41,7 @@ struct VoiceScreenView: View {
         GeometryReader { geometry in
             let insets = geometry.safeAreaInsets
             let size = geometry.size
-            let layout = stageLayout
+            let layout = stageLayout(size: size, insets: insets)
             ZStack(alignment: .top) {
                 column(layout: layout, size: size)
                 windowLayer(layout: layout, size: size, insets: insets)
@@ -68,7 +68,7 @@ struct VoiceScreenView: View {
             .frame(width: size.width, height: size.height)
             .jarvisAnimation(VoiceDesign.fadeAnimation, value: showsPlus)
             .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: videoMode)
-            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.photoIsReady)
+            .jarvisAnimation(VoiceScreenMetrics.videoMotion, value: model.sharedPhoto != nil)
         }
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
@@ -152,9 +152,14 @@ struct VoiceScreenView: View {
         model.isCaptionsEnabled && !isError && !expandedWindow
     }
 
-    private var stageLayout: VoiceStageLayout {
-        .make(hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
-              captionsVisible: model.isCaptionsEnabled)
+    /// The stage uses the height down to the controls, so a tall phone shows no empty band above them.
+    private func stageLayout(size: CGSize, insets: EdgeInsets) -> VoiceStageLayout {
+        .fitting(
+            hasWindow: windowPresent || showsVideoWindow || photoWindowData != nil,
+            captionsVisible: model.isCaptionsEnabled,
+            availableHeight: Double(size.height - controlsTopClearance(insets: insets) - VoiceDesign.columnTopInset),
+            maximumOrbDiameter: Double(size.width - 2 * VoiceDesign.columnSideInset)
+        )
     }
 
     // MARK: Video
@@ -178,7 +183,7 @@ struct VoiceScreenView: View {
 
     /// A picture taken in the camera screen takes the window slot while nothing else needs it.
     private var photoWindowData: Data? {
-        showsVideoWindow ? nil : model.photoForNextTurn
+        showsVideoWindow ? nil : model.sharedPhoto
     }
 
     private var videoTransition: AnyTransition {
@@ -214,7 +219,7 @@ struct VoiceScreenView: View {
                     )
                 case .none, .small:
                     if let photo = photoWindowData {
-                        VoicePhotoWindow(photo: photo, onRemove: { model.discardPhoto() })
+                        VoicePhotoWindow(photo: photo, isSent: model.photoIsSent, onClose: { model.closePhoto() })
                     }
                 }
             }
