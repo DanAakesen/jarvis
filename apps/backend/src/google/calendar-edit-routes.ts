@@ -7,6 +7,7 @@ import {
   hasMirrorAttendee,
   isOwnerOrganised,
   isPrimaryCalendar,
+  isWorkMirrorEligibleEvent,
   isWorkMirrorOptedOut,
   mirrorVisibilityField,
   readWorkMirrorSettingsSafe,
@@ -15,7 +16,9 @@ import {
   withSendUpdates,
   withWorkMirrorExtendedProperty,
   WORK_MIRROR_FREE_REFUSAL,
+  WORK_MIRROR_INELIGIBLE_REFUSAL,
   WORK_MIRROR_OPT_OUT_VALUE,
+  type PrimaryCalendarResolver,
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, laterRecurrence, readSplit, SeriesRefusal } from './calendar-series.js';
 
@@ -126,12 +129,17 @@ export function registerCalendarEdits(
   google: GoogleApiClient,
   defaultTimeZone: string,
   now: () => Date = () => new Date(),
+  primaryCalendar?: PrimaryCalendarResolver,
 ) {
   const readMirror = (request: { log?: { warn?: (obj: unknown, msg: string) => void } }) =>
     readWorkMirrorSettingsSafe(
       app.settingsStore,
       (error) => request.log?.warn?.(safeErrorFields(error), 'calendar.work_mirror_settings_read_failed'),
     );
+  const resolvePrimary = async (calendarId: string | undefined, needed: boolean): Promise<string | undefined> => {
+    if (!needed || calendarId === undefined || calendarId === 'primary') return undefined;
+    return primaryCalendar?.resolve();
+  };
 
   app.post<{ Body: Appointment & { id: string; calendarId?: string } }>('/calendar/events', {
     schema: { body: {
@@ -141,18 +149,26 @@ export function registerCalendarEdits(
   }, async (request, reply) => {
     const body = eventBody(request.body, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
-    if (request.body.workMirror === true && request.body.transparency === 'free') {
-      return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
-    }
-    const primary = isPrimaryCalendar(request.body.calendarId);
-    if (primary && request.body.workMirror === false) {
-      body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
-    }
     try {
       const mirror = await readMirror(request);
+      const primaryCalendarId = await resolvePrimary(
+        request.body.calendarId,
+        Boolean(mirror.email || request.body.workMirror !== undefined),
+      );
+      const primary = isPrimaryCalendar(request.body.calendarId, primaryCalendarId);
+      if (request.body.workMirror !== undefined && !primary) {
+        return reply.code(400).send({ error: WORK_MIRROR_INELIGIBLE_REFUSAL });
+      }
+      if (request.body.workMirror === true && request.body.transparency === 'free') {
+        return reply.code(400).send({ error: WORK_MIRROR_FREE_REFUSAL });
+      }
+      if (primary && request.body.workMirror === false) {
+        body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
+      }
       const mirrorEmail = mirror.email;
       const shouldMirror = Boolean(
-        mirrorEmail && primary && request.body.workMirror !== false && canMirrorNewEvent(body, now(), defaultTimeZone),
+        mirrorEmail && primary && request.body.workMirror !== false &&
+        canMirrorNewEvent(body, now(), defaultTimeZone, request.body.calendarId, primaryCalendarId),
       );
       const writeBody = shouldMirror
         ? {
@@ -192,13 +208,22 @@ export function registerCalendarEdits(
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     const collection = eventsPath(request.body.calendarId);
     const ifMatch = String(request.headers['if-match']);
-    const primary = isPrimaryCalendar(request.body.calendarId);
     try {
-      const mirror = primary ? await readMirror(request) : undefined;
+      const mirrorSettings = await readMirror(request);
+      const primaryCalendarId = await resolvePrimary(
+        request.body.calendarId,
+        Boolean(mirrorSettings.email || mirrorSettings.guardEmails.length > 0 || request.body.workMirror !== undefined),
+      );
+      const primary = isPrimaryCalendar(request.body.calendarId, primaryCalendarId);
+      const mirror = primary ? mirrorSettings : undefined;
       const mirrorEmail = mirror?.email;
       if (request.body.scope === 'following') {
         const signal = AbortSignal.timeout(30_000);
         const split = await readSplit(google, request.body.calendarId ?? 'primary', request.params.id, ifMatch, signal, mirror?.guardEmails);
+        const splitEligible = isWorkMirrorEligibleEvent(split.master, { calendarId: request.body.calendarId, primaryCalendarId });
+        if (request.body.workMirror !== undefined && !splitEligible) {
+          return reply.code(400).send({ error: WORK_MIRROR_INELIGIBLE_REFUSAL });
+        }
         const effectiveFree = request.body.transparency !== undefined
           ? request.body.transparency === 'free'
           : split.instance.transparency === 'transparent';
@@ -230,11 +255,12 @@ export function registerCalendarEdits(
           (isWorkMirrorOptedOut(split.master) && !hasMirrorAttendee(split.instance, mirrorEmail));
         const optOutNewSeries = request.body.workMirror === false ||
           (request.body.workMirror !== true && inheritedOptOut);
-        if (primary && optOutNewSeries) {
+        if (splitEligible && optOutNewSeries) {
           body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
         }
         const shouldMirrorNew = Boolean(
-          mirrorEmail && !optOutNewSeries && isOwnerOrganised(split.master) && canMirrorNewEvent(body, now(), timeZone),
+          mirrorEmail && splitEligible && !optOutNewSeries &&
+          canMirrorNewEvent(body, now(), timeZone, request.body.calendarId, primaryCalendarId),
         );
         if (shouldMirrorNew) {
           body.attendees = withMirrorAttendee(body.attendees, mirrorEmail!);
@@ -249,7 +275,8 @@ export function registerCalendarEdits(
         } catch (error) {
           if (!(error instanceof GoogleApiError) || error.statusCode !== 409) throw error;
         }
-        const endOptions = mirrorEmail && hasMirrorAttendee(split.master, mirrorEmail)
+        const endOptions = mirrorEmail &&
+          (hasMirrorAttendee(split.master, mirrorEmail) || hasMirrorAttendee(split.instance, mirrorEmail))
           ? { sendUpdates: 'all' as const } : undefined;
         await endSeries(google, request.body.calendarId ?? 'primary', split, signal, endOptions);
         app.nowEventHub.publish({ type: 'refresh' });
@@ -257,6 +284,10 @@ export function registerCalendarEdits(
       }
       if (request.body.recurrence?.length === 0) body.recurrence = [];
       const existing = await google.request('calendar', collection + '/' + request.params.id, { signal: AbortSignal.timeout(20_000) });
+      const eligible = isWorkMirrorEligibleEvent(existing, { calendarId: request.body.calendarId, primaryCalendarId });
+      if (request.body.workMirror !== undefined && !eligible) {
+        return reply.code(400).send({ error: WORK_MIRROR_INELIGIBLE_REFUSAL });
+      }
       const effectiveFree = request.body.transparency !== undefined
         ? request.body.transparency === 'free'
         : existing.transparency === 'transparent';
@@ -309,9 +340,9 @@ export function registerCalendarEdits(
       }
       const wasOptedOut = isWorkMirrorOptedOut(existing);
       const optedOut = request.body.workMirror === false || (request.body.workMirror !== true && wasOptedOut);
-      if (primary && request.body.workMirror === false) {
+      if (eligible && request.body.workMirror === false) {
         body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE);
-      } else if (primary && request.body.workMirror === true && wasOptedOut) {
+      } else if (eligible && request.body.workMirror === true && wasOptedOut) {
         body.extendedProperties = withWorkMirrorExtendedProperty(body.extendedProperties, null);
       }
       let sendUpdates: 'all' | undefined;
@@ -324,7 +355,7 @@ export function registerCalendarEdits(
           { ...existing, ...body, extendedProperties: undefined },
           now(),
           defaultTimeZone,
-          { allowOccurrence: request.body.workMirror === true },
+          { calendarId: request.body.calendarId, primaryCalendarId, allowOccurrence: request.body.workMirror === true },
         )) {
           body.attendees = withMirrorAttendee(existing.attendees, mirrorEmail);
           Object.assign(body, mirrorVisibilityField(existing, mirror!.privateVisibility));
@@ -349,14 +380,20 @@ export function registerCalendarEdits(
   }, async (request, reply) => {
     try {
       const signal = AbortSignal.timeout(30_000);
-      const primary = isPrimaryCalendar(request.query.calendarId);
-      const mirror = primary ? await readMirror(request) : undefined;
+      const mirrorSettings = await readMirror(request);
+      const primaryCalendarId = await resolvePrimary(
+        request.query.calendarId,
+        Boolean(mirrorSettings.email || mirrorSettings.guardEmails.length > 0),
+      );
+      const primary = isPrimaryCalendar(request.query.calendarId, primaryCalendarId);
+      const mirror = primary ? mirrorSettings : undefined;
       const mirrorEmail = mirror?.email;
       if (request.query.scope === 'following') {
         const split = await readSplit(
           google, request.query.calendarId ?? 'primary', request.params.id, String(request.headers['if-match']), signal, mirror?.guardEmails,
         );
-        const endOptions = mirrorEmail && hasMirrorAttendee(split.master, mirrorEmail)
+        const endOptions = mirrorEmail &&
+          (hasMirrorAttendee(split.master, mirrorEmail) || hasMirrorAttendee(split.instance, mirrorEmail))
           ? { sendUpdates: 'all' as const } : undefined;
         await endSeries(google, request.query.calendarId ?? 'primary', split, signal, endOptions);
       } else {
