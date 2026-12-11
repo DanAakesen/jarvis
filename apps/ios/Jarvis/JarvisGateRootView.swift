@@ -192,6 +192,16 @@ private final class JarvisGateModel: ObservableObject {
 #endif
     }
 
+    /// Debug simulator only: the navigation UI test runs the real cold-start opening and its overlay window, as a
+    /// device launch does, instead of skipping it like the other fixtures.
+    private static var runsOpeningInTest: Bool {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments.contains("--ui-test-opening")
+#else
+        false
+#endif
+    }
+
     /// Debug simulator only: keeps the opening on screen so it can be inspected and captured.
     private static var holdsOpeningForPreview: Bool {
 #if DEBUG && targetEnvironment(simulator)
@@ -291,7 +301,8 @@ private final class JarvisGateModel: ObservableObject {
 
     init() {
         // The opening shows on every cold start (this model lives for the whole process) unless it is switched off.
-        openingState = JarvisOpening.isEnabled && (!Self.launchesFixture || Self.holdsOpeningForPreview) ? .visible : .finished
+        openingState = JarvisOpening.isEnabled
+            && (!Self.launchesFixture || Self.holdsOpeningForPreview || Self.runsOpeningInTest) ? .visible : .finished
         if Self.holdsOpeningForPreview,
            let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--opening-progress=") }),
            let fraction = Double(value.dropFirst("--opening-progress=".count)) {
