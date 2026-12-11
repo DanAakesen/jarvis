@@ -120,6 +120,8 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
             if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
             throw JarvisTodayDataError.failed
         }
+        // A 404 means the event is gone, which an unsent edit must not mistake for a failed read.
+        if response.statusCode == 404 { throw JarvisCalendarSourceError.notFound }
         guard response.statusCode == 200,
               response.body.count <= 256 * 1024,
               let payload = try? JSONDecoder().decode(EventResponse.self, from: response.body),
@@ -290,7 +292,9 @@ extension JarvisBackendCalendarSource {
                 path: version == nil ? ["calendar", "events"] : ["calendar", "events", id],
                 headers: version.map { ["If-Match": $0] } ?? [:], body: try JSONEncoder().encode(fields),
                 idempotent: false,
-                additionalSuccessStatuses: version == nil ? [400, 404] : [400, 404, 409, 412]
+                // A create that meets its own id again (409) is a retry of one that already landed; the session reads
+                // the event back instead of sending a second one.
+                additionalSuccessStatuses: version == nil ? [400, 404, 409] : [400, 404, 409, 412]
             )
         } catch JarvisClientError.notOwner {
             throw JarvisCalendarSourceError.readOnly

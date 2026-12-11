@@ -193,6 +193,7 @@ struct ContentView: View {
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let notesClient else { return }
             while !Task.isCancelled {
+                await JarvisNoteDraftResender(transport: notesClient).resendAll()
                 await JarvisSharedNotes.shared.refresh(notesClient)
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }

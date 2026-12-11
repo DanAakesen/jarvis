@@ -458,6 +458,72 @@ final class JarvisClientTransportTests: XCTestCase {
     }
 
     @MainActor
+    func testRetriedCreateThatAlreadyLandedAdoptsTheEventInsteadOfSendingASecond() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory)
+        let draft = CalendarEventDraft(start: Date(timeIntervalSince1970: 1_797_238_800))
+        let landed = jsonResponse(status: 200, body: [
+            "event": [
+                "id": draft.id, "subject": "Planning", "start": "2026-12-14T09:00:00.000Z",
+                "end": "2026-12-14T10:00:00.000Z", "allDay": false, "etag": "\"1\"",
+            ],
+            "timeZone": "UTC",
+        ])
+        let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 409)), .response(landed)])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let session = JarvisCalendarEditSession(
+            draft: draft, source: source, calendar: calendar, readOnly: false, calendarName: nil, drafts: store,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        session.update { $0.title = "Planning" }
+
+        let saved = await session.save()
+
+        XCTAssertTrue(saved)
+        XCTAssertFalse(session.hasUnsavedChanges)
+        XCTAssertNil(session.conflict)
+        XCTAssertTrue(store.all(.event).isEmpty)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.post, .get])
+    }
+
+    @MainActor
+    func testFailedCreateIsKeptOnDiskAndReopensWithTheOwnersText() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory)
+        let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 500))])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let draft = CalendarEventDraft(start: start)
+        let session = JarvisCalendarEditSession(
+            draft: draft, source: source, calendar: calendar, readOnly: false, calendarName: nil, drafts: store,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        session.update { $0.title = "Planning" }
+
+        let saved = await session.save()
+
+        XCTAssertFalse(saved)
+        XCTAssertTrue(session.draftStored)
+        XCTAssertEqual(session.failure, "Could not save. Kept on this phone.")
+        let record = try XCTUnwrap(store.read(.event, key: draft.id))
+        let reopened = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(start: start), source: source, calendar: calendar, readOnly: false,
+            calendarName: nil, drafts: store, restoring: record, onSaved: {}, onDeleted: { _ in }
+        )
+        XCTAssertEqual(reopened.occurrence.id, draft.id)
+        XCTAssertEqual(reopened.occurrence.title, "Planning")
+        XCTAssertTrue(reopened.isNew)
+        XCTAssertTrue(reopened.draftStored)
+    }
+
+    @MainActor
     func testOnlyWhatTheOwnerChangedIsSent() async throws {
         func event(_ etag: String) -> HTTPResponse {
             jsonResponse(status: 200, body: [

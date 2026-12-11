@@ -21,11 +21,15 @@ extension JarvisNotePageView {
             saveState = .failed
             return
         }
+        // Write-ahead: the text is on disk before the request leaves, so a crash or a lost answer cannot lose it.
+        storeDraft(createPath: baseline == nil ? target.path : nil)
         saving = true
         saveState = .saving
         let titleAtSubmit = draftTitle
         let bodyAtSubmit = bodyText
         await write(path: target.path, submitted: target.content, title: titleAtSubmit, body: bodyAtSubmit, explicit: explicit)
+        followDraftKey()
+        if !storeDraft() { showToast(copy.draftNotKept) }
         saving = false
         if isDirty, case .saved = saveState { autosaveTick += 1 }
     }
@@ -149,6 +153,7 @@ extension JarvisNotePageView {
         heldConflictSha = nil
         conflict = nil
         saveState = .saved(Date())
+        dropDraft()
     }
 
     // MARK: Move, duplicate, delete
@@ -174,6 +179,7 @@ extension JarvisNotePageView {
             // and version, and a later save then writes the new path instead of failing as "note missing".
             baseline = VaultNote(path: destination, content: current.content, sha: current.sha, url: current.url)
             if let fresh = try? await client.readNote(path: destination) { baseline = fresh }
+            followDraftKey()
             showToast(copy.movedTo(target.isEmpty ? copy.vaultRoot : target), actionTitle: copy.undo) {
                 Task { await move(to: previous) }
             }

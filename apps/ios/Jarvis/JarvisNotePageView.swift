@@ -79,10 +79,17 @@ struct JarvisNotePageView: View {
     @State var busy = false
     @State var deleted = false
     @State var forcesKeyboardBar = false
+    /// The key of this page's draft file: the note's file, or `new-` and an id for a note the server does not have yet.
+    @State var draftKey: String
+    @State var draftIdempotencyKey: String
+    /// True only while a draft of the unsaved text really is on this phone.
+    @State var draftStored: Bool
+    @State var confirmingDiscard = false
 
     init(
         client: JarvisNotesClient, copy: JarvisNotesCopy, initial: VaultNote?, startFolder: String,
-        graph: KnowledgeGraph?, folders: [JarvisNoteFolderTarget], onChanged: @escaping () -> Void,
+        graph: KnowledgeGraph?, folders: [JarvisNoteFolderTarget], draft: JarvisDraftRecord? = nil,
+        onChanged: @escaping () -> Void,
         onDeleted: @escaping (String, String, Bool) -> Void, onOpen: @escaping (String) -> Void
     ) {
         self.client = client
@@ -92,7 +99,31 @@ struct JarvisNotePageView: View {
         self.onChanged = onChanged
         self.onDeleted = onDeleted
         self.onOpen = onOpen
-        if let note = initial {
+        let saved = draft?.body(JarvisNoteDraftBody.self)
+        _draftKey = State(initialValue: draft?.key ?? initial?.path ?? "new-" + UUID().uuidString)
+        _draftIdempotencyKey = State(initialValue: draft?.idempotencyKey ?? UUID().uuidString)
+        _draftStored = State(initialValue: draft != nil && saved != nil)
+        if let note = initial, let draft, let saved, !draft.isNew {
+            // The owner's text comes back. When the note has moved on since the draft was based on it, the page keeps the
+            // old version as its base, so a save is refused and the comparison opens instead of overwriting.
+            let sameBase = note.sha == draft.baseVersion
+            let base = sameBase ? note : VaultNote(path: note.path, content: saved.baseContent ?? "", sha: draft.baseVersion ?? "", url: note.url)
+            let parts = JarvisNoteParts(saved.content)
+            _parts = State(initialValue: parts)
+            _blocks = State(initialValue: JarvisMarkdownBlock.parse(parts.body))
+            _draftTitle = State(initialValue: parts.displayedTitle(path: note.path))
+            _folder = State(initialValue: note.path.split(separator: "/").dropLast().joined(separator: "/"))
+            _baseline = State(initialValue: note.content == saved.content ? note : base)
+            _conflict = State(initialValue: sameBase || note.content == saved.content ? nil : note)
+        } else if initial == nil, let saved, draft?.isNew == true {
+            let parts = JarvisNoteParts(newTitle: saved.title, body: saved.content)
+            _parts = State(initialValue: parts)
+            _blocks = State(initialValue: JarvisMarkdownBlock.parse(saved.content))
+            _draftTitle = State(initialValue: saved.title)
+            _folder = State(initialValue: saved.folder)
+            _baseline = State(initialValue: nil)
+            _unconfirmedCreate = State(initialValue: saved.path)
+        } else if let note = initial {
             let parts = JarvisNoteParts(note.content)
             _parts = State(initialValue: parts)
             _blocks = State(initialValue: JarvisMarkdownBlock.parse(parts.body))
@@ -187,19 +218,27 @@ struct JarvisNotePageView: View {
             if case let .body(id) = next { activeBlock = id }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { Task { await save(leaving: true) } }
+            if phase != .active {
+                // Stored before anything else: iOS may end the app before a send completes.
+                storeDraft()
+                Task { await save(leaving: true) }
+            }
         }
         .onChange(of: draftContent) { _, _ in leaveWarned = false }
         .task(id: AutosaveKey(hash: draftContent.hashValue, tick: autosaveTick)) {
-            guard isDirty else { return }
-            try? await Task.sleep(for: .milliseconds(900))
+            guard isDirty, conflict == nil else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            storeDraft()
+            try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
             // The save is its own task so a further key press does not cancel a write that is under way.
             Task { await save() }
         }
         .task {
+            if !isDirty { dropDraft() }
             if let path = baseline?.path { await JarvisSharedNotes.shared.change(.visit(path), client: client) }
-            if baseline == nil {
+            if baseline == nil, !draftStored {
                 try? await Task.sleep(for: .milliseconds(300))
                 focus = .title
             }
@@ -208,13 +247,22 @@ struct JarvisNotePageView: View {
             #endif
         }
         .onDisappear {
-            // Any way out (tab switch, deep link, swipe back) keeps the text.
+            // Any way out (tab switch, deep link, swipe back) keeps the text: it is stored before the save is tried.
+            storeDraft()
             Task {
                 _ = await settle(leaving: true)
                 onChanged()
+                JarvisDraftStore.shared.release(.note, key: draftKey)
             }
         }
+        .onAppear { JarvisDraftStore.shared.claim(.note, key: draftKey) }
         .sheet(item: $sheet) { presented in sheetContent(presented) }
+        .confirmationDialog(copy.discardChangesTitle, isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button(copy.discardChanges, role: .destructive) { discardChanges() }
+            Button(copy.cancel, role: .cancel) {}
+        } message: {
+            Text(copy.discardChangesMessage)
+        }
         .confirmationDialog(copy[.deleteNoteTitle], isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button(copy[.deleteNote], role: .destructive) { Task { await deleteNote() } }
             Button(copy.cancel, role: .cancel) {}
@@ -319,10 +367,11 @@ struct JarvisNotePageView: View {
         switch saveState {
         case .saving: JarvisFreshness(state: .partial, text: "Saving")
         case let .saved(date): JarvisFreshness(state: .live, text: copy.savedAt(date.formatted(.dateTime.hour().minute())))
-        case .failed: JarvisFreshness(state: .failed, text: "Not saved")
+        case .failed: JarvisFreshness(state: .failed, text: draftStored ? copy.waitingToBeSent : "Not saved")
         case .needsTitle: JarvisFreshness(state: .stale, text: "Add a title")
         case .idle:
-            if baseline == nil { JarvisFreshness(state: .stale, text: "Not saved yet") }
+            if draftStored { JarvisFreshness(state: .stale, text: copy.waitingToBeSent) }
+            else if baseline == nil { JarvisFreshness(state: .stale, text: "Not saved yet") }
             else { JarvisFreshness(state: .live, text: copy.saved) }
         }
     }
@@ -367,6 +416,11 @@ struct JarvisNotePageView: View {
             Button { Task { await duplicate() } } label: { Label(copy.duplicate, systemImage: "plus.square.on.square") }
                 .disabled(baseline == nil)
             Button { sheet = .properties } label: { Label(copy.properties, systemImage: "info.circle") }
+            if draftStored {
+                Button(role: .destructive) { confirmingDiscard = true } label: {
+                    Label(copy.discardChanges, systemImage: "arrow.uturn.backward")
+                }
+            }
             Divider()
             Button(role: .destructive) { confirmingDelete = true } label: {
                 Label(copy.deleteAction, systemImage: "trash")
@@ -408,14 +462,17 @@ struct JarvisNotePageView: View {
 
     // MARK: Leaving
 
-    /// Every way out saves first, after any write already under way has finished. If the text cannot be saved it stays
-    /// on the page with the reason, and a second tap leaves anyway.
+    /// Every way out saves first, after any write already under way has finished. If the text cannot be sent it is kept as
+    /// a draft on this phone and the page closes; only when that write fails too does the text stay on the page with the
+    /// reason, and a second tap leaves anyway.
     func close() async {
         guard !closing else { return }
         closing = true
         defer { closing = false }
         focus = nil
         if await settle(leaving: true, explicit: true) {
+            dismiss()
+        } else if storeDraft() {
             dismiss()
         } else if leaveWarned {
             dismiss()

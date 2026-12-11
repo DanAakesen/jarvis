@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// Which events a change to a repeating event reaches.
-public enum JarvisCalendarApplyScope: String, CaseIterable, Identifiable, Sendable {
+public enum JarvisCalendarApplyScope: String, CaseIterable, Identifiable, Sendable, Codable {
     case event, following, all
 
     public var id: String { rawValue }
@@ -29,7 +29,7 @@ public enum JarvisCalendarWallClock {
 }
 
 /// The fields of one event while it is being edited.
-public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
+public struct CalendarEventDraft: Identifiable, Equatable, Sendable, Codable {
     public static let defaultMinutes = 60
 
     public var id: String
@@ -150,18 +150,31 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
     /// "This and later" has been sent; the occurrence this session holds no longer exists.
     public private(set) var isSplit = false
 
+    /// The edit is kept on disk: true only while a draft file really exists for this event.
+    public private(set) var draftStored = false
+    /// The calendar no longer has the event this draft edits; the draft is kept and nothing is recreated.
+    public private(set) var deletedOnServer = false
+
     private let source: JarvisBackendCalendarSource?
+    private let drafts: JarvisDraftStore?
     private var occurrenceBase: CalendarEventDraft?
     private var seriesBase: CalendarEventDraft?
     private var isSwitching = false
+    private var touched = false
+    private var discarded = false
+    private var idempotencyKey = UUID().uuidString
+    private var restoring: JarvisDraftRecord?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var draftTask: Task<Void, Never>?
     @ObservationIgnored private let onSaved: @MainActor () async -> Void
     @ObservationIgnored private let onDeleted: @MainActor ((@MainActor () async throws -> Void)?) async -> Void
 
     public init(draft: CalendarEventDraft, source: JarvisBackendCalendarSource?, calendar: Calendar, readOnly: Bool,
-                calendarName: String?, onSaved: @escaping @MainActor () async -> Void,
+                calendarName: String?, drafts: JarvisDraftStore? = nil, restoring: JarvisDraftRecord? = nil,
+                onSaved: @escaping @MainActor () async -> Void,
                 onDeleted: @escaping @MainActor ((@MainActor () async throws -> Void)?) async -> Void) {
         self.source = source
+        self.drafts = drafts
         self.calendar = calendar
         self.readOnly = readOnly
         self.calendarName = calendarName
@@ -170,6 +183,80 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
         occurrence = draft
         phase = draft.isNew ? .ready : .loading
         occurrenceBase = draft.isNew ? nil : draft
+        if let stored = restoring ?? drafts?.read(.event, key: draft.id), let body = stored.body(JarvisEventDraftBody.self) {
+            if body.occurrence.isNew {
+                apply(body, from: stored)
+            } else {
+                self.restoring = stored
+                draftStored = true
+            }
+        }
+    }
+
+    // MARK: Draft
+
+    private var draftBody: JarvisEventDraftBody {
+        JarvisEventDraftBody(scope: scope, occurrence: occurrence, occurrenceBase: occurrenceBase, series: series,
+                             seriesBase: seriesBase, seriesLoaded: seriesLoaded, repeatRule: repeatRule)
+    }
+
+    private func apply(_ body: JarvisEventDraftBody, from record: JarvisDraftRecord) {
+        scope = body.scope
+        occurrence = body.occurrence
+        occurrenceBase = body.occurrenceBase
+        series = body.series
+        seriesBase = body.seriesBase
+        seriesLoaded = body.seriesLoaded
+        repeatRule = body.repeatRule
+        idempotencyKey = record.idempotencyKey
+        touched = true
+        draftStored = true
+    }
+
+    private var worthKeeping: Bool {
+        guard !readOnly, !isDeleted, !isSplit, hasChanges else { return false }
+        if isNew { return touched && !occurrence.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return true
+    }
+
+    /// Stores the edit when there is one worth keeping and removes the file when there is not. True means the edit is
+    /// safe on disk or nothing needed keeping; false means the write failed and the edit lives only in memory.
+    @discardableResult
+    public func persistDraft() -> Bool {
+        guard let drafts, !discarded, phase == .ready || deletedOnServer else { return true }
+        let key = occurrence.id
+        guard worthKeeping else {
+            drafts.remove(.event, key: key)
+            draftStored = false
+            return true
+        }
+        do {
+            try drafts.write(draftBody.record(idempotencyKey: idempotencyKey))
+            draftStored = true
+            return true
+        } catch {
+            draftStored = false
+            return false
+        }
+    }
+
+    /// Stores the edit and reports whether it is safe, so the editor can close without asking.
+    public func keepDraft() -> Bool {
+        guard worthKeeping else { return true }
+        return drafts != nil && persistDraft() && draftStored
+    }
+
+    private static func deletedNotice(kept: Bool) -> String {
+        "This event was deleted in the calendar." + (kept ? " Your changes are kept on this phone." : "")
+    }
+
+    /// Throws the edit away on purpose: the owner asked for it.
+    public func discardDraft() {
+        discarded = true
+        draftTask?.cancel()
+        draftTask = nil
+        drafts?.remove(.event, key: occurrence.id)
+        draftStored = false
     }
 
     // MARK: Derived state
@@ -208,7 +295,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
 
     public var canSave: Bool {
         source != nil && phase == .ready && !readOnly && !isSaving && conflict == nil && !isLoadingSeries
-            && draftProblem == nil && (isNew || active.hasVersion) && hasChanges
+            && !deletedOnServer && draftProblem == nil && (isNew || active.hasVersion) && hasChanges
     }
 
     public var canDelete: Bool {
@@ -228,23 +315,81 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
             return
         }
         phase = .loading
+        let stored = restoring
+        // A stored edit is compared with the calendar's latest copy; the edit's own base decides which event to read.
+        let body = stored?.body(JarvisEventDraftBody.self)
+        let target = body.map { $0.scope == .all ? $0.series : $0.occurrence } ?? occurrence
         do {
-            let event = try await source.event(id: occurrence.id, calendarId: occurrence.calendarId)
+            let event = try await source.event(id: target.id, calendarId: target.calendarId)
             var latest = CalendarEventDraft(event)
-            latest.recurringEventId = event.recurringEventId ?? occurrence.recurringEventId
-            if latest.calendarId == nil { latest.calendarId = occurrence.calendarId }
-            occurrence = latest
-            occurrenceBase = latest
-            if latest.recurringEventId == nil {
-                repeatRule = JarvisCalendarRecurrenceDraft(rules: event.recurrence ?? [], anchor: event.start,
-                                                           calendar: repeatCalendar)
+            if body == nil {
+                latest.recurringEventId = event.recurringEventId ?? occurrence.recurringEventId
+                if latest.calendarId == nil { latest.calendarId = occurrence.calendarId }
+                occurrence = latest
+                occurrenceBase = latest
+                if latest.recurringEventId == nil {
+                    repeatRule = JarvisCalendarRecurrenceDraft(rules: event.recurrence ?? [], anchor: event.start,
+                                                               calendar: repeatCalendar)
+                }
+            } else if let stored, let body {
+                restoring = nil
+                apply(body, from: stored)
+                if latest.calendarId == nil { latest.calendarId = target.calendarId }
+                if latest.recurringEventId == nil { latest.recurringEventId = target.recurringEventId }
+                if stored.baseVersion == latest.version {
+                    touch()
+                } else if body.scope != .following, !body.repeatRule.wasEdited, active.sameContent(as: latest) {
+                    // The calendar already holds these changes: nothing is left to send.
+                    adoptLanded(latest)
+                } else {
+                    conflict = latest
+                }
             }
             failure = nil
             phase = .ready
+            if body != nil { persistDraft() }
+        } catch JarvisCalendarSourceError.notFound {
+            if let stored, let body {
+                restoring = nil
+                apply(body, from: stored)
+                deletedOnServer = true
+                failure = "This event was deleted in the calendar. Your changes are kept on this phone."
+                phase = .ready
+            } else {
+                failure = "The event could not load."
+                phase = .failed
+            }
         } catch {
-            failure = "The event could not load."
-            phase = .failed
+            if let stored, let body {
+                // Offline: the owner still sees the edit. It is sent against its own base version, so a calendar
+                // that moved on rejects it instead of being overwritten.
+                restoring = nil
+                apply(body, from: stored)
+                failure = "The calendar could not be reached. Your changes are kept on this phone."
+                phase = .ready
+            } else {
+                failure = "The event could not load."
+                phase = .failed
+            }
         }
+    }
+
+    /// The calendar already holds what was sent (a save whose answer was lost): take its copy as the new base.
+    private func adoptLanded(_ latest: CalendarEventDraft) {
+        var fresh = latest
+        fresh.isNew = false
+        if scope == .all {
+            if fresh.calendarId == nil { fresh.calendarId = series.calendarId }
+            series = fresh
+            seriesBase = fresh
+        } else {
+            if fresh.recurringEventId == nil { fresh.recurringEventId = occurrence.recurringEventId }
+            if fresh.calendarId == nil { fresh.calendarId = occurrence.calendarId }
+            occurrence = fresh
+            occurrenceBase = fresh
+        }
+        repeatRule = JarvisCalendarRecurrenceDraft(rules: fresh.recurrence ?? [], anchor: fresh.start,
+                                                   calendar: repeatCalendar)
     }
 
     /// Changes which events the edit reaches. "This event" and "This and later" share the occurrence's draft, so an
@@ -342,15 +487,28 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
         refusal = nil
         invalid = nil
         scopeNotice = nil
+        touched = true
         saveTask?.cancel()
         saveTask = nil
-        guard !isNew, scope != .following else { return }
+        scheduleDraftWrite()
+        guard !isNew, scope != .following, !deletedOnServer else { return }
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled, let self else { return }
             // From here it is a request in flight, which a later edit must not cancel.
             self.saveTask = nil
             await self.save(announcing: false)
+        }
+    }
+
+    /// The edit reaches the disk a moment after typing stops, well before the autosave sends it.
+    private func scheduleDraftWrite() {
+        guard drafts != nil else { return }
+        draftTask?.cancel()
+        draftTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            self.persistDraft()
         }
     }
 
@@ -397,6 +555,9 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
         failure = nil
         refusal = nil
         invalid = nil
+        // The edit is on disk before it is sent, so a send that never answers loses nothing.
+        persistDraft()
+        defer { persistDraft() }
         defer { isSaving = false }
         let savedScope = scope
         let draft = active
@@ -433,14 +594,61 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
             if active != baseline { touch() }
             return true
         } catch JarvisCalendarSourceError.conflict {
-            await loadLatestAfterConflict()
+            if await resolveConflict(sent: draft, scope: savedScope, ruleEdited: usesRule && sentRule.wasEdited,
+                                     source: source) {
+                await onSaved()
+                if active != baseline { touch() }
+                return true
+            }
+        } catch JarvisCalendarSourceError.notFound {
+            // The event is gone from the calendar: the edit is kept, and nothing is recreated behind the owner's back.
+            deletedOnServer = true
+            persistDraft()
+            failure = Self.deletedNotice(kept: draftStored)
         } catch JarvisCalendarSourceError.refused(let reason) {
             refusal = reason
         } catch JarvisCalendarSourceError.readOnly {
             failure = "This calendar is read only."
         } catch {
-            failure = "Could not save. Kept on this phone."
+            persistDraft()
+            failure = draftStored ? "Could not save. Kept on this phone." : "Could not save."
         }
+        return false
+    }
+
+    /// A conflict can mean the save already landed and only its answer was lost, so the event is read again before the
+    /// owner is asked. True: the calendar holds exactly this content, which is now the base. False: the owner decides
+    /// (`conflict` is set) or the notice says why the event could not be checked.
+    private func resolveConflict(sent draft: CalendarEventDraft, scope savedScope: JarvisCalendarApplyScope,
+                                 ruleEdited: Bool, source: JarvisBackendCalendarSource) async -> Bool {
+        let latest: CalendarEventDraft
+        do {
+            latest = CalendarEventDraft(try await source.event(id: draft.id, calendarId: draft.calendarId))
+        } catch JarvisCalendarSourceError.notFound {
+            deletedOnServer = true
+            persistDraft()
+            failure = Self.deletedNotice(kept: draftStored)
+            return false
+        } catch {
+            persistDraft()
+            failure = draft.isNew
+                ? "The calendar could not confirm this event." + (draftStored ? " Kept on this phone." : "")
+                : "The event changed in the calendar and its latest version could not load."
+            return false
+        }
+        if savedScope != .following, !ruleEdited, draft.sameContent(as: latest) {
+            adoptLanded(latest)
+            return true
+        }
+        if draft.isNew, scope != .all {
+            // This id already exists: the owner chooses between the calendar's event and the new one. The edit is
+            // compared with the calendar's copy, so keeping it replaces only what differs.
+            occurrence.isNew = false
+            occurrence.version = latest.version
+            occurrenceBase = latest
+            if occurrenceBase?.calendarId == nil { occurrenceBase?.calendarId = occurrence.calendarId }
+        }
+        conflict = latest
         return false
     }
 
@@ -492,6 +700,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
         repeatRule = JarvisCalendarRecurrenceDraft(rules: latest.recurrence ?? [], anchor: latest.start,
                                                    calendar: repeatCalendar)
         conflict = nil
+        persistDraft()
     }
 
     /// The owner's edits go onto the calendar's latest copy; what the owner did not touch comes from the calendar.
@@ -540,6 +749,7 @@ public struct CalendarEventDraft: Identifiable, Equatable, Sendable {
             try await source.delete(id: draft.id, version: version, calendarId: draft.calendarId,
                                     following: deletedScope == .following)
             isDeleted = true
+            discardDraft()
             var undo: (@MainActor () async throws -> Void)?
             if !wasRepeating {
                 let calendar = self.calendar

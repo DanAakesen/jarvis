@@ -9,6 +9,7 @@ struct JarvisCalendarPage: View {
     @State private var model: JarvisCalendarModel
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
     init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage, onChanged: @escaping () async -> Void) {
         self.language = language
@@ -43,7 +44,15 @@ struct JarvisCalendarPage: View {
         }
         .task(id: model.searchText) { await model.runSearch() }
         .task { await keepNowCurrent() }
-        .onDisappear { Task { await model.closeEditor() } }
+        .onAppear { model.reloadDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange)) { _ in model.reloadDrafts() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.persistEditorDraft() }
+        }
+        .onDisappear {
+            model.persistEditorDraft()
+            Task { await model.closeEditor() }
+        }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
         .confirmationDialog(
             unsavedTitle, isPresented: unsavedBinding, titleVisibility: .visible, presenting: model.unsavedPrompt
@@ -167,15 +176,30 @@ struct JarvisCalendarPage: View {
     }
 
     @ViewBuilder private var toast: some View {
-        if let message = model.toast {
-            JarvisToast(
-                text: message.text, systemImage: message.systemImage, actionTitle: message.actionTitle,
-                action: message.action.map { run in { run(); model.dismissToast() } }
-            )
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, theme.spacing.small)
-            .transition(.opacity)
+        VStack(spacing: theme.spacing.xSmall) {
+            if model.toast == nil, let newest = model.waitingDrafts.first, model.editor == nil {
+                draftsBanner(newest)
+            }
+            if let message = model.toast {
+                JarvisToast(
+                    text: message.text, systemImage: message.systemImage, actionTitle: message.actionTitle,
+                    action: message.action.map { run in { run(); model.dismissToast() } }
+                )
+                .transition(.opacity)
+            }
         }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.bottom, theme.spacing.small)
+    }
+
+    private func draftsBanner(_ newest: JarvisDraftRecord) -> some View {
+        let count = model.waitingDrafts.count
+        return JarvisStatusBanner(
+            systemImage: "tray.and.arrow.up",
+            title: count == 1 ? "1 change waiting to be sent" : "\(count) changes waiting to be sent",
+            message: "Kept on this phone. Open it to send it or discard it.",
+            actionTitle: "Review"
+        ) { Task { await model.openDraft(newest) } }
     }
 }
 

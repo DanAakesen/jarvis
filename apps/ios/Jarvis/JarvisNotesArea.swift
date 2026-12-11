@@ -114,6 +114,11 @@ struct JarvisNotesArea: View {
     @State var openingNoteRequest = UUID()
     @State var failedReads = Set<JarvisNotesReadSection>()
     @State var graphResetVersion = 0
+    /// Unsent note drafts on this phone, newest first, and the draft the open note page restores.
+    @State var noteDrafts: [JarvisDraftRecord] = []
+    @State var readerDraft: JarvisDraftRecord?
+    @State var newNoteDraft: JarvisDraftRecord?
+    @State var discardingDraft: JarvisDraftRecord?
 
     var copy: JarvisNotesCopy { JarvisNotesCopy(language: language) }
 
@@ -160,6 +165,9 @@ struct JarvisNotesArea: View {
             await search()
         }
         .task { await applyScreenshotState() }
+        .task(id: refreshVersion) { await resendDrafts() }
+        .onAppear { reloadDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange)) { _ in reloadDrafts() }
         .onDisappear {
             loadRequest = UUID()
             searchRequest = UUID()
@@ -172,13 +180,13 @@ struct JarvisNotesArea: View {
         }
         .navigationDestination(isPresented: $readerPresented) {
             if let current = reader, let client {
-                notePage(client: client, initial: current, startFolder: nil)
+                notePage(client: client, initial: current, startFolder: nil, draft: readerDraft)
                     .id(current.path)
             }
         }
         .navigationDestination(isPresented: $newNotePresented) {
             if let client {
-                notePage(client: client, initial: nil, startFolder: newNoteFolder)
+                notePage(client: client, initial: nil, startFolder: newNoteFolder, draft: newNoteDraft)
             }
         }
         .confirmationDialog(
@@ -189,6 +197,15 @@ struct JarvisNotesArea: View {
             Button(copy.cancel, role: .cancel) {}
         } message: { item in
             Text(deletionMessage(item))
+        }
+        .confirmationDialog(
+            copy.discardChangesTitle, isPresented: Binding(get: { discardingDraft != nil }, set: { if !$0 { discardingDraft = nil } }),
+            titleVisibility: .visible, presenting: discardingDraft
+        ) { record in
+            Button(copy.discardChanges, role: .destructive) { discardDraft(record) }
+            Button(copy.cancel, role: .cancel) {}
+        } message: { _ in
+            Text(copy.discardChangesMessage)
         }
         .alert(copy.title, isPresented: $noticePresented) {
             Button(copy.ok, role: .cancel) { notice = nil }
@@ -623,14 +640,55 @@ struct JarvisNotesArea: View {
             let note = try await client.readNote(path: path)
             guard !Task.isCancelled, openingNoteRequest == request else { return }
             applyReadTitle(note)
+            readerDraft = JarvisDraftStore.shared.read(.note, key: path)
             reader = note
             readerPresented = true
         } catch {
             guard !Task.isCancelled, openingNoteRequest == request else { return }
+            if let draft = JarvisDraftStore.shared.read(.note, key: path), !draft.isNew,
+               let saved = draft.body(JarvisNoteDraftBody.self) {
+                // The server cannot be read, but the owner's unsaved text is on this phone: open that.
+                readerDraft = draft
+                reader = VaultNote(path: path, content: saved.baseContent ?? saved.content, sha: draft.baseVersion ?? "", url: "")
+                readerPresented = true
+                return
+            }
             signInUnavailable = authorizationUnavailable(error)
             notice = message(for: error)
             noticePresented = true
         }
+    }
+
+    // MARK: Drafts
+
+    func reloadDrafts() {
+        noteDrafts = JarvisDraftStore.shared.all(.note)
+    }
+
+    /// Sends what earlier visits could not. Drafts an open page holds are left to that page, and a draft whose note
+    /// changed on the server stays for the owner to resolve.
+    func resendDrafts() async {
+        guard let client, !JarvisDraftStore.shared.all(.note).isEmpty else { return }
+        if await JarvisNoteDraftResender(transport: client).resendAll() > 0 {
+            await JarvisAppCache.invalidateAll(.notes)
+            refreshVersion += 1
+        }
+        reloadDrafts()
+    }
+
+    func openDraft(_ record: JarvisDraftRecord) {
+        if record.isNew {
+            newNoteFolder = record.body(JarvisNoteDraftBody.self)?.folder ?? ""
+            newNoteDraft = record
+            newNotePresented = true
+        } else {
+            Task { await openNote(path: record.key) }
+        }
+    }
+
+    func discardDraft(_ record: JarvisDraftRecord) {
+        JarvisDraftStore.shared.remove(record.kind, key: record.key)
+        reloadDrafts()
     }
 
     func setPinned(_ path: String, pinned: Bool) async {

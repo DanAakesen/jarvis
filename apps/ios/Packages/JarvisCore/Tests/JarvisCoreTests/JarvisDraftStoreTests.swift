@@ -1,0 +1,192 @@
+import XCTest
+@testable import JarvisCore
+
+final class JarvisDraftStoreTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUp() {
+        super.setUp()
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: directory)
+        super.tearDown()
+    }
+
+    private func noteRecord(_ content: String, base: String? = "v1", path: String = "Inbox/a.md",
+                            isNew: Bool = false) throws -> JarvisDraftRecord {
+        try JarvisDraftRecord(
+            kind: .note, key: path, baseVersion: base, isNew: isNew,
+            body: JarvisNoteDraftBody(path: path, content: content, baseContent: "old")
+        )
+    }
+
+    func testDraftIsWrittenAndReadBackWithItsContentVersionAndKey() throws {
+        let store = JarvisDraftStore(directory: directory)
+        let record = try noteRecord("Unsaved text")
+        try store.write(record)
+
+        let read = try XCTUnwrap(store.read(.note, key: "Inbox/a.md"))
+        XCTAssertEqual(read.baseVersion, "v1")
+        XCTAssertEqual(read.idempotencyKey, record.idempotencyKey)
+        XCTAssertEqual(read.body(JarvisNoteDraftBody.self)?.content, "Unsaved text")
+        XCTAssertEqual(store.all(.note).count, 1)
+        XCTAssertNil(store.read(.event, key: "Inbox/a.md"))
+    }
+
+    func testEventDraftKeepsTheSeriesScopeAndTheOccurrenceItWasMadeFor() throws {
+        let store = JarvisDraftStore(directory: directory)
+        let start = Date(timeIntervalSince1970: 1_797_238_800.25)
+        var occurrence = CalendarEventDraft(start: start)
+        occurrence.id = "s1_20261214T090000Z"
+        occurrence.isNew = false
+        occurrence.version = "\"occ\""
+        occurrence.title = "Daily standup"
+        let body = JarvisEventDraftBody(scope: .following, occurrence: occurrence, occurrenceBase: occurrence,
+                                        series: occurrence, seriesBase: nil, seriesLoaded: false,
+                                        repeatRule: JarvisCalendarRecurrenceDraft())
+        try store.write(body.record(idempotencyKey: "k"))
+
+        let read = try XCTUnwrap(store.read(.event, key: "s1_20261214T090000Z"))
+        let restored = try XCTUnwrap(read.body(JarvisEventDraftBody.self))
+        XCTAssertEqual(restored.scope, .following)
+        XCTAssertEqual(restored.occurrence, occurrence)
+        XCTAssertEqual(read.baseVersion, "\"occ\"")
+    }
+
+    func testAnOlderSendDoesNotRemoveANewerDraft() throws {
+        let store = JarvisDraftStore(directory: directory)
+        let sent = try noteRecord("first")
+        try store.write(sent)
+        try store.write(try noteRecord("first and more"))
+
+        XCTAssertFalse(store.removeIfUnchanged(sent))
+        XCTAssertEqual(store.read(.note, key: "Inbox/a.md")?.body(JarvisNoteDraftBody.self)?.content, "first and more")
+    }
+
+    func testDraftStaysUntilTheServerConfirmsThenIsRemoved() async throws {
+        let store = JarvisDraftStore(directory: directory)
+        let record = try noteRecord("Edited", base: "v1")
+        try store.write(record)
+        let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "old", sha: "v1", url: ""))
+        let sender = JarvisNoteDraftSender(transport: server, store: store)
+
+        await server.failNextSave()
+        let failed = await sender.send(record)
+        XCTAssertEqual(failed, .failed)
+        XCTAssertNotNil(store.read(.note, key: "Inbox/a.md"))
+
+        let confirmed = await sender.send(record)
+        XCTAssertEqual(confirmed, .confirmed)
+        XCTAssertNil(store.read(.note, key: "Inbox/a.md"))
+        let saved = await server.note(at: "Inbox/a.md")
+        XCTAssertEqual(saved?.content, "Edited")
+    }
+
+    func testNewerServerVersionIsAConflictAndNothingIsWritten() async throws {
+        let store = JarvisDraftStore(directory: directory)
+        let record = try noteRecord("My edit", base: "v1")
+        try store.write(record)
+        let server = FakeNotesServer(note: VaultNote(path: "Inbox/a.md", content: "Changed elsewhere", sha: "v2", url: ""))
+
+        let outcome = await JarvisNoteDraftSender(transport: server, store: store).send(record)
+
+        guard case .conflict(let latest) = outcome else { return XCTFail("Expected a conflict, got \(outcome)") }
+        XCTAssertEqual(latest.sha, "v2")
+        let writes = await server.saveCount
+        XCTAssertEqual(writes, 0)
+        XCTAssertNotNil(store.read(.note, key: "Inbox/a.md"))
+    }
+
+    func testRetryOfACreateWhoseAnswerWasLostDoesNotMakeASecondNote() async throws {
+        let store = JarvisDraftStore(directory: directory)
+        let record = try JarvisDraftRecord(
+            kind: .note, key: "new-1", baseVersion: nil, isNew: true,
+            body: JarvisNoteDraftBody(path: "Inbox/Idea.md", folder: "Inbox", title: "Idea", content: "Body")
+        )
+        try store.write(record)
+        let server = FakeNotesServer(note: nil)
+        let sender = JarvisNoteDraftSender(transport: server, store: store)
+
+        await server.loseNextCreateAnswer()
+        let first = await sender.send(record)
+        XCTAssertEqual(first, .confirmed)
+        XCTAssertNil(store.read(.note, key: "new-1"))
+
+        try store.write(record)
+        let retry = await sender.send(record)
+        XCTAssertEqual(retry, .confirmed)
+        let notes = await server.paths
+        XCTAssertEqual(notes, ["Inbox/Idea.md"])
+        let creates = await server.createCount
+        XCTAssertEqual(creates, 1)
+    }
+
+    func testResendSkipsADraftAnOpenPageHolds() async throws {
+        let store = JarvisDraftStore(directory: directory)
+        try store.write(try noteRecord("Held", path: "Inbox/held.md"))
+        try store.write(try noteRecord("Free", path: "Inbox/free.md"))
+        store.claim(.note, key: "Inbox/held.md")
+        let server = FakeNotesServer(notes: [
+            VaultNote(path: "Inbox/held.md", content: "old", sha: "v1", url: ""),
+            VaultNote(path: "Inbox/free.md", content: "old", sha: "v1", url: ""),
+        ])
+
+        let sent = await JarvisNoteDraftResender(transport: server, store: store).resendAll()
+
+        XCTAssertEqual(sent, 1)
+        XCTAssertNotNil(store.read(.note, key: "Inbox/held.md"))
+        XCTAssertNil(store.read(.note, key: "Inbox/free.md"))
+    }
+}
+
+private actor FakeNotesServer: JarvisNoteDraftTransport {
+    private var notes: [String: VaultNote]
+    private var failSave = false
+    private var loseCreate = false
+    private(set) var saveCount = 0
+    private(set) var createCount = 0
+
+    init(note: VaultNote?) {
+        notes = note.map { [$0.path: $0] } ?? [:]
+    }
+
+    init(notes list: [VaultNote]) {
+        notes = Dictionary(uniqueKeysWithValues: list.map { ($0.path, $0) })
+    }
+
+    var paths: [String] { notes.keys.sorted() }
+
+    func failNextSave() { failSave = true }
+    func loseNextCreateAnswer() { loseCreate = true }
+    func note(at path: String) -> VaultNote? { notes[path] }
+
+    func readNote(path: String) async throws -> VaultNote {
+        guard let note = notes[path] else { throw JarvisNotesClientError.noteNotFound }
+        return note
+    }
+
+    func createDraftNote(path: String, content: String) async throws {
+        if notes[path] != nil { throw JarvisNotesClientError.destinationExists }
+        createCount += 1
+        notes[path] = VaultNote(path: path, content: content, sha: "c\(createCount)", url: "")
+        if loseCreate {
+            loseCreate = false
+            throw JarvisNotesClientError.writeOutcomeUnknown
+        }
+    }
+
+    func saveDraftNote(path: String, content: String, sha: String) async throws {
+        if failSave {
+            failSave = false
+            throw JarvisClientError.networkFailure
+        }
+        guard let current = notes[path] else { throw JarvisNotesClientError.noteNotFound }
+        guard current.sha == sha else {
+            throw JarvisNotesClientError.noteConflict(currentSha: current.sha, content: current.content)
+        }
+        saveCount += 1
+        notes[path] = VaultNote(path: path, content: content, sha: "s\(saveCount)", url: "")
+    }
+}
