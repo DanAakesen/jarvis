@@ -32,7 +32,6 @@ export interface BackendConfig {
   codexToolModel: string;
   githubAppId?: string;
   googleTimeZone?: string;
-  xBearerToken?: string;
   /** Web search: the Tavily key (absent means the tool reports itself unavailable) and the monthly and daily provider credit caps. */
   webSearch: { tavilyApiKey?: string; monthlyCreditCap: number; dailyCreditCap: number };
   monthlyBudgetResourceId?: string;
@@ -332,7 +331,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(foundryMemoryEmbeddingDeploymentName === undefined ? {} : { foundryMemoryEmbeddingDeploymentName }),
     codexToolModel,
     ...(githubAppId === undefined ? {} : { githubAppId }),
-    ...(env.JARVIS_X_BEARER_TOKEN?.trim() ? { xBearerToken: env.JARVIS_X_BEARER_TOKEN.trim() } : {}),
     webSearch: { ...(tavilyApiKey ? { tavilyApiKey } : {}), monthlyCreditCap: webSearchMonthlyCreditCap, dailyCreditCap: webSearchDailyCreditCap },
     ...(googleTimeZone === undefined ? {} : { googleTimeZone }),
     ...(monthlyBudgetResourceId === undefined ? {} : { monthlyBudgetResourceId }),

@@ -4,6 +4,7 @@ import type { PendingXPost, XPostDeliveryStore } from '../proactive/x-watch-deli
 
 export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore & {
   recordResearchReads(ids: string[], at: Date): Promise<void>;
+  readsOnDay(utcDay: string): Promise<number>;
   receive(postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null): Promise<void>;
 } {
   function byPost(post: PendingXPost) {
@@ -19,6 +20,12 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
           ON target.utc_day=source.utc_day AND target.post_id=source.post_id
           WHEN NOT MATCHED THEN INSERT (utc_day,post_id,watch_ids,matched)
             VALUES (source.utc_day,source.post_id,'["research:recent"]',0);`);
+    },
+    async readsOnDay(utcDay) {
+      // Unique post IDs read on one UTC day by the stream and by search, as X bills them. A primary-key range seek.
+      const result = await pool.request().input('day', sql.Char(10), utcDay)
+        .query<{ reads: number }>('SELECT COUNT(*) AS reads FROM dbo.x_watch_reads WHERE utc_day=CONVERT(date,@day,23);');
+      return result.recordset[0]?.reads ?? 0;
     },
     async receive(postId, watchIds, receivedAt, notice) {
       const ids = [...new Set(watchIds)];

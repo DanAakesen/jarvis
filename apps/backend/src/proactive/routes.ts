@@ -57,6 +57,8 @@ export interface ProactiveRouteOptions {
   background?: BrainControl;
   locationStatus?: () => Promise<Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>>;
   xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
+  /** Unique X posts read on the current UTC day against the owner's cap; `received` is null before the stream has counted. */
+  xDailyPosts?: () => Promise<{ utcDay: string; received: number | null; cap: number }>;
 }
 
 function validUrl(value: unknown): value is string {
@@ -234,7 +236,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     app.get('/proactive/status', async (request, reply) => {
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation] = await Promise.all([
+      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation, xDailyPosts] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
@@ -243,6 +245,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
+        options.xDailyPosts?.().catch(() => null) ?? Promise.resolve(null),
       ]);
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
       const liveX = options.xStatus?.();
@@ -285,6 +288,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
+        xDailyPosts,
         capabilities: {
           todoWrites: options.todoWritesEnabled,
           alerts: options.alertsEnabled && options.pushEnabled,
