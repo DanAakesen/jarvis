@@ -24,7 +24,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var briefError: String?
     /// Counts sign-outs. Screens that hold values of their own clear them when it changes.
     @Published private(set) var signOutGeneration = 0
-    /// True from `signOut()` until the iPhone next answers a request. Read this, never the error text.
+    /// True from `signOut()` until a dashboard read succeeds. Read this, never the error text.
     @Published private(set) var isSignedOut = false
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
@@ -70,20 +70,12 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil) async throws -> WatchReply {
         let epoch = cacheGeneration
         do {
-            let reply = try await send(request, waitForReadiness: waitForReadiness, timeout: timeout)
-            confirmSession()
-            return reply
+            return try await send(request, waitForReadiness: waitForReadiness, timeout: timeout)
         } catch let failure as WatchFailure where failure == .signInRequired {
             // A sign-in failure from an earlier account (the epoch moved on) has already been handled.
             if epoch == cacheGeneration && !isSignedOut { signOut() }
             throw failure
         }
-    }
-    /// The iPhone answered, so the session is good.
-    private func confirmSession() {
-        sessionConfirmed = true
-        if isSignedOut { isSignedOut = false }
-        if dashboardError == WatchFailure.signInRequired.message { dashboardError = nil }
     }
     private func send(_ request: WatchRequest, waitForReadiness: Bool, timeout: Duration?) async throws -> WatchReply {
         guard request.isValid else { throw WatchFailure.invalidRequest }
@@ -244,6 +236,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             }
             saveDashboard(value)
             dashboardError = nil
+            // Only a dashboard read proves the iPhone's backend session: other replies (health, voice, dictation) can be
+            // answered from the iPhone alone. Nothing else sets sessionConfirmed or clears isSignedOut.
+            sessionConfirmed = true
+            isSignedOut = false
         } catch {
             sessionConfirmed = false
             guard epoch == cacheGeneration else { return }

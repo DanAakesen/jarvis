@@ -198,7 +198,7 @@ struct WatchRoot: View {
     /// (not yet read, or the read failed) the link is held and dropped after a minute; signed out, it is dropped at
     /// once. The screen already shows the signed-out state, and nothing starts.
     private var linkAccess: JarvisLinkAccess {
-        WatchLinkGate.access(isSignedOut: model.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
+        WatchLinkGate.access(isSignedOut: connection.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
     }
     private func applyHeld(_ outcome: JarvisHeldLinkOutcome<WatchAppLink>) {
         if case .open(let link) = outcome { open(link) }

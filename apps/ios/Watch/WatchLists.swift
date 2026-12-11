@@ -50,6 +50,7 @@ struct WatchHealthList: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showAdd = true } label: { WatchAddButtonLabel() }
                         .buttonStyle(.plain).accessibilityLabel("Add lift")
+                        .disabled(connection.isSignedOut)
                 }
             }
         }

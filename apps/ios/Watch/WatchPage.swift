@@ -1,4 +1,3 @@
-import CryptoKit
 import JarvisCore
 import SwiftUI
 
@@ -110,16 +109,6 @@ final class WatchPagedLoader<Item: Identifiable>: ObservableObject {
         failure = nil
         readAt = nil
         isLoading = false
-    }
-}
-
-/// A request id that is the same every time the same payload is sent, so a retry after a lost reply carries the id of
-/// the first attempt and the iPhone bridge can recognise it.
-enum WatchRequestID {
-    static func stable(for payload: Data) -> UUID {
-        let digest = Array(SHA256.hash(data: payload).prefix(16))
-        return UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-                           digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
     }
 }
 

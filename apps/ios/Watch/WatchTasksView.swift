@@ -21,6 +21,7 @@ struct WatchPersonalTaskEditor: View {
     @State private var includeTime = true
     @State private var remindAtDue = false
     @State private var storage: WatchTaskDraftStore?
+    @State private var attempt: (id: UUID, body: Data)?
     @State private var storagePrepared = false
     @State private var storageAvailable = false
     @State private var storageFailure: String?
@@ -401,9 +402,12 @@ struct WatchPersonalTaskEditor: View {
                    }
                 }
                 let body = try WatchCodec.encode(value)
-                // Same edit, same request id: a retry is recognised by the iPhone bridge.
-                request = .init(action: .updateWatchTask, itemID: task.id, data: body,
-                                id: WatchRequestID.stable(for: body))
+                // One id per attempt, kept only while the outcome is unknown and the content is the same, so the iPhone
+                // bridge recognises a retry. A finished attempt never lends its id: the same content sent again later (an
+                // edit reverted and made again) is a new write.
+                let id = attempt?.body == body ? attempt!.id : UUID()
+                attempt = (id, body)
+                request = .init(action: .updateWatchTask, itemID: task.id, data: body, id: id)
             } else {
                 let value: WatchTaskCreateRequest
                 if isFixture {
@@ -449,6 +453,7 @@ struct WatchPersonalTaskEditor: View {
             if connection.isSignedOut || (error as? WatchFailure) == .signInRequired { return }
             let detail = error as? WatchTaskMutationFailure
             let definitelyRejected = !requestDispatched || detail?.outcomeUnknown == false
+            if definitelyRejected { attempt = nil }
             if isFixture {
                 if task == nil { submissions.finish(rejectedWithoutSaving: definitelyRejected) }
                 if task != nil {

@@ -84,6 +84,7 @@ struct WatchTasksView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showCreate = true } label: { WatchAddButtonLabel() }
                     .buttonStyle(.plain)
+                    .disabled(connection.isSignedOut)
                     .accessibilityLabel("New task")
             }
         }
@@ -176,10 +177,13 @@ struct WatchTasksView: View {
         tickFailures[task.id] = nil
         defer { completing.remove(task.id) }
         do {
-            let sent = try ticks[task.id] ?? Tick(
-                request: .init(action: .completeWatchTask, itemID: task.id, data: WatchCodec.encode(task), flag: true),
-                version: task.version
-            )
+            // A stored attempt is only reused for the same version; a changed task is a new attempt.
+            let sent: Tick\n            if let stored = ticks[task.id], stored.version == task.version { sent = stored } else {
+                sent = try Tick(
+                    request: .init(action: .completeWatchTask, itemID: task.id, data: WatchCodec.encode(task), flag: true),
+                    version: task.version
+                )
+            }
             ticks[task.id] = sent
             let reply = try await connection.request(sent.request)
             if let detail = reply.taskError { throw detail }
@@ -372,6 +376,8 @@ struct WatchTaskDetailView: View {
         } catch {
             failure = WatchTaskPresentation.failure(error)
             needsRefresh = true
+            // A rejection is final; only an unknown outcome keeps the id for the retry.
+            if (error as? WatchTaskMutationFailure)?.outcomeUnknown == false { completion = nil }
         }
     }
 }
