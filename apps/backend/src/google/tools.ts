@@ -1649,6 +1649,11 @@ export function createGoogleModule(
               'Removing an event with other guests from the work calendar requires notifying guests, which background checks do not do. Dan can remove it in Chat or Calendar.',
             );
           }
+          if (wake && workMirror === true && (wasOptedOut || !alreadyMirrored) && otherGuests) {
+            throw new ToolRefusal(
+              'Adding an event with other guests to the work calendar requires notifying guests, which background checks do not do. Dan can add it in Chat or Calendar.',
+            );
+          }
           if (workMirror === false && !wasOptedOut) {
             patch.extendedProperties = withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_OPT_OUT_VALUE);
           } else if (workMirror === true && wasOptedOut) {

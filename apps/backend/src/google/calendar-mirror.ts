@@ -246,6 +246,8 @@ export function createPrimaryCalendarResolver(
     async resolve() {
       const nowMs = now().getTime();
       if (cachedId && nowMs - cachedAt < PRIMARY_CALENDAR_CACHE_TTL_MS) return cachedId;
+      cachedId = undefined;
+      cachedAt = 0;
       if (!inFlight) {
         inFlight = (async () => {
           try {
@@ -259,9 +261,9 @@ export function createPrimaryCalendarResolver(
               return id;
             }
           } catch {
-            // Token may lack calendarList scope or Google may be transiently unavailable; leave uncached.
+            // Token may lack calendarList scope or Google may be transiently unavailable; fail closed.
           }
-          return cachedId;
+          return undefined;
         })().finally(() => { inFlight = undefined; });
       }
       return inFlight;

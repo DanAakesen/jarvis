@@ -2044,13 +2044,18 @@ describe('work calendar mirror', () => {
       etag: '"2"', organizer: { self: true },
       extendedProperties: { private: { jarvisWorkMirror: 'off' } },
     });
+    const optedOutGuestEv = event('ev-out-guest', 'Team lunch', '11:30', '12:30', {
+      etag: '"2g"', organizer: { self: true },
+      attendees: [guestWithDetails],
+      extendedProperties: { private: { jarvisWorkMirror: 'off' } },
+    });
     const freeEv = event('ev-free', 'Free note', '12:00', '13:00', {
       etag: '"3"', organizer: { self: true }, transparency: 'transparent',
     });
     const otherOrgFreeEv = event('ev-other-free', 'Shared free', '13:00', '14:00', {
       etag: '"4"', organizer: { email: 'other@example.com' }, transparency: 'transparent',
     });
-    const google = scriptedGoogle({ events: [mirroredEv, optedOutEv, freeEv, otherOrgFreeEv] });
+    const google = scriptedGoogle({ events: [mirroredEv, optedOutEv, optedOutGuestEv, freeEv, otherOrgFreeEv] });
     const { store } = makeSettings(mirrorEmail, true);
     const tools = createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now, settingsStore: store }).tools;
     const createTool = tools.find((t) => t.name === 'calendar_create_event')!;
@@ -2067,10 +2072,13 @@ describe('work calendar mirror', () => {
     expect(google.calls.filter((c) => c.method === 'PATCH')).toEqual([]);
     expect(updateTool.receipt?.changed(alreadyOn, { eventId: 'ev-mirrored', workMirror: true })).toBeUndefined();
 
-    // In a wake, workMirror: false on a mirrored event with other guests refuses instead of writing half an opt-out.
+    // In a wake, workMirror: false or true on an event with other guests refuses instead of writing half a change.
     google.calls.length = 0;
     await expect(updateTool.execute(
       { eventId: 'ev-mirrored', workMirror: false }, makeReq(true), new AbortController().signal,
+    )).rejects.toThrow(/other guests/u);
+    await expect(updateTool.execute(
+      { eventId: 'ev-out-guest', workMirror: true }, makeReq(true), new AbortController().signal,
     )).rejects.toThrow(/other guests/u);
     expect(google.calls.filter((c) => c.method === 'PATCH')).toEqual([]);
 
