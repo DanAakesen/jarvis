@@ -460,8 +460,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             return
         }
         let palette = JarvisPalette.shared
-        let paletteChanged = primary != palette.primaryHex || secondary != palette.secondaryHex
-        if paletteChanged { palette.set(primaryHex: primary, secondaryHex: secondary) }
+        let theme = colors["theme"].flatMap(JarvisThemeID.init(rawValue:))
+        let paletteChanged = primary != palette.primaryHex || secondary != palette.secondaryHex || theme != palette.theme
+        if paletteChanged { palette.set(primaryHex: primary, secondaryHex: secondary, theme: theme) }
         if paletteChanged || profileChanged { WidgetCenter.shared.reloadAllTimelines() }
     }
 
