@@ -34,6 +34,10 @@ export interface Settings {
   presentation: {
     showWork: boolean;
   };
+  calendar: {
+    /** Jarvis sends the alert before a calendar event itself (#2413). Off by default, so the phone's calendar app does not alert twice. */
+    eventAlerts: boolean;
+  };
   homeBrief: {
     instruction: string;
     maxVisibleLines: number;
@@ -130,6 +134,7 @@ export const defaultSettings: Settings = {
   identity: { description: '' },
   aboutMe: { text: '', interview: true },
   presentation: { showWork: true },
+  calendar: { eventAlerts: false },
   homeBrief: {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
     maxVisibleLines: 3,
@@ -206,6 +211,7 @@ const settingKeys = {
   identity: { description: 'identity.description' },
   aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
+  calendar: { eventAlerts: 'calendar.event_alerts' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
   appearance: Object.fromEntries(Object.keys(appearanceFieldRegistry).map(key =>
@@ -310,6 +316,7 @@ function validSetting(
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
   }
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
+  if (area === 'calendar') return key === 'eventAlerts' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
   if (area === 'appearance') return isAppearanceFieldValue(key, value);
   if (area === 'jarvis') {
@@ -479,6 +486,10 @@ const settingsPatchSchema = {
         presentation: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { showWork: { type: 'boolean' } },
+        },
+        calendar: {
+          type: 'object', minProperties: 1, additionalProperties: true,
+          properties: { eventAlerts: { type: 'boolean' } },
         },
         decisions: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1231,6 +1242,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       } | undefined)?.settings?.presentation;
       if (presentation && typeof presentation === 'object' && !Array.isArray(presentation) &&
           presentation.showWork !== undefined && typeof presentation.showWork !== 'boolean') {
+        return reply.code(400).send({ error: 'Invalid setting value' });
+      }
+      const calendar = (request.body as {
+        settings?: { calendar?: Record<string, unknown> };
+      } | undefined)?.settings?.calendar;
+      // AJV would otherwise coerce a string such as "false" to a boolean.
+      if (calendar && typeof calendar === 'object' && !Array.isArray(calendar) &&
+          calendar.eventAlerts !== undefined && typeof calendar.eventAlerts !== 'boolean') {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
       const budget = (request.body as {

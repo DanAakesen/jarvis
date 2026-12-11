@@ -29,6 +29,13 @@ export interface SystemPushRequest {
     notificationId: string;
     expiresAt: Date;
   };
+  /** An alert before a calendar event (#2413): its own plain-text title and body, and the event a tap opens. */
+  eventAlert?: {
+    title: string;
+    body: string;
+    calendarId: string;
+    eventId: string;
+  };
 }
 
 export function reminderBatch(request: SystemPushRequest, occurrences: readonly AutomaticReminderOccurrence[], now: Date): SystemPushRequest {
@@ -91,6 +98,11 @@ function countHeadline(request: SystemPushRequest): string {
 }
 
 export function buildPushPayload(request: SystemPushRequest, now = new Date()): Buffer {
+  if (request.eventAlert) {
+    const { title, body, calendarId, eventId } = request.eventAlert;
+    return Buffer.from(JSON.stringify({ v: 2, title: shorten(singleLine(title), 60), body: shorten(singleLine(body), 80),
+      itemId: request.itemId, kind: request.kind, count: request.count, calendarId, calendarEventId: eventId }));
+  }
   if (request.kind === 'insight') {
     const detail = request.details?.[0];
     return Buffer.from(JSON.stringify({ v: 2, title: shorten(singleLine(detail?.title ?? ''), 80),

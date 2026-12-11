@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 
 export type OwnerReminderCadence = 'daily' | 'weekly';
+/** A reminder on a vault task, or an alert before a calendar event occurrence (#2413). */
+export type OwnerReminderKind = 'task' | 'calendar_event';
 export type OwnerReminderState = 'scheduled' | 'sending' | 'retrying' | 'completed' | 'cancelled' | 'failed' | 'suppressed';
 export type OwnerReminderDelivery = 'provider_accepted' | 'retrying' | 'failed' | 'suppressed' | null;
 export type OwnerReminderProviderOutcome =
@@ -35,6 +37,8 @@ export type OwnerReminderOutboxState =
 
 export interface OwnerReminderSchedule {
   id: string;
+  /** Absent means a task reminder. */
+  kind?: OwnerReminderKind;
   idempotencyKey: string;
   taskIdentity: string;
   taskTitle: string;
@@ -138,6 +142,44 @@ export interface OwnerReminderDeliveryStore {
     scheduleId: string,
     occurrenceAt: Date,
   ): Promise<OwnerReminderDeliverySummary>;
+}
+
+/** What a calendar event alert needs at delivery: where the event is and what it looked like when it was planned. */
+export interface CalendarEventAlertDetails {
+  calendarId: string;
+  eventId: string;
+  eventStart: Date;
+  allDay: boolean;
+  minutesBefore: number;
+  /** The reminder came from the calendar's default reminders, not from the event itself. */
+  usesDefault: boolean;
+  place: string;
+}
+
+export interface NewCalendarEventAlert extends CalendarEventAlertDetails {
+  /** One per event occurrence and fire time. */
+  idempotencyKey: string;
+  /** One per event occurrence. */
+  occurrenceIdentity: string;
+  title: string;
+  fireAt: Date;
+  localTime: string;
+}
+
+export type CalendarEventAlertCancelReason = 'event_changed' | 'alerts_off';
+
+export const calendarEventAlertLimit = 200;
+
+export interface CalendarEventAlertStore {
+  /**
+   * Plans the alert for one occurrence and fire time, or returns the one already planned (`created: false`). An alert
+   * cancelled because its event changed or alerts were switched off is planned again when that time is wanted again.
+   */
+  planCalendarEventAlert(candidate: NewCalendarEventAlert, now: Date): Promise<{ schedule: OwnerReminderSchedule; created: boolean }>;
+  /** Alerts still waiting for their time (state `scheduled`), soonest first. */
+  scheduledCalendarEventAlerts(limit: number): Promise<{ schedule: OwnerReminderSchedule; details: CalendarEventAlertDetails }[]>;
+  calendarEventAlert(id: string): Promise<CalendarEventAlertDetails | null>;
+  cancelCalendarEventAlert(id: string, reason: CalendarEventAlertCancelReason): Promise<boolean>;
 }
 
 export interface OwnerReminderStore {
@@ -246,6 +288,13 @@ function copy(schedule: OwnerReminderSchedule): OwnerReminderSchedule {
   };
 }
 
+function eventAlertDetails(value: CalendarEventAlertDetails): CalendarEventAlertDetails {
+  return {
+    calendarId: value.calendarId, eventId: value.eventId, eventStart: new Date(value.eventStart), allDay: value.allDay,
+    minutesBefore: value.minutesBefore, usesDefault: value.usesDefault, place: value.place,
+  };
+}
+
 interface MemoryDelivery {
   id: string;
   scheduleId: string;
@@ -270,11 +319,12 @@ export function createMemoryOwnerReminderStore(options: {
     registrationId: string;
     deviceToken: string;
   }[];
-} = {}): OwnerReminderStore & OwnerReminderDeliveryStore & {
+} = {}): OwnerReminderStore & OwnerReminderDeliveryStore & CalendarEventAlertStore & {
   snapshot(): OwnerReminderSchedule[];
   deliverySnapshot(): MemoryDelivery[];
 } {
   const schedules = new Map<string, OwnerReminderSchedule>();
+  const eventDetails = new Map<string, CalendarEventAlertDetails>();
   const deliveries = new Map<string, MemoryDelivery>();
   const deliverySnapshots = new Set<string>();
   const deliverySummary = (scheduleId: string, occurrenceAt: Date) => summarizeOwnerReminderDeliveries(
@@ -282,6 +332,30 @@ export function createMemoryOwnerReminderStore(options: {
       .filter((delivery) => delivery.scheduleId === scheduleId &&
         delivery.occurrenceAt.getTime() === occurrenceAt.getTime()),
   );
+  const isActive = (state: OwnerReminderState) => state === 'scheduled' || state === 'sending' || state === 'retrying';
+  const suppressOpenDeliveries = (id: string, lastResult: 'cancelled' | 'rescheduled') => {
+    for (const delivery of deliveries.values()) {
+      if (delivery.scheduleId === id && delivery.state !== 'accepted' && delivery.state !== 'failed' &&
+          delivery.state !== 'expired' && delivery.state !== 'invalid_token' && delivery.state !== 'suppressed') {
+        Object.assign(delivery, { state: 'suppressed', lastResult, nextAttemptAt: null, claimToken: null, leaseUntil: null });
+      }
+    }
+  };
+  const cancelWith = (id: string, reason: 'cancelled' | CalendarEventAlertCancelReason, kind?: OwnerReminderKind) => {
+    const schedule = schedules.get(id);
+    if (!schedule || schedule.state !== 'scheduled' && schedule.state !== 'retrying') return false;
+    if (kind && (schedule.kind ?? 'task') !== kind) return false;
+    suppressOpenDeliveries(id, 'cancelled');
+    Object.assign(schedule, {
+      state: 'cancelled',
+      reason,
+      claimToken: null,
+      leaseUntil: null,
+      nextAttemptAt: null,
+      updatedAt: new Date(),
+    });
+    return true;
+  };
   const updateDelivery = (id: string, claimToken: string, update: Partial<MemoryDelivery>): boolean => {
     const delivery = deliveries.get(id);
     if (!delivery || delivery.state !== 'sending' || delivery.claimToken !== claimToken) return false;
@@ -292,12 +366,13 @@ export function createMemoryOwnerReminderStore(options: {
     async create(candidate, now) {
       const previous = [...schedules.values()].find(({ idempotencyKey }) => idempotencyKey === candidate.idempotencyKey);
       if (previous) return { schedule: copy(previous), created: false };
-      const active = [...schedules.values()].filter(({ state }) =>
-        state === 'scheduled' || state === 'sending' || state === 'retrying').length;
+      const active = [...schedules.values()].filter(({ state, kind }) =>
+        (kind ?? 'task') === 'task' && isActive(state)).length;
       if (active >= 100) throw new RangeError('Owner reminder limit reached');
       const schedule: OwnerReminderSchedule = {
         ...candidate,
         id: randomUUID(),
+        kind: 'task',
         state: 'scheduled',
         reason: null,
         verifyAttempts: 0,
@@ -321,7 +396,8 @@ export function createMemoryOwnerReminderStore(options: {
     },
     async list(limit) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new RangeError('Invalid reminder limit');
-      return [...schedules.values()]
+      // Calendar event alerts are not task reminders: the reminder tool never lists, moves or cancels them.
+      return [...schedules.values()].filter(({ kind }) => (kind ?? 'task') === 'task')
         .sort((left, right) => {
           const active = (state: OwnerReminderState) =>
             state === 'scheduled' || state === 'sending' || state === 'retrying';
@@ -345,19 +421,7 @@ export function createMemoryOwnerReminderStore(options: {
     async updateScheduled(id, update) {
       const schedule = schedules.get(id);
       if (!schedule || schedule.state !== 'scheduled' && schedule.state !== 'retrying') return false;
-      for (const delivery of deliveries.values()) {
-        if (delivery.scheduleId === id && delivery.state !== 'accepted' &&
-            delivery.state !== 'failed' && delivery.state !== 'expired' &&
-            delivery.state !== 'invalid_token' && delivery.state !== 'suppressed') {
-          Object.assign(delivery, {
-            state: 'suppressed',
-            lastResult: 'rescheduled',
-            nextAttemptAt: null,
-            claimToken: null,
-            leaseUntil: null,
-          });
-        }
-      }
+      suppressOpenDeliveries(id, 'rescheduled');
       Object.assign(schedule, update, {
         state: 'scheduled',
         reason: null,
@@ -375,32 +439,7 @@ export function createMemoryOwnerReminderStore(options: {
       return true;
     },
     async cancel(id) {
-      const schedule = schedules.get(id);
-      if (!schedule || schedule.state !== 'scheduled' &&
-          schedule.state !== 'retrying') return false;
-      for (const delivery of deliveries.values()) {
-        if (delivery.scheduleId === id && delivery.state !== 'accepted' &&
-            delivery.state !== 'failed' &&
-            delivery.state !== 'expired' && delivery.state !== 'invalid_token' &&
-            delivery.state !== 'suppressed') {
-          Object.assign(delivery, {
-            state: 'suppressed',
-            lastResult: 'cancelled',
-            nextAttemptAt: null,
-            claimToken: null,
-            leaseUntil: null,
-          });
-        }
-      }
-      Object.assign(schedule, {
-        state: 'cancelled',
-        reason: 'cancelled',
-        claimToken: null,
-        leaseUntil: null,
-        nextAttemptAt: null,
-        updatedAt: new Date(),
-      });
-      return true;
+      return cancelWith(id, 'cancelled');
     },
     async earliestFireAt() {
       const earliest = [...schedules.values()]
@@ -615,6 +654,51 @@ export function createMemoryOwnerReminderStore(options: {
     },
     async nativeDeliverySummary(scheduleId, occurrenceAt) {
       return deliverySummary(scheduleId, occurrenceAt);
+    },
+    async planCalendarEventAlert(candidate, now) {
+      const previous = [...schedules.values()].find(({ idempotencyKey }) => idempotencyKey === candidate.idempotencyKey);
+      if (previous) {
+        const reopen = previous.state === 'cancelled' &&
+          (previous.reason === 'event_changed' || previous.reason === 'alerts_off') &&
+          previous.fireAt.getTime() > now.getTime();
+        if (!reopen) return { schedule: copy(previous), created: false };
+        Object.assign(previous, {
+          taskTitle: candidate.title, state: 'scheduled', reason: null, verifyAttempts: 0, sendAttempts: 0,
+          nextAttemptAt: null, lastDelivery: null, lastProvider: null, lastProviderOutcome: null,
+          lastProviderStatusCode: null, recipientCount: 0, acceptedRecipientCount: 0, updatedAt: new Date(now),
+        });
+        eventDetails.set(previous.id, eventAlertDetails(candidate));
+        return { schedule: copy(previous), created: true };
+      }
+      const active = [...schedules.values()].filter(({ state, kind }) => kind === 'calendar_event' && isActive(state)).length;
+      if (active >= calendarEventAlertLimit) throw new RangeError('Calendar event alert limit reached');
+      const schedule: OwnerReminderSchedule = {
+        id: randomUUID(), kind: 'calendar_event', idempotencyKey: candidate.idempotencyKey,
+        taskIdentity: candidate.occurrenceIdentity, taskTitle: candidate.title, fireAt: new Date(candidate.fireAt),
+        localTime: candidate.localTime, anchorDate: null, cadence: null, untilTaskDone: false, state: 'scheduled',
+        reason: null, verifyAttempts: 0, sendAttempts: 0, nextAttemptAt: null, itemId: null, lastFireAt: null,
+        lastDelivery: null, lastProvider: null, lastProviderOutcome: null, lastProviderStatusCode: null,
+        recipientCount: 0, acceptedRecipientCount: 0, claimToken: null, leaseUntil: null,
+        createdAt: new Date(now), updatedAt: new Date(now),
+      };
+      schedules.set(schedule.id, schedule);
+      eventDetails.set(schedule.id, eventAlertDetails(candidate));
+      return { schedule: copy(schedule), created: true };
+    },
+    async scheduledCalendarEventAlerts(limit) {
+      if (!Number.isInteger(limit) || limit < 1 || limit > calendarEventAlertLimit) throw new RangeError('Invalid alert limit');
+      return [...schedules.values()]
+        .filter(({ kind, state, id }) => kind === 'calendar_event' && state === 'scheduled' && eventDetails.has(id))
+        .sort((left, right) => left.fireAt.getTime() - right.fireAt.getTime())
+        .slice(0, limit)
+        .map((schedule) => ({ schedule: copy(schedule), details: eventAlertDetails(eventDetails.get(schedule.id)!) }));
+    },
+    async calendarEventAlert(id) {
+      const details = eventDetails.get(id);
+      return details ? eventAlertDetails(details) : null;
+    },
+    async cancelCalendarEventAlert(id, reason) {
+      return cancelWith(id, reason, 'calendar_event');
     },
     snapshot() {
       return [...schedules.values()].map(copy);

@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
     @State private var replyOpenRevision = 0
+    @State private var calendarOpenRequest: JarvisCalendarOpenRequest?
     @State private var shell = JarvisShellModel()
     @StateObject private var keyboard = JarvisKeyboardObserver()
     private let chatClient: JarvisClient?
@@ -494,7 +495,10 @@ struct ContentView: View {
                 onSyncAppleHealth: refreshAppleHealth
             )
         } else if destination == .calendar {
-            JarvisCalendarPage(source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language) {
+            JarvisCalendarPage(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                openRequest: $calendarOpenRequest
+            ) {
                 await todayModel.refresh(force: true)
             }
         } else if destination == .chat {
@@ -629,6 +633,10 @@ struct ContentView: View {
             openingReplyTarget = replyTarget
             replyOpenRevision += 1
             navigate(to: .chat)
+        case .calendarEvent(let event):
+            openingProactiveItemID = nil
+            calendarOpenRequest = JarvisCalendarOpenRequest(target: event)
+            navigate(to: .calendar)
         }
     }
 

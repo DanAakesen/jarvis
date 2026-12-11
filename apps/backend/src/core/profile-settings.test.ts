@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { readSettings, validateSettingsPatch } from './settings.js';
+import { describe, expect, it, vi } from 'vitest';
+import { flattenSettings, readSettings, validateSettingsPatch, type SettingsPatch } from './settings.js';
+import { fallbackModelCatalogue } from './model-catalog.js';
 import { applySettingsPatch, updateProfileTool } from './settings-tools.js';
 import type { FastifyRequest } from 'fastify';
 import { isWakeTool } from './tool-registry.js';
@@ -16,6 +17,27 @@ describe('shared profile settings', () => {
     expect((await readSettings(store)).memory.captureHealthAndFinance).toBe(true);
     await expect(applySettingsPatch({ jarvisPi: 'wake' } as unknown as FastifyRequest, patch, new AbortController().signal))
       .rejects.toThrow('Personal Memory preferences');
+  });
+
+  it('keeps calendar event alerts off until the owner switches them on, also through update_settings in Chat', async () => {
+    const stored: Record<string, string> = {};
+    const store = {
+      read: async () => stored,
+      write: async (patch: SettingsPatch) => {
+        for (const { key, value } of flattenSettings(patch)) stored[key] = value;
+      },
+    };
+    expect((await readSettings(store)).calendar.eventAlerts).toBe(false);
+    expect(validateSettingsPatch({ calendar: { eventAlerts: 'true' } })).toBeNull();
+    const publish = vi.fn();
+    const request = {
+      server: { settingsStore: store, modelCatalogue: { read: async () => fallbackModelCatalogue() }, nowEventHub: { publish } },
+    } as unknown as FastifyRequest;
+    await applySettingsPatch(request, { calendar: { eventAlerts: true } }, new AbortController().signal);
+    expect(stored['calendar.event_alerts']).toBe('true');
+    expect((await readSettings(store)).calendar.eventAlerts).toBe(true);
+    // The planner listens for this to plan the alerts at once.
+    expect(publish).toHaveBeenCalledWith({ type: 'settings_changed' });
   });
 
   it('accepts a bounded About me field and includes it in global reads', async () => {

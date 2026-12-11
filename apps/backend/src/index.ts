@@ -176,6 +176,7 @@ import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/bud
 import { createGoogleApiClient } from './google/api-client.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
+import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
 import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
@@ -404,7 +405,9 @@ try {
   const googleSecretClient = config.googleTimeZone && config.keyVaultUri && credential
     ? new SecretClient(config.keyVaultUri, credential)
     : undefined;
-  const googleApiClient = config.googleTimeZone && googleSecretClient
+  // A calendar write through Jarvis (tools or the owner Calendar API) re-plans event alerts at once (#2413).
+  let triggerEventAlertPlanning: () => void = () => {};
+  const rawGoogleApiClient = config.googleTimeZone && googleSecretClient
     ? createGoogleApiClient({
       tokens: createGoogleTokenProvider({
         getCredentials: async (): Promise<GoogleOAuthCredentials> => {
@@ -442,6 +445,9 @@ try {
         },
       }),
     })
+    : undefined;
+  const googleApiClient = rawGoogleApiClient
+    ? withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning())
     : undefined;
   const googleModule = googleApiClient
     ? createGoogleModule(googleApiClient, { timeZone: config.googleTimeZone! })
@@ -2147,7 +2153,8 @@ try {
       },
     } : {}),
     ...(alertPushStore ? { pushStore: alertPushStore } : {}),
-    ...(ownerReminderStore ? { ownerReminderStore } : {}),
+    ...(ownerReminderStore ? { ownerReminderStore, calendarEventAlertStore: ownerReminderStore } : {}),
+    registerEventAlertTrigger: (trigger: () => void) => { triggerEventAlertPlanning = trigger; },
     ...(alertPushSender ? { systemPushSender: alertPushSender } : {}),
     registerReminderWakeHandler: (handler: (fireAt: Date) => void) => { scheduleOwnerReminderWake = handler; },
     pushEnabled: config.pushEnabled,
@@ -2155,6 +2162,8 @@ try {
     now: () => new Date(),
     logger,
   });
+  // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
+  app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,
     settingsStore,

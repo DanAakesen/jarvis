@@ -12,7 +12,8 @@ import { dayKey, isQuietHour, localDateTimeInstant, localTimeLabel } from './tim
 import type { FindingInput } from './store.js';
 import type { SuggestionScope } from './types.js';
 import { findingAllowed, proactiveSourceAllowed } from './policy.js';
-import type { OwnerReminderSchedule, OwnerReminderStore } from './owner-reminder-store.js';
+import type { CalendarEventAlertDetails, CalendarEventAlertStore, OwnerReminderSchedule, OwnerReminderStore } from './owner-reminder-store.js';
+import { eventAlertFinding, eventAlertNotificationId, eventAlertText, type EventAlertCheck } from './calendar-event-alerts.js';
 import { reminderFailureEvent } from './events/producers.js';
 import type { ProactiveEventSink } from './events/types.js';
 
@@ -24,6 +25,7 @@ const maxDueRows = 20;
 const maxPendingRows = 100;
 const maxHealthReminders = 8;
 const ownerClaimLeaseMs = 2 * 60_000;
+const eventCheckRetryMs = 60_000;
 type VaultReader = Pick<ReturnType<typeof createGitHubVaultClient>, 'tree' | 'read'>;
 
 export interface ReminderTickerLogger {
@@ -135,6 +137,12 @@ export function createReminderTicker(options: {
   send: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome>;
   /** Where an explicit reminder whose delivery ended failed is reported, so the brain can tell Dan. */
   events?: ProactiveEventSink;
+  /** Calendar event alerts (#2413), which share the owner reminder schedule and outbox. */
+  eventAlerts?: {
+    store: Pick<CalendarEventAlertStore, 'calendarEventAlert'>;
+    enabled: () => Promise<boolean>;
+    check: (details: CalendarEventAlertDetails, signal: AbortSignal) => Promise<EventAlertCheck>;
+  };
   now: () => Date;
   logger?: ReminderTickerLogger;
 }) {
@@ -376,6 +384,220 @@ export function createReminderTicker(options: {
     }
   }
 
+  /**
+   * Sends one claimed owner reminder occurrence (a task reminder or a calendar event alert) through the reminder outbox and
+   * stores what happened on its schedule row. Returns false when the tick should stop.
+   */
+  async function deliverOwnerOccurrence(input: {
+    schedule: OwnerReminderSchedule;
+    finding: FindingInput;
+    title: string;
+    next: Date | null;
+    now: Date;
+    signal: AbortSignal;
+    taskTitle?: string;
+    eventAlert?: SystemPushRequest['eventAlert'];
+  }): Promise<boolean> {
+    const schedules = options.ownerReminders!;
+    const { schedule, next, now, signal } = input;
+    const subscriptions = await options.pushStore.listSubscriptions(options.ownerObjectId);
+    if (signal.aborted) return false;
+    const stillClaimed = await schedules.get(schedule.id);
+    if (stillClaimed?.state !== 'sending' || stillClaimed.claimToken !== schedule.claimToken) return true;
+    const noCurrentRecipient = subscriptions.length === 0 && !await options.hasNativeRecipients?.();
+    const item = await options.store.items.upsertFinding(input.finding);
+    if (noCurrentRecipient && schedule.recipientCount === 0 && schedule.sendAttempts === 0) {
+      await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+        state: next ? 'scheduled' : 'suppressed',
+        ...(next ? { fireAt: next } : {}),
+        itemId: item.id,
+        lastFireAt: schedule.fireAt,
+        reason: 'no_subscription',
+        lastDelivery: 'suppressed',
+        lastProvider: null,
+        lastProviderOutcome: 'no_subscription',
+        lastProviderStatusCode: null,
+        recipientCount: 0,
+        acceptedRecipientCount: 0,
+        sendAttempts: 0,
+      });
+      return true;
+    }
+    if (signal.aborted) return false;
+    const latestClaim = await schedules.get(schedule.id);
+    if (latestClaim?.state !== 'sending' || latestClaim.claimToken !== schedule.claimToken) return true;
+    const outcome = await options.send({
+      kind: 'owner_reminder',
+      ownerRequested: true,
+      count: 1,
+      itemId: item.id,
+      origin: 'proactive_reminder',
+      details: [{ title: input.title, dueAt: null }],
+      ...(input.eventAlert ? { eventAlert: input.eventAlert } : {}),
+      ownerReminderDelivery: {
+        scheduleId: schedule.id,
+        claimToken: schedule.claimToken!,
+        occurrenceAt: schedule.fireAt,
+        notificationId: input.eventAlert ? eventAlertNotificationId(schedule) : ownerReminderNotificationId(schedule),
+        expiresAt: new Date(now.getTime() + 60 * 60_000),
+      },
+    }, signal);
+    if (outcome.status === 'sent') {
+      await options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode);
+      const evidence = outcome.deliveryEvidence;
+      await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+        state: schedule.cadence && next ? 'scheduled' : 'completed',
+        reason: null,
+        sendAttempts: evidence?.attemptCount ?? Math.max(1, schedule.sendAttempts + 1),
+        nextAttemptAt: null,
+        itemId: item.id,
+        lastDelivery: 'provider_accepted',
+        lastFireAt: schedule.fireAt,
+        lastProvider: outcome.provider ?? (evidence ? 'apns' : null),
+        lastProviderOutcome: outcome.providerOutcome ?? evidence?.providerOutcome ?? 'provider_accepted',
+        lastProviderStatusCode: outcome.statusCode,
+        recipientCount: evidence?.recipientCount ?? Math.max(outcome.accepted, outcome.attempted),
+        acceptedRecipientCount: evidence?.acceptedRecipientCount ?? outcome.accepted,
+        ...(next ? { fireAt: next } : {}),
+        ...(input.taskTitle !== undefined ? { taskTitle: input.taskTitle } : {}),
+      });
+    } else if (outcome.status === 'failed') {
+      await options.pushStore.updateItemDelivery(item.id, 'failed', outcome.statusCode);
+      const evidence = outcome.deliveryEvidence;
+      const sendAttempts = evidence?.attemptCount ??
+        Math.min(255, schedule.sendAttempts + 1);
+      const retryAt = evidence?.nextAttemptAt ??
+        (outcome.reason === 'provider_unavailable' && sendAttempts < 2
+          ? new Date(options.now().getTime() + retryDelayMs)
+          : null);
+      const suppressed = outcome.reason === 'apns_invalid_token' ||
+        outcome.reason === 'registration_removed' ||
+        outcome.reason === 'registration_expired' ||
+        outcome.reason === 'delivery_expired';
+      const reason = retryAt ? outcome.reason : outcome.reason === 'retry_exhausted' ||
+        outcome.reason === 'provider_unavailable' && sendAttempts >= 2
+        ? 'retries_exhausted'
+        : outcome.reason === 'delivery_expired' ? 'missed_time' : outcome.reason;
+      const providerOutcome = outcome.providerOutcome ?? (
+        outcome.reason === 'retry_exhausted' ? 'retry_exhausted' :
+          outcome.reason === 'delivery_evidence_unavailable' ? 'delivery_evidence_unavailable' :
+          outcome.reason === 'delivery_expired' ? 'delivery_expired' :
+          outcome.reason === 'apns_invalid_token' ? 'apns_invalid_token' :
+            outcome.reason === 'registration_removed' ? 'registration_removed' :
+              outcome.reason === 'registration_expired' ? 'registration_expired' :
+                outcome.reason === 'provider_rejected' ? 'provider_rejected' :
+                  outcome.reason === 'provider_unavailable' ? 'provider_unavailable' :
+                    'delivery_failed'
+      );
+      const recipientCount = evidence?.recipientCount ?? Math.max(outcome.attempted, 0);
+      const acceptedRecipientCount = evidence?.acceptedRecipientCount ?? outcome.accepted;
+      const finished = await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+        state: retryAt ? 'retrying' : suppressed ? 'suppressed' : 'failed',
+        reason,
+        sendAttempts,
+        nextAttemptAt: retryAt,
+        itemId: item.id,
+        lastDelivery: retryAt ? 'retrying' : suppressed ? 'suppressed' : 'failed',
+        lastProvider: outcome.provider ?? (evidence ? 'apns' : null),
+        lastProviderOutcome: providerOutcome,
+        lastProviderStatusCode: outcome.statusCode,
+        recipientCount,
+        acceptedRecipientCount,
+      });
+      // A retry is not the end of delivery. Once the row says it ended without a device, the brain is told, once.
+      if (finished && !retryAt) {
+        await reportDeliveryFailed({
+          scheduleId: schedule.id,
+          occurrenceAt: schedule.fireAt,
+          title: input.title,
+          reason,
+          providerOutcome,
+          attempts: sendAttempts,
+          recipients: recipientCount,
+          accepted: acceptedRecipientCount,
+          ...(input.eventAlert ? { calendarEvent: true as const } : {}),
+        });
+      }
+    } else if (outcome.reason === 'no_subscription') {
+      await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+        state: next ? 'scheduled' : 'suppressed',
+        ...(next ? {fireAt: next} : {}),
+        lastFireAt: schedule.fireAt,
+        reason: 'no_subscription',
+        lastDelivery: 'suppressed',
+        lastProvider: outcome.provider ?? null,
+        lastProviderOutcome: 'no_subscription',
+        lastProviderStatusCode: outcome.statusCode,
+        recipientCount: 0,
+        acceptedRecipientCount: 0,
+        sendAttempts: outcome.deliveryEvidence?.attemptCount ?? schedule.sendAttempts,
+        itemId: item.id,
+      });
+    }
+    return !signal.aborted;
+  }
+
+  /** Alerts before calendar events (#2413): each one reads its event again and goes out only while it is unchanged. */
+  async function processEventAlerts(claimed: readonly OwnerReminderSchedule[], now: Date, signal: AbortSignal): Promise<void> {
+    const schedules = options.ownerReminders!;
+    const alerts = options.eventAlerts;
+    // An unreadable setting is neither on nor off: the alert waits briefly like an unreadable event.
+    const enabled = alerts === undefined ? false : await alerts.enabled().catch(() => undefined);
+    const waitBriefly = (schedule: OwnerReminderSchedule) => {
+      const verifyAttempts = Math.min(255, schedule.verifyAttempts + 1);
+      return schedules.finishClaim(schedule.id, schedule.claimToken!, {
+        state: verifyAttempts < 3 ? 'retrying' : 'suppressed',
+        reason: verifyAttempts < 3 ? 'event_unavailable' : 'verification_exhausted',
+        verifyAttempts,
+        ...(verifyAttempts < 3 ? { nextAttemptAt: new Date(now.getTime() + eventCheckRetryMs) } : { lastDelivery: 'suppressed' as const }),
+      });
+    };
+    for (const schedule of claimed) {
+      if (signal.aborted) return;
+      const current = await schedules.get(schedule.id);
+      if (current?.state !== 'sending' || current.claimToken !== schedule.claimToken) continue;
+      if (enabled === undefined) {
+        await waitBriefly(schedule);
+        continue;
+      }
+      const details = enabled ? await alerts!.store.calendarEventAlert(schedule.id) : null;
+      if (!enabled || !details) {
+        await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+          state: 'cancelled', reason: enabled ? 'event_changed' : 'alerts_off',
+        });
+        continue;
+      }
+      if (now.getTime() >= details.eventStart.getTime()) {
+        // Late past the start is not an alert any more; the row says it was missed.
+        await schedules.finishClaim(schedule.id, schedule.claimToken!, {
+          state: 'suppressed', reason: 'missed_time', lastDelivery: 'suppressed',
+        });
+        continue;
+      }
+      const check = await alerts!.check(details, AbortSignal.any([signal, AbortSignal.timeout(verifyTimeoutMs)]));
+      if (signal.aborted) return;
+      if (check.state === 'changed') {
+        await schedules.finishClaim(schedule.id, schedule.claimToken!, { state: 'cancelled', reason: 'event_changed' });
+        continue;
+      }
+      if (check.state === 'unavailable') {
+        // Without a fresh read the alert could name an old time, so it waits briefly and is not sent unchecked.
+        await waitBriefly(schedule);
+        continue;
+      }
+      const text = eventAlertText(check, now);
+      if (!await deliverOwnerOccurrence({
+        schedule,
+        finding: eventAlertFinding(schedule, text, check, now),
+        title: text.title,
+        next: null,
+        now,
+        signal,
+        eventAlert: { ...text, calendarId: details.calendarId, eventId: details.eventId },
+      })) return;
+    }
+  }
+
   async function processOwnerDue(now: Date, signal: AbortSignal): Promise<void> {
     const schedules = options.ownerReminders;
     if (!schedules) return;
@@ -390,13 +612,17 @@ export function createReminderTicker(options: {
       lastDelivery: 'suppressed',
     })));
     if (active.length === 0 || signal.aborted) return;
+    const eventAlerts = active.filter(({ kind }) => kind === 'calendar_event');
+    const tasks = active.filter(({ kind }) => kind !== 'calendar_event');
+    if (eventAlerts.length > 0) await processEventAlerts(eventAlerts, now, signal);
+    if (tasks.length === 0 || signal.aborted) return;
 
     let todos: Awaited<ReturnType<typeof readVaultTasks>>;
     try {
       todos = await readTodos(options.vault, signal);
     } catch {
       if (signal.aborted) return;
-      await Promise.all(active.map((schedule) => {
+      await Promise.all(tasks.map((schedule) => {
         const verifyAttempts = Math.min(255, schedule.verifyAttempts + 1);
         return schedules.finishClaim(schedule.id, schedule.claimToken!, {
           state: verifyAttempts < 3 ? 'retrying' : 'suppressed',
@@ -410,7 +636,7 @@ export function createReminderTicker(options: {
       return;
     }
 
-    for (const schedule of active) {
+    for (const schedule of tasks) {
       if (signal.aborted) return;
       const current = await schedules.get(schedule.id);
       if (current?.state !== 'sending' || current.claimToken !== schedule.claimToken) continue;
@@ -429,142 +655,15 @@ export function createReminderTicker(options: {
         });
         continue;
       }
-      const subscriptions = await options.pushStore.listSubscriptions(options.ownerObjectId);
-      if (signal.aborted) return;
-      const stillClaimed = await schedules.get(schedule.id);
-      if (stillClaimed?.state !== 'sending' || stillClaimed.claimToken !== schedule.claimToken) continue;
-      const noCurrentRecipient = subscriptions.length === 0 && !await options.hasNativeRecipients?.();
-      const item = await options.store.items.upsertFinding(ownerReminderFinding(schedule, task!, now));
-      if (noCurrentRecipient && schedule.recipientCount === 0 && schedule.sendAttempts === 0) {
-        const next = nextOwnerOccurrence(schedule, now);
-        await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: next ? 'scheduled' : 'suppressed',
-          ...(next ? { fireAt: next } : {}),
-          itemId: item.id,
-          lastFireAt: schedule.fireAt,
-          reason: 'no_subscription',
-          lastDelivery: 'suppressed',
-          lastProvider: null,
-          lastProviderOutcome: 'no_subscription',
-          lastProviderStatusCode: null,
-          recipientCount: 0,
-          acceptedRecipientCount: 0,
-          sendAttempts: 0,
-        });
-        continue;
-      }
-      if (signal.aborted) return;
-      const latestClaim = await schedules.get(schedule.id);
-      if (latestClaim?.state !== 'sending' || latestClaim.claimToken !== schedule.claimToken) continue;
-      const outcome = await options.send({
-        kind: 'owner_reminder',
-        ownerRequested: true,
-        count: 1,
-        itemId: item.id,
-        origin: 'proactive_reminder',
-        details: [{ title: reminderTitle(task!.text), dueAt: null }],
-        ownerReminderDelivery: {
-          scheduleId: schedule.id,
-          claimToken: schedule.claimToken!,
-          occurrenceAt: schedule.fireAt,
-          notificationId: ownerReminderNotificationId(schedule),
-          expiresAt: new Date(now.getTime() + 60 * 60_000),
-        },
-      }, signal);
-      if (outcome.status === 'sent') {
-        await options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode);
-        const next = nextOwnerOccurrence(schedule, now);
-        const evidence = outcome.deliveryEvidence;
-        await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: schedule.cadence && next ? 'scheduled' : 'completed',
-          reason: null,
-          sendAttempts: evidence?.attemptCount ?? Math.max(1, schedule.sendAttempts + 1),
-          nextAttemptAt: null,
-          itemId: item.id,
-          lastDelivery: 'provider_accepted',
-          lastFireAt: schedule.fireAt,
-          lastProvider: outcome.provider ?? (evidence ? 'apns' : null),
-          lastProviderOutcome: outcome.providerOutcome ?? evidence?.providerOutcome ?? 'provider_accepted',
-          lastProviderStatusCode: outcome.statusCode,
-          recipientCount: evidence?.recipientCount ?? Math.max(outcome.accepted, outcome.attempted),
-          acceptedRecipientCount: evidence?.acceptedRecipientCount ?? outcome.accepted,
-          ...(next ? { fireAt: next } : {}),
-          ...(task!.text !== schedule.taskTitle ? { taskTitle: task!.text } : {}),
-        });
-      } else if (outcome.status === 'failed') {
-        await options.pushStore.updateItemDelivery(item.id, 'failed', outcome.statusCode);
-        const evidence = outcome.deliveryEvidence;
-        const sendAttempts = evidence?.attemptCount ??
-          Math.min(255, schedule.sendAttempts + 1);
-        const retryAt = evidence?.nextAttemptAt ??
-          (outcome.reason === 'provider_unavailable' && sendAttempts < 2
-            ? new Date(options.now().getTime() + retryDelayMs)
-            : null);
-        const suppressed = outcome.reason === 'apns_invalid_token' ||
-          outcome.reason === 'registration_removed' ||
-          outcome.reason === 'registration_expired' ||
-          outcome.reason === 'delivery_expired';
-        const reason = retryAt ? outcome.reason : outcome.reason === 'retry_exhausted' ||
-          outcome.reason === 'provider_unavailable' && sendAttempts >= 2
-          ? 'retries_exhausted'
-          : outcome.reason === 'delivery_expired' ? 'missed_time' : outcome.reason;
-        const providerOutcome = outcome.providerOutcome ?? (
-          outcome.reason === 'retry_exhausted' ? 'retry_exhausted' :
-            outcome.reason === 'delivery_evidence_unavailable' ? 'delivery_evidence_unavailable' :
-            outcome.reason === 'delivery_expired' ? 'delivery_expired' :
-            outcome.reason === 'apns_invalid_token' ? 'apns_invalid_token' :
-              outcome.reason === 'registration_removed' ? 'registration_removed' :
-                outcome.reason === 'registration_expired' ? 'registration_expired' :
-                  outcome.reason === 'provider_rejected' ? 'provider_rejected' :
-                    outcome.reason === 'provider_unavailable' ? 'provider_unavailable' :
-                      'delivery_failed'
-        );
-        const recipientCount = evidence?.recipientCount ?? Math.max(outcome.attempted, 0);
-        const acceptedRecipientCount = evidence?.acceptedRecipientCount ?? outcome.accepted;
-        const finished = await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: retryAt ? 'retrying' : suppressed ? 'suppressed' : 'failed',
-          reason,
-          sendAttempts,
-          nextAttemptAt: retryAt,
-          itemId: item.id,
-          lastDelivery: retryAt ? 'retrying' : suppressed ? 'suppressed' : 'failed',
-          lastProvider: outcome.provider ?? (evidence ? 'apns' : null),
-          lastProviderOutcome: providerOutcome,
-          lastProviderStatusCode: outcome.statusCode,
-          recipientCount,
-          acceptedRecipientCount,
-        });
-        // A retry is not the end of delivery. Once the row says it ended without a device, the brain is told, once.
-        if (finished && !retryAt) {
-          await reportDeliveryFailed({
-            scheduleId: schedule.id,
-            occurrenceAt: schedule.fireAt,
-            title: reminderTitle(task!.text),
-            reason,
-            providerOutcome,
-            attempts: sendAttempts,
-            recipients: recipientCount,
-            accepted: acceptedRecipientCount,
-          });
-        }
-      } else if (outcome.reason === 'no_subscription') {
-        const next = nextOwnerOccurrence(schedule, now);
-        await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: next ? 'scheduled' : 'suppressed',
-          ...(next ? {fireAt: next} : {}),
-          lastFireAt: schedule.fireAt,
-          reason: 'no_subscription',
-          lastDelivery: 'suppressed',
-          lastProvider: outcome.provider ?? null,
-          lastProviderOutcome: 'no_subscription',
-          lastProviderStatusCode: outcome.statusCode,
-          recipientCount: 0,
-          acceptedRecipientCount: 0,
-          sendAttempts: outcome.deliveryEvidence?.attemptCount ?? schedule.sendAttempts,
-          itemId: item.id,
-        });
-      } else if (outcome.reason === 'delivery_evidence_unavailable' ||
-        outcome.reason === 'aborted' || signal.aborted) continue;
+      if (!await deliverOwnerOccurrence({
+        schedule,
+        finding: ownerReminderFinding(schedule, task!, now),
+        title: reminderTitle(task!.text),
+        next: nextOwnerOccurrence(schedule, now),
+        now,
+        signal,
+        ...(task!.text !== schedule.taskTitle ? { taskTitle: task!.text } : {}),
+      })) return;
     }
   }
 

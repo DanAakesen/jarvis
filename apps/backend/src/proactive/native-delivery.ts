@@ -80,6 +80,8 @@ async function deliveredOwnerReminder(
     proactiveItemID: request.itemId,
     kind: request.kind,
     ownerReminderID: metadata.scheduleId,
+    // A tap opens the event in Jarvis Calendar; an app without that support opens the alert in Chat.
+    ...(request.eventAlert ? { calendarEventID: request.eventAlert.eventId, calendarID: request.eventAlert.calendarId } : {}),
   }));
   const claimed = await deliveries.claimNativeDeliveries({
     scheduleId: metadata.scheduleId,
