@@ -3,11 +3,11 @@ import XCTest
 @testable import JarvisCore
 
 final class HomeTodayCardTests: XCTestCase {
-    private var calendar: Calendar = {
+    private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         return calendar
-    }()
+    }
 
     private func date(_ value: String) -> Date {
         ISO8601DateFormatter().date(from: value + ":00Z")!
