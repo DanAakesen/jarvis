@@ -160,6 +160,7 @@ interface PiTurnInput extends ConversationAgentInput {
 }
 
 export interface BrainWakeInput {
+  readonly releaseReview?: boolean;
   readonly runId: string;
   readonly body: string;
   readonly activationType?: PiActivationType;
@@ -1509,6 +1510,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
+      ...(input.releaseReview ? { releaseReview: true } : {}),
       runId: input.runId,
       sent: [],
       actions: [],

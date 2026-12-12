@@ -15,7 +15,7 @@ import { createPiTurnRegistry } from '../turns.js';
 import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
-import type { ProactiveEventInput } from '../../proactive/events/types.js';
+import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
 import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createFakeScorer, type FakeScorer } from '../../proactive/events/priority/priority.testkit.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
@@ -29,8 +29,8 @@ import { createMemoryPiStore } from '../store.js';
 import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway, type MemoryActionReceipts } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
-import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, releaseListRule, releaseMorningRule, releasePriorityRule, releaseReviewRule, workDeclinedRule } from './wake.js';
+import { MIN_WAKE_GAP_MS, createBrain, morningRitualInstruction, type BrainOptions } from './runner.js';
+import { MAX_WAKE_EVENTS, actionRule, formatWake, morningReleaseRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, releaseListRule, releaseMorningRule, releasePriorityRule, releaseReviewRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
@@ -983,14 +983,20 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       { title: `Example tool ${n}.0`, identity: `tag:example.com,2026:${n}`, publishedAt: t.now() }, t.now());
     for (let i = 0; i < 4; i += 1) {
       t.advance(MIN_WAKE_GAP_MS);
-      await t.enqueue(i === 1 ? release(1) : {
+      if (i === 1) {
+        // With three prompt slots spent, a release alone waits. The next watched post still gets through.
+        await t.enqueue(release(3));
+        expect((await t.tick()).outcome).toBe('daily_budget');
+        expect((await t.brain.status()).xWatchPromptUsed).toBe(3);
+      }
+      await t.enqueue(i === 0 ? release(1) : {
         ...event(320 + i, 'x', t.now().toISOString()), kind: 'watch.matched', summary: `Prompt post ${i + 3}`,
         signals: { group: 'watch-a' }, detail: { postId: `prompt-${i + 3}`, delivery: 'push' },
       });
       expect((await t.tick()).outcome).toBe('done');
     }
     expect((await t.brain.status()).xWatchPromptUsed).toBe(6);
-    expect(t.gateway.wakes.at(-3)!.body).toContain(releaseReviewRule);
+    expect(t.gateway.wakes.at(-4)!.body).toContain(releaseReviewRule);
 
     const restarted = createBrain({
       queue: t.queue, gateway: t.gateway, proactive: t.proactive, piStore: t.piStore, comms: t.comms,
@@ -1205,6 +1211,31 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await sent.enqueue(event(106));
     await sent.tick();
     expect(delivered.named('pi.brain').at(-1)!.data).not.toHaveProperty('holdCode');
+  });
+
+  it('credits only displayed release IDs cited in the delivered morning answer', async () => {
+    const ids: string[] = [];
+    const t = setup({ start: '2026-11-16T06:00:00Z', decide: async () => ({
+      text: JSON.stringify({ title: 'Update', message: 'Example Tool now exports tables.', releaseIds: [ids[0], ids[2], 'unknown'] }),
+    }) });
+    await t.ready;
+    const settles = vi.spyOn(t.queue, 'settle');
+    for (const [i, source] of ['release', 'release', 'mail'].entries()) {
+      const row = await t.queue.enqueue({ ...event(i, source, t.now().toISOString()),
+        kind: source === 'release' ? 'item.published' : 'message.new', detail: { mode: 'morning', evidenceSources: [source === 'mail' ? 'mail' : 'news'] } }, t.now());
+      ids.push(row.id);
+    }
+    const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() });
+    await t.brain.runScheduled(claim!, signal());
+    const wake = t.gateway.wakes[0]!;
+    expect(wake.body).toContain(morningReleaseRule);
+    expect(wake.body).not.toContain(releaseReviewRule);
+    expect(wake.estimatedInputTokens).toBeLessThanOrEqual(18_931);
+    expect(wake.run.sent).toMatchObject([{ text: 'Example Tool now exports tables.', eventRefs: [ids[0]] }]);
+    const outcomes = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
+    expect(outcomes.get(ids[0]!)).toBe('background_outreach:sent');
+    expect(outcomes.get(ids[1]!)).toBe('background_outreach:quiet:morning_check_in');
+    expect(outcomes.get(ids[2]!)).toBe('background_outreach:quiet:morning_check_in');
   });
 
   it('records scheduled outreach outcomes without treating a delivered 07:00 final as held', async () => {
@@ -2428,6 +2459,39 @@ describe('replaying recorded past events through the loop', () => {
 const replayCases = JSON.parse(readFileSync(new URL('./fixtures/wake-replay.json', import.meta.url), 'utf8')) as Array<
   Pick<ProactiveEventInput, 'source' | 'kind' | 'summary' | 'detail'> & { name: string; messages: number[]; batchSize?: number }
 >;
+
+it('bounds full mixed release wakes including escaped text, maximum event detail and every conditional rule', () => {
+  const now = new Date('2026-11-16T10:00:00Z');
+  for (const kind of ['event', 'mail', 'morning']) {
+    // Large optional sections can disappear entirely. A shorter one can fill the last byte of the guard.
+    for (let count = 1; count <= MAX_WAKE_EVENTS; count++) {
+      const boundary = kind === 'mail' && count >= 28 || kind !== 'mail' && count === 29;
+      const events: QueuedEvent[] = Array.from({ length: MAX_WAKE_EVENTS }, (_, i) => {
+        const [source, eventKind] = i < count ? ['release', 'item.published'] :
+          boundary && kind === 'mail' && i === count ? ['mail', 'message.new'] :
+          i === count ? ['notes', 'vault.priority_changed'] : i === count + 1 ? ['x', 'watch.matched'] :
+            i === count + 2 && kind === 'mail' ? ['mail', 'message.new'] : ['calendar', 'event.work_declined'];
+        const detail = { why: '\\'.repeat(160), content: '"'.repeat(400), extra: '', digest: i === count + 3 };
+        detail.extra = 'x'.repeat(4096 - Buffer.byteLength(JSON.stringify(detail)));
+        return { id: uuid(i), source: source!, kind: eventKind!, dedupeKey: String(i), occurredAt: now, receivedAt: now, attempts: 1,
+          summary: '"'.repeat(400), detail };
+      });
+      const deferred = new Set<string>();
+      const body = formatWake({ runId: uuid(42), now, timeZone: 'Europe/Copenhagen', events, sections: ['Large context '.repeat(1000)],
+        activationType: kind === 'morning' ? 'scheduled' : 'event', morningCheckIn: kind === 'morning',
+        brainInstructions: kind === 'morning' ? `${defaultBrainInstructions}\n${morningRitualInstruction}` : defaultBrainInstructions,
+        policyNote: 'p'.repeat(boundary ? 400 : 1800), budgetNote: 'Low budget', feedback: { messageId: '42', text: boundary ? 'abc' : '🧪'.repeat(120), rating: 'wrong' } }, deferred);
+      expect(body.split('\n').filter(line => line.startsWith('- '))).toHaveLength(MAX_WAKE_EVENTS - deferred.size - Math.max(0, count - 3));
+      expect(body).toContain(defaultBrainInstructions);
+      expect(body.match(/release:item\.published/gu)).toHaveLength(Math.min(3, count));
+      if (count > 3) expect(body).toContain(`${count - 3} more releases omitted`);
+      expect(body).toContain(kind === 'morning' ? morningReleaseRule : releaseReviewRule);
+      if (kind === 'mail' && count < MAX_WAKE_EVENTS) expect(body).toContain(quietMailRule);
+      const measured = 16_500 + Math.ceil(Buffer.byteLength(body) / 3);
+      expect(measured).toBeLessThanOrEqual(kind === 'mail' && count < MAX_WAKE_EVENTS ? 19_125 : 18_931);
+    }
+  }
+});
 
 it.each(replayCases)('replays $name with the expected outreach and wake count', async ({ messages, batchSize = 1, ...input }) => {
   const t = setup({ decide: async (wake) => {

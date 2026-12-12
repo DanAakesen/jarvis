@@ -627,10 +627,17 @@ describe('PI MCP server', () => {
       .toEqual({
         'only in a wake': wakeOnly,
         'only in chat': [
-          'cancel_job', 'get_current_location', 'renew_credential', 'set_jarvis_model',
+          'cancel_job', 'get_current_location', 'proactive_release_watch', 'renew_credential', 'set_jarvis_model',
           'set_theme', 'update_profile', 'update_settings', 'workspace_command',
         ],
       });
+    // Only the server can open a review wake. Ordinary event wakes cannot discover the release tool.
+    const review = registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000004', releaseReview: true, sent: [], wrote: [], looked: [] },
+    });
+    const result = await tool('find_tools', { turn: review.turn, query: 'proactive_release_watch' });
+    expect(result.body?.result.tools[0]?.name).toBe('proactive_release_watch');
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
   });

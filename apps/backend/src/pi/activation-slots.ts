@@ -11,6 +11,8 @@ export const MIN_WAKE_GAP_MS = 10 * 60_000;
  * watch items wake promptly without starving other work.
  */
 export const MAX_X_WATCH_PROMPT_WAKES_PER_DAY = 6;
+/** Only a watched post may spend the last three shared prompt slots. */
+export const RELEASE_PROMPT_LIMIT = 3;
 /** Daily turns kept in reserve for mail/calendar/owner wakes and scheduled morning/evening looks; prompt watch wakes never spend them. */
 export const X_WATCH_PROMPT_WAKE_TURN_RESERVE = 6;
 
@@ -75,6 +77,7 @@ export interface PiBackgroundSlotService {
     readonly backgroundOnly?: boolean;
     /** An X watch match forced this background wake under the bounded daily X allowance and turn reserve. */
     readonly xWatchPromptWake?: boolean;
+    readonly releasePromptOnly?: boolean;
     /** Cumulative, already observed spend in this same wake before another provider response. */
     readonly continuationObservedDkk?: number;
   }): Promise<PiBackgroundReservation>;
@@ -152,7 +155,7 @@ export function createPiBackgroundSlotService(options: {
         ...(input.backgroundOnly ? { backgroundOnly: true } : {}),
         ...(input.xWatchPromptWake ? {
           xWatchPromptWake: true,
-          xWatchPromptLimit: MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
+          xWatchPromptLimit: input.releasePromptOnly ? RELEASE_PROMPT_LIMIT : MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
           xWatchTurnReserve: X_WATCH_PROMPT_WAKE_TURN_RESERVE,
         } : {}),
         allowQuiet: input.allowQuiet === true,

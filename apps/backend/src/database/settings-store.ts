@@ -1,6 +1,7 @@
 import sql from 'mssql';
 import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
+import { declinedReleasesStoreKey, releaseWatchlistStoreKey, ReleaseListConflict } from '../core/settings.js';
 import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type ProfileChange, type SettingsPatch, type SettingsStore } from '../core/settings.js';
 
 export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
@@ -21,6 +22,18 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
         .input('key', sql.NVarChar(128), key)
         .query<{ value: string }>('SELECT value FROM dbo.settings WHERE scope = @scope AND [key] = @key;');
       return result.recordset[0]?.value;
+    },
+    async compareInternal(key, expected, value) {
+      const result = await pool.request()
+        .input('key', sql.NVarChar(128), key)
+        .input('expected', sql.NVarChar(sql.MAX), expected ?? null)
+        .input('value', sql.NVarChar(sql.MAX), value)
+        .query(`MERGE dbo.settings WITH (HOLDLOCK) AS target
+          USING (SELECT N'global' AS scope, @key AS [key]) AS source
+          ON target.scope = source.scope AND target.[key] = source.[key]
+          WHEN MATCHED AND target.value = @expected THEN UPDATE SET value = @value, updated_at = SYSUTCDATETIME()
+          WHEN NOT MATCHED AND @expected IS NULL THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], @value);`);
+      return result.rowsAffected[0] === 1;
     },
     async writeInternal(key, value) {
       await pool.request()
@@ -69,8 +82,10 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
         sourceMessageIds: (JSON.parse(row.source_message_ids_json) as { id: string }[]).map(({ id }) => id),
         changedAt: row.changed_at.toISOString() }));
     },
-    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches, profileChange: ProfileChange = { changedBy: 'owner' }) {
+    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches, profileChange: ProfileChange = { changedBy: 'owner' }, releaseChange) {
+      if (settings.releaseWatchlist && !releaseChange) throw new ReleaseListConflict();
       const updates = flattenSettings(settings);
+      if (releaseChange?.baseline) updates.push(releaseChange.baseline);
       const explicit = new Set(updates.map(entry => entry.key));
       const initial = initializeAppearance ? flattenSettings({ appearance: initializeAppearance }).filter(entry => !explicit.has(entry.key)) : [];
       const entries = [...updates, ...initial].sort((a, b) => a.key.localeCompare(b.key));
@@ -79,6 +94,18 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
+        if (releaseChange) {
+          const result = await transaction.request()
+            .input('list', sql.NVarChar(128), releaseWatchlistStoreKey)
+            .input('declines', sql.NVarChar(128), declinedReleasesStoreKey)
+            .query<{ key: string; value: string }>(`SELECT [key], value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK)
+              WHERE scope=N'global' AND [key] IN (@list, @declines);`);
+          const rows = new Map(result.recordset.map(row => [row.key, row.value]));
+          if ((rows.get(releaseWatchlistStoreKey) ?? '[]') !== JSON.stringify(releaseChange.expected.watches) ||
+              (rows.get(declinedReleasesStoreKey) ?? '[]') !== JSON.stringify(releaseChange.expected.declined)) {
+            throw new ReleaseListConflict();
+          }
+        }
         if (expectedXWatches) {
           const result = await transaction.request().input('key', sql.NVarChar(128), xWatchlistStoreKey).query<{ value: string }>(
             `SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK)
@@ -142,7 +169,7 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
         await transaction.commit();
       } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the sanitized store error. */ }
-        if (error instanceof XWatchlistConflict) throw error;
+        if (error instanceof ReleaseListConflict || error instanceof XWatchlistConflict) throw error;
         throw new Error('Settings could not be saved', { cause: error });
       }
     },

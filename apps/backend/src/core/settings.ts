@@ -117,7 +117,9 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange,
+    releaseChange?: ReleaseListChange): Promise<void>;
+  compareInternal?(key: string, expected: string | undefined, value: string): Promise<boolean>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
@@ -127,6 +129,11 @@ export interface SettingsStore {
 export interface ProfileChange { readonly changedBy: 'owner' | 'pi_turn' | 'reflection'; readonly sourceMessageId?: string | null; readonly sourceMessageIds?: readonly string[]; readonly expectedText?: string }
 export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; readonly revision: number; readonly content: string; readonly changedBy: string; readonly sourceMessageId: string | null; readonly sourceMessageIds: readonly string[]; readonly changedAt: string }
 
+export interface ReleaseListChange {
+  readonly expected: ReleaseWatchlist;
+  readonly baseline?: { key: string; value: string };
+}
+export class ReleaseListConflict extends Error {}
 export class XWatchlistConflict extends Error {}
 
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
@@ -1402,7 +1409,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     const catalogue = await app.modelCatalogue.read();
     const current = await readSettings(app.settingsStore, catalogue);
     const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
-    if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
+    if (!patch || patch.releaseWatchlist) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
     try {
