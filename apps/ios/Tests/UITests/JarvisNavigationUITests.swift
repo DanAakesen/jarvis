@@ -54,6 +54,21 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
     }
 
+    /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack
+    /// (#2454: Notes, Proactive, Usage and an opened calendar event on iOS 27.3; the Simulator's 8 MB main thread never
+    /// shows it). The app's probe resolves each body type on a thread of its own, measures the stack it touched and
+    /// checks the type's size; the largest are printed for the log. Sections erased at `jarvisTypeBoundary` are
+    /// checked when `testEveryDestinationOpens` opens their page.
+    func testEveryViewTypeFitsTheMainThreadStack() {
+        app.launchArguments = ["--ui-test-view-types"]
+        app.launch()
+        let report = app.staticTexts["viewTypes.report"]
+        XCTAssertTrue(report.waitForExistence(timeout: 120), "The view type probe did not finish")
+        for line in report.label.split(separator: "\n") { print("[view-types] \(line)") }
+        XCTAssertEqual(app.staticTexts["viewTypes.failures"].label, "none",
+                       "These views' body types need too much stack to resolve on the phone's main thread")
+    }
+
     /// As on the owner's phone (#2435): the server's ETags and 304s, a Usage report at the 1,000-entry cap, a long
     /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, and open once more
     /// after the app is started again with that cache. Each must answer within `answerLimit` of opening.

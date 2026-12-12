@@ -1,5 +1,7 @@
+import { Loading } from "../design/Loading";
+import { tick } from "../design/motion";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { DateInput } from "../design/DateInput";
+import { DateInput, DateTimeInput, TimeInput } from "../design/DateInput";
 import { ArrowUpRight, Bell, CaretLeft, Check, CheckCircle, CheckSquare, FileText, FolderSimple, Link, ListBullets, MagnifyingGlass, NoteBlank, PencilSimple, Plus, PushPin, TextB, TextH, WarningCircle, X } from "@phosphor-icons/react";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
 import { MarkdownText } from "../ui/MarkdownText";
@@ -18,10 +20,10 @@ const page = 120;
 const doneShown = 5;
 
 /** What the list shows instead of rows while the library loads, after it failed, or when it is empty. */
-function Empty({ library, loading, icon, children }: { library: Library; loading: string; icon: ReactNode; children: ReactNode }) {
-  if (library.loading) return <p className="jv-wg__grp" role="status"><span className="jv-wait">{loading}</span></p>;
+function Empty({ library, icon, children }: { library: Library; icon: ReactNode; children: ReactNode }) {
+  if (library.loading) return <Loading rows={5} />;
   if (library.error) return <div className="jv-empty"><WarningCircle className="is-critical" aria-hidden="true" /><strong>The vault could not be read</strong>
-    <button type="button" className="jv-btn jv-btn--sm" onClick={library.refresh}>Try again</button></div>;
+    <button type="button" className="jv-btn jv-btn--sm" onClick={library.refresh}>Retry</button></div>;
   return <div className="jv-empty">{icon}{children}</div>;
 }
 
@@ -133,7 +135,7 @@ function WidgetNote({ library, note, existing }: { library: Library; note: Note;
           <select className="jv-select" aria-label="Session" value={session.name} onChange={event => changeSession(event.target.value, session.date + "T" + session.time)}>
             {sessions.map(name => <option key={name} value={name}>{sessionTitle(name)}</option>)}</select>
           <span className="jv-form__label">Performed</span>
-          <label className="jv-field jv-lib-stamp"><input type="datetime-local" aria-label="Performed" value={session.date + "T" + session.time} onChange={event => changeSession(session.name, event.currentTarget.value)} /></label>
+          <span className="jv-field jv-lib-stamp"><DateTimeInput label="Performed" value={session.date + "T" + session.time} onChange={value => changeSession(session.name, value)} /></span>
         </div>}
         {lifts.map((lift, index) => <div className="jv-lib-lift" key={index}>
           <label>Exercise<span className="jv-field"><input maxLength={80} value={lift.values.exercise} onChange={event => notes.change({ ...note, body: lift.change("exercise", event.currentTarget.value) })} /></span></label>
@@ -223,8 +225,8 @@ export function WidgetNotes({ library }: { library: Library }) {
         {rest.length > limit && <div className="jv-wg__grp"><button type="button" onClick={() => setLimit(limit + page)}>Show more notes</button></div>}
       </div>}
       {!!search && indexed.error && <div className="jv-wg__grp is-late" role="alert">{indexed.error}<button type="button" onClick={indexed.retry}>Retry search</button></div>}
-      {!!search && indexed.pending && <p className="jv-wg__grp" role="status"><span className="jv-wait">Searching notes…</span></p>}
-      {!listed.length && !indexed.pending && !(search && indexed.error) && <Empty library={library} loading="Loading notes…" icon={<NoteBlank aria-hidden="true" />}>
+      {!!search && indexed.pending && <Loading rows={4} />}
+      {!listed.length && !indexed.pending && !(search && indexed.error) && <Empty library={library} icon={<NoteBlank aria-hidden="true" />}>
         <strong>{search ? "No matching notes" : folder ? "No notes in this folder" : "No notes yet"}</strong></Empty>}
     </div>
     <button type="button" className="jv-wg__quick" onClick={library.newNote}><Plus size={16} aria-hidden="true" /><span>New note</span></button>
@@ -283,7 +285,7 @@ function TaskCard({ library, task, existing, showSource }: { library: Library; t
         {chip("Tomorrow", task.due === tomorrow, () => due(tomorrow))}
         {chip("No date", !task.due, () => due(""))}
         <span className="jv-wg__date"><DateInput aria-label="Due date" value={task.due} onChange={due} /></span>
-        <input type="time" aria-label="Time" value={task.time} disabled={!task.due} title={task.due ? undefined : "Choose a due date first"} onChange={event => tasks.change({ ...task, time: event.target.value })} />
+        <span className="jv-wg__date" title={task.due ? undefined : "Choose a due date first"}><TimeInput aria-label="Time" value={task.time} disabled={!task.due} onChange={time => tasks.change({ ...task, time })} /></span>
       </dd>
       <dt>Priority</dt>
       <dd role="group" aria-label="Priority">{(["Normal", "Medium", "High"] as const).map(value => chip(value, task.priority === value, () => tasks.change({ ...task, priority: value })))}</dd>
@@ -361,7 +363,7 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
     const late = !task.done && !!task.due && task.due < today;
     return <div className="jv-task" key={task.id} data-done={task.done}>
       <span className={"jv-prio" + (task.priority === "High" ? " is-high" : task.priority === "Medium" ? " is-medium" : "")} title={task.priority + " priority"} />
-      <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={`${task.done ? "Reopen" : "Complete"} task: ${task.title}`} onClick={() => toggleTask(task.id)}>
+      <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={`${task.done ? "Reopen" : "Complete"} task: ${task.title}`} onClick={event => tick(event.currentTarget, !task.done, () => { void toggleTask(task.id); })}>
         <Check weight="bold" aria-hidden="true" /></button>
       <button type="button" className="jv-task__open" data-record-id={task.id} aria-label={`Open task: ${task.title}`} onClick={() => tasks.open(task.id)}>
         <span className="jv-task__title">{task.title.replace(/\*\*|__|`/g, "")}</span>
@@ -398,7 +400,7 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
           {(short ? rows.slice(0, doneShown) : rows).map(row)}
         </div>;
       })}
-      {!filtered.length && !draft && <Empty library={library} loading="Loading tasks…" icon={<CheckCircle aria-hidden="true" />}>
+      {!filtered.length && !draft && <Empty library={library} icon={<CheckCircle aria-hidden="true" />}>
         <strong>{needle ? "No matching tasks" : "No tasks in this view"}</strong></Empty>}
     </div>
     <form className="jv-wg__quick" onSubmit={event => { event.preventDefault(); add(); }}>

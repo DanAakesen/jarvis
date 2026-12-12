@@ -1,4 +1,4 @@
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { JarvisLogo } from "../ui/JarvisLogo";
 import { useEffect, useRef, useState } from "react";
 import { ArrowsInSimple, ArrowCircleUp, Minus, Square, CopySimple, X } from "@phosphor-icons/react";
@@ -18,7 +18,7 @@ export function WindowTitleBar({
   const [error, setError] = useState("");
   const bar = useRef<HTMLElement>(null);
   const pointer=useRef<{x:number;y:number;dragged:boolean}|null>(null);
-  const lastToggle=useRef(-Infinity);
+  const lastClick=useRef(-Infinity);
   const about = useRef<HTMLDialogElement>(null);
   const native = Boolean(window.jarvisWindow);
   useEffect(() => window.jarvisWindow?.onMaximized(onMaximized), [onMaximized]);
@@ -74,8 +74,11 @@ export function WindowTitleBar({
         onPointerUp={event=>{
           const p=pointer.current;
           if(!p||!event.isPrimary)return;
-          if(!p.dragged && performance.now()-lastToggle.current>450){
-            lastToggle.current=performance.now();
+          // A double click fills the screen or restores the window, as on any Windows title bar. One click does nothing.
+          if(p.dragged){lastClick.current=-Infinity;return;}
+          if(performance.now()-lastClick.current>450){lastClick.current=performance.now();return;}
+          {
+            lastClick.current=-Infinity;
             void action("maximize");
           }
         }}

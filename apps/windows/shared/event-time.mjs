@@ -10,7 +10,8 @@ function instant(value,original) {
 }
 
 export function eventFields(draft) {
-  const subject=draft.subject.trim(), allDay=draft.allDay;
+  // The calendar read leaves `allDay` out of a timed event, and the server requires it: absent means timed.
+  const subject=draft.subject.trim(), allDay=draft.allDay===true;
   if (!subject || !draft.start || !draft.end) throw Error("Enter a title, start and end.");
   const original=draft.original?.allDay ? undefined : draft.original;
   const start=allDay?draft.start:instant(draft.start,original?.start);

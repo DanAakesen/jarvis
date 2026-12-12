@@ -1,6 +1,7 @@
+import { Loading } from "../design/Loading";
 import { useEffect, useState } from "react";
 import { Bookmarks, CaretRight, FolderSimple, Globe } from "@phosphor-icons/react";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 
 export type Bookmark = {title:string; url:string} | {title:string; children:Bookmark[]};
 export type BookmarkSnapshot = {bar:Bookmark[]; all:Bookmark[]};
@@ -48,7 +49,7 @@ export function BrowserBookmarks({read,onOpen}:{read:()=>Promise<BookmarkSnapsho
     {selected!==null&&<section className="browser-bookmarks" aria-label="Dan bookmarks">
       {items?.length ? <BookmarkList key={selected} items={items} onOpen={open} root={selected==="all"}/>
         : failed ? <p role="status">Couldn’t read bookmarks from the Chrome profile named Dan.</p>
-        : snapshot ? <p>No bookmarks yet.</p> : <p role="status">Loading bookmarks…</p>}
+        : snapshot ? <p>No bookmarks yet.</p> : <Loading shape="text" rows={4} />}
     </section>}
   </>;
 }

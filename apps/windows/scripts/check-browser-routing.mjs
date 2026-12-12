@@ -1,9 +1,12 @@
-import {app,BrowserWindow,WebContentsView,session} from "electron";
+import {app,BrowserWindow} from "electron";
 import assert from "node:assert/strict";
 import {mkdtempSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join,resolve} from "node:path";
+import {createServer} from "node:http";
+import {once} from "node:events";
 import {registerPanelBrowser} from "../electron/panel-browser.mjs";
+import {startBrowserHost} from "../electron/browser-host.mjs";
 import {workspaceFeed} from "../electron/workspace-feed.mjs";
 import {createChatTransport} from "../electron/chat-transport.mjs";
 import {createVoiceTransport} from "../electron/voice-transport.mjs";
@@ -24,16 +27,22 @@ async function check(){
   const ids=[0,1].map(()=>"web-"+crypto.randomUUID());
   const win=new BrowserWindow({show:false,width:900,height:600});
   await win.loadURL("about:blank");
-  let call;
-  const panel=registerPanelBrowser({window:win,owns:e=>e===owner,allowed:()=>true,session,WebContentsView,ipcMain:{handle:(_,fn)=>call=fn}});
-  const tabs=[];
+  // The WebView2 helper cannot be handed a fake HTTPS origin, so the two pages come from a local server.
+  const fixture=createServer((r,res)=>{res.writeHead(200,{"Content-Type":"text/html"});
+    res.end("<title>Same title</title>"+(r.url==="/forecast"?"Forecast ready":'<a href="/forecast">Forecast</a><input aria-label="City"><select aria-label="Days"><option>One</option><option>Two</option></select><input type="password" aria-label="Private">'));});
+  fixture.listen(0,"127.0.0.1");await once(fixture,"listening");
+  const site="http://127.0.0.1:"+fixture.address().port;
+  let call,host;
+  const panel=registerPanelBrowser({window:win,owns:e=>e===owner,allowed:()=>true,userData:temp,ipcMain:{handle:(_,fn)=>call=fn},startHost:o=>host=startBrowserHost(o)});
+  const evaluate=(i,script)=>host.request("evaluate",{tab:ids[i],script});
   for(const [i,id] of ids.entries()){
     await call(owner,id,"register");
     await call(owner,id,"bounds",{x:0,y:250*i,width:500,height:245});
-    const tab=win.contentView.children.at(-1).webContents;
-    if(!i)tab.session.protocol.handle("https",r=>new Response("<title>Same title</title>"+(new URL(r.url).pathname==="/forecast"?"Forecast ready":'<a href="/forecast">Forecast</a><input aria-label="City"><select aria-label="Days"><option>One</option><option>Two</option></select><input type="password" aria-label="Private">'),{headers:{"Content-Type":"text/html"}}));
-    await call(owner,id,"navigate","https://example.org/page"+i);tabs.push(tab);
+    await call(owner,id,"navigate",site+"/page"+i);
   }
+  // Navigation answers at once; a page counts as loaded once it shows the address asked for and is complete.
+  const loaded=async(i,url)=>{for(let n=0;n<100&&await evaluate(i,'location.href+" "+document.readyState').catch(()=>"")!==url+" complete";n++)await new Promise(r=>setTimeout(r,50));};
+  await loaded(0,site+"/page0");await loaded(1,site+"/page1");
   await call(owner,ids[0],"share",true);
   let ready,disconnect;
   const untilReady=()=>new Promise(r=>ready=r);
@@ -110,7 +119,7 @@ async function check(){
     assert(field);
     await broker.requestWindowsBrowser(granted,{kind:"act",tabId:ids[0],input:{tabId:ids[0],snapshotId:snap.snapshotId,action,elementIndex:field.index,...fields}},signal);
   }
-  assert.equal(await tabs[0].executeJavaScript("document.querySelector('input').value+document.querySelector('select').value"),"VejleTwo");
+  assert.equal(await evaluate(0,"document.querySelector('input').value+document.querySelector('select').value"),"VejleTwo");
   const before=await inspect();
   const link=before.elements.find(e=>e.role==="link"&&e.name==="Forecast");
   assert(link);
@@ -118,20 +127,21 @@ async function check(){
     requestWindowsBrowser:broker.requestWindowsBrowser.bind(broker),execute:async()=>undefined},
     jarvisTools:{get:()=>{throw Error("Unexpected PC bridge request");}}},
     requireSharedScreenContext:true,sharedScreenContext:submitted.sharedScreenContext,log:{info(){},warn(){}}};
-  const reached=()=>tabs[0].getURL()==="https://example.org/forecast";
+  const reached=async()=>await evaluate(0,"location.href")===site+"/forecast";
   let verified=false;
-  const agent=createBrowserAgent({decide:async()=>reached()?{operation:"done",confidence:1}:{operation:"click",targetIndex:link.index,confidence:1}},
-    {generateText:async()=>null,verifyCompletion:async()=>verified=reached()});
+  const agent=createBrowserAgent({decide:async()=>await reached()?{operation:"done",confidence:1}:{operation:"click",targetIndex:link.index,confidence:1}},
+    {generateText:async()=>null,verifyCompletion:async()=>verified=await reached()});
   const result=await windowsTurn.run(origin,()=>agent.runSharedTask({goal:"Open forecast",screenDescription:"Shared tab"},request,signal));
   assert.equal(result.status,"completed");
-  assert(verified&&reached());
-  assert.equal(tabs[1].getURL(),"https://example.org/page1");
-  await call(owner,ids[0],"navigate","https://example.org/page0");
+  assert(verified&&await reached());
+  assert.equal(await evaluate(1,"location.href"),site+"/page1");
+  await call(owner,ids[0],"navigate",site+"/page0");
+  await loaded(0,site+"/page0");
   verified=false;
   const spoken=await windowsTurn.run(voiceOrigin,()=>agent.runSharedTask(
     {goal:"Open forecast",screenDescription:"Shared tab"},{...request,sharedScreenContext:sharedVoiceTab(voiceOrigin)},signal));
-  assert.equal(spoken.status,"completed");assert(verified&&reached());
-  assert.equal(tabs[1].getURL(),"https://example.org/page1");
+  assert.equal(spoken.status,"completed");assert(verified&&await reached());
+  assert.equal(await evaluate(1,"location.href"),site+"/page1");
   const pending=panel.runDecision({kind:"inspect",tabId:ids[0],grant:granted.grant,expiresAt:Date.now()+5000},signal);
   const rejected=assert.rejects(pending);
   await call(owner,ids[0],"share",false);
@@ -140,7 +150,7 @@ async function check(){
   await call(owner,ids[0],"share",true);
   assert.throws(()=>feed.confirmShare(captured),/Sharing ended/);
   await assert.rejects(inspect());
-  feed.stop(lease);disconnect();web.close();panel.reset();await vite.close();
+  feed.stop(lease);disconnect();web.close();await panel.reset();fixture.close();await vite.close();
   console.log("Original Chat and Voice tab, reconnect, Decision loop, post-action check, second tab and grant revocation passed.");
 }
 app.whenReady().then(check).then(()=>app.exit(0)).catch(e=>{console.error(e);app.exit(1);});

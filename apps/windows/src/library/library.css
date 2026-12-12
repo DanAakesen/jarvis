@@ -63,9 +63,6 @@
   color: var(--muted);
   min-width: 0;
 }
-.editor-fields .ui-field {
-  width: 100%;
-}
 .editor-fields .body-field {
   flex: 1;
 }

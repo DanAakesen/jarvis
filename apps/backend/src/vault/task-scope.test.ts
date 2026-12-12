@@ -60,7 +60,7 @@ function fixture(path: string, content: string, options: { now?: () => Date } = 
     } as unknown as FastifyRequest;
     return tool.execute({ path, line: task.line, text: task.text, version: task.version, done }, request, AbortSignal.timeout(5_000));
   };
-  return { app, vault, list, edit, completeRoute, completeTool, onPreferenceChange, preferences };
+  return { app, vault, vaultModule, list, edit, completeRoute, completeTool, onPreferenceChange, preferences };
 }
 
 describe('task scope edits', () => {
@@ -333,6 +333,38 @@ describe('repeating tasks (#2422)', () => {
         '- [x] Water  plants 🔁 every week 📅 2026-05-04 ^plant-id <!-- note --> ✅ 2026-05-05',
         '',
       ].join('\n'));
+    } finally { await app.close(); }
+  });
+
+  it('accepts k and a query up to 500 chars on vault_search kind tasks instead of refusing', async () => {
+    const path = 'Tasks.md';
+    const content = '# Personal\n- [ ] Task one\n- [ ] Task two\n- [ ] Task three\n';
+    const { app, vaultModule } = fixture(path, content);
+    const searchTool = vaultModule.tools.find((candidate) => candidate.name === 'vault_search')!;
+    const request = { log: { error() {} } } as unknown as FastifyRequest;
+    try {
+      const limited = await searchTool.execute(
+        { kind: 'tasks', state: 'open', k: 2 },
+        request,
+        AbortSignal.timeout(5_000),
+      ) as { total: number; items: unknown[]; truncated: boolean };
+      expect(limited.total).toBe(3);
+      expect(limited.items).toHaveLength(2);
+      expect(limited.truncated).toBe(true);
+
+      const longQuery = await searchTool.execute(
+        { kind: 'tasks', query: 'x'.repeat(250), k: 4 },
+        request,
+        AbortSignal.timeout(5_000),
+      ) as { total: number; items: unknown[] };
+      expect(longQuery.total).toBe(0);
+      expect(longQuery.items).toEqual([]);
+
+      await expect(searchTool.execute(
+        { kind: 'tasks', k: 0 },
+        request,
+        AbortSignal.timeout(5_000),
+      )).rejects.toThrow(ToolRefusal);
     } finally { await app.close(); }
   });
 });

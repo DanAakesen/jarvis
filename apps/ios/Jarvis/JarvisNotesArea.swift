@@ -140,6 +140,7 @@ struct JarvisNotesArea: View {
                         .accessibilityHidden(isSearching && selectedTab != .graph)
                     if isSearching && selectedTab != .graph {
                         searchContent
+                            .jarvisTypeBoundary()
                             .background { JarvisScreenBackground() }
                     }
                 }
@@ -179,7 +180,7 @@ struct JarvisNotesArea: View {
             directoryLoading = []
         }
         .sheet(item: $sheet) { presented in
-            sheetContent(presented)
+            sheetContent(presented).jarvisTypeBoundary()
         }
         .navigationDestination(isPresented: $readerPresented) {
             if let current = reader, let client {

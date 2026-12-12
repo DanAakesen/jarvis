@@ -381,7 +381,7 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
   }
   const refusalText = (answer: { result: Record<string, unknown> } | undefined) => String(answer?.result.refused);
 
-  it('accepts a citation of the waking mail by the ref its wake line prints, and stores the batch as sent', async () => {
+  it('accepts a citation of the waking mail by the ref its wake line prints, and records only the cited event as sent', async () => {
     const { t, answers, runs, stored } = await wakeAbout(async (_wake, tell, mail) => {
       await tell({ evidence: [{
         source: 'mail', ref: `gmail-message:${messageId}`, identity: null, label: mail.summary,
@@ -390,7 +390,7 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     });
     expect(answers, JSON.stringify(answers)).toMatchObject([{ outcome: 'ok' }]);
     expect(runs[0]).toEqual({ held: undefined, code: undefined, codes: [] });
-    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:sent']);
+    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:quiet:not_worth_message']);
     expect(t.pushes).toHaveLength(1);
     // The alias only found the event; what is stored is the server's own tuple.
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
@@ -413,7 +413,7 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
       { held: 'missing_evidence', code: 'no_match', codes: ['no_match'], about: [] },
       { held: undefined, code: undefined, codes: ['no_match'] },
     ]);
-    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:sent']);
+    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:quiet:not_worth_message']);
     expect(t.pushes).toHaveLength(1);
   });
 
@@ -465,6 +465,6 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     // Which of the wake's events the refused call was about: only those return; none named means the whole batch.
     expect(runs[0]).toMatchObject({ held, code, about: code === 'text_invalid' ? [mailId] : [] });
     expect(runs[1]).toMatchObject({ held: undefined, code: undefined });
-    expect(stored.every(outcome => outcome === 'background_outreach:sent')).toBe(true);
+    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:quiet:not_worth_message']);
   });
 });

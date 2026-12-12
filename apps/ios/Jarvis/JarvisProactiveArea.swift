@@ -125,7 +125,7 @@ struct JarvisProactiveArea: View {
                             }
                             .accessibilityIdentifier("proactive.unconfigured")
                         } else if isInitialLoading {
-                            loadingSkeleton
+                            loadingSkeleton.jarvisTypeBoundary()
                         } else if case .failed(let failure) = status, !itemsLoaded {
                             JarvisPanel {
                                 JarvisFailureNotice(
@@ -137,11 +137,12 @@ struct JarvisProactiveArea: View {
                             }
                             .accessibilityIdentifier("proactive.error")
                         } else {
-                            topBanners
+                            // Each section is its own type (#2454): as one type this page overflowed the phone's stack.
+                            topBanners.jarvisTypeBoundary()
                             if tab == .log {
-                                logBody
+                                logBody.jarvisTypeBoundary()
                             } else {
-                                checksBody
+                                checksBody.jarvisTypeBoundary()
                             }
                         }
                     }
@@ -333,9 +334,11 @@ struct JarvisProactiveArea: View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let loadedStatus {
                 summaryPanel(loadedStatus)
+                    .jarvisTypeBoundary()
                     .jarvisStale(isStale)
             }
             findingsSection
+                .jarvisTypeBoundary()
                 .jarvisStale(isStale)
         }
     }
@@ -714,12 +717,15 @@ struct JarvisProactiveArea: View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let loadedStatus {
                 latestPanel(loadedStatus)
+                    .jarvisTypeBoundary()
                     .jarvisStale(isStale)
             }
             checksSection
+                .jarvisTypeBoundary()
                 .jarvisStale(isStale)
             if let loadedStatus {
                 sourcesSection(loadedStatus.sources)
+                    .jarvisTypeBoundary()
                     .jarvisStale(isStale)
             }
         }

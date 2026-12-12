@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useState } from "react";
 import { ArrowUpRight, MagnifyingGlass } from "@phosphor-icons/react";
-import { Button, SelectField } from "../ui/Controls";
+import { Button, SelectField } from "../design/Buttons";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryReadStatus as ReadStatus } from "./FactoryReadStatus";
 import "./desktop-results.css";
@@ -34,7 +34,7 @@ export function DesktopGraph({account,onNote,initial="",highlight=empty,search,o
     }
     return nodes.filter(n=>linked.has(n.id));
   },[g,nodes,selected]);
-  return <div className="graph-page" data-browsing={!!searchField&&showList}><div className="graph-tools">{searchField}{search===undefined&&<label className="ui-search"><MagnifyingGlass size={18}/><input aria-label="Find notes in graph" placeholder="Find notes" type="search" value={query} onChange={e=>{setQuery(e.target.value);setLimit(60);setSelected("");}}/></label>}
+  return <div className="graph-page" data-browsing={!!searchField&&showList}><div className="graph-tools">{searchField}{search===undefined&&<label className="jv-field"><MagnifyingGlass size={18}/><input aria-label="Find notes in graph" placeholder="Find notes" type="search" value={query} onChange={e=>{setQuery(e.target.value);setLimit(60);setSelected("");}}/></label>}
     <SelectField label="Folder" value={folder} onChange={v=>{setFolder(v);onFolder?.(v);setLimit(60);setSelected("");}}><option value="">All folders</option>{[...new Set(g?.nodes.map(n=>n.folder).filter(Boolean))].sort().map(f=><option key={f}>{f}</option>)}</SelectField></div>
     <ReadStatus read={read}/>{g&&<>{nodes.length>0&&<NoteCloud onOpen={searchField?id=>{
       const node=nodes.find(n=>n.id===id);

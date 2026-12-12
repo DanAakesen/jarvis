@@ -45,6 +45,8 @@ export interface PiBrainRun {
   }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
+  /** Wake event IDs delivered to the owner's Inbox only without a Chat message (for example an Inbox-only X watch finding). */
+  inboxEventIds?: string[];
   /** Standing watches this run recorded a look at. */
   readonly looked: string[];
   /** Server-derived wake and fresh-state evidence the background tools may cite. */

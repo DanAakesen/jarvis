@@ -98,7 +98,7 @@ struct JarvisUsageArea: View {
                             }
                             .accessibilityIdentifier("usage.unconfigured")
                         } else if isInitialLoading {
-                            loadingSkeleton
+                            loadingSkeleton.jarvisTypeBoundary()
                         } else if case .failed(let failure) = load, summary == nil {
                             JarvisPanel {
                                 JarvisFailureNotice(
@@ -123,13 +123,14 @@ struct JarvisUsageArea: View {
                                 .accessibilityIdentifier("usage.refreshFailed")
                             }
 
+                            // Each tab is its own type (#2454): as one type this page overflowed the phone's stack.
                             switch tab {
                             case .overview:
-                                overviewBody(summary)
+                                overviewBody(summary).jarvisTypeBoundary()
                             case .breakdown:
-                                breakdownBody(summary)
+                                breakdownBody(summary).jarvisTypeBoundary()
                             case .limits:
-                                limitsBody(summary)
+                                limitsBody(summary).jarvisTypeBoundary()
                             }
                         }
                     }
@@ -264,16 +265,16 @@ struct JarvisUsageArea: View {
             .jarvisStale(isStale)
         } else {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                spendHeroPanel(summary)
+                spendHeroPanel(summary).jarvisTypeBoundary()
                 let tokenTotals = summary.tokenTotals(in: selectedBucket)
                 if tokenTotals.totalTokens > 0 {
-                    tokensPanel(summary, totals: tokenTotals)
+                    tokensPanel(summary, totals: tokenTotals).jarvisTypeBoundary()
                 }
                 let models = summary.modelRows(in: selectedBucket)
                 if !models.isEmpty {
-                    modelsPanel(models)
+                    modelsPanel(models).jarvisTypeBoundary()
                 }
-                resourcesPanel(summary)
+                resourcesPanel(summary).jarvisTypeBoundary()
             }
             .jarvisStale(isStale)
         }

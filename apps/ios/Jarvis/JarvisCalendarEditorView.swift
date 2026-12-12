@@ -38,9 +38,9 @@ struct JarvisCalendarEditorBox: View {
             if session.phase == .loading {
                 HStack { Spacer(); JarvisLoadingView(size: .inline); Spacer() }
             } else if session.readOnly {
-                readOnlyBody
+                readOnlyBody.jarvisTypeBoundary()
             } else {
-                editBody
+                editBody.jarvisTypeBoundary()
             }
         }
         .padding(theme.spacing.medium)
@@ -128,6 +128,7 @@ struct JarvisCalendarEditorBox: View {
             fieldsArea
             JarvisDivider()
             footer
+                .jarvisTypeBoundary()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
         }
     }
@@ -155,25 +156,31 @@ struct JarvisCalendarEditorBox: View {
         }
     }
 
+    /// Each group of rows is its own type (`jarvisTypeBoundary`, #2454): as one type the fields overflowed the phone's
+    /// main-thread stack when an event opened.
     private var fields: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            titleField
+            titleField.jarvisTypeBoundary()
             JarvisDivider()
-            if session.isInstance { applyTo }
-            whenRows
-            if session.showsRepeat { repeatRows } else { reminderRow }
-            calendarRow
+            if session.isInstance { applyTo.jarvisTypeBoundary() }
+            whenRows.jarvisTypeBoundary()
+            if session.showsRepeat { repeatRows.jarvisTypeBoundary() } else { reminderRow.jarvisTypeBoundary() }
+            calendarRow.jarvisTypeBoundary()
             if !isShort || showsMore {
-                placeField
-                busyRow
-                notesField
-                noteLink
+                Group {
+                    placeField
+                    busyRow
+                    notesField
+                    noteLink
+                }
+                .jarvisTypeBoundary()
             } else {
                 JarvisTextButton(title: "Place, notes and more", identifier: "calendar.editor.more") { showsMore = true }
             }
-            notices
+            notices.jarvisTypeBoundary()
         }
         .disabled(session.fieldsLocked)
+        .jarvisTypeBoundary()
     }
 
     private var titleField: some View {

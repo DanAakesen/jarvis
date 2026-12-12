@@ -55,6 +55,8 @@ export interface ScreenInput {
    * the plan would close or fold something. A "no", or an error, means nothing is closed or folded this time.
    */
   readonly turnsAvailable: () => Promise<boolean>;
+  /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
+  readonly allowXWatchPromptWake?: boolean | undefined;
 }
 
 export interface ScreenResult {
@@ -295,14 +297,19 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const deferred = window.length - plannable.length;
       // Without a readable policy nothing waits either: every event wakes PI as before.
       const allowWait = stored !== undefined;
-      let plan: QueuePlan = planQueue(plannable, policy, now, { allowClose: stored !== undefined, allowWait, unsaved: scored.unsaved });
+      const allowXWatchPromptWake = input.allowXWatchPromptWake === true;
+      let plan: QueuePlan = planQueue(plannable, policy, now, {
+        allowClose: stored !== undefined, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+      });
       let held = 0;
       if (stored && plan.closed.length + plan.collapsed.length > 0) {
         let available: boolean;
         try { available = await input.turnsAvailable(); } catch { available = false; }
         if (!available) {
           held = plan.closed.length + plan.collapsed.length;
-          plan = planQueue(plannable, policy, now, { allowClose: false, allowWait, unsaved: scored.unsaved });
+          plan = planQueue(plannable, policy, now, {
+            allowClose: false, allowWait, allowXWatchPromptWake, unsaved: scored.unsaved,
+          });
         }
       }
       const settlements = [

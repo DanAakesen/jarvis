@@ -36,6 +36,7 @@ import {
   Cursor,
   DotsThree,
   GearSix,
+  WarningCircle,
 } from "@phosphor-icons/react";
 import { WidgetMark } from "./WidgetMark";
 import { WidgetResizeHandles } from "./WidgetResizeHandles";
@@ -46,14 +47,13 @@ import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
 import { ChatComposer } from "./chat/ChatComposer";
 import FullChatApp from "./chat/FullChatApp";
-import { Button } from "./ui/Controls";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
 import { rememberWindow, windowMemory } from "./ui/window-memory";
 import { localDate, useLibrary } from "./library/useLibrary";
-import { useDesignTheme } from "./design/useDesignTheme";
 import "./design/tokens.css";
 import "./design/components.css";
+import "./design/polish.css";
 import "./design/widget.css";
 import { visibleReplyRows } from "../shared/chat.mjs";
 import { OrbReply } from "./chat/OrbReply";
@@ -128,7 +128,6 @@ export function App() {
   const native = Boolean(window.jarvisWindow);
   const appearance = useAppearance();
   useTheme(appearance.profile);
-  useDesignTheme();
   const library = useLibrary(appearance.account?.name ?? null);
   const chat = usePreviewChat(library.tasks.items,appearance.account?.name ?? null);
   useExitGuard(() => {
@@ -192,7 +191,9 @@ export function App() {
     subscribeReducedMotion,
     readReducedMotion,
   );
-  const reduced = forceReduced || device.reduceMotion || Boolean(systemReduced);
+  // Motion in Appearance: reduced stops animation like the system setting does; calm is drawn by the style sheets.
+  const motionChoice = appearance.profile?.effective.motion;
+  const reduced = forceReduced || device.reduceMotion || Boolean(systemReduced) || motionChoice === "reduced";
   const rawWidth = useMotionValue(64);
   const surfaceHeight = useMotionValue(64);
   const surfaceY = useMotionValue(0);
@@ -276,9 +277,9 @@ export function App() {
     [changeWindowMode],
   );
   useEffect(() => {
-    document.documentElement.dataset.motion = reduced ? "reduced" : "full";
+    document.documentElement.dataset.motion = reduced ? "reduced" : motionChoice === "calm" ? "calm" : "full";
     document.documentElement.dataset.transparency = solid ? "solid" : "glass";
-  }, [reduced, solid]);
+  }, [reduced, motionChoice, solid]);
   useEffect(() => {
     const visibility = () => {
       document.documentElement.dataset.hidden = String(document.hidden);
@@ -1050,16 +1051,11 @@ export function App() {
             {renderSection(true)}
           </FullChatApp>
         )}
-        {library.error && <div className="window-error" role="alert">{library.error}<Button variant="quiet" onClick={library.refresh}>Refresh library</Button></div>}
+        {library.error && <div className="jv window-error" role="alert"><WarningCircle size={16} aria-hidden="true" /><span>{library.error}</span><button type="button" className="jv-btn jv-btn--sm" onClick={library.refresh}>Refresh library</button></div>}
         {windowError && (
-          <div className="window-error" role="alert">
-            {windowError}
-            <button
-              onClick={() => setWindowError("")}
-              aria-label="Dismiss window error"
-            >
-              <X size={16} />
-            </button>
+          <div className="jv window-error" role="alert">
+            <WarningCircle size={16} aria-hidden="true" /><span>{windowError}</span>
+            <button type="button" className="jv-icon-btn jv-icon-btn--sm" onClick={() => setWindowError("")} aria-label="Dismiss window error"><X size={16} /></button>
           </div>
         )}
       </div>

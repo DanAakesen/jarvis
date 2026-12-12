@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import { addDays, daysBetween } from "../home/home-data.mjs";
 import { listReport, sampleLifts, sampleWorkouts, type Lift, type QueryPage, type Row, type Workout } from "../chat/health-data";
 
@@ -116,10 +116,12 @@ export type Targets = { targets: Record<string, number | null> };
 const targetsReport = (value: Targets) => !!value?.targets && typeof value.targets === "object";
 export const useTrainingTargets = () => useReport<Targets>("trainingTargets", {}, () => ({ targets: { gymSessionsPerWeek: 3, runSessionsPerWeek: 2, dailySteps: 8000 } }), targetsReport);
 export const useNutritionTargets = () => useReport<Targets>("nutritionTargets", {}, () => ({ targets: { restingKcal: 1900, deficitKcal: 200, proteinGrams: 130 } }), targetsReport);
-export const useWorkoutLog = () => useReport<{ items: Workout[] }>("workoutLog", { limit: "50" }, sampleWorkouts, listReport);
+export const useWorkoutLog = () => useReport<{ items: Workout[] }>("workoutLog", { limit: "100" }, sampleWorkouts, listReport);
+/** Every max lift, from the server, whichever device logged it. */
 export function useLifts() {
   const read = useRows("daily.health.lifts", {}, false);
-  return { ...read, data: read.data && { ...read.data, items: read.data.items as unknown as Lift[] } };
+  const data = useMemo(() => read.data && { ...read.data, items: read.data.items as unknown as Lift[] }, [read.data]);
+  return { ...read, data };
 }
 
 /** The value of each day in a list; null where there is no reading. */
@@ -129,14 +131,14 @@ export function valuesOf(rows: Row[] | undefined, field: string, days: string[],
   return days.map(day => byDay.get(day) ?? null);
 }
 
-/** Heart rate per minute of one workout, from its first sample. Minutes without a sample stay empty. */
+/** Heart rate per minute of one workout, from its first sample. Minutes without a sample stay empty. The vault keeps the minutes under the name `heart_rate_data` (the iPhone app reads the same name). */
 export async function heartRate(id: string): Promise<{ rates: (number | null)[]; partial: boolean }> {
   const api = window.jarvisWindow;
   if (!api) return { rates: Array.from({ length: 46 }, (_, i) => Math.round(104 + 34 * Math.abs(Math.sin(i / 3.1)) + i * .3 + 9 * noise(i, id.length))), partial: false };
   const minutes = new Map<number, number>();
   let cursor: unknown;
   for (let page = 0; page < 15; page++) {
-    const report = await api.workspace<QueryPage<Row>>("healthQuery", { source: "daily.health.heart-rate", workoutId: id, metric: "heart_rate", limit: 100, cursor });
+    const report = await api.workspace<QueryPage<Row>>("healthQuery", { source: "daily.health.heart-rate", workoutId: id, metric: "heart_rate_data", limit: 100, cursor });
     for (const row of report.items) {
       const minute = Math.floor(Date.parse(String(row.sample_minute)) / 60000);
       if (Number.isFinite(minute) && typeof row.avg_value === "number") minutes.set(minute, row.avg_value);

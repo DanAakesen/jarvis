@@ -192,14 +192,18 @@ struct JarvisSettingsArea: View {
     private var settingsList: some View {
         ScrollView {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                statusLine
+                // Each part is its own type (#2454): as one type the list came close to the size that overflowed the
+                // phone's main-thread stack on other pages.
+                statusLine.jarvisTypeBoundary()
                 saveStatus
                 if isSearching {
-                    searchResults
+                    searchResults.jarvisTypeBoundary()
                 } else {
+                    // The groups are erased once, as a list, never per group: each group keeps its own diffing.
                     ForEach(JarvisSettingsGroupID.allCases) { group in
                         groupPanel(group)
                     }
+                    .jarvisTypeBoundary()
                     Text(JarvisSettingsCopy.footnote)
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(JarvisTextTone.secondary.style)

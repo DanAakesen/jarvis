@@ -41,8 +41,10 @@ struct JarvisHealthOverviewTab: View {
         _ tab: JarvisHealthTab, id: String? = nil, title: String, subtitle: String? = nil, dimmed: Bool = false,
         failed: Bool = false, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content
     ) -> some View {
+        // Its own type (#2454): the panel appears in both branches below, and seven cards made one type too large.
         let panel = JarvisPanel(title: title, subtitle: subtitle, accessory: accessory, content: content)
             .jarvisStale(dimmed)
+            .jarvisTypeBoundary()
         let identifier = "health.overview.\(id ?? tab.rawValue)"
         if failed {
             panel.accessibilityIdentifier(identifier)
@@ -59,9 +61,11 @@ struct JarvisHealthOverviewTab: View {
         read.items.isEmpty && (read.state == .failed || read.state == .offline)
     }
 
+    /// Rows on screen dim (the shared stale mark) while this load has not replaced them yet or after their refresh
+    /// failed; rows this load has already read stay sharp while the rest of the year arrives.
     private func isDimmed(_ reads: [JarvisHealthRead]) -> Bool {
         let hasData = reads.contains { !$0.items.isEmpty }
-        return hasData && (snapshot.isRefreshing || data.loading || reads.contains(where: \.isStale))
+        return hasData && (snapshot.isRefreshing || data.loading || reads.contains { $0.isStale || $0.awaitingRefresh })
     }
 
     /// The card's shape while its first read is on the way: a figure line and a block the height of the chart.
@@ -135,7 +139,7 @@ struct JarvisHealthOverviewTab: View {
     private var weekCard: some View {
         let palette = design.palette
         let list = statuses
-        let loading = list.isEmpty && (data.loading || snapshot.mealsLoading)
+        let loading = list.isEmpty && (data.loading || data.hasReadInFlight || snapshot.mealsLoading)
         return JarvisPanel(title: "This week", subtitle: "\(format.weekdayName(today)), day \(dayNumber) of 7") {
             if loading {
                 HStack(spacing: theme.spacing.small) {

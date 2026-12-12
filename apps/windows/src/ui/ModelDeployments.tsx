@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useEffect, useState } from "react";
 import { isModelCatalogue, type ModelCatalogue } from "@jarvis/contracts";
 import { ArrowClockwise, HardDrives, Plus, WarningCircle } from "@phosphor-icons/react";
@@ -35,12 +36,13 @@ export function ModelDeployments({account}:{account:string|null}) {
   }
   return <Pane footer={<span className="jv-sub">Changes are possible only when the model list comes from Azure. Requests wait in Activity for your approval.</span>}>
     <div className="jv-setbar">
-      <span className="jv-sub jv-grow">{list.data?.reason??(list.loading?"Loading…":deployments.length+(deployments.length===1?" deployment":" deployments"))}</span>
+      <span className="jv-sub jv-grow">{list.data?.reason??(list.loading&&!list.data?"":deployments.length+(deployments.length===1?" deployment":" deployments"))}</span>
       <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh deployments" title="Refresh deployments" onClick={list.refresh}><ArrowClockwise/></button>
       {template&&<button type="button" className="jv-btn" disabled={!writable} onClick={()=>{setRemoving("");setAdding(!adding);}}>{!adding&&<Plus/>}{adding?"Cancel":"New deployment"}</button>}
     </div>
     {list.error&&<p className="jv-setalert" role="alert"><WarningCircle/>{list.error}</p>}
     {notice&&<p className="jv-setnote" role="status">{notice}</p>}
+    {list.loading&&!list.data&&<Loading rows={4} bare/>}
     {adding&&template&&<form className="deployment-form" onSubmit={e=>{
       e.preventDefault();
       const form=new FormData(e.currentTarget);

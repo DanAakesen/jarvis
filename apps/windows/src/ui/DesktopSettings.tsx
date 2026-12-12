@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useSyncExternalStore, useEffect, useState, type FormEvent } from "react";
 import { ArrowClockwise, ArrowUpRight, ArrowsClockwise, Check, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "./useWorkspaceRead";
@@ -99,8 +100,8 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   useEffect(()=>{window.dispatchEvent(new Event("jarvis-settings-visible"));},[group,query,!!source]);
   if(window.jarvisWindow&&!account)return <AccountAccess controller={controller} title="Settings"/>;
   if(!source)return <div className="jv jv-page jv-settings-page"><header className="jv-pagehead"><h1>Settings</h1></header>
-    <div className="jv-empty" role="status">{remote.error?<><WarningCircle className="is-critical"/><strong>Settings could not be loaded</strong>{remote.error}
-      <button type="button" className="jv-btn" onClick={remote.refresh}>Retry</button></>:<span className="jv-wait">Loading settings…</span>}</div></div>;
+    {remote.error?<div className="jv-empty" role="alert"><WarningCircle className="is-critical"/><strong>Could not load settings</strong>{remote.error}
+      <button type="button" className="jv-btn" onClick={remote.refresh}>Retry</button></div>:<div className="jv-setwait"><Loading shape="form" rows={7}/></div>}</div>;
   const report=source, groups=fieldsFor(report), search=query.trim().toLocaleLowerCase();
   const allFields=Object.values(groups).flat();
   const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories","Routines","Proactive",...health,"Chart goals","Location","Account","Appearance"];
