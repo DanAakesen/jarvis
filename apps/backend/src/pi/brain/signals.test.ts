@@ -23,6 +23,7 @@ import { memoryConversations, memoryVault, scriptedGateway, type ScriptedWake } 
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { createBrain } from './runner.js';
+import { jobFor } from './job.js';
 import { createBrainTools } from './tools.js';
 import { readWakeSources } from './wake-sources.js';
 
@@ -390,7 +391,7 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     });
     expect(answers, JSON.stringify(answers)).toMatchObject([{ outcome: 'ok' }]);
     expect(runs[0]).toEqual({ held: undefined, code: undefined, codes: [] });
-    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:quiet:not_worth_message']);
+    expect(stored).toEqual(['background_outreach:sent']);
     expect(t.pushes).toHaveLength(1);
     // The alias only found the event; what is stored is the server's own tuple.
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
@@ -413,7 +414,7 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
       { held: 'missing_evidence', code: 'no_match', codes: ['no_match'], about: [] },
       { held: undefined, code: undefined, codes: ['no_match'] },
     ]);
-    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:quiet:not_worth_message']);
+    expect(stored).toEqual(['background_outreach:sent']);
     expect(t.pushes).toHaveLength(1);
   });
 
@@ -435,17 +436,34 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     expect(t.pushes).toHaveLength(0);
   });
 
-  it('cites the only waking event itself and leaves out a declared source nothing cites, where both used to refuse', async () => {
+  it('cites a single matching event, deduplicates doubts about one message and leaves travel untouched', async () => {
     const answers: Array<{ outcome: string; result: Record<string, unknown> }> = [];
-    const t = setup(async (_wake, tell) => { answers.push(await tell({ ...message, evidenceSources: ['mail', 'calendar'] })); });
+    const t = setup(async (wake, tell) => {
+      answers.push(await tell({ ...message, evidenceSources: ['mail', 'calendar'] }));
+      const eventIds = [printedEvent(wake.body, 'message.new').id];
+      answers.push(await tell({ ...message, text: 'Does this require a reply?', needs: 'unsure' }));
+      answers.push(await tell({ ...message, text: 'Do you need to reply?', eventIds, needs: 'unsure' }));
+      expect(jobFor(wake.run, 'calendar_add_travel_buffer', {})).toMatch(/doubt/u);
+    });
     await t.offer(mailEvent('message.new'));
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
-    expect(answers).toMatchObject([{ outcome: 'ok', result: {
-      sent: true, sourcesNote: 'Left calendar out of evidenceSources: nothing cited comes from it.',
-    } }]);
-    const [receipt] = [...t.conversations.proactiveReceipts.values()];
-    expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event', label: mailEvent('message.new').summary }]);
+    expect(answers).toMatchObject([{ outcome: 'refused' }, { outcome: 'ok' }, { outcome: 'ok', result: { push: 'existing' } }]);
+    expect(t.conversations.proactiveReceipts.size).toBe(1);
     expect(t.pushes).toHaveLength(1);
+  });
+
+  it('can ask again about a different message in the same thread', async () => {
+    const t = setup(async (wake, tell) => {
+      for (const record of wake.run.evidence!.filter(e => e.origin === 'event')) {
+        await tell({ ...message, text: 'Is this date confirmed?', eventIds: [record.ref], needs: 'unsure' });
+      }
+    });
+    const first = mailEvent('message.new');
+    await t.offer(first);
+    await t.offer({ ...first, dedupeKey: 'gmail:later', material: 'later',
+      detail: { ...first.detail, messageId: 'later', ref: 'gmail-message:later' } });
+    await t.tick();
+    expect(t.conversations.proactiveReceipts.size).toBe(2);
   });
 
   it.each([
@@ -465,6 +483,6 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     // Which of the wake's events the refused call was about: only those return; none named means the whole batch.
     expect(runs[0]).toMatchObject({ held, code, about: code === 'text_invalid' ? [mailId] : [] });
     expect(runs[1]).toMatchObject({ held: undefined, code: undefined });
-    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:quiet:not_worth_message']);
+    expect(stored).toEqual(['background_outreach:sent']);
   });
 });
