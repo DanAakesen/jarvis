@@ -658,13 +658,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset[0] ? date(recordset[0].due_at) : null;
     },
 
-    async peekDue(now, limit, digestBefore) {
+    async peekDue(now, limit, digestBefore, lane) {
+      const filter = lane === 'releases' ? "AND source = N'release'" : lane === 'ordinary' ? "AND source <> N'release'" : '';
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
         .input('limit', sql.Int, limit).input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`SELECT TOP (@limit) id, source, kind, dedupe_key, summary, detail_json, occurred_at,
           received_at, attempts, identity_key, material_hash, not_before_at, outcome FROM dbo.proactive_events
-          WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY ${EVENT_CLAIM_ORDER_SQL};`);
+          WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ${filter} ORDER BY ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapRow);
     },
 
@@ -750,7 +751,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             WHEN el.elapsed <= @target THEN CAST(0 AS float)
             WHEN (el.elapsed - @target) / @half > @maxHalfLives THEN @maxHalfLives
             ELSE (el.elapsed - @target) / @half END AS halfLives) AS decayed
-          WHERE e.owner_object_id = @owner AND ${dueClause}
+          WHERE e.owner_object_id = @owner AND e.source <> N'release' AND ${dueClause}
           ORDER BY CASE WHEN e.priority_score IS NULL THEN CAST(${UNSCORED_RANK} AS float)
             ELSE e.priority_score * POWER(CAST(0.5 AS float), decayed.halfLives) END DESC, ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapPriorityRow);
@@ -955,6 +956,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('allowedTurns', sql.Int, allowedTurns)
           .input('allowanceSpent', sql.Bit, allowanceSpent)
           .input('xWatchPromptWake', sql.Bit, input.xWatchPromptWake === true)
+          .input('releasePrompt', sql.Bit, input.releasePromptOnly === true)
           .input('xWatchPromptLimit', sql.Int, input.xWatchPromptLimit ?? null)
           .input('xWatchTurnReserve', sql.Int, input.xWatchTurnReserve ?? 0)
           .input('paused', sql.Bit, settings.paused)
@@ -986,14 +988,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                 WHERE b.owner_object_id = @owner
                   AND b.created_at >= @dayStart
                   AND b.activation_type = 'event'
-                  AND EXISTS (
+                  AND (b.release_prompt = 1 OR EXISTS (
                     SELECT 1 FROM dbo.proactive_events
                       WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM dbo.proactive_events
                       WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
-                  )
+                  ))
             ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
             DECLARE @lastType varchar(10);
@@ -1073,10 +1075,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             BEGIN
               INSERT dbo.proactive_event_batches (
                 id, owner_object_id, created_at, event_count, activation_type,
-                policy_revision, month_key, reserved_dkk, digest_window
+                policy_revision, month_key, reserved_dkk, digest_window, release_prompt
               ) VALUES (
                 @id, @owner, @at, @count, @activationType,
-                @policyRevision, @monthKey, @worstCase, @digestWindow
+                @policyRevision, @monthKey, @worstCase, @digestWindow, @releasePrompt
               );
               SET @used += 1;
               SET @lastAt = @at;
@@ -1121,14 +1123,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           WHERE b.owner_object_id = @owner
             AND b.created_at >= @since
             AND b.activation_type = 'event'
-            AND EXISTS (
+            AND (b.release_prompt = 1 OR EXISTS (
               SELECT 1 FROM dbo.proactive_events
                 WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
             )
             AND NOT EXISTS (
               SELECT 1 FROM dbo.proactive_events
                 WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
-            );`);
+            ));`);
       return recordset[0]?.count ?? 0;
     },
 

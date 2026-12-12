@@ -297,6 +297,7 @@ export function scriptedGateway(
       const run: PiBrainRun = {
         runId: input.runId, sent: [], actions: [], wrote: [], looked: [],
         evidence: input.evidence ? [...input.evidence] : [],
+          ...(input.waitingReleases?.length ? { waitingReleases: input.waitingReleases } : {}),
       };
       // Offline proxy: ~16.5k for the harness envelope, plus a conservative 3 UTF-8 bytes per token for replay text.
       const estimatedInputTokens = 16_500 + Math.ceil(Buffer.byteLength(input.body, 'utf8') / 3);

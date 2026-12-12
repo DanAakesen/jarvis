@@ -2220,6 +2220,7 @@ try {
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
           ...brainContext,
+          peekLiveSourceContext: liveXContext.peek,
           isLiveSourceTextUnavailable: (event) =>
             event.source === 'x' && event.kind === 'watch.matched' &&
             typeof event.detail.postId === 'string' && liveXContext.textUnavailable(event.detail.postId),

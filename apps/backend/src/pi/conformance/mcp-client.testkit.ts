@@ -114,7 +114,13 @@ export function createMcpClient(options: {
       const controller = new AbortController();
       const grant = registry.open({
         ownerObjectId: owner, sessionId: options.sessionId, messageId: options.messageId(), signal: controller.signal,
-        ...(turnOptions.wake ? { brain: { runId: 'conformance-wake', sent: [], wrote: [], looked: [] } } : {}),
+        ...(turnOptions.wake ? { brain: {
+          runId: 'conformance-wake', sent: [], wrote: [], looked: [],
+          waitingReleases: [{
+            id: 'release-1', source: 'release', kind: 'item.published', summary: 'Example Tool 2', dedupeKey: 'example-2',
+            receivedAt: new Date(), occurredAt: new Date(), attempts: 1, detail: { evidenceSources: ['news'] },
+          }],
+        } } : {}),
         ...(turnOptions.activation ? { activation: turnOptions.activation } : {}),
       });
       return { grant, close() {

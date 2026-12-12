@@ -117,6 +117,10 @@ describe('release watches', () => {
     await instance().pollOnce();
     await instance().pollOnce();
 
+    // The same Atom tag after a release-note edit has a new updated time, title and feed ID.
+    feeds.set(watch.feedUrl, atom({ id: 'v2', title: 'Revised title', updated: now.toISOString() })
+      .replace('<id>v2</id>', '<id>edited</id>'));
+    await instance().pollOnce();
     const events = await due();
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({

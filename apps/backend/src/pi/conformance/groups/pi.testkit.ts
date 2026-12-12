@@ -67,6 +67,10 @@ export function createPiGroup(context: ConformanceContext) {
   });
 
   const cases: Record<string, readonly ToolCase[]> = {
+    pi_waiting_releases: [{
+      label: 'read a release granted to this wake', arguments: {}, turn: 'wake',
+      check: result => expect(result).toMatchObject({ releases: [{ id: 'release-1', untrusted: { title: 'Example Tool 2' } }] }),
+    }],
     pi_notes_list: [
       {
         label: 'lists PI watches from the operational store', arguments: { area: 'Watches', limit: 100 },

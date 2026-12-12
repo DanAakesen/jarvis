@@ -161,6 +161,7 @@ interface PiTurnInput extends ConversationAgentInput {
 
 export interface BrainWakeInput {
   readonly releaseReview?: boolean;
+  readonly waitingReleases?: PiBrainRun['waitingReleases'];
   readonly runId: string;
   readonly body: string;
   readonly activationType?: PiActivationType;
@@ -1517,6 +1518,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       wrote: [],
       looked: [],
       evidence: input.evidence ? [...input.evidence] : [],
+      ...(input.waitingReleases?.length ? { waitingReleases: input.waitingReleases } : {}),
       ...(rehearsal ? { rehearsal } : {}),
     };
     let grant: PiTurnGrant | undefined;

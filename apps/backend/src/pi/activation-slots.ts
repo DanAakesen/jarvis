@@ -155,6 +155,7 @@ export function createPiBackgroundSlotService(options: {
         ...(input.backgroundOnly ? { backgroundOnly: true } : {}),
         ...(input.xWatchPromptWake ? {
           xWatchPromptWake: true,
+          releasePromptOnly: input.releasePromptOnly === true,
           xWatchPromptLimit: input.releasePromptOnly ? RELEASE_PROMPT_LIMIT : MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
           xWatchTurnReserve: X_WATCH_PROMPT_WAKE_TURN_RESERVE,
         } : {}),

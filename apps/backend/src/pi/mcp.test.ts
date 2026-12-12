@@ -621,7 +621,7 @@ describe('PI MCP server', () => {
     const inWake = await discoverable(wake.turn);
     const missingFrom = (names: string[], others: string[]) => names.filter((name) => !others.includes(name));
     // Only a wake has: what the brain registers, the watch tool that records a look, and anything else brainOnlyTools lists.
-    const wakeOnly = [...new Set([...brainTools.map(({ name }) => name), 'watch_look', ...brainOnlyTools])].sort();
+    const wakeOnly = [...new Set([...brainTools.map(({ name }) => name), 'watch_look', ...brainOnlyTools])].filter(name => name !== 'pi_waiting_releases').sort();
     // A fresh precise location, settings/profile writes and on-screen workspace controls are interactive-only.
     expect({ 'only in a wake': missingFrom(inWake, inChat), 'only in chat': missingFrom(inChat, inWake) })
       .toEqual({

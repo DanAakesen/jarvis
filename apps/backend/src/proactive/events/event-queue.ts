@@ -246,6 +246,7 @@ export interface EventBatchReserveInput {
    * `xWatchTurnReserve`. The monthly cap still applies.
    */
   readonly xWatchPromptWake?: boolean;
+  readonly releasePromptOnly?: boolean;
   readonly xWatchPromptLimit?: number;
   readonly xWatchTurnReserve?: number;
   readonly allowQuiet: boolean;
@@ -289,7 +290,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** Closes every unprocessed event of one source without reading it. Idempotent; a closed event is not reopened. */
   closePending(source: string, now: Date, outcome: string): Promise<number>;
   hasWork(now: Date): Promise<boolean>;
-  peekDue(now: Date, limit: number, digestBefore?: Date): Promise<QueuedEvent[]>;
+  peekDue(now: Date, limit: number, digestBefore?: Date, lane?: 'ordinary' | 'releases'): Promise<QueuedEvent[]>;
   /**
    * When the earliest unprocessed event becomes due, or null when none is waiting. `'owner'` looks at owner-class events only,
    * and `after` leaves out events due at or before that time, so what is waiting right now cannot hide what is due later.
@@ -417,6 +418,7 @@ function materialDedupeKey(key: string, materialHash: string): string {
 export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: string): void } {
   const rows = new Map<string, MemoryRow>();
   const byKey = new Map<string, string>();
+  const releasePrompts = new Set<string>();
   const batches: EventBatchReservation[] = [];
   const batchIds = new Map<string, EventBatchReservation>();
   const digestWindows = new Set<string>();
@@ -542,8 +544,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         )).filter((at) => after === undefined || at > after.getTime());
       return times.length ? new Date(Math.min(...times)) : null;
     },
-    async peekDue(now, limit, digestBefore) {
-      return [...rows.values()].filter(row => due(row, now, digestBefore))
+    async peekDue(now, limit, digestBefore, lane) {
+      return [...rows.values()].filter(row => due(row, now, digestBefore) &&
+        (!lane || (row.source === 'release') === (lane === 'releases')))
         .sort(compareEventsForClaim).slice(0, limit).map(view);
     },
     async claim(now, limit, leaseMs, digestBefore) {
@@ -557,7 +560,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
     },
     async peekWindow(now, limit, decay) {
       const rank = (row: MemoryRow): number => row.priority ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK;
-      return [...rows.values()].filter((row) => due(row, now))
+      return [...rows.values()].filter((row) => row.source !== 'release' && due(row, now))
         .sort((left, right) => rank(right) - rank(left) || compareEventsForClaim(left, right) ||
           (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
         .slice(0, limit).map(view);
@@ -706,7 +709,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
               if (isPromptWatchEvent(row)) hasPromptX = true;
               if (isOwnerEvent(row)) hasOwner = true;
             }
-            if (hasPromptX && !hasOwner) xUsed += 1;
+            if (releasePrompts.has(batchId) || (hasPromptX && !hasOwner)) xUsed += 1;
           }
           if (xUsed >= input.xWatchPromptLimit) return denied('daily_budget');
         }
@@ -717,6 +720,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);
+      if (input.releasePromptOnly) releasePrompts.add(input.batchId);
       reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
       if (input.digestWindow) digestWindows.add(input.digestWindow);
       return {
@@ -740,7 +744,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           if (isPromptWatchEvent(row)) hasPromptX = true;
           if (isOwnerEvent(row)) hasOwner = true;
         }
-        if (hasPromptX && !hasOwner) count += 1;
+        if (releasePrompts.has(batchId) || (hasPromptX && !hasOwner)) count += 1;
       }
       return count;
     },

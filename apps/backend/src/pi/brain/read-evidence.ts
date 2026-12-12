@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { activationEvidence } from './wake.js';
 import type { PiBrainRun } from '../turns.js';
 import type { PiProactiveEvidence } from '../store.js';
 
@@ -6,6 +7,16 @@ const maxReadsPerRecord = 4;
 
 /** Issue citations for records read directly during a wake, including mail outside the recent situation sample. */
 export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unknown, now: Date): unknown {
+  // This hook runs only after a successful read through MCP. Discovery or an attempted call grants no citations.
+  if (tool === 'pi_waiting_releases' && brain.waitingReleases && !brain.returnedReleaseIds) {
+    const rows = (value as { releases?: unknown } | null)?.releases;
+    if (Array.isArray(rows)) {
+      const shown = brain.waitingReleases.filter(event => rows.some(row => row?.id === event.id));
+      (brain.evidence ??= []).push(...activationEvidence(shown));
+      brain.returnedReleaseIds = shown.map(event => event.id);
+    }
+    return value;
+  }
   if (!['mail_search', 'calendar_list_events', 'vault_read', 'search_web'].includes(tool) || !value || typeof value !== 'object') return value;
   const result = value as Record<string, unknown>;
   const verifiedAt = now.toISOString();

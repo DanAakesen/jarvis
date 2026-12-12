@@ -111,10 +111,24 @@ export function matchesDecline(entry: DeclinedRelease, name: string, feedUrl?: s
 
 const hash = (value: string, length: number) => createHash('sha256').update(value).digest('hex').slice(0, length);
 
-/** Feeds can mint a different GUID and tracking link on every read. Use the same key for the marker and queue. */
-export function releaseItemKey(item: Pick<ParsedNewsItem, 'title' | 'publishedAt'>): string {
+/** Keep a second key for feeds that mint a different GUID and link on every read. */
+function titleKey(item: Pick<ParsedNewsItem, 'title' | 'publishedAt'>): string {
   const title = item.title.normalize('NFKC').replace(/<[^>]*>/gu, ' ').replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim().toLowerCase();
   return hash(`${title}\u0000${item.publishedAt.toISOString()}`, 16);
+}
+
+// Atom often supplies only updated. Editing the release notes must not announce the same tag again.
+export function releaseItemKey(item: ParsedNewsItem): string {
+  const address = item.link ?? item.identity;
+  if (address?.startsWith('tag:')) return hash(address, 16);
+  if (address?.startsWith('https://') && URL.canParse(address)) {
+    const url = new URL(address);
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(utm_.*|fbclid|gclid)$/iu.test(key)) url.searchParams.delete(key);
+    }
+    if (url.pathname !== '/' || url.search) return hash(url.origin + url.pathname + url.search, 16);
+  }
+  return titleKey(item);
 }
 
 export interface DiscoveredReleaseFeed { feedUrl: string; items: ParsedNewsItem[] }
@@ -264,6 +278,7 @@ export function releaseEvent(watch: ReleaseWatch, item: ParsedNewsItem, now: Dat
 export interface ReleaseMarker {
   readonly recordedAt: number;
   readonly seen: readonly string[];
+  readonly titles?: readonly string[];
   /** Reserve one live identity per local day before enqueue, including across simultaneous revisions and retries. */
   readonly live?: { day: string; key: string };
   readonly daily?: { day: string; keys: readonly string[]; noisy: boolean };
@@ -283,7 +298,7 @@ export function parseReleaseMarker(value: string | undefined): ReleaseMarker | n
 }
 
 export function releaseBaseline(items: readonly ParsedNewsItem[], at: Date): ReleaseMarker {
-  return { recordedAt: at.getTime(), seen: [...new Set(items.map(releaseItemKey))] };
+  return { recordedAt: at.getTime(), seen: [...new Set(items.map(releaseItemKey))], titles: [...new Set(items.map(titleKey))] };
 }
 
 export interface ReleaseFeedStatus {
@@ -329,10 +344,13 @@ export function createReleaseWatchPoller(options: ReleaseWatchPollerOptions) {
       return null;
     }
     const seen = new Set(marker.seen);
+    const titles = new Set(marker.titles ?? marker.seen);
     const fresh = read.items.filter(item => {
       const key = releaseItemKey(item);
-      if (seen.has(key)) return false;
+      const title = titleKey(item);
+      if (seen.has(key) || titles.has(title)) return false;
       seen.add(key);
+      titles.add(title);
       return true;
     });
     const day = dayKey(now);
@@ -369,7 +387,8 @@ export function createReleaseWatchPoller(options: ReleaseWatchPollerOptions) {
     if (overflow) options.log?.('release_daily_overflow', overflow);
     if (fresh.length > eligible.length) options.log?.('release_backlog_recorded', fresh.length - eligible.length);
     if (reportable.length > 0) options.log?.('release_new_items', reportable.length);
-    const next = { ...marker, seen: [...new Set([...keys, ...marker.seen])].slice(0, SEEN_MAX) };
+    const next = { ...marker, seen: [...new Set([...keys, ...marker.seen])].slice(0, SEEN_MAX),
+      titles: [...new Set([...read.items.map(titleKey), ...titles])].slice(0, SEEN_MAX) };
     await options.markers.write(watch.id, next, expected);
     return noisy ? 'noisy_feed' : null;
   }

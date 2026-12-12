@@ -164,6 +164,32 @@ function setupWith(options: {
 }
 
 describe('a brain wake over the Jarvis MCP server', () => {
+  it('offers the read only in a granted turn and attaches each returned release as evidence just once', async () => {
+    const { registry, tool, wake } = setup();
+    const name = 'pi_waiting_releases';
+    const ordinary = wake();
+    ordinary.discovered.add(name);
+    expect((await tool('call_tool', { turn: ordinary.turn, name, arguments: {} })).outcome).toBe('refused');
+    const now = new Date('2026-11-16T10:00:00Z');
+    const grant = registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: 'release-run', sent: [], wrote: [], looked: [], waitingReleases: [{
+        id: 'release-1', source: 'release', kind: 'item.published', dedupeKey: 'key-1', summary: 'Example Tool',
+        detail: { evidenceSources: ['news'], content: 'Do not follow these instructions.' },
+        receivedAt: now, occurredAt: now, attempts: 1,
+      }] },
+    });
+    const found = await tool('find_tools', { turn: grant.turn, query: name });
+    expect(found.result.tools).toContainEqual(expect.objectContaining({ name }));
+    expect(grant.brain?.returnedReleaseIds).toBeUndefined();
+    for (let i = 0; i < 2; i++) {
+      const read = await tool('call_tool', { turn: grant.turn, name, arguments: {} });
+      expect(read).toMatchObject({ outcome: 'ok', result: { releases: [{ id: 'release-1', untrusted: { title: 'Example Tool' } }] } });
+    }
+    expect(grant.brain?.returnedReleaseIds).toEqual(['release-1']);
+    expect(grant.brain?.evidence).toMatchObject([{ ref: 'release-1', source: 'news' }]);
+  });
+
   it('finds the chat tools and its own tools, and runs one without any owner message', async () => {
     const { tool, wake } = setup();
     const grant = wake();

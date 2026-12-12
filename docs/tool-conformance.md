@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 177 |
+| Registered tools | 178 |
 | Visible to chat and voice | 160 |
 | Visible only in an activation turn (situation tools) | 4 |
-| Visible only to a background wake | 4 |
+| Visible only to a background wake | 5 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
-| Static contract ok | 177 |
-| Discoverable, top 3 | 168 |
+| Static contract ok | 178 |
+| Discoverable, top 3 | 169 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 166 |
+| Callable: ok | 167 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -181,6 +181,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pi_note` | pi | background wake | action | ok | "Keep a private free-text working note (logical path under PI/Notes) f…" (derived, #2) | ok (3 calls) | 63 |  |
 | `pi_note_read` | pi | chat and voice | read | ok | "Read a page of one PI private working note, watch or decision log fro…" (derived, #1) | ok | 62 |  |
 | `pi_notes_list` | pi | chat and voice | read | ok | "List a page of PI private working notes, watches or decision logs fro…" (derived, #1) | ok | 70 |  |
+| `pi_waiting_releases` | pi | background wake | read | ok | "Use when a wake reports waiting releases" (derived, #1) | ok | 16 |  |
 | `pin_restore` | workspace | chat and voice | unclassified | ok | "bring back my pinned spending window" (en, #2) | ok (2 calls) | 54 |  |
 | `pins_list` | workspace | chat and voice | unclassified | ok | "what do I have pinned" (en, #2) | ok | 16 |  |
 | `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build review file" (derived, #2) | ok (2 calls) | 103 |  |
