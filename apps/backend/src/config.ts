@@ -37,8 +37,8 @@ export interface BackendConfig {
   /** Web search: the Tavily key (absent means the tool reports itself unavailable) and the monthly and daily provider credit caps. */
   webSearch: { tavilyApiKey?: string; monthlyCreditCap: number; dailyCreditCap: number };
   monthlyBudgetResourceId?: string;
-  /** GitHub billing for Usage (#2300): the fine-grained token it reads with (JARVIS_PI_GITHUB_TOKEN) and the included amounts the owner set, which GitHub's API does not report. */
-  githubUsage?: { token?: string; included: { premiumRequests?: number; actionsMinutes?: number; storageGb?: number } };
+  /** GitHub billing for Usage (#2300): the fine-grained token it reads with (JARVIS_PI_GITHUB_TOKEN) and optional overrides of the published plan allowances; nothing requires them. */
+  githubUsage?: { token?: string; included: { premiumRequests?: number; actionsComputeUsd?: number; storageGb?: number } };
   pushEnabled: boolean;
   proactiveEnabled: boolean;
   proactiveTodoWritesEnabled: boolean;
@@ -317,7 +317,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   };
   const githubUsageIncluded = {
     premiumRequests: githubIncluded('JARVIS_GITHUB_INCLUDED_PREMIUM_REQUESTS', env.JARVIS_GITHUB_INCLUDED_PREMIUM_REQUESTS),
-    actionsMinutes: githubIncluded('JARVIS_GITHUB_INCLUDED_ACTIONS_MINUTES', env.JARVIS_GITHUB_INCLUDED_ACTIONS_MINUTES),
+    actionsComputeUsd: githubIncluded('JARVIS_GITHUB_INCLUDED_ACTIONS_COMPUTE_USD', env.JARVIS_GITHUB_INCLUDED_ACTIONS_COMPUTE_USD),
     storageGb: githubIncluded('JARVIS_GITHUB_INCLUDED_STORAGE_GB', env.JARVIS_GITHUB_INCLUDED_STORAGE_GB),
   };
   const githubUsage = piGithubToken !== undefined || Object.values(githubUsageIncluded).some(value => value !== undefined)
