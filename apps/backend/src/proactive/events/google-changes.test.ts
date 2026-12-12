@@ -8,7 +8,7 @@ import { createGoogleChanges } from './google-changes.js';
 import { groupKey } from './priority/signals.js';
 import { isOwnerEvent, type ProactiveEventInput } from './types.js';
 import type { SettingsStore } from '../../core/settings.js';
-import { WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
+import { mirrorEmailHash, WORK_MIRROR_EMAIL_KEY, WORK_MIRROR_PRIVATE_KEY } from '../../google/calendar-mirror.js';
 import { workDeclinedRule } from '../../pi/brain/wake.js';
 
 function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
@@ -317,6 +317,8 @@ describe('Google proactive synchronization', () => {
       { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
       // Repeated sync while still declined: does not re-emit event.work_declined.
       { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
+      // An older event had the attendee and has no provenance marker. The owner removes it in Google.
+      { nextSyncToken: 'removed', items: [{ ...baseEvent, etag: 'removed', attendees: [guestWithDetails] }] },
       // Opt-out of previously mirrored event (mirror attendee removed + jarvisWorkMirror=off): sync must not re-mirror it.
       { nextSyncToken: 't7', items: [{ ...baseEvent, etag: 'v7', visibility: 'private', attendees: [guestWithDetails], extendedProperties: { private: { jarvisWorkMirror: 'off' } } }] },
     ];
@@ -367,7 +369,8 @@ describe('Google proactive synchronization', () => {
     expect(syncFields).toContain('extendedProperties(private)');
     expect(patches).toEqual([{
       path: '/calendars/primary/events/dentist?sendUpdates=all',
-      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private' },
+      body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private',
+        extendedProperties: { private: { jarvisWorkMirror: 'added:' + mirrorEmailHash(mirrorEmail) } } },
     }]);
     expect(warn).not.toHaveBeenCalledWith('calendar', 'work_mirror_failed');
     events.length = 0;
@@ -393,8 +396,11 @@ describe('Google proactive synchronization', () => {
     await poll('calendar', 'initial', new AbortController().signal);
     expect(events.filter((e) => e.kind === 'event.work_declined')).toHaveLength(0);
 
-    // Sync after opting out the previously mirrored event does not re-mirror it.
+    // A manual removal becomes a private opt-out without changing guests or notifying them.
     await poll('calendar', 'initial', new AbortController().signal);
-    expect(patches).toHaveLength(1);
+    expect(patches[1]).toEqual({ path: '/calendars/primary/events/dentist?sendUpdates=none',
+      body: { extendedProperties: { private: { jarvisWorkMirror: 'off' } } } });
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(patches).toHaveLength(2);
   });
 });

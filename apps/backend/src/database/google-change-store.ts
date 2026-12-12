@@ -18,6 +18,8 @@ export interface GoogleChangeSnapshot {
   fingerprint?: string;
   /** Calendar: last observed responseStatus of the owner's work mirror address (`needsAction`, `accepted`, `tentative`, `declined`). */
   mirrorResponse?: string;
+  /** Address digest for the last invitation observed, also retained while saving a manual opt-out. */
+  mirrorEmailHash?: string;
 }
 
 export interface GoogleChangeStore {

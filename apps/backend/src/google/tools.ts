@@ -12,6 +12,7 @@ import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { gmailMessageContent } from './message-content.js';
 import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
 import {
+  addedMirrorInvitation,
   canMirrorExistingEvent,
   canMirrorNewEvent,
   createPrimaryCalendarResolver,
@@ -25,6 +26,7 @@ import {
   mirrorVisibilityField,
   nonMirrorAttendeeEmails,
   readWorkMirrorSettingsSafe,
+  mirrorInvitation,
   withMirrorAttendee,
   withoutMirrorAttendee,
   withSendUpdates,
@@ -1198,7 +1200,7 @@ export function createGoogleModule(
         const body = shouldMirror
           ? {
             ...baseBody,
-            attendees: withMirrorAttendee(baseBody.attendees, mirrorEmail!),
+            ...mirrorInvitation(baseBody, mirrorEmail!),
             ...mirrorVisibilityField(baseBody, mirror.privateVisibility),
           }
           : baseBody;
@@ -1425,7 +1427,7 @@ export function createGoogleModule(
             const writeBody = shouldMirror
               ? {
                 ...body,
-                attendees: withMirrorAttendee(existing?.attendees, mirrorEmail!),
+                ...mirrorInvitation({ attendees: existing?.attendees }, mirrorEmail!),
                 ...(addingMirror ? mirrorVisibilityField(existing, mirror.privateVisibility) : {}),
               }
               : body;
@@ -1549,7 +1551,7 @@ export function createGoogleModule(
                 const writeBody = shouldMirror
                   ? {
                     ...baseBody,
-                    attendees: withMirrorAttendee(baseBody.attendees, mirrorEmail!),
+                    ...mirrorInvitation(baseBody, mirrorEmail!),
                     ...mirrorVisibilityField(baseBody, mirror.privateVisibility),
                   }
                   : baseBody;
@@ -1769,6 +1771,12 @@ export function createGoogleModule(
               'Adding an event with other guests to the work calendar requires notifying guests, which background checks do not do. Dan can add it in Chat or Calendar.',
             );
           }
+          if (wake && workMirror === true && wasOptedOut) {
+            throw new ToolRefusal('Leave this event off the work calendar. Only the owner can opt back in.');
+          }
+          if (wake && alreadyMirrored && optedOut && mirrorEmail && !addedMirrorInvitation(event, mirrorEmail)) {
+            throw new ToolRefusal('Only the owner can remove this invitation. Nothing was changed.');
+          }
           if (workMirror === false && !wasOptedOut) {
             patch.extendedProperties = withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_OPT_OUT_VALUE);
           } else if (workMirror === true && wasOptedOut) {
@@ -1782,18 +1790,22 @@ export function createGoogleModule(
               if (attendees !== undefined) {
                 patch.attendees = withoutMirrorAttendee(patch.attendees, mirrorEmail);
                 removedMirror = alreadyMirrored;
-              } else if (alreadyMirrored && isOwnerOrganised(event) && !(wake && otherGuests)) {
+              } else if (workMirror === false && alreadyMirrored && isOwnerOrganised(event) && !(wake && otherGuests)) {
                 patch.attendees = withoutMirrorAttendee(event.attendees, mirrorEmail);
                 removedMirror = true;
               }
             } else if (attendees !== undefined) {
               if (canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
-                patch.attendees = withMirrorAttendee(patch.attendees, mirrorEmail);
-                addedMirror = !alreadyMirrored;
+                if (!alreadyMirrored && !hasMirrorAttendee(patch, mirrorEmail)) {
+                  Object.assign(patch, mirrorInvitation(patch, mirrorEmail));
+                  addedMirror = true;
+                } else {
+                  patch.attendees = withMirrorAttendee(patch.attendees, mirrorEmail);
+                }
               }
             } else if (!alreadyMirrored && !(wake && otherGuests) &&
                 canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
-              patch.attendees = withMirrorAttendee(event.attendees, mirrorEmail);
+              Object.assign(patch, mirrorInvitation({ attendees: event.attendees }, mirrorEmail));
               addedMirror = true;
             }
             if (addedMirror) Object.assign(patch, mirrorVisibilityField(event, mirror.privateVisibility));
@@ -1985,7 +1997,7 @@ export function createGoogleModule(
           const alreadyMirrored = hasMirrorAttendee(event, mirrorEmail);
           const shouldAddMirror = Boolean(mirrorEmail && !alreadyMirrored && canMirrorExistingEvent({ ...event, ...moveBody }, now(), timeZone));
           if (shouldAddMirror) {
-            moveBody.attendees = withMirrorAttendee(event.attendees, mirrorEmail!);
+            Object.assign(moveBody, mirrorInvitation({ attendees: event.attendees }, mirrorEmail!));
             Object.assign(moveBody, mirrorVisibilityField(event, mirror.privateVisibility));
           }
           const sendToWork = Boolean(mirrorEmail && (alreadyMirrored || shouldAddMirror));

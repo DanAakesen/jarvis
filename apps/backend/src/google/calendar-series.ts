@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { hasNonMirrorGuests, withSendUpdates, type MirrorEmails } from './calendar-mirror.js';
 
@@ -47,7 +48,7 @@ export function laterRecurrence(recurrence: readonly string[], splitDay: string,
       return kept.length ? [`${dates[1]}${dates[2]}:${kept.join(',')}`] : [];
     }
     return line.startsWith('RRULE:') && remainingCount !== undefined
-      ? [line.replace(/(^|;)COUNT=\d+/u, `$1COUNT=${remainingCount}`)] : [line];
+      ? [line.replace(/([:;])COUNT=\d+/u, `$1COUNT=${remainingCount}`)] : [line];
   });
 }
 
@@ -167,6 +168,68 @@ export interface SeriesSplit {
   readonly newId: string;
 }
 
+export function replacementRecurrence(
+  split: SeriesSplit, change: { start: string; allDay: boolean; recurrence?: string[] }, timeZone: string,
+): string[] {
+  const prior = record(split.master.start);
+  const wasAllDay = typeof prior?.date === 'string';
+  const carried = [...laterRecurrence(split.recurrence, split.splitDay, split.remainingCount), ...split.deleted];
+  const excluded = carried.filter(line => line.startsWith('EXDATE'));
+  if (excluded.length) {
+    const nextDay = change.allDay ? change.start.replaceAll('-', '') : localPartsInZone(new Date(change.start), timeZone).date;
+    if (change.recurrence !== undefined || nextDay !== split.splitDay ||
+        carried.some(line => /(?:FREQ=(?:HOURLY|MINUTELY|SECONDLY)|BY(?:HOUR|MINUTE|SECOND)=)/u.test(line))) {
+      throw new SeriesRefusal('Changing these repeat days could restore a deleted occurrence. Change one occurrence or the whole series instead.');
+    }
+  }
+  if (change.recurrence !== undefined) return change.recurrence;
+  if (wasAllDay !== change.allDay) {
+    const start = typeof prior?.dateTime === 'string' ? prior.dateTime : undefined;
+    return alignRecurrenceKind(carried, change.allDay, timeZone, change.allDay ? start : change.start);
+  }
+  if (wasAllDay || !excluded.length) return carried;
+  // Moving the start clock moves excluded occurrences too. Excluding the old hour brings them back.
+  const days = alignRecurrenceKind(excluded, true, timeZone);
+  return [...carried.filter(line => !line.startsWith('EXDATE')), ...alignRecurrenceKind(days, false, timeZone, change.start)];
+}
+
+// Neither list is safe to use as a prefix. A partial exception list can revive deleted dates.
+async function seriesPages(google: GoogleApiClient, path: string, params: URLSearchParams, signal: AbortSignal): Promise<Json[]> {
+  const items: Json[] = [];
+  const tokens = new Set<string>();
+  for (let page = 0; page < 10; page += 1) {
+    const result = await google.request('calendar', path + '?' + params.toString(), { signal });
+    if (Array.isArray(result.items)) {
+      for (const value of result.items) {
+        const item = record(value);
+        if (!item) throw new SeriesRefusal('Calendar returned an unreadable occurrence. The series was left unchanged.');
+        items.push(item);
+      }
+    }
+    const next = result.nextPageToken;
+    if (!next) return items;
+    if (typeof next !== 'string' || tokens.has(next)) break;
+    tokens.add(next);
+    params.set('pageToken', next);
+  }
+  throw new SeriesRefusal('Calendar did not return the full series. Change one occurrence or the whole series instead.');
+}
+
+/** A collision is a retry only if the replacement still carries this edit. Ignore provider IDs and response metadata. */
+export function matchesReplacement(saved: Json, planned: Json): boolean {
+  const details = (event: Json) => {
+    const when = (time: Json | undefined) => time?.date ?? [instantOf(time), time?.timeZone];
+    return {
+      start: when(record(event.start)), end: when(record(event.end)), summary: event.summary,
+      recurrence: event.recurrence ?? [], description: event.description ?? '', location: event.location ?? '',
+      reminders: event.reminders ?? { useDefault: true }, transparency: event.transparency ?? 'opaque',
+      visibility: event.visibility ?? 'default', private: record(event.extendedProperties)?.private ?? {},
+      guests: Array.isArray(event.attendees) ? event.attendees.map(guest => record(guest)?.email).sort() : [],
+    };
+  };
+  return saved.status !== 'cancelled' && isDeepStrictEqual(details(saved), details(planned));
+}
+
 /** Reads the occurrence and its series and checks the occurrence still has the version the owner saw. */
 export async function readSplit(
   google: GoogleApiClient, calendarId: string, id: string, ifMatch: string, signal: AbortSignal,
@@ -180,33 +243,50 @@ export async function readSplit(
   if (!Number.isFinite(instantOf(original))) throw new SeriesRefusal('Calendar did not say when this occurrence was due. Refresh and try again.');
   const master = await google.request('calendar', `${path}/${encodeURIComponent(instance.recurringEventId)}`, { signal });
   const recurrence = Array.isArray(master.recurrence) ? master.recurrence.filter((line): line is string => typeof line === 'string') : [];
-  if (!recurrence.length) throw new SeriesRefusal('Calendar has no repeat rule for this series. Refresh and try again.');
+  if (typeof master.etag !== 'string' || !master.etag || master.id !== instance.recurringEventId || instance.status === 'cancelled') {
+    throw new SeriesRefusal('Calendar could not verify this series. Refresh and try again.');
+  }
+  const rules = recurrence.filter(line => line.startsWith('RRULE:'));
+  const count = /(?:^|;)COUNT=(\d+)(?:;|$)/u.exec(rules[0]?.slice(6) ?? '')?.[1];
+  // COUNT counts generated occurrences before exclusions. An RDATE would survive the old rule's UNTIL.
+  if (rules.length !== 1 || recurrence.some(line => !line.startsWith('RRULE:') && (count || !/^EXDATE[;:]/u.test(line)))) {
+    throw new SeriesRefusal('This series has extra dates or repeat rules that cannot be split safely. Change one occurrence or the whole series instead.');
+  }
   if (hasNonMirrorGuests(master, mirrorEmails) || hasNonMirrorGuests(instance, mirrorEmails)) {
     throw new SeriesRefusal('Splitting a repeating event that has guests is not supported yet.');
   }
   const split = instantOf(original);
-  const day = (typeof original!.date === 'string' ? original!.date : String(original!.dateTime).slice(0, 10)).replaceAll('-', '');
+  const zone = record(master.start)?.timeZone;
+  const day = typeof original!.date === 'string' ? original!.date.replaceAll('-', '')
+    : typeof zone === 'string' && zone ? localPartsInZone(new Date(split), zone).date : String(original!.dateTime).slice(0, 10).replaceAll('-', '');
   // Google keeps a deleted or moved single occurrence as an exception event of the series, not as a date on the master.
   if (typeof master.iCalUID !== 'string' || !master.iCalUID) throw new SeriesRefusal('Calendar did not identify this series. Refresh and try again.');
-  const exceptions = await google.request('calendar', `${path}?${new URLSearchParams({
-    iCalUID: master.iCalUID, showDeleted: 'true', maxResults: '2500', fields: 'items(id,status,recurringEventId,originalStartTime)',
-  })}`, { signal });
-  const later = (Array.isArray(exceptions.items) ? exceptions.items : []).map(record)
-    .filter((item): item is Json => item !== undefined && item.recurringEventId === master.id && item.id !== instance.id && instantOf(record(item.originalStartTime)) >= split);
-  if (later.some((item) => item.status !== 'cancelled')) {
-    throw new SeriesRefusal('A later occurrence of this series was moved or edited, and splitting here would lose that change. Change the whole series instead, or undo that edit first.');
+  const exceptions = await seriesPages(google, path, new URLSearchParams({
+    iCalUID: master.iCalUID, showDeleted: 'true', maxResults: '2500', fields: 'nextPageToken,items(id,status,recurringEventId,originalStartTime,start)',
+  }), signal);
+  const later = exceptions.filter(item => {
+    if (item.recurringEventId !== master.id || item.id === instance.id) return false;
+    const due = instantOf(record(item.originalStartTime));
+    if (!Number.isFinite(due)) throw new SeriesRefusal('Calendar could not date an exception. The series was left unchanged.');
+    return due >= split || (item.status !== 'cancelled' && instantOf(record(item.start)) >= split);
+  });
+  if (later.some(item => item.status !== 'cancelled')) {
+    throw new SeriesRefusal('An occurrence was moved or edited across this part of the series. Change one occurrence or the whole series instead.');
   }
   const deleted = later.map((item) => record(item.originalStartTime)!).map((time) => typeof time.date === 'string'
     ? `EXDATE;VALUE=DATE:${time.date.replaceAll('-', '')}`
     : `EXDATE:${new Date(instantOf(time)).toISOString().replace(/[-:]|\.\d{3}/gu, '')}`);
   let remainingCount: number | undefined;
-  const count = recurrence.map((line) => /^RRULE:.*(?:^|;)COUNT=(\d+)/u.exec(line)?.[1]).find((value) => value !== undefined);
   if (count !== undefined) {
-    const params = new URLSearchParams({
-      showDeleted: 'true', maxResults: '2500', timeMax: new Date(split + 36 * 3_600_000).toISOString(), fields: 'items(originalStartTime)',
-    });
-    const listed = await google.request('calendar', `${path}/${encodeURIComponent(String(instance.recurringEventId))}/instances?${params}`, { signal });
-    const before = (Array.isArray(listed.items) ? listed.items : []).filter((item) => instantOf(record(record(item)?.originalStartTime)) < split).length;
+    const listed = await seriesPages(google, path + '/' + encodeURIComponent(instance.recurringEventId) + '/instances', new URLSearchParams({
+      showDeleted: 'true', maxResults: '2500', timeMax: new Date(split + 36 * 3_600_000).toISOString(),
+      fields: 'nextPageToken,items(originalStartTime)',
+    }), signal);
+    const starts = listed.map(item => instantOf(record(item.originalStartTime)));
+    if (!starts.includes(split) || !starts.every(Number.isFinite)) {
+      throw new SeriesRefusal('Calendar did not confirm the split occurrence. The series was left unchanged.');
+    }
+    const before = starts.filter(start => start < split).length;
     remainingCount = Number(count) - before;
     if (remainingCount < 1) throw new SeriesRefusal('Calendar did not return the occurrences of this series. Refresh and try again.');
   }
