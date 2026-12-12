@@ -136,7 +136,14 @@ struct JarvisViewTypeProbeView: View {
             }
         }
         .task {
-            measurements = await Task.detached(priority: .userInitiated) { JarvisViewTypeProbe.measureAll() }.value
+            let measured = await Task.detached(priority: .userInitiated) { JarvisViewTypeProbe.measureAll() }.value
+            // Every measurement, longest type first, for a run launched with `simctl launch --console-pty`.
+            for entry in measured.sorted(by: { $0.length > $1.length }) {
+                print("[view-types] \(entry.name) stack=\(entry.stackBytes / 1024)KB depth=\(entry.depth) length=\(entry.length)")
+            }
+            fflush(stdout)
+            if ProcessInfo.processInfo.arguments.contains("--view-types-exit") { exit(0) }
+            measurements = measured
         }
     }
 }
