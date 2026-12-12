@@ -288,6 +288,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
+        // Release-feed poller state (#2464): a status row beside the sources, not a source switch. Clients that do not know it ignore it.
+        releaseWatch: await options.store.sources.releases?.read().catch(() => null) ?? null,
         xDailyPosts,
         capabilities: {
           todoWrites: options.todoWritesEnabled,

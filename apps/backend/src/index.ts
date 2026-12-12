@@ -144,6 +144,7 @@ import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createXStreamStore } from './database/x-stream-store.js';
+import { createReleaseWatchPoller, parseReleaseMarker, releaseMarkerKey } from './proactive/release-watch.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
 import { createLiveXContext } from './proactive/x-live-context.js';
 import { createXPostStore } from './database/x-post-store.js';
@@ -2105,6 +2106,17 @@ try {
       if (xStatus) stream.start();
     });
     app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
+  }
+  if (config.proactiveEnabled && settingsStore?.readInternal && settingsStore.writeInternal && proactiveStore?.sources.releases) {
+    // Release watches (#2464): one small poller; double reports are stopped by the stored marker and the queue's identity lock.
+    const releases = createReleaseWatchPoller({ readWatches: async () => (await readSettings(settingsStore)).releaseWatchlist.watches,
+      markers: { read: async id => parseReleaseMarker(await settingsStore.readInternal!(releaseMarkerKey(id))),
+        write: async (id, marker) => { await settingsStore.writeInternal!(releaseMarkerKey(id), JSON.stringify(marker)); } },
+      sink: { enqueue: async event => { if (!proactiveEventSink) throw new Error('PI event queue unavailable'); await proactiveEventSink.enqueue(event); } },
+      writeStatus: status => proactiveStore.sources.releases!.write(status), now: () => new Date(),
+      log: (reason, count) => logger.info({ source: 'release', reason, ...(count === undefined ? {} : { count }) }, 'proactive.event_source') });
+    app.addHook('onReady', async () => { releases.start(); });
+    app.addHook('onClose', async () => { await releases.stop(); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];

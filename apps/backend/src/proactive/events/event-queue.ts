@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
-  isOwnerEvent, isPromptXWatchEvent,
+  isOwnerEvent, isPromptWatchEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
 import { dayBudget } from '../budget.js';
@@ -703,7 +703,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
             let hasOwner = false;
             for (const row of rows.values()) {
               if (row.batchId !== batchId) continue;
-              if (isPromptXWatchEvent(row)) hasPromptX = true;
+              if (isPromptWatchEvent(row)) hasPromptX = true;
               if (isOwnerEvent(row)) hasOwner = true;
             }
             if (hasPromptX && !hasOwner) xUsed += 1;
@@ -737,7 +737,7 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         let hasOwner = false;
         for (const row of rows.values()) {
           if (row.batchId !== batchId) continue;
-          if (isPromptXWatchEvent(row)) hasPromptX = true;
+          if (isPromptWatchEvent(row)) hasPromptX = true;
           if (isOwnerEvent(row)) hasOwner = true;
         }
         if (hasPromptX && !hasOwner) count += 1;

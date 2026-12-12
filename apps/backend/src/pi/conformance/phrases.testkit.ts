@@ -263,6 +263,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'settings', en: 'switch the chat model', da: 'skift chatmodel', tools: ['update_settings', 'set_jarvis_model'] },
   { intent: 'tasks', en: 'put this with my loose ends', da: 'læg det her i mine løse ender', tools: ['vault_task_create'] },
   { intent: 'proactive', en: 'that finding was not useful', da: 'den observation var ikke nyttig', tools: ['proactive_item_feedback', 'proactive_recent_items', 'proactive_preferences'] },
+  { intent: 'proactive', en: 'watch for new releases of that tool', da: 'hold øje med nye udgivelser af det værktøj', tools: ['proactive_release_watch'] },
   { intent: 'proactive', en: 'Find the company on X and follow their product launches', da: 'Find virksomheden på X og følg deres produktlanceringer', tools: ['proactive_x_watch'] },
 ];
 

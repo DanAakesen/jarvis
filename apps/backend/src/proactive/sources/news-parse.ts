@@ -10,6 +10,39 @@ export interface ParsedNewsItem {
   title: string;
   publishedAt: Date;
   identity?: string;
+  /** The item's own https page, when the feed names one. */
+  link?: string;
+  /** The start of its summary or content as plain text, at most `EXCERPT_MAX_CHARS`. Release watches read it; News does not. */
+  excerpt?: string;
+}
+
+const EXCERPT_MAX_CHARS = 600;
+
+/** Feed text as one plain line: markup, entities and control characters removed, length bounded before and after. */
+function plainExcerpt(value: string): string | undefined {
+  const text = value.slice(0, 20_000)
+    .replace(/<[^>]*>/gu, ' ')
+    .replace(/&(?:nbsp|#160);/giu, ' ')
+    .replace(/&(?:amp|lt|gt|quot|apos|#\d{1,6}|#x[\da-f]{1,6});/giu, (entity) => ({
+      '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'",
+    } as Record<string, string>)[entity.toLowerCase()] ?? ' ')
+    .replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return text ? Array.from(text).slice(0, EXCERPT_MAX_CHARS).join('') : undefined;
+}
+
+function linkValue(value: unknown): string | undefined {
+  for (const entry of asArray(value)) {
+    const href = typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+      ? (entry as Record<string, unknown>)['@_href'] : textValue(entry);
+    const rel = typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+      ? (entry as Record<string, unknown>)['@_rel'] : undefined;
+    if (typeof href !== 'string' || (rel !== undefined && rel !== 'alternate')) continue;
+    const trimmed = href.trim();
+    if (trimmed.length <= 300 && /^https:\/\/[^\s]+$/u.test(trimmed)) return trimmed;
+  }
+  return undefined;
 }
 
 function asArray(value: unknown): unknown[] {
@@ -45,7 +78,7 @@ function identityValue(record: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function entries(value: unknown, titleKey: string, dateKeys: string[], now: Date): ParsedNewsItem[] {
+function entries(value: unknown, titleKey: string, dateKeys: string[], excerptKeys: string[], now: Date): ParsedNewsItem[] {
   const items: ParsedNewsItem[] = [];
   for (const entry of asArray(value)) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
@@ -54,7 +87,10 @@ function entries(value: unknown, titleKey: string, dateKeys: string[], now: Date
     const publishedAt = dateKeys.map((key) => dateValue(record[key])).find((date) => date !== null) ?? null;
     if (!title || !publishedAt || publishedAt.getTime() > now.getTime() + 60 * 60_000) continue;
     const identity = identityValue(record);
-    items.push({ title, publishedAt, ...(identity ? { identity } : {}) });
+    const link = linkValue(record.link);
+    const excerptSource = excerptKeys.map((key) => textValue(record[key])).find((text) => text?.trim());
+    const excerpt = excerptSource ? plainExcerpt(excerptSource) : undefined;
+    items.push({ title, publishedAt, ...(identity ? { identity } : {}), ...(link ? { link } : {}), ...(excerpt ? { excerpt } : {}) });
   }
   return items;
 }
@@ -76,12 +112,12 @@ export function parseFeed(xml: string, now: Date): ParsedNewsItem[] | null {
     const channel = (rss as Record<string, unknown>).channel;
     if (channel === '') return [];
     if (typeof channel !== 'object' || channel === null || Array.isArray(channel)) return null;
-    return entries((channel as Record<string, unknown>).item, 'title', ['pubDate'], now);
+    return entries((channel as Record<string, unknown>).item, 'title', ['pubDate'], ['description'], now);
   }
 
   const feed = root.feed;
   if (typeof feed === 'object' && feed !== null && !Array.isArray(feed)) {
-    return entries((feed as Record<string, unknown>).entry, 'title', ['published', 'updated'], now);
+    return entries((feed as Record<string, unknown>).entry, 'title', ['published', 'updated'], ['summary', 'content'], now);
   }
 
   return null;

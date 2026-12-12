@@ -124,6 +124,10 @@ export const coreGroup: GroupFactory = (context) => {
         arguments: { operation: 'add', kind: 'topic', interest: 'Local train service closures' },
         check: (result) => expectFields(result, { status: 'saved' }) },
     ],
+    proactive_release_watch: [
+      { label: 'list watched release feeds', arguments: { operation: 'list' },
+        check: (result) => { if (!isObject(result) || !Array.isArray(result.watches)) throw new Error('expected a watches list'); } },
+    ],
     set_jarvis_model: [
       { label: 'another chat model', arguments: { model: 'gpt-6-luna' }, check: (result) => expectFields(result, { model: 'gpt-6-luna' }) },
       { label: 'reasoning only', arguments: { reasoning: 'low' }, check: (result) => expectFields(result, { reasoning: 'low' }) },

@@ -1,6 +1,6 @@
 import { nextSlotAfter } from '../../time.js';
 import { returnedHold } from '../event-queue.js';
-import { compareEventsForClaim, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent } from '../types.js';
+import { compareEventsForClaim, isOwnerEvent, isPromptWatchEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
 import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
@@ -133,7 +133,7 @@ export function wakeDecision(
   allowXWatchPromptWake = false,
 ): WakeDecision {
   if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore ||
-    (allowXWatchPromptWake && isPromptXWatchEvent(event))) {
+    (allowXWatchPromptWake && isPromptWatchEvent(event))) {
     return { decision: 'wake' };
   }
   if (!concernsOwner(event)) return { decision: 'wait' };

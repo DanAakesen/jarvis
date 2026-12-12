@@ -12,7 +12,7 @@ import {
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
-  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
+  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptWatchEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
@@ -911,12 +911,12 @@ export function createBrain(options: BrainOptions) {
       return result('budget_exhausted');
     }
     const xWatchPromptAllowed = canForceXWatchPromptWake(slotStatus, current);
-    // Only background events woke PI. Prompt X watch matches may bypass today's daily allowance while within their bounded daily
+    // Only background events woke PI. Prompt watch events (X watch matches and live release items) may bypass today's daily allowance while within their bounded daily
     // allowance, above the daily turn reserve, and outside the pre-07:00 morning-wake spacing window. Once that allowance or
     // reserve is hit, X-watch-only wakes wait like ordinary background events for the next owner wake or scheduled look.
     if (queueDue && !extraNow && waking.every(isBackground)) {
-      const xWatchPromptWaking = waking.some(isPromptXWatchEvent);
-      const xWatchPromptOnly = waking.every(isPromptXWatchEvent);
+      const xWatchPromptWaking = waking.some(isPromptWatchEvent);
+      const xWatchPromptOnly = waking.every(isPromptWatchEvent);
       if (xWatchPromptWaking) {
         if (!xWatchPromptAllowed && (slotStatus.day?.spent || xWatchPromptOnly)) {
           await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
@@ -1000,8 +1000,8 @@ export function createBrain(options: BrainOptions) {
     const triggering = survivors.filter((event) => wakesNow(screened, event));
     const wokenBy = triggering.length > 0 ? triggering : survivors;
     const allBackground = !extraNow && wokenBy.length > 0 && wokenBy.every(isBackground);
-    const xWatchPromptWake = allBackground && wokenBy.some(isPromptXWatchEvent) && (
-      wokenBy.every(isPromptXWatchEvent) || xWatchPromptAllowed
+    const xWatchPromptWake = allBackground && wokenBy.some(isPromptWatchEvent) && (
+      wokenBy.every(isPromptWatchEvent) || xWatchPromptAllowed
     );
     const backgroundOnly = allBackground && !xWatchPromptWake;
     const activationSource = digest ? 'digest' : sourceNames.length === 1

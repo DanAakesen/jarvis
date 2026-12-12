@@ -6,9 +6,12 @@ import type { ProactiveStore } from '../proactive/store.js';
 import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
-/** Daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
+/**
+ * Daily allowance of prompt watch wakes per local day (X watch matches and live release-feed items share it, #2464) so live
+ * watch items wake promptly without starving other work.
+ */
 export const MAX_X_WATCH_PROMPT_WAKES_PER_DAY = 6;
-/** Daily turns kept in reserve for mail/calendar/owner wakes and scheduled morning/evening looks; X never spends them. */
+/** Daily turns kept in reserve for mail/calendar/owner wakes and scheduled morning/evening looks; prompt watch wakes never spend them. */
 export const X_WATCH_PROMPT_WAKE_TURN_RESERVE = 6;
 
 export interface PiBackgroundSlotStatus {

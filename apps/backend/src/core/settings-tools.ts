@@ -59,6 +59,9 @@ export async function applySettingsPatch(
   if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
     throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
   }
+  if (isObject(value) && Object.hasOwn(value, 'releaseWatchlist')) {
+    throw new ToolRefusal('Use proactive_release_watch to add, remove or list release watches.');
+  }
   if (isObject(value) && (Object.hasOwn(value, 'identity') || Object.hasOwn(value, 'aboutMe'))) {
     throw new ToolRefusal('Use update_profile to change Soul or About me, with the current Dan message as the source.');
   }

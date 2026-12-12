@@ -1,6 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
+import {
+  MAX_DECLINED_RELEASES, MAX_RELEASE_WATCHES, normalizeDeclinedReleases, normalizeReleaseWatches, type ReleaseWatchlist,
+} from '../proactive/release-watch.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
@@ -28,6 +31,11 @@ export interface RoleModelSettings {
 
 export interface Settings {
   xWatchlist: XWatchlist;
+  /**
+   * Product release feeds Jarvis watches (#2464) and the products the owner told it to stop watching. The per-watch last-seen
+   * marker is internal state, not part of this list, so an edit here never rewinds it.
+   */
+  releaseWatchlist: ReleaseWatchlist;
   identity: {
     description: string;
   };
@@ -133,6 +141,7 @@ export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_t
 
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
+  releaseWatchlist: { watches: [], declined: [] },
   identity: { description: '' },
   aboutMe: { text: '', interview: true },
   presentation: { showWork: true },
@@ -208,9 +217,12 @@ export const settingsOptions = {
 } as const;
 
 export const xWatchlistStoreKey = 'x_watchlist.watches';
+export const releaseWatchlistStoreKey = 'release_watchlist.watches';
+export const declinedReleasesStoreKey = 'release_watchlist.declined';
 
 const settingKeys = {
   xWatchlist: { watches: xWatchlistStoreKey },
+  releaseWatchlist: { watches: releaseWatchlistStoreKey, declined: declinedReleasesStoreKey },
   identity: { description: 'identity.description' },
   aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
@@ -319,6 +331,9 @@ function validSetting(
   if (area === 'identity') return key === 'description' && validProfileText(value);
   if (area === 'aboutMe') return key === 'text' ? validProfileText(value) : key === 'interview' && typeof value === 'boolean';
   if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
+  if (area === 'releaseWatchlist') {
+    return key === 'watches' ? normalizeReleaseWatches(value) !== null : key === 'declined' && normalizeDeclinedReleases(value) !== null;
+  }
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
@@ -481,6 +496,13 @@ const settingsPatchSchema = {
         xWatchlist: {
           type: 'object', minProperties: 1, additionalProperties: false,
           properties: { watches: { type: 'array', maxItems: 50 } },
+        },
+        releaseWatchlist: {
+          type: 'object', minProperties: 1, additionalProperties: false,
+          properties: {
+            watches: { type: 'array', maxItems: MAX_RELEASE_WATCHES },
+            declined: { type: 'array', maxItems: MAX_DECLINED_RELEASES },
+          },
         },
         identity: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1018,6 +1040,15 @@ export function validateSettingsPatch(
     const watches = normalizeXWatches(patch.xWatchlist.watches);
     if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
     patch.xWatchlist = { watches };
+  }
+  if (patch.releaseWatchlist) {
+    const { watches, declined } = patch.releaseWatchlist;
+    const normalWatches = watches === undefined ? undefined : normalizeReleaseWatches(watches);
+    const normalDeclined = declined === undefined ? undefined : normalizeDeclinedReleases(declined);
+    if (normalWatches === null || normalDeclined === null) return null;
+    patch.releaseWatchlist = {
+      ...(normalWatches ? { watches: normalWatches } : {}), ...(normalDeclined ? { declined: normalDeclined } : {}),
+    } as typeof patch.releaseWatchlist;
   }
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }

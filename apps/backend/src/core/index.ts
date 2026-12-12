@@ -13,6 +13,7 @@ import { getUsageTool, registerUsageRoutes } from './usage.js';
 import { setJarvisModelTool } from './model-tools.js';
 import { getCurrentLocationTool, getSettingsTool, updateProfileTool, updateSettingsTool } from './settings-tools.js';
 import { proactiveXWatchTool } from '../proactive/x-watch-tool.js';
+import { proactiveReleaseWatchTool } from '../proactive/release-watch-tool.js';
 import { renewCredentialTool } from './credential-tools.js';
 import { manageFoundryAgentTool } from './foundry-agents.js';
 import { manageModelDeploymentTool, registerModelDeploymentRoutes } from './model-deployments.js';
@@ -82,7 +83,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, proactiveReleaseWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerModelDeploymentRoutes(app);
