@@ -16,12 +16,14 @@ enum JarvisControlMetrics {
     static var controlInk: Color { JarvisDesignPalette.current.inkMuted }
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
-    /// The tint of a floating bar's own surface (the floating bar, the search bar) and its floor under the Glass
-    /// setting (#2455).
-    static let barSurface = 0.84
-    static let barSurfaceFloor = 0.8
-    /// The floor of the Home and Chat composer's surface (designed at 0.72).
-    static let composerSurfaceFloor = 0.66
+    /// The tint of a floating control's own surface (the floating bar, a floating button, the search bar) and its
+    /// floor under the Glass setting (#2455). The page is not dimmed behind floating controls, so text behind them
+    /// must never compete with their own content at any setting.
+    static let barSurface = 0.94
+    static let barSurfaceFloor = 0.92
+    /// The floor of the Home and Chat composer's surface (designed at 0.72), as high as a floating bar's for the
+    /// same reason.
+    static let composerSurfaceFloor = 0.92
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     static let labelledHorizontalPadding = CGFloat(JarvisDesignTokens.Space.s3)
     static let labelledVerticalPadding: CGFloat = 6

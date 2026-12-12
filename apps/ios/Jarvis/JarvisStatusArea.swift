@@ -47,12 +47,12 @@ struct JarvisStatusArea: View {
     var body: some View {
         JarvisPageChromeScaffold(
             header: {
+                // The status is passive information beside the title (`info`), never an action in a bottom bar (#2455).
                 JarvisPageHeader(
                     title: JarvisDestination.status.localizedTitle(language: language),
-                    language: language
-                ) {
-                    headerFreshness
-                }
+                    language: language,
+                    info: { headerFreshness }
+                )
             },
             content: {
                 ScrollView {

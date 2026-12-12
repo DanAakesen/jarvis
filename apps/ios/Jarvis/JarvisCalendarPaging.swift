@@ -32,7 +32,10 @@ struct JarvisCalendarPaging: ViewModifier {
         content
             .offset(x: offset)
             .jarvisMotion(.base, value: settle)
-            .clipped()
+            // Clipped at the sides only (#2455): the views' scroll content reaches the bottom of the screen and
+            // scrolls on under the floating bar and the navigation, behind the shared bottom backdrop, like every
+            // page. A full clip cut it at the bar and left a solid band of page colour behind the bar and the dock.
+            .clipShape(JarvisSidewaysClip())
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .simultaneousGesture(drag, including: isBlocked ? .subviews : .all)
             .onChange(of: isDragging) { _, dragging in
@@ -94,6 +97,13 @@ struct JarvisCalendarPaging: ViewModifier {
     private func settleBack() {
         settle &+= 1
         offset = 0
+    }
+}
+
+/// The view's own width and far past its top and bottom, so only what slides off a side is cut.
+private struct JarvisSidewaysClip: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: 0, dy: -max(rect.height, 1_000)))
     }
 }
 

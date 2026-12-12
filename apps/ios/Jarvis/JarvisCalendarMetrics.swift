@@ -8,11 +8,9 @@ enum JarvisCalendarMetrics {
     /// title; the day scrolls.
     static let hourHeight: CGFloat = 40
     static let firstVisibleHour: CGFloat = 7
-    /// The hour gutter: wide enough for the one-line "all day" label (`gridLabel`); it scales with the text.
+    /// The hour gutter: wide enough for an hour label (`gridLabel`); it scales with the text. The all-day row has no
+    /// label (#2455) and leaves the gutter empty.
     static let gutterWidth: CGFloat = 42
-    /// Only a very large text size may shrink "all day" a little to keep it on one line.
-    static let allDayLabelLeastScale: CGFloat = 0.85
-    static let allDayRowMinHeight: CGFloat = 24
     /// Room above the first hour line of the day grid, so the label centred on it is never cut (#2436).
     static let gridTopInset: CGFloat = 10
     static let weekHeaderCircle: CGFloat = 26
