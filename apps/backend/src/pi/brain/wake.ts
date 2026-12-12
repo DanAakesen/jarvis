@@ -74,6 +74,12 @@ export const quietMailRule = 'Mail rule: message Dan about a mail only when this
 /** Printed next to a work-calendar decline event only, so ordinary wakes stay unchanged. */
 export const workDeclinedRule = 'Work calendar declined this personal entry: tell Dan which entry clashes with work and offer to move it; never move it yourself.';
 
+/**
+ * Printed only in an event wake that carries an X watch match (#2462), so non-X wakes stay under their fixed token ceiling.
+ * Prevents a matched watch post from disappearing behind an unrelated event in a mixed batch.
+ */
+export const xWatchReviewRule = 'X watch rule: judge each matched X watch candidate on its own merits, even when this wake carries other events. If its live post text matches the owner’s watch interest, priorities or memory, call message_dan citing only that X event ID (separate from any unrelated event); otherwise leave it quiet and state the specific reason in your closing statement. Never let a matched X watch vanish behind another event.';
+
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
   const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(trimmed)?.[1] ?? trimmed;
@@ -160,6 +166,7 @@ export function formatWake(input: WakeInput): string {
   for (const section of input.sections ?? []) lines.push('', section);
   lines.push('', actionRule);
   if (input.activationType !== 'scheduled' && events.some(event => event.source === 'mail')) lines.push(quietMailRule);
+  if (input.activationType !== 'scheduled' && events.some(event => event.source === 'x' && event.kind === 'watch.matched')) lines.push(xWatchReviewRule);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
   if (input.feedback) {
