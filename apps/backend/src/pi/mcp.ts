@@ -589,6 +589,7 @@ export function createPiMcpRoutes(options: {
         const identity = requestIdentity(ctx.mcpReq._meta);
         door = { grant, asked, identity, replayCheck: grant ? noteRequest(grant, identity, asked) : undefined };
         settled = await run(input, ctx, door);
+        if (grant) grant.requests.completed += 1;
         return settled.reply;
       } finally {
         try {
