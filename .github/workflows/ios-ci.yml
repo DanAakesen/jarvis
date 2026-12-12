@@ -120,7 +120,7 @@ jobs:
             find ~/Library/Logs/DiagnosticReports -newer "$RUNNER_TEMP/started" -name 'Jarvis*' -exec grep -ho "View type too large[^\"]*" {} \; 2>/dev/null | cut -c1-260 || true
             DATA="$(xcrun simctl get_app_container "$SIM_ID" com.danaakesen.jarvis data)"
             echo "== erased section types, largest first"
-            sort -u "$DATA/tmp/view-types.log" | sort -t= -k2 -nr | head -40 | cut -c1-200 || true
+            sort -u "$DATA/tmp/view-types.log" | sort -t= -k2 -nr | head -60 | cut -c1-200 || true
           fi
 
   linux:

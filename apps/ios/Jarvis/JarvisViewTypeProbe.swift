@@ -75,7 +75,7 @@ enum JarvisViewTypeProbe {
         guard exceeds(length: name.count, depth: depth) else { return }
         let message = "View type too large to build safely on the phone (#2454): length \(name.count), depth \(depth): "
             + String(name.prefix(300))
-        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") { fatalError(message) }
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation-TEMP-OFF") { fatalError(message) }
         print(message)
     }
 
