@@ -51,7 +51,7 @@ export async function sendAutomaticReminders(
     // Never attach a single-task action to a legacy batch, even on a retry after an upgrade.
     const single = rows.length === 1 ? scoped.automaticOccurrences?.[0] : undefined;
     const actionId = device.reminderActions && device.showActions && single?.targetHash
-      ? await actions?.prepare(single.id, itemId, single.targetHash) : undefined;
+      ? await actions?.prepare(single.id, itemId, single.targetHash).catch(() => undefined) : undefined;
     const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body }, ...reminderFields(device, actionId) },
       proactiveItemID: itemId, kind, ...(actionId ? { reminderActionID: actionId } : {}) }));
     const result = await services.sender.send(device.deviceToken, payload, now.getTime() + 3_600_000,

@@ -24,9 +24,9 @@ export function taskReminderKey(task: ParsedVaultTodo) {
     ? reminderKey(task.text, new Date(task.dueAt).toISOString(), task.remindAtDue) : undefined;
 }
 
-// Never put a vault path or task content in the action identifier. Freeze ambiguity too.
+// Sorting keeps the match count (including duplicates) without binding a task to its position in the file.
 export function reminderTarget(tasks: readonly ParsedVaultTodo[]) {
-  const identities = tasks.map(({ path, line, version }) => JSON.stringify([path, line, version])).sort();
+  const identities = tasks.map(({ path, version }) => JSON.stringify([path, version])).sort();
   return createHash('sha256').update(JSON.stringify(identities)).digest('hex');
 }
 

@@ -214,7 +214,7 @@ Before each unattended background write, the app fetches the authenticated owner
 
 After registering the `jarvis.reminder` category and its three actions locally, send `reminderActions: true` in `POST /ios/approval-notifications`. This is a per-registration capability. Omission or false restores the existing categories and sound policy, including after a downgrade. The installed client treats an unknown category as a system banner in the foreground and ignores its default tap target. Keep handling `jarvis.proactive` and the existing reply and approval categories.
 
-Only a single task reminder with this capability and `showActions: true` carries `aps.category = jarvis.reminder` and a top-level `reminderActionID` (opaque UUID). Its default tap opens the existing `proactiveItemID`. Other task alerts keep `jarvis.proactive` with no buttons. Never derive an action from a title, an item ID, a link or `ownerReminderID`. Calendar alerts have no task actions.
+Only a single task reminder with this capability and `showActions: true` carries `aps.category = jarvis.reminder` and a top-level `reminderActionID` (opaque UUID). Its default tap opens the existing `proactiveItemID`. Other task alerts keep `jarvis.proactive` with no buttons, including when the server cannot save the action record. Never derive an action from a title, an item ID, a link or `ownerReminderID`. Calendar alerts have no task actions.
 
 Use the authenticated owner session for `POST /now/reminders/:id`, with the exact `reminderActionID` and JSON body below. One answer wins across devices.
 
@@ -222,18 +222,20 @@ Use the authenticated owner session for `POST /now/reminders/:id`, with the exac
 | --- | --- | --- |
 | Done | `{"decision":"done"}` | Complete the exact unchanged task using the usual task writer. If the original match was ambiguous or the writer refuses the edit, stop only this reminder. |
 | In 1 hour | `{"decision":"in_one_hour"}` | Schedule one follow-up an elapsed hour from the answer. |
-| Tomorrow | `{"decision":"tomorrow"}` | Schedule one follow-up at 09:00 on the next Copenhagen calendar day (#2199). |
+| Tomorrow | `{"decision":"tomorrow"}` | Schedule one follow-up at 09:00 Copenhagen time (#2199). Before 05:00 this means later the same morning. From 05:00 it means the next day. |
 
-Snoozes preserve the deadline and repeat schedule. If the next repeat already falls at the snooze time, it supplies the follow-up. Explicit owner reminders and tasks set to remind at the due time may fire during 22:00–07:00 Copenhagen time. Ordinary automatic reminders wait until quiet hours end. Existing delivery checks, including pause, task changes, daily limits and automatic expiry 24 hours after the deadline, still apply. A scheduled time does not guarantee delivery.
+Snoozes preserve the deadline and repeat schedule. If the next repeat already falls at the snooze time, it supplies the follow-up. Explicit owner reminders and tasks set to remind at the due time may fire during 22:00–07:00 Copenhagen time. For an ordinary automatic reminder the server moves a quiet-hours snooze to 07:00 before checking expiry 24 hours after the deadline. The returned `fireAt` includes that delay. Requested snoozes bypass the daily automatic allowance and nearby alert checks. Pause, source settings and task verification still apply. Cancelling a series cancels its pending snoozes. A scheduled time does not guarantee delivery.
+
+Done uses the current line of the unchanged task. Inserting a line above it is safe. A snoozed automatic reminder updates its original finding. PI does not yet read these answers and can still see the task as overdue.
 
 | HTTP | Response and handling |
 | --- | --- |
 | 200 | `{status}` with `done`, `already_done`, `stopped` (no task edit) or `moved` (also `fireAt`, UTC ISO 8601). Repeats report the recorded outcome, including the original snooze time. |
 | 400 / 401 / 403 | Invalid input, missing authentication or non-owner. |
-| 404 / 409 | `gone` if missing or cancelled, `changed` if stale, or `too_late` if the snooze reaches automatic expiry. Refresh Tasks. |
+| 404 / 409 | `gone` if missing or cancelled. A 409 means the answer did not apply. `changed` covers an edited series or stale target, `moved` on Done means another device snoozed it first, and `too_late` means the snooze reaches automatic expiry. Refresh Tasks. |
 | 503 / 502 | `busy` or `completing` means retry the same ID later. On `unverified` or a service error, check Tasks. Never substitute a later occurrence. |
 
-Every alert carries `aps.thread-id`. Only capable registrations receive an explicit `aps.interruption-level`. No alert is critical.
+Every alert carries `aps.thread-id`, including on older clients where only stacking changes. Only capable registrations receive an explicit `aps.interruption-level`. The iPhone app still needs the [Time Sensitive Notifications entitlement](apple-capabilities.md) before relying on Focus delivery. No alert is critical.
 
 | Thread | Level with capability |
 | --- | --- |

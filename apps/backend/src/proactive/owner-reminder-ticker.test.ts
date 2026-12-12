@@ -143,10 +143,11 @@ describe('reminder answers', () => {
   }
 
   it('completes one exact line once across devices and refuses later snoozes', async () => {
-    const { options, task, complete, id, wake } = await fixture();
+    const { options, task, complete, id, wake, line } = await fixture();
+    options.vault.seed(task.path, '- [ ] Another task\n' + line);
     await Promise.all([answerReminder(options, id, 'done'), answerReminder(options, id, 'done')]);
     expect(complete).toHaveBeenCalledExactlyOnceWith({
-      path: task.path, line: task.line, version: task.version, text: task.text, done: true,
+      path: task.path, line: task.line + 1, version: task.version, text: task.text, done: true,
     }, expect.any(AbortSignal));
     expect(options.vault.files.get(task.path)).toContain('- [x] Review draft');
     expect(await answerReminder(options, id, 'tomorrow')).toEqual({ status: 'already_done' });
@@ -154,7 +155,7 @@ describe('reminder answers', () => {
   });
 
   it('keeps the first snooze across retries, including quiet hours and the spring clock change', async () => {
-    for (const [decision, at] of [['in_one_hour', '2026-03-28T21:30:00.000Z'], ['tomorrow', '2026-03-29T07:00:00.000Z']] as const) {
+    for (const [decision, at] of [['in_one_hour', '2026-03-29T05:00:00.000Z'], ['tomorrow', '2026-03-29T07:00:00.000Z']] as const) {
       const { options, complete, id, wake } = await fixture(true);
       const result = await answerReminder(options, id, decision);
       expect(result).toEqual({ status: 'moved', fireAt: at });
@@ -164,12 +165,48 @@ describe('reminder answers', () => {
     }
   });
 
+  it('delivers a snooze on the same finding after an unrelated task is inserted above it', async () => {
+    const { options, id, line, task } = await fixture(true);
+    const originalKey = taskReminderKey(task)!;
+    const target = reminderTarget([task]);
+    let at = new Date('2026-03-28T13:00:00Z');
+    const now = () => at;
+    const store = createMemoryProactiveStore(owner, now);
+    const reminders = createMemoryProactiveReminderStore(owner);
+    const original = { reminderKey: originalKey, fireAt: at, title: task.text, dueAt: new Date(task.dueAt!),
+      deadlineAlertKey: 'b'.repeat(32), plannedRunId: null };
+    await reminders.plan([original], at);
+    const send = vi.fn<(request: SystemPushRequest) => Promise<SystemPushOutcome>>(async () =>
+      ({ status: 'sent' as const, reason: null, attempted: 1, accepted: 1, statusCode: 200 }));
+    const ticker = createReminderTicker({
+      ownerObjectId: owner, now, store, reminders, vault: options.vault, send,
+      pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
+      hasNativeRecipients: async () => true, ledger: { get: async () => undefined },
+    });
+    try {
+      await ticker.start();
+      await ticker.tick();
+      const answer = await answerReminder({ ...options, now: () => new Date('2026-03-28T23:30:00Z') }, id, 'tomorrow');
+      expect(answer.fireAt).toBe('2026-03-29T07:00:00.000Z');
+      at = new Date(answer.fireAt!);
+      const snooze = { ...original, reminderKey: 'a'.repeat(32), originalKey, snoozeTarget: target, fireAt: at };
+      await reminders.plan([snooze], at);
+      options.vault.seed(task.path, '- [ ] Another task\n' + line);
+      reminders.countSent = async () => 8;
+      ticker.considerFireAt(at);
+      await ticker.tick();
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1]![0].itemId).toBe(send.mock.calls[0]![0].itemId);
+      expect(reminders.snapshot().map(row => row.state)).toEqual(['sent', 'sent']);
+    } finally { await ticker.stop(); }
+  });
+
   it('never promotes an ambiguous, changed or missing task to a completion', async () => {
     const ambiguous = await fixture(true, true);
     expect(await answerReminder(ambiguous.options, ambiguous.id, 'done')).toEqual({ status: 'stopped' });
     expect(ambiguous.complete).not.toHaveBeenCalled();
     const { options, complete, task, id, line } = await fixture(true);
-    options.vault.seed(task.path, '\n' + line);
+    options.vault.seed(task.path, line.replace('⏫', '🔼'));
     expect(await answerReminder(options, id, 'in_one_hour')).toEqual({ status: 'changed' });
     options.vault.seed(task.path, line.replace('[ ]', '[x]'));
     expect(await answerReminder(options, id, 'done')).toEqual({ status: 'already_done' });

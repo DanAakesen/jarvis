@@ -8,12 +8,12 @@ import { localTimeLabel } from '../proactive/time.js';
 const sources = (lock = '') => `FROM dbo.reminder_actions a
   LEFT JOIN dbo.owner_reminder_schedules s ${lock} ON a.occurrence_at IS NOT NULL AND s.id=a.reminder_id
     AND s.owner_object_id=a.owner_object_id AND s.kind=N'task'
+  LEFT JOIN dbo.owner_reminder_schedules series ${lock} ON series.id=s.snooze_series_id
+    AND series.owner_object_id=a.owner_object_id
   LEFT JOIN dbo.proactive_reminders p ${lock} ON a.occurrence_at IS NULL AND p.id=a.reminder_id
     AND p.owner_object_id=a.owner_object_id
   WHERE a.owner_object_id=@owner AND a.id=@id`;
-const rescheduled = `s.state=N'scheduled' AND s.item_id=a.item_id AND s.last_fire_at=a.occurrence_at
-  AND s.last_delivery IS NULL`;
-const current = `((s.item_id=a.item_id AND (
+const current = `((s.item_id=a.item_id AND (s.snooze_series_id IS NULL OR series.state<>N'cancelled') AND (
     (s.last_fire_at=a.occurrence_at AND s.state IN (N'completed',N'scheduled') AND s.last_delivery=N'provider_accepted')
     OR (s.fire_at=a.occurrence_at AND s.state=N'failed' AND s.accepted_recipient_count>0)))
   OR (p.item_id=a.item_id AND (p.state=N'sent' OR (p.state=N'failed' AND EXISTS (
@@ -48,12 +48,12 @@ export function createReminderActions(pool: sql.ConnectionPool, owner: string): 
       const { recordset } = await request(id).query<ReminderAction>(`SELECT a.target_hash AS targetHash,
         s.task_identity AS taskIdentity, COALESCE(p.original_key,p.reminder_key) AS reminderKey,
         p.due_at AS dueAt,
-        CASE WHEN a.outcome IS NULL AND ${rescheduled} THEN s.fire_at ELSE a.snoozed_until END AS fireAt,
+        a.snoozed_until AS fireAt,
         CASE WHEN a.outcome='completing' AND a.claimed_at < DATEADD(minute,-2,SYSUTCDATETIME()) THEN 'unverified'
           WHEN a.outcome IS NOT NULL THEN a.outcome
           WHEN ${current} THEN NULL
-          WHEN ${rescheduled} THEN 'moved'
-          WHEN s.state IN (N'sending',N'retrying') OR p.state=N'pending' THEN 'busy'
+          WHEN series.state=N'cancelled' THEN 'gone'
+          WHEN s.state IN (N'sending',N'retrying') OR p.state IN (N'pending',N'snoozed') THEN 'busy'
           WHEN s.reason=N'task_completed' THEN 'already_done'
           WHEN s.state=N'cancelled' OR (s.id IS NULL AND p.id IS NULL) THEN 'gone'
           ELSE 'changed' END AS outcome ${sources()};`);
@@ -71,7 +71,7 @@ export function createReminderActions(pool: sql.ConnectionPool, owner: string): 
             ${sources('WITH (UPDLOCK,HOLDLOCK)')}
             AND a.outcome IS NULL AND ${current}
             AND (@fireAt IS NULL OR p.id IS NULL OR (SELECT COUNT(*) FROM dbo.proactive_reminders WITH (UPDLOCK,HOLDLOCK)
-              WHERE owner_object_id=@owner AND state=N'pending') < 100);
+              WHERE owner_object_id=@owner AND state IN (N'pending',N'snoozed')) < 100);
           IF @@ROWCOUNT=1
           BEGIN
             SET @claimed=1;
@@ -79,15 +79,16 @@ export function createReminderActions(pool: sql.ConnectionPool, owner: string): 
             BEGIN
               IF EXISTS (SELECT 1 FROM dbo.reminder_actions WHERE id=@id AND owner_object_id=@owner AND occurrence_at IS NOT NULL)
                 INSERT dbo.owner_reminder_schedules
-                  (id,owner_object_id,idempotency_key,task_identity,task_title,fire_at,local_time,snooze_target)
-                  SELECT NEWID(),@owner,@key,s.task_identity,s.task_title,@fireAt,@local,a.target_hash ${sources()}
+                  (id,owner_object_id,idempotency_key,task_identity,task_title,fire_at,local_time,snooze_target,snooze_series_id)
+                  SELECT NEWID(),@owner,@key,s.task_identity,s.task_title,@fireAt,@local,a.target_hash,
+                    COALESCE(s.snooze_series_id, CASE WHEN s.cadence IS NOT NULL THEN s.id END) ${sources()}
                     -- A regular repeat already due at this instant supplies the follow-up.
                     AND NOT (s.state=N'scheduled' AND s.fire_at=@fireAt);
               ELSE
                 INSERT dbo.proactive_reminders
-                  (id,owner_object_id,reminder_key,original_key,deadline_alert_key,fire_at,due_at,title,snooze_target)
+                  (id,owner_object_id,reminder_key,original_key,deadline_alert_key,fire_at,due_at,title,snooze_target,state)
                   SELECT NEWID(),@owner,LEFT(@key,32),COALESCE(p.original_key,p.reminder_key),
-                    p.deadline_alert_key,@fireAt,p.due_at,p.title,a.target_hash ${sources()};
+                    p.deadline_alert_key,@fireAt,p.due_at,p.title,a.target_hash,N'snoozed' ${sources()};
             END
           END
           COMMIT TRANSACTION;

@@ -91,8 +91,10 @@ async function deliveredOwnerReminder(
     now: at,
     leaseUntil: new Date(at.getTime() + nativeLeaseMs),
   });
+  // A failure to attach buttons must never strand a claimed delivery.
   const actionId = !request.eventAlert && metadata.targetHash && claimed.some(d => d.reminderActions && d.showActions)
-    ? await actions?.prepare(metadata.scheduleId, request.itemId, metadata.targetHash, metadata.occurrenceAt) : undefined;
+    ? await actions?.prepare(metadata.scheduleId, request.itemId, metadata.targetHash, metadata.occurrenceAt)
+      .catch(() => undefined) : undefined;
   let attempted = 0;
   let unresolved = false;
   for (const delivery of claimed) {

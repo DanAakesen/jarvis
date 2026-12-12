@@ -5,7 +5,12 @@ ALTER TABLE dbo.approval_notification_registrations ADD reminder_actions bit NOT
 -- A snooze has its own delivery receipts. Keep the original task match separate from its new deduplication key.
 ALTER TABLE dbo.proactive_reminders ADD original_key char(32) COLLATE Latin1_General_100_BIN2 NULL,
   snooze_target char(64) NULL;
-ALTER TABLE dbo.owner_reminder_schedules ADD snooze_target char(64) NULL;
+-- Older tickers only poll pending rows. They must not cancel an unfamiliar snooze during rollout.
+ALTER TABLE dbo.proactive_reminders DROP CONSTRAINT CK_proactive_reminders_state;
+ALTER TABLE dbo.proactive_reminders ADD CONSTRAINT CK_proactive_reminders_state CHECK (
+  state IN (N'pending', N'snoozed', N'sent', N'cancelled', N'expired', N'failed', N'suppressed')
+);
+ALTER TABLE dbo.owner_reminder_schedules ADD snooze_target char(64) NULL, snooze_series_id uniqueidentifier NULL;
 
 CREATE TABLE dbo.reminder_actions (
   id uniqueidentifier NOT NULL CONSTRAINT PK_reminder_actions PRIMARY KEY DEFAULT NEWID(),

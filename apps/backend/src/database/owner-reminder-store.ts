@@ -208,12 +208,22 @@ export function createOwnerReminderStore(
             AND state IN (N'scheduled', N'retrying') AND (@kind IS NULL OR kind = @kind);
         SET @cancelled = @@ROWCOUNT;
         IF @cancelled = 1
+        BEGIN
+          -- Every descendant points directly to its series, even after another snooze.
+          DECLARE @cancelledIds TABLE (id uniqueidentifier PRIMARY KEY);
+          INSERT @cancelledIds VALUES (@id);
+          UPDATE dbo.owner_reminder_schedules
+            SET state=N'cancelled', reason=N'cancelled', next_attempt_at=NULL,
+                claim_token=NULL, lease_until=NULL, updated_at=SYSUTCDATETIME()
+            OUTPUT inserted.id INTO @cancelledIds
+            WHERE owner_object_id=@owner AND snooze_series_id=@id AND state IN (N'scheduled',N'retrying',N'sending');
           UPDATE dbo.owner_reminder_deliveries
             SET state = N'suppressed', last_result = N'cancelled',
                 completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
                 next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
-            WHERE owner_object_id = @owner AND reminder_id = @id
+            WHERE owner_object_id = @owner AND reminder_id IN (SELECT id FROM @cancelledIds)
               AND state IN (N'pending', N'retrying');
+        END
         COMMIT TRANSACTION;
         SELECT CONVERT(bit, @cancelled) AS cancelled;`);
     return recordset[0]?.cancelled === true;

@@ -171,7 +171,7 @@ Roll back the dependent backend before running it.
 
 `0114_automatic_reminder_receipts.sql` records native delivery per planned task reminder and registration. Purging a reminder also deletes its native delivery receipts. Rollback preserves pending delivery evidence.
 
-The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends both reminder paths and the shared registration. Existing devices default to the legacy categories and levels. One owner-scoped receipt binds each answered notification to its delivery and task digest. Snoozes keep their source digest and automatic lookup key. Leave the schema in place for an app rollback. The down batch drops the capability and action history and refuses while snoozes or writes are in progress.
+The follow-up [0143_reminder_actions.sql](0143_reminder_actions.sql) extends both reminder paths and the shared registration. Existing devices default to the legacy categories and levels. One owner-scoped receipt binds each answered notification to its delivery and task digest. Snoozes keep the source digest and either the automatic lookup key or a reference to their repeating schedule. The automatic `snoozed` state keeps older workers from claiming a snooze. Leave the schema in place for an app rollback. Automatic snoozes wait for a compatible worker and remain subject to expiry. The down batch drops the capability and action history and refuses while snoozes or writes are in progress.
 
 `0115_model_role_assignments.sql` moves stale global Chat, Vision, Research, Codex and Copilot choices to their current role defaults. Historical usage, existing tasks and unrelated preferences retain their original values. The down batch preserves subsequent model selections.
 

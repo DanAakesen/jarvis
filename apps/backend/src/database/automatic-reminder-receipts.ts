@@ -35,7 +35,7 @@ export function createAutomaticReminderReceipts(pool: sql.ConnectionPool, owner:
           INSERT @rows SELECT p.id,p.fire_at,o.singleId FROM dbo.proactive_reminders p WITH (UPDLOCK,HOLDLOCK)
             JOIN OPENJSON(@occurrences) WITH (id uniqueidentifier, fireAt datetime2(7), singleId varchar(64)) o
               ON p.id=o.id AND p.fire_at=o.fireAt
-            WHERE p.owner_object_id=@owner AND p.state=N'pending' AND p.fire_at>@now;
+            WHERE p.owner_object_id=@owner AND p.state IN (N'pending',N'snoozed') AND p.fire_at>@now;
           IF (SELECT COUNT(*) FROM @rows) <> (SELECT COUNT(*) FROM OPENJSON(@occurrences))
             THROW 51010, 'Automatic reminder claim expired', 1;
           DECLARE @devices TABLE (id uniqueidentifier PRIMARY KEY);

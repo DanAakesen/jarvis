@@ -115,7 +115,7 @@ function itemBody(row: ReminderRow, now: Date): string {
 
 function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean, task?: {path:string; version:string}): FindingInput {
   return {
-    dedupeKey: reminderDedupeKey(row.reminderKey),
+    dedupeKey: reminderDedupeKey(row.originalKey ?? row.reminderKey),
     shareReminderInChat: true,
     title: row.title,
     body: itemBody(row, now),
@@ -287,6 +287,11 @@ export function createReminderTicker(options: {
     const eligible: ReminderRow[] = [];
     if (!options.ledger) return;
     for (const row of sendable.slice(0, maxDueRows)) {
+      // A snooze is an explicit follow-up, even if another alert fired for the same task.
+      if (row.snoozeTarget) {
+        eligible.push(row);
+        continue;
+      }
       const taskIdentity = verifiedKeys?.get(row.reminderKey)?.taskIdentity;
       if (taskIdentity && options.ownerReminders &&
           await options.ownerReminders.hasTaskReminderNear(taskIdentity, row.fireAt, 5 * 60_000)) {
@@ -308,11 +313,11 @@ export function createReminderTicker(options: {
     const today = dayKey(now);
     const alreadySent = await options.reminders.countSent(today);
     const allowance = Math.max(0, maxHealthReminders - alreadySent);
-    // Provider retries already have a shared message and do not consume another slot.
-    const newOccurrences = eligible.filter(row => !row.sentDayKey);
+    // Retries and requested snoozes do not compete for the automatic daily allowance.
+    const newOccurrences = eligible.filter(row => !row.sentDayKey && !row.snoozeTarget);
     const capped = newOccurrences.slice(allowance);
     await Promise.all(capped.map((row) => update(row, { state: 'suppressed', reason: 'daily_cap' })));
-    const allowed = [...eligible.filter(row => row.sentDayKey), ...newOccurrences.slice(0, allowance)];
+    const allowed = [...eligible.filter(row => row.sentDayKey || row.snoozeTarget), ...newOccurrences.slice(0, allowance)];
     if (allowed.length === 0 || signal.aborted) return;
 
     const items = [];
