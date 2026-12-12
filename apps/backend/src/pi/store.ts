@@ -92,6 +92,8 @@ export interface PiStore {
   dropConversation(owner: string, signal: AbortSignal): Promise<void>;
   markWarm(owner: string, contextHash: string, at: Date, signal: AbortSignal): Promise<void>;
   recordTurn(turn: PiTurnRecord, signal: AbortSignal): Promise<void>;
+  /** Records pushes delivered for an activation after `recordTurn` ran (e.g. a 07:00 check-in or post-wake action receipt). */
+  recordTurnDelivery(activationId: string, addedPushes: number, signal: AbortSignal): Promise<void>;
   /** Spend of the given kinds at or after `from` (UTC month start); failed and cancelled turns count at an estimate when the model had started. */
   spendSince(from: Date, kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<{ readonly costDkk: number; readonly turns: number }>;
   /** The newest turn of the given kinds. */
@@ -144,6 +146,18 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       if (row) conversations.set(owner, { ...row, warmedAt: at, contextHash });
     },
     async recordTurn(turn) { turns.push({ ...turn, at: now() }); },
+    async recordTurnDelivery(activationId, addedPushes) {
+      if (!Number.isInteger(addedPushes) || addedPushes <= 0) return;
+      const normalized = activationId.toLowerCase();
+      const index = turns.findIndex(turn => turn.activationId?.toLowerCase() === normalized);
+      if (index < 0) return;
+      const current = turns[index]!;
+      turns[index] = {
+        ...current,
+        pushCount: (current.pushCount ?? 0) + addedPushes,
+        activationResult: current.outcome === 'ok' ? 'push' : current.activationResult,
+      };
+    },
     async spendSince(from, kinds) {
       const inRange = turns.filter(turn => turn.at >= from && kinds.includes(turn.kind));
       return { costDkk: inRange.reduce((sum, turn) => sum + turn.costDkk, 0), turns: inRange.length };

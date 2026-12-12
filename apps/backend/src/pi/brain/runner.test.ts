@@ -1101,6 +1101,48 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
+  it('records post-wake deliveries in pi_turn so a 07:00 check-in or action receipt is not logged as silence', async () => {
+    let mode: 'morning' | 'silent' | 'action' = 'morning';
+    const ref: { piStore?: ReturnType<typeof createMemoryPiStore> } = {};
+    const t = setup({ decide: async ({ run }) => {
+      // Mirrors gateway.ts brainWake: pi_turn is inserted before runScheduledOnce/runTick sends post-wake messages.
+      await ref.piStore!.recordTurn({
+        kind: 'brain', messageId: null, model: 'gpt-5', inputTokens: 100, cachedTokens: 0, outputTokens: 20,
+        costDkk: 0.05, firstTextMs: 10, totalMs: 50, outcome: 'ok', activationId: run.runId,
+        activationType: mode === 'action' ? 'event' : 'scheduled', activationSource: 'scheduled',
+        slotKey: mode === 'morning' ? '2026-11-16T07:00' : null, stateRevision: null, staleSourceCount: 0,
+        toolCount: 2, actionCount: mode === 'action' ? 1 : 0, pushCount: 0, activationResult: 'silence',
+      }, signal());
+      if (mode === 'morning') return { text: JSON.stringify({ title: 'Good morning', message: 'Good morning, Dan.' }) };
+      if (mode === 'action') {
+        run.actions!.push({
+          id: 'action-post-wake', tool: 'calendar_add_travel_buffer', certainty: 'confirmed',
+          confirmation: 'I added the travel block to your calendar.',
+        });
+      }
+      return { text: 'Nothing for Dan.' };
+    } });
+    ref.piStore = t.piStore;
+    await t.ready;
+
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(t.pushes).toHaveLength(1);
+    expect(await t.piStore.lastTurn(['brain'], signal())).toMatchObject({ pushCount: 1, activationResult: 'push' });
+
+    mode = 'silent';
+    t.advance(60 * 60_000);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T12:00', now: t.now() }))!, signal());
+    expect(t.pushes).toHaveLength(1);
+    expect(await t.piStore.lastTurn(['brain'], signal())).toMatchObject({ pushCount: 0, activationResult: 'silence' });
+
+    mode = 'action';
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.enqueue(failedReminder);
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.pushes).toHaveLength(2);
+    expect(await t.piStore.lastTurn(['brain'], signal())).toMatchObject({ pushCount: 1, activationResult: 'push' });
+  });
+
   it('reports a failed wake action once, suppresses identical repeats within 24 hours, and reports again after 24 hours or a change', async () => {
     let errorMessage = 'I tried to update the meeting, but it reported an error: quota exceeded.';
     let wakeNumber = 0;
