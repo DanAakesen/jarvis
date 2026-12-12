@@ -1,6 +1,6 @@
 import { nextSlotAfter } from '../../time.js';
 import { returnedHold } from '../event-queue.js';
-import { compareEventsForClaim, isOwnerEvent, type QueuedEvent } from '../types.js';
+import { compareEventsForClaim, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
 import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
@@ -50,6 +50,8 @@ export interface PlanOptions {
   readonly unsaved?: ReadonlySet<string> | undefined;
   /** False when the policy could not be read: every event wakes PI, as before the first look. */
   readonly allowWait?: boolean | undefined;
+  /** True while the bounded daily X-forced prompt wake allowance and daily turn reserve allow waking PI for a live X watch post. */
+  readonly allowXWatchPromptWake?: boolean | undefined;
 }
 
 /** Decayed score first. Equal scores, and events with no signals at the fallback base, keep the claim order: owner class, then arrival. */
@@ -128,8 +130,12 @@ export function wakeDecision(
   policy: Pick<PlanPolicy, 'wakeScore' | 'targetMinutes' | 'soonMinutes'>,
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
+  allowXWatchPromptWake = false,
 ): WakeDecision {
-  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore) return { decision: 'wake' };
+  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore ||
+    (allowXWatchPromptWake && isPromptXWatchEvent(event))) {
+    return { decision: 'wake' };
+  }
   if (!concernsOwner(event)) return { decision: 'wait' };
   let forcedAt = event.receivedAt.getTime() + Math.max(0, policy.targetMinutes - FORCED_WAKE_MARGIN_MINUTES) * MINUTE_MS;
   const subjectAt = event.signals?.subjectAt?.getTime();
@@ -207,7 +213,8 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   }
 
   const ordered = survivors.filter(({ id }) => !folded.has(id)).map((event) => leads.get(event.id) ?? event).sort(order);
+  const allowXWatchPromptWake = options.allowXWatchPromptWake ?? false;
   const decisions = new Map(ordered.map((event): [string, WakeDecision] =>
-    [event.id, allowWait ? wakeDecision(event, policy, now, unsaved) : { decision: 'wake' }]));
+    [event.id, allowWait ? wakeDecision(event, policy, now, unsaved, allowXWatchPromptWake) : { decision: 'wake' }]));
   return { ordered, closed, collapsed, effective, decisions };
 }

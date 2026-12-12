@@ -76,6 +76,9 @@ describe('GitHub and alert producers', () => {
     for (const background of [
       input('mail', 'message.read'), input('mail', 'message.archived'), input('github', 'push'), input('github', 'release.published'),
       input('weather', 'observation.changed'), input('worker', 'task.done'), input('cost', 'spike.daily'),
+      input('x', 'watch.matched'),
+      input('x', 'watch.matched', { delivery: 'already_notified' }),
+      input('x', 'watch.matched', { delivery: 'inbox_only' }),
     ]) expect(eventClass(background), `${background.source}:${background.kind}`).toBe('background');
   });
 

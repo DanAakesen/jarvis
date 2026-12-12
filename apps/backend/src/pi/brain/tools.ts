@@ -483,7 +483,13 @@ export function createBrainTools(options: {
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
           const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
           if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
-          if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
+          if (item.inboxOnly) {
+            const refs = watches
+              .filter(entry => entry.origin === 'event' && typeof entry.ref === 'string')
+              .map(entry => entry.ref!);
+            if (refs.length) brain.inboxEventIds = [...new Set([...(brain.inboxEventIds ?? []), ...refs])];
+            return { delivery: 'inbox', path: item.path, pushed: false, ...sourceNote };
+          }
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
