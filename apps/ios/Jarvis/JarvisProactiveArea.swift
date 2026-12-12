@@ -161,6 +161,7 @@ struct JarvisProactiveArea: View {
         )
         .navigationDestination(isPresented: $showsXWatches) {
             JarvisXWatchView(client: settingsClient, language: language)
+                .jarvisDockClearance()
         }
         .onAppear {
             #if DEBUG && targetEnvironment(simulator)

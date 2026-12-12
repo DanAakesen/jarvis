@@ -7,8 +7,6 @@ enum JarvisFactoryLayout {
     static let outline: CGFloat = 1.5
     static let stageDot: CGFloat = 10
     static let stageHit: CGFloat = 44
-    static let tagVertical: CGFloat = 1
-    static let tagHorizontal: CGFloat = 6
     static let rowVertical: CGFloat = 10
     static let noteWidth: CGFloat = 132
     static let factLabel: CGFloat = 12
@@ -92,21 +90,13 @@ extension JarvisFactoryCopy {
     }
 }
 
-/// A small non-interactive tag: the agent, a label.
+/// A small non-interactive tag: the agent, a label. The shared tag pill.
 struct FactoryTag: View {
     let text: String
     var isAccent = false
-    @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        let palette = design.palette
-        Text(text)
-            .font(JarvisFont.font(size: 11, weight: .medium))
-            .foregroundStyle(isAccent ? palette.accentInk : palette.inkMuted)
-            .lineLimit(1)
-            .padding(.horizontal, JarvisFactoryLayout.tagHorizontal)
-            .padding(.vertical, JarvisFactoryLayout.tagVertical)
-            .background(isAccent ? palette.accentSoft : palette.fillControl, in: Capsule())
+        JarvisInlineTag(title: text, isAccent: isAccent)
     }
 }
 
@@ -414,10 +404,7 @@ struct FactorySectionTitle: View {
     var body: some View {
         let palette = design.palette
         HStack(spacing: theme.spacing.small) {
-            Text(title)
-                .font(JarvisFont.font(size: 12, weight: .semibold))
-                .foregroundStyle(palette.inkMuted)
-                .accessibilityAddTraits(.isHeader)
+            JarvisSectionTitle(title: title)
             if let count { JarvisCount(count) }
             Spacer(minLength: 0)
             if let trailing, let trailingAction {

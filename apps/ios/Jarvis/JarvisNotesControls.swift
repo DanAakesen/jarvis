@@ -72,7 +72,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
         HStack(spacing: 4) {
             Button(action: onCancel) {
                 Text(cancelTitle)
-                    .font(.body.weight(.medium))
+                    .font(JarvisFont.font(.body, weight: .medium))
                     .foregroundStyle(Color.primary.opacity(isCancelDisabled ? 0.4 : 1))
                     .lineLimit(1)
                     .jarvisPadding(.horizontal, .medium)
@@ -91,7 +91,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                         JarvisLoadingView(size: .inline)
                     } else {
                         Text(saveTitle)
-                            .font(.body.weight(.semibold))
+                            .font(JarvisFont.font(.body, weight: .semibold))
                             .foregroundStyle(
                                 isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisPalette.shared.primaryColor
                             )
@@ -128,7 +128,7 @@ struct JarvisInlineBanner<Actions: View>: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: systemImage).foregroundStyle(JarvisStatusRole.failure.color).accessibilityHidden(true)
                 Text(message)
-                    .font(.subheadline)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -158,24 +158,24 @@ struct JarvisDetailRow: View {
         HStack(spacing: 12) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.body)
+                    .font(JarvisFont.font(.body))
                     .foregroundStyle(JarvisPalette.shared.secondaryColor)
                     .frame(width: Self.leadingSymbolWidth)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).fixedSize(horizontal: false, vertical: true)
+                Text(title).font(JarvisFont.font(.body)).foregroundStyle(JarvisTextTone.primary.style).fixedSize(horizontal: false, vertical: true)
                 if let subtitle {
-                    Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
             if let value {
-                Text(value).font(.body).foregroundStyle(JarvisTextTone.secondary.style).multilineTextAlignment(.trailing)
+                Text(value).font(JarvisFont.font(.body)).foregroundStyle(JarvisTextTone.secondary.style).multilineTextAlignment(.trailing)
             }
             if action != nil {
                 JarvisIcon(.chevronRight)
-                    .font(.footnote.weight(.semibold))
+                    .font(JarvisFont.font(.bodySmall, weight: .semibold))
                     .foregroundStyle(JarvisTextTone.tertiary.style)
                     .accessibilityHidden(true)
             }
@@ -217,15 +217,15 @@ struct JarvisChoiceRow: View {
         Button(action: action) {
             HStack(spacing: 12) {
                 JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
-                    .font(.title3)
+                    .font(JarvisFont.font(.heading))
                     .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 if let systemImage {
                     Image(systemName: systemImage).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style)
-                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                    Text(title).font(JarvisFont.font(.body)).foregroundStyle(JarvisTextTone.primary.style)
+                    if let subtitle { Text(subtitle).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
                 Spacer(minLength: 0)
             }

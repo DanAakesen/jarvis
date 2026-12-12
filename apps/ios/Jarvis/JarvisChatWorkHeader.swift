@@ -12,7 +12,7 @@ struct JarvisChatWorkHeader: View {
         TimelineView(.periodic(from: startedAt, by: 1)) { context in
             Text(JarvisChatLocalization.string(isReconnecting ? .turnReconnectingFor : .turnWorkingFor, language: language)
                  + " " + ChatWorkProgress.elapsed(from: startedAt, to: context.date))
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .monospacedDigit()
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .frame(maxWidth: .infinity, alignment: .leading)

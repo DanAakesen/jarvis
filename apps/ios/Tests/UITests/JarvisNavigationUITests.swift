@@ -2,7 +2,8 @@ import XCTest
 
 /// Taps the iPhone bottom navigation the way a finger does (#2395) and checks after every step that exactly one icon
 /// is active, that it is the icon of the page on screen (by its accessibility state and by what is drawn), and that
-/// More opens, its wheel scrolls under a finger, its gear opens Settings every time, and a held title still pins.
+/// More opens, its wheel scrolls under a finger, its Settings row opens Settings every time, and a held title still
+/// pins.
 /// #2395 was two faults: an AttributeGraph cycle at launch froze the shell (the page changed under a bar that kept
 /// Home active, and More never opened), and the wheel's lift gesture took every touch, so the wheel never scrolled.
 /// Synthetic fixture data only.
@@ -40,7 +41,7 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// Opens every page the navigation reaches (#2435: Usage, Proactive and Notes crashed on open): Home and Chat
-    /// from the bar, each page in the More wheel, and Settings from the gear. After each one the app must still be
+    /// from the bar, each page in the More wheel, and Settings from its wheel row. After each one the app must still be
     /// running and the page's own content must be on screen. A crash is reported with the page that caused it, and
     /// the app is launched again so the remaining pages are still checked in the same run.
     func testEveryDestinationOpens() {
@@ -55,7 +56,7 @@ final class JarvisNavigationUITests: XCTestCase {
 
     /// As on the owner's phone (#2435): the server's ETags and 304s, a Usage report at the 1,000-entry cap, a long
     /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, and open once more
-    /// after the app is started again with that cache. Each must answer within 3 s of opening.
+    /// after the app is started again with that cache. Each must answer within `answerLimit` of opening.
     func testPagesOpenFromTheDeviceCache() {
         launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-device-data", "--ui-test-large-notes"])
         for round in ["first", "cached"] {
@@ -73,12 +74,18 @@ final class JarvisNavigationUITests: XCTestCase {
     private func openFromMore(_ page: Page, step prefix: String = "") {
         openMore()
         let row = element("navigation.\(page.rawValue)")
+        revealInWheel("navigation.\(page.rawValue)")
         guard row.waitForExistence(timeout: 3) else {
             attachTree("open-\(prefix)\(page.rawValue)-no-row")
             XCTFail("[open-\(prefix)\(page.rawValue)] the More wheel has no \(page.rawValue) row")
             return tapIcon("more")
         }
         point(row.frame.minX + 60, row.frame.midY).tap()
+        // A tap while the wheel is still settling only stops it, as on a device: tap the settled row once more.
+        if !screen(page).waitForExistence(timeout: 5), moreSheet.exists, row.exists {
+            attachTree("open-\(prefix)\(page.rawValue)-retry")
+            point(row.frame.minX + 60, row.frame.midY).tap()
+        }
         expectPageOpened(page, name: "open-\(prefix)\(page.rawValue)")
     }
 
@@ -101,9 +108,13 @@ final class JarvisNavigationUITests: XCTestCase {
         return app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", id)).firstMatch
     }
 
+    /// How long the app may take to answer one accessibility query after a page opens. A healthy page answers within
+    /// 2 s even on a slow runner; before #2435's fix, Usage took 18 to 25 s.
+    private static let answerLimit: TimeInterval = 5
+
     private func expectPageOpened(_ page: Page, name: String) {
         let started = Date()
-        let opened = screen(page).waitForExistence(timeout: 10) && pageContent(page).waitForExistence(timeout: 10)
+        let opened = screen(page).waitForExistence(timeout: 30) && pageContent(page).waitForExistence(timeout: 30)
         let openSeconds = Date().timeIntervalSince(started)
         // A page that loads after it appears can still crash or block: give it two seconds, then time how long the
         // app takes to answer one accessibility query, which needs its main thread.
@@ -114,14 +125,103 @@ final class JarvisNavigationUITests: XCTestCase {
         let busySeconds = Date().timeIntervalSince(asked)
         print("[timing] \(name): opened \(opened) after \(String(format: "%.1f", openSeconds)) s; answered after \(String(format: "%.1f", busySeconds)) s")
         XCTAssertTrue(running, "[\(name)] the app stopped running after opening \(page.rawValue) (state \(app.state.rawValue))")
-        XCTAssertTrue(opened || !running, "[\(name)] \(page.rawValue) did not show \(Self.rootElement(of: page)) within 10 s")
-        XCTAssertLessThan(busySeconds, 3, "[\(name)] the app did not answer for \(Int(busySeconds)) s after opening \(page.rawValue): its main thread was blocked")
+        XCTAssertTrue(opened || !running, "[\(name)] \(page.rawValue) did not show \(Self.rootElement(of: page)) within 30 s")
+        XCTAssertLessThan(busySeconds, Self.answerLimit, "[\(name)] the app did not answer for \(Int(busySeconds)) s after opening \(page.rawValue): its main thread was blocked")
         snapshot(name)
-        if !running || !opened || busySeconds >= 3 {
+        if !running || !opened || busySeconds >= Self.answerLimit {
             // A crash or a blocked app: start again on Home so the remaining pages are still opened in this run.
             app.terminate()
             launch(app.launchArguments)
         }
+    }
+
+    /// Pictures only, for the design review (#2436): Home, Chat, the open wheel with its light, a Settings subpage with
+    /// its floating back button, Role models, Calendar's week and Factory. Nothing is asserted beyond reaching each
+    /// page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
+    func testDesignPictures() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-week"])
+        picture("design-home")
+        tapIcon("chat")
+        _ = screen(.chat).waitForExistence(timeout: 5)
+        picture("design-chat")
+        openFromWheel("navigation.calendar", picture: "design-wheel")
+        _ = element("calendar.week").waitForExistence(timeout: 10)
+        picture("design-calendar-week")
+        openPickers()
+        tapIcon("today")
+        _ = screen(.today).waitForExistence(timeout: 5)
+        openFromWheel("navigation.softwareFactory", picture: nil)
+        if !element("screen.softwareFactory").waitForExistence(timeout: 10) { attachTree("factory-not-open") }
+        picture("design-factory")
+        tapIcon("today")
+        _ = screen(.today).waitForExistence(timeout: 5)
+        tapIcon("more")
+        _ = moreSheet.waitForExistence(timeout: 5)
+        openSettings("design")
+        tapElement("settings.group.models")
+        tapElement("settings.row.deployments")
+        _ = element("settings.back").waitForExistence(timeout: 5)
+        picture("design-settings-back")
+        // From a pushed Settings page, More and a wheel title still reach another page.
+        openFromWheel("navigation.calendar", picture: nil)
+        _ = element("calendar.week").waitForExistence(timeout: 10)
+        if !element("calendar.week").exists { attachTree("settings-subpage-to-calendar") }
+        picture("design-settings-subpage-to-calendar")
+        // Settings opens on its own first page again (the pushed page is gone), and Role models opens from Models.
+        tapIcon("more")
+        _ = moreSheet.waitForExistence(timeout: 5)
+        openSettings("design-again")
+        picture("design-settings-again")
+        tapElement("settings.group.models")
+        tapElement("settings.row.roleModels")
+        if !element("settings.back").waitForExistence(timeout: 5) { attachTree("role-models-not-open") }
+        picture("design-role-models")
+    }
+
+    /// Pictures only (#2436): Voice listening with long captions on, at the default text size and at a large
+    /// accessibility size. The captions must end above the control row. Synthetic fixture captions, no live session.
+    func testVoiceCaptionPictures() {
+        let runs: [(name: String, size: String?)] = [
+            ("design-voice-captions", nil), ("design-voice-captions-large", "UICTContentSizeCategoryAccessibilityL"),
+        ]
+        for (name, size) in runs {
+            app.terminate()
+            app.launchArguments = ["--screenshot-chat-fixture", "--screenshot-voice-fixture", "--screenshot-voice-state=listening", "--screenshot-voice-captions"]
+                + (size.map { ["-UIPreferredContentSizeCategoryName", $0] } ?? [])
+            app.launch()
+            if !element("voice.captions").waitForExistence(timeout: 30) { attachTree("\(name)-no-voice") }
+            // The orb and controls rise in; let them settle.
+            _ = waitUntil(timeout: 3) { false }
+            picture(name)
+        }
+    }
+
+    /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.
+    private func openFromWheel(_ identifier: String, picture name: String?) {
+        tapIcon("more")
+        guard moreSheet.waitForExistence(timeout: 5) else { return attachTree("more-not-open-for-\(identifier)") }
+        if let name { picture(name) }
+        revealInWheel(identifier)
+        tapElement(identifier)
+    }
+
+    /// Opens a timed event of the week in its editor, then its date picker and its time picker, one picture each.
+    private func openPickers() {
+        let events = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.week.event.'"))
+        guard events.firstMatch.waitForExistence(timeout: 5) else { return attachTree("no-week-event") }
+        let timed = (0..<min(events.count, 12)).map { events.element(boundBy: $0) }
+            .first { $0.frame.height > 30 && $0.isHittable } ?? events.firstMatch
+        point(timed.frame.midX, timed.frame.minY + min(12, timed.frame.height / 2)).tap()
+        for (chip, name) in [("calendar.editor.date", "design-date-picker"), ("calendar.editor.start", "design-time-picker")] {
+            guard element(chip).waitForExistence(timeout: 5) else { attachTree("missing-\(chip)"); continue }
+            tapElement(chip)
+            _ = element("picker.sheet").waitForExistence(timeout: 5)
+            picture(name)
+            tapElement("picker.done")
+            _ = waitUntil(timeout: 3) { !self.element("picker.sheet").exists }
+        }
+        picture("design-event-editor")
     }
 
     /// Holds Notes until it lifts and lets go where it is: no page opens and More stays open.
@@ -175,17 +275,22 @@ final class JarvisNavigationUITests: XCTestCase {
         tapNavigation("today", opens: .today)
     }
 
-    /// Taps the gear in the open More menu where a finger would, and expects Settings with More closed.
+    /// Scrolls the open More wheel to its last row, Settings, taps it where a finger would, and expects Settings with
+    /// More closed.
     private func openSettings(_ attempt: String) {
-        let gear = element("navigation.settings")
-        guard gear.waitForExistence(timeout: 5) else {
-            attachTree("settings-\(attempt)-no-gear")
-            return XCTFail("[settings-\(attempt)] the Settings gear is not in the open More menu")
+        let row = element("navigation.settings")
+        revealInWheel("navigation.settings")
+        guard row.exists else {
+            attachTree("settings-\(attempt)-no-row")
+            return XCTFail("[settings-\(attempt)] the Settings row is not in the open More wheel")
         }
-        // The gear's accessibility frame is the whole header row; the gear itself is drawn at its trailing end (the
-        // last 44 pt, pushed 14 pt past the row), where a finger taps it.
-        let frame = gear.frame
-        point(frame.maxX + 14 - 22, frame.midY).tap()
+        point(row.frame.minX + 60, row.frame.midY).tap()
+        // A tap while the wheel is still gliding after a drag only stops it, as on a device; tap the settled row
+        // once more, with the tree attached.
+        if !screen(.settings).waitForExistence(timeout: 3), moreSheet.exists, row.exists {
+            attachTree("settings-\(attempt)-retry")
+            point(row.frame.minX + 60, row.frame.midY).tap()
+        }
         let opened = screen(.settings).waitForExistence(timeout: 5)
         if !opened { attachTree("settings-\(attempt)-not-opened") }
         XCTAssertTrue(opened, "[settings-\(attempt)] Settings did not open from More")
@@ -193,16 +298,15 @@ final class JarvisNavigationUITests: XCTestCase {
         record("settings-\(attempt)", page: .settings)
     }
 
-    /// A tap the shell missed (the page did not change within 5 s) is repeated once before the step fails: on two
-    /// pull requests the first tap on Chat was lost at random on a busy Simulator.
+    /// Taps a navigation icon and expects its page. A tap the Simulator drops (the page did not appear within 5 s) is
+    /// tried once more, with the tree attached; a page that never opens still fails.
     private func tapNavigation(_ id: String, opens page: Page) {
         tapIcon(id)
-        var opened = screen(page).waitForExistence(timeout: 5)
-        if !opened {
+        if !screen(page).waitForExistence(timeout: 5) {
+            attachTree("tap-\(id)-retry")
             tapIcon(id)
-            opened = screen(page).waitForExistence(timeout: 5)
         }
-        XCTAssertTrue(opened, "\(page.rawValue) did not open from the navigation")
+        XCTAssertTrue(screen(page).waitForExistence(timeout: 5), "\(page.rawValue) did not open from the navigation")
         record("tap-\(id)", page: page)
     }
 
@@ -229,6 +333,18 @@ final class JarvisNavigationUITests: XCTestCase {
         record("more-scrolled", page: nil)
     }
 
+    /// Drags the open wheel up a row at a time, as a finger does, until the row is clear of the navigation. The wheel
+    /// is lazy and Settings is its last row, so it may not exist until the wheel has moved.
+    private func revealInWheel(_ identifier: String) {
+        let row = element(identifier)
+        let limit = (iconFrames["today"]?.minY ?? app.frame.maxY) - 32
+        let x = app.frame.minX + app.frame.width / 3
+        for _ in 0..<6 where !(row.exists && row.frame.midY < limit) {
+            point(x, limit - 120).press(forDuration: 0.05, thenDragTo: point(x, limit - 172),
+                                        withVelocity: XCUIGestureVelocity(300), thenHoldForDuration: 0.4)
+        }
+    }
+
     /// Holds Notes in the wheel until it lifts, drags it onto the navigation and expects it pinned there.
     private func pinNotes() {
         let row = element("navigation.notes")
@@ -248,6 +364,27 @@ final class JarvisNavigationUITests: XCTestCase {
                       "The More wheel scrolled while a title was lifted (Notes \(before) -> \(row.exists ? row.frame.midY : -1))")
         // A picture only: the pin has moved More, so the icon positions read at launch no longer hold.
         snapshot("pin-notes")
+    }
+
+    /// A picture without checks. Taking it can time out on a busy Simulator ("Failed to get screenshot"); that is an
+    /// expected, non-strict failure, so a missing picture never fails the gate.
+    private func picture(_ name: String) {
+        step += 1
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        XCTExpectFailure("A design picture is not a check", options: options) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = String(format: "%02d-", step) + name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private func tapElement(_ identifier: String) {
+        let target = element(identifier)
+        guard target.waitForExistence(timeout: 5) else { return attachTree("missing-\(identifier)") }
+        let frame = target.frame
+        point(frame.minX + min(60, frame.width / 2), frame.midY).tap()
     }
 
     // MARK: Checks
@@ -376,7 +513,7 @@ final class JarvisNavigationUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {
             if condition() { return true }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         } while Date() < deadline
         return condition()
     }

@@ -35,6 +35,22 @@ RULES = {
     "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
     "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
     "withAnimationCall": re.compile(r"\bwithAnimation\s*\("),
+    # A system text style (`.caption`, `.footnote`, `.headline` ...) as a font: off the Jarvis type scale and under its
+    # 12 pt floor. iPhone text uses `JarvisFont.font(role)` or `.jarvisType(role)` (#2436).
+    "systemTextStyle": re.compile(
+        r"(?<!JarvisFont)\.font\s*\(\s*(?:[^()\n]*\?\s*)?\.(?:largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
+        r"|\bFont\s*=\s*\.(?:largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
+        r"|\.system\s*\(\s*\.(?:largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
+        r"|(?<![\w.])Font\s*\.\s*(?:largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
+    ),
+}
+# The Health screens keep their system text styles until the Health rebuild (#2448) replaces them; nothing else may.
+SYSTEM_TEXT_STYLE_ALLOWED = {
+    "apps/ios/Jarvis/JarvisHealthBodyChart.swift",
+    "apps/ios/Jarvis/JarvisHealthCards.swift",
+    "apps/ios/Jarvis/JarvisHealthDashboardSections.swift",
+    "apps/ios/Jarvis/JarvisHealthHero.swift",
+    "apps/ios/Jarvis/JarvisHealthKitSync.swift",
 }
 CENTRAL_COMPONENTS = {
     "apps/ios/Jarvis/JarvisAppShell.swift",
@@ -70,6 +86,10 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
             if rule == "literalTextTone" and path.relative_to(platform_root).parts[0] not in application_targets:
                 continue
             if rule == "nativeListForm" and not path.is_relative_to(iphone_screens):
+                continue
+            if rule == "systemTextStyle" and (
+                not path.is_relative_to(iphone_screens) or relative in SYSTEM_TEXT_STYLE_ALLOWED
+            ):
                 continue
             if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
                 continue

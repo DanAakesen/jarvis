@@ -82,7 +82,7 @@ public enum WatchDesignMetrics {
             case .number: JarvisDesignTokens.typeStyle(.watchNum)
             case .body: JarvisDesignTokens.typeStyle(.watchBody)
             case .caption: JarvisDesignTokens.typeStyle(.watchCaption)
-            case .small: JarvisDesignTokens.typeStyle(.micro)
+            case .small: JarvisDesignTokens.typeStyle(.watchSmall)
             case .headline: .init(size: 15.5, lineHeight: 20, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
             case .rowTitle: .init(size: 14.5, lineHeight: 18, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
             case .reply: .init(size: 13.5, lineHeight: 18, weight: .regular, tracking: 0, isMono: false, isNumeral: false)

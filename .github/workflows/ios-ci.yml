@@ -16,6 +16,8 @@ jobs:
     # app's Swift sources also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
+    # A slow macOS runner builds in about 14 minutes; the tap test, which opens every page (#2435), and the design
+    # pictures take up to 40 more.
     timeout-minutes: 60
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
@@ -55,9 +57,9 @@ jobs:
         run: python3 .github/scripts/check_ios_icons.py --app "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
       - name: Tap the bottom navigation in the Simulator
         if: steps.navigation.outputs.run == 'true'
-        # Booting the Simulator and preparing the UI test alone took 11 minutes on a slow runner (#2435), and the
-        # test now opens every page as well.
-        timeout-minutes: 30
+        # Booting the Simulator and preparing the UI test alone took 11 minutes on a slow runner, and the test opens
+        # every page as well (#2435).
+        timeout-minutes: 40
         run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/PhoneBuild" "$RUNNER_TEMP/navigation" --built
       - name: Upload build log
         if: failure()

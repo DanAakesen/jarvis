@@ -31,8 +31,8 @@ struct JarvisHistoryChart: View {
                     let total = months.reduce(0) { $0 + $1.total }
                     let days = months.reduce(0) { $0 + $1.days }
                     let value = total / Double(days)
-                    Text(formatted(value)).font(.title2.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
-                    Text(caption).font(.subheadline)
+                    Text(formatted(value)).font(JarvisFont.font(.title, weight: .semibold)).foregroundStyle(JarvisPalette.shared.primaryColor)
+                    Text(caption).font(JarvisFont.font(.bodySmall))
                     Chart(months) { item in
                         BarMark(x: .value("Month", item.month),
                                 y: .value(caption, item.average))
@@ -44,10 +44,10 @@ struct JarvisHistoryChart: View {
                         Text(first.month)
                         Spacer()
                         if last.id != first.id { Text(last.month) }
-                    }.font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                } else { Text("No recorded history").font(.footnote) }
+                    }.font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
+                } else { Text("No recorded history").font(JarvisFont.font(.bodySmall)) }
             } else if failed {
-                Text("History unavailable").font(.footnote)
+                Text("History unavailable").font(JarvisFont.font(.bodySmall))
                 if client != nil { Button("Retry") { attempt += 1 } }
             } else { JarvisLoadingView(size: .inline) }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -69,11 +69,11 @@ struct JarvisHistoryChart: View {
         JarvisTrainingTotals(count: formatted(count), calories: calories.isEmpty && count > 0 ? "—" :
             (Double(measured) < count ? "≥ " : "") + formatted(calories.reduce(0, +)))
         if months.isEmpty {
-            Text("No recorded workouts").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+            Text("No recorded workouts").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
         } else if calories.isEmpty {
-            Text("Workout calories unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+            Text("Workout calories unavailable").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
         } else {
-            Text(caption).font(.subheadline.weight(.semibold))
+            Text(caption).font(JarvisFont.font(.subheading))
             Chart(months) { item in
                 if let kcal = item.activeKcal {
                     BarMark(x: .value("Month", item.month), y: .value("Active kcal", kcal))

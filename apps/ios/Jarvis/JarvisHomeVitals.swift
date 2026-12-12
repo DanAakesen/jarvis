@@ -45,23 +45,6 @@ enum JarvisHomeMetrics {
     static let sparkMissing: CGFloat = 1
     static let sparkCorner: CGFloat = 1
     static let sparkMutedOpacity = 0.7
-    static let dayLabelSize: CGFloat = 11
-    static let dayLabelSafety: CGFloat = 1.06
-    static let dayBlockGap: CGFloat = 2
-    static let allDayTitleSize: CGFloat = 13
-    static let dayLaneHeight: CGFloat = 22
-    static let dayLanePitch: CGFloat = 26
-    static let dayEventInset: CGFloat = 3
-    static let dayNowWidth: CGFloat = 1.5
-    static let dayNowDot: CGFloat = 6.5
-    static let dayHourLabelHeight: CGFloat = 16
-    static let dayDefaultStart = 8
-    static let dayDefaultEnd = 20
-    static let dayLabelEvery = 4
-    static let dayLabelInset: CGFloat = 8
-    static let dayMinBlockWidth: CGFloat = 24
-    static let dayMinimumDuration: TimeInterval = 1800
-    static let summaryLineSpacing: CGFloat = 5
     static let skeletonShortWidth: CGFloat = 160
     static let flightRise: CGFloat = -240
 }

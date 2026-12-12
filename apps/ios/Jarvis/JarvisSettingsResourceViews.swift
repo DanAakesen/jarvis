@@ -127,6 +127,10 @@ struct JarvisMemorySettingsView: View {
 
     var body: some View {
         JarvisList {
+            // Search sits in the list: the page has no system navigation bar to hold it (#2436).
+            JarvisSearchField(placeholder: copy(.memorySearch), text: $query, identifier: "settings.memory.search",
+                              clearTitle: "Clear search")
+                .onSubmit { Task { await load(reset: true, force: true) } }
             if let error {
                 Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
@@ -141,10 +145,10 @@ struct JarvisMemorySettingsView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         Text(memory.title)
-                            .font(.body.weight(.medium))
+                            .font(JarvisFont.font(.body, weight: .medium))
                             .foregroundStyle(JarvisTextTone.primary.style)
                         Text(memory.text)
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(2)
                     }
@@ -168,10 +172,7 @@ struct JarvisMemorySettingsView: View {
         }
         .listStyle(.insetGrouped)
         .jarvisPageBackground()
-        .navigationTitle(copy(.memoryRow))
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: copy(.memorySearch))
-        .onSubmit(of: .search) { Task { await load(reset: true, force: true) } }
+        .jarvisPushedPage(title: copy(.memoryRow))
         .onChange(of: query) { _, _ in
             loading = true
             loadingMore = false
@@ -552,14 +553,9 @@ struct JarvisTargetsSettingsView: View {
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading || saving) { Task { await load(force: true) } }
             }
         }
-        .navigationTitle(copy(kind.screenTitle))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisSheetConfirmButton(title: copy(.save), isWorking: saving, isDisabled: readOnly || targets == nil || saving || !dirty || !valid) { Task { await save() } }
-                    .accessibilityHint(targets == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
-            }
-            .sharedBackgroundVisibility(.hidden)
+        .jarvisPushedPage(title: copy(kind.screenTitle)) {
+            JarvisSheetConfirmButton(title: copy(.save), isWorking: saving, isDisabled: readOnly || targets == nil || saving || !dirty || !valid) { Task { await save() } }
+                .accessibilityHint(targets == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
         }
         .task {
             if targets == nil { await load() }
@@ -717,8 +713,7 @@ struct JarvisHealthCredentialView: View {
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading) { Task { await load(force: true) } }
             }
         }
-        .navigationTitle(copy(.uploadCredentialRow))
-        .navigationBarTitleDisplayMode(.inline)
+        .jarvisPushedPage(title: copy(.uploadCredentialRow))
         .refreshable { await load(force: true) }
         .task {
             if credential == nil { await load() }
@@ -871,7 +866,7 @@ struct JarvisCredentialsSettingsView: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack {
                         Text(credentialTitle(credential.name))
-                            .font(.body.weight(.medium))
+                            .font(JarvisFont.font(.body, weight: .medium))
                         Spacer()
                         Text(statusTitle(credential.status))
                             .foregroundStyle(JarvisTextTone.secondary.style)

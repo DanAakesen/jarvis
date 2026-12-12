@@ -37,7 +37,7 @@ struct JarvisDeploymentsSettingsView: View {
                     VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         HStack {
                             Text(deployment.name)
-                                .font(.body.weight(.medium))
+                                .font(JarvisFont.font(.body, weight: .medium))
                             Spacer()
                             if catalogue.source == "arm" {
                                 JarvisIconButton(
@@ -51,14 +51,14 @@ struct JarvisDeploymentsSettingsView: View {
                             }
                         }
                         Text("\(deployment.model) · \(deployment.version) · \(deployment.sku)")
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                         Text("\(copy(.deploymentCapacity)): \(deployment.capacity)")
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                         if !deployment.capabilities.isEmpty {
                             Text(deployment.capabilities.joined(separator: " · "))
-                                .font(.footnote)
+                                .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
@@ -76,8 +76,7 @@ struct JarvisDeploymentsSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .jarvisPageBackground()
-        .navigationTitle(copy(.deploymentsRow))
-        .navigationBarTitleDisplayMode(.inline)
+        .jarvisPushedPage(title: copy(.deploymentsRow))
         .refreshable { await load(force: true) }
         .task {
             if catalogue == nil { await load() }
@@ -198,18 +197,13 @@ struct JarvisNewDeploymentView: View {
                                     identifier: "settings.deployment.capacity", keyboard: .numberPad)
                 .disabled(readOnly || saving || submitted)
         }
-        .navigationTitle(copy(.addDeployment))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisSheetConfirmButton(
-                    title: copy(.requestDeployment),
-                    isWorking: saving,
-                    isDisabled: client == nil || readOnly || submitted || !validDraft
-                ) { Task { await requestDeployment() } }
-                .accessibilityHint(client == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
-            }
-            .sharedBackgroundVisibility(.hidden)
+        .jarvisPushedPage(title: copy(.addDeployment)) {
+            JarvisSheetConfirmButton(
+                title: copy(.requestDeployment),
+                isWorking: saving,
+                isDisabled: client == nil || readOnly || submitted || !validDraft
+            ) { Task { await requestDeployment() } }
+            .accessibilityHint(client == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
         }
         .onChange(of: model) { _, _ in error = nil; notice = nil }
         .onChange(of: version) { _, _ in error = nil; notice = nil }

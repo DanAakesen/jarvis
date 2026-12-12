@@ -256,24 +256,14 @@ extension JarvisNotesArea {
 
     // MARK: New note, toast and delete with undo
 
+    /// The shared floating plus: the same size and surface as the plus on Factory, Calendar and Tasks.
     private var newNoteButton: some View {
-        let palette = design.palette
-        return Button { startNewNote() } label: {
-            Image(systemName: JarvisNoteGlyph.add)
-                .font(JarvisFont.font(size: 20, weight: .semibold))
-                .foregroundStyle(palette.onAccent)
-                .frame(width: NoteSpace.s8, height: NoteSpace.s8)
-                .background(palette.accent, in: Circle())
-                .shadow(color: palette.shadowFloat, radius: 12, y: 6)
-                .frame(width: JarvisShellMetrics.touch + 4, height: JarvisShellMetrics.touch + 4)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(client == nil || signInUnavailable)
+        JarvisIconButton(
+            title: copy.newNote, systemImage: JarvisNoteGlyph.add, identifier: "notes.plus",
+            isDisabled: client == nil || signInUnavailable, isPrimary: true, isFloating: true
+        ) { startNewNote() }
         .padding(.trailing, NoteSpace.s4)
         .padding(.bottom, NoteSpace.s2)
-        .accessibilityLabel(copy.newNote)
-        .accessibilityIdentifier("notes.plus")
     }
 
     func startNewNote() {
