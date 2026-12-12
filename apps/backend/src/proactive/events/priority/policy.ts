@@ -11,14 +11,10 @@ const defaultRules = [
 ] as const;
 const defaultClosing = 'Everything else scores low unless the track record shows that the owner found similar events useful.';
 
-const rule6 = '6. A mail that confirms or changes something dated in the coming days, such as a booking, reservation, appointment, travel, or a payment or cancellation deadline, scores at least 60, also when the sender is automated.';
-const rule7 = '7. A matched post from an X watch the owner configured scores at least 55 so PI reviews its live post text promptly while it is available.';
-
 /** Owner-editable text that says what matters, plus the numbers the code applies. The owner's priorities live only in this text. */
 export const DEFAULT_PRIORITY_POLICY_TEXT = [
   ...defaultRules,
-  rule6,
-  rule7,
+  '6. A mail that confirms or changes something dated in the coming days, such as a booking, reservation, appointment, travel, or a payment or cancellation deadline, scores at least 60, also when the sender is automated.',
   defaultClosing,
 ].join('\n');
 
@@ -26,10 +22,7 @@ export const DEFAULT_PRIORITY_POLICY_TEXT = [
  * Earlier built-in defaults, word for word. A stored policy whose text is still one of them was never edited by the owner, so
  * reading it stores the current default as a new version (#2263); a policy the owner edited is never touched.
  */
-const previousDefaultTexts: readonly string[] = [
-  [...defaultRules, defaultClosing].join('\n'),
-  [...defaultRules, rule6, defaultClosing].join('\n'),
-];
+const previousDefaultTexts: readonly string[] = [[...defaultRules, defaultClosing].join('\n')];
 export const isPreviousDefaultPolicyText = (text: string): boolean => previousDefaultTexts.includes(text);
 
 /**

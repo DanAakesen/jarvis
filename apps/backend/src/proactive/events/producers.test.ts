@@ -72,11 +72,13 @@ describe('GitHub and alert producers', () => {
       input('mail', 'message.new'), input('calendar', 'event.created'), input('calendar', 'event.moved'),
       input('calendar', 'event.cancelled'), input('notes', 'vault.changed'), input('notes', 'vault.priority_changed'),
       input('followup', 'commitment.due'), input('reminder', 'reminder.delivery_failed'), input('alert', 'deploy_failed'),
-      input('x', 'watch.matched'),
     ]) expect(eventClass(owned), `${owned.source}:${owned.kind}`).toBe('owner');
     for (const background of [
       input('mail', 'message.read'), input('mail', 'message.archived'), input('github', 'push'), input('github', 'release.published'),
       input('weather', 'observation.changed'), input('worker', 'task.done'), input('cost', 'spike.daily'),
+      input('x', 'watch.matched'),
+      input('x', 'watch.matched', { delivery: 'already_notified' }),
+      input('x', 'watch.matched', { delivery: 'inbox_only' }),
     ]) expect(eventClass(background), `${background.source}:${background.kind}`).toBe('background');
   });
 

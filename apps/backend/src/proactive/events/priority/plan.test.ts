@@ -204,18 +204,24 @@ describe('the first look', () => {
     expect(decisionOf(planQueue([plain], policy, NOW, { allowWait: false }), plain.id)).toBe('wake');
   });
 
-  it('wakes PI immediately for a matched X watch candidate even on a low model score, while leaving already-notified reset echoes to wait', () => {
-    const xCandidate = scored(10, {
+  it('wakes PI immediately for a matched X watch candidate only when the X prompt allowance permits it, and never for reset echoes', () => {
+    const xCandidate = scored(20, {
       source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
-      signals: { ownerDirect: true, importance: 'high' },
       detail: { postId: 'post-1', delivery: 'push', semanticReviewCandidate: true },
     });
-    const xAlreadyNotified = scored(10, {
+    const xAlreadyNotified = scored(20, {
       source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
       detail: { postId: 'post-2', delivery: 'already_notified' },
     });
-    const plan = planQueue([xCandidate, xAlreadyNotified], policy, NOW);
-    expect(decisionOf(plan, xCandidate.id)).toBe('wake');
-    expect(decisionOf(plan, xAlreadyNotified.id)).toBe('wait');
+    const xInboxOnly = scored(20, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
+      detail: { postId: 'post-3', delivery: 'inbox_only' },
+    });
+    const allowed = planQueue([xCandidate, xAlreadyNotified, xInboxOnly], policy, NOW, { allowXWatchPromptWake: true });
+    expect([xCandidate, xAlreadyNotified, xInboxOnly].map(({ id }) => decisionOf(allowed, id)))
+      .toEqual(['wake', 'wait', 'wait']);
+    const exhausted = planQueue([xCandidate, xAlreadyNotified, xInboxOnly], policy, NOW, { allowXWatchPromptWake: false });
+    expect([xCandidate, xAlreadyNotified, xInboxOnly].map(({ id }) => decisionOf(exhausted, id)))
+      .toEqual(['wait', 'wait', 'wait']);
   });
 });

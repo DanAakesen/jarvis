@@ -63,16 +63,9 @@ export function createXWatchDelivery(
     }
     // Posts of the same watch share a group, so a busy day folds into one summary item instead of one wake line each.
     const group = notice.reset ? undefined : groupKey('x-watch', ...[...new Set(notice.watchIds ?? [])].sort());
-    const signals = notice.reset
-      ? undefined
-      : {
-        ownerDirect: true,
-        ...(notice.push ? { importance: 'high' as const } : {}),
-        ...(group ? { group } : {}),
-      };
     await review?.enqueue({
       source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + notice.id, material: notice.id,
-      occurredAt: new Date(notice.createdAt), summary: notice.title, ...(signals ? { signals } : {}),
+      occurredAt: new Date(notice.createdAt), summary: notice.title, ...(group ? { signals: { group } } : {}),
       detail: { postId: notice.id, url, watchIds: notice.watchIds ?? [], delivery, ...itemDetail,
         ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) },
     });

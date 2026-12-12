@@ -11,7 +11,10 @@ import {
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
-import { compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, type QueuedEvent } from '../proactive/events/types.js';
+import {
+  compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, PROMPT_X_WATCH_EVENT_SQL_PREDICATE,
+  type QueuedEvent,
+} from '../proactive/events/types.js';
 import { MAX_HALF_LIVES } from '../proactive/events/priority/scoring.js';
 import {
   priorityReasonCodes,
@@ -951,6 +954,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
           .input('allowanceSpent', sql.Bit, allowanceSpent)
+          .input('xWatchPromptWake', sql.Bit, input.xWatchPromptWake === true)
+          .input('xWatchPromptLimit', sql.Int, input.xWatchPromptLimit ?? null)
+          .input('xWatchTurnReserve', sql.Int, input.xWatchTurnReserve ?? 0)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
@@ -974,6 +980,21 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT COUNT(*) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND created_at >= @dayStart
             );
+            DECLARE @xWatchUsed int = CASE WHEN @xWatchPromptWake = 1 AND @xWatchPromptLimit IS NOT NULL THEN (
+              SELECT COUNT(DISTINCT b.id)
+                FROM dbo.proactive_event_batches AS b WITH (UPDLOCK, HOLDLOCK)
+                WHERE b.owner_object_id = @owner
+                  AND b.created_at >= @dayStart
+                  AND b.activation_type = 'event'
+                  AND EXISTS (
+                    SELECT 1 FROM dbo.proactive_events
+                      WHERE owner_object_id = @owner AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM dbo.proactive_events
+                      WHERE owner_object_id = @owner AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                  )
+            ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
             DECLARE @lastType varchar(10);
             SELECT TOP (1) @lastAt = created_at, @lastType = activation_type
@@ -1043,6 +1064,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'budget_exhausted';
             ELSE IF @allowanceSpent = 1
               SET @reason = 'daily_budget';
+            ELSE IF @xWatchPromptWake = 1 AND (
+              @allowedTurns - @used <= @xWatchTurnReserve
+              OR (@xWatchPromptLimit IS NOT NULL AND @xWatchUsed >= @xWatchPromptLimit)
+            )
+              SET @reason = 'daily_budget';
             ELSE
             BEGIN
               INSERT dbo.proactive_event_batches (
@@ -1083,6 +1109,26 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('since', sql.DateTime2, since)
         .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.proactive_event_batches
           WHERE owner_object_id = @owner AND created_at >= @since;`);
+      return recordset[0]?.count ?? 0;
+    },
+
+    async xWatchPromptBatchesSince(since) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('since', sql.DateTime2, since)
+        .query<{ count: number }>(`SELECT COUNT(DISTINCT b.id) AS count
+          FROM dbo.proactive_event_batches AS b
+          WHERE b.owner_object_id = @owner
+            AND b.created_at >= @since
+            AND b.activation_type = 'event'
+            AND EXISTS (
+              SELECT 1 FROM dbo.proactive_events
+                WHERE owner_object_id = @owner AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM dbo.proactive_events
+                WHERE owner_object_id = @owner AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+            );`);
       return recordset[0]?.count ?? 0;
     },
 

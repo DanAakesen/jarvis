@@ -6,12 +6,18 @@ import type { ProactiveStore } from '../proactive/store.js';
 import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
+/** Daily allowance of X-forced prompt wakes per local day so live watch posts wake promptly without starving other work. */
+export const MAX_X_WATCH_PROMPT_WAKES_PER_DAY = 6;
+/** Daily turns kept in reserve for mail/calendar/owner wakes and scheduled morning/evening looks; X never spends them. */
+export const X_WATCH_PROMPT_WAKE_TURN_RESERVE = 6;
 
 export interface PiBackgroundSlotStatus {
   /** Full wakes today, against the daily turn fuse (`allowed`). The fuse only stops a runaway loop; money paces the wakes. */
   readonly used: number;
   readonly allowed: number;
   readonly remaining: number;
+  /** Event wakes today that handled a prompt X watch match without an owner-class event, read from stored batches/events. */
+  readonly xWatchPromptUsed?: number;
   readonly lastAt: string | null;
   readonly lastActivationType: 'event' | 'scheduled' | null;
   readonly nextAllowedAt: string | null;
@@ -23,6 +29,21 @@ export interface PiBackgroundSlotStatus {
     readonly leased: number;
     readonly retrying: number;
   };
+}
+
+/**
+ * Whether an X watch match may force an immediate wake right now: within today's bounded allowance, above the daily turn
+ * reserve, and outside the spacing window immediately before the 07:00 scheduled morning wake.
+ */
+export function canForceXWatchPromptWake(
+  status: Pick<PiBackgroundSlotStatus, 'remaining' | 'xWatchPromptUsed'>,
+  at: Date,
+): boolean {
+  if ((status.xWatchPromptUsed ?? 0) >= MAX_X_WATCH_PROMPT_WAKES_PER_DAY) return false;
+  if (status.remaining <= X_WATCH_PROMPT_WAKE_TURN_RESERVE) return false;
+  const nextSlot = nextSlotAfter(at);
+  if (nextSlot.key.endsWith('T07:00') && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS) return false;
+  return true;
 }
 
 export type PiBackgroundReservation =
@@ -48,6 +69,8 @@ export interface PiBackgroundSlotService {
     readonly digestWindow?: string;
     /** Only background events woke PI: the wake also answers to today's allowance, not only the monthly cap. */
     readonly backgroundOnly?: boolean;
+    /** An X watch match forced this background wake under the bounded daily X allowance and turn reserve. */
+    readonly xWatchPromptWake?: boolean;
     /** Cumulative, already observed spend in this same wake before another provider response. */
     readonly continuationObservedDkk?: number;
   }): Promise<PiBackgroundReservation>;
@@ -62,8 +85,9 @@ export function createPiBackgroundSlotService(options: {
     const at = options.now();
     const settings = await options.proactive.settings.read();
     const day = copenhagenDayStart(at);
-    const [used, last, recovery, spent] = await Promise.all([
+    const [used, xWatchPromptUsed, last, recovery, spent] = await Promise.all([
       options.queue.modelBatchesSince(day),
+      options.queue.xWatchPromptBatchesSince(day),
       options.queue.lastBatch(),
       options.queue.recovery(at),
       options.proactive.spend?.dayTotals(monthKey(at), day).catch(() => null) ?? null,
@@ -78,6 +102,7 @@ export function createPiBackgroundSlotService(options: {
       used,
       allowed,
       remaining: Math.max(0, allowed - used),
+      xWatchPromptUsed,
       lastAt: lastAt?.toISOString() ?? null,
       lastActivationType: last?.activationType ?? null,
       nextAllowedAt: used >= allowed || !settings.paused && nextAllowed.getTime() <= at.getTime()
@@ -121,6 +146,11 @@ export function createPiBackgroundSlotService(options: {
         eventCount: input.eventCount,
         activationType: input.activationType,
         ...(input.backgroundOnly ? { backgroundOnly: true } : {}),
+        ...(input.xWatchPromptWake ? {
+          xWatchPromptWake: true,
+          xWatchPromptLimit: MAX_X_WATCH_PROMPT_WAKES_PER_DAY,
+          xWatchTurnReserve: X_WATCH_PROMPT_WAKE_TURN_RESERVE,
+        } : {}),
         allowQuiet: input.allowQuiet === true,
         minimumGapMs: MIN_WAKE_GAP_MS,
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),

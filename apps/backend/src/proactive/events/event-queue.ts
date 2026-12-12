@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX, isOwnerEvent,
+  compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
+  isOwnerEvent, isPromptXWatchEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
 import { dayBudget } from '../budget.js';
@@ -166,8 +167,6 @@ export const sentOutcomes = [
 export const quietOutcomes = [
   backgroundOutreachReceipt('quiet'),
   backgroundOutreachReceipt('quiet', 'not_worth_message'),
-  backgroundOutreachReceipt('quiet', 'morning_check_in'),
-  backgroundOutreachReceipt('quiet', 'action_only'),
   'digest chose silence',
 ] as const;
 
@@ -241,6 +240,14 @@ export interface EventBatchReserveInput {
    * (`dayBudget`). Owner-class wakes and scheduled looks answer only to the monthly cap and the daily turn fuse.
    */
   readonly backgroundOnly?: boolean;
+  /**
+   * An X watch match forced this background wake while its live post text is available. It bypasses `dayBudget`, but is
+   * refused once today's persisted X-forced wakes reach `xWatchPromptLimit` or remaining daily turns are at or below
+   * `xWatchTurnReserve`. The monthly cap still applies.
+   */
+  readonly xWatchPromptWake?: boolean;
+  readonly xWatchPromptLimit?: number;
+  readonly xWatchTurnReserve?: number;
   readonly allowQuiet: boolean;
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
@@ -305,6 +312,8 @@ export interface EventQueueStore extends PriorityQueueStore {
   /** Memory-store reservation cleanup after the spend ledger has committed; SQL reconciles in spend.record. */
   reconcileBatch(batchId: string): Promise<void>;
   modelBatchesSince(since: Date): Promise<number>;
+  /** Event batches since `since` that handled a prompt X watch match without an owner-class event. */
+  xWatchPromptBatchesSince(since: Date): Promise<number>;
   lastBatch(): Promise<EventBatchReservation | null>;
   recovery(now: Date): Promise<{
     readonly pending: number;
@@ -683,6 +692,25 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
           dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
         return denied('daily_budget');
       }
+      if (input.xWatchPromptWake) {
+        const reserve = input.xWatchTurnReserve ?? 0;
+        if (input.fallbackAllowed - used <= reserve) return denied('daily_budget');
+        if (input.xWatchPromptLimit !== undefined) {
+          let xUsed = 0;
+          for (const [batchId, batch] of batchIds) {
+            if (batch.at < dayStart || batch.activationType !== 'event') continue;
+            let hasPromptX = false;
+            let hasOwner = false;
+            for (const row of rows.values()) {
+              if (row.batchId !== batchId) continue;
+              if (isPromptXWatchEvent(row)) hasPromptX = true;
+              if (isOwnerEvent(row)) hasOwner = true;
+            }
+            if (hasPromptX && !hasOwner) xUsed += 1;
+          }
+          if (xUsed >= input.xWatchPromptLimit) return denied('daily_budget');
+        }
+      }
       const reservation = {
         at: new Date(at),
         activationType: input.activationType,
@@ -701,6 +729,21 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       };
     },
     async modelBatchesSince(since) { return batches.filter(({ at }) => at >= since).length; },
+    async xWatchPromptBatchesSince(since) {
+      let count = 0;
+      for (const [batchId, batch] of batchIds) {
+        if (batch.at < since || batch.activationType !== 'event') continue;
+        let hasPromptX = false;
+        let hasOwner = false;
+        for (const row of rows.values()) {
+          if (row.batchId !== batchId) continue;
+          if (isPromptXWatchEvent(row)) hasPromptX = true;
+          if (isOwnerEvent(row)) hasOwner = true;
+        }
+        if (hasPromptX && !hasOwner) count += 1;
+      }
+      return count;
+    },
     async lastBatch() {
       if (batches.length === 0) return null;
       const value = batches.reduce((latest, entry) => entry.at > latest.at ? entry : latest);

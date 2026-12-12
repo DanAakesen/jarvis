@@ -69,5 +69,7 @@ describe('outreach hold receipts', () => {
     expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'not_worth_message'))).toBe('quiet');
     expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'inbox_only'))).toBe('sent');
     expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'text_unavailable'))).toBeUndefined();
+    expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'morning_check_in'))).toBeUndefined();
+    expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'action_only'))).toBeUndefined();
   });
 });

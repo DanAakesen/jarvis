@@ -64,9 +64,20 @@ export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
   // Urgent GitHub: a failed Deploy run, and a failed CI check on the default branch (its producer only reports those).
   { source: 'github', kinds: ['workflow_run.failure'], detailFlag: 'deployment' },
   { source: 'github', kinds: ['check_run.failure'] },
-  // Owner-configured X watches carry transient live post text (15m TTL) and need prompt review without daily-budget holds (#2462).
-  { source: 'x', kinds: ['watch.matched'] },
 ];
+
+/**
+ * An X watch match waiting for PI to judge its transient live post text (15m in-memory TTL).
+ * Reset echoes (`already_notified` and `inbox_only`) already delivered or filed their own alert and never force a wake.
+ */
+export function isPromptXWatchEvent(
+  event: Pick<ProactiveEventInput, 'source' | 'kind'> & Partial<Pick<ProactiveEventInput, 'detail'>>,
+): boolean {
+  return event.source === 'x' &&
+    event.kind === 'watch.matched' &&
+    event.detail?.delivery !== 'already_notified' &&
+    event.detail?.delivery !== 'inbox_only';
+}
 
 function matchesOwnerRule(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>, rule: OwnerEventRule): boolean {
   return event.source === rule.source &&
@@ -105,6 +116,12 @@ export const OWNER_EVENT_SQL_PREDICATE = '(' + OWNER_EVENT_RULES.map(rule => {
   }
   return `(${parts.join(' AND ')})`;
 }).join(' OR ') + ')';
+
+/** SQL twin of `isPromptXWatchEvent` over `source`, `kind` and `detail_json`. */
+export const PROMPT_X_WATCH_EVENT_SQL_PREDICATE =
+  `(source = N'x' AND kind = N'watch.matched' AND ` +
+  `ISNULL(JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, N'$.delivery'), N'') ` +
+  `NOT IN (N'already_notified', N'inbox_only'))`;
 
 /** Owner class sorts first. */
 export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, received_at, id`;

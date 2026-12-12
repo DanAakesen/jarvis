@@ -899,6 +899,158 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.lastOutreach()).toMatchObject({ outcome: 'sent' });
   });
 
+  it('bounds X-forced prompt wakes across deploys, folds bursts within the gap, protects the reserve and 07:00 wake, and ignores reset echoes (#2462)', async () => {
+    const expired = new Set<string>();
+    const scorer = createFakeScorer({
+      answer: ({ inputs }) => ({
+        scores: inputs.map((input) => ({
+          ref: input.ref,
+          score: input.signature.startsWith('mail:') ? 60 : 20,
+          reasons: ['policy_match'],
+        })),
+        usage: { model: 'gpt-6-luna', inputTokens: 1_000, outputTokens: 100 },
+      }),
+    });
+    // 05:55 UTC is 06:55 Copenhagen (CET), inside the 10m spacing window before 07:00 scheduled morning wake.
+    // Daily background allowance is already spent (4 DKK on a 31 DKK budget -> 1 DKK/day) to mirror 11 Dec.
+    const t = setup({
+      start: '2026-11-16T05:55:00Z',
+      budgetDkk: 31,
+      spentTodayDkk: 4,
+      scorer,
+      isLiveSourceTextUnavailable: (item) => expired.has(String(item.detail.postId ?? '')),
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true }, backgroundTurnsPerDay: 14 });
+    const settles = vi.spyOn(t.queue, 'settle');
+
+    // 1. Pre-07:00 X watch match must not force a wake or block the 07:00 scheduled morning wake.
+    await t.enqueue({
+      ...event(300, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Pre-morning watched post',
+      signals: { group: 'watch-a' }, detail: { postId: 'pre-morning', delivery: 'push' },
+    });
+    expect((await t.tick()).outcome).toBe('waiting');
+    expect(t.gateway.wakes).toHaveLength(0);
+    t.advance(5 * 60_000); // 06:00 UTC = 07:00 Copenhagen
+    const morning = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() });
+    await t.brain.runScheduled(morning!, signal());
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done' });
+    expect((await t.brain.status()).xWatchPromptUsed).toBe(0);
+
+    // 2. Reset echoes (already_notified and inbox_only) never force an immediate wake.
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.enqueue({
+      ...event(301, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Reset echo notified',
+      detail: { postId: 'echo-1', delivery: 'already_notified' },
+    });
+    await t.enqueue({
+      ...event(302, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Reset echo inbox',
+      detail: { postId: 'echo-2', delivery: 'inbox_only' },
+    });
+    expect((await t.tick()).outcome).toBe('waiting');
+
+    // 3. Multiple live matches arriving inside the 10m wake gap share one wake, and a burst cannot exceed the 6/day allowance
+    //    even after a fresh runner instance reads only persisted batches/events (deploy survival).
+    const wakesBeforeBurst = t.gateway.wakes.length;
+    await t.enqueue({
+      ...event(310, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Burst post 1',
+      signals: { group: 'watch-a' }, detail: { postId: 'burst-1', delivery: 'push' },
+    });
+    expect((await t.tick()).outcome).toBe('done');
+    // Two more arrive inside the 10m wake gap: spaced until the gap ends, then share one wake.
+    t.advance(3 * 60_000);
+    await t.enqueue({
+      ...event(311, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Burst post 2',
+      signals: { group: 'watch-a' }, detail: { postId: 'burst-2', delivery: 'push' },
+    });
+    t.advance(3 * 60_000);
+    await t.enqueue({
+      ...event(312, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Burst post 3',
+      signals: { group: 'watch-a' }, detail: { postId: 'burst-3', delivery: 'push' },
+    });
+    expect((await t.tick()).outcome).toBe('spaced');
+    t.advance(4 * 60_000);
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+    expect(t.gateway.wakes).toHaveLength(wakesBeforeBurst + 2);
+
+    // Finish the remaining 4 of the 6 X-forced wakes today, then simulate a restart (new brain over the same stores).
+    for (let i = 0; i < 4; i += 1) {
+      t.advance(MIN_WAKE_GAP_MS);
+      await t.enqueue({
+        ...event(320 + i, 'x', t.now().toISOString()), kind: 'watch.matched', summary: `Prompt post ${i + 3}`,
+        signals: { group: 'watch-a' }, detail: { postId: `prompt-${i + 3}`, delivery: 'push' },
+      });
+      expect((await t.tick()).outcome).toBe('done');
+    }
+    expect((await t.brain.status()).xWatchPromptUsed).toBe(6);
+
+    const restarted = createBrain({
+      queue: t.queue, gateway: t.gateway, proactive: t.proactive, piStore: t.piStore, comms: t.comms,
+      decisionLog: createDecisionLog({ area: createPiArea({ vault: t.vault }) }), owner, timeZone: 'Europe/Copenhagen', now: t.now,
+      priority: createPriorityService({ queue: t.queue, policies: t.proactive.priorities, scorer, spend: t.proactive.spend }),
+      isLiveSourceTextUnavailable: (item) => expired.has(String(item.detail.postId ?? '')),
+    });
+    // 7th X match after restart hits the persisted 6/day allowance and waits (never eats the 6-turn reserve).
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.queue.enqueue({
+      ...event(330, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Over-allowance post',
+      signals: { group: 'watch-a' }, detail: { postId: 'over-cap', delivery: 'push' },
+    }, t.now());
+    restarted.wake();
+    expect((await restarted.tick(signal())).outcome).toBe('waiting');
+    expect((await restarted.status()).remaining).toBeGreaterThanOrEqual(6);
+
+    // When an owner event wakes PI after the live post text has expired, the deferred X match settles honestly.
+    expired.add('over-cap');
+    t.advance(20 * 60_000);
+    await t.queue.enqueue({ ...event(331, 'mail', t.now().toISOString()), kind: 'message.new', summary: 'Owner mail' }, t.now());
+    restarted.wake();
+    expect((await restarted.tick(signal())).outcome).toBe('done');
+    const outcomes = settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
+    expect(outcomes).toContain('background_outreach:quiet:text_unavailable');
+
+    // 4. Reserve check: with fewer than or equal to 6 daily turns left (used 8 of 14 -> remaining 6) on a fresh allowance,
+    //    a live X watch match cannot force a wake either.
+    const reserve = setup({
+      start: '2026-11-16T10:00:00Z', budgetDkk: 31, spentTodayDkk: 4, scorer,
+    });
+    await reserve.ready;
+    await reserve.proactive.settings.patch({ sources: { x: true }, backgroundTurnsPerDay: 8 });
+    for (let i = 0; i < 2; i += 1) {
+      await reserve.enqueue({ ...event(340 + i, 'mail', reserve.now().toISOString()), kind: 'message.new', summary: `Mail ${i}` });
+      expect((await reserve.tick()).outcome).toBe('done');
+      reserve.advance(MIN_WAKE_GAP_MS);
+    }
+    expect((await reserve.brain.status()).remaining).toBe(6);
+    await reserve.enqueue({
+      ...event(345, 'x', reserve.now().toISOString()), kind: 'watch.matched', summary: 'Reserve-blocked post',
+      detail: { postId: 'reserve-blocked', delivery: 'push' },
+    });
+    expect((await reserve.tick()).outcome).toBe('waiting');
+  });
+
+  it('keeps non-retryable final outreach refusals settled as held when heldEventIds names the refused event (#2462)', async () => {
+    const ids = new Map<string, string>();
+    const t = setup({
+      decide: async ({ run }) => {
+        for (const entry of run.evidence ?? []) if (entry.ref) ids.set(entry.label, entry.ref);
+        run.outreachHeld = 'message_limit';
+        run.holdCode = 'daily_limit';
+        run.heldEventIds = [ids.get('Held calendar event')!];
+        return { text: 'Daily limit reached on one event; left the other quiet.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+      },
+    });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue({ ...event(351, 'calendar'), kind: 'event.created', summary: 'Held calendar event' });
+    await t.enqueue({ ...event(352, 'calendar'), kind: 'event.created', summary: 'Quiet calendar event' });
+    expect((await t.tick()).outcome).toBe('done');
+    const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
+    expect(settled).toEqual(new Map([
+      [ids.get('Held calendar event'), 'background_outreach:held:message_limit:daily_limit'],
+      [ids.get('Quiet calendar event'), 'background_outreach:quiet:not_worth_message'],
+    ]));
+  });
+
   it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';

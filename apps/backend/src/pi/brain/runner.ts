@@ -12,7 +12,7 @@ import {
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
-  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, type QueuedEvent,
+  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
@@ -40,6 +40,7 @@ import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } 
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
+  canForceXWatchPromptWake,
   createPiBackgroundSlotService,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
@@ -278,13 +279,15 @@ export function createBrain(options: BrainOptions) {
   async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<Screened> {
     if (options.priority) {
       // Nothing is closed or folded unless a wake can actually present what is left: the daily turns and the monthly cap both have room.
+      const preStatus = await slots.status().catch(() => null);
+      const allowXWatchPromptWake = preStatus !== null && canForceXWatchPromptWake(preStatus, current);
       const turnsAvailable = async () => {
         const [status, spent] = await Promise.all([slots.status(), proactive.spend.monthTotal(monthKey(current))]);
         return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, PI_WAKE_PREFLIGHT_DKK);
       };
       try {
         const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
-          now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable,
+          now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable, allowXWatchPromptWake,
         });
         return { events: ordered, scored: true, decisions, nextForcedAt, deferred };
       } catch {
@@ -437,7 +440,7 @@ export function createBrain(options: BrainOptions) {
       if (eventCode) {
         const reason = outreachRefusalReason(eventCode);
         if (!isCorrectableHold(reason)) return backgroundOutreachReceipt('held', reason, eventCode);
-      } else if (batchHold && !outcome.run.heldEventIds?.length) {
+      } else if (batchHold && (!outcome.run.heldEventIds?.length || outcome.run.heldEventIds.includes(event.id))) {
         return batchHold;
       }
       const earlier = returnedHold(event.heldOutreach);
@@ -907,11 +910,22 @@ export function createBrain(options: BrainOptions) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
     }
-    // Only background events woke PI and today's allowance is spent: nothing is claimed or reserved, and the events wait like
-    // first-look waiting events, for the next owner wake or scheduled look (no wake at midnight).
-    if (queueDue && !extraNow && waking.every(isBackground) && slotStatus.day?.spent) {
-      await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
-      return result('daily_budget');
+    const xWatchPromptAllowed = canForceXWatchPromptWake(slotStatus, current);
+    // Only background events woke PI. Prompt X watch matches may bypass today's daily allowance while within their bounded daily
+    // allowance, above the daily turn reserve, and outside the pre-07:00 morning-wake spacing window. Once that allowance or
+    // reserve is hit, X-watch-only wakes wait like ordinary background events for the next owner wake or scheduled look.
+    if (queueDue && !extraNow && waking.every(isBackground)) {
+      const xWatchPromptWaking = waking.some(isPromptXWatchEvent);
+      const xWatchPromptOnly = waking.every(isPromptXWatchEvent);
+      if (xWatchPromptWaking) {
+        if (!xWatchPromptAllowed && (slotStatus.day?.spent || xWatchPromptOnly)) {
+          await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+          return result(slotStatus.day?.spent ? 'daily_budget' : 'waiting');
+        }
+      } else if (slotStatus.day?.spent) {
+        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+        return result('daily_budget');
+      }
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
@@ -985,7 +999,11 @@ export function createBrain(options: BrainOptions) {
     // forces its own wake when it has waited long).
     const triggering = survivors.filter((event) => wakesNow(screened, event));
     const wokenBy = triggering.length > 0 ? triggering : survivors;
-    const backgroundOnly = !extraNow && wokenBy.length > 0 && wokenBy.every(isBackground);
+    const allBackground = !extraNow && wokenBy.length > 0 && wokenBy.every(isBackground);
+    const xWatchPromptWake = allBackground && wokenBy.some(isPromptXWatchEvent) && (
+      wokenBy.every(isPromptXWatchEvent) || xWatchPromptAllowed
+    );
+    const backgroundOnly = allBackground && !xWatchPromptWake;
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
@@ -997,6 +1015,7 @@ export function createBrain(options: BrainOptions) {
       activationType,
       allowQuiet: !digestOnly,
       ...(backgroundOnly ? { backgroundOnly } : {}),
+      ...(xWatchPromptWake ? { xWatchPromptWake: true } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
