@@ -2,11 +2,14 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP, type LookupFunction } from 'node:net';
 import { request as httpsRequest } from 'node:https';
 import type { IncomingMessage } from 'node:http';
+import { validateFeedUrl } from './news-url.js';
 
 export const NEWS_MAX_BYTES = 2 * 1024 * 1024;
 const NEWS_TIMEOUT_MS = 10_000;
 
-export type NewsFetchFailure = 'timeout' | 'rate_limited' | 'too_large' | 'read_failed';
+export type NewsFetchFailure = 'timeout' | 'rate_limited' | 'too_large' | 'read_failed' | 'blocked_address';
+/** Release watches follow a few redirects (a moved project, a trailing slash); every hop is checked again. News follows none. */
+export const FEED_MAX_REDIRECTS = 3;
 
 export class NewsFetchError extends Error {
   constructor(readonly reason: NewsFetchFailure) {
@@ -105,10 +108,26 @@ export function isPublicAddress(ip: string): boolean {
   return address >> 125n === 1n;
 }
 
+const blockedAddress = Symbol('jarvis.feed.blockedAddress');
+
 function resolverError(): NodeJS.ErrnoException {
-  const error = new Error('Feed address is not public') as NodeJS.ErrnoException;
+  const error = new Error('Feed address is not public') as NodeJS.ErrnoException & { [blockedAddress]?: true };
   error.code = 'EHOSTUNREACH';
+  error[blockedAddress] = true;
   return error;
+}
+
+/**
+ * The next address of a redirect, held to the same rules as the first one: https only, no credentials, no port, no IP
+ * literal and no internal name. The safe lookup then refuses a name that resolves to a private address.
+ */
+export function redirectTarget(current: URL, location: string | undefined): URL {
+  if (!location) throw new NewsFetchError('read_failed');
+  let next: URL;
+  try { next = new URL(location, current); } catch { throw new NewsFetchError('blocked_address'); }
+  const valid = validateFeedUrl(next.href);
+  if (!valid) throw new NewsFetchError('blocked_address');
+  return valid;
 }
 
 export function createSafeLookup(resolve: FeedAddressResolver = dnsLookup): LookupFunction {
@@ -134,11 +153,17 @@ export function createSafeLookup(resolve: FeedAddressResolver = dnsLookup): Look
   };
 }
 
-function responseFailure(response: IncomingMessage): NewsFetchFailure | null {
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
+const feedTypes = ['application/rss+xml', 'application/atom+xml', 'application/xml', 'text/xml'];
+/** Feed discovery reads a product's home page to find the feed it declares. */
+const pageTypes = [...feedTypes, 'text/html', 'application/xhtml+xml'];
+
+function responseFailure(response: IncomingMessage, accept: 'feed' | 'page'): NewsFetchFailure | null {
   if (response.statusCode !== 200) return response.statusCode === 429 ? 'rate_limited' : 'read_failed';
 
   const contentType = response.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
-  if (!['application/rss+xml', 'application/atom+xml', 'application/xml', 'text/xml'].includes(contentType ?? '')) {
+  if (!(accept === 'page' ? pageTypes : feedTypes).includes(contentType ?? '')) {
     return 'read_failed';
   }
   const contentEncoding = response.headers['content-encoding']?.trim().toLowerCase();
@@ -146,22 +171,37 @@ function responseFailure(response: IncomingMessage): NewsFetchFailure | null {
   return null;
 }
 
+/** One deadline covers every hop. A redirect is followed only within `maxRedirects`, and each new address is checked again. */
 export async function fetchFeedText(
   url: URL,
-  options: { signal: AbortSignal; resolve?: FeedAddressResolver },
+  options: { signal: AbortSignal; resolve?: FeedAddressResolver; maxRedirects?: number; accept?: 'feed' | 'page' },
 ): Promise<string> {
   const timeoutSignal = AbortSignal.timeout(NEWS_TIMEOUT_MS);
   const signal = AbortSignal.any([options.signal, timeoutSignal]);
-  if (signal.aborted) throw new NewsFetchError('timeout');
+  let current = url;
+  for (let hop = 0; ; hop += 1) {
+    if (signal.aborted) throw new NewsFetchError('timeout');
+    const result = await fetchOnce(current, signal, options.resolve, hop < (options.maxRedirects ?? 0), options.accept ?? 'feed');
+    if (result.text !== undefined) return result.text;
+    current = redirectTarget(current, result.location);
+  }
+}
 
-  return new Promise<string>((resolve, reject) => {
+function fetchOnce(
+  url: URL,
+  signal: AbortSignal,
+  resolveAddress: FeedAddressResolver | undefined,
+  mayRedirect: boolean,
+  accept: 'feed' | 'page',
+): Promise<{ text?: string; location?: string }> {
+  return new Promise((resolve, reject) => {
     let request: ReturnType<typeof httpsRequest>;
     let settled = false;
-    const finish = (error?: NewsFetchError, text?: string) => {
+    const finish = (error?: NewsFetchError, text?: string, location?: string) => {
       if (settled) return;
       settled = true;
       if (error) reject(error);
-      else resolve(text ?? '');
+      else resolve(location !== undefined ? { location } : { text: text ?? '' });
     };
     const fail = (reason: NewsFetchFailure) => {
       const error = new NewsFetchError(reason);
@@ -175,14 +215,22 @@ export async function fetchFeedText(
         agent: false,
         minVersion: 'TLSv1.2',
         signal,
-        lookup: createSafeLookup(options.resolve),
+        lookup: createSafeLookup(resolveAddress),
         headers: {
-          Accept: 'application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8',
+          Accept: accept === 'page'
+            ? 'text/html, application/xhtml+xml;q=0.9, application/rss+xml;q=0.8, application/atom+xml;q=0.8'
+            : 'application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8',
           'Accept-Encoding': 'identity',
           'User-Agent': 'Jarvis-Proactive/1.0',
         },
       }, (response) => {
-        const failure = responseFailure(response);
+        if (mayRedirect && redirectStatuses.has(response.statusCode ?? 0)) {
+          const location = response.headers.location;
+          response.destroy();
+          finish(undefined, undefined, location ?? '');
+          return;
+        }
+        const failure = responseFailure(response, accept);
         if (failure) {
           response.destroy();
           fail(failure);
@@ -207,6 +255,7 @@ export async function fetchFeedText(
       request.setTimeout(NEWS_TIMEOUT_MS, () => fail('timeout'));
       request.on('error', (error: unknown) => {
         if (error instanceof NewsFetchError) finish(error);
+        else if (typeof error === 'object' && error !== null && blockedAddress in error) finish(new NewsFetchError('blocked_address'));
         else finish(new NewsFetchError(signal.aborted ? 'timeout' : 'read_failed'));
       });
       request.end();

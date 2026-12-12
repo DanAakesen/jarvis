@@ -3,6 +3,12 @@ import { VaultWriteConflictError } from '../../vault/github-client.js';
 import { createPiArea } from '../area.js';
 import { createMemoryPiStore } from '../store.js';
 import { memoryVault } from '../brain/brain.testkit.js';
+import { createPicture } from './picture.js';
+import { withWakeReadEvidence } from '../brain/read-evidence.js';
+import type { PiBrainRun } from '../turns.js';
+import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
+import type { ProactiveEventInput } from '../../proactive/events/types.js';
 import { createWatches } from './store.js';
 
 const signal = new AbortController().signal;
@@ -254,4 +260,68 @@ describe('standing watches in the vault', () => {
     await t.watches.create({ title: 'Created', text: 'Initial text.' }, signal);
     expect((await t.watches.list(signal))[0]?.excerpt).toContain('Human edit immediately after create.');
   });
+});
+
+it('derives from real read handles, carries the question through the compact situation, baselines, cites and honours a later decline', async () => {
+  const t = setup();
+  const now = () => t.clock.t;
+  const owner = '00000000-0000-4000-8000-000000000001';
+  const proactive = createMemoryProactiveStore(owner, now);
+  const settings = async () => {
+    const s = await proactive.settings.read();
+    return { ...s, paused: false, sources: { ...s.sources, news: true, notes: true } };
+  };
+  const area = createPiArea({ vault: t.vault });
+  let calls = 0;
+  let page = 'old';
+  const make = () => createPicture({ area, now, settings, fetch: async url => {
+    calls++;
+    expect(url.hostname).toBe('example.org');
+    return '<rss><channel><item><title>' + page + '</title><link>https://example.org/' + page +
+      '</link><pubDate>' + now().toUTCString() + '</pubDate></item></channel></rss>';
+  } });
+  const run: PiBrainRun = { ...t.run(), reviewWatches: true };
+  const derive = { why: 'Capacity determines whether to continue', change: 'A new limit', inferred: true,
+    refs: ['Plan.md'], stop: 'Once decided', address: 'https://example.org' };
+  const save = (address = derive.address, name = 'Can the plan proceed?', r = run) =>
+    make().reconcile(name, { ...derive, address }, 'Awaiting evidence', new Date(now().getTime() + hours(2)), r, signal);
+  await expect(save()).rejects.toThrow(/original/u);
+  for (const path of ['Plan.md', 'p0.md']) withWakeReadEvidence(run, 'vault_read', { path, sha: 'v1', content: 'Example' }, now());
+  await expect(save(undefined, undefined, { ...run, reviewWatches: false })).rejects.toThrow(/authorised/u);
+  for (const address of ['https://private.example.org', 'https://example.org/private', 'https://example.org?x=y',
+    'https://example.org:443', 'https://127.0.0.1', 'https://github.com/group/name/data', 'https://example.github.io'])
+    await expect(save(address)).rejects.toThrow(/bare HTTPS/u);
+  expect(calls).toBe(0);
+  const watch = await save();
+  const picture = make();
+  const watches = createWatches({ area, now, store: t.store, picture });
+  expect(await watches.nextDueAt(signal)).toEqual(new Date(watch.next!));
+  const events: ProactiveEventInput[] = [];
+  const sink = { enqueue: async (e: ProactiveEventInput) => { events.push(e); } };
+  await picture.poll(sink, signal);
+  expect(events).toHaveLength(0);
+  const store = createMemoryPiSituationStore();
+  const service = createPiSituationService({ store, owner, proactive, now, sources: [], watches: picture.active });
+  const observedAt = now().toISOString();
+  await service.observe('notes', { source: 'notes', observedAt, state: 'ok', reason: null,
+    facts: [{ ref: 'note:Plan.md', kind: 'note', label: 'Plan', observedAt, text: JSON.stringify({ path: 'Plan.md', sha: 'v1' }) }] }, signal);
+  const state = (await service.read(signal)).state!;
+  expect(state.facts[0]?.text).toContain(derive.why);
+  expect(state.followUps[0]).toMatchObject({ refIds: [state.refs[0]!.id], dueAt: null });
+  t.advance(hours(1));
+  page = 'new';
+  await make().poll(sink, signal);
+  await make().poll(sink, signal);
+  expect(events).toHaveLength(1);
+  const event = { ...events[0]!, id: 'outside', receivedAt: now(), attempts: 1, detail: events[0]!.detail! };
+  expect((await watches.ranking('', signal)).related(event)).toEqual([0]);
+  const look: PiBrainRun = { ...t.run(), watchChanges: [event] };
+  await expect(picture.readChanges(['other'], look, signal)).rejects.toThrow(/this wake/u);
+  expect(look.readChanges).toBeUndefined();
+  await picture.readChanges(['outside'], look, signal);
+  expect(look.readChanges?.get('outside')).toBe('https://example.org/new');
+  await picture.stop(watch.id, 'No longer needed', '34', signal);
+  expect((await service.read(signal)).state!.facts).toEqual([]);
+  await expect(save(undefined, 'A different wording')).rejects.toThrow(/stopped/u);
+  expect(await watches.nextDueAt(signal)).toBeNull();
 });

@@ -21,6 +21,11 @@ export type MessageNeed = (typeof messageNeeds)[number];
 
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
+  readonly reviewWatches?: boolean;
+  readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
+  basis?: Map<string, import('./watch/picture.js').Basis>;
+  readChanges?: Map<string, string>;
+  stoppedChanges?: Set<string>;
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
   readonly sent: {

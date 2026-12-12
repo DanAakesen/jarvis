@@ -94,6 +94,7 @@ import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
 import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
+import { eventContent as boundedEventContent } from './proactive/events/content.js';
 import { createPriorityService } from './proactive/events/priority/service.js';
 import { createFoundryPriorityScorer } from './proactive/events/priority/model-scorer.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
@@ -155,6 +156,7 @@ import { createBrainTools } from './pi/brain/tools.js';
 import { createRehearsalRunner, holdWhileRehearsing, type BrainContextReaders } from './pi/brain/rehearsal.js';
 import { sqlRehearsalSources, startRehearsalListener } from './pi/brain/rehearsal-server.js';
 import { createDecisionLog } from './pi/brain/decision-log.js';
+import { createPicture } from './pi/watch/picture.js';
 import { createWatches } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
@@ -650,6 +652,7 @@ try {
       store: createPiSituationStore(database.pool),
       proactive: proactiveStore,
       sources: () => piSources,
+      watches: async signal => await picture?.active(signal) ?? [],
     })
     : undefined;
   const piActivations = piSituationService
@@ -1309,7 +1312,10 @@ try {
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
-  const watches = piArea && piStore ? createWatches({ area: piArea, store: piStore, now: () => new Date(), changed: () => brainHandle?.wake() }) : undefined;
+  const picture = piArea && piStore && proactiveStore ? createPicture({
+    area: piArea, settings: () => proactiveStore.settings.read(), now: () => new Date(), changed: () => brainHandle?.wake(),
+  }) : undefined;
+  const watches = piArea && piStore ? createWatches({ picture, area: piArea, store: piStore, now: () => new Date(), changed: () => brainHandle?.wake() }) : undefined;
   vaultWatchRefreshHandler = () => {
     if (!watches) return;
     void watches.refresh(AbortSignal.timeout(20_000)).catch(() => {
@@ -1374,6 +1380,7 @@ try {
       ...(brainComms && proactiveStore ? createBrainTools({
         registry: piRegistry,
         comms: brainComms,
+        picture,
         weather: piSources.find(source => source.id === 'weather'),
         proactive: proactiveStore,
         area: piArea,
@@ -2198,6 +2205,7 @@ try {
     registerVaultPushHandler: (handler: () => void) => { triggerTaskReminderPlanning = handler; },
     eventsEnabled: config.proactiveEventsEnabled,
     ...(alertActivityStore ? { nowCardFeed: alertActivityStore } : {}),
+    pollWatches: picture?.poll,
     registerEventSink: (sink: ProactiveEventSink) => { proactiveEventSink = sink; },
     // PI reads the event queue instead of the old one-shot pipeline; the Proactive Background PI switch decides whether it wakes.
     ...(piGateway && piStore && brainComms && piArea && proactiveStore ? {
@@ -2216,6 +2224,15 @@ try {
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
             scorer: priorityScorer,
+            context: async signal => {
+              const settings = await proactiveStore.settings.read();
+              if (!settings.sources.notes || !watches) return { text: '', related: () => [] };
+              const hits = await vaultIndexStore?.searchByPath?.('p0.md', 4, signal);
+              const priorities = hits?.map(hit => boundedEventContent(hit.content)).filter(Boolean).join(' ') ?? '';
+              return watches.ranking(priorities, signal);
+            },
+            transientContent: event => event.source === 'x' && typeof event.detail.postId === 'string'
+              ? boundedEventContent(liveXContext.scoringText(event.detail.postId)) : undefined,
             log: (level, fields) => logger[level](fields, 'pi.priority'),
           }),
         });

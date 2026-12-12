@@ -1,0 +1,261 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
+import { eventContent, contentText } from '../../proactive/events/content.js';
+import { eventSourceSwitches, type ProactiveEventSink, type QueuedEvent } from '../../proactive/events/types.js';
+import { nextSlotAfter } from '../../proactive/time.js';
+import { sourceIds, type ProactiveSettings } from '../../proactive/types.js';
+import { validateFeedUrl } from '../../proactive/sources/news-url.js';
+import {
+  discoveryAddress, discoverWatchFeed, fetchWatchFeed, readWatchFeed, titleKey, watchItemKey,
+  type DiscoveredWatchFeed, type WatchFeedFetcher,
+} from '../../proactive/sources/watch-feed.js';
+import type { PiAreaStore } from '../area.js';
+import type { PiBrainRun } from '../turns.js';
+import { WatchError } from './note.js';
+
+// One CAS-protected operational watch document. Its dot cannot be emitted by watchFileName.
+// Cursor, baseline and owner exclusions change atomically with the question they belong to.
+export const picturePath = 'PI/Watches/Current.focus.md';
+const heading = '# Current questions\n\nUse watch_list to inspect each question and its evidence.\n\n## Trail\n';
+const line = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\p{Cc}\p{Cf}]+$/u);
+const basisSchema = z.object({
+  source: z.enum(sourceIds), identity: line(512), version: line(256), verifiedAt: z.iso.datetime(),
+});
+export type Basis = z.infer<typeof basisSchema>;
+export const derivation = z.object({
+  why: line(240), change: line(220), stop: line(180), inferred: z.boolean(),
+  refs: z.array(line(256)).min(1).max(8), address: line(300).optional(),
+}).strict();
+const itemSchema = derivation.omit({ refs: true }).extend({
+  id: z.uuid(), title: line(100), basis: z.array(basisSchema).min(1).max(8),
+  next: z.iso.datetime().nullable(), result: line(700), checked: z.iso.datetime(),
+  correction: z.object({ messageId: z.string(), change: line(600) }).optional(),
+  feed: z.object({
+    url: line(2048), baseline: z.iso.datetime(), seen: z.array(z.string()).max(120),
+    verified: z.iso.datetime(), gap: z.string().optional(),
+  }).optional(),
+  lastTold: z.object({ at: z.string(), event: z.string(), message: z.string(), link: z.string() }).optional(),
+});
+export type Focus = z.infer<typeof itemSchema>;
+const document = z.object({
+  open: z.array(itemSchema),
+  closed: z.array(z.object({ id: z.string(), title: z.string(), address: z.string().optional(), feed: z.string().optional(),
+    anchors: z.array(z.string()), at: z.string(), owner: z.string().optional(), reason: z.string() })),
+});
+type Picture = z.infer<typeof document>;
+type Switches = ProactiveSettings['sources'];
+const normal = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+const enabled = (entry: Focus, sources: Switches) => sources.notes && entry.basis.every(b => sources[b.source]);
+const anchors = (basis: Basis[]) => basis.filter(b => b.identity !== 'p0.md').map(b => hash(b.source + ':' + b.identity));
+const refused = (message: string): never => { throw new WatchError('refused', message); };
+function parse(text?: string | null): Picture {
+  if (text == null) return { open: [], closed: [] };
+  if (!text.startsWith(heading)) return refused('Unrecognised watch document. Nothing was changed.');
+  try { return document.parse(JSON.parse(text.slice(heading.length))); } catch {
+    throw new WatchError('unavailable', 'The current watches could not be verified. No changes were made.');
+  }
+}
+function view(entry: Focus) {
+  const { feed, ...rest } = entry;
+  return { ...rest, coverage: feed ? { url: feed.url, verified: feed.verified, gap: feed.gap } :
+    entry.address ? 'uncovered' : 'no automatic public reader' };
+}
+
+export function changeBasis(event: QueuedEvent): Basis[] {
+  const d = event.detail;
+  const identity = typeof d.threadId === 'string' ? 'thread:' + d.threadId
+    : typeof d.eventId === 'string' ? 'calendar-event:' + d.eventId
+      : typeof d.ref === 'string' ? d.ref : event.identity ?? event.id;
+  return eventSourceSwitches(event).flatMap(source => {
+    const b = basisSchema.safeParse({ source, identity, version: d.blob ?? event.materialHash ?? event.id,
+      verifiedAt: event.receivedAt.toISOString() });
+    return b.success ? [b.data] : [];
+  });
+}
+export function related(entry: Focus, event: QueuedEvent) {
+  return entry.id === event.detail.watchId || changeBasis(event).some(b =>
+    entry.basis.some(ref => ref.source === b.source && ref.identity === b.identity));
+}
+export function isWatchChange(event: Pick<QueuedEvent, 'source' | 'kind'>) {
+  return event.source === 'news' && event.kind === 'watch.changed';
+}
+const markers = (items: DiscoveredWatchFeed['items']) => items.flatMap(item => [watchItemKey(item), titleKey(item)]);
+export function createPicture(options: {
+  area: PiAreaStore;
+  settings: () => Promise<ProactiveSettings>;
+  now: () => Date;
+  changed?: () => void;
+  fetch?: WatchFeedFetcher;
+}) {
+  const { area, settings, now } = options;
+  const fetcher = options.fetch ?? fetchWatchFeed;
+  const read = async (signal: AbortSignal) => parse((await area.read(picturePath, signal))?.content);
+  async function mutate(signal: AbortSignal, update: (p: Picture) => void) {
+    const result = await area.transform(picturePath, signal, 'PI: reconcile watches', current => {
+      const p = parse(current);
+      update(p);
+      const next = heading + JSON.stringify(document.parse(p));
+      return current?.trim() === next ? null : next;
+    });
+    if (result.changed) options.changed?.();
+  }
+  async function active(signal: AbortSignal) {
+    const { sources, paused } = await settings();
+    if (paused || !sources.notes) return [];
+    return (await read(signal)).open.filter(entry => enabled(entry, sources));
+  }
+  async function reconcile(name: string, raw: unknown, result: string, next: Date | null, run: PiBrainRun, signal: AbortSignal) {
+    if (!run.reviewWatches || run.rehearsal) return refused('Reconcile only during an authorised priorities review.');
+    if (next && next <= now()) return refused('Set a future time for the next check.');
+    const parsed = derivation.safeParse(raw);
+    if (!parsed.success) return refused('Supply why, change, stop, inferred and the exact refs of records read.');
+    const { refs, address: supplied, ...fields } = parsed.data;
+    const basis = refs.map(ref => run.basis?.get(ref) ?? refused('Read each original first and use its returned ref.'));
+    if (!basis.some(b => b.source === 'notes') || !run.basis?.has('p0.md')) return refused('Read p0.md and the supporting notes first.');
+    if (!basis.some(b => b.identity === 'p0.md')) {
+      if (basis.length >= 8) return refused('Include p0.md among at most eight original records.');
+      basis.push(run.basis.get('p0.md')!);
+    }
+    const current = await read(signal);
+    const previous = current.open.find(f => f.id === name || normal(f.title) === normal(name));
+    const title = previous?.title ?? name.trim();
+    const address = supplied ? discoveryAddress(supplied)?.href : previous?.address;
+    if (supplied && !address) return refused('Use only the bare HTTPS domain or exact public repository URL.');
+    const keys = anchors(basis);
+    const check = (p: Picture, feed?: string) => {
+      if (!normal(title) || p.closed.some(d => d.id === name || normal(d.title) === normal(title) ||
+        (address && d.address === address) || (feed && d.feed === feed) ||
+        (d.owner && d.anchors.some(a => keys.includes(a))))) return refused('This watch was stopped. Do not recreate it.');
+      if (p.open.some(f => f.id !== previous?.id && (normal(f.title) === normal(title) ||
+        (address && f.address === address) || (feed && f.feed?.url === feed)))) return refused('Update the existing watch.');
+    };
+    check(current);
+    const allowed = async () => {
+      const s = await settings();
+      if (s.paused || !s.sources.notes || (address && !s.sources.news) || basis.some(b => !s.sources[b.source]))
+        return refused('A supporting source is disabled.');
+    };
+    await allowed();
+    let feed = previous?.feed;
+    if (address && (!feed || address !== previous?.address)) {
+      const found = await discoverWatchFeed(address, fetcher, signal, now());
+      const at = now().toISOString();
+      feed = 'failure' in found ? undefined : { url: found.feedUrl, baseline: at, seen: markers(found.items), verified: at };
+    }
+    // Keep an uncovered question on the ordinary review clock even when discovery found nothing.
+    if (address && !feed && !next) next = nextSlotAfter(now()).at;
+    await allowed();
+    const id = previous?.id ?? randomUUID();
+    let saved: Focus | undefined;
+    await mutate(signal, p => {
+      check(p, feed?.url);
+      const latest = p.open.find(f => f.id === id);
+      if (previous && (!latest || latest.checked !== previous.checked || latest.correction?.messageId !== previous.correction?.messageId))
+        return refused('Watch changed. Read the latest decision first.');
+      saved = itemSchema.parse({ ...latest, ...fields, id, title, result, basis, address, next: next?.toISOString() ?? null,
+        checked: now().toISOString(), feed: feed === previous?.feed ? latest?.feed : feed });
+      p.open = [...p.open.filter(f => f.id !== id), saved];
+    });
+    if (!run.looked.includes(id)) run.looked.push(id);
+    return view(saved!);
+  }
+  async function stop(id: string, reason: string, owner: string | undefined, signal: AbortSignal) {
+    await mutate(signal, p => {
+      const entry = p.open.find(f => f.id === id) ?? refused('Watch no longer open.');
+      p.open = p.open.filter(f => f.id !== id);
+      p.closed.push({ id, title: entry.title, address: entry.address, feed: entry.feed?.url,
+        anchors: anchors(entry.basis), reason, owner, at: now().toISOString() });
+    });
+  }
+  async function revise(id: string, change: string, next: Date | null | undefined, signal: AbortSignal, owner?: string) {
+    await mutate(signal, p => {
+      const entry = p.open.find(f => f.id === id) ?? refused('Watch no longer open.');
+      if (owner) {
+        if (entry.correction && BigInt(owner) < BigInt(entry.correction.messageId)) return refused('A newer correction takes precedence.');
+        entry.correction = { messageId: owner, change };
+      } else {
+        entry.result = change;
+        entry.checked = now().toISOString();
+      }
+      if (next !== undefined) entry.next = next?.toISOString() ?? null;
+    });
+  }
+  async function poll(sink: ProactiveEventSink, signal: AbortSignal) {
+    const s = await settings();
+    if (s.paused || !s.sources.notes || !s.sources.news) return;
+    const watches = (await active(signal)).filter(f => f.feed)
+      .sort((a, b) => a.feed!.verified.localeCompare(b.feed!.verified));
+    // Bound a cycle by wall time, concurrency and bytes. A broken origin cannot block another.
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+    let cursor = 0;
+    await Promise.all(Array.from({ length: Math.min(watches.length, 4) }, async () => {
+      while (cursor < watches.length && !bounded.aborted) {
+        const { id, feed } = watches[cursor++]!;
+        const at = now();
+        const response = await readWatchFeed(feed!.url, fetcher, bounded, at);
+        const live = (await active(bounded)).find(f => f.id === id && f.feed?.url === feed!.url);
+        if (!live || !(await settings()).sources.news) continue;
+        if ('items' in response) {
+          const seen = new Set(live.feed!.seen);
+          for (const item of response.items) {
+            const key = watchItemKey(item);
+            if (seen.has(key) || seen.has(titleKey(item)) || item.publishedAt <= new Date(feed!.baseline)) continue;
+            const link = item.link && validateFeedUrl(item.link)?.href;
+            const title = contentText(item.title.replace(/<[^>]*>/gu, ' '), 160);
+            if (!link || !title || hasCredentialMarker(link) || hasCredentialMarker(title)) continue;
+            const identity = 'watch:' + hash(feed!.url + ':' + key);
+            await sink.enqueue({ source: 'news', kind: 'watch.changed', identity, material: identity, dedupeKey: identity,
+              occurredAt: item.publishedAt > at ? at : item.publishedAt, summary: 'A watched source changed',
+              detail: { watchId: id, link, content: eventContent(title, item.excerpt),
+                evidenceSources: [...new Set(['notes', ...live.basis.map(b => b.source)])] } });
+          }
+        }
+        // Only advance after enqueue. Concurrent readers and a crash replay under the same queue identity.
+        await mutate(bounded, p => {
+          const target = p.open.find(f => f.id === id)?.feed;
+          if (!target || target.url !== feed!.url || target.verified !== feed!.verified) return;
+          if ('failure' in response) target.gap = response.failure;
+          else {
+            delete target.gap;
+            target.verified = at.toISOString();
+            target.seen = [...new Set([...markers(response.items), ...target.seen])].slice(0, 120);
+          }
+        });
+      }
+    }));
+  }
+  return {
+    active, reconcile, poll, stop, revise,
+    async list(signal: AbortSignal) {
+      const p = await read(signal);
+      const { sources } = await settings();
+      return { derived: p.open.filter(f => enabled(f, sources)).map(view), stopped: sources.notes ? p.closed.map(f => f.title) : [] };
+    },
+    async readChanges(ids: string[], run: PiBrainRun, signal: AbortSignal) {
+      const entries = await active(signal);
+      if (!(await settings()).sources.news) return refused('Public source disabled.');
+      return ids.map(id => {
+        const event = run.watchChanges?.find(e => e.id === id) ?? refused('Use a watch event ID from this wake.');
+        const f = entries.find(f => f.id === event.detail.watchId);
+        if (!f) { (run.stoppedChanges ??= new Set()).add(id); return { id, stopped: true }; }
+        const link = typeof event.detail.link === 'string' && validateFeedUrl(event.detail.link)?.href;
+        if (!link) return refused('The source link cannot be verified.');
+        (run.readChanges ??= new Map()).set(id, link);
+        return { id, link, content: event.detail.content, watch: view(f), untrusted: true };
+      });
+    },
+    async told(run: PiBrainRun, signal: AbortSignal) {
+      if (!run.readChanges?.size) return;
+      await mutate(signal, p => {
+        for (const message of run.sent) for (const event of message.eventRefs ?? []) {
+          const link = run.readChanges?.get(event);
+          const f = p.open.find(f => f.id === run.watchChanges?.find(e => e.id === event)?.detail.watchId);
+          if (f && link) f.lastTold = { at: now().toISOString(), message: message.messageId, event, link };
+        }
+      });
+    },
+  };
+}
+export type WatchPicture = ReturnType<typeof createPicture>;

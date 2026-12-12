@@ -9,9 +9,10 @@ const defaultRules = [
   '4. Things in the past lose priority. An event whose subject has already happened is rarely worth a message.',
   '5. Very little from GitHub matters. Pushes, workflow runs and routine repository activity score low. A failed deployment, or an event that carries a high importance marker, is the exception.',
 ] as const;
-const defaultClosing = 'Everything else scores low unless the track record shows that the owner found similar events useful.';
+const oldClosing = 'Everything else scores low unless the track record shows that the owner found similar events useful.';
 
-/** Owner-editable text that says what matters, plus the numbers the code applies. The owner's priorities live only in this text. */
+const defaultClosing = 'Judge what changes the next move against the current picture. A new concern can matter even without a match. Rank the rest low.';
+/** Owner-editable text that says what matters, plus the numbers the code applies. The screen also supplies the current watch picture. */
 export const DEFAULT_PRIORITY_POLICY_TEXT = [
   ...defaultRules,
   '6. A mail that confirms or changes something dated in the coming days, such as a booking, reservation, appointment, travel, or a payment or cancellation deadline, scores at least 60, also when the sender is automated.',
@@ -22,7 +23,10 @@ export const DEFAULT_PRIORITY_POLICY_TEXT = [
  * Earlier built-in defaults, word for word. A stored policy whose text is still one of them was never edited by the owner, so
  * reading it stores the current default as a new version (#2263); a policy the owner edited is never touched.
  */
-const previousDefaultTexts: readonly string[] = [[...defaultRules, defaultClosing].join('\n')];
+const previousDefaultTexts: readonly string[] = [
+  [...defaultRules, oldClosing].join('\n'), DEFAULT_PRIORITY_POLICY_TEXT.replace(defaultClosing, oldClosing),
+  [...defaultRules, defaultClosing].join('\n'),
+];
 export const isPreviousDefaultPolicyText = (text: string): boolean => previousDefaultTexts.includes(text);
 
 /**

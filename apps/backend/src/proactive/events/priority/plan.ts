@@ -107,7 +107,7 @@ export function closeBlock(
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
 ): CloseBlock | undefined {
-  if (event.priorityProtected === true) return 'protected';
+  if (event.priorityProtected === true || isPromptXWatchEvent(event)) return 'protected';
   if (event.priority?.method !== 'model' || unsaved.has(event.id)) return 'no_model_score';
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
@@ -184,7 +184,7 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   if (allowClose) {
     for (const event of survivors) {
       const group = event.signals?.group;
-      if (!group || effective.get(event.id)! >= policy.burstCeilingScore) continue;
+      if (isPromptXWatchEvent(event) || !group || effective.get(event.id)! >= policy.burstCeilingScore) continue;
       const key = `${signatureOf(event)}\u0000${group}`;
       groups.set(key, [...(groups.get(key) ?? []), event]);
     }

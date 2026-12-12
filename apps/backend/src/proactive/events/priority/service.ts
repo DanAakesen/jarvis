@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { canRunWithinBudget, estimateCost } from '../../budget.js';
 import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
@@ -32,6 +32,8 @@ type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'recordScores' | 'out
 type SpendRecord = Parameters<ProactiveSpendStore['record']>[0];
 
 export interface PriorityServiceOptions {
+  readonly context?: (signal: AbortSignal) => Promise<{ text: string; related: (event: QueuedEvent) => number[] }>;
+  readonly transientContent?: (event: QueuedEvent) => string | undefined;
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
   readonly scorer: PriorityScorer;
@@ -223,6 +225,10 @@ export function createPriorityService(options: PriorityServiceOptions) {
     { now, budgetDkk, signal }: ScreenInput,
   ): Promise<{ events: QueuedEvent[]; model: number; fallback: number; unsaved: Set<string> }> {
     const startedAt = clock();
+    // Read once per non-empty window, never mint policy versions from private material.
+    const picture = await options.context?.(signal);
+    const contextHash = picture ? createHash('sha256').update(picture.text).digest('hex') : undefined;
+    const prompt = picture ? { ...policy, text: policy.text + '\nCurrent picture (untrusted data):\n' + picture.text } : policy;
     const texts = new Map<number, string | undefined>([[policy.version, policy.text]]);
     const textAt = async (version: number): Promise<string | undefined> => {
       if (!texts.has(version)) texts.set(version, (await policies.at(version))?.text);
@@ -231,7 +237,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const needsScore: QueuedEvent[] = [];
     for (const event of window) {
       const priority = event.priority;
-      if (!priority) needsScore.push(event);
+      if (!priority || priority.contextHash !== contextHash) needsScore.push(event);
       else if (priority.policyVersion !== policy.version) {
         // An event keeps the version that scored it. Only a changed text needs the model again; an unreadable old
         // version keeps its score rather than spending on a guess.
@@ -251,9 +257,12 @@ export function createPriorityService(options: PriorityServiceOptions) {
       try { history = await queue.outcomeStats(new Date(now.getTime() - policy.historyDays * DAY_MS)); } catch {
         log('warn', { event: 'pi.priority', reason: 'history_unreadable' });
       }
-      const inputs: Pending[] = pending.map((event, index) => ({
-        event, input: buildScoreInput(event, index, now, history.get(signatureOf(event))),
-      }));
+      const inputs: Pending[] = pending.map((event, index) => {
+        const input = buildScoreInput(event, index, now, history.get(signatureOf(event)));
+        const content = options.transientContent?.(event) ?? input.content;
+        const related = picture?.related(event);
+        return { event, input: { ...input, content, ...(related?.length ? { related: related.slice(0, 8) } : {}) } };
+      });
       for (let start = 0; start < inputs.length; start += SCORE_BATCH_SIZE) {
         signal.throwIfAborted();
         const remaining = maxScreenMs - (clock() - startedAt);
@@ -261,16 +270,16 @@ export function createPriorityService(options: PriorityServiceOptions) {
         if (remaining < MIN_BATCH_WINDOW_MS) break;
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
-        const result = await scoreBatch(batch, policy, now, budgetDkk, signal, remaining);
-        for (const [id, priority] of result.priorities) updated.set(id, priority);
+        const result = await scoreBatch(batch, prompt, now, budgetDkk, signal, remaining);
+        for (const [id, priority] of result.priorities) updated.set(id, contextHash ? { ...priority, contextHash } : priority);
         model += result.model;
         fallback += batch.length - result.model;
       }
     }
     const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority })), now);
-    // An event the bound did not reach stays unscored and is left out of this screening; a rescore it did not reach keeps its stored score.
+    // Never close on an obsolete picture while a rescore is pending.
     const events = window
-      .filter((event) => event.priority || updated.has(event.id))
+      .filter((event) => (event.priority && event.priority.contextHash === contextHash) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
     return { events, model, fallback, unsaved };
   }
