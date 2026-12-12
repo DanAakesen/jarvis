@@ -1,59 +1,59 @@
-name: iOS crash logs
+# Fetches TestFlight screenshot and crash feedback from the App Store Connect API.
+# Owner accepted on 12 December 2026 that screenshots are fetched this way although
+# the repository is public. Artifacts live one day (retention-days: 1) and must never
+# be committed or attached to issues or PRs. Revisit before banking screens exist.
+#
+# Run:      gh workflow run ios-crash-logs.yml --ref main [-f limit=20] [-f since=YYYY-MM-DD]
+# Download: gh run download <run-id> -n testflight-feedback -D <dir>
+name: iOS TestFlight feedback
 
 on:
   workflow_dispatch:
+    inputs:
+      limit:
+        description: Maximum submissions to fetch per category (1-200)
+        required: false
+        default: '20'
+        type: string
+      since:
+        description: Optional ISO date or timestamp (UTC if no offset); fetch only newer submissions
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   crash-logs:
+    name: Fetch TestFlight feedback
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ios-testflight
     steps:
-      - name: Print TestFlight crash feedback
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Fetch TestFlight screenshot and crash feedback
+        id: fetch
         env:
           APP_STORE_CONNECT_KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
           APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_SINCE: ${{ inputs.since }}
+          SCREENSHOTS_DIR: ${{ runner.temp }}/testflight-feedback
         run: |
-          pip install --quiet pyjwt cryptography
-          python - <<'PY'
-          import json, os, re, time, urllib.request
-          import jwt
-
-          token = jwt.encode(
-              {"iss": os.environ["APP_STORE_CONNECT_ISSUER_ID"], "iat": int(time.time()),
-               "exp": int(time.time()) + 600, "aud": "appstoreconnect-v1"},
-              os.environ["APP_STORE_CONNECT_KEY_P8"], algorithm="ES256",
-              headers={"kid": os.environ["APP_STORE_CONNECT_KEY_ID"]})
-
-          def get(path):
-              req = urllib.request.Request("https://api.appstoreconnect.apple.com" + path,
-                                           headers={"Authorization": "Bearer " + token})
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  return json.load(r)
-
-          app = "6828835965"
-          subs = get(f"/v1/apps/{app}/betaFeedbackCrashSubmissions?limit=20&sort=-createdDate")
-          for s in subs.get("data", []):
-              a = s["attributes"]
-              print("=" * 70)
-              print(a.get("createdDate"), "| comment:", a.get("comment"), "| device:", a.get("deviceModel"), a.get("osVersion"))
-              try:
-                  log = get(f"/v1/betaFeedbackCrashSubmissions/{s['id']}/crashLog")["data"]["attributes"].get("logText", "")
-              except Exception as e:
-                  print("no crash log:", e)
-                  continue
-              lines = log.splitlines()
-              keep = re.compile(r"^(Exception Type|Exception Codes|Termination|Triggered by Thread|Crashed Thread|Version|Last Exception|Application Specific)")
-              for l in lines[:60]:
-                  if keep.match(l):
-                      print(l)
-              m = re.search(r"Thread (\d+) Crashed", log)
-              if m:
-                  block = re.search(rf"(Thread {m.group(1)} Crashed.*?)\n\n", log, re.S)
-                  if block:
-                      print("\n".join(block.group(1).splitlines()[:30]))
-          PY
+          python -m pip install --quiet --disable-pip-version-check pyjwt cryptography
+          python .github/scripts/testflight_feedback.py \
+            --screenshots-dir "$SCREENSHOTS_DIR" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload TestFlight feedback screenshots
+        if: steps.fetch.outputs.screenshot_count != '0' && steps.fetch.outputs.screenshot_count != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: testflight-feedback
+          path: ${{ runner.temp }}/testflight-feedback
+          retention-days: 1
+          if-no-files-found: ignore

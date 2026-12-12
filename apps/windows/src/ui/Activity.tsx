@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, Bell, Check, X } from "@phosphor-icons/react";
-import { Button, IconButton } from "./Controls";
+import { Button, IconButton } from "../design/Buttons";
+// The bell and the widget's line stand in the shell, which draws its own controls.
+import { Button as ShellButton, IconButton as ShellIconButton } from "../design/Buttons";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import { Jobs, Reminder, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
 import {type FactoryLocation} from "../chat/factory-navigation";
@@ -146,9 +148,9 @@ export function Activity({feed,widget=false,library,openTask:inspectVaultTask}:{
     : !feed.pending.some(c=>c.id===feed.target));
   if(widget&&!feed.pending.length&&!open&&!feed.target)return null;
   return <>
-    {widget?<Button variant="quiet" className="widget-attention" onClick={show}><Bell size={15}/>Review request</Button>
-      :<IconButton label="Activity" aria-haspopup="dialog" className="activity-trigger" data-attention={feed.pending.length>0} onClick={show}><Bell size={19}/></IconButton>}
-    <dialog className="attention-sheet" ref={dialog} aria-label="Activity" onClose={()=>{intent.current++;setOpen(false);feed.setTarget(null);}}
+    {widget?<ShellButton variant="quiet" className="widget-attention" onClick={show}><Bell size={15}/>Review request</ShellButton>
+      :<ShellIconButton label="Activity" aria-haspopup="dialog" className="activity-trigger" data-attention={feed.pending.length>0} onClick={show}><Bell size={19}/></ShellIconButton>}
+    <dialog className="attention-sheet jv" ref={dialog} aria-label="Activity" onClose={()=>{intent.current++;setOpen(false);feed.setTarget(null);}}
       onKeyDown={e=>{if(e.key==="Escape")e.stopPropagation();}}
       onClick={e=>{if(e.target===dialog.current)dialog.current?.close();}}>
       {open&&<div>
@@ -163,8 +165,8 @@ export function Activity({feed,widget=false,library,openTask:inspectVaultTask}:{
             <Button disabled={busy||feed.loading} onClick={()=>void act(c.id,"reject")}>Decline</Button>
             <Button variant="primary" disabled={busy||feed.loading} onClick={()=>void act(c.id,"approve")}><Check size={15}/>Approve</Button>
           </footer></article>)}
-        {!widget&&<nav className="attention-tabs" aria-label="Activity sections">
-          {["Recent","Jobs","Suggestions"].map(name=><Button key={name} aria-pressed={tab===name} variant="quiet" onClick={()=>{setTab(name);setError("");}}>{name}</Button>)}
+        {!widget&&<nav className="attention-tabs jv-seg" aria-label="Activity sections">
+          {["Recent","Jobs","Suggestions"].map(name=><button type="button" key={name} aria-pressed={tab===name} onClick={()=>{setTab(name);setError("");}}>{name}</button>)}
         </nav>}
         {tab==="Jobs"&&<Jobs key={version} account={feed.account} open={id=>{if(!feed.focus(id))return false;dialog.current?.close();return true;}}/>}
         {tab==="Suggestions"&&<Suggestions discuss={discuss} key={version} account={feed.account} create={item=>{

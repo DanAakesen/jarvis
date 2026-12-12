@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { BackgroundJob } from "@jarvis/contracts";
 import { Clock, Plus, ThumbsDown, ThumbsUp, X } from "@phosphor-icons/react";
-import { Button, IconButton } from "./Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 
 import {reminder} from "../../shared/reminders.mjs";

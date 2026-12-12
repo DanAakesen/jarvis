@@ -70,9 +70,15 @@ export function workspaceRequest(operation, input={}) {
     }
     case "factoryControl": {
       const {id,action,message,confirm}=input;
-      if(!["steer","pause","resume","cancel","recover"].includes(action))throw new Error("Unknown Factory action.");
+      if(!["steer","pause","resume","cancel","recover","start_again"].includes(action))throw new Error("Unknown Factory action.");
       if(action==="steer"&&(typeof message!=="string"||!message.trim()||message.length>65536))throw new Error("Enter a steering message.");
       return {method:"POST",path:"/factory/tasks/"+factoryId(id)+"/controls",body:{action,...(action==="steer"?{message}:{}),...(confirm===true?{confirm:true}:{})}};
+    }
+    case "factoryCleanup": return {method:"GET",path:query("/factory/cleanup",{project:input.project==null?undefined:factoryId(input.project)},["project"])};
+    case "factoryGithubAction": {
+      // The server finds the issue, pull request and branch from the task itself; the page only names the action the owner confirmed.
+      if(!["close_issue_done","close_issue_not_planned","reopen_issue","close_pull_request","reopen_pull_request","delete_branch"].includes(input.kind)||input.confirmed!==true)throw new Error("Confirm the GitHub action first.");
+      return {method:"POST",path:"/factory/tasks/"+factoryId(input.id)+"/github-actions",body:{kind:input.kind,confirmed:true}};
     }
     case "factoryRetry": return {method:"POST",path:"/factory/tasks/"+factoryId(input.id)+"/retry"};
     case "healthCapabilities": return {method:"GET",path:"/health/capabilities",headers:{Accept:"application/json;version=6"}};
@@ -81,7 +87,8 @@ export function workspaceRequest(operation, input={}) {
       if (!["training","steps","sleep","nutrition","body"].includes(input.metric)) throw new Error("Unknown health history.");
       return {method:"GET",path:"/health/dashboard-history/"+input.metric};
     }
-    case "workoutLog": return {method:"GET",path:query("/health/workouts",input,["days","limit"])};
+    case "workoutLog": return {method:"GET",path:query("/health/workouts",input,["days","limit","muscleGroup"])};
+    case "exercises": return {method:"GET",path:query("/health/exercises",input,["limit"])};
     case "mealLog": return {method:"GET",path:query("/health/meals",input,["startDate","endDate","beforeAt","beforeId"])};
     case "healthQuery": {
       const sources=["daily.health.metrics","daily.health.sleep","daily.health.workouts","daily.health.workout","daily.health.heart-rate","daily.health.metric-catalog","daily.nutrition.days","daily.nutrition.meals","daily.sync","daily.health.lifts"];
@@ -92,7 +99,7 @@ export function workspaceRequest(operation, input={}) {
     case "logWorkout":
     case "logLift": {
       if (!uuid.test(input.idempotencyKey)||JSON.stringify(input).length>2048) throw new Error("Invalid health entry.");
-      const resource={logMeal:"meals",logWorkout:"workouts",logLift:"lifts"}[operation];
+      const resource={logMeal:"meals",logWorkout:"workouts",logLift:"max-lifts"}[operation];
       return {method:"POST",path:"/health/"+resource,body:input};
     }
     case "editLift":
@@ -102,9 +109,9 @@ export function workspaceRequest(operation, input={}) {
       const {id,...body}=input;
       if (!uuid.test(id)) throw new Error("Invalid training entry.");
       const lift=operation.endsWith("Lift");
-      const path="/health/"+(lift?"lifts/":"workouts/")+id;
+      const path="/health/"+(lift?"max-lifts/":"workouts/")+id;
       if(operation.startsWith("remove"))return {method:"DELETE",path};
-      const keys=lift?["exerciseName","weightKg","sets","reps"]:["sessionType","title","durationMinutes","note"];
+      const keys=lift?["exerciseName","weightKg","sets","reps"]:["muscleGroups","sessionType","title","durationMinutes","note"];
       if(!Object.keys(body).length||Object.keys(body).some(k=>!keys.includes(k)))throw new Error("Invalid training update.");
       return {method:"PATCH",path,body};
     }
@@ -175,6 +182,8 @@ export function workspaceRequest(operation, input={}) {
     case "calendar": return {method:"GET",path:query("/calendar/events",input,["from","to"])};
     case "usage": return {method:"GET",path:query("/usage",input,["period"])};
     case "createFolder":return {method:"POST",path:"/notes/folders",body:{path:input.path}};
+    case "renameFolder":return {method:"PATCH",path:"/notes/folders",body:{path:input.path,destination:input.destination,noteCount:input.noteCount}};
+    case "deleteFolder":return {method:"DELETE",path:"/notes/folders",body:{path:input.path,noteCount:input.noteCount,fileCount:input.fileCount}};
     case "orderFolders":return {method:"PUT",path:"/notes/folder-order",body:{parent:input.parent,folders:input.folders}};
     case "deleteNote":return {method:"DELETE",path:"/notes/note",body:{path:input.path,sha:input.sha}};
     case "deleteTask":return {method:"DELETE",path:"/vault/tasks",body:{path:input.path,line:input.line,text:input.text,version:input.version}};

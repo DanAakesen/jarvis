@@ -1,8 +1,11 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ArrowClockwise, ArrowSquareOut, Check, GitMerge, Warning } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
 import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
+import { Loading } from "../design/Loading";
+import { GitHubActions } from "../factory/GitHubActions";
+import { knownActions } from "../factory/github-actions.mjs";
 
 const validDetail = (v: unknown) => v !== null && typeof v === "object";
 const safePullUrl = (url: string | undefined, number: number) => typeof url === "string" && new RegExp(`^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/${number}$`).test(url) ? url : undefined;
@@ -13,12 +16,14 @@ const clock = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hou
 export const tone = (state: string | null | undefined) => /^(pass|succe|complete|released|verified|merged)/.test(state ?? "") ? "positive" : /^(fail|blocked|cancel|timed|startup|closed)/.test(state ?? "") ? "critical" : "idle";
 
 /** The delivery rail of one task: its stages from queued to merged, what the selected stage says, and the pull request actions. */
-export function FactoryDelivery({ account, id }: { account: string | null; id: string }) {
+/** onStatus hears the report once it is read, or null when it could not be read. */
+export function FactoryDelivery({ account, id, onStatus }: { account: string | null; id: string; onStatus?: (status: Delivery | null) => void }) {
   const [selected, setSelected] = useState(""), [evidence, setEvidence] = useState<"diff" | "reviews" | "log" | null>(null), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<{ kind: "merge" | "rerun"; headSha: string; runId?: number } | null>(null);
   const preview = useCallback(() => previewDelivery(id), [id]);
   const read = useWorkspaceRead<Delivery>(account, "factoryTaskStatus", { id }, preview, validStatus);
   useFactoryRefresh(read.refresh);
+  useEffect(() => { if (read.data || read.error) onStatus?.(read.data ?? null); }, [read.data, read.error]);
   const status = read.data, stages = status?.flowStages?.length ? status.flowStages : fallbackStages(status?.flowStep ?? "queued");
   const current = stages.find(s => s.id === status?.flowStep) ?? stages.find(s => s.state === "current") ?? stages[0];
   const active = stages.find(s => s.id === selected) ?? current;
@@ -70,6 +75,14 @@ export function FactoryDelivery({ account, id }: { account: string | null; id: s
         {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
         {pull && inspect && evidence && <FactoryEvidence key={`${id}-${pull.number}-${evidence}-${failedRun ?? ""}`} account={account} id={id} view={evidence} runId={evidence === "log" ? failedRun ?? undefined : undefined} />}
       </div>
+      {(status.issue || status.branch) && <div className="jv-fac-stage" role="group" aria-label="On GitHub">
+        <div className="jv-row jv-wrap"><strong>On GitHub</strong>
+          {status.issue && <span className="jv-sub">Issue #{status.issue.number} {status.issue.state === "closed" ? (status.issue.stateReason === "not_planned" ? "closed as not planned" : "closed") : status.issue.state ?? "state unknown"}</span>}
+          {pull && <span className="jv-sub">Pull request #{pull.number} {pull.state ?? "state unknown"}</span>}
+          {status.branch && <span className="jv-sub">Branch <code className="jv-mono">{status.branch.name}</code> {status.branch.exists === null ? "state unknown" : status.branch.exists ? "exists" : "deleted"}</span>}</div>
+        <GitHubActions taskId={id} actions={knownActions(status.githubActions)} target={{ issue: status.issue?.number ?? null, pull: pull?.number ?? null, branch: status.branch?.name ?? null }}
+          onDone={() => { read.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed")); }} />
+      </div>}
     </>}
   </section>;
 }
@@ -85,8 +98,8 @@ function FactoryEvidence({ account, id, view, runId }: { account: string | null;
   }, [view, runId, number]);
   const read = useWorkspaceRead(account, "factoryPullRequest", { id, view, ...(view === "log" && runId ? { runId } : {}) }, preview, validDetail);
   const data = read.data as Record<string, unknown> | undefined;
-  if (read.loading && !data) return <p className="jv-fac-note" role="status"><span className="jv-wait">Loading pull request {view}…</span></p>;
-  if (read.error) return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Try again</button></p>;
+  if (read.loading && !data) return <div className="jv-fac-note"><Loading shape="text" rows={4} bare /></div>;
+  if (read.error) return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Retry</button></p>;
   if (!data) return null;
   if (view === "diff") {
     const files = Array.isArray(data.files) ? data.files as { path: string; status: string; additions: number | null; deletions: number | null; patch: string; patchUnavailable: boolean; patchTruncated: boolean }[] : [];

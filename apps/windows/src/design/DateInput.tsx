@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type InputHTMLAttributes } from "react";
-import { CalendarBlank, CaretLeft, CaretRight } from "@phosphor-icons/react";
+import { CalendarBlank, CaretLeft, CaretRight, Clock } from "@phosphor-icons/react";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const key = (date: Date) => date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate());
@@ -41,5 +41,41 @@ export function DateInput({ value, onChange, min, required, ...rest }: { value: 
         <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" disabled={!!min && today < min} onClick={() => pick(today)}>Today</button>
       </footer>
     </div>
+  </>;
+}
+
+const hours = Array.from({ length: 24 }, (_, i) => pad(i)), minutes = Array.from({ length: 12 }, (_, i) => pad(i * 5));
+/** A time field whose picker is drawn by the app, like the date's: the time can still be typed, and the button opens the
+ * hours and the minutes to pick from. Picking a minute closes it, so a time is two presses. It renders the button, the
+ * input and the picker side by side, so it goes inside a `.jv-field` or stands on its own. */
+export function TimeInput({ value, onChange, required, ...rest }: { value: string; onChange: (time: string) => void; required?: boolean }
+  & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "type">) {
+  const id = useId(), pop = useRef<HTMLDivElement>(null);
+  const hour = value.slice(0, 2), minute = value.slice(3, 5);
+  const now = () => { const d = new Date(); return pad(d.getHours()) + ":" + pad(d.getMinutes()); };
+  return <>
+    <button type="button" className="jv-datebtn" aria-label={(rest["aria-label"] ?? "Time") + ": open the hours and minutes"} popoverTarget={id} disabled={rest.disabled}><Clock size={14} aria-hidden="true" /></button>
+    <input {...rest} type="time" value={value} required={required} onChange={event => onChange(event.target.value)} />
+    <div id={id} ref={pop} popover="auto" className="jv-float jv-datepop jv-timepop" role="dialog" aria-label="Choose a time">
+      <header><b>{value || "No time"}</b></header>
+      <div className="jv-timepop__grid" role="group" aria-label="Hour"><b>Hour</b>
+        {hours.map(h => <button type="button" key={h} aria-pressed={h === hour} aria-label={h + " hours"} onClick={() => onChange(h + ":" + (minute || "00"))}>{h}</button>)}</div>
+      <div className="jv-timepop__grid" role="group" aria-label="Minute"><b>Minute</b>
+        {minutes.map(m => <button type="button" key={m} aria-pressed={m === minute} aria-label={m + " minutes"} onClick={() => { onChange((hour || now().slice(0, 2)) + ":" + m); pop.current?.hidePopover(); }}>{m}</button>)}</div>
+      <footer>
+        {!required && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" disabled={!value} onClick={() => { onChange(""); pop.current?.hidePopover(); }}>Clear</button>}
+        <span className="jv-grow" />
+        <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => { onChange(now()); pop.current?.hidePopover(); }}>Now</button>
+      </footer>
+    </div>
+  </>;
+}
+
+/** A day and a time of day as one value ("YYYY-MM-DDTHH:MM"), in one field: the date with its calendar, then the time with its picker. */
+export function DateTimeInput({ value, onChange, label, disabled }: { value: string; onChange: (value: string) => void; label: string; disabled?: boolean }) {
+  const day = value.slice(0, 10), time = value.slice(11, 16);
+  return <>
+    <DateInput required disabled={disabled} aria-label={label + ", date"} value={day} onChange={next => { if (next) onChange(next + "T" + (time || "00:00")); }} />
+    <TimeInput required disabled={disabled} aria-label={label + ", time"} value={time} onChange={next => { if (next) onChange(day + "T" + next); }} />
   </>;
 }

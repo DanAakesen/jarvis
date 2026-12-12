@@ -64,6 +64,8 @@
 .desktop-columns>.chat-side-panel.search-panel,
 .search-panel .inline-record {background:none;border:0;box-shadow:none;}
 .search-panel .inline-record {padding:0;}
+/* A record opened from Home, Calendar or Health lies over the page, so the page keeps its layout. */
+.desktop-columns>.chat-side-panel.search-panel[data-origin] {position:absolute;inset:0 0 0 auto;z-index:3;background:var(--window-backdrop);box-shadow:-10px 0 28px #0002;}
 .search-detail {container-type:inline-size;}
 @container(max-width:340px) {
   .search-detail .editor-pair {grid-template-columns:minmax(0,1fr);}

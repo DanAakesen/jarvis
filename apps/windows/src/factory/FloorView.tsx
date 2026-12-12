@@ -1,11 +1,15 @@
+import { Roll } from "../design/Roll";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitMerge, Robot, Stack, Timer, Wallet, Warning } from "@phosphor-icons/react";
-import { FactoryDetail, stateName } from "../chat/FactoryTask";
+import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryTask";
+import { Menu, MenuRow } from "../design/Menu";
+import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
+import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
-import { fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
+import { advice, fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
 
 // Every state a task on the line can be in. A finished worker stays on the line until its pull request is merged or closed.
 const lineStates = ["Running", "NeedsAttention", "Paused", "PauseRequested", "Ready", "Done"];
@@ -87,6 +91,11 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   const search = query.trim().toLowerCase();
   const shown = rows.filter(({ task }) => !search || task.title.toLowerCase().includes(search) || String(task.issueNumber ?? "") === search.replace(/^#/, ""));
   const [chosen, setChosen] = useState("");
+  // The menu of a row (right click, the context-menu key or Shift+F10). An action selects the task and is carried out by its panel below, which shows the result.
+  const [menu, setMenu] = useState<{ row: FloorRow; anchor: HTMLElement; point: { x: number; y: number } } | null>(null);
+  const [ask, setAsk] = useState<{ id: string; action: string; n: number } | null>(null), [linkError, setLinkError] = useState("");
+  const github = (path: string) => { setLinkError(""); void window.jarvisWindow?.openWebLink("https://github.com/" + project.repo + "/" + path).catch(() => setLinkError("Could not open GitHub.")); };
+  const canLink = !!window.jarvisWindow && /^[-\w.]+\/[-\w.]+$/.test(project.repo);
   const selected = shown.find(row => row.task.id === chosen) ?? shown.find(row => row.ball !== "wait" && row.ball !== "ok") ?? shown[0];
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [selected?.task.id]);
 
@@ -101,16 +110,16 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   return <div className="jv-floorview">
     <section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
       <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{window.jarvisWindow ? "GitHub " + clock(floor.at) : "Sample data"}</span>}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? rows.length + more : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{rows.length + more}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>{count(row => row.step === "working")} coding · {count(row => row.step === "queued")} queued</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Robot aria-hidden="true" />Agents working</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? working.length : "–"}</span><span className="jv-unit">running</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{working.length}</Roll> : "–"}</span><span className="jv-unit">running</span></div>
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? you + blocked : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{you + blocked}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>{you} to merge or resume · {blocked} blocked</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? count(row => row.ball === "wait" && row.step !== "queued") : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{count(row => row.ball === "wait" && row.step !== "queued")}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>
       {costs.length > 0 && <div className="jv-kpi"><div className="jv-kpi__label"><Wallet aria-hidden="true" />Cost on the line</div>
         <div className="jv-kpi__value"><span className="num-lg">{costs.reduce((sum, cost) => sum + cost, 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span><span className="jv-unit">kr</span></div>
@@ -118,7 +127,7 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
     </div></section>
 
     <section className="jv-panel jv-floorpanel" aria-label="Active tasks">
-      <header className="jv-panel__head"><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
+      <header className={"jv-panel__head" + (floor.loading && floor.tasks ? refreshLine : "")}><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
         <span className="jv-legend">{(["run", "wait", "you", "bad"] as const).map(ball => <span key={ball}><i className={"jv-key is-" + ball} />{ball === "wait" ? "Waiting on GitHub" : ballNames[ball]}</span>)}</span></header>
       {!floor.tasks ? <FactoryState read={floor} what="the tasks on the line" /> : <div className="jv-floor">
         {floor.error && <FactoryState read={floor} what="the tasks on the line" />}
@@ -128,9 +137,12 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
         <div className="jv-floor__rows jv-scroll">
           {shown.map((row, index) => {
             const { task, status } = row;
-            const headline = status?.headline ?? stateName(task.state), detail = status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable";
+            const stuck = advice(task, status);
+            const headline = stuck?.headline ?? status?.headline ?? stateName(task.state), detail = stuck?.text ?? (status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable");
             return <button type="button" key={task.id} className={"jv-floor__row is-" + row.ball + (selected?.task.id === task.id ? " is-selected" : "")} aria-pressed={selected?.task.id === task.id}
-              aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}>
+              aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}
+              onContextMenu={event => { event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint(event.nativeEvent, event.currentTarget.getBoundingClientRect()) }); }}
+              onKeyDown={event => { if (!isMenuKey(event.nativeEvent)) return; event.preventDefault(); setChosen(task.id); setMenu({ row, anchor: event.currentTarget, point: menuPoint({ button: 0 }, event.currentTarget.getBoundingClientRect()) }); }}>
               <span className="jv-floor__t"><b>{task.issueNumber ? <em>#{task.issueNumber} </em> : null}{task.title}</b><small>{titleCase(task.agent)} · {task.attemptCount ? "attempt " + task.attemptCount : "not started"}</small></span>
               <Track row={row} index={index} />
               <span className="jv-floor__s"><b title={headline}>{headline}</b><small title={detail ?? undefined}>{row.ball === "run" && detail ? <span className="jv-wait">{detail}</span> : detail}</small></span>
@@ -142,12 +154,23 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
       </div>}
     </section>
 
+    {linkError && <p className="jv-fac-note is-bad" role="alert">{linkError}</p>}
+    {menu && (() => {
+      const { task, status } = menu.row, pull = status?.pullRequest ?? task.pullRequest, close = () => setMenu(null);
+      const actions = controls(task, status).filter(action => action !== "steer");
+      return <Menu anchor={menu.anchor} point={menu.point} width={232} label={"Actions for " + task.title} onClose={close}>
+        <MenuRow onSelect={() => { close(); onOpen(task.id); }}>Open task</MenuRow>
+        {actions.map(action => <MenuRow key={action} onSelect={() => { close(); setChosen(task.id); setAsk({ id: task.id, action, n: Date.now() }); }}>{actionName(action)}</MenuRow>)}
+        {canLink && task.issueNumber ? <MenuRow onSelect={() => { close(); github("issues/" + task.issueNumber); }}>Open issue #{task.issueNumber} on GitHub</MenuRow> : null}
+        {canLink && pull ? <MenuRow onSelect={() => { close(); github("pull/" + pull.number); }}>Open pull request #{pull.number} on GitHub</MenuRow> : null}
+      </Menu>;
+    })()}
     <div className="jv-floor__lower">
-      {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} />
+      {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} ask={ask?.id === selected.task.id ? ask : undefined} />
         : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}
       <section className="jv-panel jv-shipped" aria-label="Shipped">
-        <header className="jv-panel__head"><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
-        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className="jv-scroll">
+        <header className={"jv-panel__head" + (shipped.loading && shipped.data ? refreshLine : "")}><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
+        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className={"jv-scroll" + (shipped.loading ? refreshDim : "")}>
           {merged.map(pull => {
             const release = shipped.data!.releases.find(item => item.sha === pull.headSha);
             const line = <><span className="jv-sub jv-num">#{pull.number}</span><span className="jv-mono jv-trunc jv-grow">{pull.branch}</span>

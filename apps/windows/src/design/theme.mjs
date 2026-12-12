@@ -1,5 +1,5 @@
-// The design system ships four accent themes. The app lets the user pick any accent colour,
-// so a design-system page takes the theme whose hue is nearest to that colour.
+// The design system ships four accent themes. The app lets the owner pick any accent colour, so the page takes the
+// theme whose hue is nearest to that colour for everything the accent does not decide (own-theme.mjs does the rest).
 const hues = { red: 5, orange: 33, teal: 172, blue: 216 };
 
 /** Hue of a #rgb or #rrggbb colour in degrees; null for greys and anything else.
@@ -21,4 +21,9 @@ export function nearestTheme(colour) {
   if (hue === null) return "orange";
   const distance = (/** @type {number} */ to) => Math.min(Math.abs(hue - to), 360 - Math.abs(hue - to));
   return /** @type {"orange"|"red"|"teal"|"blue"} */ (Object.entries(hues).sort((a, b) => distance(a[1]) - distance(b[1]))[0][0]);
+}
+
+/** Whether two colours are the same hex value, whatever their capitals. */
+export function sameColour(a, b) {
+  return typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
 }

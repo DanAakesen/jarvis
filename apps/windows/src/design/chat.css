@@ -85,3 +85,20 @@ html[data-motion=reduced] .jv-caret, html[data-motion=reduced] .jv-tools .is-run
 @media (prefers-reduced-motion: reduce) { .jv-caret, .jv-tools .is-running svg:last-child { animation: none; } }
 .jv-msgmeta > .jv-btn:first-child { margin-left: calc(var(--space-2) * -1); }
 .jv-chat .jarvis-markdown, .jv-chat .jarvis-markdown p { font-weight: 400; }
+/* An empty conversation in the full window: a greeting, the composer resting in the middle of the page, and a few ways to start.
+   The composer is anchored to the slot between them, and glides down to its place when the first message is sent. */
+.jv-hello { gap: var(--space-2); padding-bottom: 6vh; }
+.jv-chat .jv-hello h2 { font-size: 30px; line-height: 38px; letter-spacing: -.02em; background: linear-gradient(90deg, var(--ink) 30%, color-mix(in oklab, var(--accent) 75%, var(--ink))); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.jv-hello > span { font-size: 14px; line-height: 20px; }
+.jv-hello__slot { anchor-name: --jv-chat-slot; flex: none; width: min(600px, 100%); height: var(--jv-dock-h, 56px); margin: var(--space-5) 0 var(--space-4); }
+.jv-hello__starts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-2); width: min(720px, 100%); }
+.jv-hello__start { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--jv-r-card); background: linear-gradient(180deg, var(--jv-sheen), transparent 96px), var(--surface); box-shadow: var(--jv-depth-1); text-align: left; transition: transform var(--jv-base) var(--jv-ease), border-color var(--jv-base), box-shadow var(--jv-base) var(--jv-ease); animation: jv-enter var(--jv-slow) var(--jv-ease) backwards; animation-delay: calc(sibling-index() * 50ms * var(--jv-motion)); }
+.jv-hello__start:hover { transform: translateY(-2px); border-color: var(--jv-edge); box-shadow: var(--jv-depth-2); }
+.jv-hello__start svg { width: 18px; height: 18px; margin-bottom: 4px; color: var(--accent-ink); } .jv-hello__start b { font-size: 13px; line-height: 18px; font-weight: 600; color: var(--ink); } .jv-hello__start span { font-size: 12px; line-height: 17px; color: var(--ink-muted); }
+@supports (anchor-scope: --a) {
+  .jv-chat:not(.jv-chat--widget) > .jv-dock { transition: bottom var(--jv-slow) var(--jv-ease); }
+  .jv-chat:not(.jv-chat--widget):has(.jv-hello__slot) > .jv-dock { bottom: anchor(--jv-chat-slot bottom, 16px); }
+}
+@container (max-width: 640px) { .jv-hello__starts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+html[data-motion=reduced] .jv-hello__start, html[data-motion=reduced] .jv-chat > .jv-dock { animation: none; transition: none; } html[data-motion=reduced] .jv-hello__start:hover { transform: none; }
+@media (prefers-reduced-motion: reduce) { .jv-hello__start, .jv-chat > .jv-dock { animation: none; transition: none; } }

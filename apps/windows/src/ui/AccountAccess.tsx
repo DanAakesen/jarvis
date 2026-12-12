@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { JarvisLogo } from "./JarvisLogo";
 import { ArrowUpRight } from "@phosphor-icons/react";
-import { Button } from "./Controls";
+import { Button } from "../design/Buttons";
 import type { AppearanceController } from "./useAppearance";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import { Row, Section } from "../settings/parts";

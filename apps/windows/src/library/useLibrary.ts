@@ -3,6 +3,7 @@ import { readLifts, gymSession, liftError } from "./gym-note";
 import { useEffect, useRef, useState } from "react";
 
 import { collectNotes } from "./useNoteSearch";
+import { movedPath } from "./note-menu.mjs";
 import { openMarkdown, editedMarkdown, createNotePath } from "../../shared/vault-note.mjs";
 
 export type Note = {
@@ -397,13 +398,66 @@ export function useLibrary(account: string | null) {
     if(api){const receipt=await api.workspace<{parent:string;folders:string[]}>("orderFolders",{parent,folders});if(receipt.parent!==parent||JSON.stringify(receipt.folders)!==JSON.stringify(folders))throw Error("The folder order could not be verified.");}
     if(run===generation.current)setOrders(prev=>({...prev,[parent]:folders}));
   }
+  /** Renames a folder (with a destination) or deletes it, with everything below it. The vault counts the folder again and refuses when the page showed other counts; a refusal comes back with the vault's own reason. */
+  async function changeFolder(path:string,destination:string|null,noteCount:number,fileCount:number):Promise<{ok:true}|{ok:false;message:string}>{
+    const inside=(value:string)=>value===path||value.startsWith(path+"/");
+    if([...localNotes.edits.values()].some(edit=>inside(edit.draft.folder)||!!edit.anchor&&inside(edit.anchor.folder)))
+      return {ok:false,message:"Save or discard the unsaved changes in this folder first."};
+    const run=generation.current;
+    try{
+      if(api){
+        const result=await api.workspace<{path?:string;commit?:string;refused?:{status:number;message:string}}>(destination?"renameFolder":"deleteFolder",
+          destination?{path,destination,noteCount}:{path,noteCount,fileCount});
+        if(result.refused){
+          if(result.refused.status===404||result.refused.status===409)refresh();
+          return {ok:false,message:result.refused.message||"The vault refused the change (HTTP "+result.refused.status+")."};
+        }
+        if(result.path!==(destination??path)||!result.commit)throw Error("The folder change could not be verified. Refresh before retrying.");
+      }
+    }catch(e){return {ok:false,message:e instanceof Error?e.message:"The folder could not be changed."};}
+    if(run!==generation.current)return {ok:false,message:"The signed-in account changed."};
+    const next=(value:string)=>destination===null?value:movedPath(value,path,destination);
+    const open=localNotes.selected();
+    if(open&&inside(open.split("/").slice(0,-1).join("/")))localNotes.close();
+    setNoteHistory(history=>history.filter(entry=>!entry.draft||!inside(entry.draft.folder)));
+    setConflict(null);
+    setDirectories(old=>destination===null?old.filter(d=>!inside(d)):old.map(next));
+    localNotes.setItems(rows=>destination===null?rows.filter(n=>!inside(n.folder)):rows.map(n=>inside(n.folder)?{...n,id:next(n.id),folder:next(n.folder)}:n));
+    setBranches(old=>new Set([...old].filter(b=>destination!==null||!inside(b)).map(next)));
+    if(inside(folder))setFolder(destination===null?path.split("/").slice(0,-1).join("/"):next(folder));
+    refresh();
+    return {ok:true};
+  }
+  /** Drops a deleted note from every list, the open view, a pending open and the history of back steps. */
+  function forgetNote(id:string){
+    localNotes.edits.delete(id);localNotes.setItems(rows=>rows.filter(n=>n.id!==id));
+    if(localNotes.selected()===id)localNotes.close();
+    if(requestedNote.current===id){++opening.current;requestedNote.current=null;}
+    setConflict(c=>c?.id===id?null:c);
+    setNoteHistory(history=>history.filter(entry=>entry.draft?.id!==id));
+    if(!api)localTasks.setItems(rows=>rows.filter(t=>t.noteId!==id));
+  }
+  /** Deletes any note of the list, not only the open one. The current version is read first, so the delete names the note the owner confirmed. */
+  async function deleteNote(id:string){
+    let done=false;
+    await write(async()=>{
+      const owner=generation.current;
+      if(api){
+        const data=await api.workspace<{path:string;sha:string}>("note",{path:id});
+        if(data.path!==id||!data.sha)throw Error("The note version could not be verified.");
+        await api.workspace("deleteNote",{path:id,sha:data.sha});
+      }
+      if(owner!==generation.current)return;
+      forgetNote(id);refresh();done=true;
+    });
+    return done;
+  }
   function deleteRecord(kind:"note"|"task"){
     const note=localNotes.anchor,task=localTasks.anchor;
     return write(async()=>{
       if(kind==="note"&&note){
         if(api)await api.workspace("deleteNote",{path:note.id,sha:note.sha});
-        localNotes.edits.delete(note.id);localNotes.setItems(rows=>rows.filter(n=>n.id!==note.id));if(localNotes.selected()===note.id)localNotes.close();setConflict(null);
-        if(!api)localTasks.setItems(rows=>rows.filter(t=>t.noteId!==note.id));
+        forgetNote(note.id);
       }else if(kind==="task"&&task){
         if(api)await api.workspace("deleteTask",{path:task.noteId,line:task.line,text:task.title,version:task.version});
         localTasks.edits.delete(task.id);localTasks.setItems(rows=>rows.filter(t=>t.id!==task.id));if(localTasks.selected()===task.id)localTasks.close();
@@ -574,7 +628,7 @@ export function useLibrary(account: string | null) {
     );
   }
   return {
-    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

@@ -14,3 +14,9 @@ test("spring gap is rejected; all-day ranges remain date-only with exclusive end
   assert.deepEqual(eventFields(day),day);
   assert.throws(()=>eventFields({...day,end:day.start}),/after/);
 });
+test("a timed event read without allDay is saved as timed, with allDay present",()=>{
+  const {allDay:_left,...read}={...base,start:"2026-12-11T11:45",end:"2026-12-11T12:30"};
+  const fields=eventFields(read);
+  assert.equal(fields.allDay,false);
+  assert.ok("allDay" in JSON.parse(JSON.stringify(fields)));
+});

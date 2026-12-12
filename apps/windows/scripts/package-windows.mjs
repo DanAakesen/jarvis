@@ -28,7 +28,7 @@ try{
   const paths=await packager({
     tmpdir:false,dir:stage,out:output,platform:"win32",arch,
     name:"Jarvis",electronVersion:pkg.devDependencies.electron,icon:resolve("public/jarvis.ico"),
-    appVersion:pkg.version,asar:{unpack:"{**/*.exe,**/native/pc-host/**}"},prune:false,overwrite:true,
+    appVersion:pkg.version,asar:{unpack:"{**/*.exe,**/native/pc-host/**,**/native/browser-host/**}"},prune:false,overwrite:true,
     win32metadata:{CompanyName:"Jarvis",ProductName:"Jarvis",FileDescription:"Jarvis for Windows"}
   });
   // Windows can hold the staged binary open across the final directory
