@@ -4,6 +4,7 @@ import {
 } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import { finalizeChatBlock, VoiceWindowArchiveFailure } from './chat-blocks.js';
+import { phoneTurn } from './phone-origin.js';
 import { appleMapsMatchSummary } from './tool-calls.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { windowsTurn } from './windows-origin.js';
@@ -50,6 +51,13 @@ function needsIphone(input: AppleMapsQuery): boolean {
 export const deviceOnlyRefusal = 'This lookup needs the iPhone (its current location or nearby ranking), and no iPhone with Jarvis open is connected. ' +
   'Give a starting address for a route, or search for a named place with searchOnly.';
 
+export const nonPhoneDeviceOnlyRefusal = 'This turn is not from the iPhone, so Apple Maps will not run on the phone ' +
+  '(current location, nearby or nearest ranking, and phone choices need an iPhone turn). ' +
+  'Give a starting address for a route, or search for a named place with searchOnly.';
+
+export const nonPhoneServerUnavailableRefusal = 'This turn is not from the iPhone, so Apple Maps will not open on the phone, ' +
+  'and Apple Maps on the server is not configured.';
+
 async function serverLookup(input: AppleMapsSearch, request: FastifyRequest, signal: AbortSignal) {
   const maps = request.server.appleMapsServer!;
   if (input.searchOnly) {
@@ -87,14 +95,24 @@ export const appleMapsTool: JarvisTool = {
     if (!isAppleMapsQuery(input)) throw new ToolRefusal('Give a destination or place to search for, and optional origin, mode, arrival time or buffer.');
     const voice = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice';
     const owner = request.server.ownerObjectId;
+    const fromWindows = windowsTurn.getStore()?.ownerId === owner;
+    const fromPhone = phoneTurn.getStore()?.ownerId === owner ? phoneTurn.getStore() : undefined;
+    const allowIphone = request.jarvisPi !== 'wake' && !fromWindows;
+    // Windows Chat/Voice turns and background wakes never open Maps on the phone: use the server API when it can answer,
+    // otherwise refuse cleanly without falling through to a connected iPhone.
+    if (!allowIphone) {
+      if (!request.server.appleMapsServer) throw new ToolRefusal(nonPhoneServerUnavailableRefusal);
+      if ('query' in input && !needsIphone(input)) return serverLookup(input, request, signal);
+      throw new ToolRefusal(nonPhoneDeviceOnlyRefusal);
+    }
     if (request.server.appleMapsServer && 'query' in input) {
-      const iphone = request.server.workspaceCommands.hasAppleMapsPhone(owner);
-      // With an Apple Maps iPhone connected, Voice keeps it (map on the phone, spoken result), and so does a Chat turn without a
-      // Windows origin, so the iPhone's map card stays. Chat turns carry no client marker, so a web Chat turn takes this path too.
-      // Windows turns and background wakes use the server.
-      const keepIphone = iphone && request.jarvisPi !== 'wake' && (voice || windowsTurn.getStore() === undefined);
-      if (!needsIphone(input) && !keepIphone) return serverLookup(input, request, signal);
-      if (!iphone) throw new ToolRefusal(deviceOnlyRefusal);
+      // Turns with phoneOrigin pin to that originating iPhone; turns with neither Windows nor phone origin (installed iPhone
+      // builds and non-Windows Voice) keep today's iPhone behaviour when an Apple Maps phone is connected.
+      const iphone = request.server.workspaceCommands.hasAppleMapsPhone(owner, fromPhone?.sessionId);
+      if (!iphone) {
+        if (!needsIphone(input)) return serverLookup(input, request, signal);
+        throw new ToolRefusal(deviceOnlyRefusal);
+      }
     }
     const { lookupId, ...receipt } = await request.server.workspaceCommands.appleMaps(owner, input, voice, signal);
     if ('nearby' in input && input.nearby && receipt.matches > 0 && !receipt.nearbyRadiusMeters) {

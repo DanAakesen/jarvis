@@ -7,6 +7,7 @@ import type { ConversationAgent, ConversationAgentInput } from './chat-agent.js'
 import { createConversationModule } from './conversation.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
 import { coreModule } from './index.js';
+import { phoneOriginForMessage } from './phone-origin.js';
 import { forgetSharedScreen, rememberSharedScreen, sharedScreenForMessage, type SharedScreenContext } from './shared-screen.js';
 import type { JarvisTool } from './tool-registry.js';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
@@ -189,5 +190,58 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
     const [unshared] = await chatTurn({ withWindowsBrowserOrigin: true });
     expect(unshared?.agentInput.windowsSurface).toBe('browser');
     expect(unshared?.agentInput.windowsTabShared).toBeUndefined();
+  });
+
+  it('validates, binds, and releases phoneOrigin on chat turns and rejects desktop or conflicting origins', async () => {
+    const messages: ConversationMessage[] = [];
+    const store = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getMessageSessionId: async () => '7',
+      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+        const message = { id: String(messages.length + 41), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model, at: new Date() };
+        messages.push(message);
+        return message;
+      },
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+    const seenOrigins: Array<ReturnType<typeof phoneOriginForMessage>> = [];
+    const agent: ConversationAgent = {
+      stream: async function* (input) {
+        seenOrigins.push(phoneOriginForMessage(config.auth.ownerObjectId, input.messageId));
+        yield 'Done.';
+      },
+    };
+    const broker = new WorkspaceCommandBroker();
+    const owner = config.auth.ownerObjectId;
+    const clientId = randomUUID();
+    const desktop = broker.connect(owner, () => true, false, clientId);
+    broker.updateSnapshot(owner, desktop.sessionId, { device: { kind: 'desktop' }, contextPanelOpen: true, windows: [] }, clientId);
+    const phone = broker.connect(owner, () => true, false);
+    broker.updateSnapshot(owner, phone.sessionId, { device: { kind: 'phone', appleMaps: true }, contextPanelOpen: false, windows: [] });
+    const app = buildApp(config, undefined, {
+      modules: [createConversationModule()],
+      auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: store, piAgent: agent, workspaceCommands: broker,
+    });
+    apps.push(app);
+    const send = (payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url: '/conversation/sessions/7/turns', payload,
+      headers: { authorization: bearer(ownerToken), 'content-type': 'application/json' },
+    });
+
+    const ok = await send({ text: 'Route to Invented Office', phoneOrigin: { sessionId: phone.sessionId } });
+    expect(ok.statusCode).toBe(200);
+    expect(seenOrigins).toEqual([{ ownerId: owner, sessionId: phone.sessionId }]);
+    expect(phoneOriginForMessage(owner, '41')).toBeUndefined();
+
+    expect((await send({ text: 'Route', phoneOrigin: { sessionId: desktop.sessionId } })).statusCode).toBe(409);
+    expect((await send({ text: 'Route', phoneOrigin: { sessionId: randomUUID() } })).statusCode).toBe(409);
+    expect((await send({
+      text: 'Route',
+      windowsOrigin: { sessionId: desktop.sessionId, surface: 'desktop' },
+      phoneOrigin: { sessionId: phone.sessionId },
+    })).statusCode).toBe(400);
   });
 });

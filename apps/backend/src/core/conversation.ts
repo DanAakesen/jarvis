@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
+import { bindPhoneTurn, phoneOriginSchema, phoneTurn, releasePhoneTurn, type PhoneOriginInput } from './phone-origin.js';
 import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
@@ -595,6 +596,7 @@ return {
         /** Older clients may explicitly name PI; normal chat never selects another engine. */
         engine?: 'pi';
         windowsOrigin?: WindowsOriginInput;
+        phoneOrigin?: PhoneOriginInput;
         draftRevision?: number;
         attachmentIds?: string[];
         screenContext?: string;
@@ -618,6 +620,7 @@ return {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             engine: { type: 'string', enum: ['pi'] },
             windowsOrigin: windowsOriginSchema,
+            phoneOrigin: phoneOriginSchema,
             draftRevision: draftRevisionSchema,
             attachmentIds: {
               type: 'array',
@@ -650,11 +653,17 @@ return {
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const explicitEngine = request.body.engine;
+      if (request.body.windowsOrigin !== undefined && request.body.phoneOrigin !== undefined) {
+        return reply.code(400).send({ error: 'Send windowsOrigin or phoneOrigin, not both' });
+      }
       const origin = request.body.windowsOrigin && request.principal
         ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
+      const phoneOrigin = request.body.phoneOrigin && request.principal
+        ? app.workspaceCommands.resolvePhoneOrigin(request.principal.objectId, request.body.phoneOrigin) : undefined;
       const sharedTab = request.body.sharedScreenContext?.windowsTab;
       if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) return reply.code(409).send({ error: 'The shared Jarvis tab changed' });
       if (request.body.windowsOrigin && !origin) return reply.code(409).send({error:'Windows workspace connection changed'});
+      if (request.body.phoneOrigin && !phoneOrigin) return reply.code(409).send({ error: 'Phone workspace connection changed' });
       if (!store) return reply.code(503).send({ error: 'Conversation storage unavailable' });
       const { sessionId } = request.params;
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
@@ -821,17 +830,18 @@ return {
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const phoneMessages = new Set<string>();
         try {
           const classifier = request.requireSharedScreenContext ? undefined : app.reflexClassifier;
           const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
           if (classifier && finishReflex) {
-            void windowsTurn.run(origin, () => runChatReflex(
+            void windowsTurn.run(origin, () => phoneTurn.run(phoneOrigin, () => runChatReflex(
               request,
               classifier,
               text,
               userMessage.id,
               controller.signal,
-            )).then(finishReflex, () => finishReflex(null));
+            ))).then(finishReflex, () => finishReflex(null));
           }
           let turnMessageId = userMessage.id;
           let turnText = text;
@@ -878,6 +888,10 @@ return {
               if (origin && piRequested) {
                 bindWindowsTurn(turnMessageId, origin);
                 windowsMessages.add(turnMessageId);
+              }
+              if (phoneOrigin && piRequested) {
+                bindPhoneTurn(turnMessageId, phoneOrigin);
+                phoneMessages.add(turnMessageId);
               }
               if (piRequested && request.sharedScreenContext) {
                 // The PI agent calls its tools in requests of their own; they find the shared page by this message.
@@ -1120,6 +1134,7 @@ return {
           app.chatBlocks.discard(sessionId);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          for (const id of phoneMessages) releasePhoneTurn(id);
           if (activeTurns.get(sessionId) === activeTurn) activeTurns.delete(sessionId);
           if (!activityFinished) publishActivity(controller.signal.aborted ? 'interrupted' : 'ended');
         }

@@ -20,6 +20,7 @@ import { getStatusSummaryTool } from './status.js';
 import { getSystemHealthTool } from './system-health.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { appleMapsTool } from './apple-maps.js';
+import { phoneOriginForMessage, phoneTurn } from './phone-origin.js';
 import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspace-commands.js';
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
@@ -248,6 +249,7 @@ export const coreModule: BackendModule = {
         }
         // The page Dan shares with a chat message belongs to the PI turn for that message, never to anything a caller sends.
         const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
+        const phoneOrigin = request.jarvisPi === 'turn' && validMessageId ? phoneOriginForMessage(app.ownerObjectId, messageId!) : undefined;
         const sharedScreen = sharedVoiceTab(windowsOrigin) ??
           (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined);
         if (sharedScreen) {
@@ -315,7 +317,7 @@ export const coreModule: BackendModule = {
           const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
             ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
           result = validMessageId
-            ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
+            ? await windowsTurn.run(windowsOrigin, () => phoneTurn.run(phoneOrigin, () => withConfirmationTurn(messageId!, run)))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};

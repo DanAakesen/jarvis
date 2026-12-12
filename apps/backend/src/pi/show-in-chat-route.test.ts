@@ -2,7 +2,8 @@ import { isNowSseEvent } from '@jarvis/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
-import { deviceOnlyRefusal } from '../core/apple-maps.js';
+import { deviceOnlyRefusal, nonPhoneDeviceOnlyRefusal, nonPhoneServerUnavailableRefusal } from '../core/apple-maps.js';
+import { bindPhoneTurn, releasePhoneTurn } from '../core/phone-origin.js';
 import { bindWindowsTurn, releaseWindowsTurn } from '../core/windows-origin.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -273,15 +274,124 @@ describe('Apple Maps through the shared PI door', () => {
     try {
       const fromWindows = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
       expect(fromWindows).toMatchObject({ outcome: 'ok', result: { source: 'server', route, mapsUrl } });
+      // A Windows turn asking for current location or nearby ranking must refuse cleanly and never open Maps on the phone.
+      const windowsNearby = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Bakery', nearby: 'name' } });
+      expect(windowsNearby).toMatchObject({ outcome: 'refused', result: { refused: nonPhoneDeviceOnlyRefusal } });
+      const windowsHere = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office' } });
+      expect(windowsHere).toMatchObject({ outcome: 'refused', result: { refused: nonPhoneDeviceOnlyRefusal } });
     } finally { releaseWindowsTurn('42'); }
     expect(commands).toHaveLength(1);
   });
 
-  it("keeps today's iPhone-only refusal when no Apple Maps key is configured", async () => {
-    const { registry, tool } = setup('chat');
-    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+  it('routes Voice Maps to the iPhone for phone Voice and to the server (never the iPhone) for Windows Voice', async () => {
+    const server = { route: vi.fn<AppleMapsServer['route']>().mockResolvedValue({ route, mapsUrl }), search: vi.fn<AppleMapsServer['search']>() };
+    const { app, registry, tool } = setup('voice', server);
+    const owner = config.auth.ownerObjectId;
+    const commands: Json[] = [];
+    const post = (url: string, payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
+    });
+    const phone = app.workspaceCommands.connect(owner, (event, data) => {
+      if (!isNowSseEvent({ event, data }) || event !== 'workspace-command') return true;
+      commands.push(data.command);
+      queueMicrotask(() => {
+        void post('/now/workspace/commands/' + data.command.commandId + '/ack', {
+          sessionId: phone.sessionId, applied: true,
+          ...(data.command.operation === 'apple-maps' ? { mapReceipt: { matches: 1, spoken: true } } : {}),
+        });
+      });
+      return true;
+    });
+    await post('/now/workspace/state', { sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } });
+    const grant = registry.open({
+      ownerObjectId: owner, sessionId: '7', messageId: '42',
+      activation: { id: 'act-voice', type: 'voice', source: null, slotKey: null },
+      signal: new AbortController().signal,
+    });
+    await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
+    const lookup = { query: 'Invented Office', origin: 'Invented Hotel' };
+
+    const phoneVoice = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
+    expect(phoneVoice).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 1, spoken: true } });
+    expect(commands[0]).toMatchObject({ ...lookup, operation: 'apple-maps', target: 'phone', speakResult: true });
+    const commandsAfterPhoneVoice = commands.length;
+
+    bindWindowsTurn('42', { clientId: '00000000-0000-4000-8000-000000000001', ownerId: owner, surface: 'desktop' });
+    try {
+      const windowsVoice = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
+      expect(windowsVoice).toMatchObject({ outcome: 'ok', result: { source: 'server', route, mapsUrl } });
+      const windowsVoiceHere = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office' } });
+      expect(windowsVoiceHere).toMatchObject({ outcome: 'refused', result: { refused: nonPhoneDeviceOnlyRefusal } });
+    } finally { releaseWindowsTurn('42'); }
+    expect(commands).toHaveLength(commandsAfterPhoneVoice);
+  });
+
+  it('pins a Chat turn with phoneOrigin to that iPhone and falls back to the server instead of another phone when it disconnects', async () => {
+    const server = { route: vi.fn<AppleMapsServer['route']>().mockResolvedValue({ route, mapsUrl }), search: vi.fn<AppleMapsServer['search']>() };
+    const { app, registry, tool } = setup('chat', server);
+    const owner = config.auth.ownerObjectId;
+    const phoneACommands: Json[] = [];
+    const phoneBCommands: Json[] = [];
+    const post = (url: string, payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
+    });
+    const connectPhone = (bucket: Json[]) => {
+      const handle = app.workspaceCommands.connect(owner, (event, data) => {
+        if (!isNowSseEvent({ event, data }) || event !== 'workspace-command') return true;
+        bucket.push(data.command);
+        queueMicrotask(() => { void post('/now/workspace/commands/' + data.command.commandId + '/ack', { sessionId: handle.sessionId, applied: true, mapReceipt: { matches: 1 } }); });
+        return true;
+      });
+      return handle;
+    };
+    const phoneA = connectPhone(phoneACommands);
+    await post('/now/workspace/state', { sessionId: phoneA.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } });
+    const phoneB = connectPhone(phoneBCommands);
+    await post('/now/workspace/state', { sessionId: phoneB.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } });
+
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
+    const lookup = { query: 'Invented Office', origin: 'Invented Hotel' };
+
+    bindPhoneTurn('42', { ownerId: owner, sessionId: phoneA.sessionId });
+    try {
+      const pinned = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
+      expect(pinned).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 1, cardDisplay: 'attached' } });
+      expect(phoneACommands).toHaveLength(1);
+      expect(phoneBCommands).toHaveLength(0);
+
+      phoneA.close();
+      const afterDisconnect = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
+      expect(afterDisconnect).toMatchObject({ outcome: 'ok', result: { source: 'server', route, mapsUrl } });
+      const hereAfterDisconnect = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office' } });
+      expect(hereAfterDisconnect).toMatchObject({ outcome: 'refused', result: { refused: deviceOnlyRefusal } });
+      expect(phoneBCommands).toHaveLength(0);
+    } finally { releasePhoneTurn('42'); }
+  });
+
+  it("keeps today's iPhone-only refusal without a server key, while refusing Windows turns instead of touching a connected iPhone", async () => {
+    const { app, registry, tool } = setup('chat');
+    const owner = config.auth.ownerObjectId;
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
     await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
     const called = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
     expect(called).toMatchObject({ outcome: 'refused', result: { refused: 'No phone workspace is connected. Connected devices: none.' } });
+
+    const commands: Json[] = [];
+    const phone = app.workspaceCommands.connect(owner, (event, data) => {
+      if (isNowSseEvent({ event, data }) && event === 'workspace-command') commands.push(data.command);
+      return true;
+    });
+    await app.inject({
+      method: 'POST', url: '/now/workspace/state',
+      headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' },
+      payload: { sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } },
+    });
+    bindWindowsTurn('42', { clientId: '00000000-0000-4000-8000-000000000001', ownerId: owner, surface: 'desktop' });
+    try {
+      const fromWindows = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Invented Office', origin: 'Invented Hotel' } });
+      expect(fromWindows).toMatchObject({ outcome: 'refused', result: { refused: nonPhoneServerUnavailableRefusal } });
+    } finally { releaseWindowsTurn('42'); }
+    expect(commands).toHaveLength(0);
   });
 });

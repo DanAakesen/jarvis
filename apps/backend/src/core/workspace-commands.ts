@@ -1,4 +1,5 @@
 import { DesktopPcChannel, registerDesktopPcRoutes } from './desktop-pc.js';
+import { isPhoneOriginInput, phoneTurn, type PhoneTurnOrigin } from './phone-origin.js';
 import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserRequest } from './windows-browser.js';
 import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -217,6 +218,13 @@ export class WorkspaceCommandBroker {
     return { clientId: client.windowsClientId, ownerId, surface: value.surface, ...(value.tabId ? {tabId:value.tabId} : {}) };
   }
 
+  resolvePhoneOrigin(ownerId: string, value: unknown): PhoneTurnOrigin | undefined {
+    if (!isPhoneOriginInput(value)) return undefined;
+    const client = this.connections.get(ownerId)?.get(value.sessionId);
+    if (!client || client.browser || client.windowsClientId || client.snapshot?.device?.kind !== 'phone') return undefined;
+    return { ownerId, sessionId: value.sessionId };
+  }
+
   private originatingConnection(origin: WindowsTurnOrigin) {
     const matches = [...(this.connections.get(origin.ownerId)?.values() ?? [])].filter(c => c.windowsClientId === origin.clientId);
     return matches.length === 1 ? matches[0] : undefined;
@@ -316,9 +324,16 @@ export class WorkspaceCommandBroker {
     return { lookupId, ...receipt };
   }
 
-  /** Whether an iPhone that runs Apple Maps lookups is connected; the nearby and nearest capabilities are checked at dispatch. */
-  hasAppleMapsPhone(ownerId: string): boolean {
-    return [...this.connections.get(ownerId)?.values() ?? []]
+  /** Whether an iPhone that runs Apple Maps lookups is connected; when sessionId is given, only that phone qualifies. */
+  hasAppleMapsPhone(ownerId: string, sessionId?: string): boolean {
+    const ownerConnections = this.connections.get(ownerId);
+    if (!ownerConnections) return false;
+    if (sessionId !== undefined) {
+      const connection = ownerConnections.get(sessionId);
+      return !connection?.browser && !connection?.windowsClientId &&
+        connection?.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true;
+    }
+    return [...ownerConnections.values()]
       .some((connection) => connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true);
   }
 
@@ -357,7 +372,9 @@ export class WorkspaceCommandBroker {
       this.records.set(ownerId, ownerRecords);
     }
     const origin = windowsTurn.getStore();
-    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : command);
+    const phoneOrigin = phoneTurn.getStore();
+    const boundPhone = phoneOrigin?.ownerId === ownerId && command.operation === 'apple-maps' ? phoneOrigin : undefined;
+    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : boundPhone ? { command, phoneOrigin: boundPhone } : command);
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.fingerprint !== digest) throw new ToolRefusal('This command ID was already used for a different workspace operation.');
@@ -380,6 +397,7 @@ export class WorkspaceCommandBroker {
     if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
     const candidates = [...ownerConnections.values()].filter((connection) => {
       if (originating && connection !== originating) return false;
+      if (boundPhone && connection.sessionId !== boundPhone.sessionId) return false;
       if (command.operation === 'current-location') {
         return !connection.browser && connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.preciseLocation === true;
       }
@@ -397,6 +415,7 @@ export class WorkspaceCommandBroker {
     if (!recipients.length) {
       if (recipientsOnly === 'browsers') return;
       if (selection) return { matches: 0, reason: 'expired_lookup' };
+      if (boundPhone && !ownerConnections.has(boundPhone.sessionId)) throw new ToolRefusal('The originating iPhone is disconnected.');
       if (command.operation === 'current-location') throw new ToolRefusal('Open an updated Jarvis iPhone app to get the current location.');
       if (needsNearest) throw new ToolRefusal('Open an updated Jarvis iPhone app to find the closest matching business.');
       if (needsNearby) throw new ToolRefusal('Open an updated Jarvis iPhone app to check nearby places.');
