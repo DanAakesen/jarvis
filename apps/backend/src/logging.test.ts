@@ -626,7 +626,9 @@ describe('structured log export', () => {
     ['pi.priority', { reason: 'scorer_failed', failure: 'unavailable' }],
     ['pi.priority', { policyVersion: 3, waiting: 12, closed: 4, collapsed: 2, model: 6, fallback: 0, deferred: 0 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
-    ['proactive.tibo_stream', { state: 'connected' }],
+    ['proactive.tibo_stream', { state: 'connected', gapMs: 18004 }],
+    ['proactive.tibo_stream', { state: 'rate_limited', refusal: 'request', httpStatus: 429, remaining: 0, reset: 12345 }],
+    ['proactive.tibo_stream', { state: 'catchup_completed', queries: 3, returned: 2, processed: 1, matched: 1 }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

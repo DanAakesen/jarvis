@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type XWatchlist } from '@jarvis/contracts';
 import { personRule, watchAlertText } from './x-watch-rules.js';
-import { createTiboResetStream } from './tibo-reset-stream.js';
+import { createTiboResetStream, type XStreamCheckpoint } from './tibo-reset-stream.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import { memoryConversations } from '../pi/brain/brain.testkit.js';
 
@@ -137,7 +137,7 @@ describe('direct X reset watch', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify(post) + '\n'));
     start({ token: async () => 'test', fetcher, deliver, log });
     await vi.advanceTimersByTimeAsync(50);
-    expect(log).toHaveBeenCalledWith('delivery_retry');
+    expect(log).toHaveBeenCalledWith('delivery_retry', { delayMs: 1000 });
     expect(deliver).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1000);
     expect(deliver.mock.calls[1]?.[0]).toMatchObject({ id: post.data.id });
@@ -145,13 +145,88 @@ describe('direct X reset watch', () => {
     expect(fetcher.mock.calls[2]?.[1].method).toBeUndefined();
   });
 
-  it('waits for the provider reset header when rate limited and re-reads the secret on reconnect', async () => {
+  it('hands over before shutdown, re-reads the released checkpoint and recovers once after explicit slot refusals', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const provider = fakeProvider();
+    let holder = '';
+    let yielding = false;
+    const lease = (id: string) => ({
+      async claim(initial: boolean) {
+        if (holder) { if (initial) yielding = true; return false; }
+        holder = id;
+        yielding = false;
+        return true;
+      },
+      async renew() { return !yielding; },
+      async release() { holder = ''; },
+    });
+    let saved: XStreamCheckpoint | null = null;
+    const checkpoint = {
+      read: async () => saved,
+      write: async (value: XStreamCheckpoint) => { saved = value; },
+    };
+    const log = vi.fn();
+    const publishStatus = vi.fn(async () => {});
+    const base = { token: async () => 'test', deliver: vi.fn(), checkpoint };
+    const first = start({ ...base, lease: lease('first'), fetcher: provider.fetcher, log: vi.fn() });
+    await vi.advanceTimersByTimeAsync(100);
+    const searches: URL[] = [];
+    let attempts = 0;
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = input as URL;
+      if (url.pathname.endsWith('/recent')) {
+        searches.push(url);
+        return Response.json({ meta: { result_count: 0 } });
+      }
+      if (url.pathname.endsWith('/stream') && ++attempts <= 2) {
+        return Response.json({ connection_issue: 'TooManyConnections' }, { status: 429,
+          headers: { 'x-rate-limit-remaining': '48', 'x-rate-limit-reset': String(Math.floor(Date.now() / 1000) + 899) } });
+      }
+      return provider.fetcher(input, init);
+    };
+    const second = start({ ...base, lease: lease('second'), fetcher, log, publishStatus });
+    await vi.advanceTimersByTimeAsync(9_899);
+    expect(first.holding()).toBe(true);
+    expect(attempts).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(first.holding()).toBe(false);
+    expect(() => provider.feeds[0]!.enqueue(new Uint8Array())).toThrow();
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(attempts).toBe(3);
+    expect(second.status().state).toBe('ok');
+    expect(publishStatus).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'ok', reason: null }));
+    expect(log).toHaveBeenCalledWith('connection_limit', expect.objectContaining({ refusal: 'connection', remaining: 48 }));
+    expect(log).toHaveBeenCalledWith('retry', { delayMs: 5000 });
+    expect(log).toHaveBeenCalledWith('retry', { delayMs: 10000 });
+    expect(searches).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(searches.map(url => url.searchParams.get('start_time'))).toEqual(['2026-12-12T12:00:10Z']);
+    expect(log).toHaveBeenCalledWith('catchup_completed', { queries: 1, returned: 0, processed: 0, matched: 0 });
+    expect(holder).toBe('second');
+  });
+
+  it('honours the later request reset across a restart and re-reads the credential on reconnect', async () => {
     vi.useFakeTimers();
     const token = vi.fn().mockResolvedValueOnce('old').mockResolvedValue('rotated');
-    const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '600' } }))
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const log = vi.fn();
+    const fetcher = vi.fn().mockResolvedValueOnce(new Response(null, { status: 429, headers: {
+      'retry-after': '120', 'x-rate-limit-remaining': '0', 'x-rate-limit-reset': String(Date.now() / 1000 + 600),
+    } }))
       .mockResolvedValueOnce(new Response(null, { status: 403 }));
-    start({ token, fetcher, deliver: vi.fn(), log: vi.fn() });
-    await vi.advanceTimersByTimeAsync(599_999);
+    let saved: XStreamCheckpoint | null = null;
+    const options = { token, fetcher, deliver: vi.fn(), log, checkpoint: {
+      read: async () => saved,
+      write: async (value: XStreamCheckpoint) => { saved = value; },
+    } };
+    const first = start(options);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await first.stop();
+    start(options);
+    await vi.advanceTimersByTimeAsync(479_999);
+    expect(log).toHaveBeenCalledWith('rate_limited', expect.objectContaining({ refusal: 'request', endpoint: 'rules' }));
     expect(fetcher).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(fetcher.mock.calls[1]?.[1].headers.authorization).toBe('Bearer rotated');
@@ -165,7 +240,7 @@ describe('direct X reset watch', () => {
       .mockResolvedValueOnce(new Response(null, { status: 402 }));
     start({ token: async () => 'test', fetcher, deliver: vi.fn(), log });
     await vi.advanceTimersByTimeAsync(899_999);
-    expect(log).toHaveBeenCalledWith('credits_required');
+    expect(log).toHaveBeenCalledWith('credits_required', { endpoint: 'stream', httpStatus: 402 });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -180,8 +255,27 @@ describe('direct X reset watch', () => {
     start({ token: async () => 'test', fetcher, deliver: vi.fn(), log });
     await vi.advanceTimersByTimeAsync(36_000);
     expect(cancel).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith('heartbeat_timeout');
     expect(log).toHaveBeenCalledWith('rule_error');
     expect(fetcher.mock.calls.every(([, init]) => init.method === undefined)).toBe(true);
+  });
+
+  it('closes on an in-band disconnect even if the socket stays open, then backs off on an immediate network drop', async () => {
+    vi.useFakeTimers();
+    const provider = fakeProvider();
+    const log = vi.fn();
+    start({ token: async () => 'test', fetcher: provider.fetcher, deliver: vi.fn(), log });
+    await vi.advanceTimersByTimeAsync(1);
+    provider.feeds[0]!.enqueue(new TextEncoder().encode('{"errors":[{"disconnect_type":"UpstreamOperationalDisconnect"}]}\n'));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(log).toHaveBeenCalledWith('disconnect_notice');
+    expect(provider.feeds).toHaveLength(2);
+    provider.feeds[1]!.error(new Error('offline'));
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(log).toHaveBeenCalledWith('disconnected');
+    expect(provider.feeds).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(provider.feeds).toHaveLength(3);
   });
 
   it('groups overlapping watches, counts candidates before relevance, and refreshes only after relevant changes', async () => {
@@ -193,7 +287,7 @@ describe('direct X reset watch', () => {
     const deliver = vi.fn();
     const onCandidate = vi.fn().mockResolvedValue(undefined);
     const watcher = start({ getWatchlist: async () => settings, token: async () => 'test', fetcher: provider.fetcher, deliver, onCandidate, log });
-    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected'));
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected', expect.objectContaining({ httpStatus: 200 })));
     expect(provider.remote().map(rule => rule.value)).toEqual([personRule('example'), expect.stringContaining('"azure"')]);
     provider.emit('103', 'Azure maintenance after an outage.');
     provider.emit('104', 'A regional Azure outage.');
@@ -222,7 +316,7 @@ describe('direct X reset watch', () => {
     const stream = start({ getWatchlist: async () => ({ watches: [watch] }), token: async () => 'test', fetcher: provider.fetcher,
       dailyCap: { limit: async () => 2, receivedToday }, deliver, log });
     await vi.advanceTimersByTimeAsync(10);
-    expect(log).toHaveBeenCalledWith('connected');
+    expect(log).toHaveBeenCalledWith('connected', expect.objectContaining({ httpStatus: 200 }));
     provider.emit('201', 'First post.');
     provider.emit('202', 'Second post.');
     await vi.advanceTimersByTimeAsync(10);
@@ -259,7 +353,7 @@ describe('direct X reset watch', () => {
       checkpoint: { read: async () => null, write: async (state) => { saved.push(state); } },
     });
     await vi.advanceTimersByTimeAsync(10);
-    expect(log).toHaveBeenCalledWith('connected');
+    expect(log).toHaveBeenCalledWith('connected', expect.objectContaining({ httpStatus: 200 }));
     expect(streamSignal?.aborted).toBe(false);
     vi.setSystemTime(new Date('2026-12-12T09:05:00Z'));
     await stream.stop();
@@ -312,8 +406,9 @@ describe('direct X reset watch', () => {
         write: async (state) => { saved.push(state); },
       },
     });
-    await vi.advanceTimersByTimeAsync(20);
+    await vi.advanceTimersByTimeAsync(11_020);
     expect(searchCalls).toHaveLength(1);
+    expect(searchCalls[0]?.searchParams.get('end_time')).toBe('2026-12-12T12:00:00Z');
     expect(searchCalls[0]?.searchParams.get('start_time')).toBe('2026-12-12T08:00:00Z');
     expect(searchCalls[0]?.searchParams.get('max_results')).toBe('10');
     expect(searchCalls[0]?.searchParams.get('expansions')).toBe('referenced_tweets.id');
@@ -324,7 +419,7 @@ describe('direct X reset watch', () => {
     expect(expanded).toEqual([['900302']]);
     expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 5, cap: 10 });
     expect(log.mock.calls.filter(([state]) => state === 'catchup_truncated')).toHaveLength(1);
-    expect(log).toHaveBeenCalledWith('catchup_completed');
+    expect(log).toHaveBeenCalledWith('catchup_completed', { queries: 1, returned: 4, processed: 3, matched: 1 });
     expect(saved.at(-1)?.gapStartedAt).toBeNull();
   });
 
@@ -366,7 +461,7 @@ describe('direct X reset watch', () => {
         write: async () => {},
       },
     });
-    await vi.advanceTimersByTimeAsync(20);
+    await vi.advanceTimersByTimeAsync(11_020);
     expect(searchCalls).toHaveLength(1);
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '501' });
@@ -409,12 +504,12 @@ describe('direct X reset watch', () => {
         write: async () => {},
       },
     });
-    await vi.advanceTimersByTimeAsync(20);
+    await vi.advanceTimersByTimeAsync(11_020);
     expect(deliver2).toHaveBeenCalledTimes(20);
     expect(expanded2).toEqual([['723', '722', '721']]);
     expect(stream2.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 23, cap: 100 });
     expect(log2.mock.calls.filter(([state]) => state === 'catchup_truncated')).toHaveLength(1);
-    expect(log2).toHaveBeenCalledWith('catchup_completed');
+    expect(log2).toHaveBeenCalledWith('catchup_completed', expect.objectContaining({ processed: 20 }));
   });
 
   it('does not run catch-up when there was no gap and surfaces catch-up failure in X source status without retry-storming', async () => {
@@ -453,9 +548,9 @@ describe('direct X reset watch', () => {
     await vi.advanceTimersByTimeAsync(20);
     expect(searchCalls).toHaveLength(0);
     // Stream closed immediately and hit 429 with 120s backoff; advance past backoff so it reconnects after a gap.
-    await vi.advanceTimersByTimeAsync(130_000);
+    await vi.advanceTimersByTimeAsync(140_000);
     expect(searchCalls).toHaveLength(1);
-    expect(log).toHaveBeenCalledWith('catchup_failed');
+    expect(log).toHaveBeenCalledWith('catchup_failed', expect.objectContaining({ httpStatus: 500, endpoint: 'recent' }));
     expect(stream.status()).toMatchObject({ state: 'stale', reason: 'read_failed' });
     expect(savedCheckpoint?.gapStartedAt).toBeNull();
     // Stay connected with regular X keepalive heartbeats and verify zero retry-storming on recent search.
@@ -492,7 +587,7 @@ describe('direct X reset watch', () => {
         });
       }
       streamAttempts += 1;
-      if (streamAttempts === 1) return new Response(new ReadableStream({ start(c) { c.close(); } }));
+      if (streamAttempts === 1) return new Response(new ReadableStream({ start(c) { setTimeout(() => c.close(), 12_000); } }));
       return new Response(new ReadableStream({ start() {} }));
     });
     const deliver = vi.fn();
@@ -508,17 +603,17 @@ describe('direct X reset watch', () => {
         write: async (state) => { savedCheckpoint = state; },
       },
     });
-    await vi.advanceTimersByTimeAsync(20);
+    await vi.advanceTimersByTimeAsync(12_020);
     expect(searchCalls).toHaveLength(1);
-    expect(log).toHaveBeenCalledWith('catchup_aborted');
+    expect(log).toHaveBeenCalledWith('catchup_aborted', expect.objectContaining({ queries: 1 }));
     expect(savedCheckpoint.gapStartedAt).toBe('2026-12-12T11:30:00.000Z');
     // Reconnect after the 5s disconnect backoff retries the same window and clears the gap once complete.
-    await vi.advanceTimersByTimeAsync(5_100);
+    await vi.advanceTimersByTimeAsync(16_100);
     expect(searchCalls).toHaveLength(2);
     expect(searchCalls[1]?.searchParams.get('start_time')).toBe('2026-12-12T11:30:00Z');
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '601' });
-    expect(log).toHaveBeenCalledWith('catchup_completed');
+    expect(log).toHaveBeenCalledWith('catchup_completed', expect.objectContaining({ matched: 1 }));
     expect(savedCheckpoint.gapStartedAt).toBeNull();
   });
 
@@ -540,7 +635,7 @@ describe('direct X reset watch', () => {
       dailyCap: { limit: async () => 10, receivedToday: async () => 0 },
       recordExpandedReads: async (ids) => { expanded.push(ids); },
     });
-    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected'));
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected', expect.objectContaining({ httpStatus: 200 })));
     const rules = provider.remote();
     const personRule = rules.find(rule => rule.value.startsWith('from:'))!;
     const topicRule = rules.find(rule => !rule.value.startsWith('from:'))!;

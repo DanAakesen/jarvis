@@ -25,11 +25,13 @@ const CHECKPOINT_HEARTBEAT_MS = 2 * 60_000;
 export interface XStreamCheckpoint {
   readonly lastConnectedAt: string | null;
   readonly gapStartedAt: string | null;
+  readonly retryAt?: string | undefined;
 }
 
 const checkpointSchema = z.object({
   lastConnectedAt: z.iso.datetime({ offset: true }).nullable(),
   gapStartedAt: z.iso.datetime({ offset: true }).nullable(),
+  retryAt: z.iso.datetime({ offset: true }).optional(),
 });
 
 export function parseXStreamCheckpoint(raw: string | undefined): XStreamCheckpoint | null {
@@ -73,6 +75,8 @@ const recentSearchSchema = z.object({
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
+  'lease_acquired', 'lease_wait', 'lease_lost', 'lease_released', 'lease_error', 'checkpoint_error', 'status_error',
+  'connecting', 'closed', 'retry', 'delivery_failed', 'connection_limit', 'heartbeat_timeout', 'disconnect_notice', 'catchup_started', 'catchup_cap',
   'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated',
 ] as const;
 type State = typeof tiboStreamStates[number];
@@ -87,6 +91,7 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
     case 'rate_limited': return { state: 'unavailable', reason: 'rate_limited' };
     case 'daily_cap': return { state: 'unavailable', reason: 'daily_cap_reached' };
     case 'catchup_failed': return { state: 'stale', reason: 'read_failed' };
+    case 'connecting': case 'closed': case 'retry': case 'catchup_started': case 'catchup_cap':
     case 'delivery_retry': case 'received_reset': case 'received_post':
     case 'catchup_completed': case 'catchup_aborted': case 'catchup_truncated': return;
     default: return { state: 'unavailable', reason: 'read_failed' };
@@ -105,7 +110,13 @@ interface Options {
     liveText: string,
     quotedText?: string,
   ) => Promise<void>;
-  log: (state: State) => void;
+  log: (state: State, fields?: StreamFields) => void;
+  publishStatus?: (status: StreamSourceStatus) => Promise<void>;
+  lease?: {
+    claim: (requestHandover: boolean) => Promise<boolean>;
+    renew: () => Promise<boolean>;
+    release: () => Promise<void>;
+  };
   /**
    * The owner's cap on posts received per UTC day (X bills each one) and the count already received today, from the daily
    * accounting of unique post IDs. Without it nothing is capped.
@@ -132,12 +143,30 @@ export interface XDailyPosts { utcDay: string; received: number; cap: number }
 const utcDay = (at: Date) => at.toISOString().slice(0, 10);
 const untilNextUtcDay = (at: Date) => Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate() + 1) - at.getTime();
 
+interface StreamFields {
+  endpoint?: 'rules' | 'stream' | 'recent';
+  refusal?: 'connection' | 'request' | 'unknown';
+  httpStatus?: number;
+  limit?: number;
+  remaining?: number;
+  reset?: number;
+  retryAfterMs?: number;
+  delayMs?: number;
+  gapMs?: number;
+  queries?: number;
+  returned?: number;
+  processed?: number;
+  matched?: number;
+}
+
 class StreamError extends Error {
-  constructor(readonly state: State, readonly delayMs = 0) { super(state); }
+  constructor(readonly state: State, readonly delayMs = 0, readonly fields?: StreamFields) { super(state); }
 }
 
 function wait(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
+  // Node collapses overflowing timer delays to 1 ms.
+  if (ms > 2_147_483_647) return wait(2_147_483_647, signal).then(() => wait(ms - 2_147_483_647, signal));
   return new Promise(resolve => {
     const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
     const timer = setTimeout(done, ms);
@@ -146,25 +175,55 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-async function checkStatus(response: Response) {
+const connectionProblem = z.object({ connection_issue: z.literal('TooManyConnections') });
+function tooManyConnections(value: unknown): boolean {
+  if (connectionProblem.safeParse(value).success) return true;
+  const errors = z.object({ errors: z.array(z.unknown()) }).safeParse(value).data?.errors;
+  return errors?.some(error => connectionProblem.safeParse(error).success) ?? false;
+}
+const limitProblem = z.object({
+  remaining: z.number().int().nonnegative().optional(), reset: z.number().int().nonnegative().max(999_999_999_999).optional(),
+  retry_after: z.number().int().nonnegative().max(999_999_999_999).optional(),
+});
+
+async function checkStatus(response: Response, endpoint: 'rules' | 'stream' | 'recent') {
   if (response.ok) return;
-  await response.body?.cancel();
+  const fields: StreamFields = { endpoint, httpStatus: response.status };
   if (response.status === 429) {
-    const seconds = response.headers.get('retry-after');
-    const wait = seconds && /^\d+$/u.test(seconds) ? Number(seconds) * 1000 : Date.parse(seconds ?? '') - Date.now();
-    const reset = Number(response.headers.get('x-rate-limit-reset')) * 1000 - Date.now();
-    throw new StreamError('rate_limited', Math.max(60_000, wait || 0, reset || 0));
+    const body = await readBoundedJson(response).catch(() => null);
+    const problem = limitProblem.safeParse(body).data;
+    const header = (name: string) => {
+      const value = response.headers.get(name);
+      return value && /^\d{1,12}$/u.test(value) ? Number(value) : undefined;
+    };
+    const limit = header('x-rate-limit-limit');
+    const remaining = header('x-rate-limit-remaining') ?? problem?.remaining;
+    const reset = Math.max(header('x-rate-limit-reset') ?? 0, problem?.reset ?? 0);
+    const seconds = header('retry-after');
+    const retryAfterMs = Math.max((problem?.retry_after ?? 0) * 1000, seconds !== undefined ? seconds * 1000
+      : Date.parse(response.headers.get('retry-after') ?? '') - Date.now() || 0);
+    if (limit !== undefined) fields.limit = limit;
+    if (remaining !== undefined) fields.remaining = remaining;
+    if (reset) fields.reset = reset;
+    if (retryAfterMs) fields.retryAfterMs = retryAfterMs;
+    const exhausted = remaining === 0 || problem?.remaining === 0;
+    if (endpoint === 'stream' && !exhausted && tooManyConnections(body)) {
+      throw new StreamError('connection_limit', retryAfterMs, { ...fields, refusal: 'connection' });
+    }
+    throw new StreamError('rate_limited', Math.max(60_000, retryAfterMs, reset * 1000 - Date.now()),
+      { ...fields, refusal: exhausted ? 'request' : 'unknown' });
   }
-  if (response.status === 402) throw new StreamError('credits_required', 15 * 60_000);
-  if ([401, 403].includes(response.status)) throw new StreamError('access_denied', 15 * 60_000);
-  throw new StreamError('provider_error', response.status >= 400 && response.status < 500 ? 300_000 : 0);
+  await response.body?.cancel().catch(() => {});
+  if (response.status === 402) throw new StreamError('credits_required', 15 * 60_000, fields);
+  if ([401, 403].includes(response.status)) throw new StreamError('access_denied', 15 * 60_000, fields);
+  throw new StreamError('provider_error', response.status >= 400 && response.status < 500 ? 300_000 : 0, fields);
 }
 
 async function reconcileRules(desired: Map<string, WatchRule>, fetcher: typeof fetch, headers: Record<string, string>, signal: AbortSignal) {
   const url = new URL(streamUrl + '/rules');
   const request = async (init?: RequestInit) => {
     const response = await fetcher(url, { ...init, headers, signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), redirect: 'error' });
-    await checkStatus(response);
+    await checkStatus(response, 'rules');
     const parsed = rulesSchema.safeParse(await readBoundedJson(response));
     if (!parsed.success || parsed.data.errors?.length) throw new StreamError('rule_error', 300_000);
     return parsed.data;
@@ -247,6 +306,7 @@ async function deliverWatchPost(
   shutdown: AbortSignal,
   now: () => Date,
   countExpanded = true,
+  onMatch?: () => void,
 ): Promise<void> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
   if (!watchIds.length) return;
@@ -267,12 +327,16 @@ async function deliverWatchPost(
       break;
     } catch {
       shutdown.throwIfAborted();
-      options.log('delivery_retry');
+      if (retryMs > 4_000) throw new StreamError('delivery_failed', X_CATCHUP_MIN_GAP_MS);
+      options.log('delivery_retry', { delayMs: retryMs });
       await wait(retryMs, shutdown);
-      retryMs = Math.min(60_000, retryMs * 2);
+      retryMs *= 2;
     }
   }
-  if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
+  if (notice) {
+    onMatch?.();
+    options.log(notice.reset ? 'received_reset' : 'received_post');
+  }
   // referenced_tweets.id also expands replied_to parents; bill every returned included ID even though only quoted text goes to PI.
   const expandedIds = countExpanded
     ? [...new Set((includedTweets ?? []).map(tweet => tweet.id).filter(id => id !== data.id))]
@@ -286,6 +350,7 @@ async function deliverWatchPost(
 
 interface CatchupPlan {
   readonly startTime: Date;
+  readonly connectedAt: Date;
   readonly windowTruncated: boolean;
   readonly finish: (keepGap: boolean) => Promise<void>;
 }
@@ -294,6 +359,7 @@ async function runGapCatchup(
   options: Options,
   rules: readonly WatchRule[],
   startTime: Date,
+  connectedAt: Date,
   windowTruncated: boolean,
   fetcher: typeof fetch,
   headers: Record<string, string>,
@@ -307,6 +373,14 @@ async function runGapCatchup(
   const sinceUtcDay = utcDay(new Date(startTime.getTime() - 60 * 60_000));
   const startIso = isoSeconds(startTime);
   let processedPosts = 0;
+  let queries = 0;
+  let returned = 0;
+  let matched = 0;
+  let failure: StreamFields | undefined;
+  // Recent search lags the live stream. Keep reading live while the last second of the gap indexes.
+  const endTime = new Date(Math.ceil(connectedAt.getTime() / 1000) * 1000);
+  options.log('catchup_started');
+  await wait(11_000, signal);
   let failed = false;
   let aborted = false;
   let truncated = windowTruncated || rules.length > X_CATCHUP_MAX_QUERIES;
@@ -321,6 +395,8 @@ async function runGapCatchup(
     const url = new URL(recentSearchUrl);
     url.searchParams.set('query', rule.value);
     url.searchParams.set('start_time', startIso);
+    url.searchParams.set('end_time', isoSeconds(endTime));
+    queries++;
     url.searchParams.set('max_results', String(X_CATCHUP_PAGE_SIZE));
     url.searchParams.set('tweet.fields', tweetFields);
     url.searchParams.set('expansions', tweetExpansions);
@@ -332,24 +408,22 @@ async function runGapCatchup(
         signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         redirect: 'error',
       });
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        failed = true;
-        break;
-      }
+      await checkStatus(response, 'recent');
       const checked = recentSearchSchema.safeParse(await readBoundedJson(response));
       if (!checked.success || (!checked.data.data && checked.data.meta?.result_count !== 0)) {
         failed = true;
         break;
       }
       parsed = checked.data;
-    } catch {
+    } catch (cause) {
+      if (cause instanceof StreamError) failure = cause.fields;
       if (signal.aborted || shutdown.aborted) aborted = true;
       else failed = true;
       break;
     }
 
     const rows = parsed.data ?? [];
+    returned += rows.length;
     const included = parsed.includes?.tweets ?? [];
     if (parsed.meta?.next_token) truncated = true;
     const allPageIds = [...new Set([...rows.map(row => row.id), ...included.map(tweet => tweet.id)])];
@@ -384,7 +458,7 @@ async function runGapCatchup(
         seenInCatchup.add(row.id);
         processedPosts += 1;
         try {
-          await deliverWatchPost(options, row, included, [rule], daily, signal, shutdown, now, false);
+          await deliverWatchPost(options, row, included, [rule], daily, signal, shutdown, now, false, () => { matched++; });
           deliveredPrimaryIds.add(row.id);
         } catch (cause) {
           if (cause instanceof StreamError && cause.state === 'daily_cap') {
@@ -417,22 +491,24 @@ async function runGapCatchup(
     if (hitDailyCap || aborted || failed) break;
   }
 
+  const counts = { queries, returned, processed: processedPosts, matched };
   if (hitDailyCap) {
+    options.log('catchup_cap', counts);
     if (truncated) options.log('catchup_truncated');
     return { hitDailyCap };
   }
   if (aborted) {
-    options.log('catchup_aborted');
+    options.log('catchup_aborted', counts);
     return { aborted: true };
   }
   if (truncated) options.log('catchup_truncated');
-  options.log(failed ? 'catchup_failed' : 'catchup_completed');
+  options.log(failed ? 'catchup_failed' : 'catchup_completed', { ...counts, ...failure });
   return {};
 }
 
 interface ReadStreamHooks {
   onIdle: () => Promise<void>;
-  onConnected: () => Promise<CatchupPlan | null>;
+  onConnected: (at: Date, httpStatus: number) => Promise<CatchupPlan | null>;
   onHeartbeat: () => Promise<void>;
 }
 
@@ -464,20 +540,22 @@ async function readStream(
   const connection = AbortSignal.any([signal, idle.signal]);
   // X sends a blank line every 20 seconds. Allow transmission jitter on the next heartbeat.
   let timer: NodeJS.Timeout | undefined;
-  const arm = () => { timer = setTimeout(() => idle.abort(), 30_000); timer.unref(); };
+  let timedOut = false;
+  const arm = () => { timer = setTimeout(() => { timedOut = true; idle.abort(); }, 30_000); timer.unref(); };
   arm();
   try {
+    options.log('connecting');
     const response = await fetcher(url, { headers, signal: connection, redirect: 'error' });
-    await checkStatus(response);
+    await checkStatus(response, 'stream');
     if (!response.body) throw new StreamError('disconnected');
     if (connection.aborted) {
       await response.body.cancel().catch(() => {});
       return;
     }
-    options.log('connected');
+    const connectedAt = now();
     const seenOnStream = new Set<string>();
     const seenInCatchup = new Set<string>();
-    const catchupPlan = await hooks.onConnected();
+    const catchupPlan = await hooks.onConnected(connectedAt, response.status);
     let catchupActive = Boolean(catchupPlan);
     let catchupCapError: StreamError | undefined;
     const catchupTask = catchupPlan
@@ -487,6 +565,7 @@ async function readStream(
             options,
             [...rules.values()],
             catchupPlan.startTime,
+            catchupPlan.connectedAt,
             catchupPlan.windowTruncated,
             fetcher,
             headers,
@@ -520,7 +599,6 @@ async function readStream(
         clearTimeout(timer);
         if (catchupCapError) throw catchupCapError;
         if (done) throw new StreamError('disconnected');
-        await hooks.onHeartbeat();
         pending += decoder.decode(value, { stream: true });
         let end: number;
         while ((end = pending.indexOf('\n')) >= 0) {
@@ -529,7 +607,14 @@ async function readStream(
           if (!line) continue;
           if (line.length > 128 * 1024) throw new StreamError('provider_error');
           const event = JSON.parse(line);
-          if (event?.errors && !event.data) throw new StreamError('provider_error', 60_000);
+          if (!event?.data) {
+            if (tooManyConnections(event)) {
+              throw new StreamError('connection_limit', 0, { endpoint: 'stream', refusal: 'connection' });
+            }
+            if (event?.disconnect || event?.disconnect_type || event?.errors || event?.connection_issue) {
+              throw new StreamError('disconnect_notice');
+            }
+          }
           // A rule may be added while connected. Stop consuming if X starts sending that traffic.
           if (event?.data?.id && Array.isArray(event.matching_rules) &&
               event.matching_rules.some((match: { id?: unknown } | null) => typeof match?.id === 'string' && !rules.has(match.id))) {
@@ -545,6 +630,7 @@ async function readStream(
           await deliverWatchPost(options, data, includes?.tweets, candidates, daily, signal, shutdown, now);
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
+        await hooks.onHeartbeat();
         arm();
       }
     } catch (cause) {
@@ -553,10 +639,16 @@ async function readStream(
     } finally {
       connection.removeEventListener('abort', cancel);
       await reader.cancel().catch(() => {});
+      options.log('closed');
       reader.releaseLock();
       idle.abort();
       await catchupTask?.catch(() => {});
     }
+  } catch (cause) {
+    if (timedOut && !signal.aborted && !(cause instanceof StreamError && cause.state === 'rate_limited')) {
+      throw new StreamError('heartbeat_timeout');
+    }
+    throw cause;
   } finally { clearTimeout(timer); idle.abort(); }
 }
 
@@ -564,10 +656,22 @@ export function createTiboResetStream(options: Options) {
   const notRun: StreamSourceStatus = { state: 'not_run', reason: null, observedAt: null };
   const now = options.now ?? (() => new Date());
   let status = notRun;
-  function report(state: State) {
+  let retryStatus = false;
+  function publish(observation: StreamSourceStatus) {
+    retryStatus = false;
+    void options.publishStatus?.(observation).catch(() => {
+      if (observation === status) retryStatus = true;
+      options.log('status_error');
+    });
+  }
+  function report(state: State, fields?: StreamFields) {
     const next = sourceState(state);
-    if (next) status = { ...next, observedAt: now().toISOString() };
-    options.log(state);
+    if (next) {
+      status = { ...next, observedAt: now().toISOString() };
+      publish(status);
+    }
+    if (fields) options.log(state, fields);
+    else options.log(state);
   }
   let controller: AbortController | undefined;
   let running: Promise<void> | undefined;
@@ -575,18 +679,21 @@ export function createTiboResetStream(options: Options) {
   let settingsKey: string | undefined;
   let revision = 0;
   let usage: XDailyPosts | null = null;
-  let checkpointLoaded = false;
+  let holding = !options.lease;
+  let retryUntil = 0;
   let hasConnected = false;
   let lastConnectedAt: string | null = null;
   let activeGapStartedAt: string | null = null;
   let lastCheckpointWriteMs = 0;
 
-  async function saveCheckpoint(next: XStreamCheckpoint, signal?: AbortSignal) {
+  async function saveCheckpoint(next: XStreamCheckpoint, signal: AbortSignal) {
     lastConnectedAt = next.lastConnectedAt;
     activeGapStartedAt = next.gapStartedAt;
     lastCheckpointWriteMs = now().getTime();
     if (!options.checkpoint) return;
-    await options.checkpoint.write(next, signal ?? AbortSignal.timeout(1_500)).catch(() => {});
+    const checkpoint = retryUntil > now().getTime() ? { ...next, retryAt: new Date(retryUntil).toISOString() } : next;
+    await options.checkpoint.write(checkpoint, AbortSignal.any([signal, AbortSignal.timeout(1_500)]))
+      .catch(() => options.log('checkpoint_error'));
   }
 
   async function readSettings() {
@@ -643,20 +750,27 @@ export function createTiboResetStream(options: Options) {
   }
   async function run(signal: AbortSignal) {
     let failures = 0;
-    let lastState: State | undefined;
+    let lastTraffic = now();
+    hasConnected = false;
+    lastConnectedAt = activeGapStartedAt = null;
     try {
-      if (!checkpointLoaded && options.checkpoint) {
-        const persisted = await options.checkpoint.read(AbortSignal.any([signal, AbortSignal.timeout(5_000)])).catch(() => null);
-        checkpointLoaded = true;
-        if (persisted) {
-          lastConnectedAt = persisted.lastConnectedAt;
-          activeGapStartedAt = persisted.gapStartedAt;
+      if (options.checkpoint) {
+        const persisted = await options.checkpoint.read(AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
+        lastConnectedAt = persisted?.lastConnectedAt ?? null;
+        activeGapStartedAt = persisted?.gapStartedAt ?? lastConnectedAt;
+        retryUntil = Math.max(retryUntil, Date.parse(persisted?.retryAt ?? '') || 0);
+        const delayMs = retryUntil - now().getTime();
+        if (delayMs > 0) {
+          report('rate_limited');
+          options.log('retry', { delayMs });
+          await wait(delayMs, signal);
         }
       }
       while (!signal.aborted) {
         const started = now().getTime();
         cycle = new AbortController();
         const current = AbortSignal.any([signal, cycle.signal]);
+        lastTraffic = now();
         let error: StreamError;
         try {
           const { settings, cap, key } = await readSettings().catch(() => { throw new StreamError('settings_error', 60_000); });
@@ -666,7 +780,7 @@ export function createTiboResetStream(options: Options) {
             .catch(() => { throw new StreamError('credential_error', 300_000); });
           if (!token?.trim()) throw new StreamError('awaiting_credential', 300_000);
           await readStream(
-            { ...options, log(state) { report(state); lastState = state; } },
+            { ...options, log: report },
             token.trim(),
             settings,
             dailyCount(cap),
@@ -680,19 +794,21 @@ export function createTiboResetStream(options: Options) {
                   await saveCheckpoint({ lastConnectedAt: null, gapStartedAt: null }, signal);
                 }
               },
-              async onConnected() {
-                const connectedAt = now();
+              async onConnected(connectedAt, httpStatus) {
+                lastTraffic = connectedAt;
                 const connectedIso = connectedAt.toISOString();
-                const candidate = activeGapStartedAt ?? (!hasConnected ? lastConnectedAt : null);
+                const candidate = activeGapStartedAt;
                 const candidateMs = candidate ? Date.parse(candidate) : Number.NaN;
                 const gapMs = Number.isFinite(candidateMs) ? connectedAt.getTime() - candidateMs : 0;
                 hasConnected = true;
+                report('connected', { gapMs: Math.max(0, gapMs), httpStatus });
                 if (gapMs >= X_CATCHUP_MIN_GAP_MS) {
                   activeGapStartedAt = candidate;
-                  const minStartMs = connectedAt.getTime() - X_CATCHUP_MAX_WINDOW_MS;
+                  const minStartMs = Math.ceil(connectedAt.getTime() / 1000) * 1000 - X_CATCHUP_MAX_WINDOW_MS;
                   const startTimeMs = Math.max(candidateMs, minStartMs);
                   return {
                     startTime: new Date(startTimeMs),
+                    connectedAt,
                     windowTruncated: candidateMs < minStartMs,
                     finish: async (keepGap) => {
                       if (!keepGap) {
@@ -705,7 +821,8 @@ export function createTiboResetStream(options: Options) {
                 return null;
               },
               async onHeartbeat() {
-                const currentMs = now().getTime();
+                lastTraffic = now();
+                const currentMs = lastTraffic.getTime();
                 if (!activeGapStartedAt && currentMs - lastCheckpointWriteMs >= CHECKPOINT_HEARTBEAT_MS) {
                   await saveCheckpoint({ lastConnectedAt: new Date(currentMs).toISOString(), gapStartedAt: null }, signal);
                 }
@@ -714,30 +831,33 @@ export function createTiboResetStream(options: Options) {
           );
           error = new StreamError('disconnected');
         } catch (cause) { error = cause instanceof StreamError ? cause : new StreamError('disconnected'); }
-        if (signal.aborted) return;
-        if (current.aborted) {
+        if (signal.aborted && error.state !== 'rate_limited') return;
+        if (current.aborted && error.state !== 'rate_limited') {
+          if (hasConnected && !activeGapStartedAt) await saveCheckpoint({ lastConnectedAt, gapStartedAt: now().toISOString() }, signal);
           status = notRun;
-          lastState = undefined;
           failures = 0;
           continue;
         }
+        if (now().getTime() - started > 120_000) failures = 0;
+        // A confirmed occupied slot gets short retries (5, 10, 20, 40s), then normal capped HTTP backoff.
+        const limited = error.state === 'rate_limited';
+        const base = limited ? 60_000 : 5_000;
+        const delayMs = Math.max(error.delayMs, Math.min(limited ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
+        failures = ['awaiting_credential', 'daily_cap'].includes(error.state) ? 0 : failures + 1;
+        report(error.state, error.fields);
+        options.log('retry', { delayMs });
+        if (limited) retryUntil = now().getTime() + delayMs;
         if (error.state === 'daily_cap') {
           hasConnected = false;
           await saveCheckpoint({ lastConnectedAt: null, gapStartedAt: null }, signal);
-        } else if (hasConnected || activeGapStartedAt || error.state === 'rate_limited') {
-          const gapStart = activeGapStartedAt ?? now().toISOString();
+        } else {
+          // A silent socket may have stopped delivering long before the read failed.
+          const lostTraffic = ['heartbeat_timeout', 'disconnected', 'delivery_failed'].includes(error.state);
+          const gapStart = activeGapStartedAt ?? (lostTraffic ? lastTraffic : now()).toISOString();
           await saveCheckpoint({ lastConnectedAt, gapStartedAt: gapStart }, signal);
         }
-        if (lastState !== error.state) report(error.state);
-        lastState = error.state;
-        if (now().getTime() - started > 120_000) failures = 0;
-        const base = error.state === 'rate_limited' ? 60_000 : 5000;
-        // After a deploy X refuses the new revision (429) until the old one has closed its connection: X itself allows only one,
-        // so retrying every two minutes cannot open a second. A provider reset header still sets the minimum wait.
-        const delay = Math.max(error.delayMs, Math.min(error.state === 'rate_limited' ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
-        failures = ['awaiting_credential', 'daily_cap'].includes(error.state) ? 0 : failures + 1;
-        const providerBackoff = ['rate_limited', 'credits_required', 'access_denied'].includes(error.state);
-        await wait(delay, providerBackoff ? signal : current);
+        const providerBackoff = limited || ['connection_limit', 'credits_required', 'access_denied'].includes(error.state);
+        await wait(delayMs, providerBackoff ? signal : current);
       }
     } finally {
       if (signal.aborted && (hasConnected || activeGapStartedAt)) {
@@ -752,12 +872,71 @@ export function createTiboResetStream(options: Options) {
       }
     }
   }
+  async function supervise(signal: AbortSignal) {
+    const lease = options.lease;
+    if (!lease) return run(signal);
+    let initial = true;
+    let retired = false;
+    while (!signal.aborted) {
+      const session = new AbortController();
+      const lifetime = AbortSignal.any([signal, session.signal]);
+      const start = Date.now();
+      let watchdog: NodeJS.Timeout | undefined;
+      try {
+        holding = await lease.claim(initial);
+        initial = false;
+        if (!holding) {
+          const delayMs = retired ? 20_000 : 2_000;
+          options.log('lease_wait', { delayMs });
+          await wait(delayMs, signal);
+          continue;
+        }
+        options.log('lease_acquired');
+        // Stop locally before SQL's 40s expiry, even if a renewal hangs. Count from request start.
+        const maintain = async () => {
+          let since = start;
+          while (!lifetime.aborted) {
+            clearTimeout(watchdog);
+            const left = 30_000 - (Date.now() - since);
+            if (left <= 0) break;
+            watchdog = setTimeout(() => session.abort(), left);
+            watchdog.unref();
+            await wait(10_000, lifetime);
+            if (lifetime.aborted) return;
+            since = Date.now();
+            if (!await lease.renew().catch(() => { options.log('lease_error'); return false; })) break;
+            if (!lifetime.aborted && retryStatus && status !== notRun) publish(status);
+          }
+          session.abort();
+        };
+        void maintain();
+        await run(lifetime);
+        if (!signal.aborted) options.log('lease_lost');
+      } catch {
+        options.log('lease_error');
+      } finally {
+        session.abort();
+        clearTimeout(watchdog);
+        if (holding) {
+          holding = false;
+          status = notRun;
+          await lease.release().then(() => options.log('lease_released'), () => options.log('lease_error'));
+          retired = true;
+        }
+      }
+      // A yielding process stays available for rollback but never preempts the replacement.
+      const delayMs = retired ? 20_000 : 5_000;
+      if (!signal.aborted) options.log('lease_wait', { delayMs });
+      await wait(delayMs, signal);
+    }
+  }
   return {
     refresh,
+    holding: () => holding,
     status: () => status,
     /** Today's received posts against the owner's cap, or null before the first count or without a cap. */
     dailyPosts: () => usage && usage.utcDay === utcDay(now()) ? usage : null,
-    start() { if (!running) { controller = new AbortController(); running = run(controller.signal); } },
+    start() { if (!running) { controller = new AbortController(); running = supervise(controller.signal); } },
     async stop() {
       const active = running;
       controller?.abort();
