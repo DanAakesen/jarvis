@@ -58,11 +58,26 @@ describe('the confirmation of a failed or refused tool call', () => {
       browser: 'external browser (Chrome)',
     })).toBe('Completed the browser task in the external browser (Chrome).');
     expect(confirmToolCall('browser_do', 'ok', {
+      status: 'completed',
+      acted: false,
+      navigated: true,
+      browser: 'internal browser',
+      observed: { title: 'Example', url: 'https://example.org/', elements: [{ index: 0, role: 'heading', name: 'Example', value: '' }] },
+    })).toBe('Opened https://example.org/ in the internal browser; nothing else was done.');
+    expect(confirmToolCall('browser_do', 'ok', {
       status: 'unverified',
       verification: 'unavailable',
+      acted: false,
       browser: 'internal browser',
-      result: 'Opened https://www.youtube.com/ in the internal browser, but the completion verification service was unavailable.',
-    })).toBe('Opened the page in the internal browser, but completion verification was unavailable. Check the page before repeating.');
+      result: 'Opened https://www.youtube.com/ in the internal browser, but completion verification was unavailable; nothing was clicked or changed. Check the page before repeating.',
+    })).toBe('Opened the page in the internal browser, but completion verification was unavailable; nothing was clicked or changed. Check the page before repeating.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'unverified',
+      verification: 'unavailable',
+      acted: false,
+      interstitial: 'login',
+      browser: 'internal browser',
+    })).toBe('Reached a sign-in page in the internal browser instead, and completion verification was unavailable; nothing was clicked or changed. Check the page before repeating.');
     expect(confirmToolCall('browser_do', 'ok', {
       status: 'unverified',
       verification: 'unavailable',

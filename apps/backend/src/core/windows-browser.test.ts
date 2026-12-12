@@ -227,14 +227,18 @@ describe('Windows pane operations', () => {
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
     expect(sent.map((f) => f.kind)).toEqual(['open']);
 
-    // Acknowledge open -> now inspect is sent and a simple navigation-only open completes after one fresh inspect.
+    // Acknowledge open -> now inspect is sent (selectTab, runClause, done verification) -> completes.
     expect(channel.receipt('owner', sessionId, sent[0]!.id, tabId, true, { tabId })).toBe(true);
     await waitForSent(2);
     expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
     const snap = { tabId, snapshotId: randomUUID(), title: 'Example', url: 'https://example.org/', elements: [] };
     expect(channel.receipt('owner', sessionId, sent[1]!.id, tabId, true, snap)).toBe(true);
-    await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId, steps: 1 });
-    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
+    await waitForSent(3);
+    expect(channel.receipt('owner', sessionId, sent[2]!.id, tabId, true, snap)).toBe(true);
+    await waitForSent(4);
+    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect', 'inspect']);
+    expect(channel.receipt('owner', sessionId, sent[3]!.id, tabId, true, snap)).toBe(true);
+    await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId });
   });
 
   it('runs the same Decision and verification loop on the original tab and never consults PC Chrome', async () => {
@@ -1313,6 +1317,7 @@ describe('Windows pane operations', () => {
     const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
     let currentUrl = 'https://www.youtube.com/';
     let currentTitle = 'YouTube';
+    let currentElements = [{ index: 0, role: 'button', name: 'Continue', text: 'Continue', value: '', editable: false }];
     const panel = vi.fn(async (_o: unknown, op: WindowsBrowserRequest) => {
       if (op.kind === 'open') return { tabId: op.tabId };
       if (op.kind === 'inspect') {
@@ -1321,7 +1326,7 @@ describe('Windows pane operations', () => {
           snapshotId: randomUUID(),
           title: currentTitle,
           url: currentUrl,
-          elements: [{ index: 0, role: 'button', name: 'Continue', text: 'Continue', value: '', editable: false }],
+          elements: currentElements,
         };
       }
       if (op.kind === 'act') return { acted: true, action: op.input.action };
@@ -1347,62 +1352,115 @@ describe('Windows pane operations', () => {
       log: { info: vi.fn(), warn },
     } as unknown as FastifyRequest);
 
-    // 1. Navigation-only open succeeds deterministically (English and Danish) without calling planner or verifier.
+    // 1. Navigation-only open succeeds deterministically (English and Danish) with acted: false and honest copy, without calling planner or verifier.
     const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
     const verify = vi.fn(async () => ({ status: 'unavailable' as const, reason: 'http_error' as const, statusCode: 400 }));
     const agent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: verify });
     const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
 
     const openedEn = await windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Open YouTube', url: 'https://youtube.com' }, makeRequest(), new AbortController().signal));
-    expect(openedEn).toMatchObject({ status: 'completed', steps: 1, tabId, observed: { url: 'https://www.youtube.com/' } });
+      browserDo.execute({ goal: 'Open youtube.com', url: 'https://youtube.com' }, makeRequest(), new AbortController().signal));
+    expect(openedEn).toMatchObject({
+      status: 'completed',
+      acted: false,
+      navigated: true,
+      steps: 1,
+      tabId,
+      observed: { url: 'https://www.youtube.com/' },
+      result: 'Opened https://www.youtube.com/ in the internal browser; nothing else was done.',
+    });
     const openedDa = await windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Åbn YouTube', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
-    expect(openedDa).toMatchObject({ status: 'completed', steps: 1, tabId });
+      browserDo.execute({ goal: 'Åbn https://www.youtube.com/ side', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
+    expect(openedDa).toMatchObject({
+      status: 'completed',
+      acted: false,
+      navigated: true,
+      steps: 1,
+      tabId,
+      result: 'Opened https://www.youtube.com/ in the internal browser; nothing else was done.',
+    });
     expect(decide).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
 
-    // 2. Gmail policy still refuses simple opens, and secret-word goals never bypass the planner.
+    // 2. Gmail policy still refuses simple opens, and purpose clauses / secret-word goals never bypass the planner.
     currentUrl = 'https://mail.google.com/mail/u/0/#inbox';
     currentTitle = 'Inbox - Gmail';
     await expect(windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Open inbox', url: 'https://mail.google.com/' }, makeRequest(), new AbortController().signal)))
+      browserDo.execute({ goal: 'Open mail.google.com', url: 'https://mail.google.com/' }, makeRequest(), new AbortController().signal)))
       .rejects.toSatisfy((error: unknown) => error instanceof ToolRefusal && /Gmail/u.test(error.message));
     currentUrl = 'https://example.org/vault';
     currentTitle = 'Vault';
     decide.mockClear();
     await windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Open the password manager', url: 'https://example.org/vault' }, makeRequest(), new AbortController().signal));
+      browserDo.execute({ goal: 'Go to example.org to pay my bill', url: 'https://example.org/vault' }, makeRequest(), new AbortController().signal));
     expect(decide).toHaveBeenCalledTimes(1);
 
-    // 3. Redirect to an unrelated host does NOT claim deterministic navigation completion; it falls through to planner/verifier.
-    currentUrl = 'https://accounts.example.org/login';
-    currentTitle = 'Sign in';
+    // 3. Empty snapshots, same-host login redirects, and error pages keeping the requested URL do NOT claim deterministic open.
+    currentUrl = 'https://www.youtube.com/';
+    currentTitle = 'YouTube';
+    currentElements = [];
     decide.mockClear();
     verify.mockClear();
-    const redirected = await windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Open YouTube', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
-    expect(redirected).toMatchObject({ status: 'unverified', verification: 'unavailable', steps: 1 });
+    const emptySnap = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open youtube.com', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
+    expect(emptySnap).toMatchObject({ status: 'unverified', verification: 'unavailable', acted: false, steps: 1 });
+    expect(decide).toHaveBeenCalledTimes(1);
+
+    currentUrl = 'https://example.org/login';
+    currentTitle = 'Sign in - Example';
+    currentElements = [{ index: 0, role: 'heading', name: 'Sign in', text: 'Sign in', value: '', editable: false }];
+    decide.mockClear();
+    verify.mockClear();
+    const loginRedirect = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open example.org', url: 'https://example.org/' }, makeRequest(), new AbortController().signal));
+    expect(loginRedirect).toMatchObject({
+      status: 'unverified',
+      verification: 'unavailable',
+      acted: false,
+      interstitial: 'login',
+      steps: 1,
+      result: 'Reached a sign-in page at https://example.org/login in the internal browser instead, and completion verification was unavailable; nothing was clicked or changed. Check the page before repeating.',
+    });
     expect(decide).toHaveBeenCalledTimes(1);
     expect(verify).toHaveBeenCalledTimes(1);
 
+    currentUrl = 'https://example.org/docs';
+    currentTitle = 'Example';
+    currentElements = [{ index: 0, role: 'heading', name: '404 Page Not Found', text: '404 Page Not Found', value: '', editable: false }];
+    decide.mockClear();
+    verify.mockClear();
+    const errorPage = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open https://example.org/docs', url: 'https://example.org/docs' }, makeRequest(), new AbortController().signal));
+    expect(errorPage).toMatchObject({
+      status: 'unverified',
+      verification: 'unavailable',
+      acted: false,
+      interstitial: 'error',
+      steps: 1,
+      result: 'Reached an error page at https://example.org/docs in the internal browser instead, and completion verification was unavailable; nothing was clicked or changed. Check the page before repeating.',
+    });
+    expect(decide).toHaveBeenCalledTimes(1);
+
     // 4. Multi-step goal when verifier is unavailable: stops after step 1 (never 20 steps), logs content-free warning,
-    // returns status:'unverified' when opened without page actions, throws outcomeUnknown after a page action, and throws ToolFailure when nothing changed.
+    // returns status:'unverified' + acted:false saying nothing was clicked or changed, throws exact non-repeated ToolFailure(outcomeUnknown) after page actions, and throws plain ToolFailure when nothing changed.
     currentUrl = 'https://www.youtube.com/';
     currentTitle = 'YouTube';
+    currentElements = [{ index: 0, role: 'button', name: 'Continue', text: 'Continue', value: '', editable: false }];
     decide.mockClear();
     verify.mockClear();
     warn.mockClear();
     const unverifiedOpen = await windowsTurn.run(origin, () =>
-      browserDo.execute({ goal: 'Open YouTube and find the latest video', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
+      browserDo.execute({ goal: 'Open youtube.com and click Buy', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
     expect(unverifiedOpen).toMatchObject({
       status: 'unverified',
       verification: 'unavailable',
+      acted: false,
+      navigated: true,
       steps: 1,
       browser: 'internal browser',
       tabId,
+      result: 'Opened https://www.youtube.com/ in the internal browser, but completion verification was unavailable; nothing was clicked or changed. Check the page before repeating.',
     });
-    expect(unverifiedOpen.result).toMatch(/completion verification was unavailable/u);
     expect(decide).toHaveBeenCalledTimes(1);
     expect(verify).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -1416,19 +1474,32 @@ describe('Windows pane operations', () => {
     });
     expect(warn.mock.calls[0]?.[1]).toBe('browser_do.verification_failed');
 
-    // After a page action already ran, unavailable verification throws ToolFailure(outcomeUnknown: true) without looping or replaying.
+    // After a page action already ran, unavailable verification throws ToolFailure(outcomeUnknown: true) with exact non-repeated text (never wrapped twice).
+    currentElements = [{ index: 0, role: 'link', name: 'Continue', text: 'Continue', value: '', editable: false }];
     let clickStep = 0;
     const postActAgent = createBrowserAgent(
       { decide: vi.fn(async () => (++clickStep === 1 ? { operation: 'click' as const, targetIndex: 0, confidence: 1 } : { operation: 'done' as const, confidence: 1 })) },
       { generateText: async () => null, verifyCompletion: verify },
     );
+    const postActBrowserDo = createBrowserAgentModule(postActAgent).tools.find((t) => t.name === 'browser_do')!;
+    verify.mockClear();
+    await expect(windowsTurn.run(origin, () =>
+      postActBrowserDo.execute({ goal: 'Open youtube.com and click Continue', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === true
+        && error.message === 'Opened https://www.youtube.com/ in the internal browser and already ran page actions, but completion verification was unavailable. Check the page before repeating.');
+    expect(verify).toHaveBeenCalledTimes(1);
+
+    currentElements = [{ index: 0, role: 'button', name: 'Continue', text: 'Continue', value: '', editable: false }];
+    clickStep = 0;
     verify.mockClear();
     await expect(windowsTurn.run(origin, () =>
       postActAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'The tab' }, makeRequest(true), new AbortController().signal)))
       .rejects.toSatisfy((error: unknown) =>
         error instanceof ToolFailure
         && error.outcomeUnknown === true
-        && /completion verification was unavailable/u.test(error.message));
+        && error.message === 'Already ran page actions in the shared internal browser tab, but completion verification was unavailable. Check the page before repeating.');
     expect(verify).toHaveBeenCalledTimes(1);
 
     // Without opening or acting (already-open shared tab), unavailable verification stops immediately with a plain ToolFailure.
@@ -1438,7 +1509,7 @@ describe('Windows pane operations', () => {
       .rejects.toSatisfy((error: unknown) =>
         error instanceof ToolFailure
         && error.outcomeUnknown === false
-        && /completion verification was unavailable/iu.test(error.message));
+        && error.message === 'Completion verification was unavailable; nothing was clicked or changed.');
     expect(verify).toHaveBeenCalledTimes(1);
 
     // 5. Step-1 low-confidence refusal publishes step 1 (not step 0 / "starting") in the final progress update.
@@ -1455,11 +1526,11 @@ describe('Windows pane operations', () => {
     expect(finalProgress).not.toContain('Step 0');
     expect(finalProgress).not.toContain('Action: starting');
 
-    // 6. Chrome navigation-only open also completes deterministically on committed open + fresh matching snapshot.
+    // 6. Chrome navigation-only open also completes deterministically on committed open + fresh non-empty matching snapshot.
     const chromeTools = new Map<string, { execute: ReturnType<typeof vi.fn> }>([
       ['pc_open', { execute: vi.fn(async () => ({ opened: true })) }],
       ['pc_browser_tabs', { execute: vi.fn(async () => ({ tabs: [{ id: 'tab-1', title: 'YouTube', url: 'https://www.youtube.com/', focused: true }], nextOffset: null })) }],
-      ['pc_browser_snapshot', { execute: vi.fn(async () => ({ tabId: 'tab-1', snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [] })) }],
+      ['pc_browser_snapshot', { execute: vi.fn(async () => ({ tabId: 'tab-1', snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [{ index: 0, role: 'heading', name: 'YouTube', value: '' }] })) }],
     ]);
     const chromeRequest = {
       principal: { objectId: 'owner' },
@@ -1468,8 +1539,16 @@ describe('Windows pane operations', () => {
     } as unknown as FastifyRequest;
     decide.mockClear();
     verify.mockClear();
-    const chromeOpened = await browserDo.execute({ goal: 'Open YouTube', url: 'https://www.youtube.com/', surface: 'chrome' }, chromeRequest, new AbortController().signal);
-    expect(chromeOpened).toMatchObject({ status: 'completed', browser: 'external browser (Chrome)', tabId: 'tab-1', steps: 1 });
+    const chromeOpened = await browserDo.execute({ goal: 'Open youtube.com', url: 'https://www.youtube.com/', surface: 'chrome' }, chromeRequest, new AbortController().signal);
+    expect(chromeOpened).toMatchObject({
+      status: 'completed',
+      acted: false,
+      navigated: true,
+      browser: 'external browser (Chrome)',
+      tabId: 'tab-1',
+      steps: 1,
+      result: 'Opened https://www.youtube.com/ in the external browser (Chrome); nothing else was done.',
+    });
     expect(decide).not.toHaveBeenCalled();
     expect(verify).not.toHaveBeenCalled();
   });

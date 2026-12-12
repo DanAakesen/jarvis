@@ -261,17 +261,41 @@ export function confirmToolCall(
       }
     }
     if (tool === 'browser_do' || tool === 'browser_do_shared') {
-      const browserResult = result as { status?: unknown; verification?: unknown; browser?: unknown; acted?: unknown } | null;
+      const browserResult = result as {
+        status?: unknown;
+        verification?: unknown;
+        browser?: unknown;
+        acted?: unknown;
+        navigated?: unknown;
+        interstitial?: unknown;
+        observed?: { url?: unknown };
+      } | null;
       const browser = browserResult?.browser;
       if (browser === 'shared internal browser tab' || browser === 'internal browser' || browser === 'external browser (Chrome)') {
         const target = `the ${browser}`;
         if (browserResult?.status === 'unverified') {
+          const noActionNote = browserResult.acted === false ? '; nothing was clicked or changed' : '';
+          const interstitialLead = browserResult.interstitial === 'login'
+            ? `Reached a sign-in page in ${target} instead, and`
+            : browserResult.interstitial === 'consent'
+              ? `Reached a consent page in ${target} instead, and`
+              : browserResult.interstitial === 'error'
+                ? `Reached an error page in ${target} instead, and`
+                : `Opened the page in ${target}, but`;
           return browserResult.verification === 'unavailable'
-            ? `Opened the page in ${target}, but completion verification was unavailable. Check the page before repeating.`
-            : `Opened the page in ${target}, but completion could not be verified. Check the page before repeating.`;
+            ? `${interstitialLead} completion verification was unavailable${noActionNote}. Check the page before repeating.`
+            : `${interstitialLead} completion could not be verified${noActionNote}. Check the page before repeating.`;
         }
         if (browserResult?.status === 'not_completed') {
           return `Not done. Could not complete the browser task in ${target}; nothing was clicked or changed.`;
+        }
+        if (browserResult?.acted === false && browserResult?.navigated === true) {
+          const page = typeof browserResult.observed?.url === 'string' && browserResult.observed.url.trim()
+            ? safeDetail(browserResult.observed.url, 160)
+            : undefined;
+          return page
+            ? `Opened ${page} in ${target}; nothing else was done.`
+            : `Opened the page in ${target}; nothing else was done.`;
         }
         return browserResult?.acted === false
           ? `Observed ${target}; nothing was clicked or changed.`

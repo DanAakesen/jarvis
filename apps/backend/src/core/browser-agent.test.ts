@@ -1,7 +1,8 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  createBrowserAgent, createFoundryBrowserTextModel, createJevBrowserPlanner, isNavigationOnlyGoal, navigationMatchesSnapshot,
+  createBrowserAgent, createFoundryBrowserTextModel, createJevBrowserPlanner,
+  detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
   type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
 } from './browser-agent.js';
 import { ToolRefusal } from './tool-registry.js';
@@ -107,30 +108,59 @@ describe('createFoundryBrowserTextModel returns three-state verification and use
   });
 });
 
-describe('navigation-only goal classification and URL matching stay conservative', () => {
-  it('accepts simple open goals and rejects multi-step, action, question, quoted, and secret goals', () => {
-    expect(isNavigationOnlyGoal('Open YouTube')).toBe(true);
+describe('navigation-only goal allowlist, URL matching, and interstitial detection stay conservative', () => {
+  it('accepts only open/go-to/visit + single URL or domain (+ optional generic noun) and rejects purpose clauses and Danish verb forms', () => {
+    expect(isNavigationOnlyGoal('Open example.org')).toBe(true);
     expect(isNavigationOnlyGoal('Go to https://www.youtube.com/')).toBe(true);
-    expect(isNavigationOnlyGoal('Åbn YouTube i browseren')).toBe(true);
-    expect(isNavigationOnlyGoal('Show the article')).toBe(true);
+    expect(isNavigationOnlyGoal('Visit dr.dk site')).toBe(true);
+    expect(isNavigationOnlyGoal('Åbn børsen.dk siden')).toBe(true);
+    expect(isNavigationOnlyGoal('Gå til example.dk.')).toBe(true);
 
-    expect(isNavigationOnlyGoal('Open YouTube and search for jazz')).toBe(false);
-    expect(isNavigationOnlyGoal('Åbn YouTube og søg efter jazz')).toBe(false);
-    expect(isNavigationOnlyGoal('Open YouTube, click Shorts')).toBe(false);
-    expect(isNavigationOnlyGoal('Open YouTube?')).toBe(false);
-    expect(isNavigationOnlyGoal('Open "YouTube"')).toBe(false);
-    expect(isNavigationOnlyGoal('Open the password page')).toBe(false);
+    // Purpose clauses (English and Danish) and Danish verb forms must go to the planner.
+    expect(isNavigationOnlyGoal('Go to example.org to pay my bill')).toBe(false);
+    expect(isNavigationOnlyGoal('Open example.org to purchase a charger')).toBe(false);
+    expect(isNavigationOnlyGoal('Gå til example.dk for at betale regningen')).toBe(false);
+    expect(isNavigationOnlyGoal('Åbn shop.dk for at købe mælk')).toBe(false);
+    expect(isNavigationOnlyGoal('Åbn shop.dk købe')).toBe(false);
+
+    expect(isNavigationOnlyGoal('Open YouTube')).toBe(false);
+    expect(isNavigationOnlyGoal('Open example.org and click Buy')).toBe(false);
+    expect(isNavigationOnlyGoal('Open example.org?')).toBe(false);
+    expect(isNavigationOnlyGoal('Open "example.org"')).toBe(false);
+    expect(isNavigationOnlyGoal('Open https://example.org/password')).toBe(false);
     expect(isNavigationOnlyGoal('Click Continue')).toBe(false);
   });
 
-  it('matches same-host navigation with www normalization and rejects host redirects or HTTPS downgrades', () => {
+  it('matches same-host navigation with exact non-root paths and detects login, consent, and error interstitials', () => {
     expect(navigationMatchesSnapshot('https://youtube.com', 'https://www.youtube.com/')).toBe(true);
-    expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/docs/intro?tab=1')).toBe(true);
+    expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/docs/?tab=1')).toBe(true);
     expect(navigationMatchesSnapshot('https://example.org/search?q=jazz', 'https://example.org/search?q=jazz&sort=top')).toBe(true);
 
     expect(navigationMatchesSnapshot('https://youtube.com', 'https://accounts.google.com/signin')).toBe(false);
     expect(navigationMatchesSnapshot('https://example.org/docs', 'http://example.org/docs')).toBe(false);
+    expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/docs/intro')).toBe(false);
     expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/login')).toBe(false);
     expect(navigationMatchesSnapshot('https://example.org/search?q=jazz', 'https://example.org/search?q=pop')).toBe(false);
+
+    expect(detectBrowserInterstitial({
+      url: 'https://www.youtube.com/',
+      title: 'YouTube',
+      elements: [{ index: 0, role: 'link', name: 'Sign in', value: '' }, { index: 1, role: 'heading', name: 'Trending', value: '' }],
+    })).toBeUndefined();
+    expect(detectBrowserInterstitial({
+      url: 'https://example.org/login',
+      title: 'Sign in - Example',
+      elements: [{ index: 0, role: 'heading', name: 'Sign in', value: '' }],
+    })).toBe('login');
+    expect(detectBrowserInterstitial({
+      url: 'https://example.org/',
+      title: 'Before you continue',
+      elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+    })).toBe('consent');
+    expect(detectBrowserInterstitial({
+      url: 'https://example.org/docs',
+      title: 'Example',
+      elements: [{ index: 0, role: 'heading', name: '404 Page Not Found', value: '' }],
+    })).toBe('error');
   });
 });

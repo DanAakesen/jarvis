@@ -244,6 +244,8 @@ export interface BrowserTaskResult {
   readonly status: 'completed' | 'not_completed' | 'unverified';
   readonly verification?: 'unavailable';
   readonly acted?: boolean;
+  readonly navigated?: boolean;
+  readonly interstitial?: BrowserInterstitialKind;
   readonly browser: BrowserTargetLabel;
   readonly tabId: string;
   readonly steps: number;
@@ -1062,31 +1064,47 @@ interface BrowserRunProgress {
   inFlight?: 'open' | 'act' | undefined;
 }
 
-const navigationNonSimpleActionPattern = /\b(?:click|tap|press|type|enter|fill|select|choose|search|find|look\s+up|check|read|summarize|summarise|tell|what|who|when|where|why|how|scroll|close|sign\s+in|log\s+in|login|play|pause|watch|buy|book|order|send|submit|post|delete|download|upload|copy|paste|save|print|refresh|reload|compare|extract|list|count|verify|confirm|reply|compose|create|edit|update|change|switch|turn|enable|disable|add|remove|then|after|before|while|until|klik|tryk|skriv|søg|læs|tjek|opsummer|fortæl|hvad|hvem|hvornår|hvor|hvorfor|hvordan|rul|luk|log\s+ind|afspil|køb|bestil|slet|hent|gem|derefter|bagefter|og\s+så)\b/iu;
-const navigationOpenBrowserPrefixEn = /^(?:please\s+)?(?:(?:open|launch)\s+(?:the\s+)?(?:internal\s+browser|browser|chrome|new\s+tab|tab)\s+and\s+)?(?:open|go\s+to|navigate\s+to|visit|load|show(?:\s+me)?|take\s+me\s+to|bring\s+up)\s+(.+)$/iu;
-const navigationOpenBrowserPrefixDa = /^(?:venligst\s+)?(?:åbn\s+(?:den\s+interne\s+browser|browseren|chrome|en\s+ny\s+fane|fanen)\s+og\s+)?(?:åbn|gå\s+til|naviger\s+til|besøg|indlæs|vis(?:\s+mig)?)\s+(.+)$/iu;
+const navigationOnlyGoalPattern =
+  /^(?:(?:please|venligst)\s+)?(?:open|go\s+to|navigate\s+to|visit|load|åbn|gå\s+til|naviger\s+til|besøg|indlæs)\s+(\S+)(?:\s+(?:page|site|website|webpage|side|siden|hjemmeside|hjemmesiden))?$/iu;
+const domainHostnamePattern =
+  /^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59})$/iu;
+const bareDomainTargetPattern =
+  /^((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:[\p{L}]{2,24}|xn--[a-z0-9]{2,59}))(?::\d{1,5})?(?:\/[^\s"'`“”<>?]*)?$/iu;
+
+function isSingleUrlOrDomain(target: string): boolean {
+  if (/^https?:\/\//iu.test(target)) {
+    const valid = safeUrl(target);
+    if (!valid) return false;
+    try {
+      const host = new URL(valid).hostname;
+      return domainHostnamePattern.test(host);
+    } catch {
+      return false;
+    }
+  }
+  if (target.includes('://') || target.includes('@')) return false;
+  const match = bareDomainTargetPattern.exec(target);
+  if (!match) return false;
+  return safeUrl(`https://${target}`) !== undefined;
+}
 
 /**
- * Conservatively identifies a single-intent navigation goal (for example "Open example.org",
- * "Go to https://example.org", "Open the browser and go to example.org", "Åbn dr.dk").
- * Multi-step, quoted, questioning, sensitive, or ambiguous goals return `false` so they still go through
- * the planner and verifier.
+ * Strict allowlist for single-intent navigation goals: an English or Danish open/go-to/visit verb
+ * followed by a single HTTP(S) URL or domain, optionally followed by one generic noun
+ * (page/site/side/siden), and nothing after it. Anything else goes through the planner and verifier.
  */
 export function isNavigationOnlyGoal(goal: string): boolean {
   const trimmed = goal.trim();
   if (!trimmed || trimmed.length > 160) return false;
+  if (trimmed.endsWith('?')) return false;
   if (secretRequest(trimmed)) return false;
   if (/["'`“”\r\n]/u.test(trimmed)) return false;
-  const withoutUrl = trimmed.replace(/\bhttps?:\/\/[^\s"'`“”<>]+/giu, 'url');
-  if (/[?;:]/u.test(withoutUrl)) return false;
-  if (navigationNonSimpleActionPattern.test(withoutUrl)) return false;
-  const match = navigationOpenBrowserPrefixEn.exec(withoutUrl) ?? navigationOpenBrowserPrefixDa.exec(withoutUrl);
+  const withoutTerminalPunctuation = trimmed.replace(/(?<![.!])[.!]$/u, '');
+  const match = navigationOnlyGoalPattern.exec(withoutTerminalPunctuation);
   if (!match) return false;
-  const destination = match[1]?.trim() ?? '';
-  if (!destination) return false;
-  // Any remaining conjunction or comma indicates a compound or multi-step goal.
-  if (/\b(?:and|og)\b|,/iu.test(destination)) return false;
-  return true;
+  const target = match[1]?.trim() ?? '';
+  if (!target) return false;
+  return isSingleUrlOrDomain(target);
 }
 
 function normalizeNavigationHost(hostname: string): string {
@@ -1114,11 +1132,48 @@ export function navigationMatchesSnapshot(requestedUrl: string, observedUrl: str
   if (requested.port !== observed.port) return false;
   const reqPath = normalizeNavigationPath(requested.pathname);
   const obsPath = normalizeNavigationPath(observed.pathname);
-  if (reqPath !== '/' && obsPath !== reqPath && !obsPath.startsWith(`${reqPath}/`)) return false;
+  if (reqPath !== '/' && obsPath !== reqPath) return false;
   for (const [key, value] of requested.searchParams) {
     if (!observed.searchParams.getAll(key).includes(value)) return false;
   }
   return true;
+}
+
+export type BrowserInterstitialKind = 'login' | 'consent' | 'error';
+
+const loginPathPattern = /(?:^|\/)(?:login|log-in|signin|sign-in|logind|log-ind|auth|oauth|oauth2|sso|saml|authenticate|session\/new|accounts?\/(?:login|signin|sign-in))(?:\/|$)/iu;
+const consentPathPattern = /(?:^|\/)(?:consent|cookie-consent|cookies\/consent|privacy-consent|captcha|challenge|cdn-cgi\/challenge)(?:\/|$)/iu;
+const errorPathPattern = /(?:^|\/)(?:error|400|401|403|404|500|502|503|504|not-found|not_found|access-denied|forbidden|maintenance)(?:\/|$)/iu;
+
+const loginTitlePattern = /(?<![\p{L}\p{N}])(?:sign\s+in|log\s+in|log\s+ind|login|authenticate|authentication\s+required|two-factor|verify\s+your\s+identity)(?![\p{L}\p{N}])/iu;
+const consentTitlePattern = /(?<![\p{L}\p{N}])(?:before\s+you\s+continue|cookie\s+(?:consent|settings|preferences)|samtykke|just\s+a\s+moment|attention\s+required|verify\s+you\s+are\s+human|are\s+you\s+a\s+robot|access\s+verification)(?![\p{L}\p{N}])/iu;
+const errorTitlePattern = /(?<![\p{L}\p{N}])(?:400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|404(?:\s+not\s+found)?|500\s+internal|502\s+bad\s+gateway|503\s+service|504\s+gateway|page\s+not\s+found|not\s+found|access\s+denied|forbidden|server\s+error|bad\s+gateway|service\s+unavailable|something\s+went\s+wrong|site\s+can['’]t\s+be\s+reached|this\s+page\s+isn['’]t\s+working|siden\s+(?:blev\s+)?ikke\s+fundet|ingen\s+adgang|fejl\s+(?:400|401|403|404|500|502|503|504))(?![\p{L}\p{N}])/iu;
+
+/** Detects obvious sign-in, consent/challenge, or error interstitials from the observed snapshot URL, title, and headings/controls. */
+export function detectBrowserInterstitial(snapshot: Pick<BrowserSnapshot, 'url' | 'title' | 'elements'>): BrowserInterstitialKind | undefined {
+  let pathname: string;
+  try {
+    pathname = new URL(snapshot.url).pathname;
+  } catch {
+    return 'error';
+  }
+  const title = snapshot.title.trim();
+  const headings = snapshot.elements
+    .filter((element) => element.role === 'heading')
+    .map((element) => element.name);
+  const hasPasswordControl = snapshot.elements.some((element) =>
+    (element.role === 'password' || element.role === 'textbox') && sensitiveTarget(element));
+
+  if (errorPathPattern.test(pathname) || errorTitlePattern.test(title) || headings.some((heading) => errorTitlePattern.test(heading))) {
+    return 'error';
+  }
+  if (loginPathPattern.test(pathname) || loginTitlePattern.test(title) || hasPasswordControl || headings.some((heading) => loginTitlePattern.test(heading))) {
+    return 'login';
+  }
+  if (consentPathPattern.test(pathname) || consentTitlePattern.test(title) || headings.some((heading) => consentTitlePattern.test(heading))) {
+    return 'consent';
+  }
+  return undefined;
 }
 
 function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress): BrowserExecutor {
@@ -1799,9 +1854,10 @@ export function createBrowserAgent(
       progress,
     };
     let stepLimitError: ToolFailure | undefined;
+    let formattedOutcomeError: ToolFailure | undefined;
     const postSideEffectMessage = (error: unknown): string | undefined => {
       if (!progress.navigatedUrl && !runState.acted) return undefined;
-      if (error instanceof ToolRefusal || error === stepLimitError) return undefined;
+      if (error instanceof ToolRefusal || error === stepLimitError || error === formattedOutcomeError) return undefined;
       const displayUrl = progress.navigatedUrl
         ? cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)
         : undefined;
@@ -1895,17 +1951,22 @@ export function createBrowserAgent(
         const snapshot = progress.initialSnapshot ?? await executor.snapshot(tab.id, deadline);
         refuseGmailComputerAccess(snapshot.url, snapshot.title);
         runState.lastSnapshot = snapshot;
-        if (snapshot.tabId === tab.id && navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url)) {
+        if (snapshot.tabId === tab.id
+            && snapshot.elements.length > 0
+            && navigationMatchesSnapshot(progress.navigatedUrl, snapshot.url)
+            && detectBrowserInterstitial(snapshot) === undefined) {
           const displayUrl = cleanObservedText(redactObservedUrl(snapshot.url), 160);
           last = { browser: target.label, step: 1, action: 'open', detail: 'Opened the requested page.' };
           await publishProgress(request, viewId, { ...last, final: true }, deadline, created);
           return {
             status: 'completed',
+            acted: false,
+            navigated: true,
             browser: target.label,
             tabId: tab.id,
             steps: 1,
             observed: formatObservedSnapshot(snapshot),
-            result: `Opened ${displayUrl} in ${target.phrase}.`,
+            result: `Opened ${displayUrl} in ${target.phrase}; nothing else was done.`,
           };
         }
       }
@@ -1930,8 +1991,16 @@ export function createBrowserAgent(
         if (result.verification === 'unavailable') {
           if (progress.navigatedUrl && !runState.acted) {
             const displayUrl = cleanObservedText(redactObservedUrl(runState.lastSnapshot?.url ?? progress.navigatedUrl), 160);
+            const interstitial = runState.lastSnapshot ? detectBrowserInterstitial(runState.lastSnapshot) : undefined;
+            const lead = interstitial === 'login'
+              ? `Reached a sign-in page at ${displayUrl} in ${target.phrase} instead, and completion verification was unavailable`
+              : interstitial === 'consent'
+                ? `Reached a consent page at ${displayUrl} in ${target.phrase} instead, and completion verification was unavailable`
+                : interstitial === 'error'
+                  ? `Reached an error page at ${displayUrl} in ${target.phrase} instead, and completion verification was unavailable`
+                  : `Opened ${displayUrl} in ${target.phrase}, but completion verification was unavailable`;
             const message = cleanObservedText(
-              `Opened ${displayUrl} in ${target.phrase}, but completion verification was unavailable. Check the page before repeating.`,
+              `${lead}; nothing was clicked or changed. Check the page before repeating.`,
               490,
             );
             last = { ...last, detail: message };
@@ -1939,6 +2008,9 @@ export function createBrowserAgent(
             return {
               status: 'unverified',
               verification: 'unavailable',
+              acted: false,
+              navigated: true,
+              ...(interstitial ? { interstitial } : {}),
               browser: target.label,
               tabId: tab.id,
               steps: step,
@@ -1953,10 +2025,11 @@ export function createBrowserAgent(
             const donePart = displayUrl
               ? `Opened ${displayUrl} in ${target.phrase} and already ran page actions`
               : `Already ran page actions in ${target.phrase}`;
-            throw new ToolFailure(
+            formattedOutcomeError = new ToolFailure(
               cleanObservedText(`${donePart}, but completion verification was unavailable. Check the page before repeating.`, 490),
               { outcomeUnknown: true },
             );
+            throw formattedOutcomeError;
           }
           throw new ToolFailure('Completion verification was unavailable; nothing was clicked or changed.');
         }
