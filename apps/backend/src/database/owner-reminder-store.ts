@@ -166,6 +166,23 @@ function mapClaimedDelivery(row: OwnerReminderDeliveryDatabaseRow): ClaimedOwner
   };
 }
 
+const cancelPendingDeliveries = `
+  -- Every descendant points directly to its series, even after another snooze.
+  DECLARE @cancelledIds TABLE (id uniqueidentifier PRIMARY KEY);
+  INSERT @cancelledIds VALUES (@id);
+  IF @state=N'cancelled'
+    UPDATE dbo.owner_reminder_schedules
+    SET state=N'cancelled', reason=N'cancelled', next_attempt_at=NULL,
+        claim_token=NULL, lease_until=NULL, updated_at=SYSUTCDATETIME()
+    OUTPUT inserted.id INTO @cancelledIds
+    WHERE owner_object_id=@owner AND snooze_series_id=@id AND state IN (N'scheduled',N'retrying',N'sending');
+  UPDATE dbo.owner_reminder_deliveries
+    SET state = N'suppressed', last_result = N'cancelled',
+        completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
+        next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
+    WHERE owner_object_id = @owner AND reminder_id IN (SELECT id FROM @cancelledIds)
+      AND state IN (N'pending', N'retrying');`;
+
 export function createOwnerReminderStore(
   pool: sql.ConnectionPool,
   ownerObjectId: string,
@@ -199,7 +216,7 @@ export function createOwnerReminderStore(
       .input('kind', sql.NVarChar(16), kind ?? null)
       .query<{ cancelled: boolean }>(`SET XACT_ABORT ON;
         BEGIN TRANSACTION;
-        DECLARE @cancelled int;
+        DECLARE @cancelled int, @state nvarchar(16)=N'cancelled';
         UPDATE dbo.owner_reminder_schedules
           SET state = N'cancelled', reason = @reason,
             next_attempt_at = NULL, claim_token = NULL, lease_until = NULL,
@@ -209,20 +226,7 @@ export function createOwnerReminderStore(
         SET @cancelled = @@ROWCOUNT;
         IF @cancelled = 1
         BEGIN
-          -- Every descendant points directly to its series, even after another snooze.
-          DECLARE @cancelledIds TABLE (id uniqueidentifier PRIMARY KEY);
-          INSERT @cancelledIds VALUES (@id);
-          UPDATE dbo.owner_reminder_schedules
-            SET state=N'cancelled', reason=N'cancelled', next_attempt_at=NULL,
-                claim_token=NULL, lease_until=NULL, updated_at=SYSUTCDATETIME()
-            OUTPUT inserted.id INTO @cancelledIds
-            WHERE owner_object_id=@owner AND snooze_series_id=@id AND state IN (N'scheduled',N'retrying',N'sending');
-          UPDATE dbo.owner_reminder_deliveries
-            SET state = N'suppressed', last_result = N'cancelled',
-                completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
-                next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
-            WHERE owner_object_id = @owner AND reminder_id IN (SELECT id FROM @cancelledIds)
-              AND state IN (N'pending', N'retrying');
+          ${cancelPendingDeliveries}
         END
         COMMIT TRANSACTION;
         SELECT CONVERT(bit, @cancelled) AS cancelled;`);
@@ -448,12 +452,9 @@ export function createOwnerReminderStore(
             AND state = N'sending' AND claim_token = @claimToken;
         SET @finished = @@ROWCOUNT;
         IF @finished = 1 AND @state IN (N'cancelled', N'failed', N'suppressed')
-          UPDATE dbo.owner_reminder_deliveries
-            SET state = N'suppressed', last_result = N'cancelled',
-                completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
-                next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
-            WHERE owner_object_id = @owner AND reminder_id = @id
-              AND state IN (N'pending', N'retrying');
+        BEGIN
+          ${cancelPendingDeliveries}
+        END
         COMMIT TRANSACTION;
         SELECT CONVERT(bit, @finished) AS finished;`);
       return recordset[0]?.finished === true;

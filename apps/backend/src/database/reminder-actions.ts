@@ -64,10 +64,12 @@ export function createReminderActions(pool: sql.ConnectionPool, owner: string): 
         .input('outcome', sql.VarChar(16), outcome).input('fireAt', sql.DateTime2, fireAt)
         .input('local', sql.Char(5), fireAt ? localTimeLabel(fireAt) : null)
         .input('key', sql.Char(64), randomBytes(32).toString('hex'))
-        .query<{ claimed: boolean }>(`SET XACT_ABORT ON;
+        .query<{ fireAt: Date | null }>(`SET XACT_ABORT ON;
           BEGIN TRANSACTION;
-          DECLARE @claimed bit=0;
-          UPDATE a SET outcome=@outcome, snoozed_until=@fireAt, claimed_at=SYSUTCDATETIME()
+          DECLARE @claimed bit=0, @repeatAt datetime2(7);
+          UPDATE a SET outcome=@outcome, snoozed_until=@fireAt, claimed_at=SYSUTCDATETIME(),
+            @repeatAt=CASE WHEN s.state=N'scheduled' THEN s.fire_at
+                           WHEN series.state=N'scheduled' THEN series.fire_at END
             ${sources('WITH (UPDLOCK,HOLDLOCK)')}
             AND a.outcome IS NULL AND ${current}
             AND (@fireAt IS NULL OR p.id IS NULL OR (SELECT COUNT(*) FROM dbo.proactive_reminders WITH (UPDLOCK,HOLDLOCK)
@@ -75,15 +77,19 @@ export function createReminderActions(pool: sql.ConnectionPool, owner: string): 
           IF @@ROWCOUNT=1
           BEGIN
             SET @claimed=1;
-            IF @fireAt IS NOT NULL
+            -- The series reaches the owner first. Return and persist that time, even on a re-snooze.
+            IF @repeatAt <= @fireAt
+            BEGIN
+              SET @fireAt=@repeatAt;
+              UPDATE dbo.reminder_actions SET snoozed_until=@fireAt WHERE owner_object_id=@owner AND id=@id;
+            END
+            ELSE IF @fireAt IS NOT NULL
             BEGIN
               IF EXISTS (SELECT 1 FROM dbo.reminder_actions WHERE id=@id AND owner_object_id=@owner AND occurrence_at IS NOT NULL)
                 INSERT dbo.owner_reminder_schedules
                   (id,owner_object_id,idempotency_key,task_identity,task_title,fire_at,local_time,snooze_target,snooze_series_id)
                   SELECT NEWID(),@owner,@key,s.task_identity,s.task_title,@fireAt,@local,a.target_hash,
-                    COALESCE(s.snooze_series_id, CASE WHEN s.cadence IS NOT NULL THEN s.id END) ${sources()}
-                    -- A regular repeat already due at this instant supplies the follow-up.
-                    AND NOT (s.state=N'scheduled' AND s.fire_at=@fireAt);
+                    COALESCE(s.snooze_series_id, CASE WHEN s.cadence IS NOT NULL THEN s.id END) ${sources()};
               ELSE
                 INSERT dbo.proactive_reminders
                   (id,owner_object_id,reminder_key,original_key,deadline_alert_key,fire_at,due_at,title,snooze_target,state)
@@ -92,8 +98,8 @@ export function createReminderActions(pool: sql.ConnectionPool, owner: string): 
             END
           END
           COMMIT TRANSACTION;
-          SELECT @claimed AS claimed;`);
-      return recordset[0]?.claimed === true;
+          IF @claimed=1 SELECT @fireAt AS fireAt;`);
+      return recordset?.[0];
     },
     async finish(id, result) {
       const update = await request(id).input('result', sql.VarChar(16), result)

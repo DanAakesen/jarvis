@@ -91,10 +91,8 @@ async function deliveredOwnerReminder(
     now: at,
     leaseUntil: new Date(at.getTime() + nativeLeaseMs),
   });
-  // A failure to attach buttons must never strand a claimed delivery.
   const actionId = !request.eventAlert && metadata.targetHash && claimed.some(d => d.reminderActions && d.showActions)
-    ? await actions?.prepare(metadata.scheduleId, request.itemId, metadata.targetHash, metadata.occurrenceAt)
-      .catch(() => undefined) : undefined;
+    ? await actions?.prepare(metadata.scheduleId, request.itemId, metadata.targetHash, metadata.occurrenceAt) : undefined;
   let attempted = 0;
   let unresolved = false;
   for (const delivery of claimed) {
@@ -198,8 +196,19 @@ export function createNativeProactiveDelivery(
   now: () => Date,
   ownerDeliveries?: OwnerReminderDeliveryStore,
   automaticReceipts?: AutomaticReminderReceipts,
-  actions?: Pick<ReminderActions, 'prepare'>,
+  reminderActions?: Pick<ReminderActions, 'prepare'>,
+  onActionSaveFailure?: () => void,
 ) {
+  // A failure to attach buttons must never strand a claimed delivery.
+  const actions = reminderActions && {
+    async prepare(...args: Parameters<ReminderActions['prepare']>) {
+      try { return await reminderActions.prepare(...args); }
+      catch {
+        onActionSaveFailure?.();
+        return undefined;
+      }
+    },
+  };
   return {
     async hasRecipients(): Promise<boolean> { return (await services.store.list(owner)).length > 0; },
     async send(request: SystemPushRequest, signal: AbortSignal): Promise<SystemPushOutcome | undefined> {

@@ -1921,6 +1921,7 @@ try {
       ownerReminderStore,
       database ? createAutomaticReminderReceipts(database.pool, config.auth.ownerObjectId) : undefined,
       reminderActions,
+      () => logger.warn('reminder.action_save_failed'),
     )
     : undefined;
   const alertPushSender = alertPushStore && config.staticWebAppOrigin

@@ -127,9 +127,9 @@ describe('reminder answers', () => {
       prepare: async () => undefined,
       read: async () => ({ ...row }),
       claim: async (_id, outcome, fireAt) => {
-        if (row.outcome) return false;
+        if (row.outcome) return undefined;
         Object.assign(row, { outcome, fireAt });
-        return true;
+        return { fireAt };
       },
       finish: async (_id, outcome) => { row.outcome = outcome; },
     };

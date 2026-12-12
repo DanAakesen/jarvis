@@ -24,7 +24,7 @@ export interface ReminderAction {
 export interface ReminderActions {
   prepare(reminderId: string, itemId: string, targetHash: string, occurrence?: Date): Promise<string | undefined>;
   read(id: string): Promise<ReminderAction | undefined>;
-  claim(id: string, outcome: Claim, fireAt: Date | null): Promise<boolean>;
+  claim(id: string, outcome: Claim, fireAt: Date | null): Promise<{ fireAt: Date | null } | undefined>;
   finish(id: string, result: Completion): Promise<void>;
 }
 
@@ -76,13 +76,15 @@ export async function answerReminder(
   const task = matches.length === 1 ? matches[0] : undefined;
   const claim = fireAt ? 'moved' : task ? 'completing' : 'stopped';
   // The SQL claim fences other devices. A vault write uses its own exact line/version check.
-  if (!await actions.claim(id, claim, fireAt)) {
+  const claimed = await actions.claim(id, claim, fireAt);
+  if (!claimed) {
     const latest = await actions.read(id);
     return latest && !latest.outcome ? { status: 'busy' } : existing(latest);
   }
   if (fireAt) {
-    wake(fireAt);
-    return { status: 'moved', fireAt: fireAt.toISOString() };
+    if (!claimed.fireAt) return { status: 'unverified' };
+    wake(claimed.fireAt);
+    return { status: 'moved', fireAt: claimed.fireAt.toISOString() };
   }
   if (!task) return { status: 'stopped' };
 
