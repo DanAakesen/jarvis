@@ -63,8 +63,7 @@ enum JarvisViewTypeProbe {
         let name = String(reflecting: type)
         let depth = nesting(of: name)
         // Every erased type once, for CI to read from the Simulator's app container.
-        let line = "length=\(name.count) depth=\(depth) \(name.prefix(160))
-"
+        let line = "length=\(name.count) depth=\(depth) \(name.prefix(160))\n"
         let log = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("view-types.log")
         if let handle = try? FileHandle(forWritingTo: log) {
             handle.seekToEndOfFile()
