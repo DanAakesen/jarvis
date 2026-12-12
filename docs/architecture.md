@@ -164,6 +164,8 @@ Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.
 
+Tags (`GET /notes/tags`, `GET /notes?tag=`) are parsed from the indexed chunk text (`vault_chunks`) and cached per note blob in the backend process; only notes whose indexed blob changed are read again. They find code on their own and do not touch link extraction, so the index's link rows and the graph are unchanged. Attachments are Git blobs in the note's folder, written as one commit through the Git tree rewrite the folder routes use (`rewriteTree`); reads go through the GitHub contents or blob API and are checked against the blob SHA. No new table or store.
+
 <a name="daily-integration-boundary"></a>
 
 ### Daily integration boundary
