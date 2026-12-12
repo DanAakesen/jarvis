@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { ownerSessionAuditReasons } from './auth/session/audit.js';
+import { browserVerificationFailureReasons } from './core/browser-agent.js';
 import {
   createLogger, createTelemetry, errorClassName, isRegisteredLogEvent, safeErrorFields, safeHistoricalLogFields,
 } from './logging.js';
@@ -282,6 +283,40 @@ describe('structured log export', () => {
       message: 'proactive.reminder_plan', properties: { service: 'jarvis-backend', ...fields },
     }));
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('exports only content-free browser verification failure diagnostics and accepts every browserVerificationFailureReason', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    for (const reason of browserVerificationFailureReasons) {
+      logger.warn({
+        surface: 'internal_browser',
+        model: 'gpt-6.1-terra',
+        reason,
+        statusCode: 400,
+        errorClass: 'TimeoutError',
+        url: 'https://private.example/secret?token=abc',
+        title: 'Private Page',
+        goal: 'Private Goal',
+        body: 'Private provider error body',
+      }, 'browser_do.verification_failed');
+    }
+    logger.warn({ surface: 'private', model: 'bad model name', reason: 'private', statusCode: 99, errorClass: 'bad class!' }, 'browser_do.verification_failed');
+    const parsed = records.map((r) => JSON.parse(r) as Record<string, unknown>);
+    expect(parsed.slice(0, browserVerificationFailureReasons.length).map((r) => r.reason)).toEqual([...browserVerificationFailureReasons]);
+    expect(parsed[0]).toMatchObject({
+      msg: 'browser_do.verification_failed',
+      surface: 'internal_browser',
+      model: 'gpt-6.1-terra',
+      statusCode: 400,
+      errorClass: 'TimeoutError',
+    });
+    expect(parsed.at(-1)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'browser_do.verification_failed',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|secret|token/iu);
   });
 
   it.each([

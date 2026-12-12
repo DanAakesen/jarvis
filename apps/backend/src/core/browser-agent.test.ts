@@ -1,6 +1,10 @@
 import type { FastifyRequest } from 'fastify';
-import { describe, expect, it } from 'vitest';
-import { createBrowserAgent, createJevBrowserPlanner, type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel } from './browser-agent.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createBrowserAgent, createFoundryBrowserTextModel, createJevBrowserPlanner,
+  detectBrowserInterstitial, isNavigationOnlyGoal, navigationMatchesSnapshot,
+  type BrowserJevPlanner, type BrowserSnapshot, type BrowserTextModel,
+} from './browser-agent.js';
 import { ToolRefusal } from './tool-registry.js';
 
 const live = () => new AbortController().signal;
@@ -31,7 +35,7 @@ describe('the browser planner refuses a goal that mentions a password or a card,
 describe('a browser task that cannot start says why and what to do', () => {
   const owner = '11111111-2222-4333-8444-555555555555';
   const idle: BrowserJevPlanner = { decide: async () => null };
-  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => false };
+  const text: BrowserTextModel = { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) };
 
   function run(tools: Record<string, unknown>, input: { goal: string; url?: string }) {
     const request = {
@@ -55,5 +59,108 @@ describe('a browser task that cannot start says why and what to do', () => {
     expect(error.message).toBe(
       'The external browser (Chrome) has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
     );
+  });
+});
+
+describe('createFoundryBrowserTextModel returns three-state verification and uses max_completion_tokens', () => {
+  const endpoint = 'https://example.services.ai.azure.com/api/projects/demo';
+  const auth = async () => 'fake-token';
+  const input = { goal: 'Click Continue', snapshot, model: 'gpt-6.1-terra' };
+
+  it('sends max_completion_tokens (never max_tokens) and parses complete vs not_complete', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      const complete = bodies.length === 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ complete }) } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const model = createFoundryBrowserTextModel(endpoint, auth, fetchImpl);
+    await expect(model.verifyCompletion(input, live())).resolves.toEqual({ status: 'complete' });
+    await expect(model.verifyCompletion(input, live())).resolves.toEqual({ status: 'not_complete' });
+    expect(bodies[0]).toMatchObject({ model: 'gpt-6.1-terra', max_completion_tokens: 500 });
+    expect(bodies[0]).not.toHaveProperty('max_tokens');
+  });
+
+  it('returns unavailable with structured diagnostics instead of false on provider, auth, timeout, and malformed-output failures', async () => {
+    const cases: Array<[string, () => Promise<unknown>, Record<string, unknown>]> = [
+      ['auth_unavailable', () => createFoundryBrowserTextModel(endpoint, async () => { throw new Error('token failed'); }, vi.fn() as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'auth_unavailable', errorClass: 'Error' }],
+      ['http_400', () => createFoundryBrowserTextModel(endpoint, auth, (async () => new Response('{"error":"bad"}', { status: 400, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'http_error', statusCode: 400 }],
+      ['http_429', () => createFoundryBrowserTextModel(endpoint, auth, (async () => new Response('rate limited', { status: 429 })) as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'http_error', statusCode: 429 }],
+      ['invalid_json', () => createFoundryBrowserTextModel(endpoint, auth, (async () => new Response(JSON.stringify({ choices: [{ message: { content: 'not json' } }] }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'invalid_json' }],
+      ['invalid_shape', () => createFoundryBrowserTextModel(endpoint, auth, (async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"done":true}' } }] }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'invalid_shape' }],
+      ['empty_response', () => createFoundryBrowserTextModel(endpoint, auth, (async () => new Response(JSON.stringify({ choices: [{ message: { content: '   ' } }] }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'empty_response' }],
+      ['timeout', () => createFoundryBrowserTextModel(endpoint, auth, (async () => { throw new DOMException('timed out', 'TimeoutError'); }) as unknown as typeof fetch).verifyCompletion(input, live()),
+        { status: 'unavailable', reason: 'timeout', errorClass: 'DOMException' }],
+    ];
+    for (const [, runCase, expected] of cases) {
+      await expect(runCase()).resolves.toMatchObject(expected);
+    }
+  });
+});
+
+describe('navigation-only goal allowlist, URL matching, and interstitial detection stay conservative', () => {
+  it('accepts only open/go-to/visit + single URL or domain (+ optional generic noun) and rejects purpose clauses and Danish verb forms', () => {
+    expect(isNavigationOnlyGoal('Open example.org')).toBe(true);
+    expect(isNavigationOnlyGoal('Go to https://www.youtube.com/')).toBe(true);
+    expect(isNavigationOnlyGoal('Visit dr.dk site')).toBe(true);
+    expect(isNavigationOnlyGoal('Åbn børsen.dk siden')).toBe(true);
+    expect(isNavigationOnlyGoal('Gå til example.dk.')).toBe(true);
+
+    // Purpose clauses (English and Danish) and Danish verb forms must go to the planner.
+    expect(isNavigationOnlyGoal('Go to example.org to pay my bill')).toBe(false);
+    expect(isNavigationOnlyGoal('Open example.org to purchase a charger')).toBe(false);
+    expect(isNavigationOnlyGoal('Gå til example.dk for at betale regningen')).toBe(false);
+    expect(isNavigationOnlyGoal('Åbn shop.dk for at købe mælk')).toBe(false);
+    expect(isNavigationOnlyGoal('Åbn shop.dk købe')).toBe(false);
+
+    expect(isNavigationOnlyGoal('Open YouTube')).toBe(false);
+    expect(isNavigationOnlyGoal('Open example.org and click Buy')).toBe(false);
+    expect(isNavigationOnlyGoal('Open example.org?')).toBe(false);
+    expect(isNavigationOnlyGoal('Open "example.org"')).toBe(false);
+    expect(isNavigationOnlyGoal('Open https://example.org/password')).toBe(false);
+    expect(isNavigationOnlyGoal('Click Continue')).toBe(false);
+  });
+
+  it('matches same-host navigation with exact non-root paths and detects login, consent, and error interstitials', () => {
+    expect(navigationMatchesSnapshot('https://youtube.com', 'https://www.youtube.com/')).toBe(true);
+    expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/docs/?tab=1')).toBe(true);
+    expect(navigationMatchesSnapshot('https://example.org/search?q=jazz', 'https://example.org/search?q=jazz&sort=top')).toBe(true);
+
+    expect(navigationMatchesSnapshot('https://youtube.com', 'https://accounts.google.com/signin')).toBe(false);
+    expect(navigationMatchesSnapshot('https://example.org/docs', 'http://example.org/docs')).toBe(false);
+    expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/docs/intro')).toBe(false);
+    expect(navigationMatchesSnapshot('https://example.org/docs', 'https://example.org/login')).toBe(false);
+    expect(navigationMatchesSnapshot('https://example.org/search?q=jazz', 'https://example.org/search?q=pop')).toBe(false);
+
+    expect(detectBrowserInterstitial({
+      url: 'https://www.youtube.com/',
+      title: 'YouTube',
+      elements: [{ index: 0, role: 'link', name: 'Sign in', value: '' }, { index: 1, role: 'heading', name: 'Trending', value: '' }],
+    })).toBeUndefined();
+    expect(detectBrowserInterstitial({
+      url: 'https://example.org/login',
+      title: 'Sign in - Example',
+      elements: [{ index: 0, role: 'heading', name: 'Sign in', value: '' }],
+    })).toBe('login');
+    expect(detectBrowserInterstitial({
+      url: 'https://example.org/',
+      title: 'Before you continue',
+      elements: [{ index: 0, role: 'button', name: 'Accept all', value: '' }],
+    })).toBe('consent');
+    expect(detectBrowserInterstitial({
+      url: 'https://example.org/docs',
+      title: 'Example',
+      elements: [{ index: 0, role: 'heading', name: '404 Page Not Found', value: '' }],
+    })).toBe('error');
   });
 });

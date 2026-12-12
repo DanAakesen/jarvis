@@ -842,6 +842,8 @@ export interface UsageReport {
 
 export type JarvisActivitySource = 'chat' | 'voice';
 export type JarvisActivityOutcome = 'ok' | 'refused' | 'error';
+
+export type JarvisToolCallStatus = 'opened_unverified';
 export const jarvisWorkActivityKinds: readonly [
   'vault_search', 'repo_read', 'repo_search', 'web_search', 'task', 'other',
 ];
@@ -876,6 +878,7 @@ export type JarvisActivityEvent =
     toolName: string;
     messageId?: string;
     outcome: JarvisActivityOutcome;
+    status?: JarvisToolCallStatus;
   };
 
 export function isJarvisActivityEvent(value: unknown): value is JarvisActivityEvent;

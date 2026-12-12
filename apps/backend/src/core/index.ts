@@ -1,6 +1,7 @@
 import { backendLogAuthorizationSchema } from '../operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
-import { generatedViewSchema, isGeneratedView } from '@jarvis/contracts';
+import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
+import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
@@ -271,11 +272,15 @@ export const coreModule: BackendModule = {
         // The PI door says a call belongs to a spoken turn; only its in-process identity gets this far with a PI header.
         const source = voiceItemHeader !== undefined || (piHeader === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice') ? 'voice' : 'chat';
         const activityMessage = validMessageId ? { messageId: messageId! } : {};
-        const activity = (type: 'tool-call-started' | 'tool-call-finished' | 'failed', outcome?: ToolCallOutcome) => {
+        const activity = (type: 'tool-call-started' | 'tool-call-finished' | 'failed', outcome?: ToolCallOutcome, status?: JarvisToolCallStatus) => {
           if (type === 'tool-call-started') {
             app.jarvisActivityHub.publish({ type, activityId, source, toolName: tool.name, ...activityMessage });
           } else if (type === 'tool-call-finished') {
-            app.jarvisActivityHub.publish({ type, activityId, source, toolName: tool.name, outcome: outcome ?? 'error', ...activityMessage });
+            app.jarvisActivityHub.publish({
+              type, activityId, source, toolName: tool.name, outcome: outcome ?? 'error',
+              ...(status === undefined ? {} : { status }),
+              ...activityMessage,
+            });
           } else {
             app.jarvisActivityHub.publish({ type, activityId, source });
           }
@@ -349,13 +354,18 @@ export const coreModule: BackendModule = {
           reply.raw.removeListener('close', abortOnClose);
         }
         if (validMessageId) {
+          const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
+            (tool.name === 'browser_do' || tool.name === 'browser_do_shared') &&
+            isOpenedUnverifiedBrowserResult(result)
+            ? 'opened_unverified'
+            : undefined;
           try {
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,
               arguments: tool.sensitive ? { redacted: true } : auditToolArguments(tool.name, request.body),
               result: tool.sensitive && tool.name !== 'image_generation'
-                ? { redacted: true }
+                ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
                 : auditToolResult(tool.name, outcome, result),
               outcome,
             });
@@ -364,7 +374,7 @@ export const coreModule: BackendModule = {
             // write that went through, so the reply stays what the tool made it and the lost audit row is reported here.
             request.log.error({ tool: tool.name, outcome, ...safeErrorFields(error) }, 'tool.audit_failed');
           }
-          activity('tool-call-finished', outcome);
+          activity('tool-call-finished', outcome, toolCallStatus);
         }
         const confirmation = confirmToolCall(tool.name, outcome, result, {
           effect: declaredEffectOf(tool, request.body),

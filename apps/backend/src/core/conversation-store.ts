@@ -52,6 +52,7 @@ export interface ConversationToolCall {
   readonly outcome: 'ok' | 'refused' | 'error';
   readonly taskId: string | null;
   readonly artifactId?: string;
+  readonly status?: 'opened_unverified';
 }
 
 export interface ConversationAttachmentReference {

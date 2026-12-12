@@ -118,7 +118,7 @@ const events = new Set([
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
   'inbox.write', 'inbox.tool', 'inbox.index_unavailable', 'inbox.triage', 'inbox.nudge',
-  'pc_act.step',
+  'pc_act.step', 'browser_do.verification_failed',
   'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
   'vision.watch', 'visual.path',
@@ -163,7 +163,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
+    'errorClass', 'surface', 'model', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
   return Object.fromEntries(Object.entries(safeFields(input)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
@@ -270,6 +270,14 @@ const piMcpChannels = new Set(['chat', 'voice', 'wake', 'smoke']);
 const piMcpProviders = new Set(['local', 'gh_', 'az_']);
 const piMcpReplayChecks = new Set(['on', 'no_id', 'id_reused']);
 const uuidShape = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
+/** Mirrors `browserVerificationFailureReasons` in `core/browser-agent.ts`. */
+const browserVerificationReasons = new Set([
+  'auth_unavailable', 'http_error', 'redirect', 'invalid_content_type',
+  'response_too_large', 'empty_response', 'invalid_json', 'invalid_shape',
+  'timeout', 'aborted', 'network_error',
+]);
+const browserSurfaces = new Set(['internal_browser', 'shared_internal_browser', 'chrome']);
+
 const piAzureCatalogueStates = new Set([
   'idle', 'ready', 'stale', 'starting', 'unreachable', 'empty', 'not_configured', 'not_searched',
 ]);
@@ -979,6 +987,28 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+  }
+  if (input.msg === 'browser_do.verification_failed') {
+    if (typeof input.reason === 'string' && browserVerificationReasons.has(input.reason)) fields.reason = input.reason;
+    if (Number.isInteger(input.statusCode) && Number(input.statusCode) >= 100 && Number(input.statusCode) <= 599) {
+      fields.statusCode = input.statusCode;
+    } else {
+      delete fields.statusCode;
+    }
+    if (typeof input.errorClass === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(input.errorClass)) {
+      fields.errorClass = input.errorClass;
+    }
+    if (typeof input.model === 'string' && /^[A-Za-z0-9._:-]{1,80}$/u.test(input.model)) {
+      fields.model = input.model;
+    }
+    if (typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) &&
+        input.durationMs >= 0 && input.durationMs <= 600_000) {
+      fields.durationMs = input.durationMs;
+    }
+    if (Number.isSafeInteger(input.step) && Number(input.step) >= 1 && Number(input.step) <= 20) {
+      fields.step = input.step;
+    }
+    if (typeof input.surface === 'string' && browserSurfaces.has(input.surface)) fields.surface = input.surface;
   }
   if (input.msg === 'pi.turn' || input.msg === 'voice.pi_turn') {
     if (input.channel === 'chat' || input.channel === 'voice') fields.channel = input.channel;
