@@ -82,6 +82,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   /** Writes a card to the Now feed; the low tier needs it. */
   nowCardFeed?: { record(alert: ActivityAlert): Promise<boolean> };
   /** Hands producers outside this module (webhook, alerts) the queue's entrance. */
+  pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   registerEventSink?: (sink: ProactiveEventSink) => void;
   background?: BrainControl;
   situation?: PiSituationService;
@@ -133,6 +134,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     if (context.findings.length) await alertHook?.(context);
   });
   const events = createEventPath({
+    pollWatches: options.pollWatches,
     enabled: options.eventsEnabled === true,
     settingsStore: options.settingsStore,
     googleApiClient: options.googleApiClient,

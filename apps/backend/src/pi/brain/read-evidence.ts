@@ -11,6 +11,14 @@ export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unk
   const verifiedAt = now.toISOString();
   function cite(row: Record<string, unknown>, source: string, ref: string, label: string, observedAt: string) {
     const receipt: PiProactiveEvidence = { source, ref, identity: ref, label, observedAt, verifiedAt };
+    if (source === 'notes' || source === 'calendar' || source === 'mail') {
+      const identity = typeof row.path === 'string' ? row.path :
+        typeof row.threadId === 'string' ? 'thread:' + row.threadId : ref;
+      const version = typeof row.sha === 'string' ? row.sha : typeof row.etag === 'string' ? row.etag : ref;
+      const basis = brain.basis ??= new Map();
+      basis.set(ref, { source, identity, version, verifiedAt });
+      basis.set(identity, { source, identity, version, verifiedAt });
+    }
     const existing = (brain.evidence ??= []);
     const evidence = { ...receipt, origin: 'direct' as const };
     // A later read of the same record must not void the tuple an earlier read handed the model: keep both, up to a few per record.

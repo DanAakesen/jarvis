@@ -50,6 +50,7 @@ export const priorityReasonLabels: Record<PriorityReason, string> = {
 export type ScoreMethod = 'model' | 'fallback';
 
 export interface EventPriority {
+  readonly contextHash?: string;
   /** Relevance at arrival, 0 to 100. The decayed value is computed when the queue is read. */
   readonly score: number;
   readonly reasons: readonly PriorityReason[];
@@ -68,6 +69,7 @@ export interface TrackRecord {
 
 /** The only thing a scorer sees about an event: metadata and a short plain-text summary, with a batch-local reference instead of any id. */
 export interface ScoreInput {
+  readonly related?: readonly number[];
   readonly ref: number;
   /** The event class as opaque data (`source:kind`). The policy text, not code, says which classes matter. */
   readonly signature: string;
