@@ -1,3 +1,4 @@
+import { jobQueue } from './job.js';
 import { isWatchChange } from '../watch/picture.js';
 import { randomUUID } from 'node:crypto';
 import type { XWatchlist } from '@jarvis/contracts';
@@ -10,14 +11,14 @@ import {
   afterHoldReceipt, backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt, isCorrectableHold, outreachRefusalReason, returnedHold,
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
-import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
+import { MAX_EVENT_ATTEMPTS, reviewExhausted } from '../../proactive/events/rules.js';
 import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
   eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  dayKey, isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -37,7 +38,7 @@ import {
 import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
-import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
+import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn, wakeDecisions } from './wake.js';
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
@@ -61,8 +62,6 @@ const morningRitualInstruction = 'Morning ritual: send exactly one short, person
 
 type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 'confirmation'>;
 
-/** A notice that could not be stored is tried again on later claims, at most this many claims in all, then given up. */
-const MAX_NOTICE_ATTEMPTS = MAX_EVENT_ATTEMPTS + 2;
 type HeldEvent = { readonly event: QueuedEvent; readonly held: { reason: OutreachHoldReason; code?: OutreachRefusalCode } };
 
 /** The one message for a batch of events whose held message PI could not complete (#2263): from their stored source and summary, never PI's draft; a generic push. */
@@ -113,9 +112,8 @@ function actionReceiptPushBody(actions: readonly ActionReceiptDetails[]): string
   return `${clipGraphemes(named, MAX_PUSH_BODY_CHARACTERS - suffix.length)}${suffix}`;
 }
 
-/** Delivery attempts per receipt group: after the nth failure the group waits this long, and after the last one it is given up. */
-const RECEIPT_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
-const MAX_RECEIPT_ATTEMPTS = RECEIPT_RETRY_MS.length + 1;
+/** Delivery attempts per receipt group: after the nth failure the group waits this long, and then it continues at the last interval. */
+const RECEIPT_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000, HOUR_MS, 6 * HOUR_MS] as const;
 type ReceiptDelivery = NonNullable<BrainCommsSend['delivery']>;
 
 interface ActionReceiptMessage { readonly text: string; readonly title: string; readonly actions: readonly ActionReceiptDetails[] }
@@ -396,79 +394,73 @@ export function createBrain(options: BrainOptions) {
     return { reason: outreachHeld ?? 'delivery_error', ...(holdCode ? { code: holdCode } : {}) };
   }
 
-  /**
-   * The wake told the owner something: a message of its own, or the receipt of what it changed. A stored action receipt is sent
-   * on a run of its own, so it is not in `run.sent`; a wake that acted must not be recorded as silence.
-   */
   const reachedOwner = (outcome: PiBrainRunResult, finalMessageSent = false) =>
-    outcome.run.sent.length > 0 || (outcome.run.actions?.length ?? 0) > 0 || finalMessageSent;
+    outcome.run.sent.length > 0 || Boolean(outcome.run.reported?.size) || finalMessageSent;
 
-  function digestResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
-    if (reachedOwner(outcome, finalMessageSent)) return 'digest sent outreach';
-    const held = heldOutreach(outcome);
-    return held ? digestHeldReceipt(held.reason, held.code) : 'digest chose silence';
-  }
-
-  /**
-   * Settles each wake event individually. An event is marked `background_outreach:sent` only when a delivered message cited it
-   * (or it was the sole event of an unattributed single-event send / action receipt); every other event records an explicit
-   * per-event quiet or held outcome so an uncited event can never inherit another event's `sent`.
-   * Every event a refused call of the wake was about, for a reason PI can correct (#2263), comes back unless a later sent
-   * message cited it; when the last call was refused naming none and nothing was sent, all of them do. One that came back held
-   * and is now passed over settles quiet with its hold on record. Out of tries, the server tells the owner once.
-   */
-  async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, finalMessageSent = false) {
-    const unread = events.filter(e => isWatchChange(e) && !outcome.run.readChanges?.has(e.id) && !outcome.run.stoppedChanges?.has(e.id));
-    if (unread.length) {
-      const retryAt = new Date(at.getTime() + HOUR_MS);
-      await queue.retryLater(unread.map(e => e.id), retryAt, undefined, 'watch unread');
-      wake(retryAt);
-      events = events.filter(e => !unread.includes(e));
+  /** Only a stored message, an explicit judgement, or a terminal source decision can finish a change. */
+  async function settleWake(events: readonly QueuedEvent[], outcome: PiBrainRunResult, runId: string, at: Date, succeeded = outcome.ok) {
+    const { run } = outcome;
+    const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
+    const told = new Set(run.sent.flatMap(message => message.eventRefs ?? []));
+    const actionIds = new Set(run.sent.flatMap(message => message.actionIds ?? []));
+    const pending = new Set<string>();
+    for (const action of run.actions ?? []) {
+      if (!action.eventRef || action.certainty !== 'confirmed') continue;
+      if (actionIds.has(action.id) || run.reported?.has(action.id)) told.add(action.eventRef);
+      else pending.add(action.eventRef);
     }
-    const decision = digestResult(outcome, finalMessageSent);
-    const held = finalMessageSent ? undefined : heldOutreach(outcome);
-    const correctable = held && isCorrectableHold(held.reason) ? held : undefined;
-    const told = new Set(outcome.run.sent.flatMap(message => message.eventRefs ?? []));
-    const inboxDelivered = new Set(outcome.run.inboxEventIds ?? []);
-    // Only a real message settles events or switches off the retry; a durable action alone does not.
-    const spoke = outcome.run.sent.length > 0 || finalMessageSent;
-    const unnamed = correctable && !spoke && !outcome.run.heldEventIds?.length ? correctable : undefined;
-    const returning = events.flatMap((event): HeldEvent[] => {
-      const code = outcome.run.heldEvents?.[event.id];
-      const reason = code ? outreachRefusalReason(code) : undefined;
-      const hold = isDigestChange(event) || told.has(event.id) || inboxDelivered.has(event.id)
-        ? undefined
-        : code
-          ? (isCorrectableHold(reason!) ? { reason: reason!, code } : undefined)
-          : unnamed;
-      return hold ? [{ event, held: hold }] : [];
-    });
-    const batchHold = !correctable && held ? backgroundOutreachReceipt('held', held.reason, held.code) : undefined;
-    const singleUnattributedSend = !finalMessageSent && events.length === 1 && told.size === 0 && inboxDelivered.size === 0 && reachedOwner(outcome, false);
-    const hasDurableAction = (outcome.run.actions ?? []).some(action => action.certainty === 'confirmed' || action.certainty === 'unconfirmed');
-    const ending = (event: QueuedEvent): string => {
-      if (outcome.run.stoppedChanges?.has(event.id)) return 'watch stopped';
-      if (isDigestChange(event)) return decision;
-      if (told.has(event.id)) return backgroundOutreachReceipt('sent');
-      if (inboxDelivered.has(event.id)) return backgroundOutreachReceipt('quiet', 'inbox_only');
-      const eventCode = outcome.run.heldEvents?.[event.id];
-      if (eventCode) {
-        const reason = outreachRefusalReason(eventCode);
-        if (!isCorrectableHold(reason)) return backgroundOutreachReceipt('held', reason, eventCode);
-      } else if (batchHold && (!outcome.run.heldEventIds?.length || outcome.run.heldEventIds.includes(event.id))) {
-        return batchHold;
+    const returning: HeldEvent[] = [];
+    const settled: { id: string; outcome: string; batchId: string; reopenable: boolean }[] = [];
+    const held = heldOutreach(outcome);
+    const unnamed = !run.heldEventIds?.length && !run.sent.length && held &&
+      (events.length === 1 || isCorrectableHold(held.reason)) ? held : undefined;
+    for (const event of events) {
+      const { id } = event;
+      // The dispatcher may already have closed this exact handle, including on a known refusal.
+      if (event.kind === 'action.resume' && run.reconciledHandles?.has(id)) continue;
+      const digest = isDigestChange(event);
+      const finish = (result: string) => settled.push({ id, outcome: result, batchId: runId, reopenable: event.kind === 'action.resume' });
+      const missingRead = isWatchChange(event) && !run.readChanges?.has(id);
+      const eventCode = run.heldEvents?.[id];
+      const refusal = eventCode ? { reason: outreachRefusalReason(eventCode), code: eventCode }
+        : run.heldEventIds?.includes(id) ? held : unnamed;
+      const reason = quiet.get(id);
+      if (run.stoppedChanges?.has(id)) finish('watch stopped');
+      else if (run.incomplete?.has(id) && event.kind !== 'action.resume') finish('follow-up queued');
+      // Delivery belongs to the receipt outbox. Only its SQL transaction can upgrade this to sent.
+      else if (pending.has(id)) finish('report pending');
+      else if (run.inboxEventIds?.includes(id)) finish(backgroundOutreachReceipt('quiet', 'inbox_only'));
+      else if (!missingRead && !run.incomplete?.has(id) && told.has(id)) finish(digest ? 'digest sent outreach' : backgroundOutreachReceipt('sent'));
+      else if (run.previouslyTold?.has(id)) finish(backgroundOutreachReceipt('quiet', 'covered'));
+      else if (options.isLiveSourceTextUnavailable?.(event)) {
+        // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence.
+        finish('unread:text_unavailable');
+      } else if (event.kind === 'action.resume' && (run.incomplete?.has(id) || refusal || reason !== 'covered')) {
+        if (reviewExhausted(event, at)) await finishUnresolved(event, at);
+        else {
+          const retryAt = new Date(at.getTime() + HOUR_MS);
+          await queue.retryLater([id], retryAt, undefined, 'action pending');
+          wake(retryAt);
+        }
+      } else if (!missingRead && refusal && isCorrectableHold(refusal.reason)) returning.push({ event, held: refusal });
+      else if (!missingRead && refusal && refusal.reason !== 'message_limit') {
+        finish(digest ? digestHeldReceipt(refusal.reason, refusal.code) : backgroundOutreachReceipt('held', refusal.reason, refusal.code));
+      } else if (!missingRead && !run.incomplete?.has(id) && !refusal && reason) {
+        finish(digest ? 'digest chose silence:' + reason : backgroundOutreachReceipt('quiet', reason));
+      } else {
+        const unanswered = missingRead ? { ...event, heldOutreach: 'watch unread' } : event;
+        if (reviewExhausted(unanswered, at)) {
+          await finishUnresolved(unanswered, at);
+          continue;
+        }
+        const retryAt = refusal?.reason === 'message_limit' ? nextCopenhagenDayStart(at)
+          : new Date(at.getTime() + (succeeded ? HOUR_MS : event.attempts * RETRY_MS));
+        await queue.retryLater([id], retryAt, undefined, missingRead ? 'watch unread' : refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
+          : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
+        wake(retryAt);
       }
-      const earlier = returnedHold(event.heldOutreach);
-      if (earlier) return afterHoldReceipt('quiet_after_hold', earlier);
-      const missingText = options.isLiveSourceTextUnavailable?.(event) === true;
-      if (singleUnattributedSend && !missingText && !isWatchChange(event)) return backgroundOutreachReceipt('sent');
-      if (missingText) return backgroundOutreachReceipt('quiet', 'text_unavailable');
-      if (finalMessageSent) return backgroundOutreachReceipt('quiet', 'morning_check_in');
-      if (hasDurableAction) return backgroundOutreachReceipt('quiet', 'action_only');
-      return backgroundOutreachReceipt('quiet', 'not_worth_message');
-    };
-    await queue.settle(events.filter(event => !returning.some(item => item.event === event))
-      .map(event => ({ id: event.id, outcome: ending(event), batchId: runId })), at);
+    }
+    if (settled.length) await queue.settle(settled, at);
     const again = returning.filter(({ event }) => event.attempts < MAX_EVENT_ATTEMPTS);
     const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
     for (const { event, held: hold } of again) await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', hold.reason, hold.code));
@@ -481,7 +473,7 @@ export function createBrain(options: BrainOptions) {
 
   /**
    * The server's one notice for a batch, by the ordinary outreach path: stored with PI's other messages (so "Already told" shows it),
-   * under the daily limit and repeat check. A repeat counts as told, the daily limit settles them held by it, any other failure retries.
+   * under the daily limit and repeat check. A repeat counts as told, a daily limit waits for tomorrow and other failures back off.
    */
   async function tellOwnerHeld(all: readonly HeldEvent[], at: Date) {
     // An X watch match the owner did not choose to have pushed is never pushed by the server either: it settles with its hold.
@@ -497,17 +489,55 @@ export function createBrain(options: BrainOptions) {
       refusal = error instanceof BrainCommsRefusal ? error.reason : 'failed';
     }
     log(refusal ? 'warn' : 'info', { reason: refusal ? 'held_notice_failed' : 'held_notice_sent', events: events.length });
-    const retryAt = new Date(at.getTime() + RETRY_MS);
+    const retryAt = refusal === 'daily_limit' ? nextCopenhagenDayStart(at) : new Date(at.getTime() +
+      (events[0].attempts > MAX_EVENT_ATTEMPTS ? HOUR_MS : RETRY_MS));
     for (const { event, held } of items) {
       if (refusal === undefined || refusal === 'duplicate') await queue.settle([{ id: event.id, outcome: afterHoldReceipt('held_notice_sent', held) }], at);
-      else if (refusal === 'daily_limit') await queue.settle([{ id: event.id, outcome: backgroundOutreachReceipt('held', 'message_limit', 'daily_limit') }], at);
       else await queue.retryLater([event.id], retryAt, undefined, backgroundOutreachReceipt('held', held.reason, held.code));
     }
-    if (refusal && refusal !== 'duplicate' && refusal !== 'daily_limit') wake(retryAt);
+    if (refusal && refusal !== 'duplicate') wake(retryAt);
   }
 
-  /** A claimed event past its tries that came back held (only a correctable hold comes back) is still owed the server's notice. */
-  const owedNotice = (event: QueuedEvent) => event.attempts > MAX_EVENT_ATTEMPTS && event.attempts <= MAX_NOTICE_ATTEMPTS ? returnedHold(event.heldOutreach) : undefined;
+  /** Never start another model turn to close a failed review or to retry a server notice. */
+  async function finishUnresolved(event: QueuedEvent, at: Date) {
+    const { id } = event;
+    const finish = (outcome: string) => queue.settle([{ id, outcome, reopenable: event.kind === 'action.resume' }], at);
+    if (event.heldOutreach === 'report pending') return finish('report pending');
+    if (event.kind === 'action.resume') {
+      const task = event.detail.tool === 'vault_task_create';
+      const what = task ? 'the Vault task' : 'the calendar entry and travel';
+      const where = eventSourceSwitches(event).includes('mail') ? 'the original mail' : 'the original record';
+      const when = dayKey(event.receivedAt) + ' at ' + localTimeLabel(event.receivedAt);
+      const text = 'I could not finish checking ' + what + ' I started on ' + when + '. Please check ' + where + '.';
+      try {
+        await options.comms.send({ text, unfinishedAction: true, notificationTitle: 'Please check this', notificationBody: 'Open Chat for details.',
+          evidence: activationEvidence([event]) }, { runId: id, sent: [], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+      } catch (error) {
+        if (!(error instanceof BrainCommsRefusal && error.reason === 'duplicate')) {
+          const retryAt = error instanceof BrainCommsRefusal && error.reason === 'daily_limit' ? nextCopenhagenDayStart(at)
+            : new Date(at.getTime() + HOUR_MS);
+          await queue.retryLater([id], retryAt, undefined, 'action notice pending');
+          wake(retryAt);
+          return;
+        }
+      }
+      return finish('action unfinished:owner notified');
+    }
+    const held = returnedHold(event.heldOutreach);
+    if (held) return tellOwnerHeld([{ event, held }], at);
+    return finish(isWatchChange(event) ? 'watch unread expired' : 'review exhausted');
+  }
+
+  async function finishExpiredClaims(events: QueuedEvent[], settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, at: Date) {
+    const pending: QueuedEvent[] = [];
+    for (const event of events) {
+      if (!reviewExhausted(event, at, true)) pending.push(event);
+      else if (eventSourceSwitches(event).some(source => !settings.sources[source])) {
+        await queue.settle([{ id: event.id, outcome: 'source disabled', reopenable: true }], at);
+      } else await finishUnresolved(event, at);
+    }
+    return pending;
+  }
 
   function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
     if (reachedOwner(outcome, finalMessageSent)) return backgroundOutreachReceipt('sent');
@@ -567,21 +597,17 @@ export function createBrain(options: BrainOptions) {
         : await queue.claim(at, room, LEASE_MS);
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
-    const owed: HeldEvent[] = [];
-    for (const entry of [...digest, ...waiting]) {
+    for (const entry of await finishExpiredClaims([...digest, ...waiting], settings, at)) {
       const contextOnly = waiting.includes(entry) ? contextOnlyReason(entry) : undefined;
-      const held = owedNotice(entry);
       if (contextOnly) rejected.push({ id: entry.id, outcome: contextOnly });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
-      } else if (held) owed.push({ event: entry, held });
-      else if (!isWatchChange(entry) && entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+      }
       else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
     if (rejected.length) await queue.settle(rejected, at);
-    await tellOwnerHeld(owed, at);
     return survivors;
   }
 
@@ -650,7 +676,7 @@ export function createBrain(options: BrainOptions) {
     return false;
   }
 
-  async function flushReadyActionReceipts(): Promise<void> {
+  async function flushReadyActionReceipts(run?: PiBrainRun): Promise<void> {
     const store = options.actionReceipts;
     if (!store) return;
     for (let count = 0; count < 10; count += 1) {
@@ -688,23 +714,27 @@ export function createBrain(options: BrainOptions) {
           const receipt = await options.comms.send({ ...receiptMessage(group, delivery), actionClaimToken: claimToken },
             { runId: claimed.runId, sent: [], actions: [...kept], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
           if (receipt.delivery !== 'existing') await recordTurnDelivery(claimed.runId, 1);
+          if (run && claimed.runId === run.runId) {
+            for (const action of group.actions) {
+              if (run.actions?.some(a => a.id === action.id && a.certainty === action.certainty)) (run.reported ??= new Set()).add(action.id);
+            }
+          }
           delivered += group.actions.length;
           rememberDelivered(group.actions);
           log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
         }
       } catch (error) {
-        // A failing run waits and then gives up, so it cannot block the runs behind it: the next claim skips it.
+        // A failing run waits outside the ready set, so it cannot block the runs behind it: the next claim skips it.
         const attempt = claimed.attempts + 1;
-        const abandon = attempt >= MAX_RECEIPT_ATTEMPTS;
         const retryAt = new Date(now().getTime() + RECEIPT_RETRY_MS[Math.min(claimed.attempts, RECEIPT_RETRY_MS.length - 1)]!);
         try {
-          await store.release(options.owner, claimed.runId, claimToken, { retryAt, abandon });
+          await store.release(options.owner, claimed.runId, claimToken, { retryAt, abandon: false });
         } catch {
           if (!receiptStoreDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: kept.length - delivered, failure: 'store_unavailable' });
           receiptStoreDown = true;
           return;
         }
-        log('warn', { reason: abandon ? 'action_receipt_abandoned' : 'action_receipt_delivery_failed',
+        log('warn', { reason: 'action_receipt_delivery_failed',
           actions: kept.length - delivered, attempt,
           failure: error instanceof BrainCommsRefusal ? error.reason : 'delivery_error' });
       }
@@ -726,7 +756,7 @@ export function createBrain(options: BrainOptions) {
     if (options.actionReceipts && uncovered.every(action => action.receiptPersisted === true)) {
       try {
         await options.actionReceipts.ready(options.owner, outcome.run.runId);
-        await flushReadyActionReceipts();
+        await flushReadyActionReceipts(outcome.run);
       } catch {
         log('warn', { reason: 'action_receipt_delivery_failed', actions: uncovered.length, failure: 'store_unavailable' });
       }
@@ -883,7 +913,12 @@ export function createBrain(options: BrainOptions) {
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     const screened = await waiting(current, budgetLimit, signal);
-    const { events: pending, scored } = screened;
+    const expired = screened.events.filter(event => reviewExhausted(event, current));
+    if (expired.length) {
+      await finishExpiredClaims(await queue.claimIds(current, expired.map(event => event.id), LEASE_MS), settings, current);
+      if (expired.length === MAX_WAKE_EVENTS) wake(current);
+    }
+    const pending = screened.events.filter(event => !expired.includes(event));
     // The first look: the queue wakes PI only when at least one event should wake it now. Once a wake runs, for that or for a
     // due watch, it claims the waiting events too, events that wake PI first within the limit.
     const waking = pending.filter((event) => wakesNow(screened, event));
@@ -900,6 +935,7 @@ export function createBrain(options: BrainOptions) {
     const extraNow = extraDue !== null && extraDue <= current;
     if (!queueDue && !extraNow) {
       if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+      if (expired.length) return result('filtered', expired.length);
       if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result(onlyWaiting ? 'waiting' : 'empty');
       const reflection = await options.runReflection({ at: current, settings, slots, signal });
       if (reflection !== 'deferred') reflectionRetryAfter = nextCopenhagenDayStart(current).getTime();
@@ -949,23 +985,18 @@ export function createBrain(options: BrainOptions) {
 
     // The screened order is the claim order; an event another reader took in the meantime is simply left out.
     const claimed = pending.length === 0 ? []
-      : scored ? await queue.claimIds(current, pending.map(({ id }) => id), LEASE_MS)
-        : await queue.claim(current, MAX_WAKE_EVENTS, LEASE_MS);
+      : await queue.claimIds(current, pending.map(({ id }) => id), LEASE_MS);
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
     const heldDigestIds: string[] = [];
     const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
-    const owed: HeldEvent[] = [];
-    for (const event of claimed) {
+    for (const event of await finishExpiredClaims(claimed, settings, current)) {
       const contextOnly = contextOnlyReason(event);
-      const held = owedNotice(event);
       if (contextOnly) settled.push({ id: event.id, outcome: contextOnly });
       else if (eventSourceSwitches(event).some((source) => !settings.sources[source])) {
         settled.push({ id: event.id, outcome: 'source disabled', reopenable: true });
       }
-      else if (held) owed.push({ event, held });
-      else if (!isWatchChange(event) && event.attempts > MAX_EVENT_ATTEMPTS) settled.push({ id: event.id, outcome: 'gave up after retries' });
       else if (event.receivedAt.getTime() - event.occurredAt.getTime() > defaultMaxAgeMs) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
@@ -978,7 +1009,7 @@ export function createBrain(options: BrainOptions) {
       wake(retryAt);
     }
     const deferredFollowUps = isQuietHour(current) && !extraNow
-      ? survivors.filter((event) => event.source === 'followup')
+      ? survivors.filter((event) => event.source === 'followup' || event.kind === 'action.resume')
       : [];
     if (deferredFollowUps.length > 0) {
       const retryAt = nextSlotAfter(current).at;
@@ -990,7 +1021,6 @@ export function createBrain(options: BrainOptions) {
       wake(retryAt);
     }
     if (settled.length > 0) await queue.settle(settled, current);
-    await tellOwnerHeld(owed, current);
     if (survivors.length === 0 && !extraNow) return result('filtered', claimed.length);
 
     let extra: WatchContext = { sections: [], lines: [], due: [] };
@@ -1063,7 +1093,7 @@ export function createBrain(options: BrainOptions) {
     const sections = await wakeSources(settings, current, signal, prepared, survivors, evidence => priorityEvidence.push(evidence));
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
     const outcome = await options.gateway.runBrain({
-      changes: survivors, reviewWatches,
+      changes: survivors, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       runId,
       activationType,
       activationSource,
@@ -1093,14 +1123,7 @@ export function createBrain(options: BrainOptions) {
     }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
-    if (outcome.ok) {
-      await settleWake(survivors, outcome, runId, at);
-    } else {
-      const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
-      const retryAt = new Date(at.getTime() + attempts * 5 * 60_000);
-      if (survivors.length > 0) await queue.retryLater(survivors.map(({ id }) => id), retryAt);
-      wake(new Date(Math.max(retryAt.getTime(), at.getTime() + MIN_WAKE_GAP_MS)));
-    }
+    await settleWake(survivors, outcome, runId, at);
     const record: DecisionRecord = {
       runId, at, events: survivors, extra: [...extra.lines, ...priorityEvidence.map(evidence =>
         'Current priority revision supplied: ' + evidence.ref)], result: outcome, errorMessage: outcome.error?.code,
@@ -1200,7 +1223,7 @@ export function createBrain(options: BrainOptions) {
       : [];
     const reviewWatches = settings.sources.notes && (morningCheckIn || reviewDue(folded, extra));
     const outcome = await options.gateway.runBrain({
-      changes: folded, reviewWatches,
+      changes: folded, reviewWatches, mailContext: settings.sources.mail, startJob: jobQueue(queue, now),
       runId: claim.run.id,
       evidence: [...activationEvidence(folded), ...(extra.evidence ?? [])],
       activationType: 'scheduled',
@@ -1270,7 +1293,9 @@ export function createBrain(options: BrainOptions) {
           if (noteAppended) baseText = flagged;
           emit('warn', 'pi.unbacked_action_claim', { surface: 'morning_checkin', noteAppended });
         }
+        const { cited: named } = wakeDecisions(outcome.text);
         const cited = folded.filter(e => {
+          if (!isWatchChange(e)) return named.has(e.id) && e.source !== 'x';
           const link = outcome.run.readChanges?.get(e.id);
           return link && baseText.includes(link);
         });
@@ -1306,15 +1331,7 @@ export function createBrain(options: BrainOptions) {
     await recordTurnDelivery(outcome.run.runId, outcome.run.sent.length - sentBeforeDelivery);
     const succeeded = outcome.ok && morningFailure === undefined;
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
-    if (folded.length) {
-      if (succeeded) {
-        await settleWake(folded, outcome, claim.run.id, at, morningMessageSent);
-      } else {
-        const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
-        await queue.retryLater(folded.map(({ id }) => id), retryAt);
-        wake(retryAt);
-      }
-    }
+    if (folded.length) await settleWake(folded, outcome, claim.run.id, at, succeeded);
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,

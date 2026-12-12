@@ -264,7 +264,8 @@ export interface TaskWriteResult {
 const changedMessage = 'This task changed in the vault. Refresh the list.';
 const unknownMessage = 'The task save outcome is unknown. Refresh the task list and read the note before trying again; do not blindly retry.';
 
-/** The source of a task a background wake adds itself (no owner message): its identity is its wording and dates. */
+// The marker identifies an ordinal, not what the owner meant. Only PI can reconcile different wording.
+export const WAKE_TASK_CONFLICT = 'This item number already belongs to a differently worded task. Read the stored task and compare it with the original. For the same obligation retry with its saved wording and item. Only for a separate obligation use the next unused item number.';
 export const WAKE_TASK_SOURCE = 'pi-wake';
 
 export function createTaskWriter(options: TaskWriterOptions) {
@@ -292,6 +293,29 @@ export function createTaskWriter(options: TaskWriterOptions) {
       ...(task.timeZone === undefined ? {} : { timeZone: task.timeZone }),
       ...(nextLine === undefined ? {} : { nextTask: taskSnapshot(content, path, nextLine) }),
     };
+  }
+
+  function planCreate(input: TaskCreateInput, sourceMessageId?: string, submissionId?: string) {
+    if (!validateTaskCreateInput(input)) throw new TaskWriteError(400, 'Invalid task input. Supply text and a valid optional date and time; scope defaults to Personal.');
+    const folder = input.scope === 'work' ? 'Work' : 'Personal';
+    const text = cleanText(input.text);
+    if (input.notes && options.shouldRedact(input.notes)) throw new TaskWriteError(400, 'Secrets and credentials can never be saved to the vault.');
+    const path = options.validateWritePath(vaultTaskListPath(input.scope));
+    if (!options.inTaskScope(path)) throw new TaskWriteError(400, 'That note does not hold vault tasks.');
+    if (input.time && !input.due) throw new TaskWriteError(400, 'Pick a day for the time.');
+    const priority = input.priority === 'high' ? ' ⏫' : input.priority === 'medium' ? ' 🔼' : '';
+    if (input.remindAtDue && (!input.due || !input.time || input.priority !== 'high')) {
+      throw new TaskWriteError(400, 'An exact-time reminder needs due (YYYY-MM-DD), time (HH:mm in Copenhagen) and priority high.');
+    }
+    if (submissionId !== undefined && !/^[0-9a-f-]{36}$/u.test(submissionId)) throw new TaskWriteError(400, 'Invalid task submission identifier.');
+    const identity: unknown[] = [sourceMessageId, input.scope ?? 'personal', text, input.due, input.time, input.priority, input.remindAtDue === true];
+    // A wake's own task is the same task whatever note it carries: a reworded note from a later wake must not add it again.
+    const notes = sourceMessageId === WAKE_TASK_SOURCE ? undefined : input.notes;
+    if (notes !== undefined || input.timeZone !== undefined || input.dueAt !== undefined) identity.push({ notes, timeZone: input.timeZone, dueAt: input.dueAt });
+    const stableId = submissionId ?? (sourceMessageId ? createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24) : undefined);
+    const metadata = encodeTaskMetadata({ notes: input.notes, timeZone: input.timeZone, dueAt: input.dueAt });
+    const taskLine = `- [ ] ${text}${priority}${input.due ? ` 📅 ${input.due}${input.time ? ` ${input.time}` : ''}` : ''}${input.remindAtDue ? ' [reminder:: at_due_time]' : ''}${stableId ? ` 🆔 ${stableId}` : ''}${metadata ? ` ${metadata}` : ''}`;
+    return { folder, path, stableId, taskLine, text };
   }
 
   function safeLog(outcome: 'ok' | 'error' | 'refused', folder: string) {
@@ -427,34 +451,40 @@ export function createTaskWriter(options: TaskWriterOptions) {
         throw new TaskWriteError(409, changedMessage);
       });
     },
-    async create(input: TaskCreateInput, signal = AbortSignal.timeout(30_000), sourceMessageId?: string, submissionId?: string): Promise<TaskWriteResult> {
+    /** The exact line `create` would append for this input, without reading or writing the vault. */
+    plannedLine(input: TaskCreateInput, sourceMessageId?: string, submissionId?: string): string {
+      return planCreate(input, sourceMessageId, submissionId).taskLine;
+    },
+    /**
+     * Appends one task. With a stable ID an existing line carrying it is returned instead of a second one. Given
+     * `expectedLine`, that existing line is adopted only when it is exactly that line; anything else is a conflict.
+     */
+    async create(
+      input: TaskCreateInput, signal = AbortSignal.timeout(30_000), sourceMessageId?: string, submissionId?: string, expectedLine?: string,
+    ): Promise<TaskWriteResult> {
       let folder = 'other';
       return run(() => folder, async () => {
-        if (!validateTaskCreateInput(input)) throw new TaskWriteError(400, 'Invalid task input. Supply text and a valid optional date and time; scope defaults to Personal.');
-        folder = input.scope === 'work' ? 'Work' : 'Personal';
-        const text = cleanText(input.text);
-        if (input.notes && options.shouldRedact(input.notes)) throw new TaskWriteError(400, 'Secrets and credentials can never be saved to the vault.');
-        const path = options.validateWritePath(vaultTaskListPath(input.scope));
-        if (!options.inTaskScope(path)) throw new TaskWriteError(400, 'That note does not hold vault tasks.');
-        if (input.time && !input.due) throw new TaskWriteError(400, 'Pick a day for the time.');
-        const priority = input.priority === 'high' ? ' ⏫' : input.priority === 'medium' ? ' 🔼' : '';
-        if (input.remindAtDue && (!input.due || !input.time || input.priority !== 'high')) {
-          throw new TaskWriteError(400, 'An exact-time reminder needs due (YYYY-MM-DD), time (HH:mm in Copenhagen) and priority high.');
+        const planned = planCreate(input, sourceMessageId, submissionId);
+        folder = planned.folder;
+        const { path, stableId, taskLine, text } = planned;
+        if (expectedLine !== undefined && taskLine !== expectedLine) {
+          throw new TaskWriteError(409, 'This task no longer matches the line that was planned. Nothing was added.');
         }
-        if (submissionId !== undefined && !/^[0-9a-f-]{36}$/u.test(submissionId)) throw new TaskWriteError(400, 'Invalid task submission identifier.');
-        const identity: unknown[] = [sourceMessageId, input.scope ?? 'personal', text, input.due, input.time, input.priority, input.remindAtDue === true];
-        // A wake's own task is the same task whatever note it carries: a reworded note from a later wake must not add it again.
-        const notes = sourceMessageId === WAKE_TASK_SOURCE ? undefined : input.notes;
-        if (notes !== undefined || input.timeZone !== undefined || input.dueAt !== undefined) identity.push({ notes, timeZone: input.timeZone, dueAt: input.dueAt });
-        const stableId = submissionId ?? (sourceMessageId ? createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24) : undefined);
-        const metadata = encodeTaskMetadata({ notes: input.notes, timeZone: input.timeZone, dueAt: input.dueAt });
-        const taskLine = `- [ ] ${text}${priority}${input.due ? ` 📅 ${input.due}${input.time ? ` ${input.time}` : ''}` : ''}${input.remindAtDue ? ' [reminder:: at_due_time]' : ''}${stableId ? ` 🆔 ${stableId}` : ''}${metadata ? ` ${metadata}` : ''}`;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           signal.throwIfAborted();
           const current = await options.client.read(path, signal);
           if (stableId && current) {
             const existing = current.content.split(/\r?\n/u).findIndex((line) => new RegExp(`🆔\\s*${stableId}(?![a-z\\d-])`, 'iu').test(line));
-            if (existing >= 0) return persisted(current.content, path, existing + 1, null);
+            if (existing >= 0) {
+              if (expectedLine !== undefined && current.content.split(/\r?\n/u)[existing] !== expectedLine) {
+                throw new TaskWriteError(409, 'A different task line already holds this task identity. Nothing was added.');
+              }
+              const prior = persisted(current.content, path, existing + 1, null);
+              if (submissionId && sourceMessageId === WAKE_TASK_SOURCE && prior.text !== text) {
+                throw new TaskWriteError(409, WAKE_TASK_CONFLICT);
+              }
+              return prior;
+            }
           }
           const next = options.appendVaultTask(current?.content ?? null, taskLine, vaultTaskListLabel(input.scope));
           if (!next) throw new TaskWriteError(400, `The ${vaultTaskListLabel(input.scope)} note ends inside a code block, so nothing was added.`);

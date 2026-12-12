@@ -18,6 +18,7 @@ import {
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
+import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
@@ -301,10 +302,12 @@ async function runAction(
 }
 
 /** Chat never shows the capability-discovery operation selector; every channel uses this catalogue shape. A very large schema is sent with its repeated parts written once (compact-schema.ts). */
-function shapeSchema(tool: RegisteredTool): Readonly<Record<string, unknown>> {
-  if (tool.name !== 'get_system_health') return compactLargeSchema(tool.inputSchema);
+export function shapeSchema(tool: Pick<RegisteredTool, 'name' | 'inputSchema'>, wake: boolean): Readonly<Record<string, unknown>> {
+  const hidden = tool.name === 'get_system_health' ? ['operation']
+    : !wake && tool.name === 'calendar_create_event' ? ['journey', 'sourceRef'] : [];
+  if (!hidden.length) return compactLargeSchema(tool.inputSchema);
   const { properties, ...rest } = tool.inputSchema as { properties?: Record<string, unknown> };
-  return { ...rest, properties: Object.fromEntries(Object.entries(properties ?? {}).filter(([name]) => name !== 'operation')) };
+  return { ...rest, properties: Object.fromEntries(Object.entries(properties ?? {}).filter(([name]) => !hidden.includes(name))) };
 }
 
 /**
@@ -337,7 +340,7 @@ export function createPiMcpRoutes(options: {
    */
   async function writeAhead(
     brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt,
-    args: Record<string, unknown>, asked: string,
+    args: Record<string, unknown>, asked: string, job?: WakeJob,
   ) {
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
@@ -369,10 +372,12 @@ export function createPiMcpRoutes(options: {
       return {
         id,
         reused: true as const,
-        async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+        async settle(certainty: PiActionCertainty, confirmation: string, complete = true): Promise<void> {
           const settled = { certainty, confirmation: line(certainty, confirmation) };
           replace(settled);
-          if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+          if (persisted) await store!.settle(owner, id, {
+          ...settled, ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
+        }).catch(() => undefined);
           if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
         },
         /** Reused receipts stay `unconfirmed` on an unchanged or refused retry because the first attempt may still have committed. */
@@ -382,12 +387,16 @@ export function createPiMcpRoutes(options: {
     const id = randomUUID();
     const action = {
       id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
+      ...(job ? { jobKey: job.key, ...(job.eventRef ? { eventRef: job.eventRef } : {}) } : {}),
       confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
     };
     let persisted = false;
     if (store) {
       try { await store.record(action); persisted = true; }
-      catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+      catch (error) {
+        if (job) throw error;
+        // Other tools can still deliver the in-memory receipt at wake finalization.
+      }
     }
     brain.actions ??= [];
     brain.actions.push({ ...action, receiptPersisted: persisted, asked });
@@ -401,10 +410,12 @@ export function createPiMcpRoutes(options: {
       id,
       reused: false as const,
       /** The result showed the outcome. A store failure leaves the stored `unconfirmed` text, which is honest. */
-      async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+      async settle(certainty: PiActionCertainty, confirmation: string, complete = true): Promise<void> {
         const settled = { certainty, confirmation: line(certainty, confirmation) };
         replace(settled);
-        if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+        if (persisted) await store!.settle(owner, id, {
+          ...settled, ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
+        }).catch(() => undefined);
         if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
       },
       /** The tool did not change anything, so there is nothing to tell the owner. */
@@ -669,7 +680,7 @@ export function createPiMcpRoutes(options: {
       for (const tool of [...full, ...other]) grant.discovered.add(tool.name);
       return say({
         tool: 'find_tools', outcome: 'ok', result: {
-          tools: full.map(tool => ({ name: tool.name, description: tool.description, parameters: shapeSchema(tool) })),
+          tools: full.map(tool => ({ name: tool.name, description: tool.description, parameters: shapeSchema(tool, Boolean(grant.brain)) })),
           otherMatches: other.map(tool => ({ name: tool.name, description: shortenToolDescription(tool.description) })),
           ...notes(matches.length === 0),
         },
@@ -763,12 +774,26 @@ export function createPiMcpRoutes(options: {
         };
       };
       const declared = grant.brain && effect === 'action' ? tool.receipt : undefined;
+      const job = grant.brain && declared ? jobFor(grant.brain, tool.name, input.arguments) : undefined;
+      if (typeof job === 'string') {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: job } }, true);
+      }
       const run = async (): Promise<PiToolAnswer> => {
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
-        const ahead = declared && grant.brain
-          ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked)
-          : undefined;
+        let complete: (() => Promise<string>) | undefined;
+        let ahead;
+        try {
+          if (job && grant.brain) {
+            if (!grant.brain.startJob || !options.actionReceipts) return failed(false);
+            complete = await grant.brain.startJob(job);
+            if (job.eventRef) (grant.brain.incomplete ??= new Set()).add(job.eventRef);
+          }
+          ahead = declared && grant.brain
+            ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked, job)
+            : undefined;
+        } catch { return failed(false); }
         try {
           const response = await app.inject({
             method: 'POST',
@@ -776,6 +801,7 @@ export function createPiMcpRoutes(options: {
             headers: {
               authorization: `Bearer ${auth.dispatch.token}`,
               'content-type': 'application/json',
+              ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key.slice(0, 36) } : {}),
               // The stored owner message of this turn, from the grant. A brain wake has no owner message: it carries its run id.
               ...(grant.smoke === true ? { 'x-jarvis-smoke': 'true' }
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }
@@ -817,7 +843,8 @@ export function createPiMcpRoutes(options: {
                 await ahead.discard();
                 if (ahead.reused) actionReceiptId = ahead.id;
               } else {
-                await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation);
+                await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation,
+                  !(isRecord(parsed.result) && parsed.result.retryJourney));
                 actionReceiptId = ahead.id;
               }
             } else if (outcomeUnknown) {
@@ -831,6 +858,9 @@ export function createPiMcpRoutes(options: {
               await ahead.discard();
               if (ahead.reused) actionReceiptId = ahead.id;
             }
+          }
+          if (job && complete && grant.brain && isRecord(parsed.result)) {
+            await reconcileJob(grant.brain, job, complete, outcome, parsed.result);
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&

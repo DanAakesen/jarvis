@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { MAX_CATALOGUE_BYTES, MAX_TOOL_DESCRIPTION_CHARACTERS, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool, type RegisteredTool } from '../core/tool-registry.js';
 import { readOnlyTools, writingTools } from '../core/tool-effects.js';
 import { isBrainOnlyTool } from './brain/policy.js';
-import { compactLargeSchema } from './compact-schema.js';
+import { shapeSchema } from './mcp.js';
 import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js';
 import { coreGroup } from './conformance/groups/core.testkit.js';
 import { hours } from './conformance/groups/notes-cases.testkit.js';
@@ -680,7 +680,7 @@ describe('report', () => {
         name: tool.name, group: group?.id ?? 'none', visibility: visibilityOf(tool.name),
         effect: tool.execution?.defaultEffect ?? 'unclassified',
         staticProblems: entry.static ?? [], discover: entry.discover, callable: status,
-        schemaTokens: tokensOf(tool.inputSchema), sentTokens: tokensOf(compactLargeSchema(tool.inputSchema)),
+        schemaTokens: tokensOf(tool.inputSchema), sentTokens: tokensOf(shapeSchema(tool, false)),
         definitionTokens: tokensOf({ name: tool.name, description: tool.description, parameters: tool.inputSchema }),
         notes: [
           ...(largeSchemas[tool.name] ? [`large schema: ${largeSchemas[tool.name]!.reason}`] : []),
