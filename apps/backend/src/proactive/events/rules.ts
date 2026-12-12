@@ -16,6 +16,18 @@ export interface RuleVerdict {
 export const MAX_EVENT_ATTEMPTS = 4;
 const HOUR_MS = 60 * 60_000;
 const DEFAULT_MAX_AGE_MS = 24 * HOUR_MS;
+
+/** Count actual presentations, including a lost lease. A claim increments attempts before the wake starts. */
+export function reviewExhausted(event: QueuedEvent, now: Date, justClaimed = false): boolean {
+  const attempts = event.attempts - (justClaimed ? 1 : 0);
+  if (event.heldOutreach === 'report pending') return true;
+  if (event.kind === 'action.resume') return attempts >= 2;
+  if (event.kind === 'watch.changed' && event.heldOutreach === 'watch unread') {
+    // At most two more presentations on other looks after the four attempts that can force a wake.
+    return attempts >= MAX_EVENT_ATTEMPTS + 2 || now.getTime() - event.receivedAt.getTime() >= 48 * HOUR_MS;
+  }
+  return attempts >= MAX_EVENT_ATTEMPTS;
+}
 const hourlyCap: Record<string, number> = { mail: 12 };
 const DEFAULT_HOURLY_CAP = 10;
 const CALENDAR_HORIZON_MS = 14 * 24 * HOUR_MS;
