@@ -174,6 +174,18 @@ private struct JarvisDesignRoot: ViewModifier {
 }
 
 extension View {
+    /// Marks this view for UI tests with an invisible element of its own in its top corner. An identifier set on a
+    /// view that holds others replaces the identifiers inside it, so the day heads and buttons of a marked page keep
+    /// theirs only when the page is marked this way.
+    func jarvisAccessibilityMarker(_ identifier: String) -> some View {
+        overlay(alignment: .topLeading) {
+            Color.clear
+                .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible accessibility marker
+                .accessibilityElement()
+                .accessibilityIdentifier(identifier)
+        }
+    }
+
     /// The root of every window: the theme, the appearance, the accent tint and Geist as the default type.
     func jarvisDesignRoot() -> some View {
         modifier(JarvisDesignRoot())
