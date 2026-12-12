@@ -94,6 +94,8 @@ struct JarvisCalendarPage: View {
         } message: { _ in
             Text("Move only this one, or every event of the series?")
         }
+        // A container, so the day view, its day heads and the mode tabs inside keep their own identifiers.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.page")
     }
 

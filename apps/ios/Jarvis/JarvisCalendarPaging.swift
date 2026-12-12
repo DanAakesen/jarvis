@@ -45,6 +45,8 @@ struct JarvisCalendarPaging: ViewModifier {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { cancel() }
             }
+            // A container, so the views inside keep their own identifiers.
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("calendar.pager")
     }
 

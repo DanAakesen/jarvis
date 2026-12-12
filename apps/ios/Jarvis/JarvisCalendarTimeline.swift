@@ -81,6 +81,7 @@ struct JarvisCalendarDays: View {
         // Moving an event or holding a slot keeps the sideways paging out of the way.
         .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
         .onDisappear { model.isHandlingEvent = false }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("calendar.days")
     }
 

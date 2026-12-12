@@ -494,7 +494,7 @@ final class JarvisNavigationUITests: XCTestCase {
         for problem in drawingProblems(in: shot, expected: expected, name: name) { XCTFail(problem) }
     }
 
-    /// What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 below the page behind). With
+    /// What is drawn: the active icon is ink, the others faint ink (about 0.86 and 0.54 from the page behind). With
     /// no expected icon (Settings), no icon may stand out.
     private func drawingProblems(in shot: XCUIScreenshot, expected: String?, name: String) -> [String] {
         let weights = icons.map { (id: $0, weight: inkContrast(at: iconFrames[$0] ?? .zero, in: shot)) }
@@ -508,11 +508,12 @@ final class JarvisNavigationUITests: XCTestCase {
         return top - low < Self.activeMargin ? [] : ["[\(name)] an icon is drawn active on a page without one (\(summary))"]
     }
 
-    /// How much darker the active icon's strokes are than an inactive icon's.
+    /// How much stronger the active icon's strokes stand from the page than an inactive icon's.
     private static let activeMargin = 0.15
 
-    /// How far the darkest strokes in the region fall below its median (the page behind): the stroke colour, not
-    /// how much the icon covers, so Home's filled door does not count as active.
+    /// How far the strongest strokes in the region stand from its median (the page behind): the darkest below it in
+    /// the light theme, the brightest above it in the dark theme. The stroke colour, not how much the icon covers,
+    /// so Home's filled door does not count as active.
     private func inkContrast(at frame: CGRect, in shot: XCUIScreenshot) -> Double {
         guard !frame.isEmpty, let image = shot.image.cgImage else { return 0 }
         let scale = CGFloat(image.width) / shot.image.size.width
@@ -533,8 +534,11 @@ final class JarvisNavigationUITests: XCTestCase {
         }
         guard !luma.isEmpty else { return 0 }
         luma.sort()
-        let darkest = luma.prefix(max(1, luma.count / 200))
-        return luma[luma.count / 2] - darkest.reduce(0, +) / Double(darkest.count)
+        let strokes = max(1, luma.count / 200)
+        let darkest = luma.prefix(strokes).reduce(0, +) / Double(strokes)
+        let brightest = luma.suffix(strokes).reduce(0, +) / Double(strokes)
+        let median = luma[luma.count / 2]
+        return max(median - darkest, brightest - median)
     }
 
     // MARK: Elements
