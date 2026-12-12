@@ -276,7 +276,8 @@ export function createBrain(options: BrainOptions) {
   }
 
   type Screened = { events: QueuedEvent[]; scored: boolean } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
-  const wakesNow = (screened: Screened, event: QueuedEvent) => screened.decisions?.get(event.id)?.decision !== 'wait';
+  const wakesNow = (screened: Screened, event: QueuedEvent) =>
+    !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
   /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
   async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<Screened> {
     if (options.priority) {
@@ -420,7 +421,7 @@ export function createBrain(options: BrainOptions) {
     const unread = events.filter(e => isWatchChange(e) && !outcome.run.readChanges?.has(e.id) && !outcome.run.stoppedChanges?.has(e.id));
     if (unread.length) {
       const retryAt = new Date(at.getTime() + HOUR_MS);
-      await queue.retryLater(unread.map(e => e.id), retryAt, 'deferred');
+      await queue.retryLater(unread.map(e => e.id), retryAt, undefined, 'watch unread');
       wake(retryAt);
       events = events.filter(e => !unread.includes(e));
     }
@@ -574,7 +575,7 @@ export function createBrain(options: BrainOptions) {
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
       } else if (held) owed.push({ event: entry, held });
-      else if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+      else if (!isWatchChange(entry) && entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
       else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
@@ -964,7 +965,7 @@ export function createBrain(options: BrainOptions) {
         settled.push({ id: event.id, outcome: 'source disabled', reopenable: true });
       }
       else if (held) owed.push({ event, held });
-      else if (event.attempts > MAX_EVENT_ATTEMPTS) settled.push({ id: event.id, outcome: 'gave up after retries' });
+      else if (!isWatchChange(event) && event.attempts > MAX_EVENT_ATTEMPTS) settled.push({ id: event.id, outcome: 'gave up after retries' });
       else if (event.receivedAt.getTime() - event.occurredAt.getTime() > defaultMaxAgeMs) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
@@ -1110,6 +1111,7 @@ export function createBrain(options: BrainOptions) {
     log(outcome.ok ? 'info' : 'warn', {
       reason: outcome.ok ? 'done' : failedReason, events: survivors.length, sent: outcome.run.sent.length,
       tools: outcome.toolResults.length, costDkk: Number(outcome.costDkk.toFixed(4)), ...mailRuleFields(survivors, outcome),
+      ...(reviewWatches ? { derived: outcome.run.derived?.size ?? 0 } : {}),
       ...(outcome.ok ? holdLogFields(outcome) : {}),
     });
     return result(outcome.ok ? 'done' : 'failed', claimed.length, runId);
@@ -1348,6 +1350,7 @@ export function createBrain(options: BrainOptions) {
       tools: outcome.toolResults.length,
       costDkk: Number(outcome.costDkk.toFixed(4)),
       ...mailRuleFields(folded, outcome),
+      ...(reviewWatches ? { derived: outcome.run.derived?.size ?? 0 } : {}),
       ...(succeeded ? holdLogFields(outcome, morningMessageSent) : {}),
     });
   }

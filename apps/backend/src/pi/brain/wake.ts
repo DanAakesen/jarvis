@@ -46,7 +46,7 @@ const morningCheckInInstructions = [
 ].join(' ');
 
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
-export const eventWakeScope = 'This is an event wake: apply the routine only to these events and their related records. Give watches marked [DUE NOW] a full look. Run independent lookups together. The server records your closing statement.';
+export const eventWakeScope = 'This is an event wake: apply the routine to these events and their records. Connect each change to its mail thread, calendar entry or task. Give [DUE NOW] watches a full look. Run independent lookups together. The server records your closing statement. Keep a pi_note only for what a later wake must pick up.';
 
 /**
  * Follows the wake's calendar of the coming days whenever it has entries or the mail may add one, in every wake kind (#2269):

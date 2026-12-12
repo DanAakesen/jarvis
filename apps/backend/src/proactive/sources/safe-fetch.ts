@@ -8,7 +8,7 @@ export const NEWS_MAX_BYTES = 2 * 1024 * 1024;
 const NEWS_TIMEOUT_MS = 10_000;
 
 export type NewsFetchFailure = 'timeout' | 'rate_limited' | 'too_large' | 'read_failed' | 'blocked_address';
-/** Release watches follow a few redirects (a moved project, a trailing slash); every hop is checked again. News follows none. */
+/** Discovered watches follow a few redirects; every hop is checked again. News follows none. */
 export const FEED_MAX_REDIRECTS = 3;
 
 export class NewsFetchError extends Error {
@@ -156,7 +156,7 @@ export function createSafeLookup(resolve: FeedAddressResolver = dnsLookup): Look
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 
 const feedTypes = ['application/rss+xml', 'application/atom+xml', 'application/xml', 'text/xml'];
-/** Feed discovery reads a product's home page to find the feed it declares. */
+/** Feed discovery reads the site's home page to find the feed it declares. */
 const pageTypes = [...feedTypes, 'text/html', 'application/xhtml+xml'];
 
 function responseFailure(response: IncomingMessage, accept: 'feed' | 'page'): NewsFetchFailure | null {

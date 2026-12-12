@@ -1143,7 +1143,7 @@ export function createPiSituationService(options: {
   }
 
   function watchProjectionId(f: import('./watch/picture.js').Focus) {
-    return 'watch:' + f.id + ':' + createHash('sha256').update(JSON.stringify([f.checked, f.correction])).digest('hex').slice(0, 12);
+    return 'watch:' + f.id + ':' + createHash('sha256').update(JSON.stringify([f.title, f.why, f.inferred, f.change, f.correction])).digest('hex').slice(0, 12);
   }
 
   async function observeResult(
@@ -1338,14 +1338,17 @@ export function createPiSituationService(options: {
         }
         for (const f of [...watches].sort((a, b) => (a.next ?? '~').localeCompare(b.next ?? '~'))) {
           if (facts.length >= 24 || followUps.length >= 16) break;
-          const basis = f.basis.filter(b => b.source === 'notes');
+          // p0 is common context. When a linked note supports this fact, require that note's exact revision.
+          const notes = f.basis.filter(b => b.source === 'notes');
+          const linked = notes.filter(b => b.identity !== 'p0.md');
+          const basis = linked.length ? linked : notes;
           if (basis.some(b => versions.has(b.identity) && versions.get(b.identity) !== b.version)) continue;
           const ref = observedRefs.find(r => basis.some(b => 'note:' + b.identity === r.identity && versions.get(b.identity) === b.version));
           if (!ref) continue;
           const id = watchProjectionId(f);
           const refIds = [ref.id];
           const text = ((f.inferred ? 'Inferred' : 'Stated') + ' · ' + f.title + ' — ' + (f.correction?.change ?? f.why)).slice(0, 600);
-          const follow = ((f.next ? f.next + ' · ' : '') + f.change).slice(0, 300);
+          const follow = f.change;
           if (hasCredentialMarkerDeep([text, follow])) continue;
           facts.push({ id, source, refIds, text, observedAt: ref.observedAt, expiresAt: ref.expiresAt, stale: false });
           followUps.push({ id, refIds, text: follow, dueAt: null });

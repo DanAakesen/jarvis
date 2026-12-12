@@ -10,7 +10,7 @@ import {
   discoveryAddress, discoverWatchFeed, fetchWatchFeed, readWatchFeed, titleKey, watchItemKey,
   type DiscoveredWatchFeed, type WatchFeedFetcher,
 } from '../../proactive/sources/watch-feed.js';
-import type { PiAreaStore } from '../area.js';
+import { MAX_PI_FILE_BYTES, type PiAreaStore } from '../area.js';
 import type { PiBrainRun } from '../turns.js';
 import { WatchError } from './note.js';
 
@@ -38,10 +38,11 @@ const itemSchema = derivation.omit({ refs: true }).extend({
   lastTold: z.object({ at: z.string(), event: z.string(), message: z.string(), link: z.string() }).optional(),
 });
 export type Focus = z.infer<typeof itemSchema>;
-const document = z.object({
-  open: z.array(itemSchema),
-  closed: z.array(z.object({ id: z.string(), title: z.string(), address: z.string().optional(), feed: z.string().optional(),
-    anchors: z.array(z.string()), at: z.string(), owner: z.string().optional(), reason: z.string() })),
+// The write-tool schema stays strict. Disk records may have additive fields from a newer revision.
+const document = z.looseObject({
+  open: z.array(itemSchema.loose()),
+  closed: z.array(z.looseObject({ id: z.string(), title: z.string(), address: z.string().optional(), feed: z.string().optional(),
+    anchors: z.array(z.string()), criterion: z.string().optional(), revision: z.string().optional(), at: z.string(), owner: z.string().optional(), reason: z.string() })),
 });
 type Picture = z.infer<typeof document>;
 type Switches = ProactiveSettings['sources'];
@@ -49,11 +50,14 @@ const normal = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const enabled = (entry: Focus, sources: Switches) => sources.notes && entry.basis.every(b => sources[b.source]);
 const anchors = (basis: Basis[]) => basis.filter(b => b.identity !== 'p0.md').map(b => hash(b.source + ':' + b.identity));
+const revision = (basis: Basis[]) => hash(JSON.stringify(basis
+  .filter(b => basis.length === 1 || b.identity !== 'p0.md')
+  .map(b => [b.source, b.identity, b.version]).sort()));
 const refused = (message: string): never => { throw new WatchError('refused', message); };
 function parse(text?: string | null): Picture {
   if (text == null) return { open: [], closed: [] };
   if (!text.startsWith(heading)) return refused('Unrecognised watch document. Nothing was changed.');
-  try { return document.parse(JSON.parse(text.slice(heading.length))); } catch {
+  try { return document.parse(JSON.parse(text.slice(heading.length).split('\n', 1)[0]!)); } catch {
     throw new WatchError('unavailable', 'The current watches could not be verified. No changes were made.');
   }
 }
@@ -88,23 +92,44 @@ export function createPicture(options: {
   now: () => Date;
   changed?: () => void;
   fetch?: WatchFeedFetcher;
+  unreadable?: () => void;
 }) {
   const { area, settings, now } = options;
   const fetcher = options.fetch ?? fetchWatchFeed;
-  const read = async (signal: AbortSignal) => parse((await area.read(picturePath, signal))?.content);
+  let warned = false;
+  async function read(signal: AbortSignal) {
+    try {
+      const value = parse((await area.read(picturePath, signal))?.content);
+      warned = false;
+      return value;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!warned) options.unreadable?.();
+      warned = true;
+      throw error;
+    }
+  }
   async function mutate(signal: AbortSignal, update: (p: Picture) => void) {
     const result = await area.transform(picturePath, signal, 'PI: reconcile watches', current => {
       const p = parse(current);
       update(p);
-      const next = heading + JSON.stringify(document.parse(p));
+      const suffix = current?.slice(heading.length).replace(/^[^\n]*/u, '') ?? '';
+      const next = heading + JSON.stringify(document.parse(p)) + suffix.trimEnd();
+      if (Buffer.byteLength(next) > MAX_PI_FILE_BYTES * 0.9 && next.length > (current?.length ?? 0)) {
+        return refused('The watch document is nearly full. Reconcile resolved questions before adding more.');
+      }
       return current?.trim() === next ? null : next;
     });
     if (result.changed) options.changed?.();
   }
-  async function active(signal: AbortSignal) {
+  async function verified(signal: AbortSignal) {
     const { sources, paused } = await settings();
     if (paused || !sources.notes) return [];
     return (await read(signal)).open.filter(entry => enabled(entry, sources));
+  }
+  // A damaged document must never look like a verified stop or be overwritten as an empty picture.
+  async function active(signal: AbortSignal) {
+    return verified(signal).catch(() => { signal.throwIfAborted(); return []; });
   }
   async function reconcile(name: string, raw: unknown, result: string, next: Date | null, run: PiBrainRun, signal: AbortSignal) {
     if (!run.reviewWatches || run.rehearsal) return refused('Reconcile only during an authorised priorities review.');
@@ -125,9 +150,15 @@ export function createPicture(options: {
     if (supplied && !address) return refused('Use only the bare HTTPS domain or exact public repository URL.');
     const keys = anchors(basis);
     const check = (p: Picture, feed?: string) => {
-      if (!normal(title) || p.closed.some(d => d.id === name || normal(d.title) === normal(title) ||
-        (address && d.address === address) || (feed && d.feed === feed) ||
-        (d.owner && d.anchors.some(a => keys.includes(a))))) return refused('This watch was stopped. Do not recreate it.');
+      if (!normal(title) || p.closed.some(d => {
+        if (d.id === name) return true;
+        const sameTitle = normal(d.title) === normal(title);
+        // Owner decisions persist. A source, project or site alone never identifies the question.
+        if (d.owner && sameTitle) return true;
+        const sameBasis = keys.length > 0 && keys.length === d.anchors.length && d.anchors.every(a => keys.includes(a));
+        const sameQuestion = sameBasis && d.criterion === hash(normal(fields.change));
+        return d.owner ? sameQuestion : (sameTitle || sameQuestion) && d.revision === revision(basis);
+      })) return refused('This watch was stopped. Do not recreate it.');
       if (p.open.some(f => f.id !== previous?.id && (normal(f.title) === normal(title) ||
         (address && f.address === address) || (feed && f.feed?.url === feed)))) return refused('Update the existing watch.');
     };
@@ -156,8 +187,11 @@ export function createPicture(options: {
         return refused('Watch changed. Read the latest decision first.');
       saved = itemSchema.parse({ ...latest, ...fields, id, title, result, basis, address, next: next?.toISOString() ?? null,
         checked: now().toISOString(), feed: feed === previous?.feed ? latest?.feed : feed });
+      // A new revision can reopen a question PI considered settled. Never retire an owner exclusion.
+      p.closed = p.closed.filter(d => d.owner || normal(d.title) !== normal(title));
       p.open = [...p.open.filter(f => f.id !== id), saved];
     });
+    (run.derived ??= new Set()).add(id);
     if (!run.looked.includes(id)) run.looked.push(id);
     return view(saved!);
   }
@@ -166,7 +200,7 @@ export function createPicture(options: {
       const entry = p.open.find(f => f.id === id) ?? refused('Watch no longer open.');
       p.open = p.open.filter(f => f.id !== id);
       p.closed.push({ id, title: entry.title, address: entry.address, feed: entry.feed?.url,
-        anchors: anchors(entry.basis), reason, owner, at: now().toISOString() });
+        anchors: anchors(entry.basis), criterion: hash(normal(entry.change)), revision: revision(entry.basis), reason, owner, at: now().toISOString() });
     });
   }
   async function revise(id: string, change: string, next: Date | null | undefined, signal: AbortSignal, owner?: string) {
@@ -227,14 +261,15 @@ export function createPicture(options: {
     }));
   }
   return {
-    active, reconcile, poll, stop, revise,
+    active, verified, reconcile, poll, stop, revise,
     async list(signal: AbortSignal) {
-      const p = await read(signal);
+      const p = await read(signal).catch(() => { signal.throwIfAborted(); return null; });
+      if (!p) return { derived: [], stopped: [], unavailable: true };
       const { sources } = await settings();
       return { derived: p.open.filter(f => enabled(f, sources)).map(view), stopped: sources.notes ? p.closed.map(f => f.title) : [] };
     },
     async readChanges(ids: string[], run: PiBrainRun, signal: AbortSignal) {
-      const entries = await active(signal);
+      const entries = await verified(signal);
       if (!(await settings()).sources.news) return refused('Public source disabled.');
       return ids.map(id => {
         const event = run.watchChanges?.find(e => e.id === id) ?? refused('Use a watch event ID from this wake.');

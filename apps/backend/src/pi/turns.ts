@@ -26,6 +26,7 @@ export interface PiBrainRun {
   basis?: Map<string, import('./watch/picture.js').Basis>;
   readChanges?: Map<string, string>;
   stoppedChanges?: Set<string>;
+  derived?: Set<string>;
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
   readonly sent: {

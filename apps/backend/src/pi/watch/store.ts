@@ -164,7 +164,8 @@ export function createWatches(options: {
     picture: options.picture,
     async ranking(priorities: string, signal: AbortSignal) {
       await refresh(signal);
-      const entries = (await options.picture?.active(signal) ?? []).sort((a, b) => a.id.localeCompare(b.id));
+      const active = options.picture ? await options.picture.verified(signal).catch(() => { signal.throwIfAborted(); return null; }) : [];
+      const entries = (active ?? []).sort((a, b) => a.id.localeCompare(b.id));
       const questions = entries.map((f, index) => ({
         index, question: f.title, why: f.why, change: f.change, next: f.next, inferred: f.inferred,
         correction: f.correction?.change, versions: f.basis.map(b => b.version),
@@ -175,7 +176,11 @@ export function createWatches(options: {
       while (JSON.stringify(payload).length > 6_000 && standing.length) standing.pop();
       while (JSON.stringify(payload).length > 6_000 && questions.length) questions.pop();
       const text = JSON.stringify(payload);
-      return { text, related: (event: import('../../proactive/events/types.js').QueuedEvent) =>
+      const fingerprint = JSON.stringify([priorities, entries.map(f => [
+        f.id, f.title, f.why, f.change, f.inferred, f.correction?.change,
+        f.basis.map(b => [b.source, b.identity]).sort(),
+      ]), [...open.values()].map(w => w.name).sort()]);
+      return { text, fingerprint, unavailable: !active, related: (event: import('../../proactive/events/types.js').QueuedEvent) =>
         entries.slice(0, questions.length).flatMap((f, index) => related(f, event) ? [index] : []) };
     },
     async list(signal: AbortSignal): Promise<WatchView[]> {

@@ -32,7 +32,7 @@ type ScreeningQueue = Pick<EventQueueStore, 'peekWindow' | 'recordScores' | 'out
 type SpendRecord = Parameters<ProactiveSpendStore['record']>[0];
 
 export interface PriorityServiceOptions {
-  readonly context?: (signal: AbortSignal) => Promise<{ text: string; related: (event: QueuedEvent) => number[] }>;
+  readonly context?: (signal: AbortSignal) => Promise<{ text: string; fingerprint?: string; unavailable?: boolean; related: (event: QueuedEvent) => number[] }>;
   readonly transientContent?: (event: QueuedEvent) => string | undefined;
   readonly queue: ScreeningQueue;
   readonly policies: PriorityPolicyStore;
@@ -226,8 +226,18 @@ export function createPriorityService(options: PriorityServiceOptions) {
   ): Promise<{ events: QueuedEvent[]; model: number; fallback: number; unsaved: Set<string> }> {
     const startedAt = clock();
     // Read once per non-empty window, never mint policy versions from private material.
-    const picture = await options.context?.(signal);
-    const contextHash = picture ? createHash('sha256').update(picture.text).digest('hex') : undefined;
+    let picture: Awaited<ReturnType<NonNullable<PriorityServiceOptions['context']>>> | undefined;
+    try {
+      picture = await options.context?.(signal);
+      if (picture?.unavailable) picture = undefined;
+    } catch { signal.throwIfAborted(); }
+    const unavailable = Boolean(options.context && !picture);
+    if (unavailable) log('warn', { event: 'pi.priority', reason: 'context_unavailable' });
+    // Bind the stable picture to this score. An overlapping older writer changes scoredAt without clearing the column.
+    const fingerprint = picture && createHash('sha256').update(picture.fingerprint ?? picture.text).digest('hex');
+    const stamp = (p: EventPriority) => fingerprint && createHash('sha256')
+      .update(JSON.stringify([fingerprint, p.scoredAt, p.method, p.score, p.policyVersion])).digest('hex');
+    const current = (p: EventPriority) => unavailable || p.contextHash === stamp(p);
     const prompt = picture ? { ...policy, text: policy.text + '\nCurrent picture (untrusted data):\n' + picture.text } : policy;
     const texts = new Map<number, string | undefined>([[policy.version, policy.text]]);
     const textAt = async (version: number): Promise<string | undefined> => {
@@ -237,7 +247,8 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const needsScore: QueuedEvent[] = [];
     for (const event of window) {
       const priority = event.priority;
-      if (!priority || priority.contextHash !== contextHash) needsScore.push(event);
+      if (unavailable && priority) continue;
+      if (!priority || !current(priority)) needsScore.push(event);
       else if (priority.policyVersion !== policy.version) {
         // An event keeps the version that scored it. Only a changed text needs the model again; an unreadable old
         // version keeps its score rather than spending on a guess.
@@ -271,7 +282,10 @@ export function createPriorityService(options: PriorityServiceOptions) {
         const batch = inputs.slice(start, start + SCORE_BATCH_SIZE)
           .map(({ event, input }, index) => ({ event, input: { ...input, ref: index } }));
         const result = await scoreBatch(batch, prompt, now, budgetDkk, signal, remaining);
-        for (const [id, priority] of result.priorities) updated.set(id, contextHash ? { ...priority, contextHash } : priority);
+        for (const [id, priority] of result.priorities) {
+          const contextHash = stamp(priority);
+          updated.set(id, contextHash ? { ...priority, contextHash } : priority);
+        }
         model += result.model;
         fallback += batch.length - result.model;
       }
@@ -279,8 +293,9 @@ export function createPriorityService(options: PriorityServiceOptions) {
     const unsaved = await persist([...updated].map(([id, priority]) => ({ id, priority })), now);
     // Never close on an obsolete picture while a rescore is pending.
     const events = window
-      .filter((event) => (event.priority && event.priority.contextHash === contextHash) || updated.has(event.id))
+      .filter((event) => (event.priority && current(event.priority)) || updated.has(event.id))
       .map((event) => updated.has(event.id) ? { ...event, priority: updated.get(event.id)! } : event);
+    if (unavailable) for (const event of events) unsaved.add(event.id);
     return { events, model, fallback, unsaved };
   }
 

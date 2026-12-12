@@ -3,7 +3,9 @@ import { VaultWriteConflictError } from '../../vault/github-client.js';
 import { createPiArea } from '../area.js';
 import { createMemoryPiStore } from '../store.js';
 import { memoryVault } from '../brain/brain.testkit.js';
-import { createPicture } from './picture.js';
+import { redirectTarget } from '../../proactive/sources/safe-fetch.js';
+import { discoverWatchFeed } from '../../proactive/sources/watch-feed.js';
+import { createPicture, picturePath } from './picture.js';
 import { withWakeReadEvidence } from '../brain/read-evidence.js';
 import type { PiBrainRun } from '../turns.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
@@ -320,8 +322,45 @@ it('derives from real read handles, carries the question through the compact sit
   expect(look.readChanges).toBeUndefined();
   await picture.readChanges(['outside'], look, signal);
   expect(look.readChanges?.get('outside')).toBe('https://example.org/new');
+  const fingerprint = (await watches.ranking('', signal)).fingerprint;
+  await picture.revise(watch.id, 'Another look', null, signal);
+  expect((await watches.ranking('', signal)).fingerprint).toBe(fingerprint);
+  expect((await service.read(signal)).state!.facts).toHaveLength(1);
+  const updated = now().toISOString();
+  await service.observe('notes', { source: 'notes', observedAt: updated, state: 'ok', reason: null,
+    facts: ['Plan.md', 'p0.md'].map(path => ({ ref: 'note:' + path, kind: 'note', label: path, observedAt: updated,
+      text: JSON.stringify({ path, sha: path === 'p0.md' ? 'v2' : 'v1' }) })) }, signal);
+  expect((await service.read(signal)).state!.facts).toHaveLength(1);
   await picture.stop(watch.id, 'No longer needed', '34', signal);
   expect((await service.read(signal)).state!.facts).toEqual([]);
   await expect(save(undefined, 'A different wording')).rejects.toThrow(/stopped/u);
   expect(await watches.nextDueAt(signal)).toBeNull();
+  const next = await picture.reconcile('What is the new deadline?', { ...derive, change: 'A new deadline' },
+    'Waiting for evidence', null, run, signal);
+  expect(next.id).not.toBe(watch.id);
+  // A later writer adds a field and an older one appends a watch trail and next-look marker.
+  const newer = t.vault.files.get(picturePath)!.replace('"open":[{', '"open":[{"future":true,') +
+    '\n- Old trail entry\n<!-- jarvis-watch:next=2026-11-18T10:00:00Z -->\n';
+  t.vault.files.set(picturePath, newer);
+  expect(await picture.active(signal)).toHaveLength(1);
+  await picture.revise(next.id, 'Checked', null, signal);
+  expect(t.vault.files.get(picturePath)).toContain('"future":true');
+  t.vault.files.set(picturePath, 'Unreadable');
+  expect(await picture.active(signal)).toEqual([]);
+  expect(await picture.list(signal)).toMatchObject({ unavailable: true });
+  expect(await watches.ranking('', signal)).toMatchObject({ unavailable: true });
+  expect((await watches.sections(now(), signal)).due).toEqual([]);
+  await expect(picture.revise(next.id, 'Checked', null, signal)).rejects.toThrow();
+  expect(t.vault.files.get(picturePath)).toBe('Unreadable');
+});
+
+it('stops discovery at a redirected private address before trying any fallback paths', async () => {
+  let calls = 0;
+  const result = await discoverWatchFeed('https://example.org', async url => {
+    calls++;
+    redirectTarget(url, 'https://127.0.0.1/feed');
+    return '';
+  }, signal, new Date());
+  expect(result).toEqual({ failure: 'blocked_address' });
+  expect(calls).toBe(1);
 });
