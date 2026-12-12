@@ -447,12 +447,12 @@ describe('natural-language Vault export intent', () => {
     const queue = createMemoryEventQueueStore();
     const prepare = jobQueue(queue, () => at);
     const runs = new Map<string, PiBrainRun>();
-    const add = async (id: string, text: string, item = 1) => {
+    const add = async (id: string, text: string, item = 1, messageId = id) => {
       const run: PiBrainRun = runs.get(id) ?? { runId: id, sent: [], wrote: [], looked: [] };
-      const args = { text, item, sourceRef: 'gmail-message:' + id };
+      const args = { text, item, sourceRef: 'gmail-message:' + messageId };
       if (!runs.has(id)) expect(typeof jobFor(run, 'vault_task_create', args)).toBe('string');
       runs.set(id, run);
-      withWakeReadEvidence(run, 'mail_search', { messages: [{ id, threadId: 'source-1', receivedDateTime: at.toISOString() }] }, at);
+      withWakeReadEvidence(run, 'mail_search', { messages: [{ id: messageId, threadId: 'source-1', receivedDateTime: at.toISOString() }] }, at);
       const job = jobFor(run, 'vault_task_create', args);
       if (!job || typeof job === 'string') throw new Error('Missing source');
       const finish = await prepare(job);
@@ -481,7 +481,8 @@ describe('natural-language Vault export intent', () => {
     expect(write).toHaveBeenCalledOnce();
     await expect(add('third', 'Complete the survey')).rejects.toThrow(/next unused item/u);
     expect(await queue.peekDue(due, 2)).toHaveLength(1);
-    const separate = await add('third', 'Complete the survey', 2);
+    // Resolving the collision from another message in the same thread must retire both handles.
+    const separate = await add('third', 'Complete the survey', 2, 'fourth');
     expect(separate.result).toMatchObject({ commit: expect.any(String) });
     await separate.finish();
     expect(await queue.peekDue(due, 2)).toEqual([]);

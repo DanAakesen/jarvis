@@ -73,7 +73,7 @@ export function jobQueue(queue: EventQueueStore, now: () => Date) {
 export async function reconcileJob(run: PiBrainRun, job: WakeJob, complete: () => Promise<string>,
   outcome: 'ok' | 'refused' | 'error', result: Record<string, unknown>) {
   const task = job.tool === 'vault_task_create';
-  const source = JSON.stringify([job.basis.source, job.basis.identity, job.basis.version]);
+  const source = JSON.stringify([job.basis.source, job.basis.identity]);
   if (task && outcome === 'refused' && result.refused === WAKE_TASK_CONFLICT) {
     (run.taskConflicts ??= new Map()).set(job.key, { source, complete });
     return;

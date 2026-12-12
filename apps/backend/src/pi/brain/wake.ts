@@ -109,7 +109,7 @@ export function parseMorningCheckIn(text: string): { text: string; notificationT
     const notificationTitle = typeof result.title === 'string' ? result.title.trim() : '';
     return { text: result.message.trim(), ...(notificationTitle ? { notificationTitle } : {}) };
   } catch {
-    return { text: trimmed };
+    return { text: json.startsWith('{"') ? '' : trimmed };
   }
 }
 

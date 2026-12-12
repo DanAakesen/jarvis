@@ -194,6 +194,7 @@ it('keeps morning prose even with an opening brace, and never delivers a private
     expect(parseMorningCheckIn(text)).toEqual({ text });
   }
   expect(parseMorningCheckIn('{"log":"Private decision"}')).toEqual({ text: '' });
+  expect(parseMorningCheckIn('{"title":"Today","log":"Private')).toEqual({ text: '' });
 });
 
 describe('autonomous durable action receipts', () => {
