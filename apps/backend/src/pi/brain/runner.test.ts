@@ -1086,6 +1086,40 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     ]);
   });
 
+  it('includes quoted post text in X wakes, truncates quoted text to preserve the wake size guard, and never settles live caught-up text as text_unavailable (#2462)', async () => {
+    const liveX = createLiveXContext();
+    const t = setup({
+      start: '2026-11-16T11:00:00Z',
+      takeLiveSourceContext: liveX.take,
+      isLiveSourceTextUnavailable: (item) =>
+        item.source === 'x' && item.kind === 'watch.matched' && typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
+      decide: async () => ({ text: 'Reviewed quoted post; not worth messaging.' }),
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    // Offer a primary post plus a 1,500-char quoted post so the raw combined wake would exceed the 18,931 guard without quoted-text trimming.
+    liveX.offer('55443322', `Primary caught-up post ${'A'.repeat(300)}`, `Quoted body ${'B'.repeat(1_500)}`);
+    await t.enqueue({
+      ...event(361, 'x', t.now().toISOString()),
+      kind: 'watch.matched',
+      summary: 'Caught-up quote post',
+      detail: { postId: '55443322', delivery: 'push', semanticReviewCandidate: true },
+    });
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes).toHaveLength(1);
+    const wake = t.gateway.wakes[0]!;
+    expect(wake.body).toContain('Primary caught-up post');
+    expect(wake.body).toContain('"quotedPost":{"text":"Quoted body');
+    expect(wake.body).toContain('…"}}');
+    expect(wake.estimatedInputTokens).toBeLessThanOrEqual(
+      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3),
+    );
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual([
+      'background_outreach:quiet:not_worth_message',
+    ]);
+  });
+
   it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';
