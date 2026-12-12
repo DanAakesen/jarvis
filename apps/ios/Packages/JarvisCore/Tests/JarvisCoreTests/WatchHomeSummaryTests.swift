@@ -10,7 +10,7 @@ final class WatchHomeSummaryTests: XCTestCase {
 
     private func task(_ id: String, due: String?, done: Bool = false) -> VaultTask {
         VaultTask(id: id, text: "Task \(id)", done: done, dueDate: due, dueTime: nil, dueAt: nil, priority: .normal,
-                  path: "Work/Tasks.md", line: 1, heading: nil, version: "v1")
+                  path: "Work/Work tasks.md", line: 1, heading: nil, version: "v1")
     }
 
     func testHomeSummaryPicksTheNextEventAndCountsLateTasks() {
