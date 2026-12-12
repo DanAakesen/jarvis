@@ -4,7 +4,8 @@ name: Neural background capture
 # and light, then the background and orb in every state they have: voice, chat, a calm screen, the Face ID failure
 # gate and the opening. Screenshots are on request: they run when the `screenshots` label is added to a ready PR (a
 # later push does not start a new capture; remove and re-add the label for one) and by hand with workflow_dispatch for
-# a PR number or a branch, never for a draft.
+# a PR number or a branch, never for a draft. The iPhone widgets and Live Activities are captured first; the
+# `widgets_only` dispatch input captures only them.
 on:
   pull_request:
     types: [labeled]
@@ -14,6 +15,11 @@ on:
         description: Pull request number or branch to capture
         required: true
         type: string
+      widgets_only:
+        description: Capture only the iPhone widgets and Live Activities
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -67,7 +73,55 @@ jobs:
           set -o pipefail
           xcodegen generate
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
+      # --- iPhone widgets and Live Activities: its own step, first, so a widgets-only run (the `widgets_only` input)
+      # takes minutes and a full run reaches it before the longer steps use up the job's hour. ---
+      - name: Capture iPhone widgets and Live Activities
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator is available; nothing was captured."
+            exit 0
+          fi
+          OUT="$RUNNER_TEMP/neural"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcrun simctl install "$PHONE_ID" "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+          bounded() { perl -e 'alarm shift; exec @ARGV' 90 "$@"; }
+          shot() { bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/$1.png" || echo "::warning::screenshot $1 failed"; }
+          run() {
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || echo "::warning::launch $* failed"
+          }
+          xcrun simctl status_bar "$PHONE_ID" override --time "9:41" --batteryState charged --batteryLevel 100 || true
+          # The first launch after an install is slow on these runners: warm it up before any capture.
+          run --widgets-preview; sleep 20
+          # --- iPhone widgets and Live Activities in the new design (#2342): made-up data, dark and light. The
+          # extension's own views are drawn in the app (debug screens). Pages 6 to 11 run the shared rendering
+          # treatment (#2455) in full colour, with the background removed and tinted; the system's own tinted and clear
+          # renderings and the Control Centre cannot be captured here. Names start with widgets- and activities-. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            # The first launch after the appearance changes can stay on the launch screen: warm it up first.
+            run --widgets-preview; sleep 10
+            for page in 1 2 3 4 5 6 7 8 9 10 11; do
+              run --widgets-preview --widgets-page="$page"
+              sleep 4; shot "widgets-$page-$appearance"
+            done
+            for page in 1 2; do
+              run --activities-preview --activities-page="$page"
+              sleep 4; shot "activities-$page-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          # --- End of the widgets and Live Activities block. ---
+          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          ls -l "$OUT"
       - name: Capture the design foundation
+        if: ${{ !inputs.widgets_only }}
         continue-on-error: true
         timeout-minutes: 30
         run: |
@@ -154,6 +208,7 @@ jobs:
           ls -l "$OUT"
       # --- iPhone Tasks (#2311): its own step, because the foundation step above uses up its 20 minutes first. ---
       - name: Capture iPhone Tasks
+        if: ${{ !inputs.widgets_only }}
         continue-on-error: true
         timeout-minutes: 20
         run: |
@@ -192,6 +247,7 @@ jobs:
           ls -l "$OUT"
       # --- End of iPhone Tasks. ---
       - name: Capture the living background
+        if: ${{ !inputs.widgets_only }}
         continue-on-error: true
         timeout-minutes: 30
         run: |
@@ -381,22 +437,6 @@ jobs:
           done
           xcrun simctl ui "$PHONE_ID" appearance dark
           # --- End of the camera and live video block. ---
-          # --- iPhone widgets and Live Activities in the new design (#2342): made-up data, dark and light. The
-          # extension's own views are drawn in the app (debug screens); the system tinted and clear renderings and the
-          # Control Centre are not captured. Names start with widgets- and activities-. ---
-          for appearance in dark light; do
-            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
-            for page in 1 2 3 4 5; do
-              run --widgets-preview --widgets-page="$page"
-              sleep 4; shot "widgets-$page-$appearance"
-            done
-            for page in 1 2; do
-              run --activities-preview --activities-page="$page"
-              sleep 4; shot "activities-$page-$appearance"
-            done
-          done
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          # --- End of the widgets and Live Activities block. ---
           # --- iPhone Settings in the new design (#2332): the list, pages and Account, dark and light, made-up data. ---
           for appearance in dark light; do
             xcrun simctl ui "$PHONE_ID" appearance "$appearance" || true
@@ -435,6 +475,7 @@ jobs:
       # --- Notes on iPhone (#2310): the list, the open note, find, insert, embeds and the states, dark and light. ---
       # Its own step: the voice recording above kills simctl by pattern and ends the step before anything after it runs.
       - name: Capture Notes on iPhone
+        if: ${{ !inputs.widgets_only }}
         continue-on-error: true
         timeout-minutes: 20
         run: |
