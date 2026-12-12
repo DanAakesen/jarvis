@@ -1,4 +1,6 @@
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
+import { trimQuotedPostText } from '../../proactive/x-live-context.js';
+import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
 import { formatLocalTime } from '../prompt.js';
 import type { PiProactiveEvidence, PiProactiveMessageFeedback } from '../store.js';
 import { contentOf, EVENT_CONTENT_KEY } from '../../proactive/events/content.js';
@@ -123,6 +125,15 @@ export interface WakeInput {
   readonly morningCheckIn?: boolean | undefined;
 }
 
+const HARNESS_ENVELOPE_TOKENS = 16_500;
+
+function eventWakeMaxBytes(hasMailEvent: boolean): number {
+  const maxTokens = ESTIMATED_PROMPT_TOKENS
+    + Math.ceil(Buffer.byteLength(defaultBrainInstructions, 'utf8') / 3)
+    + (hasMailEvent ? Math.ceil(Buffer.byteLength(`\n${quietMailRule}`, 'utf8') / 3) : 0);
+  return (maxTokens - HARNESS_ENVELOPE_TOKENS) * 3;
+}
+
 /** Supply the current owner procedure before the independently labelled event evidence. */
 export function formatWake(input: WakeInput): string {
   const events = input.events.slice(0, MAX_WAKE_EVENTS);
@@ -163,10 +174,17 @@ export function formatWake(input: WakeInput): string {
     lines.push('', 'Review every change together. Speak, keep a note for later, or record why the change did not warrant outreach. A relevant GitHub or Vault update can be worth a message.');
   }
   if (events.length > 0 && input.activationType !== 'scheduled') lines.push('', eventWakeScope);
-  for (const section of input.sections ?? []) lines.push('', section);
+  const sectionIndices: number[] = [];
+  for (const section of input.sections ?? []) {
+    lines.push('');
+    sectionIndices.push(lines.length);
+    lines.push(section);
+  }
+  const hasMailEvent = input.activationType !== 'scheduled' && events.some(event => event.source === 'mail');
+  const hasXWatchEvent = input.activationType !== 'scheduled' && events.some(event => event.source === 'x' && event.kind === 'watch.matched');
   lines.push('', actionRule);
-  if (input.activationType !== 'scheduled' && events.some(event => event.source === 'mail')) lines.push(quietMailRule);
-  if (input.activationType !== 'scheduled' && events.some(event => event.source === 'x' && event.kind === 'watch.matched')) lines.push(xWatchReviewRule);
+  if (hasMailEvent) lines.push(quietMailRule);
+  if (hasXWatchEvent) lines.push(xWatchReviewRule);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
   if (input.feedback) {
@@ -176,5 +194,20 @@ export function formatWake(input: WakeInput): string {
   lines.push('', input.morningCheckIn
     ? morningCheckInInstructions
     : 'In the decision log, account for every change or group of related changes. Name what you checked, each useful finding, what you did, and the specific reason for any silence or follow-up. Record failed lookups as failures.');
-  return lines.join('\n');
+  let body = lines.join('\n');
+  if (hasXWatchEvent && sectionIndices.length > 0) {
+    let excess = Buffer.byteLength(body, 'utf8') - eventWakeMaxBytes(hasMailEvent);
+    if (excess > 0) {
+      for (const index of sectionIndices) {
+        if (excess <= 0) break;
+        const trimmed = trimQuotedPostText(lines[index]!, excess);
+        if (trimmed.savedBytes > 0) {
+          lines[index] = trimmed.section;
+          excess -= trimmed.savedBytes;
+        }
+      }
+      body = lines.join('\n');
+    }
+  }
+  return body;
 }

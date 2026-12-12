@@ -4,6 +4,8 @@ import type { PendingXPost, XPostDeliveryStore } from '../proactive/x-watch-deli
 
 export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore & {
   recordResearchReads(ids: string[], at: Date): Promise<void>;
+  recordQuotedReads(ids: string[], at: Date): Promise<void>;
+  knownWatchPostIds(ids: string[], sinceUtcDay: string): Promise<Set<string>>;
   readsOnDay(utcDay: string): Promise<number>;
   receive(postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null): Promise<void>;
 } {
@@ -20,6 +22,31 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
           ON target.utc_day=source.utc_day AND target.post_id=source.post_id
           WHEN NOT MATCHED THEN INSERT (utc_day,post_id,watch_ids,matched)
             VALUES (source.utc_day,source.post_id,'["research:recent"]',0);`);
+    },
+    async recordQuotedReads(ids, at) {
+      const unique = [...new Set(ids)];
+      if (!unique.length) return;
+      // Expanded quoted posts bill as standard post reads; keep matched=0 so a watched author's own post can still match.
+      await pool.request().input('day', sql.Char(10), at.toISOString().slice(0, 10))
+        .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(unique))
+        .query(`MERGE dbo.x_watch_reads WITH (HOLDLOCK) AS target
+          USING (SELECT DISTINCT CONVERT(date,@day,23) AS utc_day, value AS post_id FROM OPENJSON(@ids)) AS source
+          ON target.utc_day=source.utc_day AND target.post_id=source.post_id
+          WHEN NOT MATCHED THEN INSERT (utc_day,post_id,watch_ids,matched)
+            VALUES (source.utc_day,source.post_id,'["watch:quoted"]',0);`);
+    },
+    async knownWatchPostIds(ids, sinceUtcDay) {
+      const unique = [...new Set(ids)];
+      if (!unique.length) return new Set();
+      // Range seek on the clustered PK (utc_day, post_id) so catch-up deduplicates across UTC midnight too.
+      const result = await pool.request().input('sinceDay', sql.Char(10), sinceUtcDay)
+        .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(unique))
+        .query<{ post_id: string }>(`SELECT DISTINCT post_id
+          FROM dbo.x_watch_reads
+          WHERE utc_day >= CONVERT(date,@sinceDay,23)
+            AND post_id IN (SELECT value FROM OPENJSON(@ids))
+            AND (matched = 1 OR watch_ids NOT IN (N'["research:recent"]', N'["watch:quoted"]'));`);
+      return new Set(result.recordset.map(row => row.post_id));
     },
     async readsOnDay(utcDay) {
       // Unique post IDs read on one UTC day by the stream and by search, as X bills them. A primary-key range seek.

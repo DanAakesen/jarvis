@@ -5,6 +5,43 @@ import type { SourceStatus } from './types.js';
 import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
+const recentSearchUrl = 'https://api.x.com/2/tweets/search/recent';
+const tweetFields = 'author_id,created_at,referenced_tweets,note_tweet';
+const tweetExpansions = 'referenced_tweets.id';
+
+export const X_STREAM_CHECKPOINT_KEY = 'x_watch.stream_checkpoint';
+/** Minimum gap before running recent-search catch-up (avoids no-gap reloads and satisfies X's 10s search-index lag). */
+export const X_CATCHUP_MIN_GAP_MS = 15_000;
+/** Maximum lookback window for one catch-up after an extended outage (4 hours). */
+export const X_CATCHUP_MAX_WINDOW_MS = 4 * 60 * 60_000;
+/** Maximum primary posts processed in one catch-up pass (~0.70 DKK at ~0.035 DKK/post, before daily cap). */
+export const X_CATCHUP_MAX_POSTS = 20;
+/** Maximum recent-search requests in one catch-up pass (one page per rule, no pagination). */
+export const X_CATCHUP_MAX_QUERIES = 25;
+/** Results requested per recent-search query (X API v2 minimum is 10). */
+export const X_CATCHUP_PAGE_SIZE = 10;
+const CHECKPOINT_HEARTBEAT_MS = 2 * 60_000;
+
+export interface XStreamCheckpoint {
+  readonly lastConnectedAt: string | null;
+  readonly gapStartedAt: string | null;
+}
+
+const checkpointSchema = z.object({
+  lastConnectedAt: z.iso.datetime({ offset: true }).nullable(),
+  gapStartedAt: z.iso.datetime({ offset: true }).nullable(),
+});
+
+export function parseXStreamCheckpoint(raw: string | undefined): XStreamCheckpoint | null {
+  if (!raw) return null;
+  try {
+    const parsed = checkpointSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 const ruleSchema = z.object({ id: z.string().regex(/^\d+$/u), value: z.string(), tag: z.string().optional() });
 const rulesSchema = z.object({
   data: z.array(ruleSchema).optional(), meta: z.object({
@@ -12,19 +49,31 @@ const rulesSchema = z.object({
   }).optional(),
   errors: z.array(z.unknown()).optional(),
 });
+const streamTweetSchema = z.object({
+  id: z.string().regex(/^[1-9]\d{0,19}$/u), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
+  note_tweet: z.object({ text: z.string() }).optional(),
+  referenced_tweets: z.array(z.object({ type: z.string(), id: z.string().optional() })).optional(),
+});
+const includedTweetSchema = z.object({
+  id: z.string().regex(/^[1-9]\d{0,19}$/u),
+  text: z.string(),
+  note_tweet: z.object({ text: z.string() }).optional(),
+});
 const postSchema = z.object({
-  data: z.object({
-    id: z.string().regex(/^[1-9]\d{0,19}$/u), author_id: z.string(), text: z.string(), created_at: z.iso.datetime({ offset: true }),
-    note_tweet: z.object({ text: z.string() }).optional(),
-    referenced_tweets: z.array(z.object({ type: z.string() })).optional(),
-  }),
+  data: streamTweetSchema,
+  includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
   matching_rules: z.array(z.object({ id: z.string() })),
+});
+const recentSearchSchema = z.object({
+  data: z.array(streamTweetSchema).optional(),
+  includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
+  meta: z.object({ result_count: z.number() }).optional(),
 });
 
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
-  'daily_cap',
+  'daily_cap', 'catchup_completed', 'catchup_failed',
 ] as const;
 type State = typeof tiboStreamStates[number];
 type StreamSourceStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
@@ -37,7 +86,7 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
     case 'access_denied': return { state: 'unavailable', reason: 'not_authorised' };
     case 'rate_limited': return { state: 'unavailable', reason: 'rate_limited' };
     case 'daily_cap': return { state: 'unavailable', reason: 'daily_cap_reached' };
-    case 'delivery_retry': case 'received_reset': case 'received_post': return;
+    case 'delivery_retry': case 'received_reset': case 'received_post': case 'catchup_completed': case 'catchup_failed': return;
     default: return { state: 'unavailable', reason: 'read_failed' };
   }
 }
@@ -45,7 +94,15 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
 interface Options {
   token: (signal: AbortSignal) => Promise<string | undefined>;
   getWatchlist: () => Promise<XWatchlist>;
-  receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal, liveText: string) => Promise<void>;
+  receive: (
+    postId: string,
+    watchIds: string[],
+    receivedAt: Date,
+    notice: WatchNotice | null,
+    signal: AbortSignal,
+    liveText: string,
+    quotedText?: string,
+  ) => Promise<void>;
   log: (state: State) => void;
   /**
    * The owner's cap on posts received per UTC day (X bills each one) and the count already received today, from the daily
@@ -54,6 +111,15 @@ interface Options {
   dailyCap?: {
     limit: () => Promise<number>;
     receivedToday: (utcDay: string, signal: AbortSignal) => Promise<number>;
+  };
+  /** Records expanded quoted-post IDs returned by X's referenced_tweets.id expansion toward daily read accounting. */
+  recordExpandedReads?: (postIds: string[], receivedAt: Date, signal: AbortSignal) => Promise<void>;
+  /** Returns post IDs already evaluated by X watch since `sinceUtcDay`, so gap catch-up never reports a post twice. */
+  alreadyRead?: (postIds: string[], sinceUtcDay: string, signal: AbortSignal) => Promise<Set<string>>;
+  /** Persisted stream checkpoint across deploys and reconnects. */
+  checkpoint?: {
+    read: (signal: AbortSignal) => Promise<XStreamCheckpoint | null>;
+    write: (value: XStreamCheckpoint, signal: AbortSignal) => Promise<void>;
   };
   fetcher?: typeof fetch;
   now?: () => Date;
@@ -144,15 +210,202 @@ async function reconcileRules(desired: Map<string, WatchRule>, fetcher: typeof f
 interface DailyCount {
   /** Reads today's count when the UTC day changed, and refuses to consume once the cap is reached. */
   check(signal: AbortSignal): Promise<void>;
+  /** Remaining post reads allowed today, or null when uncapped. */
+  remaining(): number | null;
   /** Counts one received post, after it was stored, and refuses to consume more once the cap is reached. */
   received(postId: string, signal: AbortSignal): Promise<void>;
 }
 
-async function readStream(options: Options, token: string, settings: XWatchlist, daily: DailyCount, signal: AbortSignal, shutdown: AbortSignal) {
+type StreamTweet = z.infer<typeof streamTweetSchema>;
+type IncludedTweet = z.infer<typeof includedTweetSchema>;
+
+function extractQuotedPost(
+  referencedTweets: StreamTweet['referenced_tweets'],
+  includedTweets: readonly IncludedTweet[] | undefined,
+): { id: string; text: string } | undefined {
+  const quotedRef = referencedTweets?.find(ref => ref.type === 'quoted' && typeof ref.id === 'string');
+  if (!quotedRef?.id || !includedTweets?.length) return undefined;
+  const match = includedTweets.find(tweet => tweet.id === quotedRef.id);
+  if (!match) return undefined;
+  const text = (match.note_tweet?.text ?? match.text).trim();
+  return text ? { id: match.id, text } : undefined;
+}
+
+function isoSeconds(at: Date): string {
+  return at.toISOString().replace(/\.\d{3}Z$/u, 'Z');
+}
+
+async function deliverWatchPost(
+  options: Options,
+  data: StreamTweet,
+  includedTweets: readonly IncludedTweet[] | undefined,
+  candidates: WatchRule[],
+  daily: DailyCount,
+  signal: AbortSignal,
+  shutdown: AbortSignal,
+  now: () => Date,
+): Promise<void> {
+  const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
+  if (!watchIds.length) return;
+  const liveText = data.note_tweet?.text ?? data.text;
+  const quoted = extractQuotedPost(data.referenced_tweets, includedTweets);
+  const receivedAt = now();
+  const personOnly = candidates.every(rule => rule.criteria.every(item => item.mode === 'person'));
+  const excludedRef = data.referenced_tweets?.some(ref => ref.type === 'retweeted' || (personOnly && ref.type === 'replied_to')) ?? false;
+  const notice = excludedRef ? null : matchWatchPost({
+    id: data.id, authorId: data.author_id, text: liveText, createdAt: data.created_at,
+  }, candidates);
+  // Finish an already received event even if watch settings change during its delivery.
+  let retryMs = 1000;
+  for (;;) {
+    shutdown.throwIfAborted();
+    try {
+      await options.receive(data.id, watchIds, receivedAt, notice, shutdown, liveText, quoted?.text);
+      break;
+    } catch {
+      shutdown.throwIfAborted();
+      options.log('delivery_retry');
+      await wait(retryMs, shutdown);
+      retryMs = Math.min(60_000, retryMs * 2);
+    }
+  }
+  if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
+  signal.throwIfAborted();
+  await daily.received(data.id, signal);
+  if (quoted) {
+    if (options.recordExpandedReads) {
+      await options.recordExpandedReads([quoted.id], receivedAt, shutdown).catch(() => {});
+    }
+    await daily.received(quoted.id, signal);
+  }
+}
+
+interface CatchupPlan {
+  readonly startTime: Date;
+  readonly finish: (abortedByShutdown: boolean) => Promise<void>;
+}
+
+async function runGapCatchup(
+  options: Options,
+  rules: readonly WatchRule[],
+  startTime: Date,
+  fetcher: typeof fetch,
+  headers: Record<string, string>,
+  daily: DailyCount,
+  seenOnStream: Set<string>,
+  seenInCatchup: Set<string>,
+  signal: AbortSignal,
+  shutdown: AbortSignal,
+  now: () => Date,
+): Promise<{ hitDailyCap?: StreamError }> {
+  const sinceUtcDay = utcDay(new Date(startTime.getTime() - 60 * 60_000));
+  const startIso = isoSeconds(startTime);
+  let processedPosts = 0;
+  let failed = false;
+
+  for (const rule of rules.slice(0, X_CATCHUP_MAX_QUERIES)) {
+    if (signal.aborted || shutdown.aborted) return {};
+    if (processedPosts >= X_CATCHUP_MAX_POSTS) break;
+    const remaining = daily.remaining();
+    if (remaining !== null && remaining <= 0) break;
+
+    const url = new URL(recentSearchUrl);
+    url.searchParams.set('query', rule.value);
+    url.searchParams.set('start_time', startIso);
+    url.searchParams.set('max_results', String(X_CATCHUP_PAGE_SIZE));
+    url.searchParams.set('tweet.fields', tweetFields);
+    url.searchParams.set('expansions', tweetExpansions);
+
+    let parsed: z.infer<typeof recentSearchSchema>;
+    try {
+      const response = await fetcher(url, {
+        headers,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        redirect: 'error',
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        failed = true;
+        break;
+      }
+      const checked = recentSearchSchema.safeParse(await readBoundedJson(response));
+      if (!checked.success || (!checked.data.data && checked.data.meta?.result_count !== 0)) {
+        failed = true;
+        break;
+      }
+      parsed = checked.data;
+    } catch {
+      if (signal.aborted || shutdown.aborted) return {};
+      failed = true;
+      break;
+    }
+
+    const rows = parsed.data ?? [];
+    if (!rows.length) continue;
+
+    // X recent search returns newest-first; reverse to deliver chronologically.
+    const chronological = [...rows].reverse();
+    const candidateIds = chronological
+      .map(row => row.id)
+      .filter(id => !seenOnStream.has(id) && !seenInCatchup.has(id));
+    if (!candidateIds.length) continue;
+
+    let known = new Set<string>();
+    if (options.alreadyRead) {
+      try {
+        known = await options.alreadyRead(candidateIds, sinceUtcDay, signal);
+      } catch {
+        if (signal.aborted || shutdown.aborted) return {};
+        failed = true;
+        break;
+      }
+    }
+
+    for (const row of chronological) {
+      if (signal.aborted || shutdown.aborted) return {};
+      if (processedPosts >= X_CATCHUP_MAX_POSTS) break;
+      const left = daily.remaining();
+      if (left !== null && left <= 0) break;
+      if (seenOnStream.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
+      seenInCatchup.add(row.id);
+      processedPosts += 1;
+      try {
+        await deliverWatchPost(options, row, parsed.includes?.tweets, [rule], daily, signal, shutdown, now);
+      } catch (cause) {
+        if (cause instanceof StreamError && cause.state === 'daily_cap') return { hitDailyCap: cause };
+        if (signal.aborted || shutdown.aborted) return {};
+        failed = true;
+        break;
+      }
+    }
+    if (failed) break;
+  }
+
+  options.log(failed ? 'catchup_failed' : 'catchup_completed');
+  return {};
+}
+
+interface ReadStreamHooks {
+  onIdle: () => Promise<void>;
+  onConnected: () => Promise<CatchupPlan | null>;
+  onHeartbeat: () => Promise<void>;
+}
+
+async function readStream(
+  options: Options,
+  token: string,
+  settings: XWatchlist,
+  daily: DailyCount,
+  signal: AbortSignal,
+  shutdown: AbortSignal,
+  now: () => Date,
+  hooks: ReadStreamHooks,
+) {
   const fetcher = options.fetcher ?? fetch;
   const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'user-agent': 'Jarvis-Tibo-Reset/1.0' };
   const rules = await reconcileRules(desiredWatchRules(settings), fetcher, headers, signal);
   if (!rules.size) {
+    await hooks.onIdle();
     options.log('idle');
     if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
     return;
@@ -160,7 +413,8 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
   // Rules cost nothing; posts do. A reached cap keeps the stream closed until the next UTC day.
   await daily.check(signal);
   const url = new URL(streamUrl);
-  url.searchParams.set('tweet.fields', 'author_id,created_at,referenced_tweets,note_tweet');
+  url.searchParams.set('tweet.fields', tweetFields);
+  url.searchParams.set('expansions', tweetExpansions);
   const idle = new AbortController();
   const connection = AbortSignal.any([signal, idle.signal]);
   // X sends a blank line every 20 seconds. Allow transmission jitter on the next heartbeat.
@@ -171,7 +425,43 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
     const response = await fetcher(url, { headers, signal: connection, redirect: 'error' });
     await checkStatus(response);
     if (!response.body) throw new StreamError('disconnected');
+    if (connection.aborted) {
+      await response.body.cancel().catch(() => {});
+      return;
+    }
     options.log('connected');
+    const seenOnStream = new Set<string>();
+    const seenInCatchup = new Set<string>();
+    const catchupPlan = await hooks.onConnected();
+    let catchupActive = Boolean(catchupPlan);
+    let catchupCapError: StreamError | undefined;
+    const catchupTask = catchupPlan
+      ? (async () => {
+        try {
+          const result = await runGapCatchup(
+            options,
+            [...rules.values()],
+            catchupPlan.startTime,
+            fetcher,
+            headers,
+            daily,
+            seenOnStream,
+            seenInCatchup,
+            connection,
+            shutdown,
+            now,
+          );
+          await catchupPlan.finish(shutdown.aborted);
+          if (result.hitDailyCap) {
+            catchupCapError = result.hitDailyCap;
+            idle.abort();
+          }
+        } finally {
+          catchupActive = false;
+          seenOnStream.clear();
+        }
+      })()
+      : undefined;
     const reader = response.body.getReader();
     const cancel = () => { void reader.cancel().catch(() => {}); };
     connection.addEventListener('abort', cancel, { once: true });
@@ -179,9 +469,12 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
       let pending = '';
       const decoder = new TextDecoder('utf-8', { fatal: true });
       for (;;) {
+        if (connection.aborted) throw catchupCapError ?? new StreamError('disconnected');
         const { value, done } = await reader.read();
         clearTimeout(timer);
+        if (catchupCapError) throw catchupCapError;
         if (done) throw new StreamError('disconnected');
+        await hooks.onHeartbeat();
         pending += decoder.decode(value, { stream: true });
         let end: number;
         while ((end = pending.indexOf('\n')) >= 0) {
@@ -198,50 +491,36 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
           }
           const parsed = postSchema.safeParse(event);
           if (!parsed.success) continue;
-          const { data, matching_rules } = parsed.data;
+          const { data, includes, matching_rules } = parsed.data;
           const candidates = matching_rules.flatMap(match => rules.get(match.id) ?? []);
           if (!candidates.length) continue;
-          const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
-          const receivedAt = new Date();
-          const notice = data.referenced_tweets?.some(ref => ref.type === 'retweeted') ? null : matchWatchPost({
-            id: data.id, authorId: data.author_id, text: data.note_tweet?.text ?? data.text, createdAt: data.created_at,
-          }, candidates);
-          // Finish an already received event even if watch settings change during its delivery.
-          let retryMs = 1000;
-          for (;;) {
-            shutdown.throwIfAborted();
-            try {
-              await options.receive(data.id, watchIds, receivedAt, notice, shutdown, data.note_tweet?.text ?? data.text);
-              break;
-            }
-            catch {
-              shutdown.throwIfAborted();
-              options.log('delivery_retry');
-              await wait(retryMs, shutdown);
-              retryMs = Math.min(60_000, retryMs * 2);
-            }
-          }
-          if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
-          signal.throwIfAborted();
-          await daily.received(data.id, signal);
+          if (seenInCatchup.has(data.id)) continue;
+          if (catchupActive) seenOnStream.add(data.id);
+          await deliverWatchPost(options, data, includes?.tweets, candidates, daily, signal, shutdown, now);
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
         arm();
       }
+    } catch (cause) {
+      if (catchupCapError) throw catchupCapError;
+      throw cause;
     } finally {
       connection.removeEventListener('abort', cancel);
       await reader.cancel().catch(() => {});
       reader.releaseLock();
+      idle.abort();
+      await catchupTask?.catch(() => {});
     }
   } finally { clearTimeout(timer); idle.abort(); }
 }
 
 export function createTiboResetStream(options: Options) {
   const notRun: StreamSourceStatus = { state: 'not_run', reason: null, observedAt: null };
+  const now = options.now ?? (() => new Date());
   let status = notRun;
   function report(state: State) {
     const next = sourceState(state);
-    if (next) status = { ...next, observedAt: new Date().toISOString() };
+    if (next) status = { ...next, observedAt: now().toISOString() };
     options.log(state);
   }
   let controller: AbortController | undefined;
@@ -250,7 +529,20 @@ export function createTiboResetStream(options: Options) {
   let settingsKey: string | undefined;
   let revision = 0;
   let usage: XDailyPosts | null = null;
-  const now = options.now ?? (() => new Date());
+  let checkpointLoaded = false;
+  let hasConnected = false;
+  let lastConnectedAt: string | null = null;
+  let activeGapStartedAt: string | null = null;
+  let lastCheckpointWriteMs = 0;
+
+  async function saveCheckpoint(next: XStreamCheckpoint, signal?: AbortSignal) {
+    lastConnectedAt = next.lastConnectedAt;
+    activeGapStartedAt = next.gapStartedAt;
+    lastCheckpointWriteMs = now().getTime();
+    if (!options.checkpoint) return;
+    await options.checkpoint.write(next, signal ?? AbortSignal.timeout(1_500)).catch(() => {});
+  }
+
   async function readSettings() {
     const [settings, cap] = await Promise.all([options.getWatchlist(), options.dailyCap?.limit()]);
     return { settings, cap, key: JSON.stringify([settings.watches, cap ?? null]) };
@@ -276,6 +568,10 @@ export function createTiboResetStream(options: Options) {
         }
         reached();
       },
+      remaining() {
+        if (cap === undefined || !day) return null;
+        return Math.max(0, cap - received);
+      },
       async received(postId, signal) {
         if (cap === undefined || !day) return;
         // A new UTC day: the stored count already includes this post.
@@ -300,38 +596,109 @@ export function createTiboResetStream(options: Options) {
   async function run(signal: AbortSignal) {
     let failures = 0;
     let lastState: State | undefined;
-    while (!signal.aborted) {
-      const started = Date.now();
-      cycle = new AbortController();
-      const current = AbortSignal.any([signal, cycle.signal]);
-      let error: StreamError;
-      try {
-        const { settings, cap, key } = await readSettings().catch(() => { throw new StreamError('settings_error', 60_000); });
-        settingsKey = key;
-        current.throwIfAborted();
-        const token = await options.token(AbortSignal.any([current, AbortSignal.timeout(10_000)]))
-          .catch(() => { throw new StreamError('credential_error', 300_000); });
-        if (!token?.trim()) throw new StreamError('awaiting_credential', 300_000);
-        await readStream({ ...options, log(state) { report(state); lastState = state; } }, token.trim(), settings, dailyCount(cap), current, signal);
-        error = new StreamError('disconnected');
-      } catch (cause) { error = cause instanceof StreamError ? cause : new StreamError('disconnected'); }
-      if (signal.aborted) return;
-      if (current.aborted) {
-        status = notRun;
-        lastState = undefined;
-        failures = 0;
-        continue;
+    try {
+      if (!checkpointLoaded && options.checkpoint) {
+        const persisted = await options.checkpoint.read(AbortSignal.any([signal, AbortSignal.timeout(5_000)])).catch(() => null);
+        checkpointLoaded = true;
+        if (persisted) {
+          lastConnectedAt = persisted.lastConnectedAt;
+          activeGapStartedAt = persisted.gapStartedAt;
+        }
       }
-      if (lastState !== error.state) report(error.state);
-      lastState = error.state;
-      if (Date.now() - started > 120_000) failures = 0;
-      const base = error.state === 'rate_limited' ? 60_000 : 5000;
-      // After a deploy X refuses the new revision (429) until the old one has closed its connection: X itself allows only one,
-      // so retrying every two minutes cannot open a second. A provider reset header still sets the minimum wait.
-      const delay = Math.max(error.delayMs, Math.min(error.state === 'rate_limited' ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
-      failures = ['awaiting_credential', 'daily_cap'].includes(error.state) ? 0 : failures + 1;
-      const providerBackoff = ['rate_limited', 'credits_required', 'access_denied'].includes(error.state);
-      await wait(delay, providerBackoff ? signal : current);
+      while (!signal.aborted) {
+        const started = now().getTime();
+        cycle = new AbortController();
+        const current = AbortSignal.any([signal, cycle.signal]);
+        let error: StreamError;
+        try {
+          const { settings, cap, key } = await readSettings().catch(() => { throw new StreamError('settings_error', 60_000); });
+          settingsKey = key;
+          current.throwIfAborted();
+          const token = await options.token(AbortSignal.any([current, AbortSignal.timeout(10_000)]))
+            .catch(() => { throw new StreamError('credential_error', 300_000); });
+          if (!token?.trim()) throw new StreamError('awaiting_credential', 300_000);
+          await readStream(
+            { ...options, log(state) { report(state); lastState = state; } },
+            token.trim(),
+            settings,
+            dailyCount(cap),
+            current,
+            signal,
+            now,
+            {
+              async onIdle() {
+                hasConnected = false;
+                if (lastConnectedAt !== null || activeGapStartedAt !== null) {
+                  await saveCheckpoint({ lastConnectedAt: null, gapStartedAt: null }, signal);
+                }
+              },
+              async onConnected() {
+                const connectedAt = now();
+                const connectedIso = connectedAt.toISOString();
+                const candidate = activeGapStartedAt ?? (!hasConnected ? lastConnectedAt : null);
+                const candidateMs = candidate ? Date.parse(candidate) : Number.NaN;
+                const gapMs = Number.isFinite(candidateMs) ? connectedAt.getTime() - candidateMs : 0;
+                hasConnected = true;
+                if (gapMs >= X_CATCHUP_MIN_GAP_MS) {
+                  const startTimeMs = Math.max(candidateMs, connectedAt.getTime() - X_CATCHUP_MAX_WINDOW_MS);
+                  return {
+                    startTime: new Date(startTimeMs),
+                    finish: async (abortedByShutdown) => {
+                      if (!abortedByShutdown) {
+                        await saveCheckpoint({ lastConnectedAt: now().toISOString(), gapStartedAt: null }, signal);
+                      }
+                    },
+                  };
+                }
+                await saveCheckpoint({ lastConnectedAt: connectedIso, gapStartedAt: null }, signal);
+                return null;
+              },
+              async onHeartbeat() {
+                const currentMs = now().getTime();
+                if (!activeGapStartedAt && currentMs - lastCheckpointWriteMs >= CHECKPOINT_HEARTBEAT_MS) {
+                  await saveCheckpoint({ lastConnectedAt: new Date(currentMs).toISOString(), gapStartedAt: null }, signal);
+                }
+              },
+            },
+          );
+          error = new StreamError('disconnected');
+        } catch (cause) { error = cause instanceof StreamError ? cause : new StreamError('disconnected'); }
+        if (signal.aborted) return;
+        if (current.aborted) {
+          status = notRun;
+          lastState = undefined;
+          failures = 0;
+          continue;
+        }
+        if (error.state === 'daily_cap') {
+          hasConnected = false;
+          await saveCheckpoint({ lastConnectedAt: null, gapStartedAt: null }, signal);
+        } else if (hasConnected || activeGapStartedAt || error.state === 'rate_limited') {
+          const gapStart = activeGapStartedAt ?? now().toISOString();
+          await saveCheckpoint({ lastConnectedAt, gapStartedAt: gapStart }, signal);
+        }
+        if (lastState !== error.state) report(error.state);
+        lastState = error.state;
+        if (now().getTime() - started > 120_000) failures = 0;
+        const base = error.state === 'rate_limited' ? 60_000 : 5000;
+        // After a deploy X refuses the new revision (429) until the old one has closed its connection: X itself allows only one,
+        // so retrying every two minutes cannot open a second. A provider reset header still sets the minimum wait.
+        const delay = Math.max(error.delayMs, Math.min(error.state === 'rate_limited' ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
+        failures = ['awaiting_credential', 'daily_cap'].includes(error.state) ? 0 : failures + 1;
+        const providerBackoff = ['rate_limited', 'credits_required', 'access_denied'].includes(error.state);
+        await wait(delay, providerBackoff ? signal : current);
+      }
+    } finally {
+      if (signal.aborted && (hasConnected || activeGapStartedAt)) {
+        const stopIso = now().toISOString();
+        await saveCheckpoint(
+          {
+            lastConnectedAt: activeGapStartedAt ? lastConnectedAt : stopIso,
+            gapStartedAt: activeGapStartedAt ?? stopIso,
+          },
+          AbortSignal.timeout(1_500),
+        );
+      }
     }
   }
   return {
@@ -340,6 +707,12 @@ export function createTiboResetStream(options: Options) {
     /** Today's received posts against the owner's cap, or null before the first count or without a cap. */
     dailyPosts: () => usage && usage.utcDay === utcDay(now()) ? usage : null,
     start() { if (!running) { controller = new AbortController(); running = run(controller.signal); } },
-    async stop() { controller?.abort(); await running; running = undefined; status = notRun; },
+    async stop() {
+      const active = running;
+      controller?.abort();
+      await active;
+      if (running === active) running = undefined;
+      status = notRun;
+    },
   };
 }
