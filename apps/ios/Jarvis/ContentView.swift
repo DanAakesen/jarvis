@@ -394,6 +394,8 @@ struct ContentView: View {
                         language: language,
                         topInset: safeAreaInsets.top,
                         navigationTop: navigationTop,
+                        screenHeight: size.height,
+                        current: navigation.currentDestination,
                         onNavigate: { destination in navigate(to: destination) },
                         onClose: { navigation.closeSidebar() }
                     )
