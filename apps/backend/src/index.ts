@@ -2086,7 +2086,7 @@ try {
           // The SQL status contract uses the same unavailable mapping as the X source poller.
           const observation = status.state === 'not_run'
             ? { ...status, state: 'unavailable' as const, reason: 'not_connected' } : status;
-          await proactiveStore.sources.upsert({ id: 'x', label: 'X', enabled: true, ...observation });
+          await proactiveStore.sources.upsert({ id: 'x', label: 'X', enabled: true, ...observation }, streamStore.holder);
         }
       },
       log: (state, fields) => logger.info({ state, ...fields }, 'proactive.tibo_stream'),

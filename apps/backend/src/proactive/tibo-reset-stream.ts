@@ -21,6 +21,7 @@ export const X_CATCHUP_MAX_QUERIES = 25;
 /** Results requested per recent-search query (X API v2 minimum is 10). */
 export const X_CATCHUP_PAGE_SIZE = 10;
 const CHECKPOINT_HEARTBEAT_MS = 2 * 60_000;
+const MAX_RATE_WAIT_MS = 15 * 60_000;
 
 export interface XStreamCheckpoint {
   readonly lastConnectedAt: string | null;
@@ -75,7 +76,7 @@ const recentSearchSchema = z.object({
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
-  'lease_acquired', 'lease_wait', 'lease_lost', 'lease_released', 'lease_error', 'checkpoint_error', 'status_error',
+  'lease_acquired', 'lease_wait', 'lease_lost', 'lease_released', 'lease_error', 'checkpoint_error', 'status_error', 'retry_capped',
   'connecting', 'closed', 'retry', 'delivery_failed', 'connection_limit', 'heartbeat_timeout', 'disconnect_notice', 'catchup_started', 'catchup_cap',
   'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated',
 ] as const;
@@ -466,6 +467,12 @@ async function runGapCatchup(
             hitDailyCap = cause;
             break;
           }
+          if (cause instanceof StreamError && cause.state === 'delivery_failed') {
+            // A billing-only receipt is excluded by knownWatchPostIds. Keep live delivery eligible too.
+            seenInCatchup.delete(row.id);
+            aborted = true;
+            break;
+          }
           if (signal.aborted || shutdown.aborted) { aborted = true; break; }
           failed = true;
           break;
@@ -759,7 +766,15 @@ export function createTiboResetStream(options: Options) {
         lastConnectedAt = persisted?.lastConnectedAt ?? null;
         activeGapStartedAt = persisted?.gapStartedAt ?? lastConnectedAt;
         retryUntil = Math.max(retryUntil, Date.parse(persisted?.retryAt ?? '') || 0);
-        const delayMs = retryUntil - now().getTime();
+        const loadedAt = now().getTime();
+        const remaining = retryUntil - loadedAt;
+        const delayMs = Math.min(remaining, MAX_RATE_WAIT_MS);
+        if (remaining > delayMs) {
+          // Repair a legacy deadline once, so another deploy cannot start the full wait again.
+          retryUntil = loadedAt + delayMs;
+          options.log('retry_capped', { delayMs });
+          await saveCheckpoint({ lastConnectedAt, gapStartedAt: activeGapStartedAt }, signal);
+        }
         if (delayMs > 0) {
           report('rate_limited');
           options.log('retry', { delayMs });
@@ -842,9 +857,11 @@ export function createTiboResetStream(options: Options) {
         // A confirmed occupied slot gets short retries (5, 10, 20, 40s), then normal capped HTTP backoff.
         const limited = error.state === 'rate_limited';
         const base = limited ? 60_000 : 5_000;
-        const delayMs = Math.max(error.delayMs, Math.min(limited ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
+        const requested = Math.max(error.delayMs, Math.min(limited ? 120_000 : 320_000, base * 2 ** Math.min(failures, 8)));
+        const delayMs = limited || error.state === 'connection_limit' ? Math.min(requested, MAX_RATE_WAIT_MS) : requested;
         failures = ['awaiting_credential', 'daily_cap'].includes(error.state) ? 0 : failures + 1;
         report(error.state, error.fields);
+        if (delayMs < requested) options.log('retry_capped', { delayMs });
         options.log('retry', { delayMs });
         if (limited) retryUntil = now().getTime() + delayMs;
         if (error.state === 'daily_cap') {
@@ -875,7 +892,7 @@ export function createTiboResetStream(options: Options) {
   async function supervise(signal: AbortSignal) {
     const lease = options.lease;
     if (!lease) return run(signal);
-    let initial = true;
+    const requestUntil = Date.now() + 60_000;
     let retired = false;
     while (!signal.aborted) {
       const session = new AbortController();
@@ -883,8 +900,8 @@ export function createTiboResetStream(options: Options) {
       const start = Date.now();
       let watchdog: NodeJS.Timeout | undefined;
       try {
-        holding = await lease.claim(initial);
-        initial = false;
+        // A retiring standby may reclaim between polls. Repeat the request during startup only.
+        holding = await lease.claim(!retired && start < requestUntil);
         if (!holding) {
           const delayMs = retired ? 20_000 : 2_000;
           options.log('lease_wait', { delayMs });
@@ -904,7 +921,17 @@ export function createTiboResetStream(options: Options) {
             await wait(10_000, lifetime);
             if (lifetime.aborted) return;
             since = Date.now();
-            if (!await lease.renew().catch(() => { options.log('lease_error'); return false; })) break;
+            // A false result means yield or loss of ownership. Only a transport error merits a retry.
+            // Keep the original watchdog armed throughout both attempts.
+            try {
+              if (!await lease.renew()) break;
+            } catch {
+              options.log('lease_error', { delayMs: 2_000 });
+              await wait(2_000, lifetime);
+              if (lifetime.aborted) return;
+              since = Date.now();
+              if (!await lease.renew().catch(() => { options.log('lease_error'); return false; })) break;
+            }
             if (!lifetime.aborted && retryStatus && status !== notRun) publish(status);
           }
           session.abort();

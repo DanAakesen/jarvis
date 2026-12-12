@@ -119,7 +119,7 @@ export interface ProactiveRunsStore {
 }
 export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
-  upsert(status: SourceStatus): Promise<void>;
+  upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
 export interface ProactiveSpendStore {

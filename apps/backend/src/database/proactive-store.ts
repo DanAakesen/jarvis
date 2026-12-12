@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import { copenhagenDayStart } from '../proactive/time.js';
+import { X_STREAM_CHECKPOINT_KEY } from '../proactive/tibo-reset-stream.js';
 import {
   defaultProactiveSettings,
   sourceLabels,
@@ -802,9 +803,12 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           invalidatedAt: row.invalidated_at ? iso(row.invalidated_at) : null,
         }));
       },
-      async upsert(status) {
+      async upsert(status, xStreamHolder) {
         const verifiedAt = status.verifiedAt ?? status.observedAt ?? new Date().toISOString();
+        // The lease check and status write are one statement. Release cannot pass the held lock.
         await pool.request()
+          .input('holder', sql.NVarChar(36), xStreamHolder ?? null)
+          .input('checkpoint', sql.NVarChar(128), X_STREAM_CHECKPOINT_KEY)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('source', sql.NVarChar(16), status.id)
           .input('state', sql.NVarChar(16), status.state)
@@ -812,7 +816,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('observedAt', sql.DateTime2, status.observedAt ? new Date(status.observedAt) : new Date())
           .input('verifiedAt', sql.DateTime2, new Date(verifiedAt))
           .query(`MERGE dbo.proactive_source_status WITH (HOLDLOCK) AS target
-            USING (SELECT @owner AS owner_object_id, @source AS source_id) AS source
+            USING (SELECT @owner AS owner_object_id, @source AS source_id
+              WHERE @holder IS NULL OR EXISTS (SELECT 1 FROM dbo.settings WITH (HOLDLOCK)
+                WHERE scope = N'global' AND [key] = @checkpoint AND JSON_VALUE(value, '$.holder') = @holder
+                  AND updated_at >= DATEADD(second, -40, SYSUTCDATETIME()))) AS source
             ON target.owner_object_id = source.owner_object_id AND target.source_id = source.source_id
             WHEN MATCHED AND @verifiedAt >= target.verified_at THEN UPDATE
               SET state = CASE WHEN target.invalidated_at IS NULL OR @verifiedAt > target.invalidated_at
