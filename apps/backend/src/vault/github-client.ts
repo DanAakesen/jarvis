@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 
 export const VAULT_REPOSITORY = 'DanAakesen/vault';
@@ -48,6 +49,22 @@ export interface VaultFile {
   readonly path: string;
   readonly sha: string;
   readonly content: string;
+}
+
+/** The sha Git gives a file: SHA-1 over "blob <size>", a NUL and the bytes. */
+export function gitBlobSha(bytes: Uint8Array): string {
+  return createHash('sha1').update(`blob ${bytes.byteLength}\0`).update(bytes).digest('hex');
+}
+
+/**
+ * Byte-level access for note attachments and multi-file note changes. Optional on the client type so test doubles written
+ * before it still type-check; the GitHub client always has both.
+ */
+export interface VaultBlobAccess {
+  /** Stores bytes as a Git blob and returns its sha, checked against the bytes. No branch changes until a rewriteTree names it. */
+  createBlob(bytes: Uint8Array, signal: AbortSignal): Promise<string>;
+  /** Reads one regular file at the branch head, checked against its blob sha and size; null when absent. */
+  readFileBytes(path: string, maxBytes: number, signal: AbortSignal): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
 }
 
 export interface VaultCommit {
@@ -219,7 +236,62 @@ export function createGitHubVaultClient(options: {
     return { path: file.path, sha: file.sha.toLowerCase(), content: decodeContent(file.content) };
   }
 
-  return {
+  function decodeBytes(value: unknown, size: number, sha: string): Buffer {
+    if (typeof value !== 'string') throw new Error('GitHub file content is invalid');
+    // Linear checks only: a repeated regular-expression group over megabytes of Base64 exhausts the stack.
+    const encoded = value.replace(/\s/gu, '');
+    if (encoded.length % 4 !== 0 || /[^A-Za-z0-9+/=]/u.test(encoded) || /=[^=]/u.test(encoded) || /={3}/u.test(encoded)) {
+      throw new Error('GitHub file content is invalid');
+    }
+    const bytes = Buffer.from(encoded, 'base64');
+    if (bytes.toString('base64') !== encoded) throw new Error('GitHub file content is invalid');
+    if (bytes.length !== size || gitBlobSha(bytes) !== sha) throw new Error('GitHub file content does not match its sha');
+    return bytes;
+  }
+
+  const blobAccess: VaultBlobAccess = {
+    async createBlob(bytes, signal) {
+      const expected = gitBlobSha(bytes);
+      const { response, value } = await request(`/repos/${VAULT_REPOSITORY}/git/blobs`, signal, {
+        content: Buffer.from(bytes).toString('base64'), encoding: 'base64',
+      }, maxContentsResponseBytes, 'POST');
+      if (!response.ok) throw new Error('Could not store the vault file');
+      const found = object(value)?.sha;
+      if (typeof found !== 'string' || found.toLowerCase() !== expected) throw new Error('GitHub blob response is invalid');
+      return expected;
+    },
+
+    async readFileBytes(path, maxBytes, signal) {
+      // Base64 grows the bytes by a third, and GitHub wraps it in lines.
+      const limit = Math.ceil(maxBytes * 1.4) + 64 * 1024;
+      const { response, value } = await request(
+        `/repos/${VAULT_REPOSITORY}/contents/${encodedPath(path)}?ref=${encodeURIComponent(VAULT_BRANCH)}`, signal, undefined, limit,
+      ).catch((error: unknown) => {
+        throw error instanceof ResponseTooLargeError ? new VaultFileTooLargeError() : error;
+      });
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error('Could not read the vault file');
+      const file = object(value);
+      if (file?.type !== 'file' || file.path !== path || typeof file.sha !== 'string' || !/^[\da-f]{40}$/iu.test(file.sha) ||
+          !Number.isSafeInteger(file.size) || (file.size as number) < 0) {
+        throw new Error('GitHub file response is invalid');
+      }
+      const sha = file.sha.toLowerCase();
+      const size = file.size as number;
+      if (size > maxBytes) throw new VaultFileTooLargeError();
+      if (file.encoding === 'base64') return { sha, bytes: decodeBytes(file.content, size, sha) };
+      // Above 1 MB the contents answer carries no content; the blob does.
+      const blob = await request(`/repos/${VAULT_REPOSITORY}/git/blobs/${sha}`, signal, undefined, limit)
+        .catch((error: unknown) => {
+          throw error instanceof ResponseTooLargeError ? new VaultFileTooLargeError() : error;
+        });
+      const found = object(blob.value);
+      if (!blob.response.ok || found?.sha !== sha || found.encoding !== 'base64') throw new Error('Could not read the vault file');
+      return { sha, bytes: decodeBytes(found.content, size, sha) };
+    },
+  };
+
+  const client = {
     async tree(signal: AbortSignal): Promise<VaultTreeFile[]> {
       const { response, value } = await request(
         `/repos/${VAULT_REPOSITORY}/git/trees/${VAULT_BRANCH}?recursive=1`,
@@ -441,6 +513,8 @@ export function createGitHubVaultClient(options: {
       return commitSha.toLowerCase();
     },
   };
+  const withBlobs: typeof client & Partial<VaultBlobAccess> = Object.assign(client, blobAccess);
+  return withBlobs;
 }
 
 /** A read-only view of the configured Vault. It cannot issue Contents write tokens or perform writes. */
