@@ -224,10 +224,12 @@ enum JarvisFont {
         case .numMD, .title: .title3
         case .heading, .section, .watchTitle: .headline
         case .subheading, .numSM: .subheadline
-        case .body, .watchBody: .body
+        // Calendar event text grows with the hour labels and the time beside it, never faster (#2455): `caption2`
+        // grows in larger steps above the default text size, which drew titles a third larger than their time.
+        case .body, .event, .watchBody: .body
         case .bodySmall: .callout
         case .caption, .tag, .watchCaption, .code: .caption
-        case .micro, .event, .watchSmall: .caption2
+        case .micro, .watchSmall: .caption2
         }
     }
 }

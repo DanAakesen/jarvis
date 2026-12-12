@@ -275,8 +275,9 @@ public enum JarvisDesignTokens {
         // Text in a pill, tag, chip or count.
         case .tag: .init(size: 13, lineHeight: 17, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
         case .micro: .init(size: 12, lineHeight: 15, weight: .medium, tracking: 0.01, isMono: false, isNumeral: false)
-        // The title and time inside a Calendar event block (#2455): one step below `micro` in weight and tracking, so
-        // more of a title fits a narrow block. The size stays on the `minimumReadableSize` floor.
+        // Calendar's small text (#2455): an event block's title and time, the hour labels and the all-day label, all at
+        // one size and weight so a title never reads larger than its time. Lighter than `micro`, without its
+        // tracking, so more of a title fits a narrow block. The size stays on the `minimumReadableSize` floor.
         case .event: .init(size: 12, lineHeight: 14, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
         case .code: .init(size: 13, lineHeight: 18, weight: .regular, tracking: 0, isMono: true, isNumeral: true)
         case .watchNum: .init(size: 34, lineHeight: 36, weight: .semibold, tracking: -0.02, isMono: false, isNumeral: true)

@@ -28,11 +28,6 @@ enum JarvisShellMetrics {
     static let backdropControlsFloor = 0.8
     static let backdropBottom = 0.97
     static let backdropBottomFloor = 0.92
-    /// The tint of a floating bar's own surface (the floating bar, the search bar) and its floor.
-    static let barSurface = 0.84
-    static let barSurfaceFloor = 0.8
-    /// The floor of the Home and Chat composer's surface (designed at 0.72).
-    static let composerSurfaceFloor = 0.66
     static let maximumPins = 2
     /// The More wheel (#2455): about `wheelVisibleRows` titles, centred between the status bar and the navigation with
     /// the selection line in its middle, over the page dimmed by `wheelBacking` (never under its floor) and blurred by

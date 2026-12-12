@@ -147,7 +147,7 @@ struct JarvisCalendarDays: View {
         let height = max(JarvisCalendarMetrics.allDayRowMinHeight, lanes * allDayLane + max(0, lanes - 1) * gap)
         return HStack(alignment: .top, spacing: theme.spacing.xxSmall) {
             Text("all day")
-                .font(JarvisFont.font(size: 9.5))
+                .jarvisType(.event)
                 .foregroundStyle(palette.inkFaint)
                 .lineLimit(1)
                 .minimumScaleFactor(JarvisCalendarMetrics.allDayLabelLeastScale)
@@ -202,7 +202,7 @@ struct JarvisCalendarDays: View {
                 ForEach(0..<24, id: \.self) { index in
                     HStack(spacing: theme.spacing.xxSmall) {
                         Text(index == 0 ? "" : String(format: "%02d", index))
-                            .font(JarvisFont.font(size: 9.5))
+                            .jarvisType(.event)
                             .foregroundStyle(palette.inkFaint)
                             .monospacedDigit()
                             .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
@@ -369,7 +369,7 @@ struct JarvisCalendarDays: View {
             let minutes = Int((shift.height / hour * 4).rounded()) * JarvisCalendarMetrics.snapMinutes
             let start = model.calendar.date(byAdding: .minute, value: minutes, to: entry.start) ?? entry.start
             Text(format.time(start))
-                .font(JarvisFont.font(size: 9.5, weight: .semibold))
+                .font(JarvisFont.font(.event, weight: .semibold))
                 .foregroundStyle(palette.accentInk)
                 .monospacedDigit()
                 .frame(width: gutter, alignment: .trailing)
