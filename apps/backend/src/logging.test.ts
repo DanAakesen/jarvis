@@ -569,7 +569,7 @@ describe('structured log export', () => {
     ['pi.brain_tick', { outcome: 'daily_budget', refusedBy: 'daily_allowance', spendTodayDkk: 2.4, allowanceTodayDkk: 2.8 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
-    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
+    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true, vaultMap: 'not_selected' }],
     ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
     ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
@@ -597,7 +597,7 @@ describe('structured log export', () => {
       nextDueInSec: Infinity, spendMonthDkk: Number.NaN, events: -1, sent: 1.5, tools: 'many', pending: -2, costDkk: Infinity,
       firstTextMs: -1, totalMs: Number.NaN, inputTokens: 1.5, cachedTokens: -1, outputTokens: 'x', estimated: 'no', activationId: 'private id',
       activationType: 'private', activationSource: 'Private Source!', stateRevision: -1, staleSourceCount: 1e9, actionCount: 1.5, pushCount: -1,
-      holdCode: 'private code', refusalCodes: 'no_match,private',
+      holdCode: 'private code', refusalCodes: 'no_match,private', vaultMap: 'private map',
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');

@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import type { MemoryStore } from '../../database/memory-store.js';
 import { createFoundryJsonCompletion } from '../../core/approval-interpreter-foundry.js';
+import { createManagedVaultMapStore, MANAGED_VAULT_MAP_MAX_CHARACTERS, MANAGED_VAULT_MAP_PATH, parseManagedVaultMap } from '../managed-vault-map.js';
+import type { VaultGraphFile } from '../../database/memory-store.js';
+import { memoryVault } from './brain.testkit.js';
 import { createProfileReflectionJob, reflectionResponseSchema } from './reflection.js';
 
 const messages = [
@@ -147,6 +150,69 @@ describe('daily PI profile reflection', () => {
     expect(update.mock.calls[0]![3]).toBe('- [Jarvis](../../Projects/Jarvis.md)');
     expect(indexWritten).toHaveBeenCalledOnce();
     expect(await cursor.read()).toBe('3');
+  });
+
+  /** One daily reflection against the real map store and an in-memory Vault: only the model's answer is a fixture. */
+  async function reflectOnVault(vault: ReturnType<typeof memoryVault>, files: readonly VaultGraphFile[], vaultMap: number[] | null) {
+    const prompts: string[] = [];
+    const indexWritten = vi.fn<(content: string, signal: AbortSignal) => Promise<void>>(async () => {});
+    const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: false }),
+      messages: { async readAfter() { return [messages[0]!]; } }, cursor: createMemoryProfileReflectionCursorStore('2'),
+      profile: { async read() { return 'Dan builds Jarvis.'; }, async write() {} },
+      memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
+      vaultMap: { ...createManagedVaultMapStore(vault), readSources: async () => files, indexWritten },
+      embeddingModel: 'fake', now: () => new Date('2026-12-06T21:00:00Z'),
+      generate: async prompt => { prompts.push(prompt); return JSON.stringify({ aboutMe: null, memories: [], vaultMap }); },
+    });
+    const result = await job.run(new AbortController().signal);
+    return { result, prompt: prompts[0]!, indexWritten, note: vault.files.get(MANAGED_VAULT_MAP_PATH) };
+  }
+  const note = (path: string, title: string, day: number): VaultGraphFile => ({
+    path, title, blobSha: path, updatedAt: new Date(Date.UTC(2026, 11, day)),
+  });
+
+  it('creates the Vault map on the first reflection, asks for a selection when none exists and reports a refusal to choose', async () => {
+    const vault = memoryVault();
+    const files = [
+      note('Projects/Jarvis.md', 'Jarvis', 5), note('Work/Weekly review.md', 'Weekly review', 4),
+      note('Personal/Bank account.md', 'Bank account', 3),
+      ...Array.from({ length: 40 }, (_, index) => note(`Areas/Topic ${index}.md`, `Topic ${index} ${'t'.repeat(80)}`, 2)),
+    ];
+    // Before #2502 the prompt offered null for "no change" with no map at all, and the model took it every night.
+    const declined = await reflectOnVault(vault, files, null);
+    expect(declined.prompt).toContain('No map exists yet: select 10 to 30 of them.');
+    expect(declined.prompt).not.toContain('vaultMap:null');
+    expect(declined.prompt).not.toContain('or null if the current map still fits');
+    expect(declined.result).toMatchObject({ outcome: 'completed', vaultMap: 'not_selected' });
+    expect(declined.note).toBeUndefined();
+
+    const created = await reflectOnVault(vault, files, [0, 2, 1, ...Array.from({ length: 40 }, (_, index) => index + 3)]);
+    expect(created.result).toMatchObject({ outcome: 'completed', vaultMap: 'written' });
+    expect([...vault.files.keys()]).toEqual([MANAGED_VAULT_MAP_PATH]);
+    expect(created.note).toMatch(/^# Vault map\n\n## Curated map\n\n<!-- jarvis-managed-vault-map:start -->\n<!-- source-index-sha256:[0-9a-f]{64} -->\n- \[Jarvis\]\(\.\.\/\.\.\/Projects\/Jarvis\.md\)\n- \[Weekly review\]\(\.\.\/\.\.\/Work\/Weekly%20review\.md\)\n/u);
+    expect(created.note).not.toContain('Bank');
+    expect(created.note!.endsWith('<!-- jarvis-managed-vault-map:end -->\n')).toBe(true);
+    expect(parseManagedVaultMap(created.note!)!.length).toBeLessThanOrEqual(MANAGED_VAULT_MAP_MAX_CHARACTERS);
+    expect(created.indexWritten).toHaveBeenCalledWith(created.note, expect.any(AbortSignal));
+  });
+
+  it('keeps the Vault map current on later reflections without touching owner prose', async () => {
+    const vault = memoryVault();
+    const first = [note('Projects/Jarvis.md', 'Jarvis', 5), note('Work/Weekly review.md', 'Weekly review', 4)];
+    await reflectOnVault(vault, first, [0]);
+    vault.files.set(MANAGED_VAULT_MAP_PATH, vault.files.get(MANAGED_VAULT_MAP_PATH)!.replace('# Vault map\n', '# Vault map\n\nOwner prose.\n'));
+    const changed = [note('Work/Plan 2027.md', 'Plan 2027', 6), ...first];
+
+    const updated = await reflectOnVault(vault, changed, [0, 1]);
+    expect(updated.prompt).toContain('or null if the current map still fits');
+    expect(updated.prompt).toContain('- [Jarvis](../../Projects/Jarvis.md)');
+    expect(updated.result).toMatchObject({ vaultMap: 'written' });
+    expect(updated.note).toContain('Owner prose.');
+    expect(parseManagedVaultMap(updated.note!)).toBe('- [Plan 2027](../../Work/Plan%202027.md)\n- [Jarvis](../../Projects/Jarvis.md)');
+
+    expect((await reflectOnVault(vault, changed, null)).result).toMatchObject({ vaultMap: 'kept' });
+    expect((await reflectOnVault(vault, changed, [0, 1])).result).toMatchObject({ vaultMap: 'unchanged' });
   });
 
   it('stores a consented, source-cited private fact only in the runtime store', async () => {

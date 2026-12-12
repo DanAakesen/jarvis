@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
+import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, vaultMapOutcomes, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -711,6 +711,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.messages, 20)) fields.messages = input.messages;
       if (count(input.memoriesSaved, 5)) fields.memoriesSaved = input.memoriesSaved;
       if (typeof input.profileChanged === 'boolean') fields.profileChanged = input.profileChanged;
+      if ((vaultMapOutcomes as ReadonlySet<unknown>).has(input.vaultMap)) fields.vaultMap = input.vaultMap;
     } else if (input.msg === 'pi.brain_state') {
       for (const key of ['enabled', 'paused']) if (typeof input[key] === 'boolean') fields[key] = input[key];
       if (input.reason === 'unreadable') fields.reason = input.reason;
