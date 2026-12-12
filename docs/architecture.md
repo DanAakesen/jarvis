@@ -164,6 +164,8 @@ Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.
 
+Tags (`GET /notes/tags`, `GET /notes?tag=`) are parsed from the indexed chunk text (`vault_chunks`) and cached per note blob in the backend process; only notes whose indexed blob changed are read again. They find code on their own and do not touch link extraction, so the index's link rows and the graph are unchanged. Attachments are Git blobs in the note's folder, written as one commit through the Git tree rewrite the folder routes use (`rewriteTree`); reads go through the GitHub contents or blob API and are checked against the blob SHA. No new table or store.
+
 <a name="daily-integration-boundary"></a>
 
 ### Daily integration boundary
@@ -306,6 +308,8 @@ Factory delivery uses one owner-scoped snapshot of the worker, linked issue, bra
 ### Cost
 
 Foreground PI tracks input, cached input and output separately; background reserves and reconciles its own allowance. See [cost and safety](agent-context.md#cost-and-safety) for approval rules. Web search is metered in Tavily credits (see Web search above).
+
+The Azure bill and the GitHub limits are read, never written, for Usage ([#2300](https://github.com/DanAakesen/jarvis/issues/2300)). [`operations/azure-cost.ts`](../apps/backend/src/operations/azure-cost.ts) holds the one Cost Management client (the daily cost push and the budget alert import it). `GET /usage/azure` queries the billing resource group (`JARVIS_BILLING_SUBSCRIPTION`, `JARVIS_BILLING_RESOURCE_GROUP`) with the backend's managed identity, and reads the budget (`JARVIS_MONTHLY_BUDGET_RESOURCE_ID`) and its forecast. `GET /usage/github` reads GitHub's billing usage report with the fine-grained token in `JARVIS_PI_GITHUB_TOKEN`; The same refresh reads the account plan from `GET /user`, and the limits come from a table in [`github-billing.ts`](../apps/backend/src/operations/github-billing.ts) of what GitHub publishes per plan, with the date it was checked. An unknown plan, a plan GitHub does not share, or a number GitHub's pages do not settle gives usage without a limit, never a guessed one; Copilot premium requests have no limit because no public API returns a personal account's Copilot plan. Answers are kept in memory ([`usage-cache.ts`](../apps/backend/src/operations/usage-cache.ts)): Azure for an hour, GitHub for 15 minutes, one refresh at a time per provider under a time limit (25 s Azure, 15 s GitHub), at most one retry every 5 minutes after a failure. An expired answer is served at once, marked stale, while it refreshes; a restart costs one cold read. A missing setting or permission is a `not_connected` part with a plain reason, never an error.
 
 ## Invariants to keep
 
