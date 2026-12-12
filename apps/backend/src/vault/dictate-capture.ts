@@ -184,6 +184,9 @@ export function dictatedNoteContent(title: string, text: string, token: string):
   return `# ${dictateTitle(title)}\n\n${body}\n\n${dictateNoteMarker(token)}\n`;
 }
 
+/** The capture marker, for search indexing and snippets to leave out; the stored note keeps it. */
+export const dictateNoteMarkerPattern = /<!-- jarvis-dictate [0-9a-f-]{36} -->/giu;
+
 export function dictateNoteMarker(token: string): string {
   return `<!-- jarvis-dictate ${token} -->`;
 }
@@ -294,6 +297,8 @@ export function createDictateCapture(options: DictateCaptureOptions) {
   const decisions = new SlidingWindowRateLimiter([{ windowMs: 60_000, max: 20 }], now);
   const unavailable = (message = 'Dictate could not finish. Something may already be saved; retry this same submission to finish it.') =>
     new DictateError(503, 'capture_unavailable', message, true);
+  const undoneCapture = () => new DictateError(409, 'capture_undone',
+    'This capture was undone, so it is not saved. Start a new capture if you still want it.');
   const orderUnknown = () => new DictateError(503, 'capture_outcome_unknown',
     'This order may already have reached Jarvis. Check Chat before saying it again.');
   const itemChanged = (kind: 'task' | 'note') => new DictateError(409, 'item_changed',
@@ -403,6 +408,11 @@ export function createDictateCapture(options: DictateCaptureOptions) {
         try { return await operation(); }
         catch { throw unavailable(); }
       };
+      /** A finished capture replays its answer, unless Undo has begun: then the item is gone, or about to be. */
+      const answer = (done: DictateReceipt): DictateResponse => {
+        if (done.undo) throw undoneCapture();
+        return dictateResponse(submissionId, done, now());
+      };
       let receipt = await stored(() => store.get(owner, submissionId, signal));
       if (receipt && receipt.requestHash !== requestHash) throw conflict();
       if (!receipt) {
@@ -411,16 +421,14 @@ export function createDictateCapture(options: DictateCaptureOptions) {
         receipt = await stored(() => store.reserve(owner, submissionId, { requestHash, receivedAt: now().toISOString(), decision }, signal));
         if (receipt.requestHash !== requestHash) throw conflict();
       }
-      if (receipt.result) return dictateResponse(submissionId, receipt, now());
+      if (receipt.result) return answer(receipt);
       // Applying and undoing one capture never interleave, on any replica: everything below re-reads the receipt under the lock.
       return exclusive(store, owner, submissionId, signal, async () => {
         let current = await stored(() => store.get(owner, submissionId, signal));
         if (!current) throw unavailable();
         if (current.requestHash !== requestHash) throw conflict();
-        if (current.result) return dictateResponse(submissionId, current, now());
-        if (current.undo) {
-          throw new DictateError(409, 'capture_undone', 'This capture was undone, so it will not be saved. Start a new capture if you still want it.');
-        }
+        if (current.result) return answer(current);
+        if (current.undo) throw undoneCapture();
         if (expired(current)) {
           if (current.intent?.kind === 'order') throw orderUnknown();
           throw new DictateError(410, 'capture_expired', 'This capture was not finished within 24 hours. Start a new capture.');
@@ -431,7 +439,7 @@ export function createDictateCapture(options: DictateCaptureOptions) {
           const claim = await stored(() => store.claimIntent(owner, submissionId, requestHash, intent, signal));
           current = claim.receipt;
           claimed = claim.claimed;
-          if (current.result) return dictateResponse(submissionId, current, now());
+          if (current.result) return answer(current);
         }
         const result = await applyIntent(owner, submissionId, text, current, claimed, sendOrder, signal);
         let completed: DictateReceipt;
@@ -440,7 +448,7 @@ export function createDictateCapture(options: DictateCaptureOptions) {
           // The item exists; a retry adopts it by its hash (task and note) or reports the order as possibly sent.
           throw current.intent!.kind === 'order' ? orderUnknown() : unavailable();
         }
-        return dictateResponse(submissionId, completed, now());
+        return answer(completed);
       });
     },
 

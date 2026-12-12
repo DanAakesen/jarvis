@@ -64,7 +64,7 @@ import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
-import { createDictateCapture, DictateError, DictateOrderNotSent, type DictateCaptureStore, type DictateOrderSender } from './dictate-capture.js';
+import { createDictateCapture, dictateNoteMarkerPattern, DictateError, DictateOrderNotSent, type DictateCaptureStore, type DictateOrderSender } from './dictate-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
@@ -467,7 +467,7 @@ function indexedDirectoryTree(allPaths: readonly string[], markdownPaths: readon
 }
 
 function chunkMarkdown(text: string): Array<{ heading: string; content: string }> {
-  const lines = text.replace(taskMetadataComment, '').replace(/\r\n?/gu, '\n').split('\n');
+  const lines = text.replace(taskMetadataComment, '').replace(dictateNoteMarkerPattern, '').replace(/\r\n?/gu, '\n').split('\n');
   const sections: Array<{ heading: string; lines: string[] }> = [];
   const headings: Array<{ level: number; text: string }> = [];
   let current: { heading: string; lines: string[] } | undefined;
@@ -1037,7 +1037,7 @@ function cosineSimilarity(left: readonly number[], right: readonly number[]): nu
 }
 
 function snippet(value: string): string {
-  return value.replace(taskMetadataComment, '').replace(/\s+/gu, ' ').trim().slice(0, maxSnippetLength);
+  return value.replace(taskMetadataComment, '').replace(dictateNoteMarkerPattern, '').replace(/\s+/gu, ' ').trim().slice(0, maxSnippetLength);
 }
 
 function assertCaptureIsSafe(source: string, text: string): void {

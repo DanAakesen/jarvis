@@ -53,13 +53,16 @@ function fixture(decide: () => Promise<string | undefined>, parse: () => Promise
   const failures = { complete: 0 };
   const update = (id: string, change: Partial<DictateReceipt>) => receipts.set(id, { ...receipts.get(id)!, ...change });
   const locks = new Map<string, Promise<void>>();
+  const lock = { waiting: 0 };
   const dictateCaptures: DictateCaptureStore = {
     exclusive: async (_owner, id, _signal, work) => {
       let release!: () => void;
       const mine = new Promise<void>((resolve) => { release = resolve; });
       const previous = locks.get(id) ?? Promise.resolve();
       locks.set(id, previous.then(() => mine));
+      lock.waiting += 1;
       await previous;
+      lock.waiting -= 1;
       try { return await work(); } finally { release(); }
     },
     get: async (_owner, id) => receipts.get(id) ?? null,
@@ -115,7 +118,7 @@ function fixture(decide: () => Promise<string | undefined>, parse: () => Promise
   });
   const undo = (id = firstId) => app.inject({ method: 'DELETE', url: `/capture/${id}`, headers });
   const dictated = () => [...files.keys()].filter((path) => path.startsWith('Personal/Dictated/'));
-  return { files, client, model, receipts, failures, gate, capture, undo, dictated, turns, replies: () => replies };
+  return { files, client, model, receipts, failures, gate, lock, capture, undo, dictated, turns, replies: () => replies };
 }
 
 describe('Dictate capture', () => {
@@ -194,28 +197,37 @@ describe('Dictate capture', () => {
       parallel.capture('buy coffee beans tomorrow at nine'), parallel.capture('buy coffee beans tomorrow at nine'),
     ]);
     expect(first.json().kind).toBe(second.json().kind);
+    expect(answers).toHaveLength(1); // one parse only
     const tasksAdded = parseTodosWithContext(parallel.files.get(taskList)!, taskList).length - 1;
     expect(tasksAdded + parallel.dictated().length).toBe(1);
   });
 
-  it('never saves a capture again once Undo has begun, whether the retry is delayed or comes later', async () => {
+  it('never saves a capture again, or says it is saved, once Undo has begun', async () => {
     const note = async () => JSON.stringify({ kind: 'note', confidence: 0.9, title: 'Hall paint colour' });
-    // Attempt A holds at its vault write while a retry B and an Undo arrive; A then resumes.
+    // Attempt A holds at its vault write; an Undo and then a retry B queue behind it; A then resumes.
     const delayed = fixture(note);
     let release!: () => void;
     const reached = new Promise<void>((resolve) => { delayed.gate.reached = resolve; });
     delayed.gate.hold = new Promise<void>((resolve) => { release = resolve; });
     const attemptA = delayed.capture('the hall paint is a warm grey');
     await reached;
-    const attemptB = delayed.capture('the hall paint is a warm grey');
     const undone = delayed.undo();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(() => expect(delayed.lock.waiting).toBe(1));
+    const attemptB = delayed.capture('the hall paint is a warm grey');
+    await vi.waitFor(() => expect(delayed.lock.waiting).toBe(2));
     release();
-    const [a, b, u] = await Promise.all([attemptA, attemptB, undone]);
+    const [a, u, b] = await Promise.all([attemptA, undone, attemptB]);
     expect(a.json()).toMatchObject({ kind: 'note' });
-    expect(b.json()).toMatchObject({ kind: 'note', note: { path: a.json().note.path } });
     expect(u.json()).toMatchObject({ undone: true });
+    expect(b.statusCode).toBe(409);
+    expect(b.json()).toMatchObject({ code: 'capture_undone' });
     expect(delayed.dictated()).toEqual([]);
+
+    // A finished capture, then Undo, then the same capture again: it is not reported as saved.
+    const finished = fixture(note);
+    expect((await finished.capture('the hall paint is a warm grey')).statusCode).toBe(200);
+    expect((await finished.undo()).json()).toMatchObject({ undone: true });
+    expect((await finished.capture('the hall paint is a warm grey')).json()).toMatchObject({ code: 'capture_undone' });
 
     // The result write fails, Undo removes the note, and only then does the retry come.
     const later = fixture(note);
