@@ -7,40 +7,53 @@ struct JarvisApp: App {
 
     var body: some Scene {
         WindowGroup {
-            #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
-                JarvisComponentGallery()
-                    .jarvisDesignRoot()
-                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
-            } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
-                JarvisOrbPreviewScreen()
-            } else if ProcessInfo.processInfo.arguments.contains("--graph-preview") {
-                JarvisNotesGraphPreviewScreen()
-                    .jarvisDesignRoot()
-                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
-            } else if ProcessInfo.processInfo.arguments.contains("--widgets-preview") {
-                JarvisWidgetsPreviewScreen()
-            } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
-                JarvisActivitiesPreviewScreen()
-            } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
-                JarvisHealthCardPreviewScreen()
-                    .jarvisDesignRoot()
-                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+            #if targetEnvironment(simulator)
+            if JarvisViewTypeProbe.isRequested {
+                JarvisViewTypeProbeView()
             } else {
-                #if targetEnvironment(simulator)
-                if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
-                    JarvisWidgetLayoutGallery()
-                } else {
-                    appRoot
-                }
-                #else
+                windowContent
+            }
+            #else
+            windowContent
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private var windowContent: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
+            JarvisComponentGallery()
+                .jarvisDesignRoot()
+                .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        } else if ProcessInfo.processInfo.arguments.contains("--orb-preview") {
+            JarvisOrbPreviewScreen()
+        } else if ProcessInfo.processInfo.arguments.contains("--graph-preview") {
+            JarvisNotesGraphPreviewScreen()
+                .jarvisDesignRoot()
+                .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        } else if ProcessInfo.processInfo.arguments.contains("--widgets-preview") {
+            JarvisWidgetsPreviewScreen()
+        } else if ProcessInfo.processInfo.arguments.contains("--activities-preview") {
+            JarvisActivitiesPreviewScreen()
+        } else if ProcessInfo.processInfo.arguments.contains("--health-preview") {
+            JarvisHealthCardPreviewScreen()
+                .jarvisDesignRoot()
+                .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        } else {
+            #if targetEnvironment(simulator)
+            if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
+                JarvisWidgetLayoutGallery()
+            } else {
                 appRoot
-                #endif
             }
             #else
             appRoot
             #endif
         }
+        #else
+        appRoot
+        #endif
     }
 
     @ViewBuilder

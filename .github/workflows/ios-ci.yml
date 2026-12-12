@@ -79,6 +79,37 @@ jobs:
             ${{ runner.temp }}/navigation/crash-reports
           retention-days: 7
 
+  view-types-measure:
+    # TEMPORARY (#2454): measures view body types in Debug and Release on a manual run; removed before merge.
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_26.6.app
+      - name: Install pinned XcodeGen
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $RUNNER_TEMP/xcodegen.zip" | shasum --check
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Build and measure
+        working-directory: apps/ios
+        run: |
+          set -o pipefail
+          xcodegen generate
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -configuration ${{ matrix.configuration }} -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/D" CODE_SIGNING_ALLOWED=NO build-for-testing > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "error:" "$RUNNER_TEMP/build.log" | head -60; exit 1; }
+          SIM_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          xcrun simctl boot "$SIM_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM_ID" -b > /dev/null
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -configuration ${{ matrix.configuration }} -destination "id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/D" -only-testing:JarvisUITests/JarvisNavigationUITests/testEveryViewTypeFitsTheMainThreadStack CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/test.log" 2>&1 || true
+          grep -E "error:|Test Case|\[view-types\]|TEST (EXECUTE )?(SUCCEEDED|FAILED)" "$RUNNER_TEMP/test.log" || tail -50 "$RUNNER_TEMP/test.log"
+
   linux:
     name: JarvisCore build and tests
     runs-on: ubuntu-24.04
