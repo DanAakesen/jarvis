@@ -117,8 +117,11 @@ function titleKey(item: Pick<ParsedNewsItem, 'title' | 'publishedAt'>): string {
   return hash(`${title}\u0000${item.publishedAt.toISOString()}`, 16);
 }
 
+type ReleaseItem = ParsedNewsItem & { readonly releaseKey?: string };
+
 // Atom often supplies only updated. Editing the release notes must not announce the same tag again.
-export function releaseItemKey(item: ParsedNewsItem): string {
+export function releaseItemKey(item: ReleaseItem): string {
+  if (item.releaseKey) return item.releaseKey;
   const address = item.link ?? item.identity;
   if (address?.startsWith('tag:')) return hash(address, 16);
   if (address?.startsWith('https://') && URL.canParse(address)) {
@@ -126,23 +129,28 @@ export function releaseItemKey(item: ParsedNewsItem): string {
     for (const key of [...url.searchParams.keys()]) {
       if (/^(utm_.*|fbclid|gclid)$/iu.test(key)) url.searchParams.delete(key);
     }
-    if (url.pathname !== '/' || url.search) return hash(url.origin + url.pathname + url.search, 16);
+    if (url.pathname !== '/' || url.search || url.hash) return hash(url.origin + url.pathname + url.search + url.hash, 16);
   }
   return titleKey(item);
 }
 
-export interface DiscoveredReleaseFeed { feedUrl: string; items: ParsedNewsItem[] }
+export interface DiscoveredReleaseFeed { feedUrl: string; items: ReleaseItem[] }
 export type ReleaseFeedFailure = NewsFetchFailure | 'invalid_feed';
 /** `page` also accepts an HTML page, for feed discovery; `feed` (the default) accepts only RSS or Atom. */
 export type ReleaseFeedFetcher = (url: URL, options: { signal: AbortSignal; accept?: 'feed' | 'page' }) => Promise<string>;
 export const fetchReleaseFeed: ReleaseFeedFetcher = (url, options) =>
   fetchFeedText(url, { signal: options.signal, maxRedirects: FEED_MAX_REDIRECTS, ...(options.accept ? { accept: options.accept } : {}) });
 
-function newestItems(items: ParsedNewsItem[]): ParsedNewsItem[] {
-  // A feed may reshuffle equally dated entries across the cut between items 20 and 21.
-  return items.map(item => ({ item, key: releaseItemKey(item) }))
-    .sort((left, right) => right.item.publishedAt.getTime() - left.item.publishedAt.getTime() || left.key.localeCompare(right.key))
-    .slice(0, MAX_ITEMS).map(({ item }) => item);
+function newestItems(items: ParsedNewsItem[]): ReleaseItem[] {
+  // Detect shared changelog pages before cutting the feed. Keep the resolved key for both the marker and the queue.
+  const keys = items.map(releaseItemKey);
+  const counts = new Map<string, number>();
+  for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return items.map((item, index) => {
+    const key = keys[index]!;
+    return { ...item, releaseKey: counts.get(key) === 1 ? key : titleKey(item) };
+  }).sort((left, right) => right.publishedAt.getTime() - left.publishedAt.getTime() || left.releaseKey.localeCompare(right.releaseKey))
+    .slice(0, MAX_ITEMS);
 }
 
 function failureOf(error: unknown, signal: AbortSignal): ReleaseFeedFailure {
@@ -153,7 +161,7 @@ function failureOf(error: unknown, signal: AbortSignal): ReleaseFeedFailure {
 /** Fetches and parses a feed under the hostile-input rules: newest items first, at most `MAX_ITEMS`. */
 export async function readReleaseFeed(
   feedUrl: string, fetchFeed: ReleaseFeedFetcher, signal: AbortSignal, now: Date,
-): Promise<{ items: ParsedNewsItem[] } | { failure: ReleaseFeedFailure }> {
+): Promise<{ items: ReleaseItem[] } | { failure: ReleaseFeedFailure }> {
   const url = validateFeedUrl(feedUrl);
   if (!url) return { failure: 'blocked_address' };
   let xml: string;
@@ -247,7 +255,7 @@ function nextMorning(now: Date): Date {
 }
 
 /** The owner-facing event for one new item. Feed text is bounded, cleaned and carried only as `content`: data, never instructions. */
-export function releaseEvent(watch: ReleaseWatch, item: ParsedNewsItem, now: Date): ProactiveEventInput {
+export function releaseEvent(watch: ReleaseWatch, item: ReleaseItem, now: Date): ProactiveEventInput {
   const identity = `release:${hash(watch.feedUrl, 16)}:${releaseItemKey(item)}`;
   // A feed title may carry markup; only its words are kept.
   const plainTitle = item.title.replace(/<[^>]*>/gu, ' ');
@@ -297,7 +305,7 @@ export function parseReleaseMarker(value: string | undefined): ReleaseMarker | n
   } catch { return null; }
 }
 
-export function releaseBaseline(items: readonly ParsedNewsItem[], at: Date): ReleaseMarker {
+export function releaseBaseline(items: readonly ReleaseItem[], at: Date): ReleaseMarker {
   return { recordedAt: at.getTime(), seen: [...new Set(items.map(releaseItemKey))], titles: [...new Set(items.map(titleKey))] };
 }
 

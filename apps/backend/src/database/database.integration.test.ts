@@ -707,6 +707,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(digestSchema);
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
+      let releasePromptApplied = false;
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -803,6 +804,26 @@ describe('real SQL Server migration contract', () => {
         ]);
         expect(reservations.filter(({ allowed }) => allowed)).toHaveLength(1);
         expect(reservations.find(({ allowed }) => !allowed)).toMatchObject({ reason: 'daily_cap' });
+
+        // Exercise both deployment orders. The same store must see 0140 arrive without a restart.
+        const releaseOwner = randomUUID();
+        const releaseQueue = createProactiveEventStore(pool, releaseOwner);
+        const releaseStore = createProactiveStore(pool, releaseOwner);
+        await releaseStore.settings.patch({ backgroundTurnsPerDay: 12 });
+        const releaseSlots = createPiBackgroundSlotService({ queue: releaseQueue, proactive: releaseStore, now: () => at });
+        const reserveRelease = () => releaseSlots.reserve({
+          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
+          xWatchPromptWake: true, releasePromptOnly: true,
+        });
+        await expect(releaseQueue.xWatchPromptBatchesSince(at)).resolves.toBe(0);
+        await expect(reserveRelease()).resolves.toMatchObject({ allowed: false, reason: 'daily_budget', status: { used: 0 } });
+        await pool.request().batch(await readFile(new URL('../../../../db/migrations/0140_release_prompt.sql', import.meta.url), 'utf8'));
+        releasePromptApplied = true;
+        await expect(reserveRelease()).resolves.toMatchObject({ allowed: true, status: { xWatchPromptUsed: 1 } });
+        // A running older revision can still insert a batch without the nullable column.
+        await releaseQueue.startBatch(randomUUID(), at, 1);
+        await expect(releaseQueue.xWatchPromptBatchesSince(at)).resolves.toBe(1);
+
         const otherOwner = randomUUID();
         const otherSlots = createPiBackgroundSlotService({
           queue: createProactiveEventStore(pool, otherOwner),
@@ -1934,6 +1955,9 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        if (releasePromptApplied) {
+          await rollback('0140', await readFile(new URL('../../../../db/migrations/down/0140_release_prompt.sql', import.meta.url), 'utf8'));
+        }
         await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
         await rollback('0131', priorityDown);
         await rollback('0120', digestDown);

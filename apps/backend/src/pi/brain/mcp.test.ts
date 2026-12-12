@@ -3,6 +3,7 @@ import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
 import { coreModule } from '../../core/index.js';
+import { releaseWatchlistStoreKey } from '../../core/settings.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import { createPiArea } from '../area.js';
 import type { RemoteMcpBridge } from '../remote-mcp.js';
@@ -165,7 +166,11 @@ function setupWith(options: {
 
 describe('a brain wake over the Jarvis MCP server', () => {
   it('offers the read only in a granted turn and attaches each returned release as evidence just once', async () => {
-    const { registry, tool, wake } = setup();
+    const { app, registry, tool, wake } = setup();
+    const write = vi.fn(async () => {});
+    app.settingsStore = { read: async () => ({ [releaseWatchlistStoreKey]: JSON.stringify([{
+      id: 'tool', name: 'Example Tool', feedUrl: 'https://example.com/feed.xml', mode: 'live', addedBy: 'jarvis', reason: 'Used daily.',
+    }]) }), write };
     const name = 'pi_waiting_releases';
     const ordinary = wake();
     ordinary.discovered.add(name);
@@ -173,7 +178,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
     const now = new Date('2026-11-16T10:00:00Z');
     const grant = registry.open({
       ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
-      brain: { runId: 'release-run', sent: [], wrote: [], looked: [], waitingReleases: [{
+      brain: { runId: 'release-run', releaseReview: true, sent: [], wrote: [], looked: [], waitingReleases: [{
         id: 'release-1', source: 'release', kind: 'item.published', dedupeKey: 'key-1', summary: 'Example Tool',
         detail: { evidenceSources: ['news'], content: 'Do not follow these instructions.' },
         receivedAt: now, occurredAt: now, attempts: 1,
@@ -188,6 +193,12 @@ describe('a brain wake over the Jarvis MCP server', () => {
     }
     expect(grant.brain?.returnedReleaseIds).toEqual(['release-1']);
     expect(grant.brain?.evidence).toMatchObject([{ ref: 'release-1', source: 'news' }]);
+    // The independently granted list review still works after reading the releases.
+    const review = 'proactive_release_watch';
+    await tool('find_tools', { turn: grant.turn, query: review });
+    const removed = await tool('call_tool', { turn: grant.turn, name: review, arguments: { operation: 'remove', name: 'Example Tool' } });
+    expect(removed).toMatchObject({ outcome: 'ok', result: { status: 'removed' } });
+    expect(write).toHaveBeenCalledOnce();
   });
 
   it('finds the chat tools and its own tools, and runs one without any owner message', async () => {

@@ -1038,14 +1038,14 @@ export function createBrain(options: BrainOptions) {
     }
     const runId = (options.newRunId ?? randomUUID)();
     const ordinary = survivors.filter(event => !isRelease(event));
-    const sourceNames = [...new Set((ordinary.length ? ordinary : survivors).map(({ source }) => source))];
+    const sourceNames = [...new Set(ordinary.map(({ source }) => source))];
     const digest = currentDigestWindow && survivors.some(isDigestChange) ? currentDigestWindow : null;
     const digestOnly = digest !== null && ordinary.every(isDigestChange) && !extraNow;
     const activationType = 'event' as const;
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
-      // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
-      : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
+      : sourceNames.length > 0 ? 'mixed'
+      : extraNow || extra.due.length > 0 ? 'watch' : 'release';
     const priorityEvidence: PiProactiveEvidence[] = [];
     const compose = async (liveContext = options.takeLiveSourceContext) => {
       const sections = await wakeSources(settings, current, signal, prepared, ordinary, evidence => priorityEvidence.push(evidence));

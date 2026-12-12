@@ -783,7 +783,7 @@ export function createPiMcpRoutes(options: {
               // The stored owner message of this turn, from the grant. A brain wake has no owner message: it carries its run id.
               ...(grant.smoke === true ? { 'x-jarvis-smoke': 'true' }
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId,
-                  ...(grant.brain.releaseReview && !grant.brain.returnedReleaseIds?.length ? { 'x-jarvis-release-review': 'true' } : {}) }
+                  ...(grant.brain.releaseReview ? { 'x-jarvis-release-review': 'true' } : {}) }
                   : { 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': grant.messageId, ...(grant.activation?.type === 'voice' ? { 'x-jarvis-pi-channel': 'voice',
                     ...(grant.activation.source === 'carplay' ? { 'x-jarvis-voice-surface': 'carplay' } : {}) } : {}) }),
               ...(grant.activation ? { 'x-jarvis-activation': grant.activation.id } : {}),

@@ -1232,6 +1232,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   it('offers the live release in a full day with the default routine, both checks and no list authority', async () => {
     const t = setup({ readWakeSources: async () => releaseDay, decide: async ({ body, run }) => {
       expect(body).toContain('Why: 1 waiting release');
+      expect(body).toContain('This is an event wake: apply the routine above only as far as these events reach.');
       expect(body).not.toContain('a watch came due');
       expect(body).not.toContain('Untrusted feed notes');
       expect(body).toContain(defaultBrainInstructions);
@@ -2574,6 +2575,10 @@ it('adds just the count when it fits without changing any ordinary evidence or s
     detail: { ref: `record-${n}`, content: 'Preserve this evidence.' },
   });
   const releases = Array.from({ length: 3 }, (_, i) => ({ ...row(20 + i, 'release', 'item.published'), summary: '"'.repeat(400) }));
+  const due = { runId: uuid(42), now, timeZone: 'Europe/Copenhagen', activationSource: 'watch', sections: ['x'.repeat(8000)] };
+  const fullWatch = formatWake({ ...due, events: releases });
+  expect(fullWatch).toContain('Why: a watch came due.');
+  expect(fullWatch).toBe(formatWake({ ...due, events: [] }));
   for (const mail of [false, true]) {
     const events = [row(3, 'notes', 'vault.priority_changed'), ...(mail ? [row(1, 'mail', 'message.new')] : [])];
     const input = { runId: uuid(42), now, timeZone: 'Europe/Copenhagen', events, brainInstructions: defaultBrainInstructions };
@@ -2622,7 +2627,10 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
 ${quietMailRule}`) / 3) : 0),
     );
     if (input.source === 'mail') expect(t.gateway.wakes[batch]!.body).toContain(quietMailRule);
-    if (input.source === 'release') expect(t.gateway.wakes[batch]!.body).toContain('pi_waiting_releases');
+    if (input.source === 'release') {
+      expect(t.gateway.wakes[batch]!.body).toContain('pi_waiting_releases');
+      expect(t.gateway.wakes[batch]!.body).toContain(eventWakeScope);
+    }
     // The release list is reviewed only when the owner's priorities change and on the 07:00 look (#2464).
     if (input.kind === 'vault.priority_changed') expect(t.gateway.wakes[batch]!.body).toContain(releasePriorityRule);
     else expect(t.gateway.wakes[batch]!.body).not.toContain(releaseListRule);

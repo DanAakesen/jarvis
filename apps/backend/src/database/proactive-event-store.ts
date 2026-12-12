@@ -325,6 +325,20 @@ export async function readRecordedEvents(
   }));
 }
 
+// SQL Server binds column names before evaluating IF/CASE. Check the current schema before composing either
+// query so a store opened before 0140 keeps the ordinary ledger and picks up release accounting after migration.
+const releasePromptColumn = "SELECT COL_LENGTH(N'dbo.proactive_event_batches', N'release_prompt') AS column_length";
+
+function promptBatchPredicate(since: '@since' | '@dayStart', hasReleasePrompt: boolean) {
+  return `(${hasReleasePrompt ? 'b.release_prompt = 1 OR ' : ''}(EXISTS (
+    SELECT 1 FROM dbo.proactive_events
+      WHERE owner_object_id = @owner AND processed_at >= ${since} AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
+  ) AND NOT EXISTS (
+    SELECT 1 FROM dbo.proactive_events
+      WHERE owner_object_id = @owner AND processed_at >= ${since} AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+  )))`;
+}
+
 export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectId: string): EventQueueStore {
   const owner = ownerObjectId.toLowerCase();
   const availableClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)
@@ -910,14 +924,16 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
-        await new sql.Request(transaction)
+        const schema = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
-          .query(`DECLARE @lockResult int;
+          .query<{ column_length: number | null }>(`DECLARE @lockResult int;
             DECLARE @resource nvarchar(255) =
               CONCAT(N'jarvis.pi.background:', LOWER(CONVERT(nvarchar(36), @owner)));
             EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
               @LockOwner = 'Transaction', @LockTimeout = 10000;
-            IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;`);
+            IF @lockResult < 0 THROW 51001, 'Could not acquire PI background slot lock', 1;
+            ${releasePromptColumn};`);
+        const hasReleasePrompt = schema.recordset[0]?.column_length != null;
         const sampled = input.sampleTime();
         if (!Number.isFinite(sampled.at.getTime()) || !Number.isFinite(sampled.dayStart.getTime())) {
           throw new RangeError('Invalid PI background reservation time');
@@ -988,14 +1004,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                 WHERE b.owner_object_id = @owner
                   AND b.created_at >= @dayStart
                   AND b.activation_type = 'event'
-                  AND (b.release_prompt = 1 OR EXISTS (
-                    SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
-                  ))
+                  AND ${promptBatchPredicate('@dayStart', hasReleasePrompt)}
             ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
             DECLARE @lastType varchar(10);
@@ -1067,6 +1076,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ELSE IF @allowanceSpent = 1
               SET @reason = 'daily_budget';
             ELSE IF @xWatchPromptWake = 1 AND (
+              ${hasReleasePrompt ? '' : '@releasePrompt = 1 OR'}
               @allowedTurns - @used <= @xWatchTurnReserve
               OR (@xWatchPromptLimit IS NOT NULL AND @xWatchUsed >= @xWatchPromptLimit)
             )
@@ -1075,10 +1085,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             BEGIN
               INSERT dbo.proactive_event_batches (
                 id, owner_object_id, created_at, event_count, activation_type,
-                policy_revision, month_key, reserved_dkk, digest_window, release_prompt
+                policy_revision, month_key, reserved_dkk, digest_window${hasReleasePrompt ? ', release_prompt' : ''}
               ) VALUES (
                 @id, @owner, @at, @count, @activationType,
-                @policyRevision, @monthKey, @worstCase, @digestWindow, @releasePrompt
+                @policyRevision, @monthKey, @worstCase, @digestWindow${hasReleasePrompt ? ', @releasePrompt' : ''}
               );
               SET @used += 1;
               SET @lastAt = @at;
@@ -1115,6 +1125,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     },
 
     async xWatchPromptBatchesSince(since) {
+      const schema = await databaseReadRequest(pool).query<{ column_length: number | null }>(releasePromptColumn);
+      const hasReleasePrompt = schema.recordset[0]?.column_length != null;
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .input('since', sql.DateTime2, since)
@@ -1123,14 +1135,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           WHERE b.owner_object_id = @owner
             AND b.created_at >= @since
             AND b.activation_type = 'event'
-            AND (b.release_prompt = 1 OR EXISTS (
-              SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
-            ));`);
+            AND ${promptBatchPredicate('@since', hasReleasePrompt)};`);
       return recordset[0]?.count ?? 0;
     },
 
