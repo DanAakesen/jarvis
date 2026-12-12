@@ -120,6 +120,7 @@ export async function renameLegacyTaskListNotes(options: {
   readonly log?: (event: string, data: Record<string, unknown>) => void;
   readonly pairs?: readonly VaultTaskListRename[];
   readonly skipped?: Map<string, string>;
+  readonly onConflict?: (from: string, to: string, signal: AbortSignal) => Promise<void>;
 }): Promise<{ readonly moves: readonly TaskListMove[] }> {
   const pairs = options.pairs ?? VAULT_TASK_LIST_RENAMES;
   const treeSha = new Map(options.tree.map(({ path, sha }) => [path, sha]));
@@ -165,8 +166,10 @@ export async function renameLegacyTaskListNotes(options: {
         }
         const merged = mergeTaskListNotes(target.content, source.content);
         if (merged.status === 'conflict') {
+          options.log?.('vault.task_list_rename', { outcome: 'refused', scope, reason: 'unmatched_legacy_task' });
+          // Cache the conflict only after delivery. A failed notice gets another chance on the next sync.
+          await options.onConflict?.(from, to, options.signal);
           options.skipped?.set(from, `${source.sha}:${target.sha}`);
-          options.log?.('vault.task_list_rename', { outcome: 'refused', scope, reason: 'task_id_conflict' });
           break;
         }
         if (merged.status === 'unwritable') {

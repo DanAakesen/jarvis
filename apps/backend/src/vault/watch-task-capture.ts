@@ -196,8 +196,7 @@ export function createWatchTaskCapture(options: {
       if (receipt.result) return receipt.result;
       signal.throwIfAborted();
       saving = true;
-      const expected = options.writer.plannedLine(receipt.resolved, undefined, submission.submissionId);
-      const result = await options.writer.create(receipt.resolved, signal, undefined, submission.submissionId, expected);
+      const result = await options.writer.create(receipt.resolved, signal, undefined, submission.submissionId);
       await options.store.complete(owner, submission.submissionId, requestHash, result, signal);
       return result;
     } catch (error) {

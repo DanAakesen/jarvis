@@ -57,7 +57,7 @@ function scriptedGoogle(options: {
       if (method === 'PATCH' && call.body && typeof call.body === 'object') {
         const index = events.findIndex((item) => call.path.endsWith(`/${String(item.id)}`));
         if (index >= 0) events[index] = { ...events[index], ...(call.body as Json), etag: '"written-v2"' };
-        return { id: 'written' };
+        return events[index] ?? { id: 'written' };
       }
       if (method !== 'GET') return { id: 'written' };
       if (call.path === '/calendars/primary/events') return options.calendarPage?.(new URLSearchParams(path.split('?')[1])) ?? { items: events };
@@ -71,9 +71,9 @@ function scriptedGoogle(options: {
 }
 
 /** One tool call as the dispatcher reports it: the result, a refusal or a failure. */
-function tools(options: Parameters<typeof scriptedGoogle>[0] = {}) {
+function tools(options: Parameters<typeof scriptedGoogle>[0] = {}, settingsStore?: SettingsStore) {
   const { client, calls, events } = scriptedGoogle(options);
-  const module = createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now });
+  const module = createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now, ...(settingsStore ? { settingsStore } : {}) });
   const request = (message: typeof danMessage | null, wakeRunId?: string) => ({
     headers: wakeRunId ? { 'x-jarvis-brain': wakeRunId } : {}, principal: { objectId: 'owner' },
     agentPrincipal: wakeRunId ? { objectId: 'pi' } : null, ...(wakeRunId ? { jarvisPi: 'wake' } : {}), log: { error() {} },
@@ -157,41 +157,40 @@ describe('repeating a write', () => {
     ],
   };
 
-  it('lets a wake apply a freshly read event correction once, with its current ETag and no guest changes', async () => {
-    const meeting = event('confirmed-meeting', 'Planning', '10:00', '11:00', {
-      etag: '"v4"', location: 'Room 2', description: 'Bring the printed agenda',
-      attendees: [{ email: 'colleague@example.com', responseStatus: 'accepted' }],
-    });
-    const { call, calls, events } = tools({ events: [meeting] });
-    const args = { eventId: 'confirmed-meeting', title: 'Planning in Room 4B', location: 'Room 4B' };
-    expect(await call('calendar_update_event', args, null, '00000000-0000-4000-8000-000000000701'))
-      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
-    expect(await call('calendar_update_event', args, null, '00000000-0000-4000-8000-000000000701'))
-      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
-    expect(calls.filter(item => item.method === 'GET').map(item => item.path))
-      .toEqual(Array(3).fill('/calendars/primary/events/confirmed-meeting'));
-    expect(calls.filter(item => item.method === 'PATCH')).toHaveLength(1);
-    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
-      ifMatch: '"v4"', sendUpdates: 'none', body: { summary: 'Planning in Room 4B', location: 'Room 4B' },
-    });
-    expect(calls.find(item => item.method === 'PATCH')?.body).not.toHaveProperty('attendees');
-    expect(calls.find(item => item.method === 'PATCH')?.body).not.toHaveProperty('description');
-    expect(events[0]).toMatchObject({
-      summary: 'Planning in Room 4B', location: 'Room 4B', description: 'Bring the printed agenda',
-      attendees: [{ email: 'colleague@example.com', responseStatus: 'accepted' }],
-    });
+  it('matches the last Google write ETag after restart and refuses an owner event or a manually moved leg', async () => {
+    const wake = '00000000-0000-4000-8000-000000000701';
+    const values = new Map<string, string>();
+    const store = { read: async () => ({}), readInternal: async (key: string) => values.get(key),
+      writeInternal: async (key: string, value: string) => { values.set(key, value); } } as SettingsStore;
+    const ownerEvent = event('appointment', 'Sample', '14:00', '15:00', { etag: '"owner"' });
+    const first = tools({ events: [ownerEvent] }, store);
+    const leg = { toEventId: 'appointment', summary: 'Travel', from: 'Sample A', to: 'Sample B',
+      startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T13:00:00Z' };
+    await first.call('calendar_add_travel_buffer', leg, null, wake);
+    const { call, calls, events } = tools({ events: first.events }, store);
+    const update = (eventId: string, title: string) => call('calendar_update_event', { eventId, title }, null, wake);
+    expect(await update('appointment', 'Moved')).toMatchObject({ outcome: 'refused' });
+    const id = travelLegIds('appointment').there;
+    expect(await update(id, 'Revised travel')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(await update(id, 'Revised travel')).toMatchObject({ outcome: 'ok', result: { changed: false } });
+    expect(writes(calls)[0]).toMatchObject({ ifMatch: '"written-v1"' });
+    Object.assign(events[1]!, { etag: '"owner-edit"', start: { dateTime: '2026-11-23T11:15:00Z' } });
+    expect(await update(id, 'Travel')).toMatchObject({ outcome: 'refused' });
+    expect(writes(calls)).toHaveLength(1);
   });
 
   it('does not mistake an exclusive all-day end date for a one-day-longer PI update', async () => {
     const allDay = {
       id: 'all-day', summary: 'Conference', start: { date: '2026-12-07' }, end: { date: '2026-12-08' }, etag: '"all-day-v1"',
     };
-    const { call, calls } = tools({ events: [allDay] });
+    const { call, calls } = tools({ normalizeCalendarWrite: () => allDay });
+    await call('calendar_create_event', { subject: 'Conference', startDate: '2026-12-07', endDate: '2026-12-08' },
+      null, '00000000-0000-4000-8000-000000000700');
     expect(await call('calendar_update_event', {
       eventId: 'all-day', startDateTime: '2026-12-07T00:00:00+01:00', endDateTime: '2026-12-09T00:00:00+01:00',
     }, null, '00000000-0000-4000-8000-000000000703')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
-      path: '/calendars/primary/events/all-day', sendUpdates: 'none', ifMatch: '"all-day-v1"',
+      path: '/calendars/primary/events/all-day', sendUpdates: 'none', ifMatch: '"written-v1"',
       body: {
         start: { dateTime: '2026-12-06T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
         end: { dateTime: '2026-12-08T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
@@ -203,12 +202,14 @@ describe('repeating a write', () => {
     const allDay = {
       id: 'all-day-midnight', summary: 'Conference', start: { date: '2026-12-07' }, end: { date: '2026-12-08' }, etag: '"all-day-v1"',
     };
-    const { call, calls } = tools({ events: [allDay] });
+    const { call, calls } = tools({ normalizeCalendarWrite: () => allDay });
+    await call('calendar_create_event', { subject: 'Conference', startDate: '2026-12-07', endDate: '2026-12-08' },
+      null, '00000000-0000-4000-8000-000000000700');
     expect(await call('calendar_update_event', {
       eventId: 'all-day-midnight', startDateTime: '2026-12-07T00:00:00+01:00', endDateTime: '2026-12-08T00:00:00+01:00',
     }, null, '00000000-0000-4000-8000-000000000704')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
-      path: '/calendars/primary/events/all-day-midnight', sendUpdates: 'none', ifMatch: '"all-day-v1"',
+      path: '/calendars/primary/events/all-day-midnight', sendUpdates: 'none', ifMatch: '"written-v1"',
       body: {
         start: { dateTime: '2026-12-06T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
         end: { dateTime: '2026-12-07T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
@@ -475,7 +476,7 @@ describe('travel calendar buffers', () => {
   it('uses the PI-selected interval and one stable event for the same A-to-B pair from either side', async () => {
     const first = event('appointment-a', 'Client review', '10:00', '11:00', { etag: '"a-v1"', location: 'Office A' });
     const second = event('appointment-b', 'Dentist', '12:00', '13:00', { etag: '"b-v1"', location: 'Clinic B' });
-    const { call, calls } = tools({ events: [first, second] });
+    const { call, calls, events } = tools({ events: [first, second] });
     const selected = {
       summary: 'A to B transfer', description: 'PI-selected route from the email confirmation.', from: 'Office A', to: 'Clinic B',
       startDateTime: '2026-11-23T10:42:00.000Z', endDateTime: '2026-11-23T11:00:00.000Z',
@@ -484,6 +485,16 @@ describe('travel calendar buffers', () => {
     const fromA = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000812');
     expect(fromB).toMatchObject({ outcome: 'ok', result: { status: 'completed', start: selected.startDateTime, end: selected.endDateTime } });
     expect(fromA).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const block = events[2]!;
+    block.start = { dateTime: '2026-11-23T09:00:00Z' };
+    block.end = { dateTime: '2026-11-23T09:15:00Z' };
+    expect(await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a' }, null, 'wake-3'))
+      .toMatchObject({ result: { changed: false, eventId: block.id } });
+    block.status = 'cancelled';
+    for (const link of [{ toEventId: 'appointment-b' }, { legKey: 'different-key' }]) {
+      expect(await call('calendar_add_travel_buffer', { ...selected, ...link }, null, 'wake-4'))
+        .toMatchObject({ result: { status: 'conflict', eventId: block.id } });
+    }
     const creates = calls.filter(item => item.method === 'POST');
     expect(creates).toHaveLength(1);
     expect(creates[0]?.body).toMatchObject({
@@ -549,8 +560,8 @@ ${selected.description}`,
   });
 
   it('requires two known, distinct ends in a wake and leaves an owner-edited block alone until asked', async () => {
-    const { call, calls, events } = tools();
-    const leg = { legKey: 'invented-leg', summary: 'Travel to the invented stay (estimate)', startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' };
+    const { call, calls, events } = tools({ events: [event('sample', 'Sample', '16:00', '17:00')] });
+    const leg = { toEventId: 'sample', summary: 'Travel to the invented stay (estimate)', startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' };
     const wake = '00000000-0000-4000-8000-000000000707';
     for (const ends of [{}, { from: 'Invented Town' }, { from: 'origin unknown', to: 'Invented Town' }, { from: 'Home', to: 'Invented Town' }]) {
       expect(await call('calendar_add_travel_buffer', { ...leg, ...ends }, null, wake), JSON.stringify(ends)).toMatchObject({ outcome: 'refused' });
@@ -566,10 +577,10 @@ ${selected.description}`,
     expect(receiptOutcome(declared('calendar_add_travel_buffer'), routed, added.result)).toEqual({ kind: 'changed',
       confirmation: 'I added the travel block "Drive Invented Home Town to Invented Stay Town" to your calendar, 23 Nov 13:00–15:00.' });
     const later = { ...leg, ...ends, startDateTime: '2026-11-23T11:30:00Z' };
-    Object.assign(events[0]!, { summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' }, etag: '"owner"' });
+    Object.assign(events[1]!, { summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' }, etag: '"owner"' });
     expect(await call('calendar_add_travel_buffer', later, null, wake)).toMatchObject({ outcome: 'ok', result: { changed: false } });
     expect(writes(calls)).toHaveLength(1);
-    expect(events[0]).toMatchObject({ summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' } });
+    expect(events[1]).toMatchObject({ summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' } });
     const patched = await call('calendar_add_travel_buffer', { ...later, summary: 'Adjusted route' });
     expect(receiptOutcome(declared('calendar_add_travel_buffer'), { ...later, summary: 'Adjusted route' }, patched.result)).toEqual({ kind: 'changed',
       confirmation: 'I changed the travel block "Adjusted route" on your calendar: time from 23 Nov 13:15–15:00 to 23 Nov 12:30–15:00.' });
@@ -1390,11 +1401,11 @@ describe('work calendar mirror', () => {
     });
     expect(created).not.toHaveProperty('guests');
 
-    // Wake update with mirror as only guest sends updates; with another guest keeps wake silence (sendUpdates=none).
-    await run('calendar_update_event', { eventId: 'solo', title: 'Dentist updated' }, true);
+    // Only the entry Jarvis just added is eligible for a wake correction.
+    await run('calendar_update_event', { eventId: (created as Json).eventId, title: 'Visit updated' }, true);
     expect(google.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'all' });
-    await run('calendar_update_event', { eventId: 'shared', title: 'Lunch updated' }, true);
-    expect(google.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'none' });
+    await expect(run('calendar_update_event', { eventId: 'shared', title: 'Lunch updated' }, true)).rejects.toThrow(/leave it unchanged/iu);
+    expect(google.calls.filter(c => c.method === 'PATCH')).toHaveLength(1);
 
     // Travel buffer mirrors with private visibility and sendUpdates=all, and stays repeat-safe on replay.
     await run('calendar_add_travel_buffer', {
@@ -1589,16 +1600,16 @@ describe('work calendar mirror', () => {
     expect(await recordWorkMirrorEmailChange(store, mirrorEmail, nextEmail, now())).toBe(true);
     expect(internal.get(WORK_MIRROR_CLEANUP_KEY)).toContain(mirrorEmail);
 
-    // While cleanup is pending, wake update treats the retiring address as a mirror address (not a real guest).
+    // A retiring address does not establish that Jarvis created the event.
     const retiringEvent = event('retiring', 'Dentist', '10:00', '11:00', {
       etag: '"r1"', organizer: { self: true }, attendees: [{ email: mirrorEmail, responseStatus: 'accepted' }],
     });
     const wakeGoogle = scriptedGoogle({ events: [retiringEvent] });
     const wakeTools = createGoogleModule(wakeGoogle.client, { timeZone: 'Europe/Copenhagen', now, settingsStore: store }).tools;
-    await wakeTools.find((t) => t.name === 'calendar_update_event')!.execute(
+    await expect(wakeTools.find((t) => t.name === 'calendar_update_event')!.execute(
       { eventId: 'retiring', title: 'Dentist updated' }, makeReq(true), new AbortController().signal,
-    );
-    expect(wakeGoogle.calls.filter((c) => c.method === 'PATCH').at(-1)).toMatchObject({ sendUpdates: 'all' });
+    )).rejects.toThrow(/leave it unchanged/iu);
+    expect(writes(wakeGoogle.calls)).toEqual([]);
 
     // Interrupted cleanup (transient 503) stays pending and resumes on the next run, preserving other guests' details.
     let failCleanupOnce = true;

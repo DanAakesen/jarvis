@@ -127,6 +127,7 @@ export type VaultFolderChange =
 const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
 
 export interface VaultLogFields {
+  readonly reason?: 'unmatched_legacy_task';
   readonly outcome: 'ok' | 'error' | 'refused';
   readonly added?: number;
   readonly changed?: number;
@@ -1072,6 +1073,8 @@ export function createVaultModule(options: {
   readonly onTaskListRenamed?: (moves: readonly TaskListMove[], signal: AbortSignal) => Promise<void>;
   readonly onFolderChange?: (change: VaultFolderChange) => Promise<void>;
   readonly onTaskWrite?: () => void;
+  readonly wasWakeTaskAdded?: (jobKey: string) => Promise<boolean>;
+  readonly onTaskListConflict?: (from: string, to: string, signal: AbortSignal) => Promise<void>;
   readonly onIndexChange?: (change: VaultIndexChange) => Promise<void>;
   readonly embedder?: MemoryEmbedder;
   readonly getEmbedder?: () => Promise<MemoryEmbedder | undefined>;
@@ -1259,9 +1262,11 @@ export function createVaultModule(options: {
       client: options.client,
       signal,
       skipped: skippedLegacyTaskRenames,
+      ...(options.onTaskListConflict ? { onConflict: options.onTaskListConflict } : {}),
       log: (_event, data) => log('vault.write', {
         outcome: data.outcome === 'error' ? 'error' : data.outcome === 'refused' ? 'refused' : 'ok',
         folder: data.scope === 'work' ? 'Work' : 'Personal',
+        ...(data.reason === 'unmatched_legacy_task' ? { reason: data.reason } : {}),
       }),
     });
     const selfRenamedPaths = new Set<string>();
@@ -2037,6 +2042,7 @@ export function createVaultModule(options: {
 
   const taskWriter = createTaskWriter({
     ...taskWriteHelpers,
+    ...(options.wasWakeTaskAdded ? { wasWakeTaskAdded: options.wasWakeTaskAdded } : {}),
     client: options.client,
     onWrite() {
       indexAfterNoteWrite();

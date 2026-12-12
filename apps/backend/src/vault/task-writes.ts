@@ -219,6 +219,7 @@ export interface TaskWriterOptions {
   vaultTaskId: (path: string, line: number) => string;
   loggedFolder: (path: string) => string;
   onWrite: () => void;
+  wasWakeTaskAdded?: (jobKey: string) => Promise<boolean>;
   onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   log: (event: 'vault.write', fields: { outcome: 'ok' | 'error' | 'refused'; folder: string }) => void;
   now?: () => Date;
@@ -465,7 +466,11 @@ export function createTaskWriter(options: TaskWriterOptions) {
     ): Promise<TaskWriteResult> {
       let folder = 'other';
       return run(() => folder, async () => {
-        const planned = planCreate(input, sourceMessageId, submissionId);
+        // The note keeps its original short marker. The full job key proves a prior add even after deletion.
+        const job = sourceMessageId === WAKE_TASK_SOURCE ? submissionId : undefined;
+        const planned = planCreate(input, sourceMessageId, job?.slice(0, 36) ?? submissionId);
+        const sameDeadline = (task: { dueDate: string | null; dueTime: string | null }) =>
+          (task.dueDate ?? null) === (input.due ?? null) && (task.dueTime ?? null) === (input.time ?? null);
         folder = planned.folder;
         const { path, stableId, taskLine, text } = planned;
         if (expectedLine !== undefined && taskLine !== expectedLine) {
@@ -482,7 +487,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
               // Check the former wording-based ID even on completed lines. An exact open task needs no marker.
               if (submissionId && planned.legacyId) existing = findMarker(planned.legacyId);
               if (existing < 0) {
-                const open = parseTodosWithContext(current.content, path).find(task => !task.done && task.text === text);
+                const open = parseTodosWithContext(current.content, path).find(task => !task.done && task.text === text && sameDeadline(task));
                 if (open) return persisted(current.content, path, open.line, null);
               }
             }
@@ -494,8 +499,14 @@ export function createTaskWriter(options: TaskWriterOptions) {
               if (submissionId && sourceMessageId === WAKE_TASK_SOURCE && prior.text !== text) {
                 throw new TaskWriteError(409, WAKE_TASK_CONFLICT);
               }
+              if (job && !sameDeadline(prior)) {
+                throw new TaskWriteError(409, 'This item already has a different deadline. Leave it unchanged. For a separate obligation use the next unused item number.');
+              }
               return prior;
             }
+          }
+          if (job && await options.wasWakeTaskAdded?.(job)) {
+            throw new TaskWriteError(409, 'I already added this item and it is no longer here. Leave it removed. Only a separate obligation gets a new item number.');
           }
           const next = options.appendVaultTask(current?.content ?? null, taskLine, vaultTaskListLabel(input.scope));
           if (!next) throw new TaskWriteError(400, `The ${vaultTaskListLabel(input.scope)} note ends inside a code block, so nothing was added.`);

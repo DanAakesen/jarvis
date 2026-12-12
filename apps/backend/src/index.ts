@@ -748,6 +748,14 @@ try {
       client: vaultClient,
       indexStore: vaultIndexStore,
       onTaskWrite: () => triggerTaskReminderPlanning(),
+      ...(piActionReceipts?.wasTaskAdded ? { wasWakeTaskAdded: piActionReceipts.wasTaskAdded } : {}),
+      onTaskListConflict: async (from, to, signal) => {
+        if (!chatDelivery) throw new Error('Task list notice unavailable');
+        // One atomic Chat receipt per old note, even across restarts or unrelated edits to the current list.
+        await chatDelivery.send({
+          text: `I left ${from} untouched because its tasks differ from ${to}. Tasks and reminders use only ${to}. Please check the old note.`,
+        }, { runId: 'legacy-tasks:' + from.split('/')[0], sent: [], wrote: [], looked: [] }, signal);
+      },
       onIndexChange: async change => {
         if (!proactiveEventSink || change.path.startsWith('PI/')) return;
         await proactiveEventSink.enqueue(vaultChangeEvent(change, new Date()));

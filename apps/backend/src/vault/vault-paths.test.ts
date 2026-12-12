@@ -88,7 +88,7 @@ describe('vault paths', () => {
     expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toContain('(proactive) Pack the gym bag');
   });
 
-  it('does not adopt a changed line when a Watch submission still awaits its receipt', async () => {
+  it('returns a saved Watch task after a lost reply even when the owner has since ticked it', async () => {
     const submissionId = '00000000-0000-4000-8000-000000000001';
     const client = memoryVault({ [VAULT_TASK_LIST_PATHS.personal]: '- [x] Modified 🆔 ' + submissionId + '\n' });
     const writer = createTaskWriter({ ...taskWriteHelpers, client, log: vi.fn(), onWrite: vi.fn() });
@@ -96,8 +96,8 @@ describe('vault paths', () => {
     const capture = createWatchTaskCapture({ writer, shouldRedact: () => false,
       store: { get: async () => null, reserve: async (_owner, _id, value) => value, complete } });
     await expect(capture('owner', { submissionId, submittedAt: '2026-11-20T10:00:00Z', timeZone: 'UTC', mode: 'manual',
-      fields: { text: 'Original' } }, signal)).rejects.toMatchObject({ statusCode: 409 });
-    expect(complete).not.toHaveBeenCalled();
+      fields: { text: 'Original' } }, signal)).resolves.toMatchObject({ done: true, text: 'Modified', commit: null });
+    expect(complete).toHaveBeenCalledOnce();
     expect(client.write).not.toHaveBeenCalled();
   });
 
@@ -192,10 +192,12 @@ describe('vault paths', () => {
       [VAULT_TASK_LIST_PATHS.personal]: targetBody,
     });
     const logs: Array<{ event: string; fields: VaultLogFields }> = [];
+    const notice = vi.fn(async () => {});
     const module = createVaultModule({
       client: vault as never,
       indexStore: indexStoreFake(),
       memoryStore: { getSourceMessage: vi.fn() },
+      onTaskListConflict: notice,
       log: (event, fields) => { logs.push({ event, fields }); },
     });
 
@@ -209,7 +211,9 @@ describe('vault paths', () => {
     expect(vault.files.get(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(legacyBody);
     expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe(targetBody);
     const writeLogs = logs.filter(({ event }) => event === 'vault.write');
-    expect(writeLogs).toEqual([{ event: 'vault.write', fields: { outcome: 'refused', folder: 'Personal' } }]);
+    expect(notice).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(LEGACY_VAULT_TASK_LIST_PATHS.personal, VAULT_TASK_LIST_PATHS.personal, signal);
+    expect(writeLogs).toEqual([{ event: 'vault.write', fields: { outcome: 'refused', folder: 'Personal', reason: 'unmatched_legacy_task' } }]);
   });
 
   it('keeps stale and reparented lines in their old note, outside tasks and wake reads', async () => {
