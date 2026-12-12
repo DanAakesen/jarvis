@@ -2,16 +2,17 @@ import JarvisCore
 import SwiftUI
 
 /// The week in progress for steps: finished days are filled, each day to come is a dashed outline at the amount it
-/// needs for the week to reach its total, with that amount above it.
+/// needs for the week to reach its total, with that amount above it. With a daily target a dashed line marks it.
 struct JarvisWeekCatchUpChart: View {
     let catchUp: JarvisWeekCatchUp
     let format: JarvisHealthFormat
+    var dailyTarget: Double?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
     private var scale: Double {
         let recorded = catchUp.days.compactMap(\.value).max() ?? 0
-        return max(recorded, catchUp.neededPerDay, 1)
+        return max(recorded, catchUp.neededPerDay, dailyTarget ?? 0, 1)
     }
 
     private func height(_ value: Double) -> CGFloat {
@@ -20,34 +21,50 @@ struct JarvisWeekCatchUpChart: View {
 
     var body: some View {
         let palette = design.palette
-        HStack(alignment: .bottom, spacing: JarvisHealthLayout.weekBarGap) {
-            ForEach(catchUp.days) { day in
-                VStack(spacing: theme.spacing.xSmall) {
-                    ZStack(alignment: .bottom) {
-                        Color.clear.frame(height: JarvisHealthLayout.weekBarHeight + theme.spacing.large)
-                        if day.isFuture || day.isToday, catchUp.neededPerDay > 0 {
-                            VStack(spacing: theme.spacing.xxSmall) {
-                                if day.isFuture {
-                                    Text(format.thousands(catchUp.neededPerDay))
-                                        .jarvisType(.micro).foregroundStyle(palette.inkFaint).lineLimit(1)
-                                        .minimumScaleFactor(0.7)
+        VStack(spacing: theme.spacing.xSmall) {
+            ZStack(alignment: .bottomLeading) {
+                HStack(alignment: .bottom, spacing: JarvisHealthLayout.weekBarGap) {
+                    ForEach(catchUp.days) { day in
+                        ZStack(alignment: .bottom) {
+                            Color.clear.frame(height: JarvisHealthLayout.weekBarHeight + theme.spacing.large)
+                            if day.isFuture || day.isToday, catchUp.neededPerDay > 0 {
+                                VStack(spacing: theme.spacing.xxSmall) {
+                                    if day.isFuture {
+                                        Text(format.thousands(catchUp.neededPerDay))
+                                            .jarvisType(.caption).foregroundStyle(palette.inkMuted).lineLimit(1)
+                                            .minimumScaleFactor(0.7)
+                                    }
+                                    RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous)
+                                        .strokeBorder(palette.inkFaint, style: StrokeStyle(lineWidth: JarvisChartMetrics.lineWidth, dash: [JarvisHealthLayout.dashLength]))
+                                        .frame(height: max(height(catchUp.neededPerDay), theme.spacing.small))
                                 }
+                            }
+                            if let value = day.value {
                                 RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous)
-                                    .strokeBorder(palette.inkFaint, style: StrokeStyle(lineWidth: 1, dash: [JarvisHealthLayout.dashLength]))
-                                    .frame(height: max(height(catchUp.neededPerDay), theme.spacing.small))
+                                    .fill(day.isToday ? palette.accent : palette.data1)
+                                    .frame(height: max(height(value), theme.spacing.xxSmall))
                             }
                         }
-                        if let value = day.value {
-                            RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous)
-                                .fill(day.isToday ? palette.accent : palette.data1)
-                                .frame(height: max(height(value), theme.spacing.xxSmall))
-                        }
+                        .frame(maxWidth: .infinity)
                     }
-                    Text(format.weekday(day.day))
-                        .jarvisType(.micro)
-                        .foregroundStyle(day.isToday ? palette.ink : palette.inkFaint)
                 }
-                .frame(maxWidth: .infinity)
+                if let dailyTarget, dailyTarget > 0 {
+                    JarvisHealthHorizontalLine()
+                        .stroke(palette.inkMuted, style: StrokeStyle(lineWidth: JarvisHealthLayout.targetLineWidth,
+                                                                     dash: [JarvisHealthLayout.dashLength]))
+                        .frame(height: JarvisHealthLayout.targetLineWidth)
+                        .offset(y: -height(dailyTarget))
+                        .allowsHitTesting(false)
+                }
+            }
+            HStack(spacing: JarvisHealthLayout.weekBarGap) {
+                ForEach(catchUp.days) { day in
+                    Text(format.weekday(day.day))
+                        .jarvisType(.caption)
+                        .fontWeight(day.isToday ? .semibold : .regular)
+                        .foregroundStyle(day.isToday ? palette.ink : palette.inkFaint)
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
         .accessibilityElement(children: .ignore)
@@ -56,35 +73,13 @@ struct JarvisWeekCatchUpChart: View {
 
     private var accessibility: String {
         let walked = catchUp.days.filter { !$0.isFuture }.compactMap(\.value)
-        return "\(format.number(catchUp.total)) of \(format.number(catchUp.weeklyTarget)) steps over \(walked.count) days"
-    }
-}
-
-/// Seven small bars for one finished week. A day without a recording is a short track, never a zero bar.
-struct JarvisWeekMiniBars: View {
-    let days: [Double?]
-    let scale: Double
-    let isReached: Bool
-    @Environment(\.jarvisDesign) private var design
-
-    var body: some View {
-        let palette = design.palette
-        HStack(alignment: .bottom, spacing: JarvisHealthLayout.targetLineWidth * 2) {
-            ForEach(Array(days.enumerated()), id: \.offset) { _, value in
-                if let value {
-                    Rectangle()
-                        .fill(isReached ? palette.accent : palette.inkFaint)
-                        .frame(width: JarvisHealthLayout.miniBarWidth,
-                               height: max(JarvisHealthLayout.targetLineWidth * 2,
-                                           JarvisHealthLayout.miniBarHeight * CGFloat(min(1, max(0, value / max(scale, 1))))))
-                } else {
-                    Rectangle().fill(palette.track)
-                        .frame(width: JarvisHealthLayout.miniBarWidth, height: JarvisHealthLayout.targetLineWidth * 2)
-                }
-            }
+        var text = "\(format.number(catchUp.total)) of \(format.number(catchUp.weeklyTarget)) steps over \(walked.count) days"
+        if catchUp.isReached {
+            text += ", weekly target reached"
+        } else if catchUp.neededPerDay > 0 {
+            text += ", \(format.number(catchUp.neededPerDay)) a day needed"
         }
-        .frame(height: JarvisHealthLayout.miniBarHeight, alignment: .bottom)
-        .accessibilityHidden(true)
+        return text
     }
 }
 
@@ -94,58 +89,6 @@ private struct JarvisHealthHorizontalLine: Shape {
         path.move(to: CGPoint(x: rect.minX, y: rect.midY))
         path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
         return path
-    }
-}
-
-/// One stacked column per night, deep at the bottom, with a dashed line at the sleep target.
-struct JarvisStackedNightsChart: View {
-    struct Night: Identifiable {
-        let day: String
-        let deep: Double
-        let core: Double
-        let rem: Double
-        let awake: Double
-        var id: String { day }
-        var total: Double { deep + core + rem + awake }
-    }
-
-    let nights: [Night]
-    let target: Double?
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
-
-    private var scale: Double {
-        max(nights.map(\.total).max() ?? 0, target ?? 0, 1)
-    }
-
-    private func height(_ hours: Double) -> CGFloat {
-        JarvisHealthLayout.nightsHeight * CGFloat(hours / scale)
-    }
-
-    var body: some View {
-        let palette = design.palette
-        ZStack(alignment: .bottom) {
-            HStack(alignment: .bottom, spacing: JarvisHealthLayout.targetLineWidth) {
-                ForEach(nights) { night in
-                    VStack(spacing: 0) {
-                        Rectangle().fill(palette.data4).frame(height: height(night.awake))
-                        Rectangle().fill(palette.data3).frame(height: height(night.rem))
-                        Rectangle().fill(palette.data2).frame(height: height(night.core))
-                        Rectangle().fill(palette.data1).frame(height: height(night.deep))
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            if let target {
-                JarvisHealthHorizontalLine()
-                    .stroke(palette.ink, style: StrokeStyle(lineWidth: JarvisHealthLayout.targetLineWidth, dash: [JarvisHealthLayout.dashLength]))
-                    .frame(height: JarvisHealthLayout.targetLineWidth)
-                    .offset(y: -height(target))
-            }
-        }
-        .frame(height: JarvisHealthLayout.nightsHeight, alignment: .bottom)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Sleep over \(nights.count) nights")
     }
 }
 
@@ -168,13 +111,7 @@ struct JarvisHypnogram: View {
     }
 
     private func colour(_ stage: String) -> Color {
-        let palette = design.palette
-        switch stage {
-        case "awake": return palette.data4
-        case "rem": return palette.data3
-        case "core": return palette.data2
-        default: return palette.data1
-        }
+        (JarvisSleepStage(rawValue: stage) ?? .deep).color(design.palette)
     }
 
     var body: some View {
@@ -185,7 +122,7 @@ struct JarvisHypnogram: View {
         HStack(alignment: .top, spacing: theme.spacing.small) {
             VStack(spacing: 0) {
                 ForEach(Self.rows, id: \.self) { stage in
-                    Text(rowTitle(stage)).jarvisType(.micro).foregroundStyle(design.palette.inkFaint)
+                    Text(rowTitle(stage)).jarvisType(.caption).foregroundStyle(design.palette.inkFaint)
                         .frame(width: JarvisHealthLayout.hypnogramLabelWidth, height: rowHeight, alignment: .leading)
                 }
             }
@@ -214,42 +151,46 @@ struct JarvisHypnogram: View {
     }
 }
 
-/// Twenty-six weeks of days as small squares: logged, not logged, and today. An unlogged day is empty, never zero.
+/// The period's days as small squares: logged, not logged, and today outlined. One week is a row of its seven days;
+/// longer periods are calendar weeks across and Monday to Sunday down, with the days outside the period left empty.
+/// An unlogged day is empty, never zero.
 struct JarvisLoggedSquares: View {
+    /// Rows of days; nil where a day is outside the period.
+    let rows: [[String?]]
     let logged: Set<String>
     let today: String
-    let weeks: Int
+    let summary: String
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
-    private func day(week: Int, row: Int) -> String? {
-        guard let start = JarvisHealthDays.weekStart(of: today),
-              let first = JarvisHealthDays.adding(-7 * (weeks - 1 - week), to: start) else { return nil }
-        return JarvisHealthDays.adding(row, to: first)
-    }
-
     var body: some View {
-        let palette = design.palette
-        let columns = Array(repeating: GridItem(.flexible(), spacing: JarvisHealthLayout.squareGap), count: weeks)
-        LazyVGrid(columns: columns, spacing: JarvisHealthLayout.squareGap) {
-            ForEach(0..<(7 * weeks), id: \.self) { index in
-                let row = index / weeks
-                let week = index % weeks
-                let value = day(week: week, row: row)
-                let isFuture = value.map { $0 > today } ?? true
-                RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
-                    .fill(isFuture ? Color.clear : (value.map { logged.contains($0) } == true ? palette.accent : palette.track))
-                    .overlay {
-                        if value == today {
-                            RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
-                                .strokeBorder(palette.ink, lineWidth: JarvisHealthLayout.targetLineWidth)
-                        }
-                    }
-                    .aspectRatio(1, contentMode: .fit)
+        let columns = rows.first?.count ?? 0
+        // A year of weeks needs the narrow gap to keep each day visible.
+        let gap = columns > 26 ? JarvisHealthLayout.targetLineWidth
+            : (rows.count == 1 ? JarvisHealthLayout.weekBarGap : JarvisHealthLayout.squareGap)
+        Grid(horizontalSpacing: gap, verticalSpacing: gap) {
+            ForEach(rows.indices, id: \.self) { row in
+                GridRow {
+                    ForEach(rows[row].indices, id: \.self) { column in square(rows[row][column]) }
+                }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Days with a logged meal over \(weeks) weeks")
+        .accessibilityLabel(summary)
+    }
+
+    private func square(_ day: String?) -> some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
+        return shape
+            .fill(day == nil ? Color.clear : (logged.contains(day ?? "") ? palette.accent : palette.track))
+            .overlay {
+                if day == today {
+                    shape.strokeBorder(palette.ink, style: StrokeStyle(lineWidth: JarvisHealthLayout.targetLineWidth,
+                                                                       dash: [JarvisHealthLayout.dashLength]))
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
     }
 }
 
