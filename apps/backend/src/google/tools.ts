@@ -14,14 +14,25 @@ import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
 import {
   canMirrorExistingEvent,
   canMirrorNewEvent,
+  createPrimaryCalendarResolver,
   hasMirrorAttendee,
   hasNonMirrorGuests,
+  isBusyEvent,
+  isOwnerOrganised,
+  isWorkMirrorEligibleEvent,
+  isWorkMirrorOptedOut,
   mirrorEmailList,
   mirrorVisibilityField,
   nonMirrorAttendeeEmails,
   readWorkMirrorSettingsSafe,
   withMirrorAttendee,
+  withoutMirrorAttendee,
   withSendUpdates,
+  withWorkMirrorExtendedProperty,
+  WORK_MIRROR_FREE_REFUSAL,
+  WORK_MIRROR_INELIGIBLE_REFUSAL,
+  WORK_MIRROR_OPT_OUT_VALUE,
+  workMirrorReadValue,
   type MirrorEmails,
 } from './calendar-mirror.js';
 import { alignRecurrenceKind, calendarIdPattern, eventsPath } from './calendar-series.js';
@@ -70,6 +81,7 @@ const createEventSchema = {
     location: { type: 'string', maxLength: 500 },
     description: { type: 'string', maxLength: 8000 },
     recurrence: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 500 } },
+    workMirror: { type: 'boolean', description: 'Set false to keep this event out of the work calendar.' },
   },
   required: ['subject'],
   anyOf: [
@@ -212,9 +224,13 @@ function createEvent(raw: unknown, timeZone: string) {
   const attendees = [...calendarAttendees(input?.attendees ?? [])];
   const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
   const description = input?.description === undefined ? undefined : string(input.description, 'description', 0, 8000, true);
+  const workMirror = input?.workMirror;
+  if (workMirror !== undefined && typeof workMirror !== 'boolean') {
+    throw new ToolRefusal('workMirror must be a boolean.');
+  }
   return {
-    subject, window,
-    summary: `Create "${subject}" ${allDay ? `as an all-day event from ${input!.startDate} through ${input!.endDate} (exclusive end)` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
+    subject, window, workMirror,
+    summary: `Create "${subject}" ${allDay ? `as an all-day event from ${input!.startDate} through ${input!.endDate} (exclusive end)` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}${workMirror === false ? '; keep out of work calendar' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
     body: {
       summary: subject, start: eventStart, end: eventEnd,
       ...(attendees.length ? { attendees: attendees.map((email) => ({ email })) } : {}),
@@ -752,7 +768,7 @@ export function calendarViewPath(
     maxResults: String(maxResults),
     singleEvents: 'true',
     orderBy: 'startTime',
-    fields: `items(id,etag,summary,start,end,location,recurringEventId,originalStartTime,transparency,status,attendees(email,responseStatus,self)),nextPageToken${calendarId ? ',accessRole' : ''}`,
+    fields: `items(id,etag,summary,start,end,location,recurringEventId,originalStartTime,transparency,status,eventType,organizer(self),extendedProperties(private),attendees(email,responseStatus,self)),nextPageToken${calendarId ? ',accessRole' : ''}`,
   });
   if (searchQuery) params.set('q', searchQuery);
   if (pageToken) params.set('pageToken', pageToken);
@@ -961,15 +977,18 @@ export function createGoogleModule(
       sensitive: true,
       reflexSafe: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['start', 'end'], '', true),
-      execute: async (raw, _request, signal) => {
+      execute: async (raw, request, signal) => {
         const input = object(raw);
+        const mirror = await mirrorSettingsFor(request);
         if (input?.eventId !== undefined) {
           const eventId = providerPathId(input.eventId, 'eventId');
           try {
             const event = requiredEvent(await google.request('calendar', `/calendars/primary/events/${eventId}`, { signal }));
-            return { event: event.status === 'cancelled'
-              ? { id: event.id, status: 'cancelled' } : { ...eventSummary(event, timeZone), status: event.status,
-                description: event.description, recurrence: event.recurrence, organizer: event.organizer, attendees: event.attendees } };
+            if (event.status === 'cancelled') return { event: { id: event.id, status: 'cancelled' } };
+            const workMirror = workMirrorReadValue(event, mirror.email, now(), timeZone);
+            return { event: { ...eventSummary(event, timeZone), status: event.status,
+              description: event.description, recurrence: event.recurrence, organizer: event.organizer, attendees: event.attendees,
+              ...(workMirror !== undefined ? { workMirror } : {}) } };
           } catch (error) { googleFailure(error, 'Calendar event'); }
         }
         const { start, end } = calendarRange(input?.start, input?.end, timeZone);
@@ -985,7 +1004,10 @@ export function createGoogleModule(
           const result = await pagedCalendarEvents(google, start, end, maxResults, signal, query);
           return {
             timeZone,
-            events: result.events.map((event) => eventSummary(event, timeZone)),
+            events: result.events.map((event) => {
+              const workMirror = workMirrorReadValue(event, mirror.email, now(), timeZone);
+              return { ...eventSummary(event, timeZone), ...(workMirror !== undefined ? { workMirror } : {}) };
+            }),
             truncated: result.truncated,
           };
         } catch (error) { googleFailure(error); }
@@ -1088,7 +1110,7 @@ export function createGoogleModule(
       receipt: {
         intent: (input) => `add ${about('event', input.subject)} to your calendar`,
         changed: (result, input) => result.status === 'completed'
-          ? `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}${result.workCalendarMirrored === true ? ' and invited your work calendar' : ''}.`
+          ? `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}${result.workCalendarMirrored === true ? ' and invited your work calendar' : result.workCalendarOptedOut === true ? ' and kept it out of your work calendar' : ''}.`
           : undefined,
       },
       execute: async (raw, request, signal) => {
@@ -1101,8 +1123,17 @@ export function createGoogleModule(
         if (threadId !== undefined && (typeof threadId !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/u.test(threadId))) {
           throw new ToolRefusal('mailThreadId must be the Gmail thread id.');
         }
-        const baseBody = threadId ? { ...event.body, extendedProperties: { private: { [mailThreadProperty]: threadId } } } : event.body;
-        const shouldMirror = Boolean(mirrorEmail && canMirrorNewEvent(baseBody, now(), timeZone));
+        let baseBody: Record<string, unknown> = threadId
+          ? { ...event.body, extendedProperties: { private: { [mailThreadProperty]: threadId } } }
+          : { ...event.body };
+        const optedOut = event.workMirror === false;
+        if (optedOut) {
+          baseBody = {
+            ...baseBody,
+            extendedProperties: withWorkMirrorExtendedProperty(baseBody.extendedProperties, WORK_MIRROR_OPT_OUT_VALUE),
+          };
+        }
+        const shouldMirror = Boolean(mirrorEmail && !optedOut && canMirrorNewEvent(baseBody, now(), timeZone));
         const body = shouldMirror
           ? {
             ...baseBody,
@@ -1133,6 +1164,7 @@ export function createGoogleModule(
                   status: 'unverified',
                   detail: 'Google Calendar accepted the request but did not return an event id. Check your calendar before retrying.',
                   ...(shouldMirror ? { workCalendarMirrored: true } : {}),
+                  ...(optedOut ? { workCalendarOptedOut: true } : {}),
                 };
               }
               // The new event's id lets a later call in the same turn or wake refer to it, such as a travel block to it.
@@ -1141,6 +1173,7 @@ export function createGoogleModule(
                 detail: 'The event was created in Google Calendar.',
                 eventId,
                 ...(shouldMirror ? { workCalendarMirrored: true } : {}),
+                ...(optedOut ? { workCalendarOptedOut: true } : {}),
               };
             } catch (error) { googleFailure(error); }
           },
@@ -1265,7 +1298,7 @@ export function createGoogleModule(
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const shouldMirror = Boolean(
-              mirrorEmail && canMirrorNewEvent(body, now(), timeZone) &&
+              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone) &&
               !(wake && existing && hasNonMirrorGuests(existing, mirror.guardEmails)),
             );
             const requireMirror = shouldMirror ? mirrorEmail : undefined;
@@ -1345,8 +1378,15 @@ export function createGoogleModule(
         changed: (result) => {
           const items = Array.isArray(result.items) ? result.items.filter(isRecord) : [];
           const names = items.flatMap(item => receiptName(item.summary) ?? []).slice(0, 5);
+          const workText = result.workCalendarMirrored === true && result.workCalendarOptedOut === true
+            ? ' (invited your work calendar for some and kept others out)'
+            : result.workCalendarMirrored === true
+              ? ' and invited your work calendar'
+              : result.workCalendarOptedOut === true
+                ? ' and kept them out of your work calendar'
+                : '';
           return items.length > 0 && result.status === 'completed'
-            ? `I added ${items.length} events to your calendar${names.length ? `: ${names.map(name => `"${name}"`).join(', ')}${items.length > names.length ? ` and ${items.length - names.length} more` : ''}` : ''}${result.workCalendarMirrored === true ? ' and invited your work calendar' : ''}.`
+            ? `I added ${items.length} events to your calendar${names.length ? `: ${names.map(name => `"${name}"`).join(', ')}${items.length > names.length ? ` and ${items.length - names.length} more` : ''}` : ''}${workText}.`
             : undefined;
         },
       },
@@ -1357,7 +1397,7 @@ export function createGoogleModule(
         }
         refuseInWake(request, 'A background check adds Google Calendar events one at a time with calendar_create_event, so each is checked against the calendar first. Nothing was created.');
         const events = input.events.map((item) => createEvent(item, timeZone));
-        const keys = events.map((event) => JSON.stringify(event.body));
+        const keys = events.map((event) => JSON.stringify({ body: event.body, workMirror: event.workMirror }));
         if (new Set(keys).size !== keys.length) {
           throw new ToolRefusal('The request contains the same calendar event more than once. Nothing was created.');
         }
@@ -1375,6 +1415,7 @@ export function createGoogleModule(
               summary: event.summary, status: 'not_attempted', detail: 'Not attempted.',
             }));
             let mirroredCount = 0;
+            let optedOutCount = 0;
             for (const [index, event] of events.entries()) {
               const item = items[index]!;
               if (signal.aborted) {
@@ -1382,14 +1423,21 @@ export function createGoogleModule(
                 break;
               }
               try {
-                const shouldMirror = Boolean(mirrorEmail && canMirrorNewEvent(event.body, now(), timeZone));
-                const writeBody = shouldMirror
+                const optedOut = event.workMirror === false;
+                const baseBody: Record<string, unknown> = optedOut
                   ? {
                     ...event.body,
-                    attendees: withMirrorAttendee(event.body.attendees, mirrorEmail!),
-                    ...mirrorVisibilityField(event.body, mirror.privateVisibility),
+                    extendedProperties: withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_OPT_OUT_VALUE),
                   }
                   : event.body;
+                const shouldMirror = Boolean(mirrorEmail && !optedOut && canMirrorNewEvent(baseBody, now(), timeZone));
+                const writeBody = shouldMirror
+                  ? {
+                    ...baseBody,
+                    attendees: withMirrorAttendee(baseBody.attendees, mirrorEmail!),
+                    ...mirrorVisibilityField(baseBody, mirror.privateVisibility),
+                  }
+                  : baseBody;
                 const sendUpdates = shouldMirror ? 'all' : isPiWake(request) ? 'none' : undefined;
                 const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
                   method: 'POST', signal, body: writeBody,
@@ -1400,6 +1448,7 @@ export function createGoogleModule(
                   break;
                 }
                 if (shouldMirror) mirroredCount += 1;
+                if (optedOut) optedOutCount += 1;
                 item.status = 'completed';
                 item.detail = 'The event was created in Google Calendar.';
               } catch (error) {
@@ -1422,6 +1471,7 @@ export function createGoogleModule(
               detail: `${completed} of ${events.length} calendar events were created. ${completed === events.length ? 'The requested events are complete.' : 'The batch stopped; no automatic retry will run. Verify unverified events before trying again.'}`,
               items,
               ...(mirroredCount > 0 ? { workCalendarMirrored: true } : {}),
+              ...(optedOutCount > 0 ? { workCalendarOptedOut: true } : {}),
             };
           },
         });
@@ -1443,6 +1493,7 @@ export function createGoogleModule(
           attendees: { type: 'array', maxItems: 10, items: { type: 'string', format: 'email', maxLength: 254 } },
           description: { type: 'string', maxLength: 8000 },
           recurrence: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 500 } },
+          workMirror: { type: 'boolean', description: 'Set false to keep out of the work calendar, true to include.' },
           scope: { type: 'string', enum: ['instance', 'series'] },
         },
         required: ['eventId'],
@@ -1453,20 +1504,39 @@ export function createGoogleModule(
       explainInvalidInput: (input) => {
         const given = object(input);
         return typeof given?.eventId === 'string' && Object.keys(given).every(key => key === 'eventId' || key === 'scope')
-          ? 'Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.'
+          ? 'Give at least one field to change besides eventId: title, time, location, attendees, description, recurrence or workMirror.'
           : explainDateTimes(input, ['startDateTime', 'endDateTime']);
       },
       receipt: {
         intent: () => 'change a calendar event',
         // The result names each change from what to what; without one (a rehearsal's stand-in result) the request says what it set.
-        changed: (result, input) => result.status === 'completed'
-          ? `I changed ${about('event', result.event)} on your calendar${changesText(result.changes ?? calendarChanges(undefined, {
+        changed: (result, input) => {
+          if (result.status !== 'completed' || result.changed === false) return undefined;
+          const eventName = about('event', result.event);
+          const changedText = changesText(result.changes ?? calendarChanges(undefined, {
             summary: input.title, location: input.location, description: input.description, recurrence: input.recurrence,
             ...(typeof input.startDateTime === 'string' && typeof input.endDateTime === 'string'
               ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
               : typeof input.startDate === 'string' && typeof input.endDate === 'string'
                 ? { start: { date: input.startDate }, end: { date: input.endDate } } : {}),
-          }, timeZone))}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}.` : undefined,
+          }, timeZone));
+          if (result.workCalendarChange === 'removed') {
+            return changedText
+              ? `I changed ${eventName} on your calendar${changedText} and removed it from your work calendar.`
+              : `I removed ${eventName} from your work calendar.`;
+          }
+          if (result.workCalendarChange === 'excluded') {
+            return changedText
+              ? `I changed ${eventName} on your calendar${changedText} and kept it out of your work calendar.`
+              : `I kept ${eventName} out of your work calendar.`;
+          }
+          if (result.workCalendarChange === 'added') {
+            return changedText
+              ? `I changed ${eventName} on your calendar${changedText} and added it to your work calendar.`
+              : `I added ${eventName} to your work calendar.`;
+          }
+          return `I changed ${eventName} on your calendar${changedText}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}.`;
+        },
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
@@ -1497,11 +1567,15 @@ export function createGoogleModule(
         const attendees = input?.attendees === undefined ? undefined : calendarAttendees(input.attendees);
         const recurrence = input?.recurrence === undefined ? undefined :
           (Array.isArray(input.recurrence) && input.recurrence.length === 0 ? [] : recurrenceRules(input.recurrence));
+        const workMirror = input?.workMirror;
+        if (workMirror !== undefined && typeof workMirror !== 'boolean') {
+          throw new ToolRefusal('workMirror must be a boolean.');
+        }
         const scope = input?.scope === undefined ? undefined : input.scope;
         if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
         if (title === undefined && !hasTimeChange && location === undefined && attendees === undefined &&
-            description === undefined && recurrence === undefined) {
-          throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.');
+            description === undefined && recurrence === undefined && workMirror === undefined) {
+          throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description, recurrence or workMirror.');
         }
         const wake = isPiWake(request);
         if (wake && attendees !== undefined) throw new ToolRefusal(wakeGuestRefusal);
@@ -1518,6 +1592,12 @@ export function createGoogleModule(
           const target = await calendarTarget(google, eventId, scope, signal);
           const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const event = target.event;
+          if (workMirror !== undefined && !isWorkMirrorEligibleEvent(event)) {
+            throw new ToolRefusal(WORK_MIRROR_INELIGIBLE_REFUSAL);
+          }
+          if (workMirror === true && !isBusyEvent(event)) {
+            throw new ToolRefusal(WORK_MIRROR_FREE_REFUSAL);
+          }
           if (hasTimeChange && target.selectedWasOccurrence) {
             throw masterScheduleRequired(target.id, event, timeZone);
           }
@@ -1560,30 +1640,57 @@ export function createGoogleModule(
               );
             }
           }
+          const wasOptedOut = isWorkMirrorOptedOut(event);
+          const optedOut = workMirror === false || (workMirror !== true && wasOptedOut);
           const alreadyMirrored = hasMirrorAttendee(event, mirrorEmail);
           const otherGuests = hasNonMirrorGuests(event, mirror.guardEmails);
+          if (wake && workMirror === false && alreadyMirrored && otherGuests) {
+            throw new ToolRefusal(
+              'Removing an event with other guests from the work calendar requires notifying guests, which background checks do not do. Dan can remove it in Chat or Calendar.',
+            );
+          }
+          if (wake && workMirror === true && (wasOptedOut || !alreadyMirrored) && otherGuests) {
+            throw new ToolRefusal(
+              'Adding an event with other guests to the work calendar requires notifying guests, which background checks do not do. Dan can add it in Chat or Calendar.',
+            );
+          }
+          if (workMirror === false && !wasOptedOut) {
+            patch.extendedProperties = withWorkMirrorExtendedProperty(undefined, WORK_MIRROR_OPT_OUT_VALUE);
+          } else if (workMirror === true && wasOptedOut) {
+            patch.extendedProperties = withWorkMirrorExtendedProperty(undefined, null);
+          }
           let addedMirror = false;
+          let removedMirror = false;
           if (mirrorEmail) {
-            const merged = { ...event, ...patch };
-            if (attendees !== undefined) {
-              if (canMirrorExistingEvent(merged, now(), timeZone)) {
+            const merged = { ...event, ...patch, extendedProperties: undefined };
+            if (optedOut) {
+              if (attendees !== undefined) {
+                patch.attendees = withoutMirrorAttendee(patch.attendees, mirrorEmail);
+                removedMirror = alreadyMirrored;
+              } else if (alreadyMirrored && isOwnerOrganised(event) && !(wake && otherGuests)) {
+                patch.attendees = withoutMirrorAttendee(event.attendees, mirrorEmail);
+                removedMirror = true;
+              }
+            } else if (attendees !== undefined) {
+              if (canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
                 patch.attendees = withMirrorAttendee(patch.attendees, mirrorEmail);
                 addedMirror = !alreadyMirrored;
               }
-            } else if (!alreadyMirrored && !(wake && otherGuests) && canMirrorExistingEvent(merged, now(), timeZone)) {
+            } else if (!alreadyMirrored && !(wake && otherGuests) &&
+                canMirrorExistingEvent(merged, now(), timeZone, { allowOccurrence: workMirror === true })) {
               patch.attendees = withMirrorAttendee(event.attendees, mirrorEmail);
               addedMirror = true;
             }
             if (addedMirror) Object.assign(patch, mirrorVisibilityField(event, mirror.privateVisibility));
           }
           const willHaveMirror = Boolean(
-            mirrorEmail && (addedMirror || (attendees !== undefined ? hasMirrorAttendee(patch, mirrorEmail) : alreadyMirrored)),
+            mirrorEmail && !optedOut && (addedMirror || (attendees !== undefined ? hasMirrorAttendee(patch, mirrorEmail) : alreadyMirrored)),
           );
           const sendUpdates: 'all' | 'none' | undefined = !mirrorEmail
             ? (wake ? 'none' : undefined)
             : wake
-              ? (willHaveMirror && !otherGuests ? 'all' : 'none')
-              : (willHaveMirror || alreadyMirrored ? 'all' : undefined);
+              ? ((willHaveMirror || removedMirror) && !otherGuests ? 'all' : 'none')
+              : (willHaveMirror || removedMirror || (alreadyMirrored && !optedOut) ? 'all' : undefined);
           const updatePath = withSendUpdates(path, sendUpdates);
           const currentTimes = eventTimes(event, timeZone);
           const requestedTimesMatch = start && end
@@ -1594,10 +1701,14 @@ export function createGoogleModule(
           const requestedRecurrenceMatch = recurrence === undefined
             ? true
             : isDeepStrictEqual(Array.isArray(event.recurrence) ? event.recurrence : [], recurrence);
-          if (wake && !addedMirror && requestedTimesMatch && requestedRecurrenceMatch &&
-              (title === undefined || event.summary === title) &&
-              (location === undefined || event.location === location) &&
-              (description === undefined || (typeof event.description === 'string' ? event.description : '') === description)) {
+          const wakeUnchanged = wake && !addedMirror && !removedMirror &&
+            (workMirror === undefined || optedOut === wasOptedOut) &&
+            !rebaseLegacyTimeZone &&
+            requestedTimesMatch && requestedRecurrenceMatch &&
+            (title === undefined || event.summary === title) &&
+            (location === undefined || event.location === location) &&
+            (description === undefined || (typeof event.description === 'string' ? event.description : '') === description);
+          if (Object.keys(patch).length === 0 || wakeUnchanged) {
             return { status: 'completed', changed: false, detail: 'The current calendar event already has the verified details.', eventId: target.id };
           }
           const changes = [
@@ -1609,9 +1720,14 @@ export function createGoogleModule(
             attendees === undefined ? undefined : `attendees to ${attendees.length ? attendees.join(', ') : 'none'}`,
             description === undefined ? undefined : `description to ${JSON.stringify(description)}`,
             recurrence === undefined ? undefined : `repeat schedule to ${recurrence.length ? recurrence.join(', ') : 'none'}`,
+            workMirror === false ? 'keep out of work calendar' : workMirror === true ? 'include in work calendar' : undefined,
           ].filter((change): change is string => change !== undefined);
           const changedFields = calendarChanges(event, patch, timeZone, mirror.guardEmails);
-          const workCalendarMirrored = sendUpdates === 'all' && Boolean(mirrorEmail && (alreadyMirrored || willHaveMirror));
+          const workCalendarChange: 'added' | 'removed' | 'excluded' | undefined =
+            workMirror === false ? (removedMirror ? 'removed' : !wasOptedOut && !alreadyMirrored ? 'excluded' : undefined)
+              : workMirror === true && addedMirror ? 'added'
+                : undefined;
+          const workCalendarMirrored = sendUpdates === 'all' && willHaveMirror;
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
             scope: 'calendar',
@@ -1651,8 +1767,10 @@ export function createGoogleModule(
                     (patch.description === undefined || readback.description === patch.description) &&
                     (patch.recurrence === undefined || isDeepStrictEqual(readback.recurrence, patch.recurrence)) &&
                     sameTimes(readback, patch.start ? patch : undefined) &&
+                    (workMirror !== false || isWorkMirrorOptedOut(readback)) &&
+                    (workMirror !== true || !wasOptedOut || !isWorkMirrorOptedOut(readback)) &&
                     (patch.attendees !== undefined
-                      ? (!addedMirror || hasMirrorAttendee(readback, mirrorEmail))
+                      ? ((!addedMirror || hasMirrorAttendee(readback, mirrorEmail)) && (!removedMirror || !hasMirrorAttendee(readback, mirrorEmail)))
                       : isDeepStrictEqual(readback.attendees, event.attendees));
                   if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
                 }
@@ -1661,6 +1779,7 @@ export function createGoogleModule(
                   detail: 'The event was updated in Google Calendar.',
                   event: event.summary ?? title,
                   ...(changedFields.length ? { changes: changedFields } : {}),
+                  ...(workCalendarChange ? { workCalendarChange } : {}),
                   ...(workCalendarMirrored ? { workCalendarMirrored: true } : {}),
                 };
               } catch (error) { googleFailure(error, 'calendar event'); }
@@ -2348,7 +2467,8 @@ export function createGoogleModule(
       pendingActions.onConfirmationPending = app.notifyApproval;
     },
     registerRoutes: async (app) => {
-      registerCalendarEdits(app, google, timeZone, now);
+      const primaryCalendar = createPrimaryCalendarResolver(google, now);
+      registerCalendarEdits(app, google, timeZone, now, primaryCalendar);
       // The calendars the owner's Google account lists. A token granted before the calendar-list scope was added gets a 403 here.
       app.get('/calendar/calendars', async (request, reply) => {
         try {
@@ -2361,6 +2481,7 @@ export function createGoogleModule(
           const calendars = payload.items.flatMap((raw) => {
             const item = object(raw);
             if (typeof item?.id !== 'string' || !item.id) return [];
+            if (item.primary === true) primaryCalendar.remember(item.id);
             const name = [item.summaryOverride, item.summary].find((value): value is string => typeof value === 'string' && value !== '');
             return [{
               id: item.id,
@@ -2414,7 +2535,12 @@ export function createGoogleModule(
           const to = request.query.to ? dateTime(request.query.to, 'to') : new Date(from.getTime() + 24 * 60 * 60_000);
           validateWindow(from, to, request.query.q ? 366 : 42 + 1);
           const ids: (string | undefined)[] = requested ?? [undefined];
-          const results = await Promise.allSettled(ids.map((id) => pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id)));
+          const mirror = await mirrorSettingsFor(request);
+          const needsPrimaryCheck = Boolean(mirror.email && ids.some((id) => id !== undefined && id !== 'primary'));
+          const [primaryCalendarId, results] = await Promise.all([
+            needsPrimaryCheck ? primaryCalendar.resolve() : Promise.resolve(undefined),
+            Promise.allSettled(ids.map((id) => pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id))),
+          ]);
           if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
           const events: Record<string, unknown>[] = [];
           const failedCalendarIds: string[] = [];
@@ -2429,9 +2555,11 @@ export function createGoogleModule(
             truncated ||= result.value.truncated;
             const readOnly = result.value.accessRole === 'reader' || result.value.accessRole === 'freeBusyReader';
             for (const event of result.value.events) {
+              const workMirror = workMirrorReadValue(event, mirror.email, now(), timeZone, { calendarId, primaryCalendarId, readOnly });
               events.push({
                 ...eventSummary(event, timeZone), etag: event.etag, calendarId, readOnly,
                 transparency: event.transparency === 'transparent' ? 'free' : 'busy',
+                ...(workMirror !== undefined ? { workMirror } : {}),
               });
             }
           });
@@ -2464,17 +2592,26 @@ export function createGoogleModule(
         },
       }, async (request, reply) => {
         try {
-          const event = requiredEvent(await google.request(
-            'calendar', `${eventsPath(request.query.calendarId)}/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
-          ));
+          const mirror = await mirrorSettingsFor(request);
+          const needsPrimaryCheck = Boolean(mirror.email && request.query.calendarId !== undefined && request.query.calendarId !== 'primary');
+          const [primaryCalendarId, rawEvent] = await Promise.all([
+            needsPrimaryCheck ? primaryCalendar.resolve() : Promise.resolve(undefined),
+            google.request(
+              'calendar', `${eventsPath(request.query.calendarId)}/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
+            ),
+          ]);
+          const event = requiredEvent(rawEvent);
           reply.header('Cache-Control', 'private, no-store');
           const eventTimeZone = object(event.start)?.timeZone;
           const summary = eventSummary(event, timeZone);
+          const calendarId = request.query.calendarId ?? 'primary';
+          const workMirror = workMirrorReadValue(event, mirror.email, now(), timeZone, { calendarId, primaryCalendarId });
           return {
             event: {
               ...summary,
-              calendarId: request.query.calendarId ?? 'primary',
+              calendarId,
               ...eventExtras(event),
+              ...(workMirror !== undefined ? { workMirror } : {}),
               ...(typeof event.etag === 'string' ? { etag: event.etag } : {}),
               ...(typeof event.description === 'string' ? { description: event.description } : {}),
               ...(Array.isArray(event.recurrence) ? { recurrence: event.recurrence } : {}),

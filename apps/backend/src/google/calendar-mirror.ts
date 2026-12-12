@@ -8,6 +8,11 @@ export const WORK_MIRROR_EMAIL_KEY = 'calendar.work_mirror_email';
 export const WORK_MIRROR_PRIVATE_KEY = 'calendar.work_mirror_private';
 export const WORK_MIRROR_BACKFILL_KEY = 'calendar.work_mirror_backfill';
 export const WORK_MIRROR_CLEANUP_KEY = 'calendar.work_mirror_cleanup';
+export const WORK_MIRROR_PROPERTY = 'jarvisWorkMirror';
+export const WORK_MIRROR_OPT_OUT_VALUE = 'off';
+export const WORK_MIRROR_FREE_REFUSAL = 'Free events cannot be added to the work calendar. Mark the event as busy first.';
+export const WORK_MIRROR_INELIGIBLE_REFUSAL = 'This event cannot be mirrored to the work calendar.';
+const PRIMARY_CALENDAR_CACHE_TTL_MS = 60 * 60_000;
 export const WORK_MIRROR_BACKFILL_DAYS = 180;
 export const WORK_MIRROR_BACKFILL_MAX_PAGES = 10;
 export const WORK_MIRROR_BACKFILL_MAX_PATCHES = 100;
@@ -212,12 +217,77 @@ export function mirrorVisibilityField(
   return { visibility: 'private' };
 }
 
-export function isPrimaryCalendar(calendarId?: string): boolean {
-  return calendarId === undefined || calendarId === 'primary';
+export interface PrimaryCalendarResolver {
+  /** Seeds or refreshes the cached primary calendar id from an already-fetched calendar list entry. */
+  remember(id: string): void;
+  /** Resolves the owner's primary calendar id from cache or Google Calendar (`calendarList/primary`). */
+  resolve(): Promise<string | undefined>;
+}
+
+/**
+ * In-memory cache for the owner's real primary calendar id so clients passing it instead of `'primary'`
+ * get the same mirror eligibility. Never logs or persists the address.
+ */
+export function createPrimaryCalendarResolver(
+  google: GoogleApiClient,
+  now: () => Date = () => new Date(),
+): PrimaryCalendarResolver {
+  let cachedId: string | undefined;
+  let cachedAt = 0;
+  let inFlight: Promise<string | undefined> | undefined;
+
+  return {
+    remember(id: string) {
+      const trimmed = id.trim();
+      if (!trimmed || trimmed === 'primary') return;
+      cachedId = trimmed;
+      cachedAt = now().getTime();
+    },
+    async resolve() {
+      const nowMs = now().getTime();
+      if (cachedId && nowMs - cachedAt < PRIMARY_CALENDAR_CACHE_TTL_MS) return cachedId;
+      cachedId = undefined;
+      cachedAt = 0;
+      if (!inFlight) {
+        inFlight = (async () => {
+          try {
+            const payload = await google.request('calendar', '/users/me/calendarList/primary?fields=id', {
+              signal: AbortSignal.timeout(10_000),
+            });
+            const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+            if (id && id !== 'primary') {
+              cachedId = id;
+              cachedAt = now().getTime();
+              return id;
+            }
+          } catch {
+            // Token may lack calendarList scope or Google may be transiently unavailable; fail closed.
+          }
+          return undefined;
+        })().finally(() => { inFlight = undefined; });
+      }
+      return inFlight;
+    },
+  };
+}
+
+export function isPrimaryCalendar(calendarId?: string, primaryCalendarId?: string): boolean {
+  if (calendarId === undefined || calendarId === 'primary') return true;
+  return typeof primaryCalendarId === 'string' && primaryCalendarId.trim().length > 0 &&
+    calendarId.trim().toLowerCase() === primaryCalendarId.trim().toLowerCase();
 }
 
 export function isOwnerOrganised(event: Json): boolean {
   return isRecord(event.organizer) && event.organizer.self === true;
+}
+
+/** True when an existing event can participate in work-calendar mirroring (primary calendar, active, default eventType, owner-organised). */
+export function isWorkMirrorEligibleEvent(
+  event: Json,
+  options?: { calendarId?: string | undefined; primaryCalendarId?: string | undefined },
+): boolean {
+  return isPrimaryCalendar(options?.calendarId, options?.primaryCalendarId) &&
+    isActiveEvent(event) && isDefaultEventType(event) && isOwnerOrganised(event);
 }
 
 export function isBusyEvent(event: Json): boolean {
@@ -226,6 +296,23 @@ export function isBusyEvent(event: Json): boolean {
 
 export function isActiveEvent(event: Json): boolean {
   return event.status !== 'cancelled';
+}
+
+/** True when the event carries the private opt-out property keeping it out of the work calendar. */
+export function isWorkMirrorOptedOut(event: Json | undefined): boolean {
+  const ext = isRecord(event?.extendedProperties) ? event.extendedProperties : undefined;
+  const priv = isRecord(ext?.private) ? ext.private : undefined;
+  return priv?.[WORK_MIRROR_PROPERTY] === WORK_MIRROR_OPT_OUT_VALUE;
+}
+
+/** Merges `jarvisWorkMirror` (`'off'` to opt out, `null` to clear on PATCH) into `extendedProperties.private` without dropping other keys. */
+export function withWorkMirrorExtendedProperty(
+  existingExtendedProperties: unknown,
+  value: typeof WORK_MIRROR_OPT_OUT_VALUE | null,
+): { private: Record<string, unknown> } {
+  const ext = isRecord(existingExtendedProperties) ? existingExtendedProperties : undefined;
+  const priv = isRecord(ext?.private) ? ext.private : undefined;
+  return { private: { ...(priv ?? {}), [WORK_MIRROR_PROPERTY]: value } };
 }
 
 /** Only default calendar events (absent counts as default) are mirrored; special types such as out-of-office, focus-time, working-location and birthday are skipped. */
@@ -400,9 +487,15 @@ export function isUpcomingEvent(
 }
 
 /** Eligibility for a newly created event body on the owner's calendar. */
-export function canMirrorNewEvent(body: Json, now: Date, timeZone: string, calendarId?: string): boolean {
-  return isPrimaryCalendar(calendarId) && isBusyEvent(body) && isActiveEvent(body) && isDefaultEventType(body) &&
-    !isRecurringOccurrence(body) && isUpcomingEvent(body, now, timeZone);
+export function canMirrorNewEvent(
+  body: Json,
+  now: Date,
+  timeZone: string,
+  calendarId?: string,
+  primaryCalendarId?: string,
+): boolean {
+  return isPrimaryCalendar(calendarId, primaryCalendarId) && isBusyEvent(body) && isActiveEvent(body) && isDefaultEventType(body) &&
+    !isWorkMirrorOptedOut(body) && !isRecurringOccurrence(body) && isUpcomingEvent(body, now, timeZone);
 }
 
 /** Eligibility for an existing event returned by Google Calendar. */
@@ -410,11 +503,30 @@ export function canMirrorExistingEvent(
   event: Json,
   now: Date,
   timeZone: string,
-  options?: { calendarId?: string; trustedFutureSeries?: boolean },
+  options?: { calendarId?: string | undefined; primaryCalendarId?: string | undefined; trustedFutureSeries?: boolean; allowOccurrence?: boolean },
 ): boolean {
-  return isPrimaryCalendar(options?.calendarId) && isOwnerOrganised(event) && isBusyEvent(event) &&
-    isActiveEvent(event) && isDefaultEventType(event) && !isRecurringOccurrence(event) &&
+  return isWorkMirrorEligibleEvent(event, options) && isBusyEvent(event) && !isWorkMirrorOptedOut(event) &&
+    (options?.allowOccurrence === true || !isRecurringOccurrence(event)) &&
     isUpcomingEvent(event, now, timeZone, options);
+}
+
+/**
+ * Owner Calendar read value for `workMirror`:
+ * - `true`: event is or will be mirrored to the work calendar
+ * - `false`: event is opted out or excluded because it is "Show as Free" (transparent)
+ * - `undefined`: mirror is not configured or the event can never be mirrored
+ */
+export function workMirrorReadValue(
+  event: Json,
+  mirrorEmail: string | undefined,
+  now: Date,
+  timeZone: string,
+  options?: { calendarId?: string | undefined; primaryCalendarId?: string | undefined; readOnly?: boolean },
+): boolean | undefined {
+  if (!mirrorEmail || options?.readOnly === true || !isWorkMirrorEligibleEvent(event, options)) return undefined;
+  if (!isBusyEvent(event) || isWorkMirrorOptedOut(event)) return false;
+  if (hasMirrorAttendee(event, mirrorEmail) || isUpcomingEvent(event, now, timeZone)) return true;
+  return undefined;
 }
 
 interface WorkMirrorBackfillState {
@@ -475,7 +587,7 @@ export interface WorkMirrorBackfillResult {
 }
 
 const BACKFILL_LIST_FIELDS =
-  'nextPageToken,items(id,etag,start,end,status,eventType,organizer(self),transparency,visibility,recurringEventId,recurrence,attendees)';
+  'nextPageToken,items(id,etag,start,end,status,eventType,organizer(self),transparency,visibility,recurringEventId,recurrence,extendedProperties(private),attendees)';
 
 function isIgnorableRaceError(error: unknown): boolean {
   return error instanceof GoogleApiError &&

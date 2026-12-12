@@ -296,13 +296,18 @@ describe('Google proactive synchronization', () => {
       id: 'ooo', summary: 'Out of office', organizer: { self: true }, eventType: 'outOfOffice',
       start: { dateTime: '2026-12-08T13:00:00Z' }, end: { dateTime: '2026-12-08T14:00:00Z' },
     };
+    const optedOutEvent = {
+      id: 'opted-out', summary: 'Private', organizer: { self: true },
+      extendedProperties: { private: { jarvisWorkMirror: 'off' } },
+      start: { dateTime: '2026-12-08T14:00:00Z' }, end: { dateTime: '2026-12-08T14:30:00Z' },
+    };
     const racedEvent = {
       id: 'raced', summary: 'Raced', organizer: { self: true }, etag: 'r1',
       start: { dateTime: '2026-12-08T15:00:00Z' }, end: { dateTime: '2026-12-08T16:00:00Z' },
     };
     const syncResponses: Record<string, unknown>[] = [
       { nextSyncToken: 't0', items: [] },
-      { nextSyncToken: 't1', items: [{ ...baseEvent, etag: 'v1' }, { ...freeEvent, etag: 'f1' }, { ...oooEvent, etag: 'o1' }, racedEvent] },
+      { nextSyncToken: 't1', items: [{ ...baseEvent, etag: 'v1' }, { ...freeEvent, etag: 'f1' }, { ...oooEvent, etag: 'o1' }, { ...optedOutEvent, etag: 'oo1' }, racedEvent] },
       // Echo after sync added mirror (needsAction): silent, no second PATCH.
       { nextSyncToken: 't2', items: [{ ...baseEvent, etag: 'v2', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'needsAction' }] }] },
       // Work calendar accepts, then tentative: both completely silent (zero events enqueued).
@@ -312,6 +317,8 @@ describe('Google proactive synchronization', () => {
       { nextSyncToken: 't5', items: [{ ...baseEvent, etag: 'v5', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
       // Repeated sync while still declined: does not re-emit event.work_declined.
       { nextSyncToken: 't6', items: [{ ...baseEvent, etag: 'v6', visibility: 'private', attendees: [guestWithDetails, { email: mirrorEmail, responseStatus: 'declined' }] }] },
+      // Opt-out of previously mirrored event (mirror attendee removed + jarvisWorkMirror=off): sync must not re-mirror it.
+      { nextSyncToken: 't7', items: [{ ...baseEvent, etag: 'v7', visibility: 'private', attendees: [guestWithDetails], extendedProperties: { private: { jarvisWorkMirror: 'off' } } }] },
     ];
     let step = 0;
     let syncFields = '';
@@ -357,6 +364,7 @@ describe('Google proactive synchronization', () => {
     await poll('calendar', 'initial', new AbortController().signal); // new events -> mirrors dentist (preserving guest details), skips free/OOO, ignores 412 race
     expect(syncFields).toContain(',attendees,');
     expect(syncFields).toContain(',eventType,');
+    expect(syncFields).toContain('extendedProperties(private)');
     expect(patches).toEqual([{
       path: '/calendars/primary/events/dentist?sendUpdates=all',
       body: { attendees: [guestWithDetails, { email: mirrorEmail }], visibility: 'private' },
@@ -384,5 +392,9 @@ describe('Google proactive synchronization', () => {
     events.length = 0;
     await poll('calendar', 'initial', new AbortController().signal);
     expect(events.filter((e) => e.kind === 'event.work_declined')).toHaveLength(0);
+
+    // Sync after opting out the previously mirrored event does not re-mirror it.
+    await poll('calendar', 'initial', new AbortController().signal);
+    expect(patches).toHaveLength(1);
   });
 });
