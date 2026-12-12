@@ -7,6 +7,7 @@ export interface TaskRecord {
   id: string;
   projectId: string;
   issueNumber?: number | null;
+  issueLabels?: string[];
   originMessageId: string | null;
   title: string;
   request: string;

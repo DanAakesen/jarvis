@@ -2,13 +2,14 @@ import JarvisCore
 import SwiftUI
 
 enum JarvisCalendarMode: String, CaseIterable, Identifiable {
-    case agenda, week, month
+    /// `days` shows `JarvisCalendarMetrics.spanDays` days side by side (#2455: it was a seven-day week).
+    case agenda, days, month
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .agenda: "Agenda"
-        case .week: "Week"
+        case .days: "\(JarvisCalendarMetrics.spanDays) days"
         case .month: "Month"
         }
     }
@@ -59,8 +60,17 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     let format: JarvisCalendarFormat
     private let onChanged: () async -> Void
 
-    var mode: JarvisCalendarMode = .agenda
-    var selectedDay: Date
+    var mode: JarvisCalendarMode = .agenda {
+        // The day view opens on the selected day as its first column.
+        didSet { if mode == .days, oldValue != .days { firstDay = calendar.startOfDay(for: selectedDay) } }
+    }
+    var selectedDay: Date {
+        // Choosing a day the day view does not show starts its days there; a day it shows leaves them in place, so a
+        // tap on a column's head or an event never moves the columns.
+        didSet { if !isInSpan(selectedDay) { firstDay = calendar.startOfDay(for: selectedDay) } }
+    }
+    /// The first of the days the day view shows (`spanDays` from here).
+    private(set) var firstDay: Date
     var now = Date()
 
     var calendars: [JarvisCalendarInfo] = []
@@ -85,7 +95,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     @ObservationIgnored private var searchToken = 0
 
     var editor: JarvisCalendarEditSession?
-    /// True while Week moves an event or holds an empty slot, so the sideways paging stands aside.
+    /// True while the day view moves an event or holds an empty slot, so the sideways paging stands aside.
     var isHandlingEvent = false
     var toast: JarvisCalendarToast?
     var pendingMove: JarvisCalendarPendingMove?
@@ -106,6 +116,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         self.format = JarvisCalendarFormat(calendar: calendar, language: language)
         self.onChanged = onChanged
         selectedDay = calendar.startOfDay(for: Date())
+        firstDay = calendar.startOfDay(for: Date())
         visibility = UserDefaults.standard.dictionary(forKey: Self.visibilityKey) as? [String: Bool] ?? [:]
         preferredNewCalendar = UserDefaults.standard.string(forKey: Self.newEventKey)
     }
@@ -118,9 +129,8 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         case .agenda:
             let first = format.weekStart(selectedDay)
             return DateInterval(start: first, end: format.addDays(JarvisCalendarMetrics.agendaDays, to: first))
-        case .week:
-            let first = format.weekStart(selectedDay)
-            return DateInterval(start: first, end: format.addDays(7, to: first))
+        case .days:
+            return DateInterval(start: firstDay, end: format.addDays(JarvisCalendarMetrics.spanDays, to: firstDay))
         case .month:
             let grid = format.monthGrid(of: selectedDay)
             let first = grid.first ?? selectedDay
@@ -133,14 +143,30 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         "\(window.start.timeIntervalSince1970)-\(window.end.timeIntervalSince1970)-\(visibleIdsKey)-\(refreshStamp)"
     }
 
+    /// The days the day view shows, in order.
+    var spanDays: [Date] { format.days(JarvisCalendarMetrics.spanDays, from: firstDay) }
+
+    private func isInSpan(_ day: Date) -> Bool {
+        let start = calendar.startOfDay(for: day)
+        return start >= firstDay && start < format.addDays(JarvisCalendarMetrics.spanDays, to: firstDay)
+    }
+
+    /// Today, and in the day view today as the first column.
     func goToToday() {
-        selectedDay = calendar.startOfDay(for: Date())
+        let today = calendar.startOfDay(for: Date())
+        firstDay = today
+        selectedDay = today
         now = Date()
     }
 
     func shift(by steps: Int) {
         switch mode {
-        case .agenda, .week:
+        case .days:
+            // The columns move by their own number of days and the selection moves with them.
+            let days = steps * JarvisCalendarMetrics.spanDays
+            firstDay = format.addDays(days, to: firstDay)
+            selectedDay = format.addDays(days, to: selectedDay)
+        case .agenda:
             selectedDay = format.addDays(steps * 7, to: selectedDay)
         case .month:
             selectedDay = calendar.date(byAdding: .month, value: steps, to: selectedDay) ?? selectedDay
@@ -406,7 +432,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         let day = calendar.startOfDay(for: entry.start)
         let shown: Bool = switch mode {
         case .agenda: true
-        case .week: format.weekDays(of: selectedDay).contains(day)
+        case .days: spanDays.contains(day)
         case .month: format.monthGrid(of: selectedDay).contains(day)
         }
         if shown { selectedDay = day }

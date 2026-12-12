@@ -1,8 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in Week
-/// and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
+/// The inline editor from ScreenPhoneCalendarEdit. In the Agenda it grows inside the list with every field; in the
+/// day view and Month it is the short box at the event, with place, busy, notes and the note link behind one disclosure.
 struct JarvisCalendarEditorBox: View {
     let session: JarvisCalendarEditSession
     let model: JarvisCalendarModel
@@ -133,7 +133,7 @@ struct JarvisCalendarEditorBox: View {
         }
     }
 
-    /// The fields. With a `maxHeight` (the Week box) they scroll inside the box when they do not fit, and the
+    /// The fields. With a `maxHeight` (the day view's box) they scroll inside the box when they do not fit, and the
     /// footer stays below them.
     @ViewBuilder private var fieldsArea: some View {
         if let limit = fieldsLimit {

@@ -159,8 +159,8 @@ extension JarvisCalendarModel {
     func applyLaunchMode(_ arguments: [String]) {
         if let value = Self.value("--screenshot-calendar-mode=", in: arguments), let mode = JarvisCalendarMode(rawValue: value) {
             self.mode = mode
-        } else if arguments.contains("--screenshot-calendar-week") {
-            mode = .week
+        } else if arguments.contains("--screenshot-calendar-days") {
+            mode = .days
         }
     }
 

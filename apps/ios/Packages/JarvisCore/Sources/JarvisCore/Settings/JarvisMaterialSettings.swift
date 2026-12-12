@@ -53,6 +53,20 @@ public struct JarvisMaterialSettings: Equatable, Sendable {
     public subscript(_ control: JarvisMaterialControl) -> Double {
         Double(percentages[control.rawValue] ?? control.defaultPercent) / 100
     }
+
+    /// The tint of something floating over the page, designed as `opacity` at the default Glass (48 %): more Glass lets
+    /// more of the page through, less makes it solid. Never under `floor` (#2455): the setting tunes the look, but text
+    /// and icons over any content stay readable.
+    public static func floatingOpacity(_ opacity: Double, glass: Double, floor: Double) -> Double {
+        let glass = glass.isFinite ? min(1, max(0, glass)) : JarvisDesignTokens.AppearanceDefault.glass
+        return min(1, max(floor, opacity - (glass - JarvisDesignTokens.AppearanceDefault.glass) * 0.5))
+    }
+
+    /// A light that Appearance > Glow (0–1) tunes between `floor` and full strength, so it never disappears (#2455).
+    public static func glowLevel(_ glow: Double, floor: Double) -> Double {
+        let glow = glow.isFinite ? min(1, max(0, glow)) : 1
+        return floor + (1 - floor) * glow
+    }
 }
 
 @MainActor @Observable public final class JarvisMaterialPreferences {

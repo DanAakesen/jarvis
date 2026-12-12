@@ -8,7 +8,7 @@ struct JarvisCalendarOpenRequest: Equatable {
     let target: JarvisCalendarEventTarget
 }
 
-/// Calendar: Agenda, Week and Month over the owner's Google calendars, with create, edit, move and delete in place.
+/// Calendar: Agenda, five days and Month over the owner's Google calendars, with create, edit, move and delete in place.
 /// The title, view switch, Today, calendars and search sit in the page chrome; the plus floats above the bar.
 struct JarvisCalendarPage: View {
     let language: JarvisAppLanguage
@@ -94,7 +94,6 @@ struct JarvisCalendarPage: View {
         } message: { _ in
             Text("Move only this one, or every event of the series?")
         }
-        .accessibilityIdentifier("calendar.page")
     }
 
     private var pendingMoveBinding: Binding<Bool> {
@@ -142,7 +141,7 @@ struct JarvisCalendarPage: View {
             Group {
                 switch model.mode {
                 case .agenda: JarvisCalendarAgenda(model: model)
-                case .week: JarvisCalendarWeek(model: model)
+                case .days: JarvisCalendarDays(model: model)
                 case .month: JarvisCalendarMonth(model: model)
                 }
             }
@@ -242,7 +241,11 @@ private struct JarvisCalendarHeader: View {
 
     private var top: some View {
         let format = model.format
-        let info = model.mode == .month ? format.year(model.selectedDay) : "Week \(format.weekNumber(model.selectedDay))"
+        let info = switch model.mode {
+        case .month: format.year(model.selectedDay)
+        case .days: format.weekLabel(model.spanDays)
+        case .agenda: "Week \(format.weekNumber(model.selectedDay))"
+        }
         return JarvisPageHeader(title: format.monthName(model.selectedDay), language: language)
             .overlay(alignment: .trailing) {
                 Text(info)
@@ -289,6 +292,9 @@ private struct JarvisCalendarHeader: View {
                         title: "Search", systemImage: "magnifyingglass", identifier: "calendar.search"
                     ) { model.beginSearch() }
                 }
+                // The page's identifier for UI tests sits on its floating bar, a container VoiceOver does not stop
+                // on: on the page itself it would replace every identifier inside it.
+                .accessibilityIdentifier("calendar.page")
             }
         }
         .padding(.bottom, theme.spacing.small)

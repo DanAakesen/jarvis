@@ -16,6 +16,12 @@ enum JarvisControlMetrics {
     static var controlInk: Color { JarvisDesignPalette.current.inkMuted }
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
+    /// The tint of a floating bar's own surface (the floating bar, the search bar) and its floor under the Glass
+    /// setting (#2455).
+    static let barSurface = 0.84
+    static let barSurfaceFloor = 0.8
+    /// The floor of the Home and Chat composer's surface (designed at 0.72).
+    static let composerSurfaceFloor = 0.66
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     static let labelledHorizontalPadding = CGFloat(JarvisDesignTokens.Space.s3)
     static let labelledVerticalPadding: CGFloat = 6
@@ -113,9 +119,9 @@ extension View {
     }
 }
 
-/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass,
-/// line-strong, radius card and the float shadow. Its corners are circular so the composer's lights run exactly on
-/// its edge. The lights show focus; when they cannot move (Reduce Motion) the caller asks for the plain focus border.
+/// The dock surface (`.jv-float.jv-dock`): the frost blur behind, surface-raised mixed with the page by Glass but
+/// never under `composerSurfaceFloor` (#2455), line-strong, radius card and the float shadow. Its corners are
+/// circular so the composer's lights run exactly on its edge. The lights show focus; when they cannot move (Reduce Motion) the caller asks for the plain focus border.
 struct JarvisDockSurface: ViewModifier {
     var isFocused = false
     @Environment(\.jarvisDesign) private var design
@@ -127,7 +133,10 @@ struct JarvisDockSurface: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .circular)
         content.background {
             JarvisFrostFill(shape: shape)
-                .overlay { shape.fill(design.floating(palette.surfaceRaised, opacity: 0.72)) }
+                .overlay {
+                    shape.fill(palette.surfaceRaised.opacity(
+                        design.legibleOpacity(0.72, floor: JarvisControlMetrics.composerSurfaceFloor)))
+                }
                 .overlay {
                     shape.strokeBorder(isFocused ? palette.focus : palette.lineStrong,
                                        lineWidth: JarvisControlMetrics.hairline)
@@ -1556,20 +1565,24 @@ private struct JarvisControlGlyph: View {
 }
 
 /// The surface of a control that floats above the page (the floating bar, a lone floating button, the search bar):
-/// Frost blur, the raised surface at the Glass setting, one strong hairline and the float shadow. One fill and one
-/// border; controls inside it draw no surface of their own (`jarvisInsideFloatingSurface`).
+/// Frost blur, the raised surface at the Glass setting but never under `JarvisControlMetrics.barSurfaceFloor` (#2455),
+/// one strong hairline and the float shadow. Solid with Reduce Transparency. One fill and one border; controls inside
+/// it draw no surface of their own (`jarvisInsideFloatingSurface`).
 struct JarvisFloatingSurface<S: InsettableShape>: View {
     let shape: S
     @Environment(\.jarvisDesign) private var design
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.jarvisFloatingBarOpaque) private var isOpaque
+    @Environment(\.jarvisFloatingBarOpaque) private var isOpaqueBar
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let palette = design.palette
+        let isOpaque = isOpaqueBar || reduceTransparency
+        let tint = design.legibleOpacity(JarvisControlMetrics.barSurface, floor: JarvisControlMetrics.barSurfaceFloor)
         ZStack {
             if isOpaque { shape.fill(palette.surfaceRaised) } else { JarvisFrostFill(shape: shape) }
         }
-        .overlay { shape.fill(isOpaque ? Color.clear : design.floating(palette.surfaceRaised, opacity: 0.84)) }
+        .overlay { shape.fill(isOpaque ? Color.clear : palette.surfaceRaised.opacity(tint)) }
         .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: JarvisControlMetrics.hairline) }
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.75 : 0.18), radius: 14, y: 14)
     }

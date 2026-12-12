@@ -333,9 +333,9 @@ jobs:
           bounded xcrun simctl ui "$SIM_ID" content_size large || true
           audit dark-composer-radius composer-chat --screenshot-chat-fixture --ui-test-chat-bubble
           audit dark-composer-radius composer-home --ui-test-today
-          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week --screenshot-calendar-event-editor)
-          polish calendar-week-event "${CALENDAR_EDITOR[@]}"
-          polish calendar-week-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
+          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-days --screenshot-calendar-event-editor)
+          polish calendar-days-event "${CALENDAR_EDITOR[@]}"
+          polish calendar-days-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
           VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
           # Capture the comparable Appearance matrix before the supplementary screen states.
           for mode in light-compact dark-spacious; do
@@ -356,7 +356,7 @@ jobs:
           polish graph-search "${NOTES[@]}" --screenshot-notes-state=graph-search
           polish notes-pinned "${NOTES[@]}" --screenshot-notes-state=pinned
           polish calendar-day --ui-test-navigation --screenshot-screen=calendar
-          polish calendar-week --ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week
+          polish calendar-days --ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-days
           polish today --ui-test-navigation --ui-test-today
           polish settings --screenshot-settings-fixture
           polish appearance --screenshot-settings-fixture --screenshot-surface-appearance
