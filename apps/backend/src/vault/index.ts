@@ -2033,7 +2033,8 @@ export function createVaultModule(options: {
   // Dictate decides with the same routine model the Watch task parser uses, then applies through the existing writes.
   const dictate = createDictateCapture({
     store: options.dictateCaptures, model: options.watchTaskModel, shouldRedact,
-    captureTask: captureWatchTask,
+    plannedTaskLine: (input, submissionId) => taskWriter.plannedLine(input, undefined, submissionId),
+    createTask: (input, submissionId, expectedLine, signal) => taskWriter.create(input, signal, undefined, submissionId, expectedLine),
     createNote: (path, content, signal) => createNewNote(path, content, 'dictated note', signal),
     isRefusal: (error): error is Error => error instanceof ToolRefusal,
     isConflict: (error) => error instanceof VaultWriteConflictError || error instanceof ToolRefusal,
@@ -3187,6 +3188,21 @@ export function createVaultModule(options: {
         } catch (error) { return watchTaskFailure(error, reply, true); }
       });
 
+      // Dictate keeps owner text in its receipts only while undo is possible: an hourly pass drops it afterwards.
+      if (options.dictateCaptures) {
+        let forgetting: ReturnType<typeof setInterval> | undefined;
+        const forget = () => {
+          void dictate.forgetExpiredDetails(AbortSignal.timeout(30_000))
+            .catch(() => { log('vault.write', { outcome: 'error', folder: 'dictate-retention' }); });
+        };
+        app.addHook('onReady', async () => {
+          forgetting = setInterval(forget, 60 * 60 * 1000);
+          forgetting.unref();
+          forget();
+        });
+        app.addHook('onClose', async () => { if (forgetting) clearInterval(forgetting); });
+      }
+
       // Dictate (#2301). An order is the owner's own chat turn: the same route, checks and history as typing it in Chat.
       const sendDictateOrder = (authorization: string): DictateOrderSender => async (text, signal) => {
         const headers = { authorization, 'content-type': 'application/json' };
@@ -3238,7 +3254,7 @@ export function createVaultModule(options: {
         type: 'object',
         properties: {
           error: { type: 'string' },
-          code: { type: 'string', enum: ['invalid_capture', 'capture_conflict', 'capture_unavailable', 'capture_outcome_unknown', 'not_found', 'undo_expired', 'item_changed', 'order_started'] },
+          code: { type: 'string', enum: ['invalid_capture', 'capture_conflict', 'capture_unavailable', 'capture_outcome_unknown', 'capture_expired', 'not_found', 'undo_expired', 'item_changed', 'order_started'] },
           retryable: { type: 'boolean' },
         },
         required: ['error', 'code', 'retryable'],
