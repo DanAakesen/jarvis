@@ -10,6 +10,7 @@ import { dayKey, localTimeLabel } from '../../../proactive/time.js';
 import { parseTodosWithContext } from '../../../proactive/todo-file.js';
 import { createProactiveToolsModule } from '../../../proactive/tools.js';
 import { createVaultModule } from '../../../vault/index.js';
+import { VAULT_TASK_LIST_PATHS } from '../../../vault/task-paths.js';
 import { ownerMessageSource } from '../shared.testkit.js';
 import type { ConformanceContext } from '../types.testkit.js';
 import { createHashEmbedder, createMemoryStoreFake, type ConformanceMemoryStore, type MemorySeed } from './notes-memory.testkit.js';
@@ -37,8 +38,8 @@ export function nextWeekday(weekday: number): string {
   throw new Error('Every weekday occurs within seven days.');
 }
 
-export const personalTasks = 'Personal/Task inbox.md';
-export const workTasks = 'Work/Task inbox.md';
+export const personalTasks = VAULT_TASK_LIST_PATHS.personal;
+export const workTasks = VAULT_TASK_LIST_PATHS.work;
 
 /** The id of the inbox notes the group seeds, so cases can name them. */
 export const inboxIds = { standingDesk: 'a1b2c3d4', gardenBeds: 'b2c3d4e5', bikeLight: 'c3d4e5f6' } as const;

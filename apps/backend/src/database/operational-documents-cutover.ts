@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { MAX_VAULT_FILE_BYTES, type VaultTreeFile, type VaultTreeSnapshot } from '../vault/github-client.js';
 import { blobSha } from '../inbox/note.js';
+import { isVaultTaskListPath } from '../vault/task-paths.js';
 import { operationalDocumentKind } from './operational-paths.js';
 
 export interface OperationalDocumentSource {
@@ -105,7 +106,7 @@ export function operationalDocumentInventory(treeFiles: readonly VaultTreeFile[]
   const excluded: OperationalDocumentInventoryEntry[] = files.flatMap(({ path, sha }) => {
     const reason = path === 'PI/Notes/Vault map.md'
       ? 'managed_vault_map'
-      : path === 'Work/Task inbox.md' || path === 'Personal/Task inbox.md'
+      : isVaultTaskListPath(path)
         ? 'owner_task_inbox'
         : path.startsWith('Inbox/') || path.startsWith('PI/')
           ? 'outside_operational_path_scope'

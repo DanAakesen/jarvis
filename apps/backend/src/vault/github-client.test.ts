@@ -69,6 +69,38 @@ describe('vault client move', () => {
     }
   });
 
+  it('reuses the source blob byte for byte when reuseSourceBlob is true', async () => {
+    const { client, requests } = fixture();
+    await expect(client.move('Inbox/a.md', 'Inbox/Closed/a.md', 'ignored', sourceSha, 'rename', signal, { reuseSourceBlob: true }))
+      .resolves.toBe(newCommit);
+    expect(requests.find((entry) => entry.url.endsWith('/git/trees'))?.body).toEqual({
+      base_tree: baseTree,
+      tree: [
+        { path: 'Inbox/Closed/a.md', mode: '100644', type: 'blob', sha: sourceSha },
+        { path: 'Inbox/a.md', mode: '100644', type: 'blob', sha: null },
+      ],
+    });
+  });
+
+  it('merges into an existing target in one commit when expectedTargetSha matches, and conflicts otherwise', async () => {
+    const ok = fixture({ target: true });
+    await expect(ok.client.move('Inbox/a.md', 'Inbox/Closed/a.md', 'merged', sourceSha, 'merge', signal, { expectedTargetSha: sourceSha }))
+      .resolves.toBe(newCommit);
+    expect(ok.requests.find((entry) => entry.url.endsWith('/git/trees'))?.body).toEqual({
+      base_tree: baseTree,
+      tree: [
+        { path: 'Inbox/Closed/a.md', mode: '100644', type: 'blob', content: 'merged' },
+        { path: 'Inbox/a.md', mode: '100644', type: 'blob', sha: null },
+      ],
+    });
+    for (const [options, expectedTarget] of [[{ target: true }, '6'.repeat(40)], [{ target: false }, sourceSha]] as const) {
+      const bad = fixture(options);
+      await expect(bad.client.move('Inbox/a.md', 'Inbox/Closed/a.md', 'merged', sourceSha, 'merge', signal, { expectedTargetSha: expectedTarget }))
+        .rejects.toBeInstanceOf(VaultWriteConflictError);
+      expect(bad.requests.some((entry) => entry.method !== 'GET')).toBe(false);
+    }
+  });
+
   it('reports a branch that moved while committing as a conflict', async () => {
     const { client } = fixture({ refStatus: 422 });
     await expect(client.move('Inbox/a.md', 'Inbox/Closed/a.md', 'c', sourceSha, 'close', signal))
