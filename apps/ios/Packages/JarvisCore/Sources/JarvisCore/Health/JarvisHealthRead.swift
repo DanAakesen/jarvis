@@ -160,6 +160,9 @@ public struct JarvisHealthRead: Sendable {
             read.hasMore = older.hasMore
             return read
         }
+        // The recent part has not answered (a cache that holds only the older range): the older rows alone would read
+        // as empty recent weeks, so what is on screen stays, or the read is still loading.
+        if newest.state == .loading, newest.items.isEmpty { return pending(previous: previous) }
         var read = Self(state: .empty)
         read.items = older.items + newest.items
         read.hasMore = newest.hasMore || older.hasMore

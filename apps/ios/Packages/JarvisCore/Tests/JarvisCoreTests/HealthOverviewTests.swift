@@ -138,6 +138,12 @@ final class HealthOverviewTests: XCTestCase {
         let nothingShown = JarvisHealthRead.joined(newest: recentFailed, older: olderArrived)
         XCTAssertTrue(nothingShown.items.isEmpty, "older rows alone would read as a week with zero sessions")
         XCTAssertEqual(nothingShown.state, .offline)
+        // The cache holds only the older range: the recent part is still loading, so the older rows do not stand alone.
+        let recentLoading = JarvisHealthRead.joined(newest: .loading, older: olderArrived)
+        XCTAssertEqual(recentLoading.state, .loading)
+        XCTAssertTrue(recentLoading.items.isEmpty)
+        XCTAssertEqual(JarvisHealthRead.joined(newest: .loading, older: olderArrived, previous: waiting).items,
+                       [olderRow, recentRow], "the rows on screen stay while the recent part loads")
 
         // The recent part arrives and the year fails: the recent rows are current and the read is partial, not stale.
         let partial = JarvisHealthRead.joined(newest: JarvisHealthRead(items: [recentRow]),

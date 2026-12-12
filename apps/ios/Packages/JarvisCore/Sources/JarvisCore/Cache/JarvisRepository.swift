@@ -52,10 +52,14 @@ public enum JarvisRepositoryUpdate<Value: Sendable>: Sendable {
 public struct JarvisResolved<Value: Sendable>: Sendable {
     public let value: Value?
     public let error: (any Error)?
+    /// The entry was invalidated while this refresh ran (a write elsewhere changed the data), so the result was dropped
+    /// and `value` is at most the value cached before. Asking again reads the changed data.
+    public let superseded: Bool
 
-    public init(value: Value?, error: (any Error)?) {
+    public init(value: Value?, error: (any Error)?, superseded: Bool = false) {
         self.value = value
         self.error = error
+        self.superseded = superseded
     }
 }
 
@@ -175,9 +179,13 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     /// Updates for one page open. Fresh cache: one `cached` update and no request. Stale cache: `cached`, then a quiet
     /// refresh. No cache: `refreshing`, then `fresh` or `failed`. `force` (pull to refresh) always refreshes.
     public func updates(force: Bool = false) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
+        updates(force: force, superseded: nil)
+    }
+
+    private func updates(force: Bool, superseded: SupersededFlag?) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
         AsyncStream { continuation in
             let task = Task {
-                await run(force: force, continuation: continuation)
+                await run(force: force, superseded: superseded, continuation: continuation)
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -200,7 +208,8 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         if cacheOnly { return JarvisResolved(value: await cachedValue(), error: nil) }
         var value: Value?
         var error: (any Error)?
-        for await update in updates(force: force) {
+        let superseded = SupersededFlag()
+        for await update in updates(force: force, superseded: superseded) {
             switch update {
             case .cached(let cached, _):
                 value = cached
@@ -214,7 +223,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
                 error = failure
             }
         }
-        return JarvisResolved(value: value, error: error)
+        return JarvisResolved(value: value, error: error, superseded: superseded.isSet)
     }
 
     /// Marks the entry out of date (foreground, push notification) while keeping it for display.
@@ -222,16 +231,27 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         await cache.invalidate(key)
     }
 
-    private func run(force: Bool, continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation) async {
+    private func run(
+        force: Bool, superseded: SupersededFlag?, continuation: AsyncStream<JarvisRepositoryUpdate<Value>>.Continuation
+    ) async {
         let signpost = JarvisSignpost.begin("open", key)
         defer { JarvisSignpost.end("open", signpost) }
         guard let session = await cache.session(), !Task.isCancelled else { return }
         let revision = await cache.revision(for: key)
+        let cache = self.cache
+        let key = self.key
+        /// Whether this run still owns the entry. An entry invalidated under the same account marks the run superseded.
+        func stillCurrent() async -> Bool {
+            if Task.isCancelled { return false }
+            if await cache.isCurrent(session, key: key, revision: revision) { return true }
+            if await cache.isCurrent(session) { superseded?.set() }
+            return false
+        }
         let entry = await cache.read(key)
         let value = entry.flatMap { try? JSONDecoder().decode(Value.self, from: $0.data) }
         var isFresh = false
         if freshness > 0, let entry, value != nil { isFresh = await cache.age(of: entry) < freshness }
-        guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return }
+        guard await stillCurrent() else { return }
         if let value {
             continuation.yield(.cached(value, isStale: !isFresh || force))
             if isFresh && !force { return }
@@ -244,28 +264,38 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
             let validator = value == nil ? nil : entry?.validator
             let fetch = self.fetch
             let result = try await withDeadline(refreshTimeout) { try await fetch(validator) }
-            guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return }
+            guard await stillCurrent() else { return }
             switch result {
             case .modified(let fresh, let validator):
                 if let data = try? JSONEncoder().encode(fresh) {
                     await cache.write(data: data, validator: validator, key: key, session: session, revision: revision)
                 }
-                guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return }
+                guard await stillCurrent() else { return }
                 continuation.yield(.fresh(fresh))
             case .notModified:
                 if let entry, let value {
                     await cache.touch(entry, key: key, session: session, revision: revision)
-                    guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return }
+                    guard await stillCurrent() else { return }
                     continuation.yield(.fresh(value))
                 } else {
                     continuation.yield(.failed(JarvisClientError.networkFailure, cached: nil))
                 }
             }
         } catch {
-            guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return }
+            guard await stillCurrent() else { return }
             continuation.yield(.failed(error, cached: value))
         }
     }
+}
+
+/// Set once when a refresh finds its entry invalidated under it. Written by the refresh task, read by `resolve`
+/// after the stream has ended.
+private final class SupersededFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
 }
 
 /// Runs `operation` and gives up with `JarvisClientError.timedOut` once `timeout` has passed, even when the operation

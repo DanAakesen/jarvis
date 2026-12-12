@@ -1015,25 +1015,28 @@ struct JarvisHealthArea: View {
         }
     }
 
-    /// How often a read whose result the repository dropped is asked again before it counts as failed.
+    /// How often a read whose result the repository dropped is asked again.
     private static let answerAttempts = 3
 
     /// One repository read that tells a dropped result from a failure. A refresh whose cache entry was invalidated
-    /// while it ran (an Apple Health or scale upload, a saved workout) ends with neither a value nor an error; the
-    /// data has just changed, so it is asked again. A cancelled read is never a failure. A cache-only pass never
-    /// makes a request.
+    /// while it ran (an Apple Health or scale upload, a saved workout) is superseded: its result was dropped and any
+    /// value is the one cached before the change, so it is asked again to read the changed data. A read that still
+    /// has no answer after that keeps what is on screen (or stays loading): nothing failed. A cancelled read is never
+    /// a failure. A cache-only pass never makes a request.
     private func answer<Value: Codable & Sendable & Equatable>(
         from repository: JarvisRepository<Value>, mode: JarvisHealthLoadMode
     ) async -> JarvisHealthAnswer<Value> {
         if mode.cacheOnly { return JarvisHealthAnswer(value: await repository.cachedValue(), error: nil) }
+        var outcome = JarvisHealthAnswer<Value>.pending
         for _ in 0..<Self.answerAttempts {
             let result = await repository.resolve(force: mode.force)
             if Task.isCancelled { return .pending }
-            let outcome = JarvisHealthAnswer(value: result.value, error: result.error)
+            outcome = JarvisHealthAnswer(value: result.value, error: result.error)
+            if result.superseded { continue }
             if case .pending = outcome { continue }
             return outcome
         }
-        return .failed(.failed)
+        return outcome
     }
 
     /// One cached read: the value (cached or fresh) and, when the refresh failed, the failure beside it. A
