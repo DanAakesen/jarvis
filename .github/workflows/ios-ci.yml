@@ -16,9 +16,9 @@ jobs:
     # app's Swift sources also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
-    # A slow macOS runner builds in about 14 minutes; the tap test, which opens every page (#2435), and the design
-    # pictures take up to 40 more.
-    timeout-minutes: 60
+    # A slow macOS runner builds in about 14 minutes; the tap test, which opens every page (#2435), the design
+    # pictures and the legibility pictures again on a Pro Max (#2455) take up to 65 more.
+    timeout-minutes: 85
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -58,8 +58,9 @@ jobs:
       - name: Tap the bottom navigation in the Simulator
         if: steps.navigation.outputs.run == 'true'
         # Booting the Simulator and preparing the UI test alone took 11 minutes on a slow runner, and the test opens
-        # every page as well (#2435).
-        timeout-minutes: 40
+        # every page as well (#2435), then takes the primary legibility pictures again on a Pro Max (#2455); a slow
+        # runner took 32 minutes for the tests alone.
+        timeout-minutes: 65
         run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/PhoneBuild" "$RUNNER_TEMP/navigation" --built
       - name: Upload build log
         if: failure()
@@ -69,12 +70,14 @@ jobs:
           path: ${{ runner.temp }}/phone-build.log
           retention-days: 7
       - name: Upload navigation tap test results
-        if: ${{ !cancelled() && steps.navigation.outputs.run == 'true' }}
+        # Also after a timeout, so the pictures taken so far are kept.
+        if: ${{ always() && steps.navigation.outputs.run == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: iphone-navigation-tap-test
           path: |
             ${{ runner.temp }}/navigation/navigation-test.log
+            ${{ runner.temp }}/navigation/legibility-pro-max-test.log
             ${{ runner.temp }}/navigation/navigation-pictures
             ${{ runner.temp }}/navigation/crash-reports
           retention-days: 7

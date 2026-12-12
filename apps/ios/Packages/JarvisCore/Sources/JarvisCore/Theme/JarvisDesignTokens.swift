@@ -249,7 +249,8 @@ public enum JarvisDesignTokens {
     public static let monoFontFamily = "Geist Mono"
 
     public enum TypeRole: String, CaseIterable, Sendable {
-        case numXL, numLG, numMD, numSM, title, heading, section, subheading, body, bodySmall, caption, tag, micro, code
+        case numXL, numLG, numMD, numSM, title, heading, section, subheading, body, bodySmall, caption, tag, micro, event
+        case gridLabel, code
         case watchNum, watchTitle, watchBody, watchCaption, watchSmall
     }
 
@@ -275,6 +276,12 @@ public enum JarvisDesignTokens {
         // Text in a pill, tag, chip or count.
         case .tag: .init(size: 13, lineHeight: 17, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
         case .micro: .init(size: 12, lineHeight: 15, weight: .medium, tracking: 0.01, isMono: false, isNumeral: false)
+        // The Calendar grid is a dense data surface and the one exception below `minimumReadableSize` (#2455): an
+        // event block's title and time at 11 pt, and the grid's own labels (hour labels, the all-day label, the time
+        // shown while dragging) one step smaller. Both scale with Dynamic Type on one curve, so they keep their
+        // proportion at every text size. Regular weight, no added tracking, so more of a title fits a narrow block.
+        case .event: .init(size: 11, lineHeight: 13, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
+        case .gridLabel: .init(size: 10, lineHeight: 12, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
         case .code: .init(size: 13, lineHeight: 18, weight: .regular, tracking: 0, isMono: true, isNumeral: true)
         case .watchNum: .init(size: 34, lineHeight: 36, weight: .semibold, tracking: -0.02, isMono: false, isNumeral: true)
         case .watchTitle: .init(size: 16, lineHeight: 20, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
@@ -286,6 +293,9 @@ public enum JarvisDesignTokens {
 
     /// The least size of iPhone text at the default text size (#2436).
     public static let minimumReadableSize: Double = 12
+
+    /// The roles allowed under `minimumReadableSize`: the Calendar grid's event text and labels (#2455).
+    public static let denseGridRoles: Set<TypeRole> = [.event, .gridLabel]
 
     /// A size written as a number instead of a role, moved onto the iPhone scale: one step up for the small sizes
     /// (below 18 pt), never under `minimumReadableSize`. Larger sizes (figures, the More wheel) stay as drawn. Every

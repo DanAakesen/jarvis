@@ -145,4 +145,30 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertFalse(JarvisSettingsClientError.httpStatus(503).isRefusal)
         XCTAssertFalse(JarvisSettingsClientError.offline.isRefusal)
     }
+
+    /// #2455: Glass and Glow tune what floats over the page (the bottom backdrop, the bars, the More wheel and its
+    /// light), but never below a legibility floor, whatever the saved value.
+    func testGlassAndGlowTuneFloatingLayersOnlyAboveTheirFloors() {
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 0.48, floor: 0.8), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 1, floor: 0.8), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 0, floor: 0.8), 1, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: .nan, floor: 0.8), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(0, floor: 0.6), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(-2, floor: 0.6), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(1, floor: 0.6), 1, accuracy: 0.0001)
+    }
+
+    /// Only the Calendar grid's roles go under the 12 pt floor, and they keep their order (#2455).
+    func testOnlyTheCalendarGridIsUnderTheReadableFloor() {
+        let watch: Set<JarvisDesignTokens.TypeRole> = [.watchNum, .watchTitle, .watchBody, .watchCaption, .watchSmall]
+        for role in JarvisDesignTokens.TypeRole.allCases where !watch.contains(role) {
+            let size = JarvisDesignTokens.typeStyle(role).size
+            if JarvisDesignTokens.denseGridRoles.contains(role) {
+                XCTAssertLessThan(size, JarvisDesignTokens.minimumReadableSize, "\(role)")
+            } else {
+                XCTAssertGreaterThanOrEqual(size, JarvisDesignTokens.minimumReadableSize, "\(role)")
+            }
+        }
+        XCTAssertGreaterThan(JarvisDesignTokens.typeStyle(.event).size, JarvisDesignTokens.typeStyle(.gridLabel).size)
+    }
 }

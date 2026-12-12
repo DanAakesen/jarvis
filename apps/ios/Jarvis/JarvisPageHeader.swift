@@ -133,7 +133,7 @@ private struct JarvisPageHeaderModifier: ViewModifier {
         // bar at the bottom. Insets keep the first and last rows reachable while the scroller draws behind both.
         content
             .safeAreaBar(edge: .top, spacing: 0) { header.environment(\.jarvisHeaderSlot, .top) }
-            .safeAreaInset(edge: .bottom, spacing: 0) { header.environment(\.jarvisHeaderSlot, .bottom) }
+            .jarvisFloatingFooter { header.environment(\.jarvisHeaderSlot, .bottom) }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectHidden(false, for: .top)
             .scrollEdgeEffectHidden(true, for: .bottom)
@@ -164,9 +164,10 @@ extension View {
         )
     }
 
-    /// Floating controls inset the scroll content without clipping it at the footer boundary.
+    /// Floating controls inset the scroll content without clipping it at the footer boundary, over the shared bottom
+    /// backdrop (`jarvisFloatingFooter`).
     func jarvisPageFooter<Footer: View>(@ViewBuilder _ footer: () -> Footer) -> some View {
-        self.safeAreaInset(edge: .bottom, spacing: 0, content: footer)
+        self.jarvisFloatingFooter(footer)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
     }

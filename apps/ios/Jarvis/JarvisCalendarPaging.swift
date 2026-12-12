@@ -1,8 +1,8 @@
 import JarvisCore
 import SwiftUI
 
-/// The one sideways swipe of the Calendar (#2436): Agenda, Week and Month page by their period (`model.shift`, a
-/// week in Agenda and Week, a month in Month). The view follows the finger, then settles on the next or previous
+/// The one sideways swipe of the Calendar (#2436): Agenda, the day view and Month page by their period (`model.shift`:
+/// a week in Agenda, the five days shown in the day view (#2455), a month in Month). The view follows the finger, then settles on the next or previous
 /// period or springs back. Reduce Motion: nothing follows the finger and the period changes on release.
 ///
 /// It decides its direction on the first movement and only a mostly sideways drag pages, so vertical scrolling is left
@@ -45,7 +45,6 @@ struct JarvisCalendarPaging: ViewModifier {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { cancel() }
             }
-            .accessibilityIdentifier("calendar.pager")
     }
 
     private var drag: some Gesture {
