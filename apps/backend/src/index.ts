@@ -181,6 +181,7 @@ import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/bud
 import { createGoogleApiClient } from './google/api-client.js';
 import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
+import { vaultCredentials } from './icloud/credentials.js';
 import { createGoogleModule } from './google/tools.js';
 import { createGoogleDriveModule } from './google/drive-tools.js';
 import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
@@ -460,6 +461,7 @@ try {
   const googleModule = googleApiClient
     ? createGoogleModule(googleApiClient, {
       timeZone: config.googleTimeZone!,
+      iCloudCredentials: vaultCredentials(googleSecretClient!),
       ...(settingsStore ? { settingsStore } : {}),
     })
     : undefined;

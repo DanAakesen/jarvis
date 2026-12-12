@@ -1,3 +1,5 @@
+import { calendarFailure, calendarPattern, type ICloudCalendar } from '../icloud/calendar.js';
+import { eventKey, isCloud, isCloudEvent } from '../icloud/caldav.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { safeErrorFields } from '../logging.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
@@ -24,7 +26,7 @@ import { alignRecurrenceKind, calendarIdPattern, endSeries, eventsPath, laterRec
 
 interface Reminders { useDefault?: boolean; minutes?: number[] }
 
-interface Appointment {
+export interface Appointment {
   subject: string;
   start: string;
   end: string;
@@ -44,7 +46,7 @@ const noteProperty = 'jarvisNoteId';
 const date = { type: 'string', format: 'date' };
 const instant = { type: 'string', format: 'date-time' };
 const boundary = { anyOf: [date, instant] };
-const calendarId = { type: 'string', pattern: calendarIdPattern };
+const calendarId = { type: 'string', pattern: calendarPattern(calendarIdPattern) };
 const fields = {
   subject: { type: 'string', minLength: 1, maxLength: 500, pattern: '\\S' },
   start: boundary,
@@ -129,7 +131,8 @@ export function registerCalendarEdits(
   google: GoogleApiClient,
   defaultTimeZone: string,
   now: () => Date = () => new Date(),
-  primaryCalendar?: PrimaryCalendarResolver,
+  primaryCalendar: PrimaryCalendarResolver | undefined,
+  cloud: ICloudCalendar,
 ) {
   const readMirror = (request: { log?: { warn?: (obj: unknown, msg: string) => void } }) =>
     readWorkMirrorSettingsSafe(
@@ -141,7 +144,18 @@ export function registerCalendarEdits(
     return primaryCalendar?.resolve();
   };
 
+  // Fastify strips unknown fields during validation. Never silently drop an unsupported iCloud edit.
+  const validateCloud = async (request: { body: unknown; params: unknown }, reply: FastifyReply) => {
+    const body = request.body as Record<string, unknown> | null;
+    if (typeof body?.calendarId !== 'string' || !isCloud(body.calendarId)) return;
+    const editing = Object.hasOwn(request.params as object, 'id');
+    if (Object.keys(body).some((key) => !Object.hasOwn(fields, key) && key !== 'noteId' && key !== (editing ? 'scope' : 'id'))) {
+      return reply.code(400).send({ error: 'Unsupported iCloud field. Guest and alarm changes are unavailable.' });
+    }
+  };
+
   app.post<{ Body: Appointment & { id: string; calendarId?: string } }>('/calendar/events', {
+    preValidation: validateCloud,
     schema: { body: {
       type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay', 'id'],
       properties: { ...fields, noteId, id: { type: 'string', pattern: '^[a-f0-9]{32}$' } },
@@ -150,6 +164,14 @@ export function registerCalendarEdits(
     const body = eventBody(request.body, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
     try {
+      if (isCloud(request.body.calendarId)) {
+        const id = eventKey(request.body.calendarId!, request.body.id);
+        try {
+          await cloud.write(request.body.calendarId, id, request.body);
+          app.nowEventHub.publish({ type: 'refresh' });
+          return reply.code(201).send({ id });
+        } catch (error) { return calendarFailure(error, reply); }
+      }
       const mirror = await readMirror(request);
       const primaryCalendarId = await resolvePrimary(
         request.body.calendarId,
@@ -188,6 +210,7 @@ export function registerCalendarEdits(
 
   type Change = Appointment & { calendarId?: string; scope?: 'following' };
   app.patch<{ Params: { id: string }; Body: Change }>('/calendar/events/:id', {
+    preValidation: validateCloud,
     schema: { params, headers: conditionalHeaders, body: {
       type: 'object', additionalProperties: false, required: ['subject', 'start', 'end', 'allDay'],
       properties: { ...fields, noteId: { anyOf: [noteId, { type: 'null' }] }, scope: { enum: ['following'] } },
@@ -206,6 +229,13 @@ export function registerCalendarEdits(
       ...(request.body.noteId !== undefined && (request.body.scope !== 'following' || request.body.noteId !== null) ? { noteId: request.body.noteId } : {}),
     }, defaultTimeZone);
     if (!body) return reply.code(400).send({ error: 'Choose a valid event interval.' });
+    if (isCloud(request.body.calendarId) || isCloudEvent(request.params.id)) {
+      try {
+        await cloud.write(request.body.calendarId, request.params.id, request.body, String(request.headers['if-match']));
+        app.nowEventHub.publish({ type: 'refresh' });
+        return reply.code(204).send();
+      } catch (error) { return calendarFailure(error, reply); }
+    }
     const collection = eventsPath(request.body.calendarId);
     const ifMatch = String(request.headers['if-match']);
     try {
@@ -379,6 +409,13 @@ export function registerCalendarEdits(
     },
   }, async (request, reply) => {
     try {
+      if (isCloud(request.query.calendarId) || isCloudEvent(request.params.id)) {
+        try {
+          await cloud.write(request.query.calendarId, request.params.id, undefined, String(request.headers['if-match']), request.query.scope === 'following');
+          app.nowEventHub.publish({ type: 'refresh' });
+          return reply.code(204).send();
+        } catch (error) { return calendarFailure(error, reply); }
+      }
       const signal = AbortSignal.timeout(30_000);
       const mirrorSettings = await readMirror(request);
       const primaryCalendarId = await resolvePrimary(
