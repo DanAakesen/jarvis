@@ -56,7 +56,9 @@ struct JarvisCalendarDays: View {
             GeometryReader { viewport in
                 ScrollViewReader { proxy in
                     ScrollView {
+                        // The grid is erased at its boundary (#2454), so the day view's body type stays small.
                         grid(width: viewport.size.width, viewport: viewport.size.height)
+                            .jarvisTypeBoundary()
                     }
                     .scrollIndicators(.hidden)
                     // The day view's identifier sits on its scroll view, a container VoiceOver does not stop on, so

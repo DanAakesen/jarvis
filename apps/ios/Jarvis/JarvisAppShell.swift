@@ -426,6 +426,39 @@ struct JarvisBottomNavigation: View {
 /// with the scroll (`JarvisWheelEmphasis`). It opens on Notes; Settings is the last title. Press More again, tap
 /// above or below the wheel or drag down above it to close it. Hold a title to lift it and drop it on the navigation
 /// to pin it there.
+/// The More wheel's accent light: a halo of the accent behind and around a title, faded in by the title's closeness to
+/// the selection line, so it follows each title into and out of the line (#2455). Its own view keeps the row's type small.
+private struct JarvisWheelLight: View {
+    let color: Color
+    let strength: Double
+    let isStatic: Bool
+    let isSettled: Bool
+    let selection: CGFloat
+    let row: CGFloat
+
+    var body: some View {
+        let isStatic = self.isStatic, isSettled = self.isSettled, selection = self.selection, row = self.row
+        ZStack {
+            Capsule()
+                .fill(color.opacity(strength * JarvisWheelEmphasis.lightGlowShare))
+                .padding(.horizontal, -JarvisWheelEmphasis.lightGlowSpread.width)
+                .padding(.vertical, -JarvisWheelEmphasis.lightGlowSpread.height)
+                .blur(radius: JarvisWheelEmphasis.lightGlowRadius)
+            Capsule()
+                .fill(color.opacity(strength))
+                .padding(.horizontal, -JarvisWheelEmphasis.lightCoreSpread.width)
+                .padding(.vertical, -JarvisWheelEmphasis.lightCoreSpread.height)
+                .blur(radius: JarvisWheelEmphasis.lightCoreRadius)
+        }
+        .visualEffect { content, proxy in
+            content.opacity(isStatic ? (isSettled ? 1 : 0)
+                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: selection, row: row))))
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
     /// The top of the safe area (the status bar) in this view's coordinates.
@@ -478,7 +511,9 @@ struct JarvisMoreSheet: View {
                         dragDown = 0
                     })
                 .accessibilityHidden(true)
+            // The wheel and the backing are erased at their boundaries (#2454), so the sheet's body type stays small.
             wheel
+                .jarvisTypeBoundary()
                 .frame(height: wheelHeight)
                 .padding(.top, wheelTop)
         }
@@ -487,6 +522,7 @@ struct JarvisMoreSheet: View {
         .offset(y: dragDown)
         .background {
             backing
+                .jarvisTypeBoundary()
                 .ignoresSafeArea()
                 .onTapGesture(perform: onClose)
         }
@@ -578,26 +614,8 @@ struct JarvisMoreSheet: View {
             .background {
                 if isEnabled && (isStatic ? isSettled
                     : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: JarvisMorePages.order)) {
-                    // The accent light: a halo of the accent behind and around the title, faded in by the same
-                    // closeness as the size, so it follows each title into and out of the selection line.
-                    ZStack {
-                        Capsule()
-                            .fill(palette.accent.opacity(light * JarvisWheelEmphasis.lightGlowShare))
-                            .padding(.horizontal, -JarvisWheelEmphasis.lightGlowSpread.width)
-                            .padding(.vertical, -JarvisWheelEmphasis.lightGlowSpread.height)
-                            .blur(radius: JarvisWheelEmphasis.lightGlowRadius)
-                        Capsule()
-                            .fill(palette.accent.opacity(light))
-                            .padding(.horizontal, -JarvisWheelEmphasis.lightCoreSpread.width)
-                            .padding(.vertical, -JarvisWheelEmphasis.lightCoreSpread.height)
-                            .blur(radius: JarvisWheelEmphasis.lightCoreRadius)
-                    }
-                    .visualEffect { content, proxy in
-                        content.opacity(isStatic ? (isSettled ? 1 : 0)
-                            : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row))))
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                    JarvisWheelLight(color: palette.accent, strength: light, isStatic: isStatic, isSettled: isSettled,
+                                     selection: line, row: row)
                 }
             }
             if let note {
