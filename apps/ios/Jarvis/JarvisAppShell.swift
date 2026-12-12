@@ -18,14 +18,15 @@ enum JarvisShellMetrics {
     static let navSpacing: CGFloat = 26
     static let navIcon: CGFloat = 22
     static let touch: CGFloat = 44
-    /// How far above the navigation row, or above the topmost floating bar, the bottom backdrop's fade starts.
-    static let navFade: CGFloat = 44
+    /// Where the bottom backdrop reaches the controls' strength, measured down from the top of the navigation row:
+    /// the icons' centre. The fade starts at the row's top edge, so it only covers the row (#2455).
+    static var navFade: CGFloat { navHeight - touch / 2 }
     /// The side padding the floating bar's tabs close up to, in two steps, before they scroll (#2455).
     static let tabPaddings = (closer: CGFloat(8), closest: CGFloat(4))
-    /// The bottom backdrop (#2455, `JarvisBottomBackdrop`): the page colour, fully clear at the top of the fade, at
-    /// `backdropControls` behind the bars and the navigation's icons and at `backdropBottom` at the bottom edge of the
-    /// screen; under a page's floating bars it is at `backdropBottom` from the navigation row down. Opacity of one colour only. Glass may let more of the page through, never under the floors, so text and
-    /// icons floating there stay readable over any content.
+    /// The bottom backdrop (#2455, `JarvisBottomBackdrop`): the page colour, fully clear at the top edge of the
+    /// navigation row, at `backdropControls` behind its icons and at `backdropBottom` at the bottom edge of the screen.
+    /// Opacity of one colour only. Glass may let more of the page through, never under the floors, so the icons stay
+    /// readable over any content. A page's floating bars sit over the page without it, on their own surfaces.
     static let backdropControls = 0.88
     static let backdropControlsFloor = 0.8
     static let backdropBottom = 0.97
@@ -38,11 +39,12 @@ enum JarvisShellMetrics {
     /// The wheel titles' inset from the screen's sides.
     static let wheelInset: CGFloat = 28
     static let wheelTopClearance: CGFloat = 24
-    static let wheelRow: CGFloat = 52
+    /// The row pitch (#2455: 52, too tight). The accent light stays inside one row (`JarvisWheelLight`).
+    static let wheelRow: CGFloat = 64
     /// The quiet dot before the current page's title in the wheel, and how far its leading edge sits before the title.
     static let wheelCurrentDot: CGFloat = 6
     static let wheelCurrentDotGap: CGFloat = 14
-    static let wheelTitle: CGFloat = 30
+    static let wheelTitle: CGFloat = 34
     static let wheelBacking = 0.88
     static let wheelBackingFloor = 0.84
     static let liftDelay = 0.38
@@ -55,20 +57,21 @@ enum JarvisShellMetrics {
 /// with no step: the selected title is largest, its direct neighbours in between, the rest smallest.
 enum JarvisWheelEmphasis {
     /// The size of a title two or more rows away, as a share of the selected title.
-    static let smallestScale: CGFloat = 0.55
+    static let smallestScale: CGFloat = 0.62
     /// The opacity of a title two or more rows away.
     static let faintestOpacity: Double = 0.45
-    /// The accent light (#2455): a halo of the accent behind and around the title in two layers, a brighter core
-    /// close to the title and a wide soft glow around it. The opacity is the core's at full strength in the dark and
-    /// light themes; the glow takes `lightGlowShare` of it. Spread is how far each layer reaches past the title
-    /// (sideways, then up and down) and radius how soft it is.
-    static let lightOpacityDark: Double = 0.82
-    static let lightOpacityLight: Double = 0.56
-    static let lightGlowShare: Double = 0.55
-    static let lightCoreSpread = CGSize(width: 12, height: 2)
-    static let lightCoreRadius: CGFloat = 10
-    static let lightGlowSpread = CGSize(width: 34, height: 16)
-    static let lightGlowRadius: CGFloat = 24
+    /// The accent light (#2455): a subtle halo of the accent behind the title in two layers, a core close to the title
+    /// and a soft glow a little wider. The opacity is the core's at full strength in the dark and light themes; the
+    /// glow takes `lightGlowShare` of it. Spread is how far each layer reaches past the title (sideways, then up and
+    /// down) and radius how soft it is. Whatever the spread, the light is masked to its own row, fading out before the
+    /// row's edges, so it never reaches the titles above and below at any text size.
+    static let lightOpacityDark: Double = 0.4
+    static let lightOpacityLight: Double = 0.28
+    static let lightGlowShare: Double = 0.4
+    static let lightCoreSpread = CGSize(width: 8, height: 0)
+    static let lightCoreRadius: CGFloat = 6
+    static let lightGlowSpread = CGSize(width: 22, height: 4)
+    static let lightGlowRadius: CGFloat = 12
     /// The least share of the light that shows at Glow 0. Glow tunes the light between this and full strength.
     static let lightFloor: Double = 0.6
     /// How strongly the selected title takes the accent.
@@ -128,38 +131,6 @@ private struct JarvisSearchPlacementKey: EnvironmentKey {
     var liftLocation: CGPoint = .zero
     var liftProgress: CGFloat = 0
     var isOverNavigation = false
-    /// Where each page footer that floats controls at the bottom is on screen (`JarvisFloatingFooter`). The topmost
-    /// one on screen draws the page's one bottom backdrop; the navigation then only continues it to the screen's edge.
-    private var floatingFrames: [UUID: CGRect] = [:]
-    /// The screen's width, from the navigation, which spans it.
-    private var screenWidth: CGFloat = 0
-
-    func setFloatingFrame(_ frame: CGRect?, for id: UUID) {
-        guard floatingFrames[id] != frame else { return }
-        floatingFrames[id] = frame
-    }
-
-    func setScreenWidth(_ width: CGFloat) {
-        guard screenWidth != width else { return }
-        screenWidth = width
-    }
-
-    /// The tops of the footers on screen. A footer still alive but off screen (a page pushed or paged aside) does not
-    /// count, so it can never take the fade from the page in view.
-    private var visibleFloatingTops: [CGFloat] {
-        floatingFrames.values.filter { frame in
-            screenWidth <= 0 || (frame.maxX > 1 && frame.minX < screenWidth - 1)
-        }.map(\.minY)
-    }
-
-    /// Whether the page in view floats controls at the bottom.
-    var hasFloatingFooter: Bool { !visibleFloatingTops.isEmpty }
-
-    /// True when `top` is the highest floating footer on screen, so its backdrop is the one drawn.
-    func isTopmostFloating(_ top: CGFloat) -> Bool {
-        top <= (visibleFloatingTops.min() ?? top) + 0.5
-    }
-
     func presentSearch() {
         query = ""
         isSearchPresented = true
@@ -343,21 +314,12 @@ struct JarvisBottomNavigation: View {
             }
         }
         .background(alignment: .bottom) {
-            // No bar and no line: the shared bottom backdrop. A page with floating bars draws it from above its
-            // topmost bar down through the navigation (`JarvisFloatingFooter`), so here it only continues under the
-            // home indicator at the same strength; otherwise the navigation draws it from above its icons.
-            if shell?.hasFloatingFooter == true {
-                JarvisBottomBackdrop(fade: 0, isBottomEdge: true)
-                    .frame(height: bottomInset)
-                    .offset(y: bottomInset)
-            } else {
-                JarvisBottomBackdrop(fade: JarvisShellMetrics.navFade, controlsDepth: JarvisShellMetrics.navHeight / 2)
-                    .padding(.top, -JarvisShellMetrics.navFade)
-                    .padding(.bottom, -bottomInset)
-            }
+            // No bar, no line and no strip under the home indicator: one fade from the top edge of the icon row to the
+            // bottom of the screen (#2455). Above the row the page is not dimmed; floating bars rely on their surface.
+            JarvisBottomBackdrop(fade: JarvisShellMetrics.navFade)
+                .padding(.bottom, -bottomInset)
         }
         .padding(.bottom, bottomInset)
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).width } action: { shell?.setScreenWidth($0) }
         .contentShape(Rectangle())
         .onTapGesture { editing = nil }
         .jarvisMotion(.fast, value: editing)
@@ -425,8 +387,9 @@ struct JarvisBottomNavigation: View {
 
 // MARK: - More
 
-/// The More wheel's accent light: a halo of the accent behind and around a title, faded in by the title's closeness to
-/// the selection line, so it follows each title into and out of the line (#2455). Its own view keeps the row's type small.
+/// The More wheel's accent light: a subtle halo of the accent behind a title, inside the title's own row, faded in by
+/// the title's closeness to the selection line, so it follows each title into and out of the line (#2455). Its own
+/// view keeps the row's type small.
 private struct JarvisWheelLight: View {
     let color: Color
     let strength: Double
@@ -448,6 +411,14 @@ private struct JarvisWheelLight: View {
                 .padding(.horizontal, -JarvisWheelEmphasis.lightCoreSpread.width)
                 .padding(.vertical, -JarvisWheelEmphasis.lightCoreSpread.height)
                 .blur(radius: JarvisWheelEmphasis.lightCoreRadius)
+        }
+        // One row tall around the title and wide enough for the glow, fading to nothing at the row's edges.
+        .mask {
+            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.25),
+                                   .init(color: .black, location: 0.75), .init(color: .clear, location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: row)
+                .padding(.horizontal, -(JarvisWheelEmphasis.lightGlowSpread.width + JarvisWheelEmphasis.lightGlowRadius * 2))
         }
         .visualEffect { content, proxy in
             content.opacity(isStatic ? (isSettled ? 1 : 0)
@@ -813,21 +784,13 @@ struct JarvisLiftedPage: View {
 
 // MARK: - Bottom backdrop
 
-/// The one fade behind everything that floats at the bottom of a page (#2455): the dock, a page's tab and action bars,
-/// its search bar and the footer of `jarvisPageFooter`. The page colour, fully clear at the top, rising over `fade` to
-/// `backdropControls` behind the controls and to `backdropBottom` at the bottom edge of the screen. One colour at
-/// changing opacity: no colour gradient, no line along its top and no solid band. Glass tunes it only above the
-/// floors; Reduce Transparency makes it solid behind the controls.
+/// The fade behind the navigation's icons (#2455): the page colour, fully clear at the top edge of the navigation row,
+/// rising over `fade` to `backdropControls` behind the icons and on to `backdropBottom` at the bottom edge of the
+/// screen. One colour at changing opacity: no colour gradient, no line along its top and no solid band or strip. Glass
+/// tunes it only above the floors; Reduce Transparency makes it solid behind the icons.
 struct JarvisBottomBackdrop: View {
     /// The height of the fade from clear to the controls' strength, at the top.
     var fade: CGFloat
-    /// How far below the fade the controls' strength is reached (the navigation's icons sit half a row down).
-    var controlsDepth: CGFloat = 0
-    /// How far from the top the bottom strength is reached, if before the bottom edge: under a page's floating bars,
-    /// at the navigation row, so nothing of the page reads between the navigation's icons.
-    var bottomDepth: CGFloat?
-    /// Only the strength of the bottom edge (the strip under the home indicator, continuing a page's backdrop).
-    var isBottomEdge = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -838,77 +801,34 @@ struct JarvisBottomBackdrop: View {
         let bottom = reduceTransparency ? 1 : design.legibleOpacity(
             JarvisShellMetrics.backdropBottom, floor: JarvisShellMetrics.backdropBottomFloor)
         GeometryReader { proxy in
-            let height = max(1, proxy.size.height)
-            let lead = min(1, fade / height)
-            let full = min(1, (fade + controlsDepth) / height)
-            let solid = bottomDepth.map { max(full, min(1, $0 / height)) } ?? 1
-            if isBottomEdge {
-                page.opacity(bottom)
-            } else {
-                // An eased rise: slow out of the clear top, so no edge shows where the fade starts.
-                LinearGradient(stops: [
-                    .init(color: page.opacity(0), location: 0),
-                    .init(color: page.opacity(controls * 0.18), location: lead * 0.4),
-                    .init(color: page.opacity(controls * 0.6), location: lead * 0.75),
-                    .init(color: page.opacity(controls), location: full),
-                    .init(color: page.opacity(bottom), location: solid),
-                    .init(color: page.opacity(bottom), location: 1),
-                ], startPoint: .top, endPoint: .bottom)
-            }
+            let lead = min(1, fade / max(1, proxy.size.height))
+            // An eased rise: slow out of the clear top, so no edge shows where the fade starts.
+            LinearGradient(stops: [
+                .init(color: page.opacity(0), location: 0),
+                .init(color: page.opacity(controls * 0.18), location: lead * 0.4),
+                .init(color: page.opacity(controls * 0.6), location: lead * 0.75),
+                .init(color: page.opacity(controls), location: lead),
+                .init(color: page.opacity(bottom), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
-/// Puts `footer` at the bottom of the page as floating controls, with the shared `JarvisBottomBackdrop` drawn over the
-/// page's content and under the controls, from `navFade` above the footer down to the bottom of the screen (through
-/// the navigation, which the page reaches under). Of footers stacked on one page (a header's bar inside a page
-/// footer), only the topmost draws it, so stacked bars share one fade; the navigation then only continues it under the
-/// home indicator. A footer that holds nothing draws nothing.
+/// Puts `footer` at the bottom of the page as floating controls over the page (#2455): the page is not dimmed above
+/// the navigation row, so each control's own surface (`JarvisFloatingSurface`, `JarvisDockSurface`) keeps it readable
+/// over any content. The page's content scrolls on under the footer.
 struct JarvisFloatingFooter<Footer: View>: ViewModifier {
     let footer: Footer
-    @Environment(\.jarvisShell) private var shell
-    @State private var id = UUID()
-    /// The footer's top on screen while it holds something, and its bottom (where the navigation row starts).
-    @State private var top: CGFloat?
-    @State private var bottom: CGFloat = 0
-    /// The footer's frame on screen while it holds something, as registered with the shell.
-    @State private var placed: CGRect?
 
     func body(content: Content) -> some View {
-        content
-            .overlay {
-                if let top, shell?.isTopmostFloating(top) ?? true {
-                    GeometryReader { proxy in
-                        let frame = proxy.frame(in: .global)
-                        let start = max(0, top - JarvisShellMetrics.navFade - frame.minY)
-                        JarvisBottomBackdrop(fade: min(JarvisShellMetrics.navFade, max(0, top - frame.minY)),
-                                             bottomDepth: max(0, bottom - frame.minY - start))
-                            .frame(width: frame.width, height: max(0, frame.height - start))
-                            .offset(y: start)
-                    }
-                    .ignoresSafeArea(.container, edges: .bottom)
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                // The stack is measured even when the footer is empty, so an emptied footer stops drawing.
-                VStack(spacing: 0) { footer }
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                        let holds = frame.height > 1
-                        top = holds ? frame.minY : nil
-                        bottom = frame.maxY
-                        placed = holds ? frame : nil
-                        shell?.setFloatingFrame(placed, for: id)
-                    }
-            }
-            .onAppear { if let placed { shell?.setFloatingFrame(placed, for: id) } }
-            .onDisappear { shell?.setFloatingFrame(nil, for: id) }
+        content.safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { footer } }
     }
 }
 
 extension View {
-    /// Floating controls at the bottom of the page over the shared bottom backdrop; see `JarvisFloatingFooter`.
+    /// Floating controls at the bottom of the page, on their own surfaces; see `JarvisFloatingFooter`.
     func jarvisFloatingFooter<Footer: View>(@ViewBuilder _ footer: () -> Footer) -> some View {
         modifier(JarvisFloatingFooter(footer: footer()))
     }
