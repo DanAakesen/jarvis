@@ -41,6 +41,28 @@ xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" -d
   test-without-building > "$OUT/navigation-test.log" 2>&1 || status=$?
 grep -E "error:|Test Case|\[timing\]|TEST (EXECUTE )?(SUCCEEDED|FAILED)" "$OUT/navigation-test.log" || true
 
+# The primary legibility pictures (#2455) again on a 440 pt wide Pro Max, the size of the phone they were seen on,
+# when the runner has one: only the device-profile-a set, into the same pictures folder.
+MAX_ID="$(xcrun simctl list devices available --json \
+  | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro Max"))][0].udid // empty')"
+if [[ -n "$MAX_ID" ]]; then
+  xcrun simctl boot "$MAX_ID" 2>/dev/null || true
+  xcrun simctl bootstatus "$MAX_ID" -b > /dev/null
+  TEST_RUNNER_JARVIS_LEGIBILITY_PROFILES=device-profile-a \
+    xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$MAX_ID" -derivedDataPath "$DERIVED" \
+    -resultBundlePath "$OUT/legibility-pro-max.xcresult" \
+    -only-testing:JarvisUITests/JarvisNavigationUITests/testLegibilityPictures CODE_SIGNING_ALLOWED=NO \
+    test-without-building > "$OUT/legibility-pro-max-test.log" 2>&1 || status=$?
+  grep -E "error:|Test Case|TEST (EXECUTE )?(SUCCEEDED|FAILED)" "$OUT/legibility-pro-max-test.log" || true
+  if [[ -d "$OUT/legibility-pro-max.xcresult" ]]; then
+    xcrun xcresulttool export attachments --path "$OUT/legibility-pro-max.xcresult" \
+      --output-path "$OUT/navigation-pictures/pro-max" > /dev/null 2>&1 \
+      || echo "::warning::Could not export the Pro Max legibility pictures."
+  fi
+else
+  echo "::warning::No iPhone Pro Max simulator: the device-profile-a pictures are only on the Pro size."
+fi
+
 # The screenshot after every step, for the run's artifact.
 if [[ -d "$OUT/navigation.xcresult" ]]; then
   xcrun xcresulttool export attachments --path "$OUT/navigation.xcresult" --output-path "$OUT/navigation-pictures" \

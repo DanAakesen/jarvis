@@ -58,8 +58,8 @@ jobs:
       - name: Tap the bottom navigation in the Simulator
         if: steps.navigation.outputs.run == 'true'
         # Booting the Simulator and preparing the UI test alone took 11 minutes on a slow runner, and the test opens
-        # every page as well (#2435).
-        timeout-minutes: 40
+        # every page as well (#2435), then takes the primary legibility pictures again on a Pro Max (#2455).
+        timeout-minutes: 50
         run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/PhoneBuild" "$RUNNER_TEMP/navigation" --built
       - name: Upload build log
         if: failure()
@@ -75,6 +75,7 @@ jobs:
           name: iphone-navigation-tap-test
           path: |
             ${{ runner.temp }}/navigation/navigation-test.log
+            ${{ runner.temp }}/navigation/legibility-pro-max-test.log
             ${{ runner.temp }}/navigation/navigation-pictures
             ${{ runner.temp }}/navigation/crash-reports
           retention-days: 7

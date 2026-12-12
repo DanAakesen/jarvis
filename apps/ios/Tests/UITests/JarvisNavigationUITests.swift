@@ -199,12 +199,15 @@ final class JarvisNavigationUITests: XCTestCase {
     /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at
     /// its top, the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0), and last the primary set,
     /// `device-profile-a`: a saved mix seen on a phone (dark, Glass 100, Frost 10, Gradient 7, Glow full, a custom card
-    /// glow, density cosy, corners 48). For each, the dock over Home, the busy Health overview with its action bar,
+    /// glow, density cosy, corners 48, text one size above the default). For each, the dock over Home, the busy Health overview with its action bar,
     /// tab bar and the dock floating over it, then the open More wheel over the same page with the light on its
     /// selected title. Then, still in the primary set, the Calendar's day view, which must show five days from today
-    /// and move by five with a swipe. Synthetic fixture data only.
+    /// and move by five with a swipe. Synthetic fixture data only. `JARVIS_LEGIBILITY_PROFILES` (comma separated)
+    /// narrows the sets, for the second pass on a Pro Max.
     func testLegibilityPictures() {
-        for material in ["lowest", "highest", "thinnest", "device-profile-a"] {
+        let profiles = ProcessInfo.processInfo.environment["JARVIS_LEGIBILITY_PROFILES"]?
+            .split(separator: ",").map(String.init) ?? ["lowest", "highest", "thinnest", "device-profile-a"]
+        for material in profiles {
             app.terminate()
             launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture",
                     "--appearance-material=\(material)"]

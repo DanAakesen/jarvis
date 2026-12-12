@@ -78,8 +78,8 @@ private enum JarvisAppearanceAudit: String {
     case lightCompact = "light-compact"
     case darkSpacious = "dark-spacious"
     case darkComposer = "dark-composer-radius"
-    /// The density and corners of a saved appearance seen on a phone (#2455); its material settings come with
-    /// `--appearance-material=device-profile-a`.
+    /// The density, corners and text size (one step above the default) of a saved appearance seen on a phone
+    /// (#2455); its material settings come with `--appearance-material=device-profile-a`.
     case deviceProfileA = "device-profile-a"
 
     static var launchArgument: Self? {
@@ -100,7 +100,13 @@ private enum JarvisAppearanceAudit: String {
     }
 
     var colorScheme: ColorScheme { self == .lightCompact ? .light : .dark }
-    var dynamicTypeSize: DynamicTypeSize { self == .lightCompact ? .accessibility3 : .large }
+    var dynamicTypeSize: DynamicTypeSize {
+        switch self {
+        case .lightCompact: .accessibility3
+        case .deviceProfileA: .xLarge
+        case .darkSpacious, .darkComposer: .large
+        }
+    }
     var reduceTransparency: Bool { self == .lightCompact }
 }
 #endif
