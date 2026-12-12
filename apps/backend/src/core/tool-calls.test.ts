@@ -57,6 +57,17 @@ describe('the confirmation of a failed or refused tool call', () => {
       status: 'completed',
       browser: 'external browser (Chrome)',
     })).toBe('Completed the browser task in the external browser (Chrome).');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'unverified',
+      verification: 'unavailable',
+      browser: 'internal browser',
+      result: 'Opened https://www.youtube.com/ in the internal browser, but the completion verification service was unavailable.',
+    })).toBe('Opened the page in the internal browser, but completion verification was unavailable. Check the page before repeating.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'unverified',
+      verification: 'unavailable',
+      browser: 'external browser (Chrome)',
+    })).toBe('Opened the page in the external browser (Chrome), but completion verification was unavailable. Check the page before repeating.');
     expect(confirmToolCall('browser_do', 'error', {
       error: 'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
       outcomeUnknown: true,

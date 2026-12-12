@@ -88,6 +88,7 @@ interface ToolCallRow {
   outcome: 'ok' | 'refused' | 'error';
   task_id: string | null;
   artifact_id: string | null;
+  status: string | null;
 }
 
 function sessionFromRow(row: SessionRow): ConversationSession {
@@ -917,7 +918,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             CONVERT(varchar(20), tc.task_id) AS task_id,
             CASE WHEN tc.tool = N'image_generation' AND tc.outcome = N'ok'
               THEN TRY_CONVERT(varchar(36), TRY_CONVERT(uniqueidentifier, JSON_VALUE(tc.result, '$.artifactId')))
-              ELSE NULL END AS artifact_id
+              ELSE NULL END AS artifact_id,
+            CASE WHEN tc.tool IN (N'browser_do', N'browser_do_shared') AND tc.outcome = N'ok'
+              AND JSON_VALUE(tc.result, '$.status') = N'opened_unverified'
+              THEN N'opened_unverified'
+              ELSE NULL END AS status
           FROM dbo.tool_calls AS tc
           INNER JOIN @history AS h ON h.id = tc.message_id
           ORDER BY tc.message_id, tc.id;
@@ -952,6 +957,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           outcome: call.outcome,
           taskId: call.task_id,
           ...(artifactId === undefined ? {} : { artifactId }),
+          ...(call.status === 'opened_unverified' ? { status: 'opened_unverified' as const } : {}),
         });
         callsByMessage.set(call.message_id, calls);
       }

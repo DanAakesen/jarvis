@@ -261,10 +261,15 @@ export function confirmToolCall(
       }
     }
     if (tool === 'browser_do' || tool === 'browser_do_shared') {
-      const browserResult = result as { status?: unknown; browser?: unknown; acted?: unknown } | null;
+      const browserResult = result as { status?: unknown; verification?: unknown; browser?: unknown; acted?: unknown } | null;
       const browser = browserResult?.browser;
       if (browser === 'shared internal browser tab' || browser === 'internal browser' || browser === 'external browser (Chrome)') {
         const target = `the ${browser}`;
+        if (browserResult?.status === 'unverified') {
+          return browserResult.verification === 'unavailable'
+            ? `Opened the page in ${target}, but completion verification was unavailable. Check the page before repeating.`
+            : `Opened the page in ${target}, but completion could not be verified. Check the page before repeating.`;
+        }
         if (browserResult?.status === 'not_completed') {
           return `Not done. Could not complete the browser task in ${target}; nothing was clicked or changed.`;
         }

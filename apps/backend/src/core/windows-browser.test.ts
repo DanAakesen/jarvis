@@ -216,7 +216,7 @@ describe('Windows pane operations', () => {
     } as unknown as FastifyRequest;
     const agent = createBrowserAgent(
       { decide: async () => ({ operation: 'done', confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
 
@@ -227,18 +227,14 @@ describe('Windows pane operations', () => {
     for (let i = 0; i < 6; i += 1) await Promise.resolve();
     expect(sent.map((f) => f.kind)).toEqual(['open']);
 
-    // Acknowledge open -> now inspect is sent (selectTab, runClause, done verification) -> completes.
+    // Acknowledge open -> now inspect is sent and a simple navigation-only open completes after one fresh inspect.
     expect(channel.receipt('owner', sessionId, sent[0]!.id, tabId, true, { tabId })).toBe(true);
     await waitForSent(2);
     expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
     const snap = { tabId, snapshotId: randomUUID(), title: 'Example', url: 'https://example.org/', elements: [] };
     expect(channel.receipt('owner', sessionId, sent[1]!.id, tabId, true, snap)).toBe(true);
-    await waitForSent(3);
-    expect(channel.receipt('owner', sessionId, sent[2]!.id, tabId, true, snap)).toBe(true);
-    await waitForSent(4);
-    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect', 'inspect', 'inspect']);
-    expect(channel.receipt('owner', sessionId, sent[3]!.id, tabId, true, snap)).toBe(true);
-    await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId });
+    await expect(runPromise).resolves.toMatchObject({ status: 'completed', tabId, steps: 1 });
+    expect(sent.map((f) => f.kind)).toEqual(['open', 'inspect']);
   });
 
   it('runs the same Decision and verification loop on the original tab and never consults PC Chrome', async () => {
@@ -259,7 +255,7 @@ describe('Windows pane operations', () => {
       requestWindowsBrowser:observe, execute:async()=>undefined},jarvisTools:{get:pcTool}},
       requireSharedScreenContext:true, sharedScreenContext:{screenDescription:'The weather tab',windowsTab:{id:tabId,grant}},
       log:{info:vi.fn(),warn:vi.fn()} } as unknown as FastifyRequest;
-    const verify = vi.fn(async () => followed);
+    const verify = vi.fn(async () => ({ status: followed ? 'complete' as const : 'not_complete' as const }));
     const agent = createBrowserAgent({decide:async()=>followed?{operation:'done',confidence:1}:{operation:'click',targetIndex:0,confidence:1}},
       {generateText:async()=>null,verifyCompletion:verify});
     const task = {goal:'Open forecast',screenDescription:'The weather tab'};
@@ -282,7 +278,7 @@ describe('Windows pane operations', () => {
     const chrome = vi.fn(async () => { throw Error('chrome'); });
     const request = { principal:{objectId:'owner'}, server:{ownerObjectId:'owner',workspaceCommands:{requestWindowsBrowser:panel,execute:async()=>undefined},
       jarvisTools:{get:()=>({execute:chrome})},settingsStore:undefined}, log:{info:vi.fn(),warn:vi.fn()} } as unknown as FastifyRequest;
-    const agent = createBrowserAgent({decide:async()=>({operation:'done',confidence:1})},{generateText:async()=>null,verifyCompletion:async()=>true});
+    const agent = createBrowserAgent({decide:async()=>({operation:'done',confidence:1})},{generateText:async()=>null,verifyCompletion:async()=>({status:'complete'})});
     const browserDo = createBrowserAgentModule(agent).tools.find(tool=>tool.name==='browser_do')!;
 
     // Default on desktop turns goes to the internal browser (opens a new pane tab, create: true) without calling Chrome.
@@ -332,7 +328,7 @@ describe('Windows pane operations', () => {
       server: { ownerObjectId: 'owner', workspaceCommands: { requestWindowsBrowser: panel, execute: async () => undefined }, jarvisTools: { get: vi.fn() }, settingsStore: undefined },
       log: { info: vi.fn(), warn: vi.fn() },
     } as unknown as FastifyRequest;
-    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => true });
+    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) });
     const browserDo = createBrowserAgentModule(agent).tools.find((tool) => tool.name === 'browser_do')!;
 
     for (const input of [
@@ -353,7 +349,7 @@ describe('Windows pane operations', () => {
     const grant = randomUUID();
     const pcTool = vi.fn();
     const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
-    const verify = vi.fn(async () => true);
+    const verify = vi.fn(async () => ({ status: 'complete' as const }));
     const progressCommands: Array<{ view?: { data?: { content?: string } } }> = [];
     let empty = false;
     const observe = vi.fn(async (_origin: typeof origin & { grant?: string }, op: WindowsBrowserRequest) => {
@@ -498,7 +494,7 @@ describe('Windows pane operations', () => {
     // Decision always returns done, verify always returns false -> 2 steps with zero actions taken.
     const noActAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'done', confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => false },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
       { maxSteps: 2 },
     );
     const noActResult = await windowsTurn.run(origin, () =>
@@ -517,7 +513,7 @@ describe('Windows pane operations', () => {
     // When an action WAS taken, hitting the step limit throws an outcomeUnknown failure saying actions already ran.
     const actedAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => false },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'not_complete' }) },
       { maxSteps: 2 },
     );
     await expect(windowsTurn.run(origin, () =>
@@ -556,7 +552,7 @@ describe('Windows pane operations', () => {
       sharedScreenContext: { screenDescription: 'The docs tab', windowsTab: { id: tabId, grant } },
       log: { info: vi.fn(), warn: vi.fn() },
     } as unknown as FastifyRequest;
-    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => true });
+    const agent = createBrowserAgent({ decide: async () => ({ operation: 'done', confidence: 1 }) }, { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) });
     const tools = createBrowserAgentModule(agent).tools;
     const browserDo = tools.find((tool) => tool.name === 'browser_do')!;
     const browserDoShared = tools.find((tool) => tool.name === 'browser_do_shared')!;
@@ -742,7 +738,7 @@ describe('Windows pane operations', () => {
     failInspectAfterAct = true;
     const postClickAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     await expect(windowsTurn.run(origin, () =>
       postClickAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'Checkout tab' }, sharedRequest, new AbortController().signal)))
@@ -756,7 +752,7 @@ describe('Windows pane operations', () => {
     acted = false;
     const plannerFailAgent = createBrowserAgent(
       { decide: async () => { throw new ToolFailure('Decision timed out.'); } },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const unsharedRequest = {
       ...sharedRequest,
@@ -765,7 +761,7 @@ describe('Windows pane operations', () => {
     } as unknown as FastifyRequest;
     const plannerDo = createBrowserAgentModule(plannerFailAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
-      plannerDo.execute({ goal: 'Open checkout', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      plannerDo.execute({ goal: 'Open checkout and click Continue', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
       .rejects.toSatisfy((error: unknown) =>
         error instanceof ToolFailure
         && error.outcomeUnknown === true
@@ -777,7 +773,7 @@ describe('Windows pane operations', () => {
     );
     const verifierDo = createBrowserAgentModule(verifierFailAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
-      verifierDo.execute({ goal: 'Open checkout', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
+      verifierDo.execute({ goal: 'Open checkout and click Continue', url: 'https://example.org/checkout' }, unsharedRequest, new AbortController().signal)))
       .rejects.toSatisfy((error: unknown) =>
         error instanceof ToolFailure
         && error.outcomeUnknown === true
@@ -787,7 +783,7 @@ describe('Windows pane operations', () => {
     panel.mockClear();
     const keysAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'keys', keys: ['Enter'], confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const keysDo = createBrowserAgentModule(keysAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
@@ -799,7 +795,7 @@ describe('Windows pane operations', () => {
     panel.mockClear();
     const focusedTypeAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'type_focused', text: 'headphones', confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const focusedTypeDo = createBrowserAgentModule(focusedTypeAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
@@ -811,7 +807,7 @@ describe('Windows pane operations', () => {
     panel.mockClear();
     const typeAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'type', targetIndex: 1, textPurpose: 'search query', confidence: 1 }) },
-      { generateText: async () => 'headphones', verifyCompletion: async () => true },
+      { generateText: async () => 'headphones', verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const typeDo = createBrowserAgentModule(typeAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
@@ -824,7 +820,7 @@ describe('Windows pane operations', () => {
     panel.mockClear();
     const buttonAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const buttonDo = createBrowserAgentModule(buttonAgent).tools.find((t) => t.name === 'browser_do')!;
     await expect(windowsTurn.run(origin, () =>
@@ -945,7 +941,7 @@ describe('Windows pane operations', () => {
     let decisionIndex = 0;
     const agent = createBrowserAgent(
       { decide: async () => script[decisionIndex++]! },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const result = await windowsTurn.run(origin, () =>
       agent.runSharedTask({ goal: 'Search for "nordic" and move to the next field', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal));
@@ -967,7 +963,7 @@ describe('Windows pane operations', () => {
       let sent = false;
       const keyAgent = createBrowserAgent(
         { decide: async () => sent ? { operation: 'done', confidence: 1 } : { operation: 'keys', keys: confirmKeys, confidence: 1 } },
-        { generateText: async () => null, verifyCompletion: async () => true },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
       );
       await windowsTurn.run(origin, () =>
         keyAgent.runSharedTask({ goal: 'Move focus', screenDescription: 'Form tab' }, {
@@ -1004,7 +1000,7 @@ describe('Windows pane operations', () => {
     let typedOnce = false;
     const quotedTypeAgent = createBrowserAgent(
       { decide: async () => typedOnce ? { operation: 'done', confidence: 1 } : { operation: 'type', targetIndex: 0, confidence: 1 } },
-      { generateText: async () => { typedOnce = true; return 'nordic'; }, verifyCompletion: async () => true },
+      { generateText: async () => { typedOnce = true; return 'nordic'; }, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     await expect(windowsTurn.run(origin, () =>
       quotedTypeAgent.runSharedTask({ goal: 'Search for "nordic"', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal)))
@@ -1017,7 +1013,7 @@ describe('Windows pane operations', () => {
     const unquotedGenerate = vi.fn(async () => 'nordic');
     const unquotedTypeAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1 }) },
-      { generateText: unquotedGenerate, verifyCompletion: async () => true },
+      { generateText: unquotedGenerate, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     await expect(windowsTurn.run(origin, () =>
       unquotedTypeAgent.runSharedTask({ goal: 'Search for nordic', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal)))
@@ -1029,7 +1025,7 @@ describe('Windows pane operations', () => {
     // Mismatched model output (e.g. steered by page target data) is refused before sending any act frame.
     const steeredTypeAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'type', targetIndex: 0, confidence: 1 }) },
-      { generateText: async () => 'page-steered text', verifyCompletion: async () => true },
+      { generateText: async () => 'page-steered text', verifyCompletion: async () => ({ status: 'complete' }) },
     );
     await expect(windowsTurn.run(origin, () =>
       steeredTypeAgent.runSharedTask({ goal: 'Search for "nordic"', screenDescription: 'Form tab' }, sharedRequest, new AbortController().signal)))
@@ -1070,7 +1066,7 @@ describe('Windows pane operations', () => {
     } as unknown as FastifyRequest;
     const sendAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     await expect(windowsTurn.run(confirmOrigin, () =>
       sendAgent.runSharedTask({ goal: 'Click Send', screenDescription: 'Compose tab' }, confirmRequest, new AbortController().signal)))
@@ -1125,7 +1121,7 @@ describe('Windows pane operations', () => {
       panel.mockClear();
       const agent = createBrowserAgent(
         { decide: async () => ({ operation: 'keys', keys: badKeys, confidence: 1 }) },
-        { generateText: async () => null, verifyCompletion: async () => true },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
       );
       await expect(windowsTurn.run(origin, () =>
         agent.runSharedTask({ goal: 'Use shortcut', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal)))
@@ -1150,7 +1146,7 @@ describe('Windows pane operations', () => {
     );
     const sharedPlannerAgent = createBrowserAgent(
       capturePlanner((b) => { sharedBody = b; }),
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     await windowsTurn.run(origin, () =>
       sharedPlannerAgent.runSharedTask({ goal: 'Press Ctrl+L then Enter', screenDescription: 'Docs tab' }, sharedRequest, new AbortController().signal));
@@ -1174,11 +1170,11 @@ describe('Windows pane operations', () => {
     } as unknown as FastifyRequest;
     const unsharedPlannerAgent = createBrowserAgent(
       capturePlanner((b) => { unsharedBody = b; }),
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const unsharedDo = createBrowserAgentModule(unsharedPlannerAgent).tools.find((t) => t.name === 'browser_do')!;
     await windowsTurn.run(origin, () =>
-      unsharedDo.execute({ goal: 'Open docs', url: 'https://example.org/docs' }, unsharedReq, new AbortController().signal));
+      unsharedDo.execute({ goal: 'Open docs and click Guide', url: 'https://example.org/docs' }, unsharedReq, new AbortController().signal));
     const unsharedKeyCriteria = ((unsharedBody!.questions as Record<string, { criteria: Record<string, string> }>).key_sequence.criteria);
     expect(Object.keys(unsharedKeyCriteria)).toEqual(['none']);
   });
@@ -1214,7 +1210,7 @@ describe('Windows pane operations', () => {
     } as unknown as FastifyRequest;
     const openAgent = createBrowserAgent(
       { decide: async () => ({ operation: 'done', confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const openDo = createBrowserAgentModule(openAgent).tools.find((t) => t.name === 'browser_do')!;
     const openRun = windowsTurn.run(origin, () =>
@@ -1265,7 +1261,7 @@ describe('Windows pane operations', () => {
       } as unknown as FastifyRequest;
       const actAgent = createBrowserAgent(
         { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
-        { generateText: async () => null, verifyCompletion: async () => true },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
         { maxRunMs: 1_000 },
       );
       const actRun = windowsTurn.run(origin, () =>
@@ -1310,5 +1306,171 @@ describe('Windows pane operations', () => {
     inspectAbort.abort(new Error('stopped'));
     await expect(inspectRun).rejects.toSatisfy((error: unknown) =>
       error instanceof ToolRefusal && /stopped before completion/u.test(error.message));
+  });
+
+  it('completes simple navigation-only opens deterministically, stops honestly when verification is unavailable, and reports step 1 on a step-1 low-confidence stop', async () => {
+    const tabId = 'web-' + randomUUID();
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'browser' as const, tabId };
+    let currentUrl = 'https://www.youtube.com/';
+    let currentTitle = 'YouTube';
+    const panel = vi.fn(async (_o: unknown, op: WindowsBrowserRequest) => {
+      if (op.kind === 'open') return { tabId: op.tabId };
+      if (op.kind === 'inspect') {
+        return {
+          tabId: op.tabId,
+          snapshotId: randomUUID(),
+          title: currentTitle,
+          url: currentUrl,
+          elements: [{ index: 0, role: 'button', name: 'Continue', text: 'Continue', value: '', editable: false }],
+        };
+      }
+      if (op.kind === 'act') return { acted: true, action: op.input.action };
+      throw Error('Unexpected op');
+    });
+    const warn = vi.fn();
+    const progress: Array<{ view?: { data?: { content?: string } } }> = [];
+    const makeRequest = (shared = false) => ({
+      principal: { objectId: 'owner' },
+      requireSharedScreenContext: shared,
+      sharedScreenContext: shared ? { screenDescription: 'The tab', windowsTab: { id: tabId, grant: randomUUID() } } : undefined,
+      server: {
+        ownerObjectId: 'owner',
+        workspaceCommands: {
+          requestWindowsBrowser: panel,
+          execute: async (_owner: string, command: { view?: { data?: { content?: string } } }) => {
+            progress.push(command);
+          },
+        },
+        jarvisTools: { get: vi.fn() },
+        settingsStore: undefined,
+      },
+      log: { info: vi.fn(), warn },
+    } as unknown as FastifyRequest);
+
+    // 1. Navigation-only open succeeds deterministically (English and Danish) without calling planner or verifier.
+    const decide = vi.fn(async () => ({ operation: 'done' as const, confidence: 1 }));
+    const verify = vi.fn(async () => ({ status: 'unavailable' as const, reason: 'http_error' as const, statusCode: 400 }));
+    const agent = createBrowserAgent({ decide }, { generateText: async () => null, verifyCompletion: verify });
+    const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
+
+    const openedEn = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open YouTube', url: 'https://youtube.com' }, makeRequest(), new AbortController().signal));
+    expect(openedEn).toMatchObject({ status: 'completed', steps: 1, tabId, observed: { url: 'https://www.youtube.com/' } });
+    const openedDa = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Åbn YouTube', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
+    expect(openedDa).toMatchObject({ status: 'completed', steps: 1, tabId });
+    expect(decide).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+
+    // 2. Gmail policy still refuses simple opens, and secret-word goals never bypass the planner.
+    currentUrl = 'https://mail.google.com/mail/u/0/#inbox';
+    currentTitle = 'Inbox - Gmail';
+    await expect(windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open inbox', url: 'https://mail.google.com/' }, makeRequest(), new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) => error instanceof ToolRefusal && /Gmail/u.test(error.message));
+    currentUrl = 'https://example.org/vault';
+    currentTitle = 'Vault';
+    decide.mockClear();
+    await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open the password manager', url: 'https://example.org/vault' }, makeRequest(), new AbortController().signal));
+    expect(decide).toHaveBeenCalledTimes(1);
+
+    // 3. Redirect to an unrelated host does NOT claim deterministic navigation completion; it falls through to planner/verifier.
+    currentUrl = 'https://accounts.example.org/login';
+    currentTitle = 'Sign in';
+    decide.mockClear();
+    verify.mockClear();
+    const redirected = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open YouTube', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
+    expect(redirected).toMatchObject({ status: 'unverified', verification: 'unavailable', steps: 1 });
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(1);
+
+    // 4. Multi-step goal when verifier is unavailable: stops after step 1 (never 20 steps), logs content-free warning,
+    // returns status:'unverified' when opened without page actions, throws outcomeUnknown after a page action, and throws ToolFailure when nothing changed.
+    currentUrl = 'https://www.youtube.com/';
+    currentTitle = 'YouTube';
+    decide.mockClear();
+    verify.mockClear();
+    warn.mockClear();
+    const unverifiedOpen = await windowsTurn.run(origin, () =>
+      browserDo.execute({ goal: 'Open YouTube and find the latest video', url: 'https://www.youtube.com/' }, makeRequest(), new AbortController().signal));
+    expect(unverifiedOpen).toMatchObject({
+      status: 'unverified',
+      verification: 'unavailable',
+      steps: 1,
+      browser: 'internal browser',
+      tabId,
+    });
+    expect(unverifiedOpen.result).toMatch(/completion verification was unavailable/u);
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toEqual({
+      surface: 'internal_browser',
+      model: 'gpt-6.1-terra',
+      reason: 'http_error',
+      statusCode: 400,
+      step: 1,
+      durationMs: expect.any(Number),
+    });
+    expect(warn.mock.calls[0]?.[1]).toBe('browser_do.verification_failed');
+
+    // After a page action already ran, unavailable verification throws ToolFailure(outcomeUnknown: true) without looping or replaying.
+    let clickStep = 0;
+    const postActAgent = createBrowserAgent(
+      { decide: vi.fn(async () => (++clickStep === 1 ? { operation: 'click' as const, targetIndex: 0, confidence: 1 } : { operation: 'done' as const, confidence: 1 })) },
+      { generateText: async () => null, verifyCompletion: verify },
+    );
+    verify.mockClear();
+    await expect(windowsTurn.run(origin, () =>
+      postActAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'The tab' }, makeRequest(true), new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === true
+        && /completion verification was unavailable/u.test(error.message));
+    expect(verify).toHaveBeenCalledTimes(1);
+
+    // Without opening or acting (already-open shared tab), unavailable verification stops immediately with a plain ToolFailure.
+    verify.mockClear();
+    await expect(windowsTurn.run(origin, () =>
+      agent.runSharedTask({ goal: 'Confirm the button is visible', screenDescription: 'The tab' }, makeRequest(true), new AbortController().signal)))
+      .rejects.toSatisfy((error: unknown) =>
+        error instanceof ToolFailure
+        && error.outcomeUnknown === false
+        && /completion verification was unavailable/iu.test(error.message));
+    expect(verify).toHaveBeenCalledTimes(1);
+
+    // 5. Step-1 low-confidence refusal publishes step 1 (not step 0 / "starting") in the final progress update.
+    progress.length = 0;
+    const lowConfAgent = createBrowserAgent(
+      { decide: async () => ({ operation: 'done', confidence: 0.4 }) },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+    );
+    await expect(windowsTurn.run(origin, () =>
+      lowConfAgent.runSharedTask({ goal: 'Click Continue', screenDescription: 'The tab' }, makeRequest(true), new AbortController().signal)))
+      .rejects.toBeInstanceOf(ToolRefusal);
+    const finalProgress = progress.at(-1)?.view?.data?.content ?? '';
+    expect(finalProgress).toContain('Step 1\nAction: observe');
+    expect(finalProgress).not.toContain('Step 0');
+    expect(finalProgress).not.toContain('Action: starting');
+
+    // 6. Chrome navigation-only open also completes deterministically on committed open + fresh matching snapshot.
+    const chromeTools = new Map<string, { execute: ReturnType<typeof vi.fn> }>([
+      ['pc_open', { execute: vi.fn(async () => ({ opened: true })) }],
+      ['pc_browser_tabs', { execute: vi.fn(async () => ({ tabs: [{ id: 'tab-1', title: 'YouTube', url: 'https://www.youtube.com/', focused: true }], nextOffset: null })) }],
+      ['pc_browser_snapshot', { execute: vi.fn(async () => ({ tabId: 'tab-1', snapshotId: randomUUID(), title: 'YouTube', url: 'https://www.youtube.com/', elements: [] })) }],
+    ]);
+    const chromeRequest = {
+      principal: { objectId: 'owner' },
+      server: { ownerObjectId: 'owner', workspaceCommands: { execute: async () => undefined }, jarvisTools: { get: (n: string) => chromeTools.get(n) }, settingsStore: undefined },
+      log: { info: vi.fn(), warn: vi.fn() },
+    } as unknown as FastifyRequest;
+    decide.mockClear();
+    verify.mockClear();
+    const chromeOpened = await browserDo.execute({ goal: 'Open YouTube', url: 'https://www.youtube.com/', surface: 'chrome' }, chromeRequest, new AbortController().signal);
+    expect(chromeOpened).toMatchObject({ status: 'completed', browser: 'external browser (Chrome)', tabId: 'tab-1', steps: 1 });
+    expect(decide).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
   });
 });

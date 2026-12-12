@@ -1409,7 +1409,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
     const agent = createBrowserAgent(
       { decide: async () => ({ operation: 'click', targetIndex: 0, confidence: 1 }) },
-      { generateText: async () => null, verifyCompletion: async () => true },
+      { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
     );
     const browserDo = createBrowserAgentModule(agent).tools.find((t) => t.name === 'browser_do')!;
     const { app, registry, tool } = setup([], { tools: [browserDo] });

@@ -1839,8 +1839,9 @@ export function isJarvisActivityEvent(value) {
   return value.type === 'tool-call-started'
     ? Object.keys(value).every((key) => ['type', 'activityId', 'source', 'toolName', 'messageId'].includes(key))
     : Object.keys(value).every((key) =>
-      ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId'].includes(key)) &&
-      ['ok', 'refused', 'error'].includes(value.outcome);
+      ['type', 'activityId', 'source', 'toolName', 'outcome', 'messageId', 'status'].includes(key)) &&
+      ['ok', 'refused', 'error'].includes(value.outcome) &&
+      (value.status === undefined || value.status === 'opened_unverified');
 }
 
 const wakeTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
