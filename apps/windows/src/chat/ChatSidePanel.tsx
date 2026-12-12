@@ -2,7 +2,7 @@ import { PaneResizer } from "./PaneResizer";
 import { type CSSProperties } from "react";
 import { motion } from "motion/react";
 import { Stack, X, Globe, Plus, Columns, Rows, RowsPlusBottom, Square } from "@phosphor-icons/react";
-import { IconButton } from "../ui/Controls";
+import { IconButton } from "../design/Buttons";
 import { GeneratedResult } from "./GeneratedResult";
 import { BrowserPane } from "./BrowserPane";
 import type { PanelTabs } from "./usePanelTabs";

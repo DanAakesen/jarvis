@@ -1,5 +1,5 @@
 import { Children, Fragment, cloneElement, isValidElement, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent, type MouseEvent, type PointerEvent, type ReactElement, type ReactNode } from "react";
-import { densities, readDensity, setDensity, watchDensity } from "./density.mjs";
+import { chooseDensity, densities, readDensity, watchDensity } from "./density.mjs";
 import { Check, Columns as ColumnsIcon } from "@phosphor-icons/react";
 import { Menu, MenuRow } from "./Menu";
 import { arrange, moveColumn, readColumns, writeColumns, type ColumnChoice } from "./table-columns.mjs";
@@ -75,7 +75,7 @@ export function Columns({ id, children }: { id: string; children: ReactElement<P
         onSelect={() => save({ ...choice, hidden: hidden ? choice.hidden.filter(name => name !== key) : [...choice.hidden, key] })}>{names[i]}</MenuRow>; })}
       <MenuRow disabled={!choice.order.length && !choice.hidden.length && !Object.keys(choice.widths).length} onSelect={() => { save({ order: [], hidden: [], widths: {} }); setMenu(null); }}>Reset columns</MenuRow>
       <div className="jv-menu-head">Row height, every table</div>
-      {densities.map(([name, text]) => <MenuRow key={name} checked={density === name} onSelect={() => setDensity(name)}>{text}</MenuRow>)}
+      {densities.map(([name, text]) => <MenuRow key={name} checked={density === name} onSelect={() => chooseDensity(name)}>{text}</MenuRow>)}
     </Menu>}
   </>;
 }

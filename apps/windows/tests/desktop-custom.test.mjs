@@ -40,3 +40,17 @@ test("Home: Activity draws each tile its own way by default, and a task or note 
   assert.deepEqual(bare.items.find(item => item.id === "tasks").off, ["priority", "list", "due"]);
   assert.equal(activity(bare).off.length, 7);
 });
+
+test("density follows the account's step, and an old comfortable keeps this PC's finer step", async () => {
+  const { followShared, readDensity, sharedDensity } = await import("../src/design/density.mjs");
+  const store = new Map(), local = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+  followShared("spacious", local);
+  assert.equal(readDensity(local), "spacious");
+  local.setItem("jarvis.windows.density.v1", "standard");
+  followShared("spacious", local);
+  assert.equal(readDensity(local), "standard", "an unchanged account value leaves a step picked since");
+  followShared("comfortable", local);
+  assert.equal(readDensity(local), "standard");
+  assert.equal(sharedDensity("standard", ["compact", "cosy", "standard", "spacious"]), "standard");
+  assert.equal(sharedDensity("standard"), "comfortable");
+});

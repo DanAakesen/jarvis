@@ -1,5 +1,5 @@
-// The design system ships four accent themes. The app lets the user pick any accent colour,
-// so a design-system page takes the theme whose hue is nearest to that colour.
+// The design system ships four accent themes. The app lets the owner pick any accent colour, so the page takes the
+// theme whose hue is nearest to that colour for everything the accent does not decide (own-theme.mjs does the rest).
 const hues = { red: 5, orange: 33, teal: 172, blue: 216 };
 
 /** Hue of a #rgb or #rrggbb colour in degrees; null for greys and anything else.
@@ -26,14 +26,4 @@ export function nearestTheme(colour) {
 /** Whether two colours are the same hex value, whatever their capitals. */
 export function sameColour(a, b) {
   return typeof a === "string" && typeof b === "string" && a.trim().toLowerCase() === b.trim().toLowerCase();
-}
-
-/** The owner's own theme, when the accent in use is not the colour of a standard theme: the accent, the secondary
- * colour as saved (null when it follows the default) and the orb. Null while a standard theme is in use.
- * @param {Record<string, unknown>} effective @param {Record<string, unknown>} saved @param {{primary:string}[]} presets */
-export function customTheme(effective, saved, presets) {
-  const accent = effective.accent;
-  if (typeof accent !== "string" || !/^#[0-9a-f]{6}$/i.test(accent) || presets.some(preset => sameColour(preset.primary, accent))) return null;
-  const second = saved["accent-secondary"];
-  return { accent: accent.toUpperCase(), "accent-secondary": typeof second === "string" ? second : null, "app-icon": String(effective["app-icon"] ?? "orange") };
 }

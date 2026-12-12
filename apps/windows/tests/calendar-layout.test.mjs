@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 process.env.TZ="Europe/Copenhagen";
-const {lanes,moved,isoWeek}=await import("../src/calendar/calendar-layout.mjs");
+const {lanes,moved,isoWeek,changed}=await import("../src/calendar/calendar-layout.mjs");
 
 test("overlapping entries share columns; entries that only touch do not",()=>{
   const placed=lanes([{id:"a",from:9,to:11},{id:"b",from:10,to:12},{id:"c",from:11,to:12},{id:"d",from:12,to:13}]);
@@ -18,4 +18,10 @@ test("a drop keeps the length: whole days across a clock change, or a new start 
 });
 test("week numbers follow ISO 8601 at the turn of the year",()=>{
   assert.deepEqual(["2026-12-07","2026-12-31","2027-01-03","2027-01-04"].map(isoWeek),[50,53,53,1]);
+});
+
+test("turning the work calendar switch is a change to save", () => {
+  const event={subject:"Review",start:"2026-01-05T09:00",end:"2026-01-05T10:00",allDay:false,workMirror:true};
+  assert.equal(changed({...event,workMirror:false},event),1);
+  assert.equal(changed(event,event),0);
 });

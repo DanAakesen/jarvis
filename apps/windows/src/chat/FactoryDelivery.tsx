@@ -3,6 +3,7 @@ import { ArrowClockwise, ArrowSquareOut, Check, GitMerge, Warning } from "@phosp
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { fallbackStages, previewDelivery, validStatus, type Delivery } from "../factory/delivery";
 import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
+import { Loading } from "../design/Loading";
 import { GitHubActions } from "../factory/GitHubActions";
 import { knownActions } from "../factory/github-actions.mjs";
 
@@ -97,8 +98,8 @@ function FactoryEvidence({ account, id, view, runId }: { account: string | null;
   }, [view, runId, number]);
   const read = useWorkspaceRead(account, "factoryPullRequest", { id, view, ...(view === "log" && runId ? { runId } : {}) }, preview, validDetail);
   const data = read.data as Record<string, unknown> | undefined;
-  if (read.loading && !data) return <p className="jv-fac-note" role="status"><span className="jv-wait">Loading pull request {view}…</span></p>;
-  if (read.error) return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Try again</button></p>;
+  if (read.loading && !data) return <div className="jv-fac-note"><Loading shape="text" rows={4} bare /></div>;
+  if (read.error) return <p className="jv-fac-note is-bad" role="alert">{read.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={read.refresh}>Retry</button></p>;
   if (!data) return null;
   if (view === "diff") {
     const files = Array.isArray(data.files) ? data.files as { path: string; status: string; additions: number | null; deletions: number | null; patch: string; patchUnavailable: boolean; patchTruncated: boolean }[] : [];

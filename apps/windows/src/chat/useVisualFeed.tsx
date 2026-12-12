@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Camera, Monitor, X } from "@phosphor-icons/react";
-import { Button, IconButton, SelectField } from "../ui/Controls";
+import { Button, IconButton, SelectField } from "../design/Buttons";
 import { devicePreferences } from "../ui/device-preferences";
 
 type Choice = {id:string;name:string};

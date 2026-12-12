@@ -2,6 +2,7 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "../design/tokens.css";
 import "../design/components.css";
+import "../design/polish.css";
 import "./home.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Hash, MagicWand, PencilSimple, Plus, SquaresFour, Table } from "@phosphor-icons/react";
@@ -12,7 +13,6 @@ import type { PreviewChat } from "../chat/usePreviewChat";
 import { Menu, MenuRow } from "../design/Menu";
 import { LayoutsMenu } from "../design/LayoutsMenu";
 import { chartTypes, type ChartType } from "../design/charts";
-import { useDesignTheme } from "../design/useDesignTheme";
 import { ThemeButton } from "./ThemeButton";
 import type { AppearanceController } from "../ui/useAppearance";
 import { clock, Empty, Fresh, WidgetContext, type WidgetControls } from "../design/Widget";
@@ -56,7 +56,6 @@ export function HomeView({ account, appearance, library, chat, reduced, records,
   const [saveError, setSaveError] = useState("");
   const input = useRef<HTMLTextAreaElement>(null), scroll = useRef<HTMLDivElement>(null), grid = useRef<HTMLDivElement>(null), add = useRef<HTMLButtonElement>(null);
   const today = localDate();
-  useDesignTheme();
   const editing = !!draft, layout = draft ?? saved;
   const live = useRef({ saved, draft });
   live.current = { saved, draft };
@@ -167,6 +166,15 @@ export function HomeView({ account, appearance, library, chat, reduced, records,
   const shown = shownItems(layout), hidden = layout.items.filter(item => item.hidden);
   const date = useMemo(() => new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" }).format(new Date(today + "T12:00:00")), [today]);
   const offline = library.remote && !library.connected;
+  // The day in a line beside the date: what is overdue, what is due today and what comes next by the clock.
+  const openTasks = library.tasks.items.filter(task => !task.done), overdue = openTasks.filter(task => !!task.due && task.due < today).length;
+  const dueToday = openTasks.filter(task => task.due === today), hour = new Date().toTimeString().slice(0, 5);
+  const next = dueToday.filter(task => task.time >= hour).sort((a, b) => a.time.localeCompare(b.time))[0];
+  const brief = [
+    overdue > 0 && <b key="late" className="is-late">{overdue} overdue</b>,
+    dueToday.length > 0 ? <span key="due">{dueToday.length} due today</span> : openTasks.length > 0 && !overdue && <span key="due">Nothing due today</span>,
+    next && <span key="next" className="jv-trunc">next {next.time} {next.title.replace(/\*\*|__|`/g, "")}</span>,
+  ].filter(Boolean);
 
   return <HomeRefresh.Provider value={tick}>
     <div className={"jv jv-home-page" + (editing ? " is-editing" : "") + (leaving ? " is-leaving" : "") + (dragging ? " is-dragging" : "")}
@@ -174,6 +182,7 @@ export function HomeView({ account, appearance, library, chat, reduced, records,
       <header className="jv-pagehead">
         <h1><time dateTime={today}>{date}</time></h1>
         <Fresh state={offline ? "stale" : undefined}>{offline ? "Offline · read " + clock(read) : "Read " + clock(read)}</Fresh>
+        {!editing && brief.length > 0 && <span className="jv-sub jv-today">{brief}</span>}
         <span className="jv-grow" />
         {editing ? <>
           <span className="jv-sub jv-hint">Drag to move · corner to resize</span>

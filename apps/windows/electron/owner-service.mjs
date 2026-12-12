@@ -82,7 +82,13 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
         clearDevices(true);
         await rm(file,{force:true});
       }
-      throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : "Jarvis returned HTTP " + response.status + ".");
+      // The server says in a sentence why it refused a request; that is worth more to the owner than the status code.
+      // 404 and 409 keep the plain wording, which the notes and the activity list look for.
+      let reason = "";
+      if (response.status >= 400 && response.status < 500 && ![401, 404, 409].includes(response.status)) {
+        try { const said = await response.clone().json(); reason = [said?.error, said?.message].find(text => typeof text === "string" && text.length > 3 && text !== "Bad Request")?.slice(0, 300) ?? ""; } catch { /* No sentence in the answer. */ }
+      }
+      throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : reason || "Jarvis returned HTTP " + response.status + ".");
     }
     return response;
   }

@@ -1,4 +1,4 @@
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { JarvisLogo } from "../ui/JarvisLogo";
 import { useEffect, useRef, useState } from "react";
 import { ArrowsInSimple, ArrowCircleUp, Minus, Square, CopySimple, X } from "@phosphor-icons/react";

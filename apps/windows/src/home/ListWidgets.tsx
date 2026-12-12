@@ -1,3 +1,4 @@
+import { tick } from "../design/motion";
 import { useCallback, useContext } from "react";
 import { Check, CheckCircle, NotePencil, Plus, PushPin } from "@phosphor-icons/react";
 import { clock, Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
@@ -36,13 +37,14 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create }
     {rows.length ? rows.map(row) : <p className="jv-task jv-task--none">{empty}</p>}</div>;
   const row = (task: Task) => <div className="jv-task" key={task.id} data-done={task.done}>
     {show("priority") && <span className={"jv-prio" + (task.priority === "High" ? " is-high" : task.priority === "Medium" ? " is-medium" : "")} title={task.priority + " priority"} />}
-    <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={(task.done ? "Reopen " : "Complete ") + task.title} onClick={() => library.toggleTask(task.id)}><Check size={12} weight="bold" aria-hidden="true" /></button>
+    <button type="button" className="jv-check" role="checkbox" aria-checked={task.done} aria-label={(task.done ? "Reopen " : "Complete ") + task.title} onClick={event => tick(event.currentTarget, !task.done, () => { void library.toggleTask(task.id); })}><Check size={12} weight="bold" aria-hidden="true" /></button>
     <button type="button" className="jv-task__title jv-grow jv-trunc jv-link" onClick={() => inspect(task.id)}>{task.title}</button>
     {show("list") && <span className="jv-chip">{library.taskScope(task)}</span>}
     {show("due") && <span className={"jv-task__meta" + (!task.done && (task.due < today || task.due === today && !!task.time && task.time < now) ? " is-late" : "")}>{when(task)}{!task.done && task.due < today && <span className="jv-sr"> overdue</span>}</span>}
   </div>;
   const scoped = scope === "All" ? "" : scope.toLowerCase() + " ";
-  return <Widget flush sub="due by today" count={due.length}
+  const any = due.length + done.length + upcoming.length > 0;
+  return <Widget flush sub="due by today" count={due.length} busy={library.loading && any}
     fresh={library.remote && !library.connected ? <Fresh state="stale">Offline copy</Fresh> : undefined}
     controls={<><div className="jv-seg" role="group" aria-label="Scope">{(["All", "Work", "Personal"] as const).map(s =>
       <button type="button" key={s} aria-pressed={s === scope} onClick={() => setScope(s)}>{s}</button>)}</div>
@@ -55,6 +57,7 @@ export function TasksWidget({ library, today, scope, setScope, inspect, create }
         {group("Upcoming", upcoming)}
         {later.length > upcoming.length && <p className="jv-task jv-task--none">{later.length - upcoming.length} more later</p>}
       </div>
+      : library.loading ? <Loading rows={4} />
       : <Empty icon={<CheckCircle size={24} aria-hidden="true" />} title={scope === "All" ? "No tasks with a date" : "No " + scoped + "tasks with a date"} action={<button type="button" className="jv-btn jv-btn--sm" onClick={create}><Plus size={14} aria-hidden="true" />New task</button>}>
         {scope === "All" ? "Tasks with a date appear here: today's first, then the next ones." : "No " + scope.toLowerCase() + " tasks are due or coming up."}</Empty>}
   </Widget>;
@@ -77,11 +80,11 @@ export function NotesWidget({ account, library, today, inspect, create, openNote
     return day === today ? clock(at) : day === addDays(today, -1) ? "Yesterday" : shortDay(day);
   }
   const notes = read.data?.notes ?? [];
-  return <Widget flush sub="recent"
+  return <Widget flush sub="recent" busy={read.loading && !!read.data}
     fresh={read.error && read.data ? <Fresh state="stale">Not updated</Fresh> : undefined}
     controls={<button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="New note" data-tip="New note" onClick={create}><Plus size={15} aria-hidden="true" /></button>}
     footer={<><span>By last change</span><span className="jv-grow" /><button type="button" className="jv-link" onClick={openNotes}>All notes</button></>}>
-    {read.error && !read.data ? <Failed what="notes" error={read.error} retry={read.refresh} /> : !read.data ? <Loading />
+    {read.error && !read.data ? <Failed what="notes" error={read.error} retry={read.refresh} /> : !read.data ? <Loading rows={4} />
       : notes.length ? <div className="jv-scroll">{notes.map(note => {
         const body = local.find(item => item.id === note.path)?.body.replace(/^---[\s\S]*?---\s*/, "").replace(/[#*_>`\[\]]/g, "").replace(/\s+/g, " ").trim();
         return <button type="button" className="jv-note" key={note.path} onClick={() => inspect(note.path)}>

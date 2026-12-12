@@ -47,7 +47,7 @@ function Readings({ range }: { range: Range }) {
   }, [range, version]);
   const units = [...new Set(values.map(r => r.unit))], currentUnit = units.includes(unit) ? unit : units[0];
   const rows = values.filter(r => r.unit === currentUnit), i = picked !== null && picked < rows.length ? picked : rows.length - 1, selected = rows[i];
-  if (busy) return <Loading />;
+  if (busy) return <Loading shape="chart" bare />;
   if (error) return <Failed what="the measurements" error={error} retry={() => setVersion(n => n + 1)} />;
   if (!selected) return <Empty icon={<Scales aria-hidden="true" />} title="No measurements in this range" />;
   return <div className="jv-hl-measure">
@@ -75,7 +75,7 @@ export function BodyTrends({ account }: { account: string | null }) {
       {!!ranges.length && <select className="jv-select" aria-label="Metric and year" value={String(ranges.indexOf(range))} onChange={e => setIndex(e.target.value)}>{ranges.map((r, i) => <option key={r.metric_name + r.first_date} value={i}>{label(r.metric_name)} · {r.first_date.slice(0, 4)}</option>)}</select>}{place.tools}</header>
     <div className="jv-panel__body">
       {range ? <Readings key={range.metric_name + range.first_date} range={range} /> : catalog.error ? <Failed what="the measurements" error={catalog.error} retry={catalog.refresh} />
-        : catalog.loading ? <Loading /> : <Empty icon={<Scales aria-hidden="true" />} title="No measurements recorded" />}
+        : catalog.loading ? <Loading shape="chart" bare /> : <Empty icon={<Scales aria-hidden="true" />} title="No measurements recorded" />}
     </div>{place.corners}
   </section>;
 }

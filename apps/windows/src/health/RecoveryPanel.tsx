@@ -1,3 +1,4 @@
+import { rolled } from "../design/Roll";
 import { useRef, useState, useSyncExternalStore, type FormEvent, type RefObject } from "react";
 import { CheckCircle, Heartbeat, MinusCircle, UserCircle, WarningCircle, X } from "@phosphor-icons/react";
 import { Menu, MenuRow } from "../design/Menu";
@@ -54,7 +55,7 @@ export function Recovery() {
         return <div className="jv-hl-rec" key={row.name}>
           <div className="jv-hl-rec__head"><span title={row.what}>{row.name}</span>
             {at && Icon && <span className={"jv-status jv-status--" + at.tone}><Icon weight="fill" aria-hidden="true" />{at.name}</span>}</div>
-          <div className="jv-hl-rec__now"><b className="num-md">{row.format(row.now)}{row.unit && <small className="jv-unit">{row.unit}</small>}</b>
+          <div className="jv-hl-rec__now"><b className="num-md">{rolled(row.format(row.now))}{row.unit && <small className="jv-unit">{row.unit}</small>}</b>
             <span className="jv-faint">{row.late ? "last reading " + dayText(row.late) : row.week ? "7-day average" : "latest"}</span>
             {row.trend.length > 1 && <Spark mark={type as Mark} data={row.trend} width={84} height={26} label={row.name + " over the last " + view.text} />}</div>
           {scale && at && <Levels names={scale.names} tones={scale.tones} index={at.index} share={at.share} cuts={scale.cuts.map(row.format)}

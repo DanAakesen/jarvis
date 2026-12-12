@@ -1,37 +1,48 @@
 import { useSyncExternalStore, useState, type CSSProperties } from "react";
-import { densities, readDensity, setDensity, watchDensity } from "../design/density.mjs";
-import { Check, ArrowCounterClockwise, ArrowsClockwise, WarningCircle } from "@phosphor-icons/react";
+import { chooseDensity, densities, readDensity, watchDensity } from "../design/density.mjs";
+import { useThemes } from "../design/useThemes";
+import { cleanThemes, lookKeys, lookOf, sameLook, themeChange, themeId, themeInUse, themeList, withTheme, withoutTheme, type Theme } from "../design/themes.mjs";
+import { Check, ArrowCounterClockwise, ArrowsClockwise, Plus, WarningCircle } from "@phosphor-icons/react";
 import type { AppearanceController } from "./useAppearance";
 import { Range, Row, Section, Toggle } from "../settings/parts";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import "../design/settings.css";
 
-const labels:Record<string,string>={accent:"Primary colour","accent-secondary":"Secondary colour", theme:"Display mode","card-glow":"Card glow","card-glow-color":"Custom glow colour","surface-page":"Page backdrop","surface-card":"Cards and sections","surface-control":"Buttons and toggles","surface-selected":"Selected controls","surface-field":"Input fields","opening-screen":"Opening screen","background-motion":"Background motion","app-icon":"Orb theme"};
-const human=(key:string)=>labels[key] || key.replace(/^surface-/,"").replace(/-/g," ").replace(/^./,x=>x.toUpperCase());
+const labels:Record<string,string>={accent:"Primary colour","accent-secondary":"Secondary colour", theme:"Display mode","card-glow":"Card glow","card-glow-color":"Custom glow colour",
+  "opening-screen":"Opening screen","background-motion":"Background motion",radius:"Corner radius","theme-id":"Theme"};
+const human=(key:string)=>labels[key] || key.replace(/-/g," ").replace(/^./,x=>x.toUpperCase());
 // One line saying what a setting changes, so nobody has to guess.
 const what:Record<string,string>={
   gradient:"Strength of chart fades, the primary button and the card glow.",
   glass:"How see-through menus, table headers and bars are.",
   frost:"Blur behind those same layers.",
+  glow:"How strong the light at a panel's corner, under the pointer and behind the page is.",
+  radius:"How round panels, buttons and fields are. 24 is the design's own.",
   "card-glow":"A small light at the top-left corner of each panel.",
+  background:"Living aurora: the two theme colours drift behind the panels. Daylight studio: an even backdrop without them.",
+  motion:"Full: as designed. Calm: slower, and nothing drifts or slides in. Reduced: no animation.",
   "background-motion":"A fine dot grid drifting slowly behind the panels.",
-  "opening-screen":"Show the opening screen when Jarvis starts.",
+  "opening-screen":"Open Jarvis with the orb before the first page.",
 };
-const shared=["surface-page","surface-card","surface-control","surface-selected","surface-field","surface-tint"];
 /** The app icon in a theme's colour: the orb at rest, drawn by the same code as the live orb, on the dark tile of the icon. */
 function ThemeIcon({colour, size}: {colour: unknown; size: number}) {
   return <span className="jv-themeicon" style={{width:size,height:size,...(isHex(colour)?{"--accent":colour}:{})} as CSSProperties} aria-hidden="true"><JarvisOrb reduced activity="idle"/></span>;
 }
 const isHex=(value:unknown):value is string=>typeof value==="string"&&/^#[a-f0-9]{6}$/i.test(value);
+const same=(a:AppearanceValue|undefined,b:AppearanceValue|undefined)=>(isHex(a)?a.toUpperCase():a??null)===(isHex(b)?b.toUpperCase():b??null);
+/** The four designed themes as they are before any edit. */
+const originals=themeList(cleanThemes(null));
 
 /** A panel, a button and a floating layer drawn with the values being edited, before they are saved. */
 function FinishPreview({values}: {values: AppearanceValues}) {
   const glow = values["card-glow"] === "custom" ? values["card-glow-color"]
     : values["card-glow"] === "secondary" ? values["accent-secondary"] : values.accent;
   const style = {
-    "--jv-gradient": Number(values.gradient ?? 50) / 100,
-    "--jv-frost": Number(values.frost ?? 20) / 100,
-    "--jv-glass": Number(values.glass ?? 65) / 100,
+    "--jv-gradient": Number(values.gradient ?? 85) / 100,
+    "--jv-frost": Number(values.frost ?? 60) / 100,
+    "--jv-glass": Number(values.glass ?? 48) / 100,
+    "--jv-glowness": Number(values.glow ?? 1),
+    "--jv-radius": Number(values.radius ?? 24) / 24,
     ...(isHex(glow) ? {"--jv-glow": glow} : {}),
   } as CSSProperties;
   return <div className="jv-finish" style={style} aria-hidden="true">
@@ -46,12 +57,18 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
   const draft=c.drafts.appearance;
   const changes=useSyncExternalStore(draft.subscribe,draft.get), setChanges=draft.set;
   const [message,setMessage]=useState("");
+  const [naming,setNaming]=useState<{rename:boolean;text:string}|null>(null);
   const density=useSyncExternalStore(watchDensity,readDensity);
+  const {saved,store}=useThemes(c), themes=themeList(saved);
   const profile=c.profile;
 
   const clashes=c.conflicts(changes,c.baseline,profile?.appearance??{});
   const values={...profile?.effective,...changes};
   const fields=profile?.options.fields ?? {};
+  // The theme in use: the one just picked, the one chosen before, or the designed theme whose colour is in use.
+  const picked=changes["theme-id"];
+  const activeId=typeof picked==="string"?picked:themeInUse(saved,profile?.effective.accent);
+  const active=themes.find(theme=>theme.id===activeId)??null;
   function edit(changed:AppearanceValues) {
     setMessage("");
     setChanges(before=>{
@@ -64,9 +81,59 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
       return next;
     });
   }
+  /** Puts a theme's look in the changes to save. Edits to anything that is not part of a theme stay. */
+  function pick(theme:Theme) {
+    setMessage("");setNaming(null);
+    const look=themeChange(theme.values,fields);
+    setChanges(before=>{
+      const next:AppearanceValues={};
+      for(const [key,value] of Object.entries(before)) if(!lookKeys.includes(key)&&key!=="theme-id") next[key]=value;
+      for(const [key,value] of Object.entries(look)){
+        if(!(key in before))c.baseline[key]=profile?.appearance[key]??null;
+        if(value===null?profile?.appearance[key]!=null:!same(value,profile?.effective[key])) next[key]=value;
+      }
+      // The theme in use is merged with the account's at save time, so it is compared with the account as it is now.
+      c.baseline["theme-id"]=profile?.appearance["theme-id"]??null;
+      if(theme.id!==saved["theme-id"]) next["theme-id"]=theme.id;
+      return next;
+    });
+  }
+  /** The look that would be saved now: what the account holds with the changes on top. */
+  const lookNow=(flat:AppearanceValues)=>lookOf({accent:profile?.effective.accent,"app-icon":profile?.effective["app-icon"],...profile?.appearance,...flat});
   async function save(){
-    try {await c.save(changes);draft.saved(changes);setMessage("Appearance saved.");}
+    const {"theme-id":_theme,...flat}=changes;
+    try {
+      // The theme in use takes the look just saved: that is how a theme is edited. A designed theme back at its own values drops the edit.
+      let next={...saved,"theme-id":activeId};
+      if(active&&(typeof picked==="string"||Object.keys(flat).some(key=>lookKeys.includes(key)))){
+        const look=lookNow(flat), original=originals.find(theme=>theme.id===active.id);
+        if(original&&sameLook(original.values,look)) next=withoutTheme(next,active.id);
+        else if(!sameLook(active.values,look)) next=withTheme(next,{id:active.id,name:active.name,values:look})??next;
+      }
+      // The look, the list and the theme in use go to the account in one save.
+      await store(next,flat);
+      draft.saved(changes);setMessage("Appearance saved.");
+    }
     catch(e){setMessage(e instanceof Error?e.message:"Could not save Appearance.");}
+  }
+  const keep=(next:ReturnType<typeof cleanThemes>)=>store(next).catch(e=>setMessage(e instanceof Error?e.message:"Could not save the themes."));
+  function nameTheme(){
+    const name=naming?.text.trim().slice(0,40);
+    if(!naming||!name) return;
+    if(naming.rename&&active) void keep(withTheme(saved,{id:active.id,name,values:active.values})??saved);
+    else {
+      const id=themeId(saved.themes.map(theme=>theme.id)), next=withTheme({...saved,"theme-id":id},{id,name,values:lookNow(changes)});
+      if(!next){setMessage("There is room for 24 themes. Delete one first.");return;}
+      void keep(next);
+      setChanges(before=>{const {"theme-id":_theme,...rest}=before;return rest;});
+    }
+    setNaming(null);
+  }
+  function remove(theme:Theme&{builtIn:boolean}){
+    void keep(withoutTheme(saved,theme.id));
+    const original=originals.find(item=>item.id===theme.id);
+    if(original) pick(original);
+    else setChanges(before=>{const {"theme-id":_theme,...rest}=before;return before["theme-id"]===theme.id?rest:before;});
   }
   function field(key:string) {
     const schema=fields[key], value=values[key], label=human(key), dirty=key in changes;
@@ -75,8 +142,10 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
       <select className="jv-select" value={String(value??"")} onChange={e=>edit({[key]:e.target.value})}>{schema.enum.map(option=><option key={option} value={option}>{human(option)}</option>)}</select></Row>;
     if(schema.type==="boolean") return <Row key={key} className="appearance-field" label={label} help={what[key]} dirty={dirty}>
       <Toggle checked={value===true} onChange={e=>edit({[key]:e.target.checked})}/></Row>;
+    if(key==="glow") return <Row key={key} className="appearance-field" label={label} help={what[key]} dirty={dirty}>
+      <Range min={0} max={100} step={5} value={Math.round(Number(value??1)*100)} suffix="%" onChange={e=>edit({glow:e.target.valueAsNumber/100})}/></Row>;
     if(schema.minimum!=null && schema.maximum!=null) return <Row key={key} className="appearance-field" label={label} help={what[key]} dirty={dirty}>
-      <Range min={schema.minimum} max={schema.maximum} step={schema.type==="integer" || schema.maximum>1 ? 1:0.01} value={Number(value??schema.minimum)}
+      <Range min={schema.minimum} max={schema.maximum} step={1} value={Number(value??schema.minimum)}
         suffix={["gradient","frost","glass"].includes(key)?"%":""} onChange={e=>edit({[key]:e.target.valueAsNumber})}/></Row>;
     if(!schema.pattern) return null;
     const hex=isHex(value)?value:document.documentElement.dataset.theme==="light"?"#f0f0ef":"#202225";
@@ -85,9 +154,6 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
       <span className={"jv-colour"+(isHex(value)?"":" is-default")} style={{"--swatch":hex} as CSSProperties}><input aria-label={label} type="color" value={hex} onChange={e=>edit({[key]:e.target.value.toUpperCase()})}/></span>
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Reset "+label} title={"Reset "+label} onClick={()=>edit({[key]:null})}><ArrowCounterClockwise/></button></Row>;
   }
-  const mainKeys=["theme","accent","accent-secondary"];
-  const finish=["card-glow","card-glow-color","gradient","frost","glass"];
-  const extra=Object.keys(fields).filter(key=>!key.startsWith("surface-") && ![...mainKeys,...finish,"app-icon"].includes(key));
   const count=Object.keys(changes).length;
   const shown=(v:AppearanceValue)=><>{isHex(v)&&<i style={{backgroundColor:v}}/>}{v===null?"Default":String(v)}</>;
   return <div className="jv jv-page jv-settings-page jv-appearance-page">
@@ -106,34 +172,44 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
             <ArrowsClockwise/>
             <span className="jv-grow"><b>{human(key)} changed on another device</b></span>
             <button type="button" className="jv-btn jv-btn--sm" aria-label={"Use shared "+human(key)} onClick={()=>choice(true)}>Use shared {shown(remote)}</button>
-            <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" aria-label={"Keep my "+human(key)} onClick={()=>choice(false)}>Keep mine {shown(changes[key])}</button>
+            <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" aria-label={"Keep my "+human(key)} onClick={()=>choice(false)}>Keep mine {shown(changes[key] ?? null)}</button>
           </section>;
         })}
         {window.jarvisWindow && <Section><Row plain label={c.account?.name ?? "Connect your Jarvis account"} help={c.account?"Appearance is saved to this account and follows you to your other devices.":"Sign in to change Appearance."}>
           <button type="button" className="jv-btn jv-btn--sm" disabled={c.saving} onClick={()=>{setChanges({});void c.changeAccount();}}>{c.accountActionLabel}</button></Row></Section>}
         {profile && <fieldset className="jv-setfields jv-setcols" disabled={c.saving}>
           <div>
-            <Section title="Theme">
-              <div className="appearance-presets" role="group" aria-label="Orb theme">{profile.options.orbPresets.map(p=><button type="button" key={p.id} aria-pressed={p.id===values["app-icon"]} onClick={()=>edit({"app-icon":p.id,accent:p.primary})}>
-                <ThemeIcon colour={p.primary} size={48}/><span>{p.id===values["app-icon"]&&<Check/>}{p.label}</span></button>)}</div>
-              {mainKeys.map(field)}
+            <Section title="Theme" note="A theme is the two colours and the surface finish. The list of themes is kept on this PC for now.">
+              <div className="appearance-presets" role="group" aria-label="Theme">
+                {themes.map(theme=><button type="button" key={theme.id} aria-pressed={theme.id===activeId} title={theme.name} onClick={()=>pick(theme)}>
+                  <ThemeIcon colour={theme.values.accent} size={48}/><span>{theme.id===activeId&&<Check/>}<span className="jv-trunc">{theme.name}</span></span></button>)}
+                <button type="button" className="appearance-new" onClick={()=>setNaming({rename:false,text:""})}><span className="jv-themeicon is-new" aria-hidden="true"><Plus/></span><span>New theme</span></button>
+              </div>
+              {naming?<Row plain label={naming.rename?"Rename theme":"New theme"} help={naming.rename?"Up to 40 characters.":"Saves the colours and finish shown now under a name of your own."}>
+                <span className="jv-field appearance-name"><input autoFocus maxLength={40} aria-label="Theme name" placeholder="Name" value={naming.text} onChange={e=>setNaming({...naming,text:e.target.value})}
+                  onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();nameTheme();}else if(e.key==="Escape"){e.stopPropagation();setNaming(null);}}}/></span>
+                <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" disabled={!naming.text.trim()} onClick={nameTheme}>{naming.rename?"Rename":"Create theme"}</button>
+                <button type="button" className="jv-btn jv-btn--sm" onClick={()=>setNaming(null)}>Cancel</button></Row>
+              :active?<Row plain label={active.name} help={active.builtIn?active.edited?"A designed theme with your changes.":"A designed theme. Change its colours or finish and save, and it keeps them."
+                  :"Your theme. What you change and save here is saved to it."}>
+                {active.builtIn?active.edited&&<button type="button" className="jv-btn jv-btn--sm" onClick={()=>remove(active)}>Restore original</button>
+                  :<><button type="button" className="jv-btn jv-btn--sm" onClick={()=>setNaming({rename:true,text:active.name})}>Rename</button>
+                    <button type="button" className="jv-btn jv-btn--sm" onClick={()=>remove(active)}>Delete theme</button></>}</Row>
+              :<Row plain label="No theme chosen" help="These colours are not saved as a theme. New theme keeps them under a name."/>}
+              {["theme","accent","accent-secondary"].map(field)}
             </Section>
-            <Section title="Surface finish">
-              <FinishPreview values={values}/>
-              {finish.filter(k=>k!=="card-glow-color"||values["card-glow"]==="custom").map(field)}
-              <Row plain label="Default finish" help="Gradient 50%, frost 20%, glass 65%."><button type="button" className="jv-btn jv-btn--sm" onClick={()=>edit({gradient:50,frost:20,glass:65})}>Restore default finish</button></Row>
-            </Section>
-            <Section title="Density" note="Kept on this PC and applied at once.">
+            <Section title="Presentation">{["background","motion","background-motion","opening-screen"].map(field)}</Section>
+            <Section title="Density" note={fields.density?"Applied at once. Compact or comfortable follows you to your other devices; the finer step is kept on this PC.":"Kept on this PC and applied at once."}>
               <Row plain label="Rows and padding" help="How tall table rows are and how much room panels leave around their content.">
-                <div className="jv-seg" role="group" aria-label="Density">{densities.map(([id,name])=><button type="button" key={id} aria-pressed={density===id} onClick={()=>setDensity(id)}>{name}</button>)}</div></Row>
+                <div className="jv-seg" role="group" aria-label="Density">{densities.map(([id,name])=><button type="button" key={id} aria-pressed={density===id} onClick={()=>void chooseDensity(id)}>{name}</button>)}</div></Row>
             </Section>
           </div>
           <div>
-            <Section title="Background colours" note="These colour the pages that have not moved to the new design yet.">
-              {shared.map(field)}
-              <details><summary>Individual cards</summary>{Object.keys(fields).filter(k=>k.startsWith("surface-")&&!shared.includes(k)).map(field)}</details>
+            <Section title="Surface finish">
+              <FinishPreview values={values}/>
+              {["card-glow","card-glow-color","gradient","frost","glass","glow","radius"].filter(k=>k!=="card-glow-color"||values["card-glow"]==="custom").map(field)}
+              <Row plain label="Default finish" help="Gradient 85%, frost 60%, glass 48%, glow 100%, corners 24."><button type="button" className="jv-btn jv-btn--sm" onClick={()=>edit(themeChange({gradient:85,frost:60,glass:48,glow:1,radius:24},Object.fromEntries(["gradient","frost","glass","glow","radius"].filter(key=>fields[key]).map(key=>[key,fields[key]!]))))}>Restore default finish</button></Row>
             </Section>
-            {extra.length>0&&<Section title="Presentation">{extra.map(field)}</Section>}
           </div>
         </fieldset>}
       </div>

@@ -5,18 +5,28 @@
   --jv-frost: var(--finish-frost, .6);
   --jv-glass: var(--finish-glass, .48);
   --jv-density: .9;
-  --jv-radius: 1;
+  --jv-radius: var(--finish-radius, 1);
   --jv-motion: 1.1;
   --jv-glow: var(--card-glow, var(--accent));
+  --jv-glowness: var(--finish-glow, 1);
+  /* Parts that still read the names from before the design system get the theme's colours through them. */
+  --amber: var(--accent); --secondary: var(--accent-2);
   --jv-bgmotion: 1;
   --jv-fast: calc(120ms * var(--jv-motion)); --jv-base: calc(200ms * var(--jv-motion)); --jv-slow: calc(420ms * var(--jv-motion));
   --jv-ease: cubic-bezier(.2, .7, .2, 1);
+  /* Three levels of depth: the page, a panel resting on it (depth 1, depth 2 under the pointer) and what floats above (--shadow-float). */
+  --jv-depth-1: inset 0 1px 0 0 #ffffff1f, inset 0 -1px 0 0 #00000047, 0 0 0 1px #00000080, 0 3px 6px 0 #00000073, 0 20px 38px -14px #000000;
+  --jv-depth-2: inset 0 1px 0 0 #ffffff2b, inset 0 -1px 0 0 #00000047, 0 0 0 1px #00000080, 0 6px 12px 0 #00000080, 0 30px 54px -16px #000000;
+  --jv-edge: color-mix(in srgb, var(--ink) 22%, transparent); --jv-sheen: #ffffff12; --jv-vignette: #000000b3; --jv-well: #00000033;
   --jv-r-tiny: calc(var(--radius-tiny) * var(--jv-radius)); --jv-r-control: calc(var(--radius-control) * var(--jv-radius));
   --jv-r-card: calc(var(--radius-card) * var(--jv-radius)); --jv-r-surface: calc(var(--radius-surface) * var(--jv-radius));
   --jv-pad: calc(var(--space-4) * var(--jv-density)); --jv-gap: calc(var(--space-3) * var(--jv-density)); --jv-row: calc(var(--size-row) * var(--jv-density));
   font-family: var(--font-sans); font-size: 13px; line-height: 18px; color: var(--ink); letter-spacing: 0;
 }
 html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
+/* Motion in Appearance. Calm: everything takes longer, and polish.css drops what moves on its own. */
+html[data-motion=calm] .jv { --jv-motion: 1.7; }
+html[data-theme=light] .jv { --jv-depth-1: 0 0 0 1px #1a14100a, 0 2px 4px 0 #1a14101a, 0 18px 34px -18px #1a141066; --jv-depth-2: 0 0 0 1px #1a14100a, 0 4px 8px 0 #1a14101f, 0 28px 48px -18px #1a141080; --jv-sheen: transparent; --jv-vignette: #1a141014; --jv-well: #1a141008; }
 .jv *, .jv *::before, .jv *::after { box-sizing: border-box; }
 /* :where keeps these resets weaker than every component class below. */
 .jv :where(button, input, select, textarea) { font: inherit; color: inherit; }
@@ -39,7 +49,16 @@ html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
 
 .jv-cols { display: grid; gap: var(--jv-gap); min-height: 0; }
 
-.jv-panel { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--jv-r-card); background: radial-gradient(180px 72px at 0 0, color-mix(in srgb, var(--jv-glow) calc(var(--jv-gradient) * 16%), transparent), transparent), var(--jv-tint, var(--surface)); border: 1px solid var(--line); box-shadow: var(--shadow-card); }
+/* A panel rests on the page with a shadow and a lit top edge. Under the pointer it lifts, and a soft light follows the pointer across it
+   (design/pointer.ts writes --mx and --my; --jv-spot fades the light in and out). */
+@property --jv-spot { syntax: "<number>"; inherits: false; initial-value: 0; }
+.jv-panel { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--jv-r-card);
+  background: radial-gradient(300px circle at var(--mx, 50%) var(--my, 0px), color-mix(in srgb, var(--jv-glow) calc(var(--jv-spot) * var(--jv-glowness) * (2.5% + var(--jv-gradient) * 3.5%)), transparent), transparent 72%),
+    radial-gradient(180px 72px at 0 0, color-mix(in srgb, var(--jv-glow) calc(var(--jv-gradient) * var(--jv-glowness) * 16%), transparent), transparent),
+    linear-gradient(180deg, var(--jv-sheen), transparent 150px), var(--jv-tint, var(--surface));
+  border: 1px solid var(--line); box-shadow: var(--jv-depth-1); transition: box-shadow var(--jv-base) var(--jv-ease), border-color var(--jv-base) var(--jv-ease), --jv-spot var(--jv-slow) var(--jv-ease); }
+.jv-panel:where(:hover) { --jv-spot: 1; border-color: var(--jv-edge); box-shadow: var(--jv-depth-2); }
+html[data-motion=reduced] .jv-panel { transition: none; }
 .jv-panel::after { content: ""; position: absolute; left: var(--jv-r-card); top: -1px; width: 120px; height: 1px; pointer-events: none; background: linear-gradient(90deg, var(--jv-glow), transparent); opacity: calc(.25 + var(--jv-gradient) * .6); }
 .jv-panel--plain { background: var(--jv-tint, var(--surface)); } .jv-panel--plain::after { display: none; }
 .jv-panel__head { flex: none; display: flex; align-items: center; gap: var(--space-2); min-height: 40px; padding: 0 var(--space-2) 0 var(--jv-pad); border-bottom: 1px solid var(--line); }
@@ -47,7 +66,7 @@ html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
 .jv-sub { color: var(--ink-faint); font-size: 12px; white-space: nowrap; }
 .jv-panel__body { padding: var(--jv-pad); display: flex; flex-direction: column; gap: var(--jv-gap); min-width: 0; min-height: 0; flex: 1; }
 .jv-panel__body--flush { padding: 0; gap: 0; }
-.jv-panel__foot { flex: none; display: flex; align-items: center; gap: var(--space-3); min-height: 32px; padding: 0 var(--jv-pad); border-top: 1px solid var(--line); color: var(--ink-faint); font-size: 12px; }
+.jv-panel__foot { flex: none; display: flex; align-items: center; gap: var(--space-3); min-height: 32px; padding: 0 var(--jv-pad); border-top: 1px solid var(--line); background: var(--jv-well); color: var(--ink-faint); font-size: 12px; }
 .jv-float { border-radius: var(--jv-r-surface); background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .62) * 100%), transparent); -webkit-backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2); backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2); box-shadow: var(--shadow-float); }
 .jv-menu { padding: 6px; min-width: 200px; }
 @media (prefers-reduced-transparency: reduce) { .jv-float, .jv-table th, .jv-tabbar { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; } }
@@ -114,7 +133,7 @@ html[data-motion=reduced] .jv-live * { animation: none; opacity: 1; } html[data-
 .jv-delta.is-good { color: var(--positive); } .jv-delta.is-bad { color: var(--critical); }
 .jv-kbd { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: var(--jv-r-tiny); border: 1px solid var(--line); background: var(--fill-control); color: var(--ink-muted); font-size: 11px; font-weight: 500; }
 
-.jv-check { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: transparent; box-shadow: inset 0 0 0 1.5px var(--line-strong); color: transparent; display: grid; place-items: center; transition: background var(--jv-fast); }
+.jv-check { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: calc(4px * var(--jv-radius, 1)); background: transparent; box-shadow: inset 0 0 0 1.5px var(--line-strong); color: transparent; display: grid; place-items: center; transition: background var(--jv-fast); }
 .jv-check[aria-checked="true"] { background: var(--accent); box-shadow: none; color: var(--on-accent); } .jv-check svg { width: 12px; height: 12px; }
 
 .jv-field { display: flex; align-items: center; gap: 6px; height: var(--size-control); padding: 0 var(--space-2); border-radius: var(--jv-r-control); background: var(--fill-field); border: 1px solid var(--line); color: var(--ink-muted); transition: border-color var(--jv-fast); }
@@ -161,7 +180,10 @@ html[data-motion=reduced] .jv-live * { animation: none; opacity: 1; } html[data-
 html[data-motion=reduced] .jv-svg :is(.jv-mark, .jv-stroke) { animation: none; transition: none; }
 @media (prefers-reduced-motion: reduce) { .jv-svg :is(.jv-mark, .jv-stroke) { animation: none; transition: none; } }
 /* A meter fills once, and moves to a new value in base time. */
-.jv-kpi__bar i, .jv-split i { transform-origin: 0 50%; animation: jv-fill var(--jv-slow) var(--jv-ease) both; transition: width var(--jv-base) var(--jv-ease), flex-grow var(--jv-base) var(--jv-ease); }
+.jv-split i { transform-origin: 0 50%; animation: jv-fill var(--jv-slow) var(--jv-ease) both; transition: width var(--jv-base) var(--jv-ease), flex-grow var(--jv-base) var(--jv-ease); }
+/* A bar is as wide as its track and slides to its value, so a new value costs no layout. */
+.jv-kpi__bar i { animation: jv-fill-bar var(--jv-slow) var(--jv-ease) both; transition: transform var(--jv-base) var(--jv-ease); }
+@keyframes jv-fill-bar { from { transform: translateX(-100%); } }
 @keyframes jv-fill { from { transform: scaleX(0); } }
 html[data-motion=reduced] :is(.jv-kpi__bar, .jv-split) i { animation: none; transition: none; }
 @media (prefers-reduced-motion: reduce) { :is(.jv-kpi__bar, .jv-split) i { animation: none; transition: none; } }
@@ -201,7 +223,7 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-kpi__value { display: flex; align-items: baseline; gap: var(--space-2); white-space: nowrap; }
 .jv-kpi__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: 4px; color: var(--ink-faint); font-size: 12px; white-space: nowrap; }
 .jv-widget .jv-kpi { overflow: hidden; } .jv-menu[hidden] { display: none !important; }
-.jv-kpi__bar { height: 4px; margin: 5px 0 0; border-radius: 2px; background: var(--track); overflow: hidden; } .jv-kpi__bar i { display: block; width: calc(var(--v) * 1%); height: 100%; border-radius: 2px; background: var(--c, var(--data-1)); }
+.jv-kpi__bar { height: 4px; margin: 5px 0 0; border-radius: 2px; background: var(--track); overflow: hidden; } .jv-kpi__bar i { display: block; width: 100%; transform: translateX(calc(var(--v) * 1% - 100%)); height: 100%; border-radius: 2px; background: var(--c, var(--data-1)); }
 /* A bar against a target says where the figure stands: green on target, amber close, red behind. Status colours, never chart colours. */
 .jv-kpi__bar.is-positive { --c: var(--positive); } .jv-kpi__bar.is-caution { --c: var(--caution); } .jv-kpi__bar.is-critical { --c: var(--critical); }
 .jv-kpis { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); } .jv-kpis > * + * { border-left: 1px solid var(--line); }
@@ -222,7 +244,7 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-day { position: relative; height: calc(var(--lanes, 1) * 26px + 4px); background: linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / calc(100% / var(--hours, 12)) 100%; border-bottom: 1px solid var(--line-strong); }
 .jv-day__event { position: absolute; top: calc(var(--lane, 0) * 26px + 3px); height: 22px; left: calc(var(--from) * 1%); width: calc(var(--len) * 1% - 2px); min-width: 4px; display: flex; align-items: center; padding: 0 6px; border-radius: var(--jv-r-tiny); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); color: var(--ink); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; } .jv-day__event span { min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* A name stays inside its block: with events back to back, names that spill run into each other. The agenda below has every name. */
-.jv-day__event.is-task { background: var(--fill-selected); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink-muted) 45%, transparent); } .jv-day__event.is-past { opacity: .5; }
+.jv-day__event.is-task { background: var(--fill-selected); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink-muted) 45%, transparent); } .jv-day__event.is-past { background: color-mix(in srgb, var(--accent) 7%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent); color: var(--ink-muted); }
 .jv-day__now { position: absolute; top: -3px; bottom: -3px; left: calc(var(--at) * 1%); width: 1.5px; background: var(--critical); } .jv-day__now::before { content: ""; position: absolute; top: -2px; left: -2.5px; width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--critical); }
 .jv-day__hours { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 
@@ -240,7 +262,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-toast { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: 2px 4px 2px var(--space-3); border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: var(--shadow-float); font-size: 13px; }
 .jv-empty { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); padding: var(--space-7) var(--space-5); text-align: center; color: var(--ink-muted); } .jv-empty > svg { width: 24px; height: 24px; color: var(--ink-faint); }
-.jv-skel { border-radius: var(--jv-r-tiny); background: linear-gradient(90deg, var(--track) 30%, var(--fill-selected) 50%, var(--track) 70%) 0 / 200% 100%; animation: jv-shimmer calc(1.4s / max(var(--jv-motion), .01)) linear infinite; }
 
 .jv-widgets { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--jv-gap); align-items: start; }
 .jv-widget { grid-column: span var(--w, 4); height: var(--h, auto); }
@@ -323,7 +344,7 @@ html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .3
 .jv-week__hours, .jv-week__day { position: relative; min-height: 0; }
 .jv-week__hours span { position: absolute; right: 6px; top: calc(var(--s) / 12 * 100%); transform: translateY(-50%); font-size: 10px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .jv-week__day { border-left: 1px solid var(--line); border-bottom: 1px solid var(--grid); background: linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 100% calc(100% / 12); }
-.jv-week__day span { position: absolute; left: 2px; right: 2px; top: calc(var(--s) / 12 * 100% + 1px); height: max(calc(var(--d) / 12 * 100% - 2px), 13px); padding: 0 3px; border-radius: 2px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--data-1) 55%, transparent); background: color-mix(in srgb, var(--data-1) 24%, var(--surface)); color: var(--ink); font-size: 10px; line-height: 13px; font-weight: 500; overflow: hidden; white-space: nowrap; } .jv-week__day span.is-past { opacity: .5; }
+.jv-week__day span { position: absolute; left: 2px; right: 2px; top: calc(var(--s) / 12 * 100% + 1px); height: max(calc(var(--d) / 12 * 100% - 2px), 13px); padding: 0 3px; border-radius: 2px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--data-1) 55%, transparent); background: color-mix(in srgb, var(--data-1) 24%, var(--surface)); color: var(--ink); font-size: 10px; line-height: 13px; font-weight: 500; overflow: hidden; white-space: nowrap; } .jv-week__day span.is-past { background: color-mix(in srgb, var(--data-1) 10%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--data-1) 30%, transparent); color: var(--ink-muted); }
 .jv-week__day u { position: absolute; left: 0; right: 0; top: calc(var(--s) / 12 * 100%); height: 1px; background: var(--critical); } .jv-week__day u::before { content: ""; position: absolute; left: -3px; top: -2px; width: 5px; height: 5px; border-radius: 50%; background: var(--critical); }
 
 .jv-note { display: flex; flex-direction: column; gap: 1px; padding: 7px var(--jv-pad); border-bottom: 1px solid var(--line); min-width: 0; } .jv-note:last-child { border-bottom: 0; } .jv-note:hover { background: var(--fill-control); }
@@ -346,8 +367,42 @@ html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .3
 .jv-dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--positive); vertical-align: 1px; }
 .jv-dot.is-caution { background: var(--caution); } .jv-dot.is-critical { background: var(--critical); }
 .jv-link { padding: 0; border: 0; background: none; color: inherit; text-align: left; } .jv-link:hover { color: var(--accent-ink); }
+.jv-selectfield { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; font-size: 12px; color: var(--ink-muted); white-space: nowrap; }
 .jv-select { height: var(--size-control-sm); max-width: 220px; padding: 0 var(--space-2); border: 1px solid var(--line); border-radius: var(--jv-r-control); background: var(--fill-field); font-size: 12px; }
-.jv-loading { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--jv-pad); }
+/* Loading, one rule for every page (src/design/Loading.tsx). First time: the outline of what is coming, breathing.
+   Later reads: what is on screen stays, dimmed (.jv-stale), and a line runs under the card's title (.jv-refresh).
+   No "Loading…" rows; words only after five seconds or on failure. Reduced motion: no pulse and no running line. */
+.jv-loading { flex: 1; display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; min-height: 0; padding: var(--jv-pad); }
+.jv-loading.is-bare { padding: 0; }
+.jv-loading__shape { flex: 1; display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; min-height: 0; overflow: hidden; animation: jv-ph-pulse 1.5s ease-in-out infinite; }
+.jv-loading__slow { flex: none; margin: 0; font-size: 12px; color: var(--ink-muted); }
+@keyframes jv-ph-pulse { 50% { opacity: .45; } }
+.jv-ph { display: block; flex: none; height: 10px; max-width: 100%; border-radius: var(--jv-r-tiny); background: var(--track); }
+.jv-ph--sm { height: 8px; } .jv-ph--lg { height: 22px; } .jv-ph--dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 1px; }
+.jv-ph--control { width: 132px; height: 26px; border-radius: var(--jv-r-control); }
+.jv-loading--chart .jv-loading__shape { min-height: 72px; }
+.jv-loading--chart svg { flex: 1; display: block; width: 100%; height: 100%; min-height: 72px; }
+.jv-loading--chart line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.jv-loading--chart polyline { fill: none; stroke: var(--track); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.jv-loading--graph { align-items: center; justify-content: center; } .jv-loading--graph .jv-loading__shape { flex: none; width: min(420px, 70%); }
+.jv-loading--graph svg { display: block; width: 100%; height: auto; overflow: visible; } .jv-loading--graph line { stroke: var(--line-strong, var(--line)); stroke-width: 1; vector-effect: non-scaling-stroke; } .jv-loading--graph circle { fill: var(--track); }
+.jv-loading--tiles .jv-loading__shape { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); align-content: start; }
+.jv-ph-tile { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) 0; min-width: 0; }
+.jv-loading--rows .jv-loading__shape, .jv-loading--table .jv-loading__shape, .jv-loading--form .jv-loading__shape { gap: 0; }
+.jv-ph-row { display: flex; align-items: flex-start; gap: var(--space-3); padding: 11px 0; border-bottom: 1px solid var(--line); } .jv-ph-row:last-child { border-bottom: 0; }
+.jv-ph-row > span { flex: 1; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.jv-ph-cells { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: var(--space-4); align-items: center; height: 34px; border-bottom: 1px solid var(--line); } .jv-ph-cells:last-child { border-bottom: 0; }
+.jv-ph-field { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); min-height: 44px; border-bottom: 1px solid var(--line); } .jv-ph-field:last-child { border-bottom: 0; }
+.jv-ph--wait { display: inline-block; width: 72px; animation: jv-ph-pulse 1.5s ease-in-out infinite; }
+.jv-kpi:has(.jv-ph--wait) .jv-kpi__value .num-lg { min-width: 56px; border-radius: var(--jv-r-tiny); background: var(--track); color: transparent; animation: jv-ph-pulse 1.5s ease-in-out infinite; }
+.jv-refresh { position: relative; }
+.jv-refresh::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; pointer-events: none; background: linear-gradient(90deg, transparent, var(--accent) 50%, transparent) no-repeat -60% 0 / 36% 100%; animation: jv-refresh-run 1.2s cubic-bezier(.45, 0, .55, 1) infinite; }
+.jv-refresh--top::after { top: 0; bottom: auto; z-index: 3; }
+@keyframes jv-refresh-run { to { background-position: 160% 0; } }
+/* The dimming waits half a second, so the re-reads a page does on its own every 30 to 60 seconds do not make its cards blink. */
+.jv-stale { opacity: .5; transition: opacity .25s ease .5s; } .jv-panel__body { transition: opacity .2s ease; }
+html[data-motion=reduced] :is(.jv-loading__shape, .jv-ph--wait, .jv-kpi:has(.jv-ph--wait) .num-lg) { animation: none; } html[data-motion=reduced] .jv-refresh::after { display: none; } html[data-motion=reduced] .jv-stale { transition: none; }
+@media (prefers-reduced-motion: reduce) { :is(.jv-loading__shape, .jv-ph--wait, .jv-kpi:has(.jv-ph--wait) .num-lg) { animation: none; } .jv-refresh::after { display: none; } .jv-stale { transition: none; } }
 .jv-empty { flex: 1; justify-content: center; padding: var(--space-5); font-size: 13px; } .jv-empty strong { color: var(--ink); font-weight: 600; }
 .jv-empty > svg.is-critical { color: var(--critical); }
 /* The composer dock */
@@ -362,11 +417,11 @@ html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .3
 .jv-dock__menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 6; border: 1px solid var(--line); }
 .jv-dock__extras { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-1); font-size: 12px; color: var(--ink-muted); }
 .jv-dock__extras:empty { display: none; }
-html[data-motion=reduced] .jv-dock *, html[data-motion=reduced] .jv-dock *::after, html[data-motion=reduced] .jv-wait, html[data-motion=reduced] .jv-skel, html[data-motion=reduced] .jv-status--live svg { animation: none; }
+html[data-motion=reduced] .jv-dock *, html[data-motion=reduced] .jv-dock *::after, html[data-motion=reduced] .jv-wait, html[data-motion=reduced] .jv-status--live svg { animation: none; }
 html[data-motion=reduced] .jv-widgets, html[data-motion=reduced] .jv-dock * , html[data-motion=reduced] .jv-dock *::before { transition: none; }
 /* With motion off nothing on the composer moves, so the focused composer takes the focus colour on its border. */
 html[data-motion=reduced] .jv-dock.is-focus { border-color: var(--focus); }
-@media (prefers-reduced-motion: reduce) { .jv-dock *, .jv-dock *::before, .jv-dock *::after { animation: none; transition: none; } .jv-dock.is-focus { border-color: var(--focus); } .jv-wait, .jv-skel, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .jv-dock *, .jv-dock *::before, .jv-dock *::after { animation: none; transition: none; } .jv-dock.is-focus { border-color: var(--focus); } .jv-wait, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
 html[data-motion=reduced] .jv-wait { color: var(--ink-muted); background: none; }
 html[data-transparency=solid] .jv-float, html[data-transparency=solid] .jv-table th { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
 html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); }
@@ -377,20 +432,19 @@ html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); 
 .full-chat-main[data-own=true]:has(> .full-heading-actions .sync-state) .jv-page > .jv-pagehead { padding-right: 190px; }
 .jv-page__body { flex: 1; min-width: 0; min-height: 0; overflow: auto; scrollbar-width: thin; }
 
-/* Every dropdown of the design system draws its own list, so the choices look like the app and not like Windows.
-   `.ui-select` (the older control) has its own list in ui/controls.css and is left out. */
-.jv select:not(.ui-select) { appearance: base-select; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); cursor: pointer; white-space: nowrap; }
-.jv select:not(.ui-select)::picker-icon { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 auto; border: solid var(--ink-muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
-.jv select:not(.ui-select):disabled { cursor: default; opacity: .5; }
+/* Every dropdown of the design system draws its own list, so the choices look like the app and not like Windows. */
+.jv select { appearance: base-select; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); cursor: pointer; white-space: nowrap; }
+.jv select::picker-icon { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 auto; border: solid var(--ink-muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.jv select:disabled { cursor: default; opacity: .5; }
 /* Keep this on the picker rule itself: the CSS optimizer can drop the pseudo-element from a grouped appearance declaration. */
-.jv select:not(.ui-select)::picker(select) { appearance: base-select; box-sizing: border-box; min-inline-size: anchor-size(width); max-block-size: min(320px, 60vh); margin: 4px 0; padding: 4px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-float); font: 13px/18px var(--font-sans); }
-.jv select:not(.ui-select) option { display: flex; align-items: center; gap: var(--space-3); min-height: 28px; padding: 4px var(--space-2); border-radius: calc(var(--jv-r-control) - 3px); background: transparent; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
-.jv select:not(.ui-select) option:is(:hover, :focus-visible) { background: var(--fill-selected); outline: 0; }
-.jv select:not(.ui-select) option:checked { font-weight: 600; }
-.jv select:not(.ui-select) option::checkmark { order: 1; margin-inline-start: auto; color: var(--accent-ink); font-size: 11px; }
-.jv select:not(.ui-select) option:disabled { color: var(--ink-faint); cursor: default; }
-.jv select:not(.ui-select) optgroup { padding-top: 4px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }
-@media (forced-colors: active) { .jv select:not(.ui-select)::picker(select) { border: 1px solid CanvasText; } }
+.jv select::picker(select) { appearance: base-select; box-sizing: border-box; min-inline-size: anchor-size(width); max-block-size: min(320px, 60vh); margin: 4px 0; padding: 4px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-float); font: 13px/18px var(--font-sans); }
+.jv select option { display: flex; align-items: center; gap: var(--space-3); min-height: 28px; padding: 4px var(--space-2); border-radius: calc(var(--jv-r-control) - 3px); background: transparent; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
+.jv select option:is(:hover, :focus-visible) { background: var(--fill-selected); outline: 0; }
+.jv select option:checked { font-weight: 600; }
+.jv select option::checkmark { order: 1; margin-inline-start: auto; color: var(--accent-ink); font-size: 11px; }
+.jv select option:disabled { color: var(--ink-faint); cursor: default; }
+.jv select optgroup { padding-top: 4px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }
+@media (forced-colors: active) { .jv select::picker(select) { border: 1px solid CanvasText; } }
 
 /* Dates and times: the built-in Windows pickers are not used. A date opens the app's own month (DateInput) and a time the app's own hours and minutes (TimeInput); both can also be typed. */
 .jv input:is([type=date], [type=time], [type=datetime-local])::-webkit-calendar-picker-indicator { display: none; }

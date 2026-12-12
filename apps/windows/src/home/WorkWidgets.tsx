@@ -1,3 +1,4 @@
+import { Roll } from "../design/Roll";
 import { Columns } from "../design/Columns";
 import { useCallback, useContext, useState } from "react";
 import { ChartBar, CheckCircle, Circle, Clock, GitPullRequest, Kanban, Pause, WarningCircle, XCircle } from "@phosphor-icons/react";
@@ -51,7 +52,7 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
   const rows = board ? lanes.flatMap(lane => (board.columns.find(c => c.id === lane.id)?.cards ?? []).map(card => ({ card, lane: lane.id }))) : [];
   const counts = lanes.map(lane => ({ ...lane, count: rows.filter(row => row.lane === lane.id).length }));
   const summary = counts.map(lane => lane.count + " " + lane.name.toLowerCase()).join(", ");
-  return <Widget flush sub={board ? rows.length + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
+  return <Widget flush busy={read.loading && !!board} sub={board ? rows.length + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
     fresh={board ? <Fresh state={board.stale || read.error ? "stale" : undefined}>{(board.stale ? "Last available · " : "Fetched ") + clock(board.fetchedAt)}</Fresh> : undefined}
     controls={projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}>
     {error && !board ? <Failed what="the Factory board" error={error} retry={() => { projects.refresh(); read.refresh(); }} />
@@ -111,7 +112,7 @@ export function UsageWidget({ account, open }: { account: string | null; open: (
     const chart = widget.chart;
     if (!perDay.some(v => v > 0)) return <Empty icon={<ChartBar size={24} aria-hidden="true" />} title="No recorded cost in 14 days" action={<button type="button" className="jv-btn jv-btn--sm" onClick={open}>Open Usage</button>} />;
     return { estimated, whole, node: <>
-      <div className="jv-row jv-between"><div><span className="num-lg">{money(week)}</span> <span className="jv-unit">DKK, 7 d</span></div>
+      <div className="jv-row jv-between"><div><span className="num-lg"><Roll>{money(week)}</Roll></span> <span className="jv-unit">DKK, 7 d</span></div>
         {delta !== null && <span className={"jv-delta " + (delta > 0 ? "is-up" : delta < 0 ? "is-down" : "")}>{Math.abs(delta)}% vs prior 7 d</span>}</div>
       {chart === "heat" ? <div className="jv-usage-heat"><HeatDays data={perDay} labels={labels} format={money} unit="DKK" label="Spend per day, DKK, UTC days" /></div>
         : chart !== "numbers" && chart !== "table" && <TimeChart series={series} labels={labels} unit="DKK" type={chart as Exclude<ChartType, "heat">} parts={chart !== "bars" && chart !== "line"} label="Spend per day by source, DKK, UTC days" format={axis} />}
@@ -122,8 +123,8 @@ export function UsageWidget({ account, open }: { account: string | null; open: (
   }
   const result = report ? body(report) : null;
   const drawn = result && "node" in result ? result : null;
-  return <Widget sub="DKK, 14 days"
+  return <Widget sub="DKK, 14 days" busy={read.loading && !!report}
     fresh={read.error && report ? <Fresh state="stale">Not updated</Fresh> : drawn && !drawn.whole ? <Fresh state="partial">Totals only</Fresh> : drawn?.estimated ? <Fresh state="partial">{drawn.estimated} estimated</Fresh> : report ? <Fresh>{"Read " + clock(report.to)}</Fresh> : undefined}>
-    {read.error && !report ? <Failed what="usage" error={read.error} retry={read.refresh} /> : !report ? <Loading rows={4} /> : drawn ? drawn.node : result as React.ReactElement}
+    {read.error && !report ? <Failed what="usage" error={read.error} retry={read.refresh} /> : !report ? <Loading shape="chart" bare /> : drawn ? drawn.node : result as React.ReactElement}
   </Widget>;
 }

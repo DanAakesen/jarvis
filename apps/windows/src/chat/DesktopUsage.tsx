@@ -1,3 +1,4 @@
+import { Roll } from "../design/Roll";
 import { Columns } from "../design/Columns";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowClockwise, ArrowUpRight, ChartBar } from "@phosphor-icons/react";
@@ -5,6 +6,7 @@ import { resolveTask } from "./resolve-task";
 import type { FactoryLocation } from "./factory-navigation";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { Empty, Failed, Fresh, Loading, clock } from "../design/Widget";
+import { refreshDim, refreshLine } from "../design/Loading";
 import { CostChart, FlowChart, groupColour, type Bucket, type CostType } from "../usage/UsageCharts";
 import { chartTypes } from "../design/charts";
 import { Menu, MenuRow } from "../design/Menu";
@@ -181,10 +183,9 @@ export function DesktopUsage({ account, openTask }: { account: string | null; op
   const scope = selected === null ? shortPeriods[period] : dateLabel(selected);
   const count = selected === null && aggregate ? report?.totalEntries : rows.length;
   return <div className="jv jv-page jv-usage-page">
-    <header className="jv-pagehead"><h1>Usage</h1>
+    <header className={"jv-pagehead" + (read.loading && report ? refreshLine : "")}><h1>Usage</h1>
       {report && <Fresh state={read.error ? "failed" : report.truncated || estimated ? "partial" : undefined}>
         {read.error ? "Couldn't refresh · showing the read from " + (readAt ? clock(readAt) : "earlier") : "Jarvis's own count" + (usesCost && estimated ? ", with estimates" : "") + (readAt ? " · read " + clock(readAt) : "")}</Fresh>}
-      {read.loading && report && <span className="jv-sub" role="status">Refreshing…</span>}
       <span className="jv-grow" />
       <div className="jv-seg" role="group" aria-label="Currency">{(["dkk", "usd"] as const).map(c => <button type="button" key={c} aria-pressed={currency === c} disabled={c === "usd" && !hasUsd}
         title={c === "usd" && !hasUsd ? "This report has no US dollar amounts" : undefined} onClick={() => setCurrency(c)}>{c.toUpperCase()}</button>)}</div>
@@ -192,24 +193,27 @@ export function DesktopUsage({ account, openTask }: { account: string | null; op
         onClick={() => { setPeriod(p); setSelected(null); setLimit(120); }}>{shortPeriods[p]}</button>)}</div>
       <button type="button" className="jv-icon-btn jv-icon-btn--fill" aria-label="Refresh usage" data-tip="Refresh" data-tip-side="bottom" onClick={read.refresh}><ArrowClockwise size={16} aria-hidden="true" /></button>
     </header>
-    {!report ? <section className="jv-panel jv-usage-state">{read.error ? <Failed what="usage" error={read.error} retry={read.refresh} /> : <Loading rows={5} />}</section>
-    : <div className="jv-page__body jv-usage-body">
+    {!report ? read.error ? <section className="jv-panel jv-usage-state"><Failed what="usage" error={read.error} retry={read.refresh} /></section>
+      // The page in outline: the figures, the chart and the entries.
+      : <div className="jv-page__body jv-usage-body"><section className="jv-panel"><Loading shape="tiles" rows={4} /></section>
+        <section className="jv-panel jv-usage-state"><Loading shape="chart" /></section><section className="jv-panel"><Loading shape="table" rows={6} /></section></div>
+    : <div className={"jv-page__body jv-usage-body" + (read.loading ? refreshDim : "")}>
       {read.error && <p className="jv-usage-note" role="alert">{read.error}</p>}
       <section className="jv-panel" aria-label="Summary"><div className="jv-usage-kpis">
         <div className="jv-kpi"><div className="jv-kpi__label">{usesCost ? "Recorded cost" : "Activity entries"}</div>
-          <div className="jv-kpi__value"><span className="num-lg">{format(total)}</span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
+          <div className="jv-kpi__value"><span className="num-lg"><Roll>{format(total)}</Roll></span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
           <div className="jv-kpi__foot"><span>{scope} · UTC · {count} {selected !== null && report.truncated ? "visible " + plural(count) : plural(count)}</span></div></div>
         <div className="jv-kpi"><div className="jv-kpi__label">Average per {interval}</div>
-          <div className="jv-kpi__value"><span className="num-lg">{format(bars.length ? periodTotal / bars.length : 0)}</span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
+          <div className="jv-kpi__value"><span className="num-lg"><Roll>{format(bars.length ? periodTotal / bars.length : 0)}</Roll></span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
           <div className="jv-kpi__foot"><span>{peak && peak[1] > 0 ? "highest " + format(peak[1]) + " on " + dateLabel(peak[0]) : shortPeriods[period]}</span></div></div>
         {bySource.slice(0, 3).map(source => <div className="jv-kpi" key={source.name}><div className="jv-kpi__label">{source.name}</div>
-          <div className="jv-kpi__value"><span className="num-lg">{format(source.value)}</span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
+          <div className="jv-kpi__value"><span className="num-lg"><Roll>{format(source.value)}</Roll></span>{usesCost && <span className="jv-unit">{unit}</span>}</div>
           <div className="jv-kpi__foot"><span>{share(source.value, detail)}% · {whole.format(source.entries)} {plural(source.entries)}</span></div></div>)}
         <div className="jv-kpi"><div className="jv-kpi__label">Tokens</div>
-          <div className="jv-kpi__value"><span className="num-lg">{compact(tokens(rows))}</span></div>
+          <div className="jv-kpi__value"><span className="num-lg"><Roll>{compact(tokens(rows))}</Roll></span></div>
           <div className="jv-kpi__foot"><span>{compact(tokens(rows, "input_tokens"))} in · {compact(tokens(rows, "output_tokens"))} out</span></div></div>
         {usesCost && <div className="jv-kpi"><div className="jv-kpi__label">Estimated</div>
-          <div className="jv-kpi__value"><span className="num-lg">{format(estimatedCost)}</span><span className="jv-unit">{unit}</span></div>
+          <div className="jv-kpi__value"><span className="num-lg"><Roll>{format(estimatedCost)}</Roll></span><span className="jv-unit">{unit}</span></div>
           <div className="jv-kpi__foot"><span>{share(estimatedCost, detail)}% of the detail rows{unpriced ? " · " + whole.format(unpriced) + " without a price" : ""}</span></div></div>}
       </div></section>
       {report.truncated && <p className="jv-usage-note">Showing {report.entries.length} of {report.totalEntries} entries. {aggregate ? "The totals and the chart include all recorded costs. Breakdowns and details cover only the returned entries." : "Totals cover only the returned entries."}</p>}

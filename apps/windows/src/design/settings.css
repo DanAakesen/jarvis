@@ -31,7 +31,7 @@
 .jv-sethead { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 4px 10px; }
 .jv-sethead h2 { margin: 0; font-size: 16px; line-height: 22px; font-weight: 600; }
 .jv-sethead p { grid-column: 1 / -1; color: var(--ink-faint); font-size: 12px; line-height: 18px; }
-.jv-tag { justify-self: start; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px 0 5px; border-radius: 4px; background: var(--fill-selected); color: var(--ink-muted); font-size: 11px; line-height: 16px; font-weight: 600; white-space: nowrap; }
+.jv-tag { justify-self: start; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px 0 5px; border-radius: calc(4px * var(--jv-radius, 1)); background: var(--fill-selected); color: var(--ink-muted); font-size: 11px; line-height: 16px; font-weight: 600; white-space: nowrap; }
 .jv-settings-page .jv-tag svg { width: 10px; height: 10px; } .jv-tag.is-local { background: none; box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--ink); }
 
 .jv-setfields { display: flex; flex-direction: column; gap: var(--jv-gap); min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -117,9 +117,9 @@
 .jv-settings-page .chart-goal:last-child { border-bottom: 0; } .jv-settings-page .chart-goal__unit { display: none; }
 .jv-settings-page .chart-goal::after { content: attr(data-unit); grid-column: 3; grid-row: 1; font-size: 12px; font-weight: 400; color: var(--ink-faint); }
 .jv-settings-page .chart-goal > span { grid-column: 1; grid-row: 1; }
-.jv-settings-page .chart-goal > input.ui-field { all: unset; box-sizing: border-box; grid-column: 2; grid-row: 1; width: 96px; height: var(--size-control); padding: 0 var(--space-2); border-radius: var(--jv-r-control); background: var(--fill-field); border: 1px solid var(--line); color: var(--ink); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
-.jv-settings-page .chart-goal > input.ui-field:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
-.jv-settings-page .chart-goal > input.ui-field[aria-invalid=true] { border-color: var(--critical); }
+.jv-settings-page .chart-goal > input { all: unset; box-sizing: border-box; grid-column: 2; grid-row: 1; width: 96px; height: var(--size-control); padding: 0 var(--space-2); border-radius: var(--jv-r-control); background: var(--fill-field); border: 1px solid var(--line); color: var(--ink); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }
+.jv-settings-page .chart-goal > input:focus-visible { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.jv-settings-page .chart-goal > input[aria-invalid=true] { border-color: var(--critical); }
 .jv-settings-page .chart-goal > small { grid-column: 1 / -1; grid-row: 2; font-size: 12px; font-weight: 400; color: var(--critical); }
 
 /* Appearance: two columns of lists when the page is wide, the orb themes, colour swatches and a live sample. */
@@ -133,6 +133,11 @@
 .jv-appearance-page .appearance-presets button[aria-pressed=true] { background: var(--fill-selected); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-strong); }
 .jv-themeicon { --ink: #f2f0ec; display: block; flex: none; box-sizing: border-box; padding: 10%; border-radius: 22%; background: #0b0c0e; box-shadow: inset 0 0 0 1px var(--line); } .jv-themeicon .orb-canvas, .jv-themeicon canvas { display: block; width: 100%; height: 100%; } .jv-appearance-page .appearance-presets span { display: inline-flex; align-items: center; gap: 3px; }
 .jv-appearance-page .appearance-presets svg { width: 11px; height: 11px; color: var(--accent-ink); }
+.jv-appearance-page .appearance-presets .jv-trunc { max-width: 84px; }
+.jv-themeicon.is-new { display: grid; place-items: center; width: 48px; height: 48px; padding: 0; background: transparent; box-shadow: none; border-radius: var(--jv-r-card); border: 1px dashed var(--line-strong); color: var(--ink-muted); }
+.jv-appearance-page .appearance-presets .jv-themeicon.is-new { display: grid; place-items: center; }
+.jv-appearance-page .appearance-presets .jv-themeicon.is-new svg { width: 16px; height: 16px; color: inherit; }
+.jv-appearance-page .appearance-name { width: 168px; }
 .jv-colour { position: relative; flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--swatch); box-shadow: inset 0 0 0 1.5px var(--line-strong); }
 .jv-colour.is-default { background: repeating-linear-gradient(135deg, var(--fill-selected) 0 3px, transparent 3px 6px); }
 .jv-colour > input { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; opacity: 0; cursor: pointer; }
@@ -160,3 +165,4 @@ html[data-motion=reduced] .jv-toggle, html[data-motion=reduced] .jv-toggle::afte
 .full-chat-main .desktop-page-content .jv.jv-page.jv-settings-page .jv-settings .appearance-page { padding-top: var(--space-4); scroll-padding-top: 0; }
 .full-app-body .jv-settings-page .jv-setlist.insight-card { padding: 0; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: inset 0 0 0 1px var(--line); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .jv-settings-page .insight-card small { color: var(--ink-muted); font-size: 12px; }
+.jv-setwait { max-width: 720px; }

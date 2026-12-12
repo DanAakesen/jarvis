@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, Bell, Check, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 // The bell and the widget's line stand in the shell, which draws its own controls.
-import { Button as ShellButton, IconButton as ShellIconButton } from "./Controls";
+import { Button as ShellButton, IconButton as ShellIconButton } from "../design/Buttons";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import { Jobs, Reminder, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
 import {type FactoryLocation} from "../chat/factory-navigation";

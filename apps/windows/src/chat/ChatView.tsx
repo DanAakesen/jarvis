@@ -14,17 +14,25 @@ import {
   Stop,
   ArrowsOutSimple,
   X,
-  ArrowCounterClockwise, ChatCircle, Copy, Check,
+  ArrowCounterClockwise, ChatCircle, Copy, Check, CalendarCheck, Lightbulb, ListChecks, ClockCounterClockwise,
 } from "@phosphor-icons/react";
 import { ChatOrbStage } from "../orb/ChatOrbStage";
 import type { PreviewChat } from "./usePreviewChat";
 import { ChatComposer } from "./ChatComposer";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { ChatSearch } from "./ChatSearch";
 import "../design/chat.css";
 import { LiveIcon, liveKind } from "../design/LiveIcon";
 import type { GeneratedView } from "@jarvis/contracts";
 const InlineResults=lazy(()=>import("./InlineResults"));
+/** Ways to start an empty conversation: a name, and the words it puts in the composer. Nothing is sent until the owner sends it. */
+const starters=[
+  [CalendarCheck,"Plan my day","Help me plan my day"],
+  [Lightbulb,"Think it through","Talk an idea through"],
+  [ListChecks,"What needs me","What needs my attention today?"],
+  [ClockCounterClockwise,"Catch me up","Catch me up on what changed since yesterday"],
+] as const;
+const greeting=()=>{const hour=new Date().getHours();return hour<5?"Still up?":hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";};
 
 export function Activity({ chat }: { chat: PreviewChat }) {
   return (
@@ -181,7 +189,16 @@ export function ChatView({
   const liveTools=[...placement.values()].some(group=>group.active);
   // The thread and composer of the Jarvis design system, in the full window and in the widget. The page header belongs to
   // the full window. Voice keeps its own view until the new orb is built.
-  const thread=<div className={"jv jv-chat"+(full?"":" jv-chat--widget")} inert={state.voice} aria-hidden={state.voice}>
+  // The empty conversation keeps a slot as tall as the composer, so the composer can rest in it whatever it holds.
+  const frame=useRef<HTMLDivElement>(null), hello=full&&ready&&!all.length;
+  useEffect(()=>{
+    const root=frame.current, dock=root?.querySelector<HTMLElement>(":scope > .jv-dock");
+    if(!hello||!root||!dock)return;
+    const fit=new ResizeObserver(()=>root.style.setProperty("--jv-dock-h",dock.offsetHeight+"px"));
+    fit.observe(dock);
+    return ()=>fit.disconnect();
+  },[hello]);
+  const thread=<div ref={frame} className={"jv jv-chat"+(full?"":" jv-chat--widget")} inert={state.voice} aria-hidden={state.voice}>
     {full&&<header className="jv-pagehead">
       <h1>Chat</h1><span className="jv-sub">{sub}</span>
       {chat.live?<span className={"jv-fresh"+(chat.error?" is-failed":"")} title={chat.error||undefined}>{chat.error?"Connection problem":"Connected"}</span>:<span className="jv-fresh is-stale">Preview</span>}
@@ -191,8 +208,12 @@ export function ChatView({
     <div className="jv-chatscroll" ref={messages} onScroll={scrolled} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
       <div className="jv-thread">
         {ready&&(start>0||chat.more)&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={earlier}><ArrowUp size={14} aria-hidden="true"/>Earlier messages</button>}
-        {ready&&!all.length&&<div className="jv-empty"><ChatCircle aria-hidden="true"/><h2>What’s on your mind?</h2><span>A thought, a plan, a little clarity. Start wherever you are.</span>
-          <div className="jv-row">{["Help me plan my day","Talk an idea through"].map(text=><button type="button" key={text} className="jv-btn jv-btn--sm" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}>{text}</button>)}</div></div>}
+        {/* An empty conversation in the full window greets, holds the composer in the middle of the page (the slot is where it rests) and offers a few ways to start. */}
+        {ready&&!all.length&&(full?<div className="jv-empty jv-hello"><h2>{greeting()}</h2><span>What’s on your mind? A thought, a plan, a little clarity.</span>
+          <div className="jv-hello__slot" aria-hidden="true"/>
+          <div className="jv-hello__starts">{starters.map(([Icon,name,text])=><button type="button" key={name} className="jv-hello__start" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}><Icon aria-hidden="true"/><b>{name}</b><span>{text}</span></button>)}</div></div>
+        :<div className="jv-empty"><ChatCircle aria-hidden="true"/><h2>What’s on your mind?</h2><span>A thought, a plan, a little clarity. Start wherever you are.</span>
+          <div className="jv-row">{starters.slice(0,2).map(([,,text])=><button type="button" key={text} className="jv-btn jv-btn--sm" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}>{text}</button>)}</div></div>)}
         {rows.map((message,index)=>{
           const before=rows[index-1], user=message.role==="user", group=placement.get(message.id);
           const day=dayOf(message.at), newDay=!!day&&(!before||dayOf(before.at)!==day), newSession=!!message.sessionId&&(!before||before.sessionId!==message.sessionId);

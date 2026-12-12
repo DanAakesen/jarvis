@@ -1,9 +1,10 @@
+import { Loading } from "../design/Loading";
 import { useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "motion/react";
 import { ArrowLeft, ArrowUpRight, MagnifyingGlass, X } from "@phosphor-icons/react";
 import type { ConversationSearchHit } from "@jarvis/contracts";
-import { IconButton } from "../ui/Controls";
+import { IconButton } from "../design/Buttons";
 import {NoteDetail,useNoteMode} from "../library/NotesDesktop";
 import {TaskDetail} from "../library/TasksDesktop";
 import type {RecordPane} from "../library/DesktopParts";
@@ -38,8 +39,8 @@ function Record({detail,library,source,back,close,origin}:EditorProps & {detail:
     <header className="jv-panel__head"><h3>{detail.kind}</h3><span className="jv-grow"/>
       <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={origin?"Close details":"Hide search results"} onClick={close}><X size={14} aria-hidden="true"/></button></header>
     <div className="jv-panel__body">{detail.kind==="Task"?<p>This task has changed. Close this and open it again.</p>
-      :library.error?<p role="alert">Could not open this note. <button type="button" className="jv-btn jv-btn--sm" onClick={()=>void library.notes.open(detail.note.id)}>Try again</button></p>
-      :<p className="jv-wait" role="status">Opening note…</p>}</div></section>;
+      :library.error?<p role="alert">Could not open this note. <button type="button" className="jv-btn jv-btn--sm" onClick={()=>void library.notes.open(detail.note.id)}>Retry</button></p>
+      :<Loading shape="text" rows={6} bare/>}</div></section>;
   return detail.kind==="Task"
     ?<TaskDetail key={draft.id} library={library} task={library.tasks.draft!} existing={!!library.tasks.anchor} showSource={source} pane={pane}/>
     :<NoteDetail key={draft.id} library={{...library,openSource:source}} note={library.notes.draft!} existing={!!library.notes.anchor} mode={mode} setMode={setMode} pane={pane}/>;

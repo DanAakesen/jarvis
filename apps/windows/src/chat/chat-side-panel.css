@@ -12,13 +12,13 @@
 @container(max-width:620px) {.chat-side-panel {position:absolute;inset:0 0 0 auto;z-index:3;width:min(95%,420px)!important;background:var(--window-backdrop);box-shadow:-10px 0 28px #0002;}.side-panel-resizer {display:none;}}
 
 .context-actions,.context-tabs,.context-tabs>div,.context-tabs button,.browser-location,.browser-location label {display:flex;align-items:center;}
-.context-actions .ui-icon,.browser-location .ui-icon {width:28px;height:28px;flex:none;}
+.context-actions .jv-icon-btn,.browser-location .jv-icon-btn {width:28px;height:28px;flex:none;}
 .context-tabs {overflow-x:auto;border-bottom:1px solid var(--control-line);gap:8px;padding:0 10px;flex-shrink:0;}
 .context-tabs>div {border-bottom:2px solid transparent;flex:none;max-width:175px;}
 .context-tabs>div[data-selected=true] {border-color:var(--amber);}
 .context-tabs button,.side-empty button {cursor:pointer;border:none;background:transparent;font:inherit;color:inherit;}
 .context-tabs button {min-width:0;gap:6px;padding:8px 2px;font-size:12px;}.context-tabs button span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
-.context-tabs .ui-icon {width:22px;height:22px;}.context-tabs [data-selected=true]>button:first-child svg,.side-empty button {color:var(--amber);}
+.context-tabs .jv-icon-btn {width:22px;height:22px;}.context-tabs [data-selected=true]>button:first-child svg,.side-empty button {color:var(--amber);}
 .context-tiles {flex:1;min-height:0;display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr);}
 .context-tiles[data-layout=stack] {grid-template-rows:minmax(0,var(--first-pane)) 8px minmax(0,var(--second-pane));}
 .context-tiles[data-layout=columns] {grid-template-columns:minmax(0,var(--first-pane)) 8px minmax(0,var(--second-pane));}
@@ -40,7 +40,7 @@
 .browser-location label {flex:1;min-width:0;gap:5px;border:1px solid var(--control-line);border-radius:8px;padding:5px;color:var(--muted);}
 .browser-location input {min-width:0;width:100%;border:0;background:transparent;color:var(--text);outline:none;}
 .browser-location label:focus-within {border-color:var(--amber);}
-.browser-location .ui-icon svg {width:15px;}.browser-viewport>span {margin:auto;display:grid;justify-items:center;gap:10px;color:var(--muted);font-size:13px;}
+.browser-location .jv-icon-btn svg {width:15px;}.browser-viewport>span {margin:auto;display:grid;justify-items:center;gap:10px;color:var(--muted);font-size:13px;}
 
 .context-tile .ws-document[data-renderer="html-app"] {display:flex;flex-flow:column;flex:1;min-height:0;padding:0;}
 .context-tile .ws-document[data-renderer="html-app"]>section {flex:1;display:flex;flex-flow:column;min-height:0;}
@@ -48,18 +48,18 @@
 .browser-bookmarks {flex:0 1 auto;min-height:0;max-height:40%;overflow:auto;overscroll-behavior:contain;border-bottom:1px solid var(--control-line);padding:4px 8px;color:var(--text);font-size:13px;}
 .browser-bookmarks ul {list-style:none;padding:0;margin:0;}
 .browser-bookmarks details>ul {padding-inline-start:16px;}
-.browser-bookmarks summary,.browser-bookmarks .ui-button {display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:30px;width:100%;padding:2px 6px;text-align:start;}
+.browser-bookmarks summary,.browser-bookmarks :is(.jv-btn, .jv-icon-btn) {display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:30px;width:100%;padding:2px 6px;text-align:start;}
 .browser-bookmarks summary {cursor:pointer;list-style:none;}
 .browser-bookmarks summary::-webkit-details-marker {display:none;}
 .browser-bookmarks summary:focus-visible {outline:1px solid var(--amber);outline-offset:-1px;}
 .browser-bookmarks svg {flex:none;color:var(--muted);}
 .browser-bookmarks details[open]>summary>svg:first-child {transform:rotate(90deg);}
-.browser-bookmarks :is(summary,.ui-button):hover svg {color:var(--amber);}
+.browser-bookmarks :is(summary,:is(.jv-btn, .jv-icon-btn)):hover svg {color:var(--amber);}
 .browser-bookmarks span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
 .browser-bookmarks p {margin:8px;color:var(--muted);}
 .browser-bookmark-bar {display:flex;align-items:center;gap:4px;padding:0 6px;flex-shrink:0;border-bottom:1px solid var(--control-line);}
 .browser-bookmark-shortcuts {display:flex;align-items:center;gap:2px;flex:1;min-width:0;overflow:auto;scrollbar-width:none;}
-.browser-bookmark-shortcuts .ui-button {display:flex;gap:5px;align-items:center;max-width:145px;flex:none;min-height:30px;padding:2px 6px;font-size:12px;}
+.browser-bookmark-shortcuts :is(.jv-btn, .jv-icon-btn) {display:flex;gap:5px;align-items:center;max-width:145px;flex:none;min-height:30px;padding:2px 6px;font-size:12px;}
 .browser-bookmark-shortcuts svg {flex:none;color:var(--muted);}
 .browser-bookmark-shortcuts span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
-.browser-bookmark-bar>.ui-icon {flex:none;}
+.browser-bookmark-bar>.jv-icon-btn {flex:none;}

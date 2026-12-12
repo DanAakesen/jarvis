@@ -28,7 +28,7 @@ const spanOf = { Day: 7, Week: 7, Month: 30, All: 365 } as const;
 function Synced() {
   const steps = useMetric("step_count"), at = steps.data?.synced;
   if (steps.error && !steps.data) return <Fresh state="failed">Not loaded</Fresh>;
-  if (!steps.data) return <span className="jv-wait" role="status">Loading health data…</span>;
+  if (!steps.data) return null;
   if (!window.jarvisWindow) return <Fresh state="stale">Preview data</Fresh>;
   if (!at) return <Fresh state="stale">Apple Health · no sync time</Fresh>;
   const day = localDate(new Date(at)) === localDate(new Date()) ? "" : new Date(at).toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " ";

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, ArrowClockwise, ArrowUpRight, Globe, Broadcast, Stop } from "@phosphor-icons/react";
-import { IconButton } from "../ui/Controls";
+import { IconButton } from "../design/Buttons";
 import { BrowserBookmarks } from "./BrowserBookmarks";
 import type { BrowserTab } from "./usePanelTabs";
 

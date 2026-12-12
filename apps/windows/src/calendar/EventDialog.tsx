@@ -64,6 +64,11 @@ export function EventDialog({ draft, initial, change, busy, error, review, confi
               onChange={e => change({ ...draft, recurrence: e.target.value ? [e.target.value] : undefined })}>
               {repeats.map(([rule, name]) => <option key={rule} value={rule}>{name}</option>)}
             </select></div>}
+        {typeof draft.workMirror === "boolean" && (!draft.calendarId || draft.calendarId === "primary") && <>
+          <label>Work</label>
+          <span className="jv-evform__work"><button type="button" className="jv-toggle" role="switch" aria-checked={draft.workMirror} aria-labelledby="event-work"
+            onClick={() => change({ ...draft, workMirror: !draft.workMirror })} /><span id="event-work">Add to work calendar</span></span>
+        </>}
         <label htmlFor="event-place">Where</label>
         <span className="jv-field jv-evform__wide"><MapPin size={15} aria-hidden="true" /><input id="event-place" maxLength={500} placeholder="Add a place" value={draft.location ?? ""} onChange={e => change({ ...draft, location: e.target.value })} /></span>
         {error && <p className="jv-evform__error" role="alert">{error}</p>}

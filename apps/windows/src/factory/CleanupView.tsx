@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Broom, Check } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
+import { refreshDim, refreshLine } from "../design/Loading";
 import type { Project } from "../chat/factory-data";
 import { GitHubActions } from "./GitHubActions";
 import { actionLabel, bulkAsk, bulkKinds, bulkLabel, knownActions, validActionResult, type ActionResult, type GitHubAction } from "./github-actions.mjs";
@@ -60,9 +61,9 @@ export function CleanupView({ account, project, tick, onOpen }: { account: strin
     read.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed"));
   }
   return <section className="jv-panel jv-fac-fill jv-clean" aria-label="Clean-up">
-    <header className="jv-panel__head"><h3>Clean-up</h3><span className="jv-sub">stopped tasks that left something open on GitHub</span><span className="jv-grow" />
+    <header className={"jv-panel__head" + (read.loading && data ? refreshLine : "")}><h3>Clean-up</h3><span className="jv-sub">stopped tasks that left something open on GitHub</span><span className="jv-grow" />
       {data && <span className={"jv-fresh" + (data.stale || read.error ? " is-stale" : "")}>{window.jarvisWindow ? "GitHub " + stamp(data.fetchedAt) : "Sample data"}</span>}</header>
-    {!data ? <FactoryState read={read} what="the clean-up list" /> : <div className="jv-scroll jv-clean__list">
+    {!data ? <FactoryState read={read} what="the clean-up list" /> : <div className={"jv-scroll jv-clean__list" + (read.loading ? refreshDim : "")}>
       {read.error && <FactoryState read={read} what="the clean-up list" />}
       {data.stale && <p className="jv-fac-note is-bad" role="status">GitHub could not be read just now. This is the last list that could be verified.</p>}
       {data.partial && <div className="jv-fac-note is-bad" role="alert"><strong>This list is not complete.</strong> {data.incompleteProjects.length ? "GitHub could not be checked for:" : "Part of GitHub could not be checked."}

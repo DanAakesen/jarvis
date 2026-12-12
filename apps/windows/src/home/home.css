@@ -97,3 +97,7 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 /* Camera capture takes the dock's place while it is open. */
 .jv-home-page > .composer-camera, .jv-chat > .composer-camera { position: absolute; left: 50%; bottom: 16px; z-index: 6; transform: translateX(-50%); max-height: 70%; margin: 0; }
 .jv-themedot { flex: none; width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line-strong); }
+/* The day in a line beside the date. It gives way first when the header runs out of room. */
+.jv-today { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.jv-today > * + *::before { content: "·"; margin-right: var(--space-2); color: var(--ink-faint); } .jv-today b { font-weight: 600; } .jv-today .is-late { color: var(--critical); }
+@container (max-width: 1180px) { .jv-today { display: none; } }

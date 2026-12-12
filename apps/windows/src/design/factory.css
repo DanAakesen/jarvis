@@ -27,7 +27,7 @@
 .jv-floorview > .jv-panel { flex: none; }
 .jv-floorview > .jv-floorpanel { flex: 0 0 auto; max-height: max(58%, 300px); }
 .jv-floorpanel .jv-legend { flex-wrap: nowrap; margin-right: var(--space-2); } .jv-floorpanel .jv-key { border-radius: 50%; width: 8px; height: 8px; }
-.jv-factory-page .jv-key.is-run { --c: var(--accent); } .jv-factory-page .jv-key.is-wait { --c: var(--ink-muted); } .jv-factory-page .jv-key.is-you { --c: var(--caution); } .jv-factory-page .jv-key.is-bad { --c: var(--critical); border-radius: 2px; transform: rotate(45deg); }
+.jv-factory-page .jv-key.is-run { --c: var(--accent); } .jv-factory-page .jv-key.is-wait { --c: var(--ink-muted); } .jv-factory-page .jv-key.is-you { --c: var(--caution); background: transparent; box-shadow: inset 0 0 0 2px var(--caution); } .jv-factory-page .jv-key.is-bad { --c: var(--critical); border-radius: 2px; transform: rotate(45deg); }
 .jv-floor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .jv-floor__head, .jv-floor__row { display: grid; grid-template-columns: 300px minmax(0, 1fr) 230px; align-items: center; gap: var(--space-3); padding: 0 var(--jv-pad); }
 .jv-floor__head { flex: none; height: 64px; border-bottom: 1px solid var(--line); align-items: stretch; } .jv-floor__head > .jv-sub { align-self: end; padding-bottom: 8px; }
@@ -60,7 +60,10 @@
 .jv-track i.is-now::after { width: 14px; height: 14px; margin: -7px; background: var(--c); box-shadow: 0 0 0 3px var(--surface); z-index: 1; display: block; }
 .jv-track i.is-wait { --c: var(--ink-muted); } .jv-track i.is-you { --c: var(--caution); } .jv-track i.is-bad { --c: var(--critical); } .jv-track i.is-ok { --c: var(--positive); }
 .jv-track i.is-bad::after { border-radius: 3px; transform: rotate(45deg); }
-.jv-track i.is-run::after, .jv-track i.is-you::after { animation: jv-token calc(1.8s / var(--m)) ease-out infinite; }
+.jv-track i.is-run::after { animation: jv-token calc(1.8s / var(--m)) ease-out infinite; }
+/* Needs you is a ring, not a disc: with an orange accent the caution colour alone is too close to an agent working. */
+.jv-track i.is-now.is-you::after { background: var(--surface); box-shadow: inset 0 0 0 3.5px var(--c), 0 0 0 3px var(--surface); animation: jv-token-you calc(1.8s / var(--m)) ease-out infinite; }
+@keyframes jv-token-you { 0% { box-shadow: inset 0 0 0 3.5px var(--c), 0 0 0 3px var(--surface), 0 0 0 3px color-mix(in srgb, var(--c) 60%, transparent); } 100% { box-shadow: inset 0 0 0 3.5px var(--c), 0 0 0 3px var(--surface), 0 0 0 11px transparent; } }
 .jv-track b { position: absolute; top: 50%; left: 7.14%; width: 22px; height: 2px; margin: -1px 0 0 -22px; border-radius: 1px; background: linear-gradient(90deg, transparent, var(--ink)); opacity: 0; animation: jv-run calc(3.2s / var(--m)) linear infinite; animation-delay: var(--d, 0s); pointer-events: none; }
 @keyframes jv-flow { to { background-position: 0 0, 12px 0; } }
 @keyframes jv-token { 0% { box-shadow: 0 0 0 3px var(--surface), 0 0 0 3px color-mix(in srgb, var(--c) 60%, transparent); } 100% { box-shadow: 0 0 0 3px var(--surface), 0 0 0 11px transparent; } }

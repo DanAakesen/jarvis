@@ -11,7 +11,7 @@ import { ComposerDock } from "./ComposerDock";
 import { useVisualFeed } from "./useVisualFeed";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import type { PreviewChat } from "./usePreviewChat";
 
 // The behaviour of every composer: the draft, dictation, attachments, visual input, send, steer and stop.

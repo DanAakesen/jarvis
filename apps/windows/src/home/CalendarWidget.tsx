@@ -50,7 +50,8 @@ export function CalendarWidget({ account, today, view, setView, tasks, openCalen
       <div className="jv-agenda-top">
         {brief.data?.text ? <div><p id="home-brief" className={"body-sm jv-brief" + (whole ? " is-open" : "")}>{brief.data.text}</p>
             {brief.data.text.length > 200 && <button type="button" className="jv-link jv-sub" aria-controls="home-brief" aria-expanded={whole} onClick={() => setWhole(!whole)}>{whole ? "Show less" : "Read full brief"}</button>}</div>
-          : <p className="body-sm jv-muted">{brief.error ? "Today's brief is unavailable." : brief.loading ? <span className="jv-wait">Writing today's brief…</span> : "No brief for today yet."}</p>}
+          : brief.loading && !brief.error ? <Loading shape="text" rows={3} bare />
+          : <p className="body-sm jv-muted">{brief.error ? "Today's brief is unavailable." : brief.loading ? null : "No brief for today yet."}</p>}
         <div><div className="jv-day" style={{ "--hours": hours, "--lanes": timed.length ? 2 : 1 } as React.CSSProperties} role="img"
           aria-label={"Today from " + first + " to " + last + ": " + (todays.filter(e => !e.allDay).map(e => time(e.start) + " " + e.subject).join(", ") || "no timed events")}>
           {todays.map(event => { const slot = placeInDay(event, today, first, last); return slot && <div key={event.id} className={"jv-day__event" + (new Date(event.end) <= now ? " is-past" : "")}
@@ -98,7 +99,7 @@ export function CalendarWidget({ account, today, view, setView, tasks, openCalen
     </div>;
   }
   const stepLabel = view === "month" ? "month" : "week";
-  return <Widget flush sub={read.data ? todays.length + (todays.length === 1 ? " event today" : " events today") : undefined}
+  return <Widget flush busy={read.loading && !!read.data} sub={read.data ? todays.length + (todays.length === 1 ? " event today" : " events today") : undefined}
     fresh={read.error && read.data ? <Fresh state="stale">Not updated</Fresh> : read.data?.truncated ? <Fresh state="partial">Some events omitted</Fresh> : undefined}
     controls={<>
       <div className="jv-seg" role="group" aria-label="Calendar view">{(["agenda", "week", "month"] as const).map(v =>

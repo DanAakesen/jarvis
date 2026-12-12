@@ -29,7 +29,7 @@
   padding-top:var(--heading-room);scroll-padding-top:var(--heading-room);
 }
 .full-chat-main .search-space .graph-stage canvas {margin-top:34px;height:calc(100% - 34px);}
-.full-chat-main .search-space .graph-page>p,.desktop-loading {margin-top:var(--heading-room);}
+.full-chat-main .search-space .graph-page>p {margin-top:var(--heading-room);}
 @container (width < 690px) {
   .full-chat-main .search-space :is(.search-matches,.graph-list) {padding-top:6px;scroll-padding-top:6px;}
 }

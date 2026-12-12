@@ -1,3 +1,4 @@
+import { Roll } from "../design/Roll";
 import { useCallback, useContext, useState, type ReactNode } from "react";
 import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Moon, PersonSimpleRun, Scales } from "@phosphor-icons/react";
 import { Chart, HeatDays, Spark, swap, tone, type ChartType, type Mark } from "../design/charts";
@@ -27,6 +28,9 @@ function sample(days: string[], field: string, value: (index: number) => number,
 }
 
 /** `more` is what a tile shows below its figures when it has room: its trend drawn large, or its figures in detail. */
+/** A tile whose figure is still being read: the figure and its note are drawn as their outline. */
+const waitMark = <i className="jv-ph jv-ph--sm jv-ph--wait" role="status" aria-label="Loading" />;
+
 function Tile({ id, colour, icon, label, value, unit, bar, foot, spark, more, live, open, numbers, delta, better, tone, lower }: {
   /** The change against the period before, as a share. It is green or red only when `better` says which way is good for the measure. */ delta?: { share: number; against: string } | null; better?: "up" | "down";
   /** Where the figure stands against its target, which colours the bar. `lower` when the target is a limit to stay under. */ tone?: Tone | null; lower?: boolean;
@@ -39,7 +43,7 @@ function Tile({ id, colour, icon, label, value, unit, bar, foot, spark, more, li
   // With a chart the figures are the button and the chart stands below it, so the chart can be read and focused.
   const head = <>
     <div className="jv-kpi__label">{icon}{label}{live && <><span className="jv-grow" /><span className="jv-status jv-status--accent jv-status--live"><i className="jv-dot" aria-hidden="true" />Live</span></>}{change}</div>
-    <div className="jv-kpi__value"><span className="num-lg">{value ?? "–"}</span><span className="jv-unit">{unit}</span></div>
+    <div className="jv-kpi__value"><span className="num-lg">{value === null ? "–" : <Roll>{value}</Roll>}</span><span className="jv-unit">{unit}</span></div>
     {meter}
     <div className="jv-kpi__foot"><span>{foot}</span>{!numbers && !more && spark}</div>
   </>;
@@ -47,7 +51,7 @@ function Tile({ id, colour, icon, label, value, unit, bar, foot, spark, more, li
   if (open && more) return <div className="jv-kpi" data-chart={id} data-swap={swapped}><button type="button" className="jv-kpi__open" onClick={open} title={"Open " + label + " in Health"}>{head}</button>{more}</div>;
   const body = <>
     <div className="jv-kpi__label">{icon}{label}{live && <><span className="jv-grow" /><span className="jv-status jv-status--accent jv-status--live"><i className="jv-dot" aria-hidden="true" />Live</span></>}{change}</div>
-    <div className="jv-kpi__value"><span className="num-lg">{value ?? "–"}</span><span className="jv-unit">{unit}</span></div>
+    <div className="jv-kpi__value"><span className="num-lg">{value === null ? "–" : <Roll>{value}</Roll>}</span><span className="jv-unit">{unit}</span></div>
     {meter}
     <div className="jv-kpi__foot"><span>{foot}</span>{!numbers && !more && spark}</div>
     {more}
@@ -122,11 +126,11 @@ export function ActivityWidget({ account, today, period, setPeriod, openHealth, 
   const sessions = workouts.data && logged.data ? countSessions(workouts.data.items, logged.data.items, monday, today) : null;
   const targets = training.data?.targets;
   const loading = (read: { loading: boolean; data?: unknown }) => read.loading && !read.data;
-  const text = (read: { loading: boolean; data?: unknown; error?: string }, none: string) => read.error && !read.data ? "Unavailable" : loading(read) ? "Loading" : none;
+  const text = (read: { loading: boolean; data?: unknown; error?: string }, none: string) => read.error && !read.data ? "Unavailable" : loading(read) ? waitMark : none;
 
   function session(kind: "gym" | "run") {
     const count = sessions?.[kind] ?? null, target = targets?.[kind === "gym" ? "gymSessionsPerWeek" : "runSessionsPerWeek"] ?? null;
-    const state = workouts.error || logged.error ? "Unavailable" : !sessions ? "Loading" : target === null ? "No weekly target" : count! >= target ? "Target met" : target - count! + " to go";
+    const state = workouts.error || logged.error ? "Unavailable" : !sessions ? waitMark : target === null ? "No weekly target" : count! >= target ? "Target met" : target - count! + " to go";
     const weekdays = daysBetween(monday, addDays(monday, 6));
     const daily = roomy && !numbers && workouts.data && logged.data ? sessionsPerDay(workouts.data.items, logged.data.items, weekdays, today, kind) : null;
     return { value: count === null ? null : String(count), unit: (target === null ? "" : "/ " + target + " ") + "this week", bar: progress(count, target), foot: state, tone: weekStanding(count, target, daysBetween(monday, today).length - 1),

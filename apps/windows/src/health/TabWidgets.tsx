@@ -179,7 +179,7 @@ export function Distance() {
     { name: "Flights climbed", unit: "a day", values: valuesOf(flights.data?.items, "metric_date", view.year), format: whole, total: " flights in " + view.text }]
     .map(part => ({ ...part, cut: view.cut(part.values) })).filter(part => known(part.cut).length);
   if (!distance.loading && !flights.loading && !parts.length) return null;
-  return <Panel title="Distance and floors" sub={view.text} w={12} flush reads={[distance, flights]}>{() => <div className="jv-hl-thirds">{parts.map(part => <div key={part.name}>
+  return <Panel title="Distance and floors" sub={view.text} w={12} flush loading="chart" reads={[distance, flights]}>{() => <div className="jv-hl-thirds">{parts.map(part => <div key={part.name}>
     <Stat label={part.name} value={part.format(average(part.cut)!)} unit={part.unit} note={part.format(sum(part.cut)) + part.total} />
     <Chart label={part.name + " per " + view.per} unit={part.unit.replace(" a day", "")} format={part.format} height={140} labels={view.labels} axis={view.axis} layers={[{ kind: "bars", series: [{ name: part.name, colour: tone(1), values: view.fold(part.values) }] }]} />
   </div>)}</div>}</Panel>;
@@ -308,7 +308,7 @@ export function OnLoggedDays() {
   const rows = [{ name: "Energy", value: eaten, target: energyGoal as number | null, unit: "kcal", lower: true }, { name: "Protein", value: protein, target: energy.proteinTarget, unit: "g", lower: false }, { name: "Carbs", value: carbs, target: carbGoal, unit: "g", lower: true }, { name: "Fat", value: fat, target: fatGoal, unit: "g", lower: true }].filter(row => row.value !== null)
     .map(row => ({ ...row, tone: standing(row.value, row.target, { lower: row.lower, near: row.lower ? .9 : .8 }) }));
   const within = judged.filter(v => v === true).length, judgedDays = judged.filter(v => v !== null).length;
-  return <Panel title="On the days you logged" sub={"averages · last " + view.text} w={5} reads={[...energy.reads, ...body.reads]}>{() => eaten === null
+  return <Panel title="On the days you logged" sub={"averages · last " + view.text} w={5} loading="tiles" reads={[...energy.reads, ...body.reads]}>{() => eaten === null
     ? <Empty icon={<BowlFood aria-hidden="true" />} title={"No nutrition logged in the last " + view.text} />
     : <>
       <div className="jv-hl-bars">{rows.map(row => <div key={row.name}><span>{row.name}</span>
@@ -327,7 +327,7 @@ export function OnLoggedDays() {
 export function BudgetToday() {
   const report = useReport<Budget>("nutritionBudget", {}, sampleBudget, budgetReport), data = report.data;
   const kcal = (value: number | null) => value === null || value === undefined ? "–" : whole(value) + " kcal";
-  return <Panel title="Energy budget" sub={data ? dayText(data.localDate, true) : undefined} w={3} reads={[report]}>{() => data && <>
+  return <Panel title="Energy budget" sub={data ? dayText(data.localDate, true) : undefined} w={3} loading="tiles" reads={[report]}>{() => data && <>
     <Stat lower tone={standing(data.kcal.eatenKcal, data.kcal.allowanceKcal, { lower: true, near: .9 })} label={data.kcal.remainingKcal !== null && data.kcal.remainingKcal < 0 ? "Over the allowance" : "Remaining"} value={data.kcal.remainingKcal === null ? null : whole(Math.abs(data.kcal.remainingKcal))} unit="kcal" />
     <dl className="jv-hl-pairs">{([["Resting", "restingKcal"], ["Active", "activeKcal"], ["Deficit target", "deficitKcal"], ["Allowance", "allowanceKcal"], ["Logged", "eatenKcal"]] as const).map(([label, key]) => <div key={key}><dt>{label}</dt><dd>{kcal(data.kcal[key])}</dd></div>)}
       {data.protein && <div><dt>Protein remaining</dt><dd>{data.protein.remainingGrams === null ? "–" : (data.protein.state === "partial" ? "up to " : "") + whole(data.protein.remainingGrams) + " g"}</dd></div>}</dl>

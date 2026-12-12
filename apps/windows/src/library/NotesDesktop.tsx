@@ -1,3 +1,4 @@
+import { Loading, refreshLine } from "../design/Loading";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowUpRight, CaretRight, Check, FileText, FolderOpen, FolderPlus, FolderSimple, ListNumbers, MagnifyingGlass, PencilSimple, Plus, PushPin, SlidersHorizontal, Stack, X } from "@phosphor-icons/react";
 import { DateTimeInput } from "../design/DateInput";
@@ -29,6 +30,11 @@ const plural = (count: number, word: string) => count + " " + word + (count === 
 export function firstLine(body: string) {
   const line = body.split("\n").map(text => text.replace(/^[#>\-*\s]+|\[[ xX]\]\s*|[*_`]/g, "").trim()).find(Boolean) ?? "";
   return line.length > 120 ? line.slice(0, 120) + "…" : line;
+}
+/** The start of a note as running text, without its markdown marks or its front matter, for a card. */
+function excerpt(body: string) {
+  const text = body.replace(/^---\n[\s\S]*?\n---\n/, "").split("\n").map(line => line.replace(/^[#>\-*\s]+|\[[ xX]\]\s*|[*_`]/g, "").trim()).filter(Boolean).join(" · ");
+  return text.length > 240 ? text.slice(0, 240) + "…" : text;
 }
 
 /** Whether a note opens for writing or for reading. The choice is kept, and is the same wherever a note is shown. */
@@ -222,6 +228,8 @@ export function NotesDesktop({ library }: { library: Library }) {
   if (library.prefs.noteSort === "title" && (search || view === "folder")) listed.sort((a, b) => a.title.localeCompare(b.title));
   const heading = search ? "Search results" : view === "pinned" ? "Pinned" : view === "unsaved" ? "Unsaved changes" : folder ? folder.split("/").at(-1)! : "All notes";
   const searching = !!search && indexed.pending;
+  // Beside the list while no note is open: the pinned notes, or the first of the list when none is pinned.
+  const pickUp = (pinned.length ? pinned : notes.rows).slice(0, 6);
   const pinOrder = !search && view === "pinned" && ordering ? pinned.map(note => note.id) : undefined;
 
   function choose(path: string) {
@@ -330,7 +338,7 @@ export function NotesDesktop({ library }: { library: Library }) {
               <button type="button" className={"jv-menu-row jv-lib-row" + (view === "folder" && !search && !folder ? " is-active" : "")} data-path="" aria-current={view === "folder" && !folder || undefined} aria-label="Select Vault root" onClick={() => choose("")}>
                 <Stack size={15} aria-hidden="true" /><span className="jv-grow jv-trunc">All notes</span><span className="jv-faint">{notes.rows.length}</span></button></div>
             {branch("", 0)}
-            {!dirs.size && <ListState library={library} loading="Loading folders…"><p className="jv-lib-note">No folders yet.</p></ListState>}
+            {!dirs.size && <ListState library={library} shape="text" rows={5}><p className="jv-lib-note">No folders yet.</p></ListState>}
           </div>
         </div>
         {change.error && <p className="jv-lib-note" role="alert">{change.error}</p>}
@@ -349,17 +357,17 @@ export function NotesDesktop({ library }: { library: Library }) {
         </footer>
       </section>
       <section className="jv-panel jv-lib-notes" aria-label={"Notes: " + heading}>
-        <header className="jv-panel__head"><h3 className="jv-trunc">{heading}</h3><span className="jv-sub">{searching ? "Searching…" : plural(listed.length, "note")}</span><span className="jv-grow" />
+        <header className={"jv-panel__head" + (searching || library.loading && listed.length ? refreshLine : "")}><h3 className="jv-trunc">{heading}</h3><span className="jv-sub">{searching ? "" : plural(listed.length, "note")}</span><span className="jv-grow" />
           {!search && view === "pinned" ? pinned.length > 1 && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-pressed={ordering} onClick={() => setOrdering(!ordering)}>{ordering ? "Done" : "Pinned order"}</button>
             : <Seg label="Sort notes" value={library.prefs.noteSort} options={[["updated", "Updated"], ["title", "Title"], ["manual", "Manual"]]} onChange={value => void change.perform(() => library.preference({ op: "noteSort", value }))} />}
         </header>
         <div className="jv-panel__body jv-panel__body--flush jv-scroll">
           {search && indexed.error ? <p className="jv-lib-note" role="alert">{indexed.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={indexed.retry}>Retry search</button></p>
-            : searching ? <p className="jv-lib-note" role="status"><span className="jv-wait">Searching notes…</span></p>
+            : searching ? <Loading rows={5} />
               : listed.length ? <>
                 {listed.slice(0, limit).map(noteRow)}
                 {listed.length > limit && <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-lib-more" onClick={() => setLimit(limit + page)}>Show more notes</button>}
-              </> : <ListState library={library} loading="Loading notes…">
+              </> : <ListState library={library}>
                 <div className="jv-empty"><FileText aria-hidden="true" />
                   <strong>{search ? "No matching notes" : view === "pinned" ? "No pinned notes" : view === "unsaved" ? "No unsaved changes" : "No notes in this folder yet"}</strong>
                   {!search && view === "folder" && <button type="button" className="jv-btn jv-btn--sm" onClick={newNote}>New note here</button>}</div>
@@ -367,6 +375,13 @@ export function NotesDesktop({ library }: { library: Library }) {
         </div>
       </section>
       {draft ? <NoteDetail key={draft.id} library={library} note={draft} existing={!!anchor} mode={mode} setMode={setMode} />
+        : pickUp.length ? <section className="jv-panel jv-lib-detail jv-pickup" aria-label="Notes to pick up">
+          <header className="jv-panel__head"><h3>{pinned.length ? "Pinned" : "Latest"}</h3><span className="jv-sub">pick up where you left off</span></header>
+          <div className="jv-panel__body jv-scroll"><div className="jv-pickup__grid">{pickUp.map(note => { const text = excerpt(note.body); return <button type="button" className="jv-pickup__card" key={note.id} aria-label={"Open note: " + (note.title || "Untitled note")} onClick={() => open(note)}>
+            <b className="jv-trunc">{note.title || "Untitled note"}</b>{text && <span>{text}</span>}
+            <small className="jv-trunc">{note.pinned && <PushPin weight="fill" aria-hidden="true" />}{[folderName(note.folder), note.id === opening ? "Opening…" : "", note.body.trim() ? plural(wordCount(note.body), "word") : ""].filter(Boolean).join(" · ")}</small></button>; })}</div></div>
+          <footer className="jv-panel__foot"><span>Select a note to read and edit it here.</span></footer>
+        </section>
         : <section className="jv-panel jv-lib-detail" aria-label="Note detail"><div className="jv-empty"><FileText aria-hidden="true" /><strong>Select a note</strong><span>It opens here to read and edit.</span></div></section>}
     </div>
     <NoteContextMenu menu={menu} library={library} onEdit={note => { setMode("edit"); open(note); }} onDeleted={note => { if (opening === note.id) setOpening(""); }} />

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Loading, type LoadShape } from "../design/Loading";
 import { ArrowDown, ArrowUp, Trash, WarningCircle } from "@phosphor-icons/react";
 import type { Library } from "./useLibrary";
 
@@ -11,7 +12,7 @@ export function VaultFresh({ library }: { library: Library }) {
     was.current = library.loading;
   }, [library.loading, library.error]);
   if (!library.remote) return <span className="jv-fresh is-stale">Sample vault</span>;
-  if (library.loading) return <span className="jv-wait" role="status">Updating the vault…</span>;
+  if (library.loading) return null;
   if (library.error) return <span className="jv-fresh is-failed" title={library.error}>Vault not updated</span>;
   if (!library.connected) return <span className="jv-fresh is-stale">Offline{library.queued ? " · " + library.queued + " pending" : ""}</span>;
   return <span className="jv-fresh">Vault{at ? " " + at.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : ""}</span>;
@@ -68,9 +69,9 @@ export function useChange() {
 }
 
 /** What a list shows instead of rows while the library loads or after it failed. */
-export function ListState({ library, loading, children }: { library: Library; loading: string; children: ReactNode }) {
-  if (library.loading) return <p className="jv-lib-note" role="status"><span className="jv-wait">{loading}</span></p>;
+export function ListState({ library, shape = "rows", rows = 6, children }: { library: Library; shape?: LoadShape; rows?: number; children: ReactNode }) {
+  if (library.loading) return <Loading shape={shape} rows={rows} />;
   if (library.error) return <div className="jv-empty"><WarningCircle className="is-critical" aria-hidden="true" /><strong>The vault could not be read</strong><span>{library.error}</span>
-    <button type="button" className="jv-btn jv-btn--sm" onClick={library.refresh}>Try again</button></div>;
+    <button type="button" className="jv-btn jv-btn--sm" onClick={library.refresh}>Retry</button></div>;
   return <>{children}</>;
 }

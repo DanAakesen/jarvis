@@ -1,8 +1,10 @@
+import { Roll, rolled } from "../design/Roll";
 import { Columns } from "../design/Columns";
 import { useMemo, type CSSProperties, type ReactNode } from "react";
 import { Barbell, BowlFood, Fire, Footprints, Heartbeat, Lightning, Moon, Scales } from "@phosphor-icons/react";
 import { Pickable, Spark, type ChartType } from "../design/charts";
 import { Empty } from "../design/Widget";
+import { Loading } from "../design/Loading";
 import { useChartGoal } from "../ui/ChartGoals";
 import { addDays, hoursText, length, weekStart } from "../home/home-data.mjs";
 import { muscleGroups, type Lift, type Row } from "../chat/health-data";
@@ -84,7 +86,7 @@ export function TrainingYear({ selected, onSelect }: { selected: string; onSelec
 /** One figure of the Day panel: what it is, the value, and a line that sets it against the period. */
 function DayTile({ icon, label, value, unit, foot, bar }: { icon: ReactNode; label: string; value: string | null; unit?: string; foot?: string; bar?: { share: number; label: string; /** Where the figure stands against its target. */ tone?: Tone | null } }) {
   return <div className="jv-kpi"><div className="jv-kpi__label">{icon}{label}</div>
-    <div className="jv-kpi__value"><span className="num-md">{value ?? "–"}</span>{unit && value !== null && <span className="jv-unit">{unit}</span>}</div>
+    <div className="jv-kpi__value"><span className="num-md">{rolled(value ?? "–")}</span>{unit && value !== null && <span className="jv-unit">{unit}</span>}</div>
     {bar && <div className={"jv-kpi__bar" + (bar.tone ? " is-" + bar.tone : "")} role="img" aria-label={bar.label + (bar.tone ? ", " + standingWord(bar.tone) : "")} style={{ "--v": Math.max(0, Math.min(100, bar.share * 100)) } as unknown as CSSProperties}><i /></div>}
     {foot && <div className="jv-kpi__foot"><span>{foot}</span></div>}</div>;
 }
@@ -108,7 +110,7 @@ export function DayFigures({ day, onSelect }: { day: string; onSelect: (day: str
   return <Panel title="Day" sub="all figures of one day" w={3} flush reads={[steps, sleep, ...training.reads]}
     controls={<Stepper what="day" label={dayText(day, true)} previous={at > 0 && day > first ? () => onSelect(year[at - 1]) : undefined} next={at < year.length - 1 ? () => onSelect(year[at + 1]) : undefined} />}>{() => <div className="jv-hl-day">
       <div className="jv-kpi jv-hl-day__top"><div className="jv-kpi__label"><Lightning aria-hidden="true" />{energy.fromTarget ? "Energy burned, resting target + active" : "Energy burned"}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{burned === null ? "–" : whole(burned)}</span>{burned !== null && <span className="jv-unit">kcal</span>}</div>
+        <div className="jv-kpi__value"><span className="num-lg">{burned === null ? "–" : <Roll>{whole(burned)}</Roll>}</span>{burned !== null && <span className="jv-unit">kcal</span>}</div>
         {burned !== null && burned > 0 && eaten !== null && <div className={"jv-kpi__bar" + (eatenTone ? " is-" + eatenTone : "")} role="img" aria-label={"Eaten " + whole(eaten) + " of " + whole(burned) + " kcal burned" + (eatenTone ? ", " + standingWord(eatenTone, true) + (energy.deficitTarget ? " with your deficit target" : "") : "")} style={{ "--v": Math.min(100, eaten / burned * 100) } as unknown as CSSProperties}><i /></div>}
         <div className="jv-kpi__foot"><span>{eaten === null ? "No meals logged this day" : burned === null ? whole(eaten) + " kcal eaten" : whole(Math.abs(burned - eaten)) + " kcal " + (eaten <= burned ? "under" : "over") + " what you burned"}</span></div></div>
       <div className="jv-hl-day__grid">
@@ -140,8 +142,8 @@ export function SessionPanel({ id, onSelect, w = 9, from = "" }: { id?: string; 
     foot={session && peak > 0 ? <span>Zones are five equal steps from 50 to 100% of {whole(peak)} bpm, the highest heart rate a synced workout reached in the last year. Calculated.</span> : undefined}>{() => !session
     ? <Empty icon={<Heartbeat aria-hidden="true" />} title={from ? "No synced workout in this period" : "No synced workout yet"}>A workout recorded on the watch appears here with its heart rate.</Empty>
     : <>
-      {rate.error && !beats.length ? <p className="jv-sub" role="alert">{rate.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={rate.refresh}>Try again</button></p>
-        : rate.loading && !rate.data ? <p className="jv-sub" role="status"><span className="jv-wait">Loading heart rate…</span></p>
+      {rate.error && !beats.length ? <p className="jv-sub" role="alert">Could not load the heart rate. {rate.error} <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={rate.refresh}>Retry</button></p>
+        : rate.loading && !rate.data ? <div className="jv-hl-ratewait"><Loading shape="chart" bare /></div>
         : !beats.length ? <p className="jv-sub">No heart rate was recorded for this workout.</p>
         : <><Chart label="Heart rate per minute of the workout" unit="bpm" height={236} labels={rates.map((_, i) => "Minute " + (i + 1))} axis={rates.map((_, i) => i + (i ? "" : " min"))} tickEvery={rates.length > 150 ? 30 : rates.length > 40 ? 10 : 5}
             layers={[{ kind: "line", name: "Heart rate", colour: "var(--accent)", values: rates, area: true }]} min={Math.floor(Math.min(...beats, peak > 0 ? peak * .5 : Infinity) / 10) * 10} max={Math.max(peak, ...beats)}

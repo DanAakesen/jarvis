@@ -1,9 +1,11 @@
+import { Roll } from "../design/Roll";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CaretRight, GitMerge, Robot, Stack, Timer, Wallet, Warning } from "@phosphor-icons/react";
 import { actionName, controls, FactoryDetail, stateName } from "../chat/FactoryTask";
 import { Menu, MenuRow } from "../design/Menu";
 import { isMenuKey, menuPoint } from "../library/note-menu.mjs";
 import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
+import { refreshDim, refreshLine } from "../design/Loading";
 import { tone } from "../chat/FactoryDelivery";
 import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
@@ -108,16 +110,16 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
   return <div className="jv-floorview">
     <section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
       <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{window.jarvisWindow ? "GitHub " + clock(floor.at) : "Sample data"}</span>}</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? rows.length + more : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{rows.length + more}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>{count(row => row.step === "working")} coding · {count(row => row.step === "queued")} queued</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Robot aria-hidden="true" />Agents working</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? working.length : "–"}</span><span className="jv-unit">running</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{working.length}</Roll> : "–"}</span><span className="jv-unit">running</span></div>
         <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? you + blocked : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{you + blocked}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>{you} to merge or resume · {blocked} blocked</span></div></div>
       <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
-        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? count(row => row.ball === "wait" && row.step !== "queued") : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? <Roll>{count(row => row.ball === "wait" && row.step !== "queued")}</Roll> : "–"}</span><span className="jv-unit">tasks</span></div>
         <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>
       {costs.length > 0 && <div className="jv-kpi"><div className="jv-kpi__label"><Wallet aria-hidden="true" />Cost on the line</div>
         <div className="jv-kpi__value"><span className="num-lg">{costs.reduce((sum, cost) => sum + cost, 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span><span className="jv-unit">kr</span></div>
@@ -125,7 +127,7 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
     </div></section>
 
     <section className="jv-panel jv-floorpanel" aria-label="Active tasks">
-      <header className="jv-panel__head"><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
+      <header className={"jv-panel__head" + (floor.loading && floor.tasks ? refreshLine : "")}><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
         <span className="jv-legend">{(["run", "wait", "you", "bad"] as const).map(ball => <span key={ball}><i className={"jv-key is-" + ball} />{ball === "wait" ? "Waiting on GitHub" : ballNames[ball]}</span>)}</span></header>
       {!floor.tasks ? <FactoryState read={floor} what="the tasks on the line" /> : <div className="jv-floor">
         {floor.error && <FactoryState read={floor} what="the tasks on the line" />}
@@ -167,8 +169,8 @@ export function FloorView({ account, project, query, tick, onOpen, onReleases }:
       {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} ask={ask?.id === selected.task.id ? ask : undefined} />
         : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}
       <section className="jv-panel jv-shipped" aria-label="Shipped">
-        <header className="jv-panel__head"><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
-        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className="jv-scroll">
+        <header className={"jv-panel__head" + (shipped.loading && shipped.data ? refreshLine : "")}><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
+        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className={"jv-scroll" + (shipped.loading ? refreshDim : "")}>
           {merged.map(pull => {
             const release = shipped.data!.releases.find(item => item.sha === pull.headSha);
             const line = <><span className="jv-sub jv-num">#{pull.number}</span><span className="jv-mono jv-trunc jv-grow">{pull.branch}</span>

@@ -24,7 +24,7 @@
 .jv-hl-step button:disabled { opacity: .35; cursor: not-allowed; }
 .jv-hl-pairs { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px var(--space-3); margin: 0; font-size: 12px; } .jv-hl-pairs > div { display: contents; }
 .jv-hl-pairs dt { color: var(--ink-muted); } .jv-hl-pairs dd { margin: 0; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.jv-hl-pr { display: inline-block; margin-right: 6px; padding: 0 4px; border-radius: 3px; background: var(--accent); color: var(--on-accent); font-size: 10px; line-height: 15px; font-weight: 700; vertical-align: 2px; }
+.jv-hl-pr { display: inline-block; margin-right: 6px; padding: 0 4px; border-radius: 3px; background: var(--accent); color: var(--on-accent); font-size: 11px; line-height: 15px; font-weight: 700; vertical-align: 2px; }
 .jv-hl-ring { display: inline-block; width: 7px; height: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--ink-faint); }
 
 /* Charts */
@@ -40,7 +40,7 @@
 /* One square per day, weeks as columns. */
 .jv-hl-year { position: relative; display: grid; grid-template-columns: 30px repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: auto; gap: 2px; align-items: center; }
 .jv-hl-year__m, .jv-hl-year__d { font-size: 11px; line-height: 14px; color: var(--ink-faint); white-space: nowrap; } .jv-hl-year__m { width: 0; overflow: visible; grid-row: 1; } .jv-hl-year__d { grid-column: 1; }
-.jv-hl-cell { display: block; width: 100%; aspect-ratio: 1; max-height: 20px; padding: 0; border: 0; border-radius: 3px; background: var(--track); }
+.jv-hl-cell { display: block; width: 100%; aspect-ratio: 1; max-height: 20px; padding: 0; border: 0; border-radius: calc(3px * var(--jv-radius, 1)); background: var(--track); }
 .jv-hl-cell.is-on { background: color-mix(in oklab, var(--data-1) calc(var(--v) * 100%), var(--surface)); }
 .jv-hl-cell.is-today { box-shadow: inset 0 0 0 1.5px var(--ink); } .jv-hl-cell.is-selected { box-shadow: inset 0 0 0 2px var(--ink), 0 0 0 1px var(--surface); }
 button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid var(--ink); outline-offset: 0; }
@@ -119,7 +119,7 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 }
 @container (max-width: 760px) {
   .jv-hl-panel[data-size=s] { grid-column: span 12; } .jv-hl-thirds { grid-auto-flow: row; } .jv-hl-thirds > div + div { border-left: 0; border-top: 1px solid var(--line); }
-  .jv-hl-year { gap: 1px; } .jv-hl-year__d { font-size: 9px; }
+  .jv-hl-year { gap: 1px; } .jv-hl-year__d { font-size: 10px; }
 }
 
 /* Edit Health works as Edit Home: the same grid of twelve columns and fixed rows, the grip in the middle of the header
@@ -175,3 +175,4 @@ button.jv-hl-muscle:disabled { cursor: default; } button.jv-hl-muscle:not(:disab
 button.jv-hl-muscle[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
 .jv-hl-filter { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; } .jv-hl-filter:hover { color: var(--ink); background: var(--fill-control); }
 .jv-hl-line .jv-link { font: inherit; text-align: left; }
+.jv-hl-ratewait { display: flex; height: 236px; }

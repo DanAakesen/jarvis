@@ -1,7 +1,9 @@
+import { rolled } from "../design/Roll";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { sizeOf, usePanelPlace } from "./HealthLayout";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
-import { Failed, Fresh, Loading } from "../design/Widget";
+import { Failed, Fresh } from "../design/Widget";
+import { Loading, refreshDim, refreshLine, type LoadShape } from "../design/Loading";
 import { addDays, daysBetween, weekStart } from "../home/home-data.mjs";
 import { sessionsOf, withoutOutliers } from "./health-math.mjs";
 import { standingWord, type Tone } from "../design/standing.mjs";
@@ -10,19 +12,23 @@ import { useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, value
 type Reading = Read<unknown> & { refresh: () => void };
 
 /** One block of the Health page: a titled panel that owns the loading and error states of the reads it needs. */
-export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, reads = [], children }: {
+export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, loading, reads = [], children }: {
   /** `title` names the panel in the arrangement; `heading` is shown instead when the text changes with the period. */
   title: string; heading?: string; sub?: ReactNode; w: number; controls?: ReactNode; fresh?: ReactNode; foot?: ReactNode; flush?: boolean; reads?: Reading[]; children: () => ReactNode;
+  /** The outline drawn the first time the panel waits: a table when the panel is flush, a chart otherwise. */ loading?: LoadShape;
 }) {
   const waiting = reads.some(read => read.loading && read.data === undefined), failed = reads.find(read => read.error && read.data === undefined);
   const stale = !failed && reads.some(read => read.error);
+  // Read again with something on screen: it stays, dimmed, under a running line.
+  const again = !failed && !waiting && reads.some(read => read.loading);
   const place = usePanelPlace(title, w);
   if (place.hidden) return null;
   return <section className={"jv-panel jv-hl-panel" + (place.moving ? " is-moving" : "")} data-hl-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={title}>
-    <header className="jv-panel__head">{place.grip}<h3>{heading ?? title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
+    <header className={"jv-panel__head" + (again ? refreshLine : "")}>{place.grip}<h3>{heading ?? title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
       {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}{place.tools}</header>
-    <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "")}>
-      {failed ? <Failed what={title.toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} /> : waiting ? <Loading /> : children()}
+    <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (again ? refreshDim : "")}>
+      {failed ? <Failed what={title.toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} />
+        : waiting ? <Loading shape={loading ?? (flush ? "table" : "chart")} rows={flush ? 5 : 4} bare={!flush} /> : children()}
     </div>
     {foot && <footer className="jv-panel__foot">{foot}</footer>}
     {place.corners}
@@ -34,7 +40,7 @@ export function Stat({ label, value, unit, note, tone, lower }: {
   /** Where the figure stands against its target: a status mark before the label. `lower` when the target is a limit. */ tone?: Tone | null; lower?: boolean;
   label: ReactNode; value: ReactNode | null; unit?: string; note?: ReactNode;
 }) {
-  return <div className="jv-hl-stat"><span>{tone && value !== null && <i className={"jv-dot is-" + tone} role="img" aria-label={standingWord(tone, lower)} title={standingWord(tone, lower)} />}{label}</span><b className="num-md">{value ?? "–"}{unit && value !== null && <small className="jv-unit">{unit}</small>}</b>{note && <em>{note}</em>}</div>;
+  return <div className="jv-hl-stat"><span>{tone && value !== null && <i className={"jv-dot is-" + tone} role="img" aria-label={standingWord(tone, lower)} title={standingWord(tone, lower)} />}{label}</span><b className="num-md">{rolled(value ?? "–")}{unit && value !== null && <small className="jv-unit">{unit}</small>}</b>{note && <em>{note}</em>}</div>;
 }
 export const Stats = ({ children }: { children: ReactNode }) => <div className="jv-hl-stats">{children}</div>;
 

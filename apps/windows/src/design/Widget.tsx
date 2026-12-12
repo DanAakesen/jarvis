@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useRef, useState, type ReactNod
 import { ArrowClockwise, ArrowsOutSimple, Check, DotsSix, DotsThree, PencilSimple, WarningCircle, X } from "@phosphor-icons/react";
 import { Menu, MenuRow } from "./Menu";
 import { Swatches } from "./charts";
+import { refreshDim, refreshLine } from "./Loading";
 
 export type WidgetControls = {
   editing: boolean;
@@ -42,8 +43,9 @@ const corners: { id: Corner; name: string }[] = [{ id: "nw", name: "top left" },
 export const WidgetContext = createContext<WidgetControls | null>(null);
 
 /** A panel the user owns: rename, options, and in edit mode move, resize and remove. */
-export function Widget({ sub, count, fresh, controls, footer, flush, children }: {
-  sub?: ReactNode; count?: number; fresh?: ReactNode; controls?: ReactNode; footer?: ReactNode; flush?: boolean; children: ReactNode;
+export function Widget({ sub, count, fresh, controls, footer, flush, busy, children }: {
+  /** `busy`: what is shown is being read again. It stays, dimmed, and a line runs under the title. */
+  sub?: ReactNode; count?: number; fresh?: ReactNode; controls?: ReactNode; footer?: ReactNode; flush?: boolean; busy?: boolean; children: ReactNode;
 }) {
   const widget = useContext(WidgetContext)!;
   const [renaming, setRenaming] = useState(false), [menu, setMenu] = useState(false);
@@ -74,7 +76,7 @@ export function Widget({ sub, count, fresh, controls, footer, flush, children }:
   }
   const startRename = () => { done.current = false; setRenaming(true); };
   return <>
-    <header className="jv-panel__head">
+    <header className={"jv-panel__head" + (busy ? refreshLine : "")}>
       <button type="button" className="jv-widget__grip" aria-label={"Move " + widget.title} title={widget.editing ? "Drag to move, or use the arrow keys" : "Move"}
         onPointerDown={widget.grip}
         onKeyDown={e => {
@@ -100,7 +102,7 @@ export function Widget({ sub, count, fresh, controls, footer, flush, children }:
         ? <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label={"Remove " + widget.title + " from Home"} data-tip="Remove" onClick={widget.remove}><X size={15} aria-hidden="true" /></button>
         : <button ref={more} type="button" className="jv-icon-btn jv-icon-btn--sm jv-widget__more" aria-label={widget.title + " options"} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><DotsThree size={18} weight="bold" aria-hidden="true" /></button>}
     </header>
-    {children && <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "")}
+    {children && <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (busy ? refreshDim : "")}
       onClickCapture={widget.editing && current ? e => {
         const chart = (e.target as HTMLElement).closest<HTMLElement>(".jv-svg, .jv-chart, .jv-split, .jv-heat");
         if (chart) { e.preventDefault(); e.stopPropagation(); setChartAt({ anchor: chart, part: chart.closest<HTMLElement>("[data-chart]")?.dataset.chart }); }
@@ -140,16 +142,12 @@ export function Fresh({ state, children }: { state?: "partial" | "stale" | "fail
 
 export const clock = (value: string | number | Date) => new Date(value).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
-/** The three states every read has. Loading keeps the panel's shape; empty and error say why and offer the next step. */
-export function Loading({ rows = 3 }: { rows?: number }) {
-  return <div className="jv-loading" role="status" aria-label="Loading">
-    {Array.from({ length: rows }, (_, i) => <div key={i} className="jv-skel" style={{ height: i === 1 ? 44 : 14, width: i === 0 ? "40%" : i === rows - 1 ? "70%" : "100%" }} />)}
-  </div>;
-}
+/** The three states every read has. Loading draws the outline of what is coming (`Loading.tsx`); empty and error say why and offer the next step. */
+export { Loading } from "./Loading";
 export function Empty({ icon, title, children, action }: { icon: ReactNode; title: string; children?: ReactNode; action?: ReactNode }) {
   return <div className="jv-empty">{icon}<strong>{title}</strong>{children && <span>{children}</span>}{action}</div>;
 }
 export function Failed({ what, error, retry }: { what: string; error: string; retry: () => void }) {
-  return <div className="jv-empty" role="alert"><WarningCircle size={24} className="is-critical" aria-hidden="true" /><strong>Couldn't load {what}</strong><span>{error}</span>
-    <button type="button" className="jv-btn jv-btn--sm" onClick={retry}><ArrowClockwise size={14} aria-hidden="true" />Try again</button></div>;
+  return <div className="jv-empty" role="alert"><WarningCircle size={24} className="is-critical" aria-hidden="true" /><strong>Could not load {what}</strong><span>{error}</span>
+    <button type="button" className="jv-btn jv-btn--sm" onClick={retry}><ArrowClockwise size={14} aria-hidden="true" />Retry</button></div>;
 }
