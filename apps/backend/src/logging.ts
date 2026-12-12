@@ -609,7 +609,15 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
   }
   if (input.msg === 'proactive.tibo_stream') {
-    return typeof input.state === 'string' && streamStates.has(input.state) ? { state: input.state } : {};
+    if (typeof input.state !== 'string' || !streamStates.has(input.state)) return {};
+    const fields: Record<string, unknown> = { state: input.state };
+    if (input.endpoint === 'stream' || input.endpoint === 'rules' || input.endpoint === 'recent') fields.endpoint = input.endpoint;
+    if (input.refusal === 'connection' || input.refusal === 'request' || input.refusal === 'unknown') fields.refusal = input.refusal;
+    for (const key of ['httpStatus', 'limit', 'remaining', 'reset', 'retryAfterMs', 'delayMs', 'gapMs', 'queries', 'returned', 'processed', 'matched']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
+    }
+    return fields;
   }
   if (input.msg === 'proactive.reminder_tick' || input.msg === 'proactive.alert' || input.msg === 'proactive.events' ||
       input.msg === 'proactive.events_disabled' || input.msg === 'proactive.event_model_failed' ||

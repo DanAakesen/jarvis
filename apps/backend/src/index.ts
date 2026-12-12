@@ -143,7 +143,8 @@ import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
-import { createTiboResetStream, parseXStreamCheckpoint, X_STREAM_CHECKPOINT_KEY } from './proactive/tibo-reset-stream.js';
+import { createXStreamStore } from './database/x-stream-store.js';
+import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
 import { createLiveXContext } from './proactive/x-live-context.js';
 import { createXPostStore } from './database/x-post-store.js';
 import { createXDeliveryWorker, createXFindingDelivery, createXWatchDelivery } from './proactive/x-watch-delivery.js';
@@ -1328,7 +1329,11 @@ try {
   };
   // The stream worker is created further down; until then, and without one, the X row reports no provider.
   let xStream: ReturnType<typeof createTiboResetStream> | undefined;
-  const xSource = createXStreamSource(() => xStream?.status());
+  const xSource = createXStreamSource(async () => {
+    // A standby must not publish its local not-connected state over the active revision's observation.
+    if (xStream && !xStream.holding()) return (await proactiveStore?.sources.list())?.find(source => source.id === 'x');
+    return xStream?.status();
+  });
   piSources = buildSourceRegistry({
     xSource,
     ownerObjectId: config.auth.ownerObjectId,
@@ -2042,7 +2047,8 @@ try {
     : undefined;
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   let xDailyPosts: ReturnType<typeof createTiboResetStream>['dailyPosts'] | undefined;
-  if (config.proactiveEnabled && inboxStore && settingsStore && readXWatchlist && chatDelivery && xPosts) {
+  if (config.proactiveEnabled && inboxStore && settingsStore && readXWatchlist && chatDelivery && xPosts && database && proactiveStore) {
+    const streamStore = createXStreamStore(database.pool);
     const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
@@ -2073,16 +2079,20 @@ try {
       },
       recordExpandedReads: (ids, at) => posts.recordQuotedReads(ids, at),
       alreadyRead: (ids, sinceUtcDay) => posts.knownWatchPostIds(ids, sinceUtcDay),
-      ...(settingsStore.readInternal && settingsStore.writeInternal ? {
-        checkpoint: {
-          read: async () => parseXStreamCheckpoint(await settingsStore.readInternal!(X_STREAM_CHECKPOINT_KEY)),
-          write: async (value) => { await settingsStore.writeInternal!(X_STREAM_CHECKPOINT_KEY, JSON.stringify(value)); },
-        },
-      } : {}),
-      log: state => logger.info({ state }, 'proactive.tibo_stream'),
+      lease: streamStore,
+      checkpoint: streamStore,
+      publishStatus: async status => {
+        if ((await proactiveStore.settings.read()).sources.x) {
+          // The SQL status contract uses the same unavailable mapping as the X source poller.
+          const observation = status.state === 'not_run'
+            ? { ...status, state: 'unavailable' as const, reason: 'not_connected' } : status;
+          await proactiveStore.sources.upsert({ id: 'x', label: 'X', enabled: true, ...observation });
+        }
+      },
+      log: (state, fields) => logger.info({ state, ...fields }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
-    // Close the X stream in preClose (before HTTP drain) so a deploying revision can connect without a 429.
+    // Shutdown and requested handover both close the reader before releasing the lease.
     const stopStream = async () => { unsubscribe(); await stream.stop(); };
     app.shutdownConnections.add(stopStream);
     if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) {
