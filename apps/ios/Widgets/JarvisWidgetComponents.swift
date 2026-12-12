@@ -272,7 +272,8 @@ extension View {
 /// - Tinted, clear, accented or vibrant: the system recolours everything and draws no surface of ours. The colours
 ///   resolve in the dark scheme (light ink, so nothing depends on dark text) and the whole widget is one accented
 ///   group, so the system shows primary text, values and the mark at full strength rather than in its dimmed default
-///   group. Hierarchy stays in size and weight; the mark is drawn at full strength (`JarvisWidgetMark`).
+///   group. Hierarchy stays in size and weight; the mark is drawn at full strength (`JarvisWidgetMark`), and a control
+///   keeps its label opaque on a translucent fill (`JarvisWidgetControlTone`), since one tint would hide it.
 private struct JarvisWidgetPresentationStyle: ViewModifier {
     @Environment(\.widgetRenderingMode) private var renderingMode
     @Environment(\.showsWidgetContainerBackground) private var showsBackground
@@ -327,6 +328,7 @@ struct JarvisWidgetPreviewCard<Content: View>: View {
             .padding(family == .systemSmall ? 13 : 14)
             .frame(width: size.width, height: size.height)
             .jarvisWidgetPresentation(presentation)
+            .frame(width: size.width, height: size.height)
     }
 
     var body: some View {
