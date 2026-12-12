@@ -85,6 +85,8 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     @ObservationIgnored private var searchToken = 0
 
     var editor: JarvisCalendarEditSession?
+    /// True while Week moves an event or holds an empty slot, so the sideways paging stands aside.
+    var isHandlingEvent = false
     var toast: JarvisCalendarToast?
     var pendingMove: JarvisCalendarPendingMove?
     /// A new event or a "this and later" change is waiting for the owner to choose before another editor opens.

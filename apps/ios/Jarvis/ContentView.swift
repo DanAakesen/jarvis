@@ -294,11 +294,15 @@ struct ContentView: View {
                     }
                     .jarvisSwipeBack()
                 }
-                // Every page, the root and each pushed page alike, ends at the top of the navigation, so its own
-                // bottom docks (the Home composer, floating bars, the note reader's Back and More) sit above it as
-                // ScreenPhoneApp and ScreenPhoneNoteOpen draw. A frame padding reaches pushed pages; a safe-area inset
-                // on the stack does not. The shell's background still draws under the navigation.
-                .padding(.bottom, showsNavigation ? JarvisShellMetrics.navHeight + safeAreaInsets.bottom : 0)
+                .id(JarvisCarryOver.stackIdentity(navigation.currentDestination))
+                // Every page, the root and each pushed page alike, reaches under the navigation (#2436) and keeps the
+                // navigation's height as bottom safe area (`jarvisDockClearance`), so its own bottom docks (the Home
+                // composer, floating bars, the note reader's Back and More) sit above it as ScreenPhoneApp and
+                // ScreenPhoneNoteOpen draw, while lists scroll on under the dock's fade. A safe-area inset on the
+                // stack does not reach pushed pages, so each page applies the clearance itself. The stack stops at the
+                // home indicator, where the fade is densest, so the pages see no system bottom inset of their own.
+                .padding(.bottom, showsNavigation ? safeAreaInsets.bottom : 0)
+                .environment(\.jarvisDockClearance, showsNavigation ? JarvisShellMetrics.navHeight : 0)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -388,9 +392,9 @@ struct ContentView: View {
                 if navigation.isSidebarOpen {
                     JarvisMoreSheet(
                         language: language,
+                        topInset: safeAreaInsets.top,
                         navigationTop: navigationTop,
                         onNavigate: { destination in navigate(to: destination) },
-                        onSettings: { navigate(to: .settings) },
                         onClose: { navigation.closeSidebar() }
                     )
                     .transition(.opacity)
@@ -988,6 +992,7 @@ private struct JarvisDestinationHost<Content: View>: View {
         let current = navigation.currentDestination
         let carriesOver = JarvisCarryOver.applies(from: shown, to: current)
         content(current)
+            .jarvisDockClearance()
             .overlay(alignment: .topLeading) {
                 Color.clear
                     .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible screen accessibility marker

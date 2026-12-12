@@ -76,7 +76,7 @@ struct WorkspacesView: View {
 
     private var connectionStatus: some View {
         Label(runtime.connectionStatus.title(language: language), systemImage: runtime.connectionStatus.symbolName)
-            .font(.footnote)
+            .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(runtime.connectionStatus == .connected ? Color.secondary : JarvisStatusRole.disconnected.color)
             .frame(maxWidth: .infinity, alignment: .leading)
             .jarvisPadding(.top, .large)
@@ -172,7 +172,7 @@ struct WorkspacesView: View {
                     .accessibilityIdentifier("workspaces.refreshing")
             }
             if let notice {
-                Text(notice).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text(notice).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
             if loadState == .stale {
@@ -196,7 +196,7 @@ struct WorkspacesView: View {
                 if loadState == .stale {
                     Section {
                         Label(text(.offlineSaved), systemImage: "wifi.slash")
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .jarvisPadding(.vertical, .medium)
                             .listRowBackground(JarvisGlassRowBackground())
@@ -240,7 +240,7 @@ struct WorkspacesView: View {
         case .ready where !normalizedQuery(query).isEmpty || selectedKind != nil:
             JarvisThemeVStack(spacing: .large) {
                 Label(text(.noMatching), systemImage: "magnifyingglass")
-                    .font(.headline)
+                    .font(JarvisFont.font(.heading))
                 JarvisLabelledButton(title: text(.clearFilters)) {
                     query = ""
                     selectedKind = nil
@@ -249,12 +249,12 @@ struct WorkspacesView: View {
             .frame(maxWidth: .infinity, minHeight: WorkspacesMetrics.emptyStateHeight)
         case .ready:
             Label(text(.noSavedItems), systemImage: "square.stack.3d.up")
-                .font(.headline)
+                .font(JarvisFont.font(.heading))
                 .frame(maxWidth: .infinity, minHeight: WorkspacesMetrics.emptyStateHeight)
         case .error, .stale:
             JarvisThemeVStack(spacing: .large) {
                 Label(errorTitle, systemImage: "exclamationmark.triangle")
-                    .font(.headline)
+                    .font(JarvisFont.font(.heading))
                 if runtime.workspacesClient != nil && !signInRequired {
                     JarvisLabelledButton(title: text(.retry), action: refresh)
                 }
@@ -277,27 +277,27 @@ struct WorkspacesView: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.title)
-                                .font(.body.weight(.semibold))
+                                .font(JarvisFont.font(.body, weight: .semibold))
                                 .foregroundStyle(JarvisTextTone.primary.style)
                                 .multilineTextAlignment(.leading)
                                 .lineLimit(2)
                             Spacer(minLength: 4)
                             if openedItemID == item.id {
                                 Label(text(.opened), systemImage: "checkmark")
-                                    .font(.caption)
+                                    .font(JarvisFont.font(.caption))
                                     .foregroundStyle(JarvisTextTone.secondary.style)
                             }
                             Text(formatWhen(item.createdAt))
-                                .font(.caption)
+                                .font(JarvisFont.font(.caption))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(1)
                         }
                         Text(kindLabel(item.kind))
-                            .font(.caption)
+                            .font(JarvisFont.font(.caption))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                         if !item.promptSummary.isEmpty {
                             Text(item.promptSummary)
-                                .font(.subheadline)
+                                .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)

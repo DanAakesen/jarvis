@@ -431,18 +431,12 @@ struct JarvisTasksPage: View {
             .transition(.opacity)
     }
 
+    /// The shared floating plus, the same as on Notes, Factory and Calendar.
     private var addButton: some View {
-        Button(action: startDraft) {
-            Image(systemName: JarvisTaskMetrics.plus)
-                .font(JarvisFont.font(size: JarvisTaskMetrics.fabIcon, weight: .semibold))
-                .foregroundStyle(design.palette.onAccent)
-                .frame(width: JarvisTaskMetrics.fabSize, height: JarvisTaskMetrics.fabSize)
-                .background(design.palette.accent, in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(copy.newTask)
-        .accessibilityIdentifier("notes.tasks.add")
+        JarvisIconButton(
+            title: copy.newTask, systemImage: JarvisTaskMetrics.plus, identifier: "notes.tasks.add",
+            isPrimary: true, isFloating: true, action: startDraft
+        )
     }
 
 

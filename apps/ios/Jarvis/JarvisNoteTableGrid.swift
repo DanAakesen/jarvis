@@ -23,7 +23,7 @@ struct JarvisNoteTableGrid: View {
                             GridRow {
                                 ForEach(table.rows[row].indices, id: \.self) { column in
                                     TextField(row == 0 ? "Heading \(column + 1)" : "", text: cell(row, column))
-                                        .font(row == 0 ? .body.weight(.semibold) : .body)
+                                        .font(row == 0 ? JarvisFont.font(.body, weight: .semibold) : JarvisFont.font(.body))
                                         .jarvisPadding(.horizontal, .small).frame(width: JarvisNoteTableLayout.scaledSpacing(145, theme), height: theme.size.touchTarget)
                                         .background(Color.primary.opacity(row == 0 ? 0.15 : 0.075))
                                         .accessibilityLabel("Row \(row + 1), column \(column + 1)")

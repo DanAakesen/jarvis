@@ -50,12 +50,6 @@ struct JarvisCalendarAgenda: View {
         HStack(spacing: theme.spacing.xxSmall) {
             ForEach(format.weekDays(of: model.selectedDay), id: \.self) { day in stripButton(day) }
         }
-        .gesture(
-            DragGesture(minimumDistance: theme.spacing.xLarge).onEnded { value in
-                if value.translation.width < -theme.spacing.xxLarge { model.shift(by: 1) }
-                if value.translation.width > theme.spacing.xxLarge { model.shift(by: -1) }
-            }
-        )
         .jarvisMotion(.fast, value: model.selectedDay)
     }
 

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A date or time in the editor's rows, drawn as a small field like the design's "Mon 7 Dec" and "13:00". A tap opens
-/// the system picker in a popover, so nothing of the picker shows behind the chip.
+/// the system picker in the shared picker sheet (`jarvisPickerSheet`), at its full size near the bottom of the screen.
 struct JarvisCalendarDateChip: View {
     let title: String
     let text: String
@@ -33,11 +33,7 @@ struct JarvisCalendarDateChip: View {
         .accessibilityLabel(title)
         .accessibilityValue(text)
         .accessibilityIdentifier(identifier)
-        .popover(isPresented: $isOpen) {
-            picker
-                .padding(theme.spacing.small)
-                .presentationCompactAdaptation(.popover)
-        }
+        .jarvisPickerSheet(isPresented: $isOpen) { picker }
     }
 
     @ViewBuilder private var picker: some View {

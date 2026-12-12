@@ -128,7 +128,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         VStack(alignment: .leading) {
                             Text(text(id.localizationKey))
                             if let source = status?.sources.first(where: { $0.id == id }) {
-                                Text(sourceLine(source)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                Text(sourceLine(source)).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                             }
                         }
                     }
@@ -186,11 +186,11 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if let budget = status?.budget {
                 Text(JarvisInsightsLocalization.format(.proactiveBudgetSpend, language: language,
                     budget.estimatedSpendDkk.formatted() + " DKK", budget.monthlyLimitDkk.formatted() + " DKK"))
-                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                    .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if let today = status?.background?.today {
                 Text(JarvisInsightsLocalization.format(.proactiveTurnsToday, language: language,
-                    today.usedTurns, today.allowedTurns)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                    today.usedTurns, today.allowedTurns)).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             }
 
             saveControl(.budgetLimits)
@@ -203,7 +203,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityHidden(true)
                     Text(feed)
-                        .font(.subheadline)
+                        .font(JarvisFont.font(.bodySmall))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 0)
@@ -250,12 +250,12 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         }.disabled(isSaving)
         if editor?.saved.brainInstructions != nil {
             JarvisInsightsDisclosure(title: text(.editorBrainInstructions)) {
-                Text(text(.editorRoutineHint)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                Text(text(.editorRoutineHint)).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 TextEditor(text: Binding(
                     get: { editor?.draft.brainInstructions ?? "" },
                     set: { editor?.draft.brainInstructions = $0 }
                 ))
-                .font(.body)
+                .font(JarvisFont.font(.body))
                 .frame(minHeight: instructionsEditorMinimumHeight)
                 .scrollContentBackground(.hidden)
                 .accessibilityLabel(text(.editorBrainInstructions))
@@ -331,7 +331,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
 
     private func issue(_ value: JarvisProactiveIssue) -> some View {
         Text(text(value.localizationKey))
-            .font(.caption)
+            .font(JarvisFont.font(.caption))
             .foregroundStyle(JarvisStatusRole.failure.color)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -368,7 +368,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         EmptyView()
                     }
                 }
-                .font(.subheadline)
+                .font(JarvisFont.font(.bodySmall))
                 .accessibilityElement(children: .contain)
                 .accessibilityAddTraits(.updatesFrequently)
                 .accessibilityIdentifier("proactive.edit.state")

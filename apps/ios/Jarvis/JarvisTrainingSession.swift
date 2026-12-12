@@ -59,13 +59,13 @@ struct JarvisTrainingSession: View {
                             Button(sessionTitle(rows[index])) { selection = key(rows[index]) }
                         }
                     }
-                } else { Text(sessionTitle(row)).font(.subheadline.weight(.medium)) }
+                } else { Text(sessionTitle(row)).font(JarvisFont.font(.bodySmall, weight: .medium)) }
                 HStack {
-                    Text("Heart rate").font(.headline)
+                    Text("Heart rate").font(JarvisFont.font(.heading))
                     Spacer()
                     if let average = row["avg_heart_rate"]?.numberValue ?? reading?.average {
                         Text("\(average.formatted(.number.precision(.fractionLength(0)))) BPM avg")
-                            .font(.subheadline).monospacedDigit()
+                            .font(JarvisFont.font(.bodySmall)).monospacedDigit()
                     }
                 }
                 if let reading {
@@ -88,7 +88,7 @@ struct JarvisTrainingSession: View {
                     } else if failed {
                         JarvisLabelledButton(title: "Retry heart rate", systemImage: "arrow.clockwise", isCompact: true) { attempt += 1 }
                     } else if row["avg_heart_rate"]?.numberValue == nil && reading.average == nil {
-                        Text("Heart rate unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Heart rate unavailable").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 } else { JarvisLoadingView(size: .inline) }
             }

@@ -185,11 +185,13 @@ struct JarvisNotesArea: View {
             if let current = reader, let client {
                 notePage(client: client, initial: current, startFolder: nil, draft: readerDraft)
                     .id(current.path)
+                    .jarvisDockClearance()
             }
         }
         .navigationDestination(isPresented: $newNotePresented) {
             if let client {
                 notePage(client: client, initial: nil, startFolder: newNoteFolder, draft: newNoteDraft)
+                    .jarvisDockClearance()
             }
         }
         .confirmationDialog(
