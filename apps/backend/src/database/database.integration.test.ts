@@ -400,6 +400,11 @@ describe('real SQL Server migration contract', () => {
       await store.renameLinkTargets!([{ from: 'Work/Beta/a.md', to: 'Work/Gamma/a.md' }, { from: 'Work/Beta/b.md', to: 'Work/Gamma/b.md' }], signal);
       const linkRows = await pool.request().query<{ target_path: string }>('SELECT target_path FROM dbo.vault_links ORDER BY target_path');
       expect(linkRows.recordset.map((row) => row.target_path)).toEqual(['Work/Betamax/a.md', 'Work/Gamma/a.md', 'Work/Gamma/b.md']);
+      // A note rename reads every link with its source path; tags read the indexed text in chunk order.
+      expect((await store.linkRows!(signal)).filter(({ sourcePath }) => sourcePath === linkSource).map(({ targetPath }) => targetPath))
+        .toEqual(['Work/Betamax/a.md', 'Work/Gamma/a.md', 'Work/Gamma/b.md']);
+      expect((await store.noteTexts!([legacyPath, 'Missing.md'], signal)).every(({ path }) => path === legacyPath)).toBe(true);
+      expect((await store.noteTexts!([legacyPath], signal)).length).toBeGreaterThan(0);
     } finally {
       await pool.request().batch('DROP TABLE IF EXISTS dbo.vault_notes, dbo.vault_links, dbo.vault_chunks;');
     }

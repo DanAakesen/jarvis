@@ -163,6 +163,10 @@ Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.
 
+A note rename (`PATCH /notes/note`, [`note-rename.ts`](../apps/backend/src/vault/note-rename.ts)) finds the notes that can hold an affected link from the SQL link rows (`vault_links`), reads those and any note the index has not caught up with from Git, rewrites the links, resolves every link again to check that it still reaches the same file, stores the changed texts as blobs and writes the move and all rewrites as one fast-forward commit through the Git tree (`rewriteTree`, the folder-change path). The commit is refused when any Markdown note changed since the rename was prepared; it is then prepared once more. Afterwards pins and recents follow (`renameNote`), and the index learns the new path and texts before the background sync, so like a move the sync raises no vault change event for those paths.
+
+Tags (`GET /notes/tags`, `GET /notes?tag=`) are parsed from the indexed chunk text (`vault_chunks`) and cached per note blob in the backend process; only notes whose indexed blob changed are read again. Attachments are Git blobs in the note's folder, written through the same tree rewrite; reads go through the GitHub contents or blob API and are checked against the blob SHA. No new table or store.
+
 <a name="daily-integration-boundary"></a>
 
 ### Daily integration boundary

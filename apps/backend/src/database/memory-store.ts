@@ -171,6 +171,10 @@ export interface VaultIndexStore {
   /** Points the stored link targets of other notes at the moved notes' new paths, so links keep resolving after a folder rename. */
   renameLinkTargets?(moves: readonly { readonly from: string; readonly to: string }[], signal: AbortSignal): Promise<void>;
   graphFiles(signal: AbortSignal, paths?: readonly string[]): Promise<VaultGraphFile[]>;
+  /** Every stored link target with its source note, uncapped below maxVaultLinkRows, so a note rename can find every link to it. */
+  linkRows?(signal: AbortSignal): Promise<{ readonly sourcePath: string; readonly targetPath: string }[]>;
+  /** The indexed body text of the given notes, chunk by chunk in order, for the tag index. */
+  noteTexts?(paths: readonly string[], signal: AbortSignal): Promise<{ readonly path: string; readonly content: string }[]>;
   /** Bounded metadata-only inventory for generated navigation context. */
   mapFiles?(limit: number, signal: AbortSignal): Promise<VaultGraphFile[]>;
   graphData(
@@ -197,6 +201,8 @@ const sqlId = /^[1-9]\d{0,18}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const vectorDimensions = 1536;
 const maxVectorCandidates = 10_000;
+/** 10,000 notes with 20 links each; a vault above it refuses a note rename rather than miss a link. */
+export const maxVaultLinkRows = 200_000;
 const fullTextSetupPath = fileURLToPath(
   new URL('../../../../db/migrations/setup/0016_long_term_memory.sql', import.meta.url),
 );
@@ -1086,6 +1092,31 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
           SELECT 1 FROM dbo.vault_links AS existing
           WHERE existing.source_path_hash = link.source_path_hash AND existing.target_path = move.to_path
         );`));
+    },
+
+    async linkRows(signal) {
+      ensureInitialized();
+      const request = databaseReadRequest(pool).input('take', sql.Int, maxVaultLinkRows + 1);
+      const result = await execute(request, signal, () => request.query<{ path: string; target_path: string }>(
+        `SELECT TOP (@take) note.path, link.target_path
+          FROM dbo.vault_links AS link
+          INNER JOIN dbo.vault_notes AS note ON note.path_hash = link.source_path_hash
+          ORDER BY note.path, link.target_path;`));
+      if (result.recordset.length > maxVaultLinkRows) throw new Error('The vault index holds too many links to read at once');
+      return result.recordset.map(({ path, target_path }) => ({ sourcePath: path, targetPath: target_path }));
+    },
+
+    async noteTexts(paths, signal) {
+      ensureInitialized();
+      if (paths.length === 0) return [];
+      const request = databaseReadRequest(pool)
+        .input('hashes', sql.NVarChar(sql.MAX), JSON.stringify(paths.map((path) => pathHash(path).toString('hex'))));
+      const result = await execute(request, signal, () => request.query<{ path: string; content: string }>(
+        `SELECT chunk.path, chunk.content
+          FROM dbo.vault_chunks AS chunk
+          WHERE chunk.path_hash IN (SELECT CONVERT(binary(32), value, 2) FROM OPENJSON(@hashes))
+          ORDER BY chunk.path, chunk.chunk_index;`));
+      return result.recordset.map(({ path, content }) => ({ path, content }));
     },
 
     async graphFiles(signal, paths) {

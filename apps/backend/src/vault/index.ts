@@ -65,6 +65,12 @@ import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/mana
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
+import { NoteRenameError, planNoteRename, prepareNoteRename, resolveVaultLink, vaultFileSet, type PreparedNoteRename } from './note-rename.js';
+import { createTagIndex, hasTag, tagCounts } from './note-tags.js';
+import {
+  AttachmentAlreadyStored, AttachmentError, attachmentFileName, attachmentTypeByName, folderAttachments, isAttachmentName,
+  maxAttachmentReadBytes, maxAttachmentsPerFolder, maxAttachmentUploadBytes, planAttachmentUpload, sniffAttachment,
+} from './note-attachments.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
 const skippedFolders = new Set(['.git', '.obsidian', '.github', '.codex', '.vscode']);
@@ -88,6 +94,9 @@ const maxThrottleDelayMs = 15_000;
 const maxNotesApiResults = 100;
 const maxNotesApiOffset = 10_000;
 const maxNoteSummaryPaths = 50;
+/** One GitHub page of commits for a note's dates; a note with more commits shows no creation date. */
+const maxNoteHistoryCommits = 100;
+const maxNoteTags = 2_000;
 const maxVaultTaskResults = 500;
 const maxVaultTaskToolResults = 40;
 const maxDirectoryEntries = 10_000;
@@ -1093,6 +1102,15 @@ export function createVaultModule(options: {
   let checkedLegacyTaskState = false;
   const skippedLegacyTaskRenames = new Map<string, string>();
   let graphCache: { readonly key: string; readonly value: Promise<KnowledgeGraph> } | undefined;
+  const tagIndex = createTagIndex({
+    files: async (signal) => (await options.indexStore.graphFiles(signal)).filter(({ path }) => isIndexedNotePath(path)),
+    texts: (paths, signal) => options.indexStore.noteTexts
+      ? options.indexStore.noteTexts(paths, signal)
+      : options.indexStore.graphData(paths, '', signal).then(({ contents }) => contents ?? []),
+  });
+  /** A note whose links a rename may rewrite: an indexed Markdown note outside Inbox, PI and hidden folders. */
+  const renameRewritable = (path: string): boolean =>
+    eligibleMarkdown(path) && !path.split('/').some((segment) => segment.startsWith('.'));
 
   async function memorySettings() {
     return options.settingsStore
@@ -1953,6 +1971,76 @@ export function createVaultModule(options: {
     return commit;
   }
 
+  /** Every stored link of every indexed note; a test index without the bulk read answers through graphData. */
+  async function indexLinkRows(signal: AbortSignal) {
+    if (options.indexStore.linkRows) return options.indexStore.linkRows(signal);
+    const paths = (await options.indexStore.graphFiles(signal)).map(({ path }) => path);
+    return (await options.indexStore.graphData(paths, '', signal)).links;
+  }
+
+  /**
+   * Renames one note and rewrites the links that point at it in one commit (see note-rename.ts). Afterwards, like a move:
+   * pins, recent visits and pinned task IDs follow the note, and the index learns the new paths and texts straight away,
+   * so the following sync raises no vault change event for the paths this commit wrote.
+   */
+  async function renameNote(from: string, to: string, expectedSha: string, signal: AbortSignal) {
+    if (!options.client.createBlob) throw new NoteRenameError(503, 'Renaming notes is unavailable.');
+    const [tree, indexed, links] = await Promise.all([
+      options.client.tree(signal), options.indexStore.graphFiles(signal), indexLinkRows(signal),
+    ]);
+    const prepared: PreparedNoteRename = await prepareNoteRename(from, to, expectedSha, {
+      tree, indexed, links, rewritable: renameRewritable,
+      read: async (path) => {
+        try {
+          const note = await options.client.read(path, signal);
+          return note && { sha: note.sha, content: note.content };
+        } catch (error) {
+          if (error instanceof VaultFileTooLargeError || (error instanceof Error &&
+              (error.message === 'GitHub file content is not a bounded text note' ||
+               error.message === 'GitHub file content is not valid UTF-8'))) return 'unreadable';
+          throw error;
+        }
+      },
+    });
+    const store = (content: string) => options.client.createBlob!(Buffer.from(content, 'utf8'), signal);
+    const moved = prepared.movedContent === prepared.source.content ? prepared.source.sha : await store(prepared.movedContent);
+    const rewritten = new Map<string, string>();
+    for (let index = 0; index < prepared.rewritten.length; index += 8) {
+      const batch = prepared.rewritten.slice(index, index + 8);
+      const shas = await Promise.all(batch.map(({ content }) => store(content)));
+      batch.forEach(({ path }, offset) => rewritten.set(path, shas[offset]!));
+    }
+    const { commit } = await options.client.rewriteTree(
+      (entries) => planNoteRename(entries, prepared, { moved, rewritten }, renameRewritable),
+      'jarvis: rename note\n\nCo-authored-by: Jarvis',
+      signal,
+    );
+    // The commit landed: what follows is auxiliary and never turns the answer into a failure.
+    const follow = AbortSignal.timeout(30_000);
+    try {
+      await reconcilePreferences({ op: 'renameNote', from, to });
+      try { await options.indexStore.deleteFiles([from], follow); }
+      catch { log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 }); }
+      await indexWrittenNote(to, prepared.movedContent, follow);
+      for (const note of prepared.rewritten) await indexWrittenNote(note.path, note.content, follow);
+    } finally {
+      graphCache = undefined;
+      indexAfterNoteWrite();
+    }
+    const shown = (paths: readonly string[]) => paths.filter(isVaultNotePath);
+    return {
+      path: to,
+      sha: moved,
+      commit,
+      url: commitUrl(commit),
+      changedLinks: prepared.changedLinks,
+      rewrittenNotes: prepared.rewritten.filter(({ path }) => isVaultNotePath(path))
+        .map(({ path }) => ({ path, sha: rewritten.get(path)! })),
+      ambiguousNotes: shown(prepared.ambiguousNotes),
+      uncheckedNotes: shown(prepared.uncheckedNotes),
+    };
+  }
+
   /** Runs after a folder commit succeeded: every step is auxiliary, so a failure is logged and never invites repeating the commit. */
   async function followFolderChange(
     notePaths: readonly string[],
@@ -2572,6 +2660,7 @@ export function createVaultModule(options: {
           folder: { type: 'string', maxLength: maxPathLength },
           directory: { type: 'string', maxLength: maxPathLength },
           sort: { type: 'string', enum: ['updated'] },
+          tag: { type: 'string', minLength: 1, maxLength: 101, pattern: '^\\S+$' },
           limit: { type: 'integer', minimum: 1, maximum: maxNotesApiResults },
           offset: { type: 'integer', minimum: 0, maximum: maxNotesApiOffset },
         },
@@ -2670,8 +2759,11 @@ export function createVaultModule(options: {
           content: { type: 'string', maxLength: MAX_VAULT_FILE_BYTES },
           sha: { type: 'string', pattern: '^[\\da-f]{40}$' },
           url: { type: 'string', format: 'uri' },
+          createdAt: { type: ['string', 'null'], format: 'date-time' },
+          updatedAt: { type: ['string', 'null'], format: 'date-time' },
+          size: { type: 'integer', minimum: 0, maximum: MAX_VAULT_FILE_BYTES },
         },
-        required: ['path', 'content', 'sha', 'url'],
+        required: ['path', 'content', 'sha', 'url', 'createdAt', 'updatedAt', 'size'],
         additionalProperties: false,
       };
       const noteConflictSchema = {
@@ -2720,7 +2812,7 @@ export function createVaultModule(options: {
       };
 
       app.get<{
-        Querystring: { query?: string; folder?: string; directory?: string; sort?: 'updated'; limit?: number; offset?: number };
+        Querystring: { query?: string; folder?: string; directory?: string; sort?: 'updated'; tag?: string; limit?: number; offset?: number };
       }>('/notes', {
         schema: {
           querystring: notesQuerySchema,
@@ -2754,11 +2846,14 @@ export function createVaultModule(options: {
               queryTerms(query), maxMarkdownFiles, signal,
             )).map(({ path }) => path));
           const normalizedQuery = query?.toLowerCase();
+          const { tag } = request.query;
+          const tags = tag === undefined ? undefined : await tagIndex.tagsByNote(signal);
           const candidates = files.flatMap((file) => {
             if (!isIndexedNotePath(file.path)) return [];
             const note = noteSummary(file);
             if ((folder !== undefined && note.folder !== folder) ||
                 (directory !== undefined && note.directory !== directory)) return [];
+            if (tags && !hasTag(tags.get(note.path) ?? [], tag!)) return [];
             if (matchingPaths && !matchingPaths.has(note.path) &&
                 !`${note.path} ${note.title}`.toLowerCase().includes(normalizedQuery!)) return [];
             return [note];
@@ -3206,9 +3301,20 @@ export function createVaultModule(options: {
         const signal = AbortSignal.timeout(30_000);
         try {
           const path = validatePath(request.query.path);
-          const note = await options.client.read(path, signal);
+          // Dates come from the commits at this path: a missing history leaves them null rather than failing the read.
+          const [note, history] = await Promise.all([
+            options.client.read(path, signal),
+            Promise.resolve().then(() => options.client.history(path, maxNoteHistoryCommits, signal)).catch(() => undefined),
+          ]);
           if (!note) return reply.code(404).send({ error: 'Vault note not found' });
-          return { path, content: note.content, sha: note.sha, url: noteUrl(path) };
+          return {
+            path, content: note.content, sha: note.sha, url: noteUrl(path),
+            // A full page may not reach the first commit, so the creation date is then unknown.
+            createdAt: history && history.length > 0 && history.length < maxNoteHistoryCommits
+              ? history.at(-1)!.updatedAt.toISOString() : null,
+            updatedAt: history?.[0]?.updatedAt.toISOString() ?? null,
+            size: Buffer.byteLength(note.content, 'utf8'),
+          };
         } catch (error) {
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           return reply.code(503).send({ error: 'Vault notes are temporarily unavailable' });
@@ -3425,6 +3531,322 @@ export function createVaultModule(options: {
           logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           return reply.code(503).send({ error: 'Vault note could not be edited' });
+        }
+      });
+
+      const renamedNoteList = { type: 'array', items: { type: 'string', minLength: 1, maxLength: maxPathLength } };
+      app.patch<{ Body: { path: string; destination: string; sha: string } }>('/notes/note', {
+        bodyLimit: 2048,
+        schema: {
+          body: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', minLength: 1, maxLength: maxPathLength },
+              destination: { type: 'string', minLength: 1, maxLength: maxPathLength },
+              sha: { type: 'string', pattern: '^[\\da-fA-F]{40}$' },
+            },
+            required: ['path', 'destination', 'sha'],
+            additionalProperties: false,
+          },
+          response: {
+            200: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                sha: { type: 'string', pattern: '^[\\da-f]{40}$' },
+                commit: { type: 'string', pattern: '^[\\da-f]{40}$' },
+                url: { type: 'string', format: 'uri' },
+                changedLinks: { type: 'integer', minimum: 0 },
+                rewrittenNotes: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: { path: { type: 'string' }, sha: { type: 'string', pattern: '^[\\da-f]{40}$' } },
+                    required: ['path', 'sha'], additionalProperties: false,
+                  },
+                },
+                ambiguousNotes: renamedNoteList,
+                uncheckedNotes: renamedNoteList,
+              },
+              required: ['path', 'sha', 'commit', 'url', 'changedLinks', 'rewrittenNotes', 'ambiguousNotes', 'uncheckedNotes'],
+              additionalProperties: false,
+            },
+            400: apiError, 403: apiError, 404: apiError, 409: apiError, 422: apiError, 503: apiError,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        let from: string;
+        let to: string;
+        try {
+          from = validateWritePath(request.body.path);
+          to = validateWritePath(request.body.destination);
+          if (from !== request.body.path || to !== request.body.destination || !isVaultNotePath(from) || !isVaultNotePath(to) ||
+              !renameRewritable(from) || !renameRewritable(to)) {
+            throw new ToolRefusal('Use exact, safe Markdown paths in the vault.');
+          }
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
+          throw error;
+        }
+        if (indexStatus !== 'ready') return reply.code(503).send({ error: 'Vault index is not ready' });
+        if (folderChangeActive || pendingVaultDeletions.size > 0) {
+          return reply.code(409).send({ error: 'Another change to the vault is in progress. Refresh before retrying.' });
+        }
+        folderChangeActive = true;
+        const signal = AbortSignal.timeout(60_000);
+        try {
+          // A head that moved before the commit wrote nothing, so the whole rename is prepared again once.
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              const renamed = await renameNote(from, to, request.body.sha.toLowerCase(), signal);
+              log('vault.write', { outcome: 'ok', folder: loggedFolder(from) });
+              return renamed;
+            } catch (error) {
+              const retry = (error instanceof NoteRenameError && error.retry) || error instanceof VaultWriteConflictError;
+              if (!retry || attempt >= 2) throw error;
+            }
+          }
+        } catch (error) {
+          log('vault.write', { outcome: error instanceof NoteRenameError ? 'refused' : 'error', folder: loggedFolder(from) });
+          if (error instanceof NoteRenameError) return reply.code(error.status).send({ error: error.message });
+          if (error instanceof VaultWriteConflictError) {
+            return reply.code(409).send({ error: 'The vault changed while the rename was saved. Refresh before retrying.' });
+          }
+          return reply.code(503).send({ error: 'The rename could not be verified. Refresh before retrying.' });
+        } finally {
+          folderChangeActive = false;
+        }
+      });
+
+      app.get('/notes/tags', {
+        schema: {
+          response: {
+            200: {
+              type: 'object',
+              properties: {
+                tags: {
+                  type: 'array',
+                  maxItems: maxNoteTags,
+                  items: {
+                    type: 'object',
+                    properties: { name: { type: 'string', minLength: 1, maxLength: 100 }, count: { type: 'integer', minimum: 1 } },
+                    required: ['name', 'count'], additionalProperties: false,
+                  },
+                },
+                truncated: { type: 'boolean' },
+              },
+              required: ['tags', 'truncated'],
+              additionalProperties: false,
+            },
+            403: apiError, 503: apiError,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        if (indexStatus !== 'ready') return reply.code(503).send({ error: 'Vault index is not ready' });
+        try {
+          const counts = tagCounts(await tagIndex.tagsByNote(AbortSignal.timeout(30_000)));
+          return { tags: counts.slice(0, maxNoteTags), truncated: counts.length > maxNoteTags };
+        } catch {
+          return reply.code(503).send({ error: 'Vault tags are temporarily unavailable' });
+        }
+      });
+
+      const attachmentSchema = {
+        type: 'object',
+        properties: {
+          name: { type: 'string', minLength: 1, maxLength: 100 },
+          path: { type: 'string', minLength: 1, maxLength: maxPathLength },
+          size: { type: ['integer', 'null'], minimum: 0 },
+          sha: { type: 'string', pattern: '^[\\da-f]{40}$' },
+          contentType: { type: 'string' },
+        },
+        required: ['name', 'path', 'size', 'sha', 'contentType'],
+        additionalProperties: false,
+      };
+      /** A note the attachment routes accept: an exact, visible vault note outside Inbox and PI. */
+      const attachmentNotePath = (value: string): string => {
+        const path = validateWritePath(value);
+        if (path !== value || !isVaultNotePath(path) || !renameRewritable(path) || isReservedFolderPath(path)) {
+          throw new ToolRefusal('Use the exact path of a vault note.');
+        }
+        return path;
+      };
+
+      app.get<{ Querystring: { path: string } }>('/notes/attachments', {
+        schema: {
+          querystring: notePathQuerySchema,
+          response: {
+            200: {
+              type: 'object',
+              properties: {
+                attachments: { type: 'array', maxItems: 1_000, items: attachmentSchema },
+                limit: { type: 'integer', minimum: 1 },
+              },
+              required: ['attachments', 'limit'],
+              additionalProperties: false,
+            },
+            400: apiError, 403: apiError, 404: apiError, 503: apiError,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        try {
+          const path = attachmentNotePath(request.query.path);
+          const tree = await options.client.tree(AbortSignal.timeout(30_000));
+          if (!tree.some((file) => file.path === path)) return reply.code(404).send({ error: 'Vault note not found' });
+          return {
+            attachments: folderAttachments(tree, path).slice(0, 1_000).map((file) => ({
+              name: posix.basename(file.path), path: file.path, size: file.size ?? null, sha: file.sha,
+              contentType: attachmentTypeByName(posix.basename(file.path))!,
+            })),
+            limit: maxAttachmentsPerFolder,
+          };
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
+          return reply.code(503).send({ error: 'Vault attachments are temporarily unavailable' });
+        }
+      });
+
+      app.get<{ Querystring: { path: string; target: string } }>('/notes/attachment', {
+        schema: {
+          querystring: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', minLength: 1, maxLength: maxPathLength },
+              target: { type: 'string', minLength: 1, maxLength: maxPathLength },
+            },
+            required: ['path', 'target'],
+            additionalProperties: false,
+          },
+          response: { 400: apiError, 403: apiError, 404: apiError, 409: apiError, 413: apiError, 415: apiError, 503: apiError },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        let note: string;
+        try {
+          note = attachmentNotePath(request.query.path);
+          if (hasControlCharacters(request.query.target) || request.query.target.includes('\\')) {
+            throw new ToolRefusal('Use the embed target as the note writes it.');
+          }
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
+          throw error;
+        }
+        if (!options.client.readFileBytes) return reply.code(503).send({ error: 'Vault attachments are unavailable' });
+        try {
+          const signal = AbortSignal.timeout(30_000);
+          // Resolved like a link in the note (same rule as a rename), so only an existing vault file can come back: the note's own
+          // folder first, then the one file whose path ends with the target. Only an accepted attachment outside hidden, Inbox and PI
+          // folders is served.
+          const resolved = resolveVaultLink(note, request.query.target.normalize('NFC'),
+            vaultFileSet((await options.client.tree(signal)).map(({ path }) => path)));
+          if (resolved.ambiguous) {
+            return reply.code(409).send({ error: 'More than one file has this name. Write its folder in the embed too.' });
+          }
+          const file = resolved.path;
+          if (!file || !isAttachmentName(posix.basename(file)) || isReservedFolderPath(file) || isOperationalDocumentPath(file)) {
+            return reply.code(404).send({ error: 'Attachment not found' });
+          }
+          const found = await options.client.readFileBytes(file, maxAttachmentReadBytes, signal);
+          if (!found) return reply.code(404).send({ error: 'Attachment not found' });
+          const type = sniffAttachment(found.bytes);
+          if (!type) return reply.code(415).send({ error: 'This file is not an image or PDF Jarvis can show.' });
+          const disposition = type.contentType === 'application/pdf' ? 'attachment' : 'inline';
+          return reply
+            .header('Content-Type', type.contentType)
+            .header('Content-Length', String(found.bytes.length))
+            .header('Content-Disposition', `${disposition}; filename*=UTF-8''${encodeURIComponent(posix.basename(file))}`)
+            .header('X-Content-Type-Options', 'nosniff')
+            .header('Content-Security-Policy', "default-src 'none'; sandbox")
+            .header('ETag', `"${found.sha}"`)
+            .send(found.bytes);
+        } catch (error) {
+          if (error instanceof VaultFileTooLargeError) {
+            return reply.code(413).send({ error: `The attachment is larger than ${maxAttachmentReadBytes / 1024 / 1024} MB and cannot be opened here.` });
+          }
+          return reply.code(503).send({ error: 'Vault attachments are temporarily unavailable' });
+        }
+      });
+
+      const uploadedAttachmentSchema = {
+        type: 'object',
+        properties: {
+          ...attachmentSchema.properties,
+          commit: { type: ['string', 'null'], pattern: '^[\\da-f]{40}$' },
+          embed: { type: 'string' },
+        },
+        required: [...attachmentSchema.required, 'commit', 'embed'],
+        additionalProperties: false,
+      };
+      app.post<{ Querystring: { path: string } }>('/notes/attachments', {
+        bodyLimit: maxAttachmentUploadBytes + 64 * 1024,
+        schema: {
+          querystring: notePathQuerySchema,
+          response: {
+            200: uploadedAttachmentSchema, 201: uploadedAttachmentSchema,
+            400: apiError, 403: apiError, 404: apiError, 409: apiError, 413: apiError, 415: apiError, 422: apiError, 503: apiError,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        let note: string;
+        try {
+          note = attachmentNotePath(request.query.path);
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
+          throw error;
+        }
+        if (!options.client.createBlob) return reply.code(503).send({ error: 'Vault attachments are unavailable' });
+        const tooLarge = `The file is larger than the ${maxAttachmentUploadBytes / 1024 / 1024} MB limit for attachments.`;
+        let upload: { filename: string; bytes: Buffer } | undefined;
+        try {
+          for await (const part of request.parts({ limits: { files: 1, fields: 0, parts: 1, fileSize: maxAttachmentUploadBytes } })) {
+            if (part.type !== 'file' || upload) return reply.code(400).send({ error: 'Upload exactly one file per request.' });
+            const chunks: Buffer[] = [];
+            for await (const chunk of part.file) chunks.push(Buffer.from(chunk));
+            if (part.file.truncated) return reply.code(413).send({ error: tooLarge });
+            upload = { filename: part.filename, bytes: Buffer.concat(chunks) };
+          }
+        } catch (error) {
+          if (error instanceof Error && error.name === 'RequestFileTooLargeError') return reply.code(413).send({ error: tooLarge });
+          return reply.code(400).send({ error: 'The attachment upload could not be accepted.' });
+        }
+        if (!upload || upload.bytes.length === 0) return reply.code(400).send({ error: 'Upload exactly one non-empty file per request.' });
+        if (upload.bytes.length > maxAttachmentUploadBytes) return reply.code(413).send({ error: tooLarge });
+        const type = sniffAttachment(upload.bytes);
+        if (!type) return reply.code(415).send({ error: 'Only PNG, JPEG, GIF, WebP and PDF files can be attached. The file content decides, not its name.' });
+        const name = attachmentFileName(upload.filename, type.extension);
+        const signal = AbortSignal.timeout(60_000);
+        const answer = (path: string, sha: string, commit: string | null) => ({
+          name: posix.basename(path), path, size: upload!.bytes.length, sha, contentType: type.contentType, commit,
+          embed: `![[${posix.basename(path)}]]`,
+        });
+        try {
+          const sha = await options.client.createBlob(upload.bytes, signal);
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              const { commit, result } = await options.client.rewriteTree(
+                (entries) => planAttachmentUpload(entries, note, name, sha),
+                'jarvis: add note attachment\n\nCo-authored-by: Jarvis',
+                signal,
+              );
+              log('vault.write', { outcome: 'ok', folder: loggedFolder(note) });
+              return reply.code(201).send(answer(result.path, sha, commit));
+            } catch (error) {
+              if (error instanceof AttachmentAlreadyStored) return reply.code(200).send(answer(error.path, sha, null));
+              // The branch moved before the commit landed, so nothing was written; plan again on the new head.
+              if (!(error instanceof VaultWriteConflictError) || attempt >= 3) throw error;
+            }
+          }
+        } catch (error) {
+          log('vault.write', { outcome: error instanceof AttachmentError ? 'refused' : 'error', folder: loggedFolder(note) });
+          if (error instanceof AttachmentError) return reply.code(error.status).send({ error: error.message });
+          if (error instanceof VaultWriteConflictError) {
+            return reply.code(409).send({ error: 'The vault kept changing while the attachment was saved. Try again.' });
+          }
+          return reply.code(503).send({ error: 'The attachment upload could not be verified. Refresh before retrying.' });
         }
       });
 
