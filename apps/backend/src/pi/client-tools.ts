@@ -1,8 +1,6 @@
 /**
- * A `function_call` the managed Microsoft Copilot harness leaves for the client to answer. Most harness calls are native:
- * the harness runs them itself (a sub-agent `task`, a shell or file tool) and streams the result, so they are never answered
- * here. Only a call the response ends with, unanswered, is client-owned (see `classifyHarnessCall` in `gateway.ts`). Nothing
- * the harness asks for is ever executed by the gateway: the answer is a string for the model, nothing more.
+ * The gateway answers only a `function_call` still unanswered at the end of the response (see `classifyHarnessCall`).
+ * PI disables harness built-ins. An unexpected client-owned call gets a text reply without executing anything.
  */
 
 /** `answered_task_client_owned` is a `task` that the harness did not run itself, which is not expected and logged apart. */

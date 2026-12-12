@@ -25,9 +25,9 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(definition["reasoning"], {"effort": "low"})
         self.assertEqual(definition["harness"], {"type": "microsoft_copilot_preview"})
         expected = {"web": False, "subagents": False, "shell": False, "filesystem_read": False, "filesystem_write": False}
+        self.assertEqual(self.spec["builtinTools"], expected)
         self.assertEqual(definition["tools"][0], {
             "type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": False},
-            "configs": [{"name": name, "enabled": enabled} for name, enabled in expected.items()],
         })
         self.assertEqual([skill["name"] for skill in definition["skills"]], self.spec["skills"])
         old = {**self.spec, "builtinTools": "enabled"}
@@ -175,21 +175,26 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(pi.SKILL_FEATURES, "Skills=V1Preview")
         self.assertIn("MicrosoftCopilot=V1Preview", pi.AGENT_FEATURES)
 
+    def test_readback_accepts_the_disabled_default_alone_and_inherited_or_disabled_entries(self):
+        readback = {"definition": self.definition()}
+        toolset = readback["definition"]["tools"][0]
+        self.assertNotIn("configs", toolset)
+        pi.verify(readback, self.spec)
+        toolset["configs"] = [{"name": "web"}, {"name": "future", "enabled": False}]
+        pi.verify(readback, self.spec)
+
     def test_verify_rejects_a_readback_whose_builtins_differ_from_the_spec(self):
         readback = {"definition": self.definition()}
-        pi.verify(readback, self.spec)
         with_headers = json.loads(json.dumps(readback))
         with_headers["definition"]["tools"][1]["headers"] = {"Authorization": "x"}
         with self.assertRaises(pi.Blocked):
             pi.verify(with_headers, self.spec)
         toolset = readback["definition"]["tools"][0]
-        toolset["configs"].reverse()
-        pi.verify(readback, self.spec)
-        for config in toolset["configs"]:
-            config["enabled"] = True
+        for name in [*self.spec["builtinTools"], "future"]:
+            toolset["configs"] = [{"name": name, "enabled": True}]
             with self.assertRaisesRegex(pi.Blocked, "readback_builtins_mismatch"):
                 pi.verify(readback, self.spec)
-            config["enabled"] = False
+        del toolset["configs"]
         toolset["default_config"]["enabled"] = True
         with self.assertRaises(pi.Blocked):
             pi.verify(readback, self.spec)

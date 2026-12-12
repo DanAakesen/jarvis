@@ -162,9 +162,8 @@ def build_definition(spec: dict, instructions: str, server_url: str, skills: lis
         "model": spec["model"], "reasoning": {"effort": spec["reasoningEffort"]},
         "instructions": instructions,
         "tools": [
-            # Skills contain instructions only. Keep even newly introduced harness capabilities off by default.
-            {"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": False},
-             "configs": [{"name": name, "enabled": enabled} for name, enabled in spec["builtinTools"].items()]},
+            # One default also covers new or renamed capabilities without sending obsolete names.
+            {"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": False}},
             {"type": "mcp", "server_label": spec["mcp"]["serverLabel"], "server_url": server_url,
              "require_approval": spec["mcp"]["requireApproval"],
              # The secret lives in this project connection and is injected as a header; the tool carries no headers.
@@ -523,20 +522,14 @@ def remove_connection(project_id: str, name: str) -> None:
             raise
 
 
-def builtins_match(tools: list[dict], spec: dict) -> bool:
-    # Foundry can omit redundant overrides. Verify the effective values irrespective of order.
+def builtins_match(tools: list[dict]) -> bool:
+    # A missing override inherits the disabled default, including for newly added capabilities.
     toolsets = [tool for tool in tools if tool.get("type") == "microsoft_copilot_toolset_preview"]
     if len(toolsets) != 1 or (toolsets[0].get("default_config") or {}).get("enabled") is not False:
         return False
     if any(tool.get("type") not in {"microsoft_copilot_toolset_preview", "mcp"} for tool in tools):
         return False
-    overrides = {}
-    for config in toolsets[0].get("configs") or []:
-        name = config.get("name")
-        if name not in spec["builtinTools"] or name in overrides:
-            return False
-        overrides[name] = config.get("enabled")
-    return all(overrides.get(name, False) is enabled for name, enabled in spec["builtinTools"].items())
+    return not any(config.get("enabled") for config in toolsets[0].get("configs") or [])
 
 
 def verify(readback: dict, spec: dict) -> None:
@@ -546,7 +539,7 @@ def verify(readback: dict, spec: dict) -> None:
     require(definition.get("model") == spec["model"], "readback_model_mismatch")
     require((definition.get("reasoning") or {}).get("effort") == spec["reasoningEffort"], "readback_reasoning_mismatch")
     tools = definition.get("tools") or []
-    require(builtins_match(tools, spec), "readback_builtins_mismatch")
+    require(builtins_match(tools), "readback_builtins_mismatch")
     mcp = {tool.get("server_label"): tool for tool in tools if tool.get("type") == "mcp"}
     wanted = {spec["mcp"]["serverLabel"]: spec["mcp"]["connection"]}
     require(len([tool for tool in tools if tool.get("type") == "mcp"]) == len(wanted) and set(mcp) == set(wanted), "readback_mcp_mismatch")
@@ -717,7 +710,7 @@ def provision(args: argparse.Namespace) -> dict:
         remove_connection(project_id, legacy)
     wanted = fingerprint(spec, server_url, skills)
     unchanged = bool(state and state["metadata"].get(FINGERPRINT_KEY) == wanted and state.get("status") == "active"
-                     and builtins_match(state["readback"]["definition"].get("tools") or [], spec))
+                     and builtins_match(state["readback"]["definition"].get("tools") or []))
     ensure_skills(foundry, skills, unchanged, state["skills"] if state else {})
     result = {"agent": name, "connection": spec["mcp"]["connection"], "connectionWritten": connection_written,
               "skills": {s["name"]: s["version"] for s in skills}, "reach": {"github": github_status, "azure": azure_status},

@@ -177,7 +177,13 @@ describe('PI MCP server', () => {
     const wake = registry.open({ ...base, brain: { runId: randomUUID(), sent: [], wrote: [], looked: [] },
       activation: { ...activation, type: 'event', source: 'timer', disabledSources: ['news'] } });
     expect((await call(wake.turn)).body?.outcome).toBe('refused');
-    expect(search).toHaveBeenCalledTimes(4);
+    const allowed = registry.open({ ...base, brain: { runId: randomUUID(), sent: [], wrote: [], looked: [] },
+      activation: { ...activation, type: 'event', source: 'timer' } });
+    const args = { query: 'library hours', news: true, recent: 'week', language: 'en' };
+    const result = await tool('call_tool', { turn: allowed.turn, name: 'search_web', arguments: args });
+    expect(result.body?.outcome).toBe('ok');
+    expect(search).toHaveBeenCalledTimes(5);
+    expect(search).toHaveBeenLastCalledWith(expect.objectContaining(args), expect.any(AbortSignal));
   });
 
   it('calls calendar through the existing door with a discovered tool and a live turn', async () => {
