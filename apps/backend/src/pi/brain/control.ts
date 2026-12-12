@@ -33,6 +33,7 @@ export interface BrainStatus {
   readonly nextDueAt: string | null;
   /** Decision-log entries not yet in the vault; retried on every tick. */
   readonly logPending: number;
+  readonly watchWarning?: string;
   readonly slots: PiBackgroundSlotStatus;
   readonly situation: {
     readonly revision: number;
@@ -65,6 +66,7 @@ export function createBrainControl(options: {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
+  readonly watchesReadable?: (signal: AbortSignal) => Promise<boolean>;
   readonly lastReflection?: () => Promise<ProfileReflectionStatus | null>;
   /** Present once the brain is wired; its wake is called when the owner turns the switch on. */
   readonly brain: () => {
@@ -81,7 +83,7 @@ export function createBrainControl(options: {
     const now = options.now();
     const brain = options.brain();
     const dayStart = copenhagenDayStart(now);
-    const [state, settings, spent, month, ledgerToday, last, today, situation, currentSlots, digest, outreach, reflection] = await Promise.all([
+    const [state, settings, spent, month, ledgerToday, last, today, situation, currentSlots, digest, outreach, reflection, readable] = await Promise.all([
       options.store.readBrainSwitch(options.owner, signal),
       options.proactive.settings.read(),
       options.proactive.spend.monthTotal(monthKey(now)),
@@ -94,6 +96,7 @@ export function createBrainControl(options: {
       brain?.lastDigest?.() ?? Promise.resolve(null),
       brain?.lastOutreach?.() ?? Promise.resolve(null),
       options.lastReflection?.().catch(() => null) ?? Promise.resolve(null),
+      options.watchesReadable?.(signal),
     ]);
     const slots = currentSlots ?? {
       used: 0, allowed: settings.backgroundTurnsPerDay, remaining: settings.backgroundTurnsPerDay,
@@ -123,6 +126,7 @@ export function createBrainControl(options: {
       lastReflection: reflection ? { ...reflection, at: reflection.at.toISOString() } : null,
       nextDueAt: brain?.nextDueAt?.toISOString() ?? null,
       logPending: brain?.pendingLogs ?? 0,
+      ...(readable === false ? { watchWarning: 'I cannot read my current questions. Other checks continue while watch changes are paused.' } : {}),
       slots,
       situation: {
         revision: situation.revision,

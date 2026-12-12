@@ -409,7 +409,9 @@ it('scores transient evidence in memory against the current picture, rescoring o
   expect(scorer.calls[0]?.inputs[0]).toMatchObject({ content: 'Transient observation', related: [0] });
   expect(JSON.stringify(unchanged.ordered)).not.toContain('Transient observation');
   text = '';
-  expect((await screen()).ordered).toHaveLength(1);
+  const degraded = await screen();
+  expect(degraded.ordered).toHaveLength(1);
+  expect(degraded).toMatchObject({ closed: 0, wake: 0, wait: 1 });
   expect(scorer.calls).toHaveLength(1);
   text = 'Decision made';
   await screen();

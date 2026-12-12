@@ -546,6 +546,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
             AND (@claim IS NULL OR receipt.lease_owner = @claim);
+          -- No credit for an intent, a partial journey, a different change in this wake or a rolled-back message.
+          UPDATE e SET processed_at = SYSUTCDATETIME(), claimed_until = NULL, batch_id = TRY_CONVERT(uniqueidentifier, @run),
+            outcome = CASE WHEN JSON_VALUE(CASE WHEN ISJSON(e.detail_json) = 1 THEN e.detail_json ELSE N'{}' END, '$.digest') = N'true'
+              THEN N'digest sent outreach' ELSE N'background_outreach:sent' END
+          FROM dbo.pi_action_receipts AS receipt
+          INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+          INNER JOIN dbo.proactive_events AS e ON e.owner_object_id = receipt.owner_object_id AND e.id = receipt.source_event_id
+          WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id = @message
+            AND receipt.certainty = 'confirmed' AND (e.processed_at IS NULL OR e.outcome = N'report pending');
           -- A recovery write must end with every id inside this message: newly covered, or covered by an earlier write of the same message.
           IF @claim IS NOT NULL AND @expected <> (
             SELECT COUNT(*) FROM dbo.pi_action_receipts AS receipt
