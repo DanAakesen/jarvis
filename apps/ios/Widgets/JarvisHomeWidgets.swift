@@ -14,6 +14,7 @@ private func homeWidget<Content: View>(
     StaticConfiguration(kind: kind.rawValue, provider: JarvisHomeWidgetProvider(topic: kind.topic)) { entry in
         view(entry)
             .modifier(JarvisWidgetContentInset(family: family))
+            .jarvisWidgetPresentation()
             .jarvisSharedThemeProfile()
             .widgetURL(JarvisWidgetLink.url(for: kind.topic))
     }
