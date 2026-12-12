@@ -112,7 +112,8 @@ export function createWatchTools(options: {
         if (!isRecord(input) || typeof input.title !== 'string' || typeof input.text !== 'string') throw new ToolRefusal('The watch is invalid. Nothing was created.');
         const source = grant ? undefined : await ownerMessage(request, signal);
         if (grant && watches.picture) {
-          const { stopped } = await watches.picture.list(signal);
+          const { stopped, unavailable } = await watches.picture.list(signal);
+          if (unavailable) throw new ToolRefusal('The current watches could not be verified. Nothing was created.');
           const title = input.title.trim().toLowerCase();
           if (stopped.some(name => name.trim().toLowerCase() === title)) throw new ToolRefusal('This question was stopped.');
         }
