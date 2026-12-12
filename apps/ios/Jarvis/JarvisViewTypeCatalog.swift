@@ -153,6 +153,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisLoggedSquares", { JarvisLoggedSquares.Body.self }),
         ("JarvisManualMealSheet", { JarvisManualMealSheet.Body.self }),
         ("JarvisMealLogRows", { JarvisMealLogRows.Body.self }),
+        ("JarvisMealScanSection", { JarvisMealScanSection.Body.self }),
         ("JarvisMemorySettingsView", { JarvisMemorySettingsView.Body.self }),
         ("JarvisMessageBubble", { JarvisMessageBubble.Body.self }),
         ("JarvisMoreSheet", { JarvisMoreSheet.Body.self }),
