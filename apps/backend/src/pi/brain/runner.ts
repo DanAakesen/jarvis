@@ -36,7 +36,7 @@ import {
 import type { PiActionCertainty, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
-import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn, shownReleases, type WakeInput } from './wake.js';
+import { MAX_WAKE_EVENTS, activationEvidence, formatWake, isRelease, parseMorningCheckIn, releaseReviewFor, type WakeInput } from './wake.js';
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
@@ -362,7 +362,7 @@ export function createBrain(options: BrainOptions) {
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     signal: AbortSignal,
   ): Promise<string[]> {
-    const changes = events.filter(event => eventSourceSwitches(event).length > 0);
+    const changes = events.filter(event => !isRelease(event) && eventSourceSwitches(event).length > 0);
     if (!changes.length) return [];
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)]);
     const watchIds = new Set(changes.filter(event => event.source === 'x' && event.kind === 'watch.matched')
@@ -854,17 +854,19 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
-  // A mixed wake may run out of room for other events. Unseen rows retain their tries and get their own look.
+  // Only release rows can be deferred here. Remove them before building evidence, settling or recording this wake.
   async function renderWake(input: WakeInput & { events: QueuedEvent[] }) {
     const deferred = new Set<string>();
+    const releaseReview = releaseReviewFor(input) !== undefined;
     const body = formatWake(input, deferred);
     if (deferred.size) {
-      const retryAt = new Date(input.now.getTime() + MIN_WAKE_GAP_MS);
+      const retryAt = deferred.size === input.events.length && input.activationType === 'event'
+        ? nextSlotAfter(input.now).at : new Date(input.now.getTime() + MIN_WAKE_GAP_MS);
       await queue.retryLater([...deferred], retryAt, 'deferred');
       input.events.splice(0, input.events.length, ...input.events.filter(event => !deferred.has(event.id)));
       wake(retryAt);
     }
-    return body;
+    return { body, releaseReview };
   }
 
   async function runTick(signal: AbortSignal): Promise<RanTick> {
@@ -1008,7 +1010,8 @@ export function createBrain(options: BrainOptions) {
       }
     }
     const runId = (options.newRunId ?? randomUUID)();
-    const sourceNames = [...new Set(survivors.map(({ source }) => source))];
+    const ordinary = survivors.filter(event => !isRelease(event));
+    const sourceNames = [...new Set((ordinary.length ? ordinary : survivors).map(({ source }) => source))];
     const digest = currentDigestWindow && survivors.some(isDigestChange) ? currentDigestWindow : null;
     const digestOnly = digest !== null && survivors.every(isDigestChange) && !extraNow;
     const activationType = 'event' as const;
@@ -1064,17 +1067,23 @@ export function createBrain(options: BrainOptions) {
     const reservationMonth = monthKey(reservation.reservedAt);
     const priorityEvidence: PiProactiveEvidence[] = [];
     const sections = await wakeSources(settings, current, signal, prepared, survivors, evidence => priorityEvidence.push(evidence));
-    const body = await renderWake({
+    const { body, releaseReview } = await renderWake({
       runId, activationType, activationSource,
-      now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...sections, ...(options.takeLiveSourceContext?.(survivors) ?? [])],
+      now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...sections, ...(options.takeLiveSourceContext?.(ordinary) ?? [])],
       brainInstructions: settings.brainInstructions,
       policyNote: policyNote(settings), budgetNote, feedback: await feedbackForWake(signal),
     });
+    if (!survivors.length && !extraNow) {
+      // No release fit. Reconcile the reservation without paying for an empty model call.
+      await proactive.spend.record({ runId, month: reservationMonth, inputTokens: 0, outputTokens: 0, estimatedDkk: 0, createdAt: now() })
+        .then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
+      return result('waiting', claimed.length);
+    }
     const outcome = await options.gateway.runBrain({
       runId,
       activationType,
       activationSource,
-      releaseReview: survivors.some(event => event.source === 'notes' && event.kind === 'vault.priority_changed'),
+      releaseReview,
       evidence: [...activationEvidence(survivors), ...priorityEvidence, ...(extra.evidence ?? [])],
       body,
       authorizeContinuation: authorizeContinuation({
@@ -1200,14 +1209,14 @@ export function createBrain(options: BrainOptions) {
         ? ['Previous morning check-ins are unavailable. Skip any profile question today.']
         : [`Recent morning check-ins (past messages, for deduplication only): ${JSON.stringify(recentMorning.filter(text => !hasCredentialMarker(text)))}`]
       : [];
-    const body = await renderWake({
+    const { body, releaseReview } = await renderWake({
       runId: claim.run.id,
       activationType: 'scheduled',
       activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
       now: current,
       timeZone: options.timeZone,
       events: folded,
-      sections: [...extra.sections, ...context, ...(options.takeLiveSourceContext?.(folded) ?? []), ...morningHistory, ...(seed ? [seed] : [])],
+      sections: [...extra.sections, ...context, ...(options.takeLiveSourceContext?.(folded.filter(event => !isRelease(event))) ?? []), ...morningHistory, ...(seed ? [seed] : [])],
       brainInstructions: claim.run.slot?.endsWith('T07:00')
         ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstruction].join('\n')
         : settings.brainInstructions,
@@ -1218,7 +1227,7 @@ export function createBrain(options: BrainOptions) {
     });
     const outcome = await options.gateway.runBrain({
       runId: claim.run.id,
-      releaseReview: morningCheckIn && claim.run.trigger !== 'manual',
+      releaseReview,
       evidence: [...activationEvidence(folded), ...(extra.evidence ?? [])],
       activationType: 'scheduled',
       activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
@@ -1241,7 +1250,7 @@ export function createBrain(options: BrainOptions) {
       morningFailure = 'morning_delivery_failed';
     } else if (morningCheckIn && outcome.ok) {
       const { releaseIds, ...answer } = parseMorningCheckIn(outcome.text);
-      const cited = shownReleases(folded).filter(event => releaseIds?.includes(event.id));
+      const cited = folded.filter(event => isRelease(event) && releaseIds?.includes(event.id));
       const message = cited.length ? { ...answer, evidence: activationEvidence(cited) } : answer;
       if (message.text) {
         // What the look changed goes into the check-in, as message_dan does elsewhere: one message that covers the receipts. When

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import type { ConversationMessage } from '../core/conversation-store.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { isPiCall } from '../core/pi-authority.js';
-import { publishSettingsChanged, readSettings, ReleaseListConflict, type SettingsStore } from '../core/settings.js';
+import { publishSettingsChanged, readReleaseWatchlist, ReleaseListConflict, type SettingsStore } from '../core/settings.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { about, isRecord, receiptName } from '../core/tool-receipt.js';
 import { contentText } from './events/content.js';
@@ -33,15 +34,19 @@ const failureText: Record<string, string> = {
 const modeText = (mode: unknown) => mode === 'live' ? 'pushed when they come out' : 'in the morning check-in';
 
 async function currentList(store: SettingsStore): Promise<ReleaseWatchlist> {
-  return (await readSettings(store)).releaseWatchlist;
+  const list = await readReleaseWatchlist(store);
+  if (!list) throw new ToolRefusal('The stored release watches or declines are unreadable. Nothing was changed.');
+  return list;
 }
 
 // Check every match. A new alias for a stopped feed still requires the original product's name.
-function remainingDeclines(declined: ReleaseWatchlist['declined'], name: string, feedUrl?: string, ownerText?: string) {
+function remainingDeclines(declined: ReleaseWatchlist['declined'], name: string, feedUrl?: string, owner?: ConversationMessage) {
   return declined.filter(entry => {
     if (!matchesDecline(entry, name, feedUrl)) return true;
     const literal = entry.name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    if (!ownerText || !new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, 'iu').test(ownerText)) {
+    // Legacy declines predate the message ID. Only a strictly later stored timestamp can restore those.
+    const later = owner && (entry.messageId ? BigInt(owner.id) > BigInt(entry.messageId) : owner.at.getTime() > Date.parse(entry.at));
+    if (!later || !new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, 'iu').test(owner.text)) {
       throw new ToolRefusal(`"${entry.name}" was stopped and is not added back unless the owner names it again. Nothing was changed.`);
     }
     return false;
@@ -126,19 +131,25 @@ export function createReleaseWatchTool(options: { fetchFeed?: ReleaseFeedFetcher
         };
         try {
           if (removing) {
-            const decline = byOwner && !declined.some(entry => matchesDecline(entry, name, target?.feedUrl));
-            if (!target && !decline) return { status: 'not_found', watches: watches.map(watch => watch.name) };
-            if (decline && declined.length >= MAX_DECLINED_RELEASES) {
-              throw new ToolRefusal('The stopped list is full. Nothing was changed.');
+            const stopped = declined.find(entry => matchesDecline(entry, name, target?.feedUrl));
+            if (!target && !ownerMessage) return { status: 'not_found', watches: watches.map(watch => watch.name) };
+            let nextDeclines = declined;
+            if (ownerMessage && (!stopped?.messageId || BigInt(ownerMessage.id) > BigInt(stopped.messageId))) {
+              if (!stopped && declined.length >= MAX_DECLINED_RELEASES) {
+                throw new ToolRefusal('The stopped list is full. Nothing was changed.');
+              }
+              // Repeating a stop also moves the boundary. An older in-flight turn can never move it back.
+              const decline = { name, ...(target ? { feedUrl: target.feedUrl } : {}), ...stopped,
+                at: now().toISOString(), messageId: ownerMessage.id };
+              nextDeclines = [...declined.filter(entry => entry !== stopped), decline];
             }
-            await save({
-              watches: watches.filter(watch => watch !== target),
-              declined: decline ? [...declined, { name, ...(target ? { feedUrl: target.feedUrl } : {}), at: now().toISOString() }] : declined,
-            });
+            if (target || nextDeclines !== declined) {
+              await save({ watches: watches.filter(watch => watch !== target), declined: nextDeclines });
+            }
             return { status: target ? 'removed' : 'not_found', ...(target ? { watch: target } : {}), ...(byOwner ? { neverAddedBackUnlessDanAsks: true } : {}) };
           }
 
-          if (!target && !found) remainingDeclines(declined, name, undefined, ownerMessage?.text);
+          if (!target && !found) remainingDeclines(declined, name, undefined, ownerMessage);
           if (!target && watches.length >= MAX_RELEASE_WATCHES) throw new ToolRefusal('The release list is full. Nothing was changed.');
           if (!target) {
             const result = found ?? await discoverReleaseFeed(input.address as string, fetchFeed, signal, now());
@@ -159,7 +170,7 @@ export function createReleaseWatchTool(options: { fetchFeed?: ReleaseFeedFetcher
           if (target && target.mode === watch.mode && target.reason === watch.reason) return { status: 'already_exists', watch, ...note };
           const next = normalizeReleaseWatches(target ? watches.map(item => item === target ? watch : item) : [...watches, watch]);
           if (!next) throw new ToolRefusal('This product could not be saved. Nothing was changed.');
-          await save({ watches: next, declined: remainingDeclines(declined, name, watch.feedUrl, ownerMessage?.text) }, target ? undefined : {
+          await save({ watches: next, declined: remainingDeclines(declined, name, watch.feedUrl, ownerMessage) }, target ? undefined : {
             key: releaseMarkerKey(watch.id), value: JSON.stringify(releaseBaseline(found!.items, now())),
           });
           if (target) return { status: 'updated', watch, ...note };

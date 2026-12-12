@@ -113,7 +113,7 @@ import { createMemoryModule } from './core/memory.js';
 import { createFoundryMemoryEmbedder, MEMORY_EMBEDDING_DIMENSIONS } from './core/memory-embeddings.js';
 import type { MemoryEmbedder } from './core/memory-embeddings.js';
 import { checkAgentContract } from './core/agent-contract.js';
-import { buildAgentSettingsPayload, publishSettingsChanged, readSettings } from './core/settings.js';
+import { buildAgentSettingsPayload, publishSettingsChanged, readReleaseWatchlist, readSettings } from './core/settings.js';
 import { createGitHubVaultClient, VAULT_REPOSITORY } from './vault/github-client.js';
 import { createVaultModule } from './vault/index.js';
 import { hasLegacyTaskListPreferences } from './vault/task-list-rename.js';
@@ -2109,7 +2109,7 @@ try {
   }
   if (config.proactiveEnabled && settingsStore?.readInternal && settingsStore.compareInternal && proactiveStore?.sources.releases) {
     // Release watches (#2464): one small poller; double reports are stopped by the stored marker and the queue's identity lock.
-    const releases = createReleaseWatchPoller({ readWatches: async () => (await readSettings(settingsStore)).releaseWatchlist.watches,
+    const releases = createReleaseWatchPoller({ readWatches: async () => (await readReleaseWatchlist(settingsStore))?.watches ?? null,
       markers: { read: id => settingsStore.readInternal!(releaseMarkerKey(id)),
         write: (id, marker, expected) => settingsStore.compareInternal!(releaseMarkerKey(id), expected, JSON.stringify(marker)) },
       sink: { enqueue: async event => { if (!proactiveEventSink) throw new Error('PI event queue unavailable'); await proactiveEventSink.enqueue(event); } },

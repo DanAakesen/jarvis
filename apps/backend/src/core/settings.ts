@@ -954,6 +954,20 @@ function flattenedKey(area: keyof Settings, key: string, nestedKey?: string): st
   return mapping[nestedKey];
 }
 
+// Unlike display defaults, the poller and the writer must distinguish an absent list from unreadable stored data.
+export async function readReleaseWatchlist(store: SettingsStore): Promise<ReleaseWatchlist | null> {
+  const values = await store.read();
+  const watches = values[releaseWatchlistStoreKey];
+  const declined = values[declinedReleasesStoreKey];
+  try {
+    const list = {
+      watches: watches === undefined ? [] : JSON.parse(String(watches)),
+      declined: declined === undefined ? [] : JSON.parse(String(declined)),
+    };
+    return normalizeReleaseWatches(list.watches) && normalizeDeclinedReleases(list.declined) ? list : null;
+  } catch { return null; }
+}
+
 export async function readSettings(
   settingsStore: SettingsStore,
   catalogue: ModelCatalogue = fallbackModelCatalogue(),

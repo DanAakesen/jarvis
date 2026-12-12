@@ -31,6 +31,7 @@ export interface DeclinedRelease {
   readonly name: string;
   readonly feedUrl?: string;
   readonly at: string;
+  readonly messageId?: string;
 }
 export interface ReleaseWatchlist { readonly watches: ReleaseWatch[]; readonly declined: DeclinedRelease[] }
 
@@ -49,8 +50,8 @@ export const RELEASE_EVENT_KIND = 'item.published';
 const MAX_ITEMS = 20;
 /** Item markers kept per watch: more than one read can return, so an item still in the feed is never seen as new. */
 const SEEN_MAX = 60;
-/** New items reported per watch and poll; a feed that rewrites its history cannot flood the queue. */
-const MAX_NEW_PER_POLL = 3;
+/** Includes the one live item. A changing feed cannot fill the morning queue. */
+const MAX_RELEASES_PER_DAY = 3;
 /** An item older than this when first seen is recorded, not reported: it is backlog, and the queue would settle it stale. */
 const REPORT_MAX_AGE_MS = 24 * 60 * 60_000;
 const FETCH_CONCURRENCY = 5;
@@ -97,7 +98,9 @@ export function normalizeDeclinedReleases(value: unknown): DeclinedRelease[] | n
     const name = releaseText(record.name, RELEASE_WATCH_NAME_MAX);
     const url = record.feedUrl === undefined ? undefined : typeof record.feedUrl === 'string' ? validateFeedUrl(record.feedUrl) : null;
     if (!name || url === null || typeof record.at !== 'string' || !Number.isFinite(Date.parse(record.at))) return null;
-    declined.push({ name, ...(url ? { feedUrl: url.href } : {}), at: new Date(record.at).toISOString() });
+    const messageId = record.messageId;
+    if (messageId !== undefined && (typeof messageId !== 'string' || !/^[1-9]\d{0,18}$/u.test(messageId))) return null;
+    declined.push({ name, ...(url ? { feedUrl: url.href } : {}), at: new Date(record.at).toISOString(), ...(messageId ? { messageId } : {}) });
   }
   return declined;
 }
@@ -108,9 +111,10 @@ export function matchesDecline(entry: DeclinedRelease, name: string, feedUrl?: s
 
 const hash = (value: string, length: number) => createHash('sha256').update(value).digest('hex').slice(0, length);
 
-/** A stable marker for one feed item: its own id or link, else its title and date. */
-export function releaseItemKey(item: Pick<ParsedNewsItem, 'identity' | 'title' | 'publishedAt'>): string {
-  return hash(item.identity ?? `${item.title}\u0000${item.publishedAt.toISOString()}`, 16);
+/** Feeds can mint a different GUID and tracking link on every read. Use the same key for the marker and queue. */
+export function releaseItemKey(item: Pick<ParsedNewsItem, 'title' | 'publishedAt'>): string {
+  const title = item.title.normalize('NFKC').replace(/<[^>]*>/gu, ' ').replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim().toLowerCase();
+  return hash(`${title}\u0000${item.publishedAt.toISOString()}`, 16);
 }
 
 export interface DiscoveredReleaseFeed { feedUrl: string; items: ParsedNewsItem[] }
@@ -262,6 +266,7 @@ export interface ReleaseMarker {
   readonly seen: readonly string[];
   /** Reserve one live identity per local day before enqueue, including across simultaneous revisions and retries. */
   readonly live?: { day: string; key: string };
+  readonly daily?: { day: string; keys: readonly string[]; noisy: boolean };
 }
 export interface ReleaseMarkerStore {
   read(watchId: string): Promise<string | undefined>;
@@ -288,7 +293,7 @@ export interface ReleaseFeedStatus {
 }
 
 export interface ReleaseWatchPollerOptions {
-  readonly readWatches: () => Promise<readonly ReleaseWatch[]>;
+  readonly readWatches: () => Promise<readonly ReleaseWatch[] | null>;
   readonly markers: ReleaseMarkerStore;
   readonly sink: ProactiveEventSink;
   readonly writeStatus: (status: ReleaseFeedStatus) => Promise<void>;
@@ -310,7 +315,7 @@ export function createReleaseWatchPoller(options: ReleaseWatchPollerOptions) {
   let stopped = false;
   const controller = new AbortController();
 
-  async function pollWatch(watch: ReleaseWatch, signal: AbortSignal): Promise<ReleaseFeedFailure | null> {
+  async function pollWatch(watch: ReleaseWatch, signal: AbortSignal): Promise<ReleaseFeedFailure | 'noisy_feed' | null> {
     const now = options.now();
     const read = await readReleaseFeed(watch.feedUrl, fetchFeed, signal, now);
     if ('failure' in read) return read.failure;
@@ -330,15 +335,29 @@ export function createReleaseWatchPoller(options: ReleaseWatchPollerOptions) {
       seen.add(key);
       return true;
     });
-    if (fresh.length === 0) return null;
-    const recordedAt = marker.recordedAt;
-    const reportable = fresh
-      .filter(item => item.publishedAt.getTime() > recordedAt && now.getTime() - item.publishedAt.getTime() <= REPORT_MAX_AGE_MS)
-      .slice(0, MAX_NEW_PER_POLL);
     const day = dayKey(now);
+    const previous = marker.daily?.day === day ? marker.daily : undefined;
+    if (!fresh.length) return previous?.noisy ? 'noisy_feed' : null;
+    const recordedAt = marker.recordedAt;
+    const eligible = fresh.filter(item => item.publishedAt.getTime() > recordedAt &&
+      now.getTime() - item.publishedAt.getTime() <= REPORT_MAX_AGE_MS);
+    // Reuse a reservation after a crash. Only a successful compare-and-swap can admit a new identity.
+    const reserved = new Set(previous?.keys ?? (marker.live?.day === day ? [marker.live.key] : []));
+    const reportable = eligible.filter(item => {
+      const key = releaseItemKey(item);
+      if (!reserved.has(key) && reserved.size >= MAX_RELEASES_PER_DAY) return false;
+      reserved.add(key);
+      return true;
+    });
+    const overflow = eligible.length - reportable.length;
+    const noisy = overflow > 0 || previous?.noisy === true;
     let expected = raw;
-    if (watch.mode === 'live' && reportable[0] && (!marker.live || marker.live.day < day)) {
-      marker = { ...marker, live: { day, key: releaseItemKey(reportable[0]) } };
+    if (eligible.length) {
+      const daily = { day, keys: [...reserved], noisy };
+      marker = { ...marker, daily };
+      if (watch.mode === 'live' && reportable[0] && (!marker.live || marker.live.day < day)) {
+        marker = { ...marker, live: { day, key: releaseItemKey(reportable[0]) } };
+      }
       if (!await options.markers.write(watch.id, marker, raw)) return null;
       expected = JSON.stringify(marker);
     }
@@ -347,22 +366,31 @@ export function createReleaseWatchPoller(options: ReleaseWatchPollerOptions) {
       const live = watch.mode === 'live' && marker.live?.day === day && marker.live.key === releaseItemKey(item);
       await options.sink.enqueue(releaseEvent(live ? watch : { ...watch, mode: 'morning' }, item, now));
     }
-    if (fresh.length > reportable.length) options.log?.('release_backlog_recorded', fresh.length - reportable.length);
+    if (overflow) options.log?.('release_daily_overflow', overflow);
+    if (fresh.length > eligible.length) options.log?.('release_backlog_recorded', fresh.length - eligible.length);
     if (reportable.length > 0) options.log?.('release_new_items', reportable.length);
     const next = { ...marker, seen: [...new Set([...keys, ...marker.seen])].slice(0, SEEN_MAX) };
     await options.markers.write(watch.id, next, expected);
-    return null;
+    return noisy ? 'noisy_feed' : null;
   }
 
   async function pollOnce(signal: AbortSignal = controller.signal): Promise<void> {
-    const watches = (await options.readWatches()).slice(0, MAX_RELEASE_WATCHES);
+    const list = await options.readWatches();
+    if (!list) {
+      options.log?.('release_invalid_watchlist');
+      await options.writeStatus({ state: 'unavailable', reason: 'invalid_watchlist', observedAt: options.now().toISOString() });
+      return;
+    }
+    const watches = list.slice(0, MAX_RELEASE_WATCHES);
+    let noisy = false;
     const failures: ReleaseFeedFailure[] = [];
     for (let start = 0; start < watches.length; start += FETCH_CONCURRENCY) {
       const results = await Promise.allSettled(watches.slice(start, start + FETCH_CONCURRENCY).map(watch => pollWatch(watch, signal)));
       signal.throwIfAborted();
       for (const result of results) {
         const failure = result.status === 'fulfilled' ? result.value : 'read_failed';
-        if (failure) {
+        if (failure === 'noisy_feed') noisy = true;
+        else if (failure) {
           failures.push(failure);
           options.log?.(`release_feed_${failure}`);
         }
@@ -370,7 +398,7 @@ export function createReleaseWatchPoller(options: ReleaseWatchPollerOptions) {
     }
     await options.writeStatus({
       state: watches.length > 0 && failures.length === watches.length ? 'unavailable' : 'ok',
-      reason: watches.length === 0 ? 'no_watches'
+      reason: noisy ? (failures.length ? 'noisy_feed_and_failures' : 'noisy_feed') : watches.length === 0 ? 'no_watches'
         : failures.length === 0 ? null
           : failures.length === watches.length ? failures[0]! : 'some_feeds_failed',
       observedAt: options.now().toISOString(),
