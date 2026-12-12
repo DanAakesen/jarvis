@@ -156,7 +156,7 @@ In the exact build's [Apple receipt](../.github/scripts/testflight_receipt.rb), 
 gh workflow run ios-testflight.yml --ref main -f branch=main -f receipt_build_number=BUILD_NUMBER
 ```
 
-Report confirmed availability and the [plan’s](../PLAN.md) daily-core checks separately. Keep acceptance issues open until the owner confirms the result.
+Report confirmed availability and the [plan’s](../PLAN.md) daily-core checks separately. Keep acceptance issues open until the owner confirms the result. To fetch TestFlight crash and screenshot feedback after testing, see [TestFlight feedback](runbook.md#testflight-feedback-ios).
 
 ## Cost and safety
 

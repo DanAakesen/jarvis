@@ -47,3 +47,23 @@ test("lifts group by exercise with the best set by estimated maximum and the gai
   assert.equal(squat.change90, 7);
   assert.equal(press.change90, null);
 });
+import { activityName as activityNameNow, workoutTypes as workoutTypesNow } from "../src/health/health-math.mjs";
+import { confirmedTraining } from "../shared/training-receipt.mjs";
+import { workspaceRequest as requestNow } from "../electron/workspace-request.mjs";
+test("logged workouts count per muscle group and once per kind of activity", () => {
+  const types = workoutTypesNow({ from: "2026-12-01",
+    logged: [{ startedAt: "2026-12-08T17:35:00", sessionType: "chest_triceps_core", muscleGroups: ["Chest", "Triceps"] }, { startedAt: "2026-12-10T18:00:00", sessionType: "legs_core", muscleGroups: ["Quads", "Cardio"] },
+      { startedAt: "2026-12-09T18:00:00", sessionType: "other", muscleGroups: [], title: "Climbing" }, { startedAt: "2026-11-20T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"] },
+      { startedAt: "2026-12-07T18:00:00", sessionType: "cardio", muscleGroups: ["Cardio"], deletedAt: "2026-12-07T19:00:00Z" }],
+    synced: [{ workout_date: "2026-12-08", workout_type: "Traditional Strength Training" }, { workout_date: "2026-12-06", workout_type: "traditional_strength_training" },
+      { workout_date: "2026-12-05", workout_type: "Outdoor Walk" }, { workout_date: "2026-12-04", workout_type: "walking" }] });
+  // A workout counts once for each of its groups; one from before groups existed is named as such. Earlier and removed workouts are left out.
+  assert.deepEqual(types.filter(row => row.group === "split").map(row => [row.name, row.count]), [["Cardio", 1], ["Chest", 1], ["No muscle group", 1], ["Quads", 1], ["Triceps", 1]]);
+  // The chest day has a watch workout, so it adds no second strength session; the quads and cardio day has none, so it adds one of each.
+  assert.deepEqual(types.filter(row => row.group === "activity").map(row => [row.name, row.count]), [["Strength training", 3], ["Walking", 2], ["Cardio", 1], ["Climbing", 1]]);
+  // The server returns muscle groups in its own order; the save is still confirmed.
+  assert(confirmedTraining({ id: "w", muscleGroups: ["Chest", "Triceps"], deletedAt: null }, { muscleGroups: ["Triceps", "Chest"] }, "w"));
+  assert(!confirmedTraining({ id: "w", muscleGroups: ["Chest"], deletedAt: null }, { muscleGroups: ["Triceps", "Chest"] }, "w"));
+  assert.equal(requestNow("logLift", { idempotencyKey: "0f0e0d0c-0b0a-4908-8706-050403020100", exerciseName: "Squat" }).path, "/health/max-lifts");
+  assert.equal(requestNow("exercises", { limit: "200" }).path, "/health/exercises?limit=200");
+    assert.equal(activityNameNow("Indoor Run"), "Running");});

@@ -29,3 +29,19 @@
 .attention-sheet footer {margin-top:10px;justify-content:flex-end}
 @keyframes attention-in {from{opacity:0;transform:translateY(-7px) scale(.985)}}
 @media(prefers-reduced-motion:reduce){.attention-sheet[open]{animation:none}}
+/* The sheet in the design system: a floating surface with a panel's type, its rows divided by hairlines. */
+.attention-sheet.jv {color:var(--ink);background:color-mix(in srgb,var(--surface-raised) 94%,transparent);border:1px solid var(--line-strong);border-radius:var(--jv-r-surface);box-shadow:var(--shadow-float)}
+.attention-sheet.jv>div {padding:var(--space-3) var(--space-4) var(--space-4)}
+.attention-sheet.jv header {gap:2px}
+.attention-sheet.jv h2 {font-size:14px;line-height:20px}
+.attention-sheet.jv .attention-tabs {display:inline-flex;gap:1px;margin:var(--space-2) 0 var(--space-3)}
+.attention-sheet.jv [aria-pressed=true] {color:var(--ink)}
+.attention-sheet.jv article {padding:var(--space-3) 0;border-top:1px solid var(--line)}
+.attention-sheet.jv article[data-selected=true] {box-shadow:inset 2px 0 var(--accent);padding-left:var(--space-3)}
+.attention-sheet.jv small {color:var(--ink-faint);font-size:12px}
+.attention-sheet.jv p {font-size:13px;line-height:19px}
+.attention-sheet.jv .activity-task {height:auto;padding:2px 0;border:0;background:transparent;color:var(--ink);font-size:13px;font-weight:600;line-height:19px}
+.attention-sheet.jv .activity-task:hover {background:transparent;color:var(--accent-ink)}
+.attention-sheet.jv .activity-task svg,.attention-sheet.jv .activity-older summary::marker {color:var(--accent-ink)}
+.attention-sheet.jv .activity-older {font-size:12px} .attention-sheet.jv .activity-older summary {color:var(--ink-muted);line-height:26px}
+.attention-sheet.jv progress {accent-color:var(--accent)}

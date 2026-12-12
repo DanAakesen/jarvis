@@ -6,7 +6,8 @@ const subscribe = (channel, callback) => {
 };
 contextBridge.exposeInMainWorld("jarvisWindow", {
   readBrowserBookmarks: () => ipcRenderer.invoke("panel:bookmarks"),
-  panelBrowser: (id,action,value)=>ipcRenderer.invoke("panel:browser",id,action,value),
+  // The pane shows the browser's own words, for example when the .NET or WebView2 runtime is missing.
+  panelBrowser: (id,action,value)=>ipcRenderer.invoke("panel:browser",id,action,value).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
   onPanelBrowser: callback=>subscribe("panel:state",callback),
   openWebLink: url=>ipcRenderer.invoke("app:open-web-link",url),
   dictationLanguages:()=>ipcRenderer.invoke("owner:dictation-languages"),

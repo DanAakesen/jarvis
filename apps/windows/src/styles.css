@@ -30,6 +30,9 @@
   --amber: #ffb45c;
   --focus: #ffb45c;
   --radius-control: 10px;
+  /* The older style sheets still draw their dividers and outlines with these two. */
+  --control-line: rgb(207 209 211 / 19%);
+  --control-radius: var(--radius-control);
   --motion-press: 140ms;
   --motion-state: 260ms;
   --motion-panel: 420ms;

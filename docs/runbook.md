@@ -31,6 +31,19 @@ Use [diagnostic sources](reference/logs.md) and a narrow UTC window. Investigate
 | CarPlay entitlement check blocks TestFlight | If parsing fails, check that `codesign --display --entitlements - --xml` returns an XML plist. The verifier reports a missing [CarPlay entitlement](../apps/ios/Jarvis/Jarvis.entitlements) separately for the signed app and its embedded profile. Do not bypass either check. |
 | TestFlight upload succeeded but the fix isn't visible | Check the Apple receipt for that build and compare it with the installed version. If availability is unconfirmed, use the authorised [receipt-only check](agent-context.md#testflight-build), not another upload. Availability is not installation or device acceptance. |
 
+## TestFlight feedback (iOS)
+
+The manual [iOS TestFlight feedback](../.github/workflows/ios-crash-logs.yml) workflow fetches both TestFlight screenshot feedback (`betaFeedbackScreenshotSubmissions`) and crash feedback (`betaFeedbackCrashSubmissions`) from the App Store Connect API in one run (`limit` defaults to `20`, optional `since` ISO date or timestamp filters to newer submissions). The log prints metadata, comments, build numbers, screenshot file names and full crashed threads, never signed image URLs, tester emails or tokens.
+
+The owner accepted on 12 December 2026 that screenshots are fetched this way although the repository is public. Downloaded screenshots live in the `testflight-feedback` workflow artifact for one day (`retention-days: 1`) and must never be committed or attached to issues or PRs. **Revisit this before banking screens exist.**
+
+Run the workflow and download the screenshot artifact (when any screenshots were uploaded):
+
+```sh
+gh workflow run ios-crash-logs.yml --ref main -f limit=20 -f since=2026-12-12
+gh run download <run-id> -n testflight-feedback -D testflight-feedback
+```
+
 ## Owner session switch
 
 The checked-in `JARVIS_OWNER_SESSION_ENABLED` pin is **true** in [Bicep](../infra/main.bicep). Keep ingress header logging off; Voice carries the session token through `Sec-WebSocket-Protocol`.

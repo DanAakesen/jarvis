@@ -140,3 +140,35 @@ export function usageBySource(entries, days) {
   }
   return { sources: [...sources.values()].sort((a, b) => b.total - a.total), estimated };
 }
+
+/** How the Activity tiles share the widget: the columns and rows whose tiles come nearest a wide, low shape. The tiles
+ * always fill the widget exactly and never scroll: when it is too small for every tile at a readable size, the
+ * arrangement that shrinks them least is used and each tile drops its smaller lines.
+ * @param {number} width @param {number} height @param {number} count */
+export function tileGrid(width, height, count) {
+  const minWidth = 140, minHeight = 104, shape = 2.2;
+  if (!(width > 0 && height > 0) || count < 1) return { columns: Math.max(1, count), tileWidth: 0, tileHeight: 0 };
+  const options = [];
+  for (let columns = count; columns >= 1; columns--) {
+    const rows = Math.ceil(count / columns);
+    // One arrangement per number of rows: the fewest columns that give it, so no row is left half empty for nothing.
+    if (columns > 1 && Math.ceil(count / (columns - 1)) === rows) continue;
+    options.push({ columns, tileWidth: width / columns, tileHeight: height / rows, empty: columns * rows - count });
+  }
+  const pick = option => ({ columns: option.columns, tileWidth: option.tileWidth, tileHeight: option.tileHeight });
+  const roomy = options.filter(option => option.tileHeight >= minHeight && option.tileWidth >= minWidth);
+  if (!roomy.length) {
+    const room = option => Math.min(option.tileWidth / minWidth, option.tileHeight / minHeight);
+    return pick(options.reduce((best, option) => room(option) > room(best) ? option : best));
+  }
+  // A tile is best either compact or tall enough for a chart below its figures; in between it only holds empty room.
+  const off = option => Math.abs(Math.log(option.tileWidth / option.tileHeight / shape)) + (option.tileHeight > 124 && option.tileHeight < 170 ? 1 : 0) + option.empty * .25;
+  return pick(roomy.reduce((best, option) => off(option) < off(best) ? option : best));
+}
+
+/** Sessions on each of the given days, by the same rule as countSessions; null for a day that has not come yet.
+ * @param {Record<string,unknown>[]} synced @param {{sessionType:string,startedAt:string,deletedAt?:string|null}[]} logged
+ * @param {string[]} days @param {string} today @param {"gym"|"run"} kind @returns {(number|null)[]} */
+export function sessionsPerDay(synced, logged, days, today, kind) {
+  return days.map(day => day > today ? null : countSessions(synced, logged, day, day)[kind]);
+}

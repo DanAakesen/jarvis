@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { isChatBlock, type ChatBlock, type GeneratedView } from "@jarvis/contracts";
 import { ArrowsOutSimple, ArrowDown, ArrowUp, Cloud, CloudFog, CloudLightning, CloudRain, CloudSnow, CloudSun, Drop, Sun, Wind } from "@phosphor-icons/react";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { GeneratedResult, HostedAsset } from "./GeneratedResult";
 import { ResultChart } from "./ResultChart";
 import "./inline-results.css";

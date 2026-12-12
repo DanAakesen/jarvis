@@ -11,10 +11,10 @@
   "scripts": {
     "setup:electron": "install-electron",
     "dev": "vite --host 127.0.0.1 --port 5178 --strictPort",
-    "build": "tsc --noEmit && vite build && node scripts/build-dictation.mjs && node scripts/build-pc-host.mjs",
+    "build": "tsc --noEmit && vite build && node scripts/build-dictation.mjs && node scripts/build-pc-host.mjs && node scripts/build-browser-host.mjs",
     "package:windows": "npm run build && node scripts/package-windows.mjs",
     "start": "node scripts/start-electron.mjs --production",
-    "start:dev": "node scripts/build-dictation.mjs && node scripts/start-electron.mjs",
+    "start:dev": "node scripts/build-dictation.mjs && node scripts/build-browser-host.mjs --if-stale && node scripts/start-electron.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {

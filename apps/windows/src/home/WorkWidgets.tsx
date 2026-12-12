@@ -1,6 +1,8 @@
+import { Roll } from "../design/Roll";
+import { Columns } from "../design/Columns";
 import { useCallback, useContext, useState } from "react";
 import { ChartBar, CheckCircle, Circle, Clock, GitPullRequest, Kanban, Pause, WarningCircle, XCircle } from "@phosphor-icons/react";
-import { TimeChart, type Mark } from "../design/charts";
+import { HeatDays, TimeChart, type ChartType } from "../design/charts";
 import { clock, Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/Widget";
 import { sampleBoard, sampleProjects, titleCase, type Board, type BoardCard, type Project } from "../chat/factory-data";
 import type { FactoryLocation } from "../chat/factory-navigation";
@@ -50,7 +52,7 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
   const rows = board ? lanes.flatMap(lane => (board.columns.find(c => c.id === lane.id)?.cards ?? []).map(card => ({ card, lane: lane.id }))) : [];
   const counts = lanes.map(lane => ({ ...lane, count: rows.filter(row => row.lane === lane.id).length }));
   const summary = counts.map(lane => lane.count + " " + lane.name.toLowerCase()).join(", ");
-  return <Widget flush sub={board ? rows.length + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
+  return <Widget flush busy={read.loading && !!board} sub={board ? rows.length + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
     fresh={board ? <Fresh state={board.stale || read.error ? "stale" : undefined}>{(board.stale ? "Last available · " : "Fetched ") + clock(board.fetchedAt)}</Fresh> : undefined}
     controls={projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}>
     {error && !board ? <Failed what="the Factory board" error={error} retry={() => { projects.refresh(); read.refresh(); }} />
@@ -62,12 +64,12 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
           {widget.chart === "bars" && <div className="jv-split" role="img" aria-label={"Board: " + summary}>{counts.filter(lane => lane.count).map(lane => <i key={lane.id} style={{ "--v": lane.count, "--c": lane.colour } as React.CSSProperties} />)}</div>}
           <div className="jv-legend">{counts.map(lane => <span key={lane.id}><i className="jv-key" style={{ "--c": lane.colour } as React.CSSProperties} />{lane.name} <b>{lane.count}</b></span>)}</div>
         </div>
-        {widget.chart !== "numbers" && <div className="jv-scroll jv-ruled"><table className="jv-table"><thead><tr><th>Task</th><th>State</th><th>Agent</th><th>Checks</th><th className="is-num">Updated</th></tr></thead><tbody>
+        {widget.chart !== "numbers" && <div className="jv-scroll jv-ruled"><Columns id="workwidgets.1"><table className="jv-table"><thead><tr><th>Task</th><th>State</th><th>Agent</th><th>Checks</th><th className="is-num">Updated</th></tr></thead><tbody>
           {rows.map(({ card, lane }) => <tr key={card.issue.number} title={card.task?.activity || "Open in Factory"}
             onClick={() => open({ projectId: project!.id, commandId: crypto.randomUUID(), ...(card.task ? { taskId: card.task.id } : { issueNumber: card.issue.number }) })}>
             <td className="is-main"><span className="is-dim jv-mono">#{card.issue.number}</span> {card.issue.title}</td><td><State card={card} lane={lane} /></td>
             <td className={card.task ? "" : "is-dim"}>{card.task?.agent ?? "–"}</td><td><Checks value={card.pr?.checks} /></td><td className="is-num is-dim">{ago(card.issue.updatedAt)}</td></tr>)}
-        </tbody></table></div>}
+        </tbody></table></Columns></div>}
       </>}
   </Widget>;
 }
@@ -107,21 +109,22 @@ export function UsageWidget({ account, open }: { account: string | null; open: (
       ...(rest.length ? [{ name: "Other", colour: 6, values: days.map((_, i) => rest.reduce((sum, s) => sum + s.values[i], 0)) }] : [])]
       : [{ name: "All sources", colour: 1, values: perDay }];
     const labels = days.map(day => new Date(day + "T12:00:00Z").toLocaleDateString(undefined, { timeZone: "UTC", day: "numeric", month: "short" }));
-    const chart = widget.chart, stacked = chart === "stacked" || chart === "area";
+    const chart = widget.chart;
     if (!perDay.some(v => v > 0)) return <Empty icon={<ChartBar size={24} aria-hidden="true" />} title="No recorded cost in 14 days" action={<button type="button" className="jv-btn jv-btn--sm" onClick={open}>Open Usage</button>} />;
     return { estimated, whole, node: <>
-      <div className="jv-row jv-between"><div><span className="num-lg">{money(week)}</span> <span className="jv-unit">DKK, 7 d</span></div>
+      <div className="jv-row jv-between"><div><span className="num-lg"><Roll>{money(week)}</Roll></span> <span className="jv-unit">DKK, 7 d</span></div>
         {delta !== null && <span className={"jv-delta " + (delta > 0 ? "is-up" : delta < 0 ? "is-down" : "")}>{Math.abs(delta)}% vs prior 7 d</span>}</div>
-      {chart !== "numbers" && chart !== "table" && <TimeChart series={series} labels={labels} unit="DKK" mark={(chart === "stacked" ? "bars" : chart) as Mark} stacked={stacked} label="Spend per day by source, DKK, UTC days" format={axis} />}
-      {chart !== "numbers" && (whole ? <table className="jv-table jv-table--bleed"><thead><tr><th>Source</th><th className="is-num">Tokens</th><th className="is-num">DKK</th></tr></thead><tbody>
+      {chart === "heat" ? <div className="jv-usage-heat"><HeatDays data={perDay} labels={labels} format={money} unit="DKK" label="Spend per day, DKK, UTC days" /></div>
+        : chart !== "numbers" && chart !== "table" && <TimeChart series={series} labels={labels} unit="DKK" type={chart as Exclude<ChartType, "heat">} parts={chart !== "bars" && chart !== "line"} label="Spend per day by source, DKK, UTC days" format={axis} />}
+      {chart !== "numbers" && (whole ? <Columns id="workwidgets.2"><table className="jv-table jv-table--bleed"><thead><tr><th>Source</th><th className="is-num">Tokens</th><th className="is-num">DKK</th></tr></thead><tbody>
         {sources.map(s => <tr key={s.name} onClick={open} title="Open Usage"><td>{s.name.replaceAll("_", " ")}</td><td className="is-num is-dim">{s.tokens ? tokens(s.tokens) : "–"}</td><td className="is-num">{money(s.total)}</td></tr>)}
-      </tbody></table> : <p className="jv-sub jv-wrap-text">The server returned {report.entries.length.toLocaleString()} of {report.totalEntries} entries, so the split by source is left out. Daily totals are complete.</p>)}
+      </tbody></table></Columns> : <p className="jv-sub jv-wrap-text">The server returned {report.entries.length.toLocaleString()} of {report.totalEntries} entries, so the split by source is left out. Daily totals are complete.</p>)}
     </> };
   }
   const result = report ? body(report) : null;
   const drawn = result && "node" in result ? result : null;
-  return <Widget sub="DKK, 14 days"
+  return <Widget sub="DKK, 14 days" busy={read.loading && !!report}
     fresh={read.error && report ? <Fresh state="stale">Not updated</Fresh> : drawn && !drawn.whole ? <Fresh state="partial">Totals only</Fresh> : drawn?.estimated ? <Fresh state="partial">{drawn.estimated} estimated</Fresh> : report ? <Fresh>{"Read " + clock(report.to)}</Fresh> : undefined}>
-    {read.error && !report ? <Failed what="usage" error={read.error} retry={read.refresh} /> : !report ? <Loading rows={4} /> : drawn ? drawn.node : result as React.ReactElement}
+    {read.error && !report ? <Failed what="usage" error={read.error} retry={read.refresh} /> : !report ? <Loading shape="chart" bare /> : drawn ? drawn.node : result as React.ReactElement}
   </Widget>;
 }
