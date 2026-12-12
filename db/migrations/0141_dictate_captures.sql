@@ -14,6 +14,6 @@ CREATE TABLE dbo.dictate_captures (
   CONSTRAINT CK_dictate_captures_intent CHECK (intent_json IS NULL OR (ISJSON(intent_json)=1 AND DATALENGTH(intent_json)<=32768)),
   CONSTRAINT CK_dictate_captures_result CHECK (result_json IS NULL OR (ISJSON(result_json)=1 AND DATALENGTH(result_json)<=8192)),
   CONSTRAINT CK_dictate_captures_result_intent CHECK (result_json IS NULL OR intent_json IS NOT NULL),
-  CONSTRAINT CK_dictate_captures_undo CHECK (undo_state IS NULL OR undo_state IN ('undoing', 'undone'))
+  CONSTRAINT CK_dictate_captures_undo CHECK (undo_state IS NULL OR undo_state IN ('undoing', 'undone', 'cancelled'))
 );
 CREATE INDEX IX_dictate_captures_details ON dbo.dictate_captures (received_at) WHERE details_forgotten = 0;

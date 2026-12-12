@@ -17,7 +17,9 @@ const headers = { authorization: `${['Bear', 'er'].join('')} ${['a', 'b', 'c'].j
 const taskList = 'Personal/Personal tasks.md';
 const taskListContent = '# Personal tasks\n\n- [ ] Water the plants\n';
 const firstId = '0f8c2d4e-1a2b-4c3d-8e9f-001122334455';
-const secondId = '7a1b2c3d-4e5f-4a6b-9c8d-aabbccddeeff';
+// Time-ordered IDs from one device share their first characters, so the second ID deliberately shares the first's prefix.
+const secondId = '0f8c2d4e-1a2c-4c3d-8e9f-001122334466';
+const thirdId = '7a1b2c3d-4e5f-4a6b-9c8d-aabbccddeeff';
 const parsedTask = JSON.stringify({ text: 'Buy coffee beans', due: '2026-12-13', time: '09:00', priority: null, notes: null });
 const apps: ReturnType<typeof buildApp>[] = [];
 
@@ -33,17 +35,33 @@ const blobSha = (content: string) => {
 function fixture(decide: () => Promise<string | undefined>, parse: () => Promise<string | undefined> = async () => parsedTask) {
   const files = new Map<string, string>([[taskList, taskListContent]]);
   let commits = 0;
+  // A test can hold the next vault write until it opens the gate.
+  const gate: { hold?: Promise<void>; reached?: () => void } = {};
   const client = {
     read: vi.fn(async (path: string) => files.has(path) ? { path, sha: blobSha(files.get(path)!), content: files.get(path)! } : null),
-    write: vi.fn(async (path: string, content: string) => { files.set(path, content); commits += 1; return commits.toString(16).padStart(40, '0'); }),
+    write: vi.fn(async (path: string, content: string) => {
+      const hold = gate.hold;
+      if (hold) { delete gate.hold; gate.reached?.(); await hold; }
+      files.set(path, content); commits += 1; return commits.toString(16).padStart(40, '0');
+    }),
     delete: vi.fn(async (path: string) => { files.delete(path); commits += 1; return commits.toString(16).padStart(40, '0'); }),
     tree: vi.fn(async () => []),
   };
-  // Mirrors the SQL store: the intent and the result are each stored only while none is stored.
+  // Mirrors the SQL store: the intent and the result are each stored only while none is stored, and `exclusive` queues
+  // work for one submission the way the application lock does across replicas.
   const receipts = new Map<string, DictateReceipt>();
   const failures = { complete: 0 };
   const update = (id: string, change: Partial<DictateReceipt>) => receipts.set(id, { ...receipts.get(id)!, ...change });
+  const locks = new Map<string, Promise<void>>();
   const dictateCaptures: DictateCaptureStore = {
+    exclusive: async (_owner, id, _signal, work) => {
+      let release!: () => void;
+      const mine = new Promise<void>((resolve) => { release = resolve; });
+      const previous = locks.get(id) ?? Promise.resolve();
+      locks.set(id, previous.then(() => mine));
+      await previous;
+      try { return await work(); } finally { release(); }
+    },
     get: async (_owner, id) => receipts.get(id) ?? null,
     reserve: async (_owner, id, value) => {
       if (!receipts.has(id)) receipts.set(id, { ...value, intent: null, result: null, undo: null });
@@ -97,7 +115,7 @@ function fixture(decide: () => Promise<string | undefined>, parse: () => Promise
   });
   const undo = (id = firstId) => app.inject({ method: 'DELETE', url: `/capture/${id}`, headers });
   const dictated = () => [...files.keys()].filter((path) => path.startsWith('Personal/Dictated/'));
-  return { files, client, model, receipts, failures, capture, undo, dictated, turns, replies: () => replies };
+  return { files, client, model, receipts, failures, gate, capture, undo, dictated, turns, replies: () => replies };
 }
 
 describe('Dictate capture', () => {
@@ -118,12 +136,21 @@ describe('Dictate capture', () => {
 
   it('gives every capture its own note and never undoes or re-files one that is not exactly its own', async () => {
     const notes = fixture(async () => JSON.stringify({ kind: 'note', confidence: 0.9, title: 'Hall paint colour' }));
+    // Same words, same minute, IDs that share their first eight characters: still two notes, and Undo removes only its own.
     const first = (await notes.capture('the hall paint is a warm grey')).json() as { note: { path: string } };
     const second = (await notes.capture('the hall paint is a warm grey', secondId)).json() as { note: { path: string } };
-    expect(first.note.path).toBe('Personal/Dictated/2026-12-12 1100 Hall paint colour 0f8c2d4e.md');
-    expect(second.note.path).not.toBe(first.note.path);
+    expect(first.note.path).toBe(`Personal/Dictated/2026-12-12 1100 Hall paint colour ${firstId}.md`);
+    expect(second.note.path).toBe(`Personal/Dictated/2026-12-12 1100 Hall paint colour ${secondId}.md`);
     expect((await notes.undo(secondId)).json()).toMatchObject({ undone: true });
     expect(notes.dictated()).toEqual([first.note.path]);
+
+    // A note written by hand at the exact path with the same words lacks this capture's token: never adopted, never deleted.
+    const manualPath = `Personal/Dictated/2026-12-12 1100 Hall paint colour ${thirdId}.md`;
+    const manual = '# Hall paint colour\n\nthe hall paint is a warm grey\n';
+    notes.files.set(manualPath, manual);
+    expect((await notes.capture('the hall paint is a warm grey', thirdId)).json()).toMatchObject({ code: 'item_changed' });
+    expect((await notes.undo(thirdId)).json()).toMatchObject({ code: 'item_changed' });
+    expect(notes.files.get(manualPath)).toBe(manual);
 
     // The note is written but its receipt is not; the owner then edits it. The retry must neither adopt it nor pick another name.
     const lost = fixture(async () => JSON.stringify({ kind: 'note', confidence: 0.9, title: 'Hall paint colour' }));
@@ -150,33 +177,55 @@ describe('Dictate capture', () => {
 
     // An unrelated line already carries this capture's identity: nothing is added, claimed or deleted.
     const unrelated = fixture(async () => JSON.stringify({ kind: 'task', confidence: 0.9, title: 'Buy coffee beans' }));
-    const foreign = `${taskListContent}- [ ] Renew the passport 🆔 ${secondId}\n`;
+    const foreign = `${taskListContent}- [ ] Renew the passport 🆔 ${thirdId}\n`;
     unrelated.files.set(taskList, foreign);
-    expect((await unrelated.capture('buy coffee beans tomorrow at nine', secondId)).json()).toMatchObject({ code: 'item_changed' });
-    expect((await unrelated.undo(secondId)).json()).toMatchObject({ code: 'item_changed' });
+    expect((await unrelated.capture('buy coffee beans tomorrow at nine', thirdId)).json()).toMatchObject({ code: 'item_changed' });
+    expect((await unrelated.undo(thirdId)).json()).toMatchObject({ code: 'item_changed' });
     expect(unrelated.files.get(taskList)).toBe(foreign);
     expect(unrelated.client.write).not.toHaveBeenCalled();
   });
 
   it('lets parallel attempts follow one stored choice, so a capture never becomes both a task and a note', async () => {
-    let arrived = 0;
-    let release!: () => void;
-    const both = new Promise<void>((resolve) => { release = resolve; });
+    // Each parse would choose differently (no task, then a task); only the first attempt ever plans.
     const answers = [JSON.stringify({ error: 'no_task' }), parsedTask];
-    const parallel = fixture(async () => JSON.stringify({ kind: 'task', confidence: 0.9, title: 'Buy coffee beans' }), async () => {
-      const answer = answers[arrived]!;
-      arrived += 1;
-      if (arrived === 2) release();
-      await both;
-      return answer;
-    });
+    const parallel = fixture(async () => JSON.stringify({ kind: 'task', confidence: 0.9, title: 'Buy coffee beans' }),
+      async () => answers.shift());
     const [first, second] = await Promise.all([
       parallel.capture('buy coffee beans tomorrow at nine'), parallel.capture('buy coffee beans tomorrow at nine'),
     ]);
-    expect(arrived).toBe(2);
     expect(first.json().kind).toBe(second.json().kind);
     const tasksAdded = parseTodosWithContext(parallel.files.get(taskList)!, taskList).length - 1;
     expect(tasksAdded + parallel.dictated().length).toBe(1);
+  });
+
+  it('never saves a capture again once Undo has begun, whether the retry is delayed or comes later', async () => {
+    const note = async () => JSON.stringify({ kind: 'note', confidence: 0.9, title: 'Hall paint colour' });
+    // Attempt A holds at its vault write while a retry B and an Undo arrive; A then resumes.
+    const delayed = fixture(note);
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => { delayed.gate.reached = resolve; });
+    delayed.gate.hold = new Promise<void>((resolve) => { release = resolve; });
+    const attemptA = delayed.capture('the hall paint is a warm grey');
+    await reached;
+    const attemptB = delayed.capture('the hall paint is a warm grey');
+    const undone = delayed.undo();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    const [a, b, u] = await Promise.all([attemptA, attemptB, undone]);
+    expect(a.json()).toMatchObject({ kind: 'note' });
+    expect(b.json()).toMatchObject({ kind: 'note', note: { path: a.json().note.path } });
+    expect(u.json()).toMatchObject({ undone: true });
+    expect(delayed.dictated()).toEqual([]);
+
+    // The result write fails, Undo removes the note, and only then does the retry come.
+    const later = fixture(note);
+    later.failures.complete = 1;
+    expect((await later.capture('the hall paint is a warm grey')).statusCode).toBe(503);
+    expect((await later.undo()).json()).toMatchObject({ undone: true });
+    const retry = await later.capture('the hall paint is a warm grey');
+    expect(retry.statusCode).toBe(409);
+    expect(retry.json()).toMatchObject({ code: 'capture_undone' });
+    expect(later.dictated()).toEqual([]);
   });
 
   it('keeps the words as a literal note and says so when the model is unsure or unavailable', async () => {
@@ -189,7 +238,7 @@ describe('Dictate capture', () => {
     const saved = await down.capture('50% off paint\n- [ ] buy milk');
     expect(saved.json()).toMatchObject({ kind: 'note', fallbackReason: 'model_unavailable' });
     const [path] = down.dictated();
-    expect(path).toBe('Personal/Dictated/2026-12-12 1100 50 off paint 0f8c2d4e.md');
+    expect(path).toBe(`Personal/Dictated/2026-12-12 1100 50 off paint ${firstId}.md`);
     expect(down.files.get(path!)).toContain('\\- [ ] buy milk');
     expect(parseTodosWithContext(down.files.get(path!)!, path!)).toEqual([]);
 

@@ -3254,7 +3254,7 @@ export function createVaultModule(options: {
         type: 'object',
         properties: {
           error: { type: 'string' },
-          code: { type: 'string', enum: ['invalid_capture', 'capture_conflict', 'capture_unavailable', 'capture_outcome_unknown', 'capture_expired', 'not_found', 'undo_expired', 'item_changed', 'order_started'] },
+          code: { type: 'string', enum: ['invalid_capture', 'capture_conflict', 'capture_unavailable', 'capture_outcome_unknown', 'capture_expired', 'capture_undone', 'not_found', 'undo_expired', 'item_changed', 'order_started'] },
           retryable: { type: 'boolean' },
         },
         required: ['error', 'code', 'retryable'],

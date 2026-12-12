@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { SlidingWindowRateLimiter } from '../auth/session/rate-limit.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
@@ -37,8 +37,10 @@ export type DictateIntent =
   }
   | {
     readonly kind: 'note'; readonly fallbackReason?: DictateFallbackReason;
-    /** Git blob SHA of the exact note content. */
+    /** Git blob SHA of the exact note content, which ends with the capture token. */
     readonly hash: string;
+    /** A random identity the server writes into the note, so no other note can ever match it. */
+    readonly token: string;
     readonly detail?: { readonly path: string; readonly title: string };
   }
   | { readonly kind: 'order' };
@@ -49,13 +51,19 @@ export type DictateResult =
   | { readonly kind: 'note' }
   | { readonly kind: 'order'; readonly sessionId: string; readonly messageId: string };
 
+/**
+ * `undoing` is set before the item is removed and `undone` after; `cancelled` means Undo came before the capture had made
+ * anything. Any of them stops the capture for good: no later attempt applies it.
+ */
+export type DictateUndoState = 'undoing' | 'undone' | 'cancelled';
+
 export interface DictateReceipt {
   readonly requestHash: string;
   readonly receivedAt: string;
   readonly decision: DictateDecision;
   readonly intent: DictateIntent | null;
   readonly result: DictateResult | null;
-  readonly undo: 'undoing' | 'undone' | null;
+  readonly undo: DictateUndoState | null;
 }
 
 export interface DictateCaptureStore {
@@ -68,13 +76,22 @@ export interface DictateCaptureStore {
   releaseOrder(owner: string, submissionId: string, requestHash: string, signal: AbortSignal): Promise<void>;
   /** Stores the result only while none is stored, and returns the stored receipt: the first result always wins. */
   complete(owner: string, submissionId: string, requestHash: string, result: DictateResult, signal: AbortSignal): Promise<DictateReceipt>;
-  setUndo(owner: string, submissionId: string, state: 'undoing' | 'undone', signal: AbortSignal): Promise<void>;
+  setUndo(owner: string, submissionId: string, state: DictateUndoState, signal: AbortSignal): Promise<void>;
   /** Drops titles, paths and task text from receipts received before `before`; IDs, hashes and kinds stay. */
   forgetDetails(before: Date, signal: AbortSignal): Promise<number>;
+  /**
+   * Runs `work` while holding the one lock for this owner and submission, across replicas. Applying and undoing a capture
+   * both run under it, so an undo can never interleave with a write of the same capture. Throws `DictateLockBusy` on timeout.
+   */
+  exclusive<T>(owner: string, submissionId: string, signal: AbortSignal, work: () => Promise<T>): Promise<T>;
+}
+
+export class DictateLockBusy extends Error {
+  constructor() { super('Dictate capture is busy'); this.name = 'DictateLockBusy'; }
 }
 
 export type DictateErrorCode =
-  | 'invalid_capture' | 'capture_conflict' | 'capture_unavailable' | 'capture_outcome_unknown' | 'capture_expired'
+  | 'invalid_capture' | 'capture_conflict' | 'capture_unavailable' | 'capture_outcome_unknown' | 'capture_expired' | 'capture_undone'
   | 'not_found' | 'undo_expired' | 'item_changed' | 'order_started';
 
 export class DictateError extends Error {
@@ -155,13 +172,20 @@ export function dictateTitle(value: string): string {
 /** Unique per submission, so two captures never share a note and a retry never needs another name. */
 export function dictatedNotePath(title: string, receivedAt: Date, timeZone: string, submissionId: string): string {
   const { due, time } = taskLocalParts(receivedAt, timeZone);
-  return `${DICTATE_NOTE_FOLDER}/${due} ${time.replace(':', '')} ${dictateTitle(title)} ${submissionId.slice(0, 8)}.md`;
+  return `${DICTATE_NOTE_FOLDER}/${due} ${time.replace(':', '')} ${dictateTitle(title)} ${submissionId.toLowerCase()}.md`;
 }
 
-/** The words stay literal: a dictated line that looks like a list item is escaped, so it never becomes a vault task. */
-export function dictatedNoteContent(title: string, text: string): string {
+/**
+ * The words stay literal: a dictated line that looks like a list item is escaped, so it never becomes a vault task.
+ * The closing comment carries the capture token, so a note written by hand can never be mistaken for this capture.
+ */
+export function dictatedNoteContent(title: string, text: string, token: string): string {
   const body = text.trim().split(/\r?\n/u).map((line) => line.replace(/^(\s*)([-*+])(?=\s)/u, '$1\\$2')).join('\n');
-  return `# ${dictateTitle(title)}\n\n${body}\n`;
+  return `# ${dictateTitle(title)}\n\n${body}\n\n${dictateNoteMarker(token)}\n`;
+}
+
+export function dictateNoteMarker(token: string): string {
+  return `<!-- jarvis-dictate ${token} -->`;
 }
 
 export async function decideDictateKind(text: string, model: ApprovalModelPort | undefined, signal: AbortSignal): Promise<DictateDecision> {
@@ -215,7 +239,7 @@ export function dictateResponse(submissionId: string, receipt: DictateReceipt, n
     submissionId, undoId: submissionId, kind: intent.kind,
     decidedBy: fallbackReason ? 'fallback' as const : 'model' as const,
     ...(fallbackReason ? { fallbackReason } : {}),
-    undoable: intent.kind !== 'order' && receipt.undo !== 'undone' && now.getTime() <= expiresAt,
+    undoable: intent.kind !== 'order' && !receipt.undo && now.getTime() <= expiresAt,
     undoExpiresAt: new Date(expiresAt).toISOString(),
   };
   if (intent.kind === 'task' && result.kind === 'task') {
@@ -268,13 +292,27 @@ export interface DictateCaptureOptions {
 export function createDictateCapture(options: DictateCaptureOptions) {
   const now = options.now ?? (() => new Date());
   const decisions = new SlidingWindowRateLimiter([{ windowMs: 60_000, max: 20 }], now);
-  const unavailable = (message = 'Dictate could not finish. Something may already be saved; retry this same submission to finish it. It is never saved twice.') =>
+  const unavailable = (message = 'Dictate could not finish. Something may already be saved; retry this same submission to finish it.') =>
     new DictateError(503, 'capture_unavailable', message, true);
   const orderUnknown = () => new DictateError(503, 'capture_outcome_unknown',
     'This order may already have reached Jarvis. Check Chat before saying it again.');
   const itemChanged = (kind: 'task' | 'note') => new DictateError(409, 'item_changed',
     `The ${kind} this capture planned no longer matches what is in the vault (it was changed, or something else has its place), so nothing more was written.`);
   const expired = (receipt: DictateReceipt) => now().getTime() - Date.parse(receipt.receivedAt) > DICTATE_UNDO_WINDOW_MS;
+  /** A note is this capture's only when it carries this capture's token and its exact content hash. */
+  const ownNote = (intent: Extract<DictateIntent, { kind: 'note' }>, file: { readonly sha: string; readonly content: string }) =>
+    file.sha === intent.hash && file.content.includes(dictateNoteMarker(intent.token));
+  /** Runs `work` under the capture's lock. A lock that cannot be taken, or a store failure around it, changed nothing. */
+  const exclusive = async <T>(
+    store: DictateCaptureStore, owner: string, submissionId: string, signal: AbortSignal, work: () => Promise<T>,
+    busy = 'Dictate is busy with this capture. Nothing more was saved; retry this same submission shortly.',
+  ): Promise<T> => {
+    try { return await store.exclusive(owner, submissionId, signal, work); }
+    catch (error) {
+      if (error instanceof DictateError) throw error;
+      throw unavailable(busy);
+    }
+  };
 
   /** Decides the final kind and the exact item, once. A task the parser cannot read, or cannot reach, becomes a note. */
   async function planIntent(submissionId: string, text: string, timeZone: string, receipt: DictateReceipt, signal: AbortSignal): Promise<DictateIntent> {
@@ -283,9 +321,10 @@ export function createDictateCapture(options: DictateCaptureOptions) {
     const note = (fallbackReason?: DictateFallbackReason): DictateIntent => {
       const title = dictateTitle(modelTitle ?? text);
       const path = dictatedNotePath(title, new Date(receipt.receivedAt), timeZone, submissionId);
+      const token = randomUUID();
       return {
         kind: 'note', ...(fallbackReason ? { fallbackReason } : {}),
-        hash: options.blobSha(dictatedNoteContent(title, text)), detail: { path, title },
+        hash: options.blobSha(dictatedNoteContent(title, text, token)), token, detail: { path, title },
       };
     };
     if (decision.kind === 'order') return { kind: 'order' };
@@ -333,7 +372,7 @@ export function createDictateCapture(options: DictateCaptureOptions) {
         throw unavailable();
       }
     }
-    const content = dictatedNoteContent(intent.detail.title, text);
+    const content = dictatedNoteContent(intent.detail.title, text, intent.token);
     if (options.blobSha(content) !== intent.hash) throw itemChanged('note');
     let created;
     try { created = await options.createNote(intent.detail.path, content, signal); }
@@ -341,7 +380,7 @@ export function createDictateCapture(options: DictateCaptureOptions) {
       if (options.isRefusal(error)) throw new DictateError(400, 'invalid_capture', error.message);
       throw unavailable();
     }
-    if (created.created || created.current?.sha === intent.hash) return { kind: 'note' };
+    if (created.created || (created.current && ownNote(intent, created.current))) return { kind: 'note' };
     throw itemChanged('note');
   }
 
@@ -373,83 +412,116 @@ export function createDictateCapture(options: DictateCaptureOptions) {
         if (receipt.requestHash !== requestHash) throw conflict();
       }
       if (receipt.result) return dictateResponse(submissionId, receipt, now());
-      if (expired(receipt)) throw new DictateError(410, 'capture_expired', 'This capture was not finished within 24 hours. Start a new capture.');
-      let claimed = false;
-      if (!receipt.intent) {
-        const intent = await planIntent(submissionId, text, timeZone, receipt, signal);
-        const claim = await stored(() => store.claimIntent(owner, submissionId, requestHash, intent, signal));
-        receipt = claim.receipt;
-        claimed = claim.claimed;
-        if (receipt.result) return dictateResponse(submissionId, receipt, now());
-      }
-      const result = await applyIntent(owner, submissionId, text, receipt, claimed, sendOrder, signal);
-      let completed: DictateReceipt;
-      try { completed = await store.complete(owner, submissionId, requestHash, result, signal); }
-      catch {
-        // The item exists; a retry adopts it by its hash (task and note) or reports the order as possibly sent.
-        throw receipt.intent!.kind === 'order' ? orderUnknown() : unavailable();
-      }
-      return dictateResponse(submissionId, completed, now());
+      // Applying and undoing one capture never interleave, on any replica: everything below re-reads the receipt under the lock.
+      return exclusive(store, owner, submissionId, signal, async () => {
+        let current = await stored(() => store.get(owner, submissionId, signal));
+        if (!current) throw unavailable();
+        if (current.requestHash !== requestHash) throw conflict();
+        if (current.result) return dictateResponse(submissionId, current, now());
+        if (current.undo) {
+          throw new DictateError(409, 'capture_undone', 'This capture was undone, so it will not be saved. Start a new capture if you still want it.');
+        }
+        if (expired(current)) {
+          if (current.intent?.kind === 'order') throw orderUnknown();
+          throw new DictateError(410, 'capture_expired', 'This capture was not finished within 24 hours. Start a new capture.');
+        }
+        let claimed = false;
+        if (!current.intent) {
+          const intent = await planIntent(submissionId, text, timeZone, current, signal);
+          const claim = await stored(() => store.claimIntent(owner, submissionId, requestHash, intent, signal));
+          current = claim.receipt;
+          claimed = claim.claimed;
+          if (current.result) return dictateResponse(submissionId, current, now());
+        }
+        const result = await applyIntent(owner, submissionId, text, current, claimed, sendOrder, signal);
+        let completed: DictateReceipt;
+        try { completed = await store.complete(owner, submissionId, requestHash, result, signal); }
+        catch {
+          // The item exists; a retry adopts it by its hash (task and note) or reports the order as possibly sent.
+          throw current.intent!.kind === 'order' ? orderUnknown() : unavailable();
+        }
+        return dictateResponse(submissionId, completed, now());
+      });
     },
 
-    /** Removes exactly the item this capture planned, and only while its hash still matches. */
+    /**
+     * Removes exactly the item this capture planned, and only while it is unchanged. Runs under the capture's lock, so no
+     * attempt of the capture can write while Undo reads or removes, and once Undo has begun no attempt applies it again.
+     */
     async undo(owner: string, undoId: string, signal: AbortSignal): Promise<DictateUndoResponse> {
       if (!uuid.test(undoId)) throw new DictateError(400, 'invalid_capture', 'Invalid undo ID.');
       const store = options.store;
-      if (!store) throw unavailable('Dictate storage is unavailable. Nothing was undone.');
+      const storeDown = 'Dictate storage is unavailable. Nothing was undone.';
+      if (!store) throw unavailable(storeDown);
       const submissionId = undoId.toLowerCase();
-      let receipt: DictateReceipt | null;
-      try { receipt = await store.get(owner, submissionId, signal); }
-      catch { throw unavailable('Dictate storage is unavailable. Nothing was undone.'); }
-      const intent = receipt?.intent;
-      if (!receipt || !intent) throw new DictateError(404, 'not_found', 'This capture made nothing that can be undone.');
       const madeNothing = () => new DictateError(404, 'not_found', 'This capture made nothing that can be undone.');
-      if (intent.kind === 'order') {
-        throw new DictateError(409, 'order_started', 'Jarvis has already started on this order, so it cannot be undone. Open the conversation in Chat to see what it did.');
-      }
-      const done = (): DictateUndoResponse => ({
-        undoId: submissionId, kind: intent.kind, undone: true,
-        summary: intent.kind === 'task'
-          ? `Removed the task${intent.detail ? `: ${intent.detail.task.text}` : ''}.`
-          : `Removed the note${intent.detail ? `: ${intent.detail.title}` : ''}.`,
-      });
-      if (receipt.undo === 'undone') return done();
-      if (expired(receipt) || !intent.detail) {
-        throw new DictateError(410, 'undo_expired', 'Undo is only possible for 24 hours. Change or delete the item itself instead.');
-      }
-      const changed = () => new DictateError(409, 'item_changed', `The ${intent.kind} was changed or removed since it was captured, so nothing was undone.`);
-      const finish = async () => {
-        try { await store.setUndo(owner, submissionId, 'undone', signal); } catch { /* The item is gone; a retry reports it undone. */ }
-        return done();
+      const read = async () => {
+        try { return await store.get(owner, submissionId, signal); }
+        catch { throw unavailable(storeDown); }
       };
-      const gone = async () => {
-        if (receipt.undo === 'undoing') return finish();
-        throw receipt.result ? changed() : madeNothing();
-      };
-      try {
-        if (intent.kind === 'task') {
-          const file = await options.readFile(intent.path, signal);
-          const lines = file?.content.split(/\r?\n/u) ?? [];
-          const index = lines.findIndex((line) => new RegExp(`🆔\\s*${intent.stableId}(?![a-z\\d-])`, 'iu').test(line));
-          if (!file || index < 0) return await gone();
-          if (sha256(lines[index]!) !== intent.hash) throw changed();
-          const task = parseTodosWithContext(file.content, intent.path).find((candidate) => candidate.line === index + 1);
-          if (!task || task.version !== intent.hash) throw changed();
-          await store.setUndo(owner, submissionId, 'undoing', signal);
-          await options.removeTask({ path: intent.path, line: task.line, text: task.text, version: task.version }, signal);
-          return await finish();
+      if (!await read()) throw madeNothing();
+      return exclusive(store, owner, submissionId, signal, async () => {
+        const receipt = await read();
+        if (!receipt) throw madeNothing();
+        const intent = receipt.intent;
+        if (intent?.kind === 'order') {
+          throw new DictateError(409, 'order_started', 'Jarvis has already started on this order, so it cannot be undone. Open the conversation in Chat to see what it did.');
         }
-        const file = await options.readFile(intent.detail.path, signal);
-        if (!file) return await gone();
-        if (file.sha !== intent.hash) throw changed();
-        await store.setUndo(owner, submissionId, 'undoing', signal);
-        await options.deleteNote(intent.detail.path, intent.hash, signal);
-        return await finish();
-      } catch (error) {
-        if (error instanceof DictateError) throw error;
-        if ((error instanceof TaskWriteError && error.statusCode === 409) || options.isConflict(error)) throw changed();
-        throw new DictateError(503, 'capture_outcome_unknown', 'The undo could not be confirmed. Retry the same undo; it never removes anything else.', true);
-      }
+        if (receipt.undo === 'cancelled') throw madeNothing();
+        /** Undo before the capture made anything: it never will. */
+        const cancel = async () => {
+          if (!expired(receipt)) {
+            try { await store.setUndo(owner, submissionId, 'cancelled', signal); }
+            catch { throw unavailable(storeDown); }
+          }
+          return madeNothing();
+        };
+        if (!intent) throw await cancel();
+        const done = (): DictateUndoResponse => ({
+          undoId: submissionId, kind: intent.kind, undone: true,
+          summary: intent.kind === 'task'
+            ? `Removed the task${intent.detail ? `: ${intent.detail.task.text}` : ''}.`
+            : `Removed the note${intent.detail ? `: ${intent.detail.title}` : ''}.`,
+        });
+        if (receipt.undo === 'undone') return done();
+        if (expired(receipt) || !intent.detail) {
+          throw new DictateError(410, 'undo_expired', 'Undo is only possible for 24 hours. Change or delete the item itself instead.');
+        }
+        const changed = () => new DictateError(409, 'item_changed', `The ${intent.kind} was changed or removed since it was captured, so nothing was undone.`);
+        const finish = async () => {
+          try { await store.setUndo(owner, submissionId, 'undone', signal); } catch { /* The item is gone; a retry reports it undone. */ }
+          return done();
+        };
+        const gone = async () => {
+          if (receipt.undo === 'undoing') return finish();
+          if (receipt.result) throw changed();
+          throw await cancel();
+        };
+        try {
+          if (intent.kind === 'task') {
+            const file = await options.readFile(intent.path, signal);
+            const lines = file?.content.split(/\r?\n/u) ?? [];
+            const index = lines.findIndex((line) => new RegExp(`🆔\\s*${intent.stableId}(?![a-z\\d-])`, 'iu').test(line));
+            if (!file || index < 0) return await gone();
+            if (sha256(lines[index]!) !== intent.hash) throw changed();
+            const task = parseTodosWithContext(file.content, intent.path).find((candidate) => candidate.line === index + 1);
+            if (!task || task.version !== intent.hash) throw changed();
+            await store.setUndo(owner, submissionId, 'undoing', signal);
+            await options.removeTask({ path: intent.path, line: task.line, text: task.text, version: task.version }, signal);
+            return await finish();
+          }
+          const file = await options.readFile(intent.detail.path, signal);
+          if (!file) return await gone();
+          if (!ownNote(intent, file)) throw changed();
+          await store.setUndo(owner, submissionId, 'undoing', signal);
+          await options.deleteNote(intent.detail.path, intent.hash, signal);
+          return await finish();
+        } catch (error) {
+          if (error instanceof DictateError) throw error;
+          if ((error instanceof TaskWriteError && error.statusCode === 409) || options.isConflict(error)) throw changed();
+          throw new DictateError(503, 'capture_outcome_unknown', 'The undo could not be confirmed. Retry the same undo; it never removes anything else.', true);
+        }
+      }, 'Dictate is busy with this capture. Nothing was undone; retry the undo shortly.');
     },
 
     /** Drops owner text from receipts whose undo has expired. */

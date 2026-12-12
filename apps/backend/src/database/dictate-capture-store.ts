@@ -1,5 +1,5 @@
 import sql from 'mssql';
-import type { DictateCaptureStore, DictateDecision, DictateIntent, DictateReceipt, DictateResult } from '../vault/dictate-capture.js';
+import { DictateLockBusy, type DictateUndoState, type DictateCaptureStore, type DictateDecision, type DictateIntent, type DictateReceipt, type DictateResult } from '../vault/dictate-capture.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 interface Row {
@@ -8,7 +8,7 @@ interface Row {
   decision_json: string;
   intent_json: string | null;
   result_json: string | null;
-  undo_state: 'undoing' | 'undone' | null;
+  undo_state: DictateUndoState | null;
 }
 const projection = 'request_hash, received_at, decision_json, intent_json, result_json, undo_state';
 
@@ -32,6 +32,9 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
 }
 
 const where = 'owner_object_id=@owner AND submission_id=@submission';
+/** Owner text written after retention has run is dropped at once, so a late write never brings it back. */
+const unlessForgotten = (value: string) => `CASE WHEN details_forgotten = 1 THEN JSON_MODIFY(${value}, '$.detail', NULL) ELSE ${value} END`;
+const lockTimeoutMs = 20_000;
 
 export function createDictateCaptureStore(pool: sql.ConnectionPool): DictateCaptureStore {
   const request = (owner: string, submissionId: string, read = false) => (read ? databaseReadRequest(pool) : pool.request())
@@ -71,7 +74,7 @@ export function createDictateCaptureStore(pool: sql.ConnectionPool): DictateCapt
       const result = await query<Row & { claimed: number }>(request(owner, submissionId)
         .input('hash', sql.Char(64), requestHash)
         .input('intent', sql.NVarChar(sql.MAX), JSON.stringify(intent)), `
-          UPDATE dbo.dictate_captures SET intent_json=@intent WHERE ${where} AND request_hash=@hash AND intent_json IS NULL;
+          UPDATE dbo.dictate_captures SET intent_json=${unlessForgotten('@intent')} WHERE ${where} AND request_hash=@hash AND intent_json IS NULL;
           DECLARE @claimed int = @@ROWCOUNT;
           SELECT ${projection}, @claimed AS claimed FROM dbo.dictate_captures WHERE ${where} AND request_hash=@hash;`, signal);
       const row = result.recordset[0];
@@ -87,15 +90,34 @@ export function createDictateCaptureStore(pool: sql.ConnectionPool): DictateCapt
       const result = await query<Row>(request(owner, submissionId)
         .input('hash', sql.Char(64), requestHash)
         .input('result', sql.NVarChar(sql.MAX), JSON.stringify(value)), `
-          UPDATE dbo.dictate_captures SET result_json=@result
+          UPDATE dbo.dictate_captures SET result_json=${unlessForgotten('@result')}
             WHERE ${where} AND request_hash=@hash AND intent_json IS NOT NULL AND result_json IS NULL;
           SELECT ${projection} FROM dbo.dictate_captures WHERE ${where} AND request_hash=@hash AND result_json IS NOT NULL;`, signal);
       return stored(result, 'Dictate capture result was not saved');
     },
     async setUndo(owner, submissionId, state, signal) {
       const saved = await query(request(owner, submissionId).input('state', sql.VarChar(10), state), `
-        UPDATE dbo.dictate_captures SET undo_state=@state WHERE ${where} AND intent_json IS NOT NULL;`, signal);
+        UPDATE dbo.dictate_captures SET undo_state=@state WHERE ${where};`, signal);
       if (saved.rowsAffected[0] !== 1) throw new Error('Dictate undo state was not saved');
+    },
+    async exclusive(owner, submissionId, signal, work) {
+      // A transaction-owned application lock: commit, rollback or a dropped connection releases it, on any replica.
+      signal.throwIfAborted();
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+      try {
+        const lock = await query<{ result: number }>(new sql.Request(transaction)
+          .input('resource', sql.NVarChar(255), `jarvis.dictate:${owner.toLowerCase()}:${submissionId.toLowerCase()}`)
+          .input('timeout', sql.Int, lockTimeoutMs), `
+            DECLARE @result int;
+            EXEC @result = sys.sp_getapplock @Resource=@resource, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=@timeout;
+            SELECT @result AS result;`, signal);
+        if ((lock.recordset[0]?.result ?? -999) < 0) throw new DictateLockBusy();
+        return await work();
+      } finally {
+        // The work writes through other connections and is durable on its own; ending this transaction only releases the lock.
+        await transaction.rollback().catch(() => undefined);
+      }
     },
     async forgetDetails(before, signal) {
       const result = await query(pool.request().input('before', sql.DateTime2(3), before), `
