@@ -55,5 +55,19 @@ jobs:
               if m:
                   block = re.search(rf"(Thread {m.group(1)} Crashed.*?)\n\n", log, re.S)
                   if block:
-                      print("\n".join(block.group(1).splitlines()[:30]))
+                      frames = block.group(1).splitlines()
+                      # A stack overflow leaves hundreds of runtime frames on top and the app's
+                      # own frames at the bottom: print the head, the last 80 and every app frame.
+                      own = re.compile(r"^\d+\s+(Jarvis|JarvisCore)\s")
+                      print(f"-- crashed thread: {len(frames) - 1} frames --")
+                      for i, l in enumerate(frames):
+                          if i <= 30 or i >= len(frames) - 80 or own.match(l):
+                              print(l)
+                          elif i == 31:
+                              print("   ...")
+              images = re.search(r"Binary Images:\n(.*?)(?:\n\n|$)", log, re.S)
+              if images:
+                  for l in images.group(1).splitlines():
+                      if re.search(r"\s(Jarvis|JarvisCore)\s", l):
+                          print("image:", l.strip())
           PY
