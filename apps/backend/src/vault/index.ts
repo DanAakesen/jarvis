@@ -66,6 +66,7 @@ import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
 import { NoteRenameError, planNoteRename, prepareNoteRename, resolveVaultLink, vaultFileSet, type PreparedNoteRename } from './note-rename.js';
+import { scanNoteLinks } from './note-links.js';
 import { createTagIndex, hasTag, tagCounts } from './note-tags.js';
 import {
   AttachmentAlreadyStored, AttachmentError, attachmentFileName, attachmentTypeByName, folderAttachments, isAttachmentName,
@@ -891,35 +892,11 @@ export const taskWriteHelpers = {
   loggedFolder, validateWritePath, inTaskScope, shouldRedact,
 };
 
+/** The link targets the index stores, read with the same scanner a rename uses (links in code are not links). */
 function extractLinkTargets(content: string): string[] {
   const targets = new Set<string>();
-  const add = (target: string | undefined) => {
-    if (!target) return;
-    const cleaned = target.trim().replace(/^<|>$/gu, '').split(/[|#]/u, 1)[0]?.trim();
-    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('//')) return;
-    let decoded: string;
-    try {
-      if (/^[a-z][a-z\d+.-]*:/iu.test(cleaned)) {
-        const url = new URL(cleaned);
-        const prefix = `/${VAULT_REPOSITORY}/blob/${VAULT_BRANCH}/`;
-        if (url.protocol !== 'https:' || url.hostname !== 'github.com' || !url.pathname.startsWith(prefix)) return;
-        decoded = decodeURIComponent(url.pathname.slice(prefix.length));
-      } else {
-        decoded = decodeURIComponent(cleaned);
-      }
-    } catch {
-      return;
-    }
-    if (decoded.length <= maxPathLength && !decoded.includes('\\') && !hasControlCharacters(decoded)) {
-      targets.add(decoded);
-    }
-  };
-
-  for (const match of content.matchAll(/\[\[([^\]]+)\]\]/gu)) {
-    add(match[1]);
-  }
-  for (const match of content.matchAll(/\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\)/gu)) {
-    add(match[1] ?? match[2]);
+  for (const { decoded } of scanNoteLinks(content)) {
+    if (decoded.length <= maxPathLength && !decoded.includes('\\') &&!hasControlCharacters(decoded)) targets.add(decoded);
   }
   return [...targets].slice(0, maxLinksPerNote);
 }
@@ -1110,7 +1087,7 @@ export function createVaultModule(options: {
   });
   /** A note whose links a rename may rewrite: an indexed Markdown note outside Inbox, PI and hidden folders. */
   const renameRewritable = (path: string): boolean =>
-    eligibleMarkdown(path) && !path.split('/').some((segment) => segment.startsWith('.'));
+    eligibleMarkdown(path) && !isReservedFolderPath(path) && !path.split('/').some((segment) => segment.startsWith('.'));
 
   async function memorySettings() {
     return options.settingsStore
@@ -1971,11 +1948,11 @@ export function createVaultModule(options: {
     return commit;
   }
 
-  /** Every stored link of every indexed note; a test index without the bulk read answers through graphData. */
-  async function indexLinkRows(signal: AbortSignal) {
-    if (options.indexStore.linkRows) return options.indexStore.linkRows(signal);
-    const paths = (await options.indexStore.graphFiles(signal)).map(({ path }) => path);
-    return (await options.indexStore.graphData(paths, '', signal)).links;
+  /** Every indexed note with its blob and every stored link, read together; a test index without it answers through graphData. */
+  async function indexLinkSnapshot(signal: AbortSignal) {
+    if (options.indexStore.linkSnapshot) return options.indexStore.linkSnapshot(signal);
+    const notes = (await options.indexStore.graphFiles(signal)).map(({ path, blobSha }) => ({ path, blobSha }));
+    return { notes, links: (await options.indexStore.graphData(notes.map(({ path }) => path), '', signal)).links };
   }
 
   /**
@@ -1985,11 +1962,9 @@ export function createVaultModule(options: {
    */
   async function renameNote(from: string, to: string, expectedSha: string, signal: AbortSignal) {
     if (!options.client.createBlob) throw new NoteRenameError(503, 'Renaming notes is unavailable.');
-    const [tree, indexed, links] = await Promise.all([
-      options.client.tree(signal), options.indexStore.graphFiles(signal), indexLinkRows(signal),
-    ]);
+    const [tree, index] = await Promise.all([options.client.tree(signal), indexLinkSnapshot(signal)]);
     const prepared: PreparedNoteRename = await prepareNoteRename(from, to, expectedSha, {
-      tree, indexed, links, rewritable: renameRewritable,
+      tree, index, rewritable: renameRewritable,
       read: async (path) => {
         try {
           const note = await options.client.read(path, signal);
@@ -2019,6 +1994,8 @@ export function createVaultModule(options: {
     const follow = AbortSignal.timeout(30_000);
     try {
       await reconcilePreferences({ op: 'renameNote', from, to });
+      // A task line whose link changed has a new version; its pin follows (after the note's own pins moved to the new path).
+      for (const move of prepared.taskMoves) await reconcilePreferences({ op: 'replaceTask', ...move });
       try { await options.indexStore.deleteFiles([from], follow); }
       catch { log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 }); }
       await indexWrittenNote(to, prepared.movedContent, follow);
@@ -2038,6 +2015,7 @@ export function createVaultModule(options: {
         .map(({ path }) => ({ path, sha: rewritten.get(path)! })),
       ambiguousNotes: shown(prepared.ambiguousNotes),
       uncheckedNotes: shown(prepared.uncheckedNotes),
+      skippedNotes: prepared.skippedNotes,
     };
   }
 
@@ -3567,8 +3545,9 @@ export function createVaultModule(options: {
                 },
                 ambiguousNotes: renamedNoteList,
                 uncheckedNotes: renamedNoteList,
+                skippedNotes: renamedNoteList,
               },
-              required: ['path', 'sha', 'commit', 'url', 'changedLinks', 'rewrittenNotes', 'ambiguousNotes', 'uncheckedNotes'],
+              required: ['path', 'sha', 'commit', 'url', 'changedLinks', 'rewrittenNotes', 'ambiguousNotes', 'uncheckedNotes', 'skippedNotes'],
               additionalProperties: false,
             },
             400: apiError, 403: apiError, 404: apiError, 409: apiError, 422: apiError, 503: apiError,
@@ -3739,9 +3718,10 @@ export function createVaultModule(options: {
           const signal = AbortSignal.timeout(30_000);
           // Resolved like a link in the note (same rule as a rename), so only an existing vault file can come back: the note's own
           // folder first, then the one file whose path ends with the target. Only an accepted attachment outside hidden, Inbox and PI
-          // folders is served.
-          const resolved = resolveVaultLink(note, request.query.target.normalize('NFC'),
-            vaultFileSet((await options.client.tree(signal)).map(({ path }) => path)));
+          // folders is served, and only for a note that exists.
+          const tree = await options.client.tree(signal);
+          if (!tree.some((entry) => entry.path === note)) return reply.code(404).send({ error: 'Vault note not found' });
+          const resolved = resolveVaultLink(note, request.query.target.normalize('NFC'), vaultFileSet(tree.map(({ path }) => path)));
           if (resolved.ambiguous) {
             return reply.code(409).send({ error: 'More than one file has this name. Write its folder in the embed too.' });
           }

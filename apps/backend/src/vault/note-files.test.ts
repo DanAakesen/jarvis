@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
-import { gitBlobSha, type VaultTreeEntry } from './github-client.js';
+import { resolveNoteLink } from '../../../windows/shared/markdown-links.mjs';
+import { taskLineVersion } from '../proactive/todo-file.js';
+import { MAX_VAULT_FILE_BYTES, gitBlobSha, type VaultTreeEntry } from './github-client.js';
 import { createVaultModule } from './index.js';
 
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
@@ -110,7 +112,7 @@ describe('note rename with links', () => {
     expect(vault.files.get('Personal/Journal/Monday.md')).toBe([
       '# Monday',
       '',
-      'Unclear: [[Garden plan]]. Short path: [[Archive/Allotment plan|the plan]].',
+      'Unclear: [[Garden plan]]. Short path: [[Personal/Archive/Allotment plan|the plan]].',
       'Heading: [[Personal/Archive/Allotment plan#Beds]]. Markdown: [the plan](../Archive/Allotment%20plan.md).',
       'Office: [[Work/Garden plan]]. Code stays: `[[Projects/Garden plan]]`.',
       '',
@@ -142,26 +144,108 @@ describe('note rename with links', () => {
     expect(JSON.stringify([...vault.files])).toBe(before);
   });
 
-  it('prepares again when a note gains a link to it while the rename is prepared, so that link is rewritten too', async () => {
+  it('prepares again when the vault changes while the rename is prepared: a new link, and a new file a moved link would now reach', async () => {
     const { vault, rename } = await fixture(vaultNotes);
     const realRewrite = vault.rewriteTree.bind(vault);
     vi.spyOn(vault, 'rewriteTree').mockImplementationOnce(async (...args) => {
       (vault.files as Map<string, string>).set('Personal/Journal/Tuesday.md', '# Tuesday\n\nWatered per [[Projects/Garden plan]].\n');
+      // Not a link to the renamed note, but the moved note's [[Seeds]] would reach it from the new folder.
+      (vault.files as Map<string, string>).set('Personal/Archive/Seeds.md', '# Seeds\n\nLast year.\n');
       return realRewrite(...args);
     });
 
     const response = await rename(plan, renamed);
 
     expect(response.statusCode).toBe(200);
-    expect(vault.files.get('Personal/Journal/Tuesday.md')).toBe('# Tuesday\n\nWatered per [[Archive/Allotment plan]].\n');
+    expect(vault.files.get(renamed)).toContain('Sow after [[Personal/Projects/Seeds]] arrive.');
+    expect(vault.files.get('Personal/Journal/Tuesday.md')).toBe('# Tuesday\n\nWatered per [[Personal/Archive/Allotment plan]].\n');
+  });
+
+  it('rewrites with one scanner that skips code exactly: emoji before a link, indented code, inline code over lines, parentheses in a path', async () => {
+    const odd = 'Notes/A+B (2).$.md';
+    const scan = [
+      '# Scan', '', '```', '😀😀😀 [a](A+B%20(2).$.md)', '```',
+      'After: [a](A+B%20(2).$.md) and [[A+B (2).$.md]].', '',
+      '    [a](A+B%20(2).$.md) is code', '',
+      'Inline `one', '[a](A+B%20(2).$.md) two` stays.', '',
+    ].join('\n');
+    const { vault, app, rename } = await fixture({ [odd]: '# AB\n', 'Notes/Scan.md': scan });
+    const response = await rename(odd, 'Notes/Done/C+D (3).md');
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().changedLinks).toBe(2);
+    expect(vault.files.get('Notes/Scan.md')).toBe(scan
+      .replace('After: [a](A+B%20(2).$.md) and [[A+B (2).$.md]].', 'After: [a](C+D%20%283%29.md) and [[C+D (3).md]].'));
+    // The index reads links with the same scanner: one edge, not four.
+    const graph = (await app.inject({ method: 'GET', url: '/knowledge/graph', headers })).json();
+    expect(graph.edges.filter(({ type }: { type: string }) => type === 'link')).toHaveLength(1);
+  });
+
+  it('writes a path every reader resolves the same way: the backend graph, Windows and iPhone', async () => {
+    const { vault, app, rename } = await fixture({
+      'Work/Old.md': '# Old\n', 'Personal/New.md': '# Other new\n', 'General/Note.md': 'See [[Work/Old]] and [x](../Work/Old.md).\n',
+    });
+    const response = await rename('Work/Old.md', 'Work/Archive/New.md');
+
+    expect(response.statusCode).toBe(200);
+    expect(vault.files.get('General/Note.md')).toBe('See [[Work/Archive/New]] and [x](../Work/Archive/New.md).\n');
+    const notes = [...vault.files.keys()].map((id) => ({ id, title: id }));
+    for (const target of ['Work/Archive/New', '../Work/Archive/New.md']) {
+      expect(resolveNoteLink(target, 'General/Note.md', notes)).toBe('Work/Archive/New.md');
+    }
+    const graph = (await app.inject({ method: 'GET', url: '/knowledge/graph', headers })).json();
+    const pathOf = new Map(graph.nodes.map(({ id, path }: { id: string; path: string }) => [id, path]));
+    expect(graph.edges.filter(({ type }: { type: string }) => type === 'link')
+      .map(({ source, target }: { source: string; target: string }) => [pathOf.get(source), pathOf.get(target)].sort()))
+      .toEqual([['General/Note.md', 'Work/Archive/New.md']]);
+  });
+
+  it('leaves Inbox and PI notes as they are and names them, and refuses when a rewritten note would pass the file size limit', async () => {
+    const { vault, rename } = await fixture({
+      ...vaultNotes,
+      'PI/Digest.md': '# Digest\n\nSee [[Personal/Projects/Garden plan]].\n',
+      'Inbox/Item.md': '# Item\n\nFiled under [[Personal/Projects/Garden plan]].\n',
+    });
+    const response = await rename(plan, renamed);
+    expect(response.statusCode).toBe(200);
+    // An inbox item is a Jarvis document outside the notes index: left as it is, and not listed (a stated limit).
+    expect(response.json().skippedNotes).toEqual(['PI/Digest.md']);
+    expect(vault.files.get('Inbox/Item.md')).toBe('# Item\n\nFiled under [[Personal/Projects/Garden plan]].\n');
+    expect(vault.files.get('PI/Digest.md')).toBe('# Digest\n\nSee [[Personal/Projects/Garden plan]].\n');
+
+    const link = '[[Personal/Projects/Garden plan]]\n';
+    const big = await fixture({ ...vaultNotes, 'Personal/Big.md': link + 'x'.repeat(MAX_VAULT_FILE_BYTES - link.length) });
+    const before = JSON.stringify([...big.vault.files]);
+    const refused = await big.rename(plan, renamed);
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().error).toMatch(/larger than 256 KB/u);
+    expect(JSON.stringify([...big.vault.files])).toBe(before);
+  });
+
+  it('moves the pin of a task with an ID whose link changes, and refuses when an open task without an ID would change', async () => {
+    const task = '- [ ] Water the [[Garden plan]] beds 🆔 water-1';
+    const { rename, onPreferenceChange } = await fixture({ [plan]: '# Garden plan\n', 'Personal/Todo/Week.md': `${task}\n` });
+    expect((await rename(plan, renamed)).statusCode).toBe(200);
+    expect(onPreferenceChange).toHaveBeenCalledWith({
+      op: 'replaceTask',
+      from: `Personal/Todo/Week.md#${taskLineVersion(task)}`,
+      to: `Personal/Todo/Week.md#${taskLineVersion('- [ ] Water the [[Allotment plan]] beds 🆔 water-1')}`,
+    });
+
+    const plain = await fixture({ [plan]: '# Garden plan\n', 'Personal/Todo/Week.md': '- [ ] Water the [[Garden plan]] beds\n' });
+    const before = JSON.stringify([...plain.vault.files]);
+    const refused = await plain.rename(plan, renamed);
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().error).toMatch(/open task/u);
+    expect(JSON.stringify([...plain.vault.files])).toBe(before);
   });
 });
 
 describe('note details and tags', () => {
   it('returns size and commit dates with the note, and counts tags from frontmatter and text but not from code', async () => {
     const { app } = await fixture({
-      'Personal/Beans.md': '---\ntags: [garden, Seasonal/spring]\n---\n# Beans\n\nPole beans #garden #2026\n',
-      'Personal/Shed.md': '# Shed\n\nTools #Garden and #shed.\n\n```\n#notatag\n```\n',
+      'Personal/Beans.md': '---\ntags:\n  - garden # main bed\n  # - hidden\n  - Seasonal/spring\n---\n# Beans\n\nPole beans #garden #2026\n',
+      'Personal/Shed.md': '# Shed\n\nTools #Garden and #shed.\n\n```\n#notatag\n```\n\n    #indented\n\n> ```\n> #quoted\n> ```\n',
     });
     const created = await app.inject({ method: 'POST', url: '/notes', headers, payload: { path: 'Personal/Peas.md', content: '# Peas\n\n#seasonal/summer\n' } });
     expect(created.statusCode).toBe(200);
@@ -201,7 +285,7 @@ describe('note attachments', () => {
   };
 
   it('stores an image beside the note under a vault-unique name, once, and serves it by its content type', async () => {
-    const { app, vault } = await fixture({ 'Personal/Garden/Beds.md': '# Beds\n' });
+    const { app, vault } = await fixture({ 'Personal/Garden/Beds.md': '# Beds\n', 'Personal/Garden/photo.png.md': '# Photo\n' });
     vault.binaries.set('Work/sketch.png', png.subarray(0, 10));
 
     const first = await upload(app, 'Personal/Garden/Beds.md', '../../sketch|1.PNG', png);
@@ -228,5 +312,18 @@ describe('note attachments', () => {
       method: 'GET', url: `/notes/attachment?path=${encodeURIComponent('Personal/Garden/Beds.md')}&target=${encodeURIComponent('../Beds.md')}`, headers,
     });
     expect(escape.statusCode).toBe(404);
+    const noNote = await app.inject({
+      method: 'GET', url: `/notes/attachment?path=${encodeURIComponent('Personal/Garden/Gone.md')}&target=sketch-1.png`, headers,
+    });
+    expect(noNote.statusCode).toBe(404);
+
+    const photo = Buffer.concat([png, Buffer.from('photo')]);
+    const shadowed = await upload(app, 'Personal/Garden/Beds.md', 'photo.png', photo);
+    expect(shadowed.statusCode).toBe(201);
+    const embedTarget = /^!\[\[(.+)\]\]$/u.exec(shadowed.json().embed)![1]!;
+    const embedded = await app.inject({
+      method: 'GET', url: `/notes/attachment?path=${encodeURIComponent('Personal/Garden/Beds.md')}&target=${encodeURIComponent(embedTarget)}`, headers,
+    });
+    expect(embedded.rawPayload.equals(photo)).toBe(true);
   });
 });

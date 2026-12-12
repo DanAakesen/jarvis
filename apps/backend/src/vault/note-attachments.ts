@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
 import { isWindowsCompatiblePath } from './folder-change.js';
 import type { VaultTreeEntry, VaultTreeRewrite } from './github-client.js';
+import { resolveVaultLink, vaultFileSet } from './note-rename.js';
 
 /**
  * Files beside a note: an image or PDF stored in the note's own folder, so `![[name]]` embeds it in Jarvis and Obsidian alike.
@@ -117,6 +118,7 @@ export function planAttachmentUpload(
     throw new AttachmentError(422, `This folder already holds ${siblings.length} attachments, the limit. Remove one first.`);
   }
   const taken = new Set(entries.map((entry) => posix.basename(entry.path).normalize('NFC').toLowerCase()));
+  const paths = blobs.map((entry) => entry.path);
   const folder = attachmentFolder(notePath);
   const dot = name.lastIndexOf('.');
   for (let number = 1; number <= 1000; number += 1) {
@@ -124,6 +126,8 @@ export function planAttachmentUpload(
     if (taken.has(candidate.toLowerCase())) continue;
     const path = folder ? `${folder}/${candidate}` : candidate;
     if (path.length > maxPathLength) throw new AttachmentError(422, 'The folder path is too long for an attachment.');
+    // The embed the client inserts must open this file, not a note named like it (`photo.png.md`) or a file elsewhere.
+    if (resolveVaultLink(notePath, candidate, vaultFileSet([...paths, path])).path !== path) continue;
     return { changes: [{ path, sha }], result: { path } };
   }
   throw new AttachmentError(422, 'Choose a different file name.');

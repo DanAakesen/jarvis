@@ -2,10 +2,11 @@
  * Tags per note, read from the text the vault index already holds (no new store). A tag is an Obsidian `#tag` in the body
  * (letters, digits, `_`, `-` and `/` for nesting; at least one character that is not a digit; outside code) or an entry of
  * the `tags` (or `tag`) frontmatter property. Tags compare without regard to capital letters. The index keeps headings apart
- * from body text, so a tag written only in a heading line is not counted.
+ * from body text, so a tag written only in a heading line is not counted. YAML comments in the frontmatter hold no tags.
  */
 
-const fencePattern = /^ {0,3}(`{3,}|~{3,})/u;
+import { maskMarkdownCode } from './note-links.js';
+
 const inlineTagPattern = /(?<=^|[\s(,;])#([\p{L}\p{N}_/-]+)/gu;
 const maxTagLength = 100;
 
@@ -14,6 +15,9 @@ function cleanTag(value: string): string | undefined {
   if (!tag || tag.length > maxTagLength || !/^[\p{L}\p{N}_/-]+$/u.test(tag) || /^[\p{N}/]+$/u.test(tag)) return undefined;
   return tag;
 }
+
+/** A YAML value without its comment (a `#` at the start or after a space). */
+const withoutComment = (value: string): string => value.replace(/(?:^|\s)#.*$/u, '').trim();
 
 /** The tag entries of a leading YAML frontmatter block, and the line where the body starts. */
 function frontmatter(lines: readonly string[]): { tags: string[]; bodyStart: number } {
@@ -24,13 +28,14 @@ function frontmatter(lines: readonly string[]): { tags: string[]; bodyStart: num
   for (let index = 1; index < end; index += 1) {
     const match = /^(tags?)\s*:\s*(.*)$/iu.exec(lines[index]!);
     if (!match) continue;
-    const value = match[2]!.trim();
+    const value = withoutComment(match[2]!);
     if (value) {
       tags.push(...value.replace(/^\[|\]$/gu, '').split(/[,\s]+/u).map((entry) => entry.replace(/^["']|["']$/gu, '')));
       continue;
     }
-    for (index += 1; index < end && /^\s*-\s+/u.test(lines[index]!); index += 1) {
-      tags.push(lines[index]!.replace(/^\s*-\s+/u, '').trim().replace(/^["']|["']$/gu, ''));
+    for (index += 1; index < end && /^\s*(?:-\s|#|$)/u.test(lines[index]!); index += 1) {
+      const entry = withoutComment(lines[index]!.replace(/^\s*-\s+/u, ''));
+      if (entry) tags.push(entry.replace(/^["']|["']$/gu, ''));
     }
     index -= 1;
   }
@@ -41,18 +46,9 @@ function frontmatter(lines: readonly string[]): { tags: string[]; bodyStart: num
 export function noteTags(text: string): string[] {
   const lines = text.replace(/\r\n?/gu, '\n').split('\n');
   const { tags: found, bodyStart } = frontmatter(lines);
-  let fence: string | undefined;
-  for (const line of lines.slice(bodyStart)) {
-    const delimiter = fencePattern.exec(line)?.[1];
-    if (delimiter) {
-      if (!fence) fence = delimiter;
-      else if (delimiter[0] === fence[0] && delimiter.length >= fence.length) fence = undefined;
-      continue;
-    }
-    if (fence) continue;
-    const visible = line.replace(/(`+)[^`]*?\1/gu, ' ');
-    for (const match of visible.matchAll(inlineTagPattern)) found.push(match[1]!);
-  }
+  // The same code masking the link scanner uses: fenced, indented, quoted and inline code hold no tags.
+  const body = maskMarkdownCode(lines.slice(bodyStart).join('\n')).text;
+  for (const match of body.matchAll(inlineTagPattern)) found.push(match[1]!);
   const tags = new Map<string, string>();
   for (const value of found) {
     const tag = cleanTag(value);

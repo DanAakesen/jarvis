@@ -238,11 +238,13 @@ export function createGitHubVaultClient(options: {
 
   function decodeBytes(value: unknown, size: number, sha: string): Buffer {
     if (typeof value !== 'string') throw new Error('GitHub file content is invalid');
+    // Linear checks only: a repeated regular-expression group over megabytes of Base64 exhausts the stack.
     const encoded = value.replace(/\s/gu, '');
-    if (encoded.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(encoded)) {
+    if (encoded.length % 4 !== 0 || /[^A-Za-z0-9+/=]/u.test(encoded) || /=[^=]/u.test(encoded) || /={3}/u.test(encoded)) {
       throw new Error('GitHub file content is invalid');
     }
     const bytes = Buffer.from(encoded, 'base64');
+    if (bytes.toString('base64') !== encoded) throw new Error('GitHub file content is invalid');
     if (bytes.length !== size || gitBlobSha(bytes) !== sha) throw new Error('GitHub file content does not match its sha');
     return bytes;
   }
