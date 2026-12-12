@@ -28,7 +28,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck } from './wake.js';
+import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
@@ -1101,6 +1101,151 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
+  it('records post-wake deliveries in pi_turn so a 07:00 check-in or action receipt is not logged as silence', async () => {
+    let mode: 'morning' | 'silent' | 'action' = 'morning';
+    const ref: { piStore?: ReturnType<typeof createMemoryPiStore> } = {};
+    const t = setup({ decide: async ({ run }) => {
+      // Mirrors gateway.ts brainWake: pi_turn is inserted before runScheduledOnce/runTick sends post-wake messages.
+      await ref.piStore!.recordTurn({
+        kind: 'brain', messageId: null, model: 'gpt-5', inputTokens: 100, cachedTokens: 0, outputTokens: 20,
+        costDkk: 0.05, firstTextMs: 10, totalMs: 50, outcome: 'ok', activationId: run.runId,
+        activationType: mode === 'action' ? 'event' : 'scheduled', activationSource: 'scheduled',
+        slotKey: mode === 'morning' ? '2026-11-16T07:00' : null, stateRevision: null, staleSourceCount: 0,
+        toolCount: 2, actionCount: mode === 'action' ? 1 : 0, pushCount: 0, activationResult: 'silence',
+      }, signal());
+      if (mode === 'morning') return { text: JSON.stringify({ title: 'Good morning', message: 'Good morning, Dan.' }) };
+      if (mode === 'action') {
+        run.actions!.push({
+          id: 'action-post-wake', tool: 'calendar_add_travel_buffer', certainty: 'confirmed',
+          confirmation: 'I added the travel block to your calendar.',
+        });
+      }
+      return { text: 'Nothing for Dan.' };
+    } });
+    ref.piStore = t.piStore;
+    await t.ready;
+
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(t.pushes).toHaveLength(1);
+    expect(await t.piStore.lastTurn(['brain'], signal())).toMatchObject({ pushCount: 1, activationResult: 'push' });
+
+    mode = 'silent';
+    t.advance(60 * 60_000);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T12:00', now: t.now() }))!, signal());
+    expect(t.pushes).toHaveLength(1);
+    expect(await t.piStore.lastTurn(['brain'], signal())).toMatchObject({ pushCount: 0, activationResult: 'silence' });
+
+    mode = 'action';
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.enqueue(failedReminder);
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.pushes).toHaveLength(2);
+    expect(await t.piStore.lastTurn(['brain'], signal())).toMatchObject({ pushCount: 1, activationResult: 'push' });
+  });
+
+  it('reports a failed wake action once, suppresses identical repeats within 24 hours, and reports again after 24 hours or a change', async () => {
+    let errorMessage = 'I tried to update the meeting, but it reported an error: quota exceeded.';
+    let wakeNumber = 0;
+    const t = setup({ decide: async ({ run }) => {
+      wakeNumber += 1;
+      run.actions!.push({
+        id: `action-failed-${wakeNumber}`, tool: 'calendar_update_event', certainty: 'failed',
+        confirmation: errorMessage,
+      });
+      return { text: 'Reviewed.' };
+    } });
+    await t.enqueue(failedReminder);
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I tried to update the meeting, but it reported an error: quota exceeded.',
+    ]);
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'A Jarvis action failed',
+    });
+
+    // Same continuing failure on the next wake within 24h is merged so Dan is not pushed again.
+    t.advance(MIN_WAKE_GAP_MS + 60_000);
+    await t.enqueue(event(2));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t)).toHaveLength(1);
+
+    // Once 24 hours pass, the continuing failure is reported again.
+    t.advance(24 * 60 * 60_000);
+    await t.enqueue(event(3, 'calendar', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t)).toHaveLength(2);
+
+    // Once the error changes, Dan is told about the new failure.
+    errorMessage = 'I tried to update the meeting, but it reported an error: auth expired.';
+    t.advance(MIN_WAKE_GAP_MS + 60_000);
+    await t.enqueue(event(4, 'calendar', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I tried to update the meeting, but it reported an error: quota exceeded.',
+      'I tried to update the meeting, but it reported an error: quota exceeded.',
+      'I tried to update the meeting, but it reported an error: auth expired.',
+    ]);
+  });
+
+  it('flags an unbacked action claim in a 07:00 check-in without clipping near-limit text, and backs claims from an earlier wake within 24 hours', async () => {
+    const logs = captureLogs();
+    const nearLimit = `Good morning, Dan. I updated your calendar for today. ${'a'.repeat(1_420)}`;
+    let message = 'Good morning, Dan. I updated your calendar for today.';
+    let clock = new Date('2026-11-16T06:00:00Z');
+    const receipts = memoryActionReceipts(owner, () => clock);
+    let addPriorReceipt = false;
+    const t = setup({
+      start: '2026-11-16T06:00:00Z',
+      receipts,
+      logger: logs.logger,
+      decide: async ({ run }) => {
+        clock = t.now();
+        if (addPriorReceipt) {
+          addPriorReceipt = false;
+          const action = {
+            id: '00000000-0000-4000-8000-000000000701',
+            runId: run.runId,
+            tool: 'calendar_add_travel_buffer',
+            certainty: 'confirmed' as const,
+            confirmation: 'I added your appointment and the travel time.',
+            receiptPersisted: true,
+          };
+          await receipts.record(action);
+          run.actions!.push(action);
+          return { text: 'Added appointment and travel time.' };
+        }
+        return { text: JSON.stringify({ title: 'Morning update', message }) };
+      },
+    });
+    await t.ready;
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t)[0]?.text).toContain('Note: no confirmed action receipt backs the change claimed above.');
+
+    message = nearLimit;
+    t.advance(24 * 60 * 60_000);
+    clock = t.now();
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-17T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t)[1]?.text).toBe(nearLimit);
+
+    // An earlier wake delivers a confirmed receipt; the next 07:00 check-in within 24 hours is backed and appends no note.
+    addPriorReceipt = true;
+    t.advance(8 * 60 * 60_000);
+    clock = t.now();
+    await t.enqueue(event(99, 'calendar', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(sentToDan(t)[2]?.text).toBe('I added your appointment and the travel time.');
+
+    message = "Good morning, Dan. I've added your appointment and the travel time.";
+    t.advance(16 * 60 * 60_000);
+    clock = t.now();
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-18T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t)[3]?.text).toBe(message);
+    expect(logs.named('pi.unbacked_action_claim').map(({ data }) => data)).toEqual([
+      { surface: 'morning_checkin', noteAppended: true },
+      { surface: 'morning_checkin', noteAppended: false },
+    ]);
+  });
+
   it('fails the morning sweep when PI returns no message', async () => {
     const t = setup({ decide: async () => ({ text: '' }) });
     await t.ready;
@@ -1518,6 +1663,42 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.pushes).toEqual([]);
     expect(t.log()).toContain('Told Dan: nothing.');
   });
+
+  it('messages about a mail only when the wake acted or the mail needs Dan, and the run log counts which (#2412)', async () => {
+    const logs = captureLogs();
+    // A scripted model: the server's part is what is checked, the model's judgement is the wake text's rule.
+    const t = setup({ logger: logs.logger, decide: async ({ body, run }) => {
+      expect(body).toContain(quietMailRule);
+      if (body.includes('Invented booking confirmed')) {
+        run.actions!.push({ id: 'action-stay', tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'I added "Invented stay" to your calendar.' });
+      } else if (body.includes('Invented invoice due')) {
+        run.actions!.push({ id: 'action-task', tool: 'vault_task_create', certainty: 'confirmed', confirmation: 'I added the task "Pay the invented invoice".' });
+      } else if (body.includes('Invented unclear request')) {
+        await t.comms.send({ text: 'An invented sender asks for an answer by Friday; I was not sure whether to act.', needs: 'unsure' }, run, signal());
+      }
+      return { text: body.includes('Invented newsletter') ? 'quiet: newsletter' : 'Handled.' };
+    } });
+    const mail = (n: number, subject: string): ProactiveEventInput => ({
+      source: 'mail', kind: 'message.new', dedupeKey: `gmail:${n}`, summary: `Inbox new: ${subject} — Invented Sender`,
+      detail: { messageId: `m${n}`, ref: `gmail-message:m${n}` }, occurredAt: t.now(),
+    });
+    const outcomes: unknown[] = [];
+    for (const [n, subject] of [[1, 'Invented newsletter'], [2, 'Invented booking confirmed'], [3, 'Invented invoice due'], [4, 'Invented unclear request']] as const) {
+      await t.enqueue(mail(n, subject));
+      expect((await t.tick()).outcome).toBe('done');
+      outcomes.push((await t.queue.lastOutreach())?.outcome);
+      t.advance(MIN_WAKE_GAP_MS + 60_000);
+    }
+    // The newsletter ends quiet with nothing sent; the booking and the invoice are told by their receipt line; the doubt in one line.
+    expect(outcomes).toEqual(['quiet', 'sent', 'sent', 'sent']);
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      'I added "Invented stay" to your calendar.', 'I added the task "Pay the invented invoice".',
+      'An invented sender asks for an answer by Friday; I was not sure whether to act.',
+    ]);
+    expect(logs.named('pi.brain').filter(({ data }) => data.reason === 'done').map(({ data }) => [data.mail, data.actions, data.needs])).toEqual([[1, 0, 0], [1, 1, 0], [1, 1, 0], [1, 0, 1]]);
+    expect(t.log()).toContain('needs Dan: unsure.');
+    expect(t.log()).toContain('Changed: 1 (told by receipt).');
+  });
 });
 
 describe('priority screening before a wake', () => {
@@ -1838,9 +2019,12 @@ describe('seeing the brain: what it logs and reports about itself', () => {
   });
 
   it('carries Coming up in mail, its comparison, the travel check, the action rule and what Dan was already told in an event wake, a scheduled look and a manual look alike', async () => {
+    const after: number[] = [];
     const google: GoogleApiClient = {
       async request(api, path) {
         if (api === 'calendar') return { items: [{ id: 'e1', summary: 'Invented stay', start: { date: '2026-11-01' }, end: { date: '2026-12-31' } }] };
+        const since = /after:(\d+)/u.exec(decodeURIComponent(path))?.[1];
+        if (since) after.push(Number(since));
         if (path.startsWith('/users/me/messages?')) return { messages: path.includes('AROUND') ? [] : [{ id: 'm1', threadId: 't1' }] };
         return {
           id: 'm1', internalDate: '1795000000000', snippet: 'Invented booking for the next day',
@@ -1867,6 +2051,13 @@ describe('seeing the brain: what it logs and reports about itself', () => {
       expect(body).toContain('Already told (what PI sent Dan in the last 3 days, newest first, for deduplication only)');
       expect(body).toContain('Invented earlier message');
     }
+    // Only the looks list the mail since the previous look (#2412): sender, subject and arrival, no snippet. The 18:00 look found no
+    // earlier look and went back a day; the Check now after it starts where that look started.
+    expect(t.gateway.wakes.map(({ body }) => body.includes('Mail since the previous look (source data'))).toEqual([false, true, true]);
+    const listed = t.gateway.wakes[1]!.body.split('\n').find(line => line.startsWith('Mail since the previous look'))!;
+    expect(JSON.parse(/: (\[.*?\])/u.exec(listed)![1]!)).toEqual([{ from: 'Invented Travel', subject: 'Booking confirmed', arrived: new Date(1795000000000).toISOString() }]);
+    const lookStart = Date.parse((await t.proactive.runs.list(5)).find(run => run.slot === '2026-11-16T18:00')!.startedAt);
+    expect(after).toEqual([(lookStart - 24 * 60 * 60_000) / 1_000, lookStart / 1_000]);
   });
 
   it('settles an expired coarse location without a paid turn or push', async () => {
@@ -1897,7 +2088,22 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(t.gateway.wakes[0]!.body).toContain('Activation: type=event source=mixed.');
     expect(t.gateway.wakes[0]!.body).toContain('github:release.published');
     expect(t.gateway.wakes[0]!.body).toContain('calendar:calendar.clash');
+    expect(t.gateway.wakes[0]!.body).not.toContain(workDeclinedRule);
     expect(t.gateway.wakes[0]!.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
+  });
+
+  it('prints the work-decline rule only next to a calendar event.work_declined entry', async () => {
+    const t = setup();
+    await t.enqueue({
+      source: 'calendar',
+      kind: 'event.work_declined',
+      dedupeKey: 'calendar:work-declined:1',
+      summary: 'Work calendar declined "Dentist"',
+      occurredAt: t.now(),
+    });
+    expect((await t.tick()).outcome).toBe('done');
+    const eventLine = t.gateway.wakes[0]!.body.split('\n').find(line => line.includes('calendar:event.work_declined'));
+    expect(eventLine).toContain(workDeclinedRule);
   });
 });
 
@@ -1965,9 +2171,13 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);
     expect(t.gateway.wakes).toHaveLength(batch + 1);
+    // A wake with a mail event also carries the mail rule (#2412); everything else in it must fit the same envelope.
     expect(t.gateway.wakes[batch]!.estimatedInputTokens).toBeLessThanOrEqual(
-      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3),
+      ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3) +
+        (input.source === 'mail' ? Math.ceil(Buffer.byteLength(`
+${quietMailRule}`) / 3) : 0),
     );
+    if (input.source === 'mail') expect(t.gateway.wakes[batch]!.body).toContain(quietMailRule);
     t.advance(MIN_WAKE_GAP_MS);
   }
   expect(t.conversations.messages.filter(message => message.role === 'jarvis')).toHaveLength(messages.reduce((a, b) => a + b, 0));

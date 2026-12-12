@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest';
 import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
 import { buildPiContext } from '../pi/context.js';
 import type { ProactiveSource, SourceFact } from '../proactive/types.js';
@@ -110,9 +109,62 @@ it('gives Home the same delimited character instructions as a PI turn', async ()
   });
   try {
     expect(await brief.read()).toMatchObject({ state: 'generated' });
-    const chat = buildPiContext({ ...defaultSettings, identity: { description } }, defaultAwayModeState);
+    const chat = buildPiContext({ ...defaultSettings, identity: { description } });
     const soul = chat.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
     expect(soul).toContain('&lt;/jarvis_soul&gt;');
     expect(prompt).toContain(soul);
+  } finally { brief.close(); }
+});
+
+it('cites a few unread mails while Mail is on, withholds credential-shaped ones, and degrades cleanly when Mail is off or unreadable (#2412)', async () => {
+  const observedAt = '2026-12-11T07:00:00Z';
+  // The first subject carries a one-time code: it must never reach the model or the brief.
+  const mails = Array.from({ length: 8 }, (_, i) => ({
+    kind: 'mail' as const, ref: `gmail-message:m${i}`, label: 'Mail', observedAt,
+    text: i === 0 ? 'From Invented Bank | Your one-time password is 123456' : `From Invented Sender ${i} | Invented question ${i}`,
+  }));
+  let mailState: 'ok' | 'unavailable' = 'ok';
+  let mailReads = 0;
+  let mailOn = true;
+  let clock = Date.parse(observedAt);
+  let sent: { facts: SourceFact[]; unavailableSources: string[] } = { facts: [], unavailableSources: [] };
+  const sources: ProactiveSource[] = [
+    ...(['calendar', 'todos'] as const).map(id => ({
+      id, label: id, read: async () => ({ source: id, state: 'ok' as const, facts: [], reason: null, observedAt }),
+    })),
+    { id: 'mail', label: 'Mail', read: async () => {
+      mailReads += 1;
+      return mailState === 'ok' ? { source: 'mail', state: 'ok', facts: mails, reason: null, observedAt }
+        : { source: 'mail', state: 'unavailable', facts: [], reason: 'read_failed', observedAt };
+    } },
+  ];
+  const brief = new HomeBriefService({
+    now: () => clock, ownerObjectId: 'owner', settingsStore: { read: async () => ({}), write: async () => {} },
+    sources, mailEnabled: async () => mailOn,
+    model: async ({ system, user }) => {
+      expect(system).toContain('Mail facts are unread messages');
+      sent = JSON.parse(user) as typeof sent;
+      const mail = sent.facts.find(fact => fact.kind === 'mail');
+      return JSON.stringify({ text: mail ? 'Invented Sender 1 waits for your answer.' : 'A quiet day.', evidenceRefs: mail ? [mail.ref] : [] });
+    },
+  });
+  try {
+    // At most five mails go to the one model call, the credential-shaped one is not among them, and the brief can cite one.
+    expect(await brief.read()).toMatchObject({ state: 'generated', evidenceRefs: ['gmail-message:m1'] });
+    expect(sent.facts.filter(fact => fact.kind === 'mail')).toHaveLength(5);
+    expect(JSON.stringify(sent)).not.toContain('one-time password');
+    // Switched off, the next read drops mail at once, inside the 60-second fact cache and without a refresh: not read, not missing.
+    mailOn = false;
+    const reads = mailReads;
+    const off = await brief.read();
+    expect(off).toMatchObject({ state: 'generated', text: 'A quiet day.' });
+    expect(off.unavailableSources).not.toContain('mail');
+    expect(sent.facts.some(fact => fact.kind === 'mail')).toBe(false);
+    expect(mailReads).toBe(reads);
+    // On again but unreadable: mail is named as unknown and never blocks the brief.
+    mailOn = true;
+    mailState = 'unavailable';
+    clock += 61_000;
+    expect(await brief.read(true)).toMatchObject({ state: 'generated', unavailableSources: expect.arrayContaining(['mail']) });
   } finally { brief.close(); }
 });

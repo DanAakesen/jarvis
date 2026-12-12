@@ -344,7 +344,7 @@ struct JarvisHealthSyncIssue: View {
     var body: some View {
         if let key = issueKey {
             Label(JarvisHealthLocalization.string(key, language: language), systemImage: "exclamationmark.triangle")
-                .font(.footnote)
+                .jarvisType(.bodySmall)
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("health.sync.issue")

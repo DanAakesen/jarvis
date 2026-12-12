@@ -3,8 +3,13 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-regis
 import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
-import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from '../turns.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
+import { messageNeeds, type MessageNeed, type PiBrainRun, type PiTurnGrant, type PiTurnRegistry } from '../turns.js';
+import {
+  BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, RECENT_ACTION_WINDOW_MS, actionReceiptText, reconcileWakeActions,
+  type BrainComms, type BrainPushState,
+} from './comms.js';
+import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import { claimsUnbackedAction, unconfirmedActionNote } from '../claim-check.js';
 import { proactiveNotificationAlert, safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
   findingCategories,
@@ -117,6 +122,18 @@ function translate(error: unknown): never {
   throw error;
 }
 
+function pushStateNote(state: BrainPushState): string | undefined {
+  switch (state) {
+    case 'sent': return undefined;
+    case 'queued': return 'The message is saved in Chat and the push alert is queued (not yet confirmed delivered). Do not resend this message.';
+    case 'refused': return 'The message is saved in Chat; a duplicate push alert was suppressed because an approval notification was already delivered. Do not resend this message.';
+    case 'failed': return 'The message is saved in Chat, but the push alert failed to deliver. Do not resend this message.';
+    case 'no_devices': return 'The message is saved in Chat; no push-capable device is registered. Do not resend this message.';
+    case 'disabled': return 'The message is saved in Chat; push alerts are disabled for this message. Do not resend this message.';
+    case 'existing': return 'This message was already saved in Chat; no new push was sent. Do not resend this message.';
+  }
+}
+
 /**
  * The tools that exist only for a background wake: speak to Dan, keep private notes in Jarvis operational storage, and add a line to
  * an inbox item's trail. Each proves it runs inside a live wake; none can be used from chat or voice.
@@ -130,6 +147,7 @@ export function createBrainTools(options: {
   readonly inbox?: Pick<InboxStore, 'find' | 'replace'> | undefined;
   readonly deliverXFinding?: ReturnType<typeof createXFindingDelivery>;
   readonly situation?: PiSituationService | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'discard' | 'latestDelivered' | 'hasRecentSucceeded'> | undefined;
   readonly now: () => Date;
 }): JarvisTool[] {
   const { registry, comms } = options;
@@ -141,6 +159,7 @@ export function createBrainTools(options: {
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
       'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
+      'When the message asks something of Dan, set needs to decision, action, or unsure (you did not act because you were not sure); any other value counts as not set.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
@@ -152,6 +171,8 @@ export function createBrainTools(options: {
         category: { enum: [...findingCategories] },
         suggestionScope: { enum: ['personal', 'work', 'unknown'] },
         relatedCategories: { type: 'array', items: { enum: [...findingCategories] }, maxItems: 4, uniqueItems: true },
+        // Any value passes the route's schema check: needs must never refuse or change a call. The tool reads it below.
+        needs: {},
         evidenceSources: {
           type: 'array',
           items: { enum: [...sourceIds] },
@@ -238,6 +259,8 @@ export function createBrainTools(options: {
         ? input.evidence
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
+      const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       // A refusal of the named IDs themselves still holds the wake's events among them.
       concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
@@ -443,6 +466,18 @@ export function createBrainTools(options: {
           brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
           return { delivery: 'inbox', pushed: false, ...sourceNote };
         }
+        const now = options.now();
+        const hasSucceededAction = (brain.actions ?? []).some(
+          action => action.certainty === 'confirmed' || action.certainty === 'reported',
+        );
+        const unbackedClaim = !watches.length && !hasSucceededAction && claimsUnbackedAction(text) && !(
+          options.actionReceipts?.hasRecentSucceeded
+            ? await options.actionReceipts.hasRecentSucceeded(
+                grant.ownerObjectId,
+                new Date(now.getTime() - RECENT_ACTION_WINDOW_MS),
+              ).catch(() => false)
+            : false
+        );
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
@@ -452,15 +487,50 @@ export function createBrainTools(options: {
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
-        } else if (pendingActions.length && text.trim()) {
-          // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
-          // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
-          const combined = `${text.trim()}\n\n${actionReceiptText(pendingActions)}`;
-          if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
-            body = combined;
-            coveredActions = pendingActions;
-            // The lock screen keeps the model's own message; what was changed stays in Chat.
-            notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
+        } else {
+          let activePending = pendingActions;
+          if (pendingActions.length) {
+            const failedTools = [...new Set(pendingActions.filter(a => a.certainty === 'failed').map(a => a.tool))];
+            const prior = failedTools.length && options.actionReceipts?.latestDelivered
+              ? await options.actionReceipts.latestDelivered(grant.ownerObjectId, failedTools).catch(() => undefined)
+              : undefined;
+            const reconciled = reconcileWakeActions(pendingActions, prior, now);
+            activePending = reconciled.kept;
+            if (reconciled.dropped.length) {
+              const droppedIds = new Set(reconciled.dropped.map(action => action.id));
+              if (brain.actions) {
+                for (let index = brain.actions.length - 1; index >= 0; index -= 1) {
+                  if (droppedIds.has(brain.actions[index]!.id)) brain.actions.splice(index, 1);
+                }
+              }
+              if (options.actionReceipts) {
+                await Promise.all(reconciled.dropped
+                  .filter(action => action.receiptPersisted === true)
+                  .map(action => options.actionReceipts!.discard(grant.ownerObjectId, action.id).catch(() => undefined)));
+              }
+            }
+          }
+          const trimmed = text.trim();
+          let baseText = trimmed;
+          if (unbackedClaim) {
+            const note = unconfirmedActionNote(trimmed);
+            const flagged = `${trimmed}\n\n${note}`;
+            const noteAppended = Array.from(flagged).length <= MAX_BRAIN_MESSAGE_CHARACTERS;
+            // Never clip model text to make room for the note: if it does not fit, send unchanged and only log.
+            if (noteAppended) baseText = flagged;
+            request.log.warn({ surface: 'message_dan', noteAppended }, 'pi.unbacked_action_claim');
+          }
+          body = baseText;
+          if (activePending.length && baseText) {
+            // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
+            // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
+            const combined = `${baseText}\n\n${actionReceiptText(activePending)}`;
+            if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
+              body = combined;
+              coveredActions = activePending;
+              // The lock screen keeps the model's own message; what was changed stays in Chat.
+              notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
+            }
           }
         }
         if (brain.rehearsal) {
@@ -472,8 +542,15 @@ export function createBrainTools(options: {
           });
           brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
           brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal',
-            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}) });
-          return { sent: true, messageId: 'rehearsal', ...sourceNote };
+            ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}), ...(needs ? { needs } : {}) });
+          return {
+            sent: true,
+            messageId: 'rehearsal',
+            push: 'disabled' as const,
+            pushed: false,
+            ...(unbackedClaim ? { unconfirmedActionClaim: true } : {}),
+            ...sourceNote,
+          };
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
@@ -482,6 +559,7 @@ export function createBrainTools(options: {
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),
+          ...(needs ? { needs } : {}),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {
@@ -492,9 +570,14 @@ export function createBrainTools(options: {
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
+        const pushNote = pushStateNote(sent.delivery);
         return {
           sent: true,
           messageId: sent.messageId,
+          push: sent.delivery,
+          pushed: sent.delivery === 'sent',
+          ...(pushNote ? { pushNote } : {}),
+          ...(unbackedClaim ? { unconfirmedActionClaim: true } : {}),
           ...sourceNote,
           ...(pendingActions.length && !watches.length
             ? { changesListed: coveredActions.length, changesSentSeparately: pendingActions.length - coveredActions.length } : {}),
@@ -541,7 +624,7 @@ export function createBrainTools(options: {
             ? await area.replace(path, `# ${name}\n\n${input.text.trim()}`, signal, `PI: note ${name}`)
             : await area.append(path, name, `_${stamp} UTC_\n\n${input.text.trim()}`, signal, `PI: note ${name}`);
           grant.brain!.wrote.push(path);
-          return { path, created: outcome.created };
+          return { path, created: outcome.created, changed: true };
         } catch (error) { return translate(error); }
       },
     });

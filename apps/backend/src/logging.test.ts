@@ -424,6 +424,23 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('private');
   });
 
+  it('exports only surface and noteAppended on pi.unbacked_action_claim', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.warn({ surface: 'message_dan', noteAppended: false, text: 'private message', tool: 'private' }, 'pi.unbacked_action_claim');
+    logger.warn({ surface: 'private', noteAppended: 'yes' }, 'pi.unbacked_action_claim');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+      surface: 'message_dan', noteAppended: false,
+    });
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.unbacked_action_claim',
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it('exports only the bounded fields of a pi.mcp_tool and never arguments, results or the turn reference', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -1556,19 +1573,6 @@ describe('structured log export', () => {
       level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'chat.agent_session',
     });
     expect(records.join('') + JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
-  });
-  it('exports recipe timing through P5-14 without recipe content', () => {
-    const records: string[] = [];
-    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
-    const logger = createLogger({ logLevel: 'info' }, sdk, output);
-    const phases = ['recipe_select', 'recipe_verify', 'recipe_plan', 'recipe_run'];
-    for (const phase of phases) {
-      logger.info({ phase, durationMs: 12.5, goal: 'private-content', target: 'private-content', text: 'private-content' }, 'chat.latency');
-    }
-    expect(records.map(record => JSON.parse(record).phase)).toEqual(phases);
-    expect(records.map(record => JSON.parse(record).durationMs)).toEqual(phases.map(() => 12.5));
-    expect(records.join('')).not.toContain('private-content');
-    expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('private-content');
   });
   it('exports bounded chat and voice failure diagnostics', () => {
     const records: string[] = [];

@@ -100,13 +100,11 @@
 "chat.activity.errTurn" = "I couldn't finish that, and part of it may already be done, so check before trying again.";
 "chat.activity.errActivityGone" = "This activity is no longer available.";
 "chat.activity.errConfirmationGone" = "This confirmation is no longer available.";
-"chat.activity.errAwayMode" = "Away mode is on. This request wasn't approved.";
 "chat.activity.errLoad" = "Jarvis could not load this information.";
 "chat.activity.activityUnavailableMessage" = "Activity is unavailable.";
 "chat.activity.activityDismissed" = "Activity dismissed.";
 "chat.activity.empty" = "No activity";
 "chat.activity.loading" = "Loading";
-"chat.activity.awayMode" = "Away mode";
 "chat.activity.on" = "On";
 "chat.activity.off" = "Off";
 "chat.activity.pending" = "Pending confirmations";

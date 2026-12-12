@@ -13,7 +13,8 @@ import { ConfigurationError } from '../configuration-error.js';
 import { createProactiveStore } from '../database/proactive-store.js';
 import { createProactiveAlertStore } from '../database/proactive-alert-store.js';
 import { createProactiveReminderStore } from '../database/proactive-reminder-store.js';
-import type { OwnerReminderStore } from './owner-reminder-store.js';
+import type { CalendarEventAlertStore, OwnerReminderStore } from './owner-reminder-store.js';
+import { checkEventAlert, createCalendarEventAlertPlanner } from './calendar-event-alerts.js';
 import { createMemoryProactiveStore } from './store.js';
 import type { ProactiveStore } from './store.js';
 import { createMemoryAlertLedgerStore, type AlertLedgerStore } from './alert-ledger.js';
@@ -47,8 +48,11 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   googleApiClient?: GoogleApiClient;
   vaultClient?: GitHubVaultClient;
   settingsStore?: SettingsStore;
+  timeZone?: string;
   xSource?: import('./types.js').ProactiveSource;
   xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
+  /** The stream's own count of today's posts against the cap, once it has counted. */
+  xDailyPosts?: () => { utcDay: string; received: number; cap: number } | null;
   modelCatalogue?: ModelCatalogueReader;
   getCredentialToken?: (scope: string, signal?: AbortSignal) => Promise<string | undefined>;
   foundryProjectEndpoint?: string;
@@ -59,6 +63,10 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   alertLedgerStore?: AlertLedgerStore;
   reminderStore?: ProactiveReminderStore;
   ownerReminderStore?: OwnerReminderStore;
+  /** The same store as `ownerReminderStore`, for calendar event alerts (#2413). */
+  calendarEventAlertStore?: CalendarEventAlertStore;
+  /** Hands out the planner's trigger, for a calendar write through Jarvis or a settings change. */
+  registerEventAlertTrigger?: (trigger: () => void) => void;
   registerReminderWakeHandler?: (handler: (fireAt: Date) => void) => void;
   systemPushSender?: (request: SystemPushRequest, signal: AbortSignal) => Promise<SystemPushOutcome>;
   pushEnabled?: boolean;
@@ -128,6 +136,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     enabled: options.eventsEnabled === true,
     settingsStore: options.settingsStore,
     googleApiClient: options.googleApiClient,
+    ...(options.timeZone ? { timeZone: options.timeZone } : {}),
     brain: brain && ((queue) => brain(queue, afterScheduledWake)),
     ownerObjectId: options.ownerObjectId,
     pool: options.pool,
@@ -144,6 +153,11 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     logger: options.logger,
   });
   if (events) options.registerEventSink?.(events.sink);
+  // Event alerts reuse the owner reminder schedule, ticker and outbox; with the setting off nothing is read or planned.
+  const eventAlertSettings = options.settingsStore;
+  const eventAlertsReady = ownerReminderReady && options.calendarEventAlertStore !== undefined &&
+    options.googleApiClient !== undefined && eventAlertSettings !== undefined;
+  const eventAlertsEnabled = async () => (await readSettings(eventAlertSettings!)).calendar.eventAlerts;
   const reminderTicker = (reminderReady || ownerReminderReady) && options.vaultClient &&
     options.pushStore && options.systemPushSender
     ? createReminderTicker({
@@ -157,11 +171,29 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
       ownerObjectId: options.ownerObjectId,
       send: options.systemPushSender,
       ...(events ? { events: events.sink } : {}),
+      ...(eventAlertsReady ? {
+        eventAlerts: {
+          store: options.calendarEventAlertStore!,
+          enabled: eventAlertsEnabled,
+          check: (details, signal) => checkEventAlert(options.googleApiClient!, details, signal),
+        },
+      } : {}),
       now,
       ...(options.logger ? { logger: options.logger } : {}),
     })
     : undefined;
   options.registerReminderWakeHandler?.(reminderTicker?.considerFireAt ?? (() => {}));
+  const eventAlertPlanner = eventAlertsReady && reminderTicker
+    ? createCalendarEventAlertPlanner({
+      google: options.googleApiClient!,
+      store: options.calendarEventAlertStore!,
+      enabled: eventAlertsEnabled,
+      now,
+      onPlanned: reminderTicker.considerFireAt,
+      ...(options.logger ? { logger: options.logger } : {}),
+    })
+    : undefined;
+  options.registerEventAlertTrigger?.(eventAlertPlanner?.trigger ?? (() => {}));
   const vaultPushReminderPass = reminderTicker && reminderStore && alertLedger
     ? createVaultPushReminderPass({
       store,
@@ -190,8 +222,10 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     await events?.start();
     await scheduler?.start();
     await reminderTicker?.start();
+    eventAlertPlanner?.start();
   });
   app.addHook('onClose', async () => {
+    await eventAlertPlanner?.stop();
     await vaultPushReminderPass?.stop();
     await reminderTicker?.stop();
     await scheduler?.stop();
@@ -211,6 +245,10 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     ...(events ? { explainEvents: events.explain } : {}),
     ...(options.background ? { background: options.background } : {}),
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
+    ...(options.settingsStore ? {
+      xDailyPosts: async () => options.xDailyPosts?.() ??
+        { utcDay: now().toISOString().slice(0, 10), received: null, cap: (await readSettings(options.settingsStore!)).global.xDailyPostCap },
+    } : {}),
     ...(options.settingsStore ? {
       locationStatus: async () => {
         const location = (await readSettings(options.settingsStore!)).location;

@@ -5,6 +5,31 @@ import JarvisCore
 /// States come from real tool events only. Running traces a highlight around the icon outline and shimmers the action
 /// text; success turns the icon orange; failure and refusal never use orange. Motion is derived from the clock, so a
 /// state change stops it at once, and Reduce Motion shows the same rows without any movement.
+/// One measure for every tool row (#2436): the same height with or without a chevron, and one icon column so every
+/// label starts on the same line. Rows are spaced by the theme's compact gap, also below the Tool activity header.
+enum JarvisToolActivityMetrics {
+    static let rowHeight: CGFloat = 24
+    static let iconColumn: CGFloat = 18
+}
+
+/// Puts an icon in the tool rows' column: a fixed square, centred, growing with Dynamic Type.
+struct JarvisToolIconColumn: ViewModifier {
+    @ScaledMetric(relativeTo: .caption) private var side = JarvisToolActivityMetrics.iconColumn
+
+    func body(content: Content) -> some View {
+        content.frame(width: side, height: side)
+    }
+}
+
+/// Gives a tool row the shared height.
+struct JarvisToolRowHeight: ViewModifier {
+    @ScaledMetric(relativeTo: .caption) private var height = JarvisToolActivityMetrics.rowHeight
+
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
+    }
+}
+
 enum JarvisToolActivityMotion {
     static let loop: TimeInterval = 1.4
 
@@ -42,7 +67,6 @@ struct JarvisToolActivityIcon: View {
     let kind: ChatToolKind
     let status: ChatToolStatus
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .caption) private var width: CGFloat = 18
 
     var body: some View {
         Group {
@@ -58,15 +82,16 @@ struct JarvisToolActivityIcon: View {
                 glyph(color: status == .running ? Color.primary.opacity(0.85) : status.iconColor)
             }
         }
-        .frame(width: width)
+        .modifier(JarvisToolIconColumn())
         .accessibilityHidden(true)
     }
 
     private func glyph(color: Color) -> some View {
         Image(systemName: kind.symbolName)
-            .font(.caption)
+            .font(JarvisFont.font(.caption))
+            .imageScale(.medium)
             .foregroundStyle(color)
-            .frame(width: width)
+            .modifier(JarvisToolIconColumn())
     }
 
     /// A short bright arc that sweeps clockwise around the glyph; the glyph itself never moves or changes size.
@@ -139,17 +164,18 @@ struct JarvisToolActivityRow: View {
     var isExpanded: Bool?
 
     var body: some View {
-        JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .compact) {
+        JarvisThemeHStack(alignment: .center, spacing: .compact) {
             JarvisToolActivityIcon(kind: kind, status: status)
             JarvisToolActivityLabel(title: title, status: status, statusText: statusText)
             if let isExpanded {
                 JarvisIcon(isExpanded ? .chevronDown : .chevronRight)
-                    .font(.caption2.weight(.semibold))
+                    .font(JarvisFont.font(.micro))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)
         }
-        .font(.caption)
+        .font(JarvisFont.font(.caption))
+        .modifier(JarvisToolRowHeight())
     }
 }

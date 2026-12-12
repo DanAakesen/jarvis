@@ -180,6 +180,7 @@ export const getSystemHealthTool: JarvisTool = {
       effects: { list_capabilities: 'read', confirmation_test: 'action' },
     },
   },
+  wakeRefusal: (input) => (input?.operation === 'confirmation_test' ? 'Confirmation tests only run in a live turn. Nothing was done.' : undefined),
   inputSchema: {
     type: 'object',
     properties: { operation: { type: 'string', enum: ['list_capabilities', 'confirmation_test'] } },

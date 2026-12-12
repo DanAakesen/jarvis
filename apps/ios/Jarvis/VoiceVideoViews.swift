@@ -340,10 +340,11 @@ struct VoiceVideoMessageFrame: View {
 
 // MARK: - Photo
 
-/// A picture taken in the camera screen, held in the window slot until it goes to Jarvis with the next question.
+/// A picture taken in the camera screen, shown in the window slot while it goes to Jarvis and after it was sent.
 struct VoicePhotoWindow: View {
     let photo: Data
-    let onRemove: () -> Void
+    let isSent: Bool
+    let onClose: () -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -362,7 +363,7 @@ struct VoicePhotoWindow: View {
         .overlay(shape.strokeBorder(design.palette.lineStrong, lineWidth: VoiceVideoMetrics.tileRing))
         .overlay(alignment: .bottom) {
             HStack(spacing: VoiceVideoMetrics.barGap) {
-                Text(videoText(.photoAttached))
+                Text(videoText(isSent ? .photoSent : .photoSending))
                     .font(JarvisFont.font(size: JarvisPictureMetrics.onVideoLabel, weight: .medium))
                     .foregroundStyle(design.palette.ink)
                     .padding(.horizontal, JarvisPictureMetrics.onVideoPillPaddingX)
@@ -370,14 +371,14 @@ struct VoicePhotoWindow: View {
                     .background(design.palette.page.opacity(JarvisPictureMetrics.onVideoGroundOpacity), in: Capsule())
                 Spacer(minLength: 0)
                 JarvisVideoPillButton(
-                    title: videoText(.photoRemove), systemImage: "xmark",
-                    identifier: "voice.photo.remove", action: onRemove
+                    title: videoText(.close), systemImage: "xmark",
+                    identifier: "voice.photo.close", action: onClose
                 )
             }
             .padding(VoiceVideoMetrics.barInset)
         }
         .task(id: photo.count) { image = JarvisPhotoEncoder.displayImage(from: photo) }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(videoText(.photoAttached))
+        .accessibilityLabel(videoText(isSent ? .photoSent : .photoSending))
     }
 }

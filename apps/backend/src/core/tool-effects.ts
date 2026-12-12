@@ -10,6 +10,10 @@ import type { ToolExecutionMetadata } from './tool-registry.js';
  * mailbox, the vault, a GitHub issue, a setting, Dan's PC, a task, a job.
  */
 const action: ToolExecutionMetadata = { defaultEffect: 'action' };
+const browserMode: ToolExecutionMetadata = {
+  defaultEffect: 'action',
+  operation: { field: 'mode', effects: { observe: 'read', act: 'action', '*': 'action' } },
+};
 
 /** A tool whose operations differ: the operations named are judged by their entry, any other operation is `unclassified`. */
 const operations = (field: string, effects: Readonly<Record<string, 'read' | 'action'>>): ToolExecutionMetadata =>
@@ -23,8 +27,8 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   azure_storage_queue_send: action,
   archive_project: action,
   backend_sleep: operations('operation', { read: 'read', sleep: 'action', wake: 'action' }),
-  browser_do: action,
-  browser_do_shared: action,
+  browser_do: browserMode,
+  browser_do_shared: browserMode,
   calendar_confirm_change: action,
   calendar_create_event: action,
   calendar_create_events: action,
@@ -79,16 +83,12 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   resume_task: action,
   retry_job: action,
   retry_task: action,
-  set_away_mode: action,
   set_jarvis_model: action,
-  set_presence_mode: action,
   set_task_model: action,
   set_theme: action,
   start_issue: action,
   steer_task: action,
   stop_watching_for: action,
-  task_recipes: operations('action', { list: 'read', delete: 'action', rename: 'action', update: 'action' }),
-  task_routines: operations('action', { list: 'read', delete: 'action', rename: 'action', update: 'action' }),
   update_html_view: action,
   update_project: action,
   update_settings: action,

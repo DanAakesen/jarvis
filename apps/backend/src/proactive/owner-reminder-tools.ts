@@ -2,6 +2,7 @@ import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about, isRecord as isReceiptRecord, receiptName } from '../core/tool-receipt.js';
 import { explainedArgumentsMessage } from '../core/tool-arguments.js';
 import { attachedOwnerMessageId, readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
@@ -289,6 +290,31 @@ export function createOwnerReminderTool(options: {
       defaultEffect: 'unclassified',
       operation: { field: 'operation', effects: { read: 'read', create: 'action', update: 'action', snooze: 'action', cancel: 'action' } },
     },
+    receipt: {
+      intent: (input) => {
+        const op = input.operation;
+        if (op === 'cancel') return `cancel the reminder for ${about('task', input.task)}`;
+        if (op === 'snooze') return `snooze the reminder for ${about('task', input.task)}`;
+        if (op === 'update') return `update the reminder for ${about('task', input.task)}`;
+        return `set a reminder for ${about('task', input.task)}`;
+      },
+      changed: (result, input) => {
+        const reminder = isReceiptRecord(result.reminder) ? result.reminder : undefined;
+        const task = about('task', reminder?.task ?? input.task);
+        const fireAt = receiptName(reminder?.fireAt, 60);
+        if (result.operation === 'create' && result.created === true) {
+          return fireAt ? `I set a reminder for ${task} at ${fireAt}.` : `I set a reminder for ${task}.`;
+        }
+        if ((result.operation === 'update' || result.operation === 'snooze') && result.updated === true) {
+          const verb = result.operation === 'snooze' ? 'snoozed' : 'updated';
+          return fireAt ? `I ${verb} the reminder for ${task} to ${fireAt}.` : `I ${verb} the reminder for ${task}.`;
+        }
+        if (result.operation === 'cancel' && result.cancelled === true) {
+          return `I cancelled the reminder for ${task}.`;
+        }
+        return undefined;
+      },
+    },
     description: 'Create, list, reschedule, snooze or cancel owner-requested reminders for existing open vault tasks. Execute the owner’s request using the conversation context, including follow-up times and affirmative replies. Do not request another approval or prescribed sentence. Resolve natural dates, relative times and 17.10-style times to fireAt using Copenhagen time. A time without a date means TODAY, not tomorrow; if it has passed, report that instead of silently moving the date. Ask only for essential missing information. Use the saved task title from read/search, not a verbatim match to the owner’s wording. Choose a future time within a year. Explicitly requested reminder times are allowed during 22:00–07:00 Copenhagen quiet hours. Read first to obtain IDs for changes. Reminder times never change task deadlines.',
     inputSchema,
     sensitive: true,
@@ -400,21 +426,22 @@ export function createOwnerReminderTool(options: {
           }),
           ...(input.untilTaskDone === undefined ? {} : { untilTaskDone: input.untilTaskDone }),
         };
+      let updated: boolean;
       try {
-        const updated = await options.store.updateScheduled(schedule.id, update);
-        if (!updated) throw new ToolRefusal('That reminder is no longer scheduled.');
-        options.onScheduled?.(intent.fireAt);
-        const saved = await options.store.get(schedule.id);
-        return {
-          operation: input.operation,
-          updated: true,
-          reminder: saved ? scheduleResult(saved, now) : scheduleResult({ ...schedule, ...update }, now),
-          confirmation: `Reminder moved to ${dayKey(intent.fireAt)} at ${localTimeLabel(intent.fireAt)} Copenhagen time. The task deadline is unchanged.`,
-        };
+        updated = await options.store.updateScheduled(schedule.id, update);
       } catch (error) {
         if (error instanceof ToolRefusal) throw error;
         throw new ToolFailure('The reminder could not be updated. Nothing was confirmed.');
       }
+      if (!updated) throw new ToolRefusal('That reminder is no longer scheduled.');
+      options.onScheduled?.(intent.fireAt);
+      const saved = await options.store.get(schedule.id).catch(() => null);
+      return {
+        operation: input.operation,
+        updated: true,
+        reminder: saved ? scheduleResult(saved, now) : scheduleResult({ ...schedule, ...update }, now),
+        confirmation: `Reminder moved to ${dayKey(intent.fireAt)} at ${localTimeLabel(intent.fireAt)} Copenhagen time. The task deadline is unchanged.`,
+      };
     },
   };
 }

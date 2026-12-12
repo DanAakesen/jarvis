@@ -54,7 +54,6 @@ import type { SandboxHeartbeat } from './factory/heartbeat.js';
 import type { ContainerAppScaler } from './operations/container-app-scale.js';
 import { createSleepModule } from './operations/sleep.js';
 import type { OwnerInteractionService } from './core/owner-interactions.js';
-import type { AwayModeStore } from './core/away-mode.js';
 import type { PhoneSessionStore } from './database/phone-session-store.js';
 import type { TaskStatusNotificationStore } from './database/task-status-notification-store.js';
 import type { GitHubIssueClient } from './github/issues.js';
@@ -142,6 +141,7 @@ export interface BuildAppOptions {
   readonly usageStore?: UsageStore;
   readonly backgroundJobStore?: BackgroundJobStore;
   readonly onEmbeddingModelChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
+  readonly onCalendarWorkMirrorChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
   readonly nowFeedStore?: NowFeedStore;
   readonly nowEventHub?: NowFeedEventHub;
   readonly jarvisActivityHub?: JarvisActivityHub;
@@ -160,7 +160,6 @@ export interface BuildAppOptions {
   readonly browserAgent?: BrowserAgent;
   readonly containerAppScaler?: ContainerAppScaler | null;
   readonly ownerInteractions?: OwnerInteractionService | null;
-  readonly awayModeStore?: AwayModeStore | null;
   readonly phoneSessionStore?: PhoneSessionStore | null;
   readonly taskStatusNotificationStore?: TaskStatusNotificationStore | null;
   readonly workspaceCommands?: WorkspaceCommandBroker;
@@ -227,7 +226,6 @@ declare module 'fastify' {
     awaitReplyNotificationApproval: (turnMessageId: string) => Promise<void>;
     notifyReply: (reply: ReplyNotificationInput) => void;
     replyNotificationsEnabled: boolean;
-    awayModeStore: AwayModeStore | null;
     phoneSessionStore: PhoneSessionStore | null;
     taskStatusNotificationStore: TaskStatusNotificationStore | null;
     reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
@@ -236,6 +234,7 @@ declare module 'fastify' {
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
+    onCalendarWorkMirrorChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     systemStatusReader: SystemStatusReader;
     vaultMirrorStatusReader: import('./vault-mirror-status.js').VaultMirrorStatusReader | null;
     systemHealthDiagnostics: SystemHealthDiagnostics;
@@ -314,7 +313,6 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('replyNotificationsEnabled', options.notifyReply !== undefined);
   app.decorate('backendLogsConfigured', config.backendLogs !== undefined);
   app.decorate('backendLogAuthorizationProbe', options.backendLogAuthorizationProbe ?? null);
-  app.decorate('awayModeStore', options.awayModeStore ?? null);
   app.register(cors, {
     origin: (origin, callback) => callback(null, origin === undefined || origins.has(origin)),
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -402,6 +400,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   const backgroundJobs = new BackgroundJobRegistry(app.jarvisActivityHub, Date.now, options.backgroundJobStore);
   app.decorate('backgroundJobs', backgroundJobs);
   app.decorate('onEmbeddingModelChanged', options.onEmbeddingModelChanged ?? null);
+  app.decorate('onCalendarWorkMirrorChanged', options.onCalendarWorkMirrorChanged ?? null);
   app.addHook('onReady', async () => { await backgroundJobs.initialize(); });
   const refreshFactoryActivity = registerActivityKitRoutes(app, options.activityKit);
   registerApprovalNotificationRoutes(app, options.approvalNotifications);
@@ -486,33 +485,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
         if (issueProgressQueues.get(event.taskId) === pending) issueProgressQueues.delete(event.taskId);
       });
     }
-    void (async () => {
-      let away: boolean;
-      app.nowEventHub.publish({ type: 'refresh' });
-      try {
-        away = ((await app.awayModeStore?.read())?.mode ?? 'present') !== 'present';
-      } catch {
-        app.log.warn('away_mode.task_route_failed');
-        away = false;
-      }
-
-      const handled = await notifyTaskStatus?.taskEvent(event) ?? false;
-      if (!away || handled) return;
-
-      const payload = event.payload;
-      const nextState = typeof payload === 'object' && payload !== null && !Array.isArray(payload)
-        ? (payload as Record<string, unknown>).to
-        : undefined;
-      if (event.type !== 'state_changed' || typeof nextState !== 'string' ||
-        !['Ready', 'Running', 'Paused', 'NeedsAttention', 'Done', 'Cancelled'].includes(nextState)) return;
-      if (nextState === 'Done') return;
-      try {
-        const kind = nextState === 'NeedsAttention' ? 'warning' : 'info';
-        await app.ownerInteractions?.notify(kind, `Task ${event.taskId} is now ${nextState}.`);
-      } catch {
-        app.log.warn('task_status_notification.failed');
-      }
-    })();
+    app.nowEventHub.publish({ type: 'refresh' });
+    void notifyTaskStatus?.taskEvent(event);
   });
   app.addHook('onClose', async () => {
     unsubscribeTaskEvents();

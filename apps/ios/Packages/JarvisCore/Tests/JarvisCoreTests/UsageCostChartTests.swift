@@ -95,4 +95,151 @@ final class UsageCostChartTests: XCTestCase {
         XCTAssertEqual(summary.buckets.last?.value, 9)
         XCTAssertEqual(summary.buckets.reduce(0) { $0 + $1.value }, summary.totalValue)
     }
+
+    func testUsdTokensModelsAndFeatureBreakdownStayTruthful() {
+        let entries = [
+            JarvisUsageEntry(
+                projectId: "p1", projectName: "Core", agent: "jarvis", source: "jarvis_model",
+                metric: "input_tokens", quantity: 12_000, costUsd: 0.12, costDkk: 0.84,
+                role: "chat", model: "gpt-5.4", at: "2026-11-29T10:00:00Z"
+            ),
+            JarvisUsageEntry(
+                projectId: "p1", projectName: "Core", agent: "jarvis", source: "jarvis_model",
+                metric: "output_tokens", quantity: 3_000, costUsd: 0.08, costDkk: 0.56,
+                role: "chat", model: "gpt-5.4", at: "2026-11-29T10:01:00Z"
+            ),
+            JarvisUsageEntry(
+                agent: "jarvis", source: "voice", metric: "turns", quantity: 4,
+                costUsd: 0.25, costDkk: 1.75, role: "voice", model: "gpt-realtime-1.5",
+                at: "2026-11-30T09:00:00Z"
+            ),
+            JarvisUsageEntry(
+                agent: "copilot", source: "copilot", metric: "premium_requests", quantity: 3,
+                costUsd: nil, costDkk: nil, at: "2026-11-30T11:00:00Z"
+            ),
+        ]
+        let report = JarvisUsageReport(
+            period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
+            entries: entries, totalEntries: "4", healthCostTotals: [
+                .init(period: "2026-11-29", dkk: 1.40, usd: 0.20, estimatedEntries: 0),
+                .init(period: "2026-11-30", dkk: 1.75, usd: 0.25, estimatedEntries: 0),
+            ]
+        )
+        XCTAssertTrue(report.isValid)
+        let summary = JarvisUsageSummary(report: report, period: .sevenDays)
+
+        XCTAssertTrue(summary.hasUsdCosts)
+        XCTAssertEqual(summary.totalCost(in: .dkk) ?? -1, 3.15, accuracy: 0.001)
+        XCTAssertEqual(summary.totalCost(in: .usd) ?? -1, 0.45, accuracy: 0.001)
+        XCTAssertEqual(summary.copilotPremiumRequests, 3)
+
+        let tokens = summary.tokenTotals()
+        XCTAssertEqual(tokens.inputTokens, 12_000)
+        XCTAssertEqual(tokens.outputTokens, 3_000)
+        XCTAssertEqual(tokens.totalTokens, 15_000)
+
+        let models = summary.modelRows()
+        XCTAssertEqual(models.map(\.model), ["gpt-realtime-1.5", "gpt-5.4"])
+        XCTAssertEqual(models[1].inputTokens, 12_000)
+        XCTAssertEqual(models[1].outputTokens, 3_000)
+        XCTAssertEqual(models[1].cost(in: .usd) ?? -1, 0.20, accuracy: 0.001)
+
+        let features = summary.breakdownSlices(tab: .feature, currency: .usd)
+        XCTAssertEqual(features.map(\.name), ["Voice", "Chat"])
+        XCTAssertEqual(features.first?.value ?? -1, 0.25, accuracy: 0.001)
+    }
+
+    func testUsdUsesBackendTotalsWhenTruncatedAndSuppressesPartialEntrySums() {
+        let truncatedReport = JarvisUsageReport(
+            period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
+            entries: [
+                JarvisUsageEntry(
+                    agent: "jarvis", source: "jarvis_model", metric: "input_tokens",
+                    quantity: 5_000, costUsd: 1.00, costDkk: 7.00, at: "2026-11-30T10:00:00Z"
+                ),
+            ],
+            totalEntries: "1250",
+            truncated: true,
+            healthCostTotals: [
+                .init(period: "2026-11-30", dkk: 14.00, usd: 2.00, estimatedEntries: 0),
+            ]
+        )
+        let truncatedSummary = JarvisUsageSummary(report: truncatedReport, period: .sevenDays)
+        XCTAssertTrue(truncatedSummary.hasUsdCosts)
+        XCTAssertEqual(truncatedSummary.totalCost(in: .usd) ?? -1, 2.00, accuracy: 0.001)
+        let usdSourceLast = truncatedSummary.sourceBuckets(currency: .usd).last
+        XCTAssertEqual(usdSourceLast?.total ?? -1, 2.00, accuracy: 0.001)
+        XCTAssertEqual(usdSourceLast?.bySource["other"] ?? -1, 1.00, accuracy: 0.001)
+
+        let partialEntriesReport = JarvisUsageReport(
+            period: "7d", from: "2026-11-24T00:00:00Z", to: "2026-11-30T12:00:00Z",
+            entries: [
+                JarvisUsageEntry(
+                    taskId: "t1", taskTitle: "Task with USD", agent: "jarvis", source: "jarvis_model",
+                    metric: "input_tokens", quantity: 1_000, costUsd: 1.00, costDkk: 7.00, at: "2026-11-30T09:00:00Z"
+                ),
+                JarvisUsageEntry(
+                    taskId: "t2", taskTitle: "Task missing USD", agent: "codex", source: "codex",
+                    metric: "turns", quantity: 2, costUsd: nil, costDkk: 21.00, at: "2026-11-30T10:00:00Z"
+                ),
+            ],
+            totalEntries: "2",
+            healthCostTotals: [
+                .init(period: "2026-11-30", dkk: 28.00, estimatedEntries: 0),
+            ]
+        )
+        let partialSummary = JarvisUsageSummary(report: partialEntriesReport, period: .sevenDays)
+        XCTAssertFalse(partialSummary.hasUsdCosts)
+        XCTAssertNil(partialSummary.totalCost(in: .usd))
+
+        let dkkTasks = partialSummary.topTasks(currency: .dkk, limit: nil)
+        XCTAssertEqual(dkkTasks.map(\.id), ["t2", "t1"])
+        XCTAssertTrue(dkkTasks.allSatisfy(\.hasValue))
+
+        let usdTasks = partialSummary.topTasks(currency: .usd, limit: nil)
+        XCTAssertEqual(usdTasks.map(\.id), ["t1", "t2"])
+        XCTAssertEqual(usdTasks[0].value, 1.00, accuracy: 0.001)
+        XCTAssertTrue(usdTasks[0].hasValue)
+        XCTAssertFalse(usdTasks[1].hasValue)
+        XCTAssertEqual(usdTasks[1].value, 0)
+    }
+
+    func testUsdReturnsNilWhenReportCarriesNoUsdCosts() {
+        let report = JarvisUsageReport(
+            period: "7d", from: "2026-01-24T00:00:00Z", to: "2026-01-31T23:59:00Z",
+            entries: [latest], totalEntries: "1", healthCostTotals: [
+                .init(period: "2026-01-31", dkk: 9, estimatedEntries: 0),
+            ]
+        )
+        let summary = JarvisUsageSummary(report: report, period: .sevenDays)
+        XCTAssertFalse(summary.hasUsdCosts)
+        XCTAssertNil(summary.totalCost(in: .usd))
+        XCTAssertEqual(summary.totalCost(in: .dkk), 9)
+    }
+
+    /// A phone's month holds about 1000 entries (the server's cap). The page asks for every day's breakdown on each
+    /// redraw; that used to parse each date again for each day and froze the app for many seconds (#2435).
+    func testAFullMonthOfEntriesSplitsIntoDaysQuickly() {
+        let entries = (0..<1_000).map { index in
+            JarvisUsageEntry(agent: "jarvis", source: index.isMultiple(of: 2) ? "jarvis_model" : "voice",
+                metric: index.isMultiple(of: 3) ? "output_tokens" : "input_tokens", quantity: 10,
+                costDkk: 0.5, model: "model-\(index % 4)",
+                at: String(format: "2026-11-%02dT%02d:%02d:00.000Z", index % 30 + 1, index % 24, index % 60))
+        }
+        let report = JarvisUsageReport(period: "current_month", from: "2026-11-01T00:00:00Z",
+            to: "2026-11-30T23:59:00Z", entries: entries, totalEntries: "1000")
+        let started = Date()
+        let summary = JarvisUsageSummary(report: report, period: .currentMonth)
+        let days = summary.sourceBuckets(currency: .dkk)
+        let tokens = summary.tokenBuckets
+        let perDay = summary.buckets.map { summary.modelRows(in: $0).count + summary.topTasks(in: $0).count }
+        let seconds = Date().timeIntervalSince(started)
+
+        XCTAssertEqual(days.count, 30)
+        XCTAssertEqual(days.reduce(0) { $0 + $1.total }, 500, accuracy: 0.001)
+        XCTAssertEqual(tokens.reduce(0) { $0 + $1.totalTokens }, 10_000)
+        XCTAssertEqual(summary.entries(in: summary.buckets[0]).count, 34)
+        XCTAssertEqual(perDay.count, 30)
+        XCTAssertLessThan(seconds, 2, "a month of usage took \(seconds) s to split into days")
+    }
 }

@@ -136,7 +136,7 @@ private struct JarvisTaskSwipe: ViewModifier {
         }
         let fill: Color = tint?.opacity(0.22) ?? palette.surfaceRaised
         let stroke: Color = tint?.opacity(0.45) ?? palette.lineStrong
-        let shape = RoundedRectangle(cornerRadius: JarvisTaskMetrics.swipePillRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
         return Button { activate(action) } label: {
             VStack(spacing: JarvisTaskMetrics.swipeCaptionGap) {
                 Image(systemName: action.systemImage)

@@ -1,11 +1,11 @@
 import JarvisCore
 import SwiftUI
 
-/// The pages Settings pushes. Rows that need the older resource views (routines, targets, deployments and so on)
+/// The pages Settings pushes. Rows that need the older resource views (targets, deployments and so on)
 /// keep those views until they are rebuilt.
 enum JarvisSettingsPageID: Hashable {
-    case instructions, models, roleModels, limits, factory, appearance, proactive, account, location
-    case savedMemories, routines, trainingTargets, nutritionTargets, healthGoals, healthCredential
+    case instructions, models, roleModels, limits, factory, appearance, proactive, account, location, notifications
+    case savedMemories, trainingTargets, nutritionTargets, healthGoals, healthCredential
     case deployments, newDeployment
 }
 
@@ -31,10 +31,8 @@ struct JarvisSettingsInstructionsPage: View {
                               options: model.options("personalityResponseStyles"))
                 fields.toggle("Show the work", note: "Show what Jarvis did while it answers", path: "presentation.showWork")
             }
-            JarvisSettingsGroupPanel(title: "Presence", note: "Extra instructions for where you are.") {
-                fields.text("Present", path: "personality.modeInstructions.present", limit: 2000, multiline: true, divider: false)
-                fields.text("Away", path: "personality.modeInstructions.away", limit: 2000, multiline: true)
-                fields.text("On the move", path: "personality.modeInstructions.on_the_move", limit: 2000, multiline: true)
+            JarvisSettingsGroupPanel(title: "Standing instruction", note: "Extra instructions Jarvis always follows.") {
+                fields.text("Instruction", path: "personality.modeInstructions.present", limit: 2000, multiline: true, divider: false)
             }
             JarvisSettingsGroupPanel(title: "Daily brief") {
                 fields.text("Instruction", path: "homeBrief.instruction", limit: 2000, multiline: true, divider: false)

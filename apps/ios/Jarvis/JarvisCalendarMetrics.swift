@@ -4,12 +4,16 @@ import SwiftUI
 /// The Calendar's measures, from the cards ScreenPhoneCalendar, ScreenPhoneCalendarEdit and DayTimeline. Screens
 /// name them here instead of writing numbers in layout calls.
 enum JarvisCalendarMetrics {
-    /// Week: one hour is 34 pt; 07 to 21 show and the rest scrolls.
-    static let hourHeight: CGFloat = 34
+    /// Week: one hour is 40 pt, so a half-hour event holds a line of the 12 pt title; the day scrolls.
+    static let hourHeight: CGFloat = 40
     static let firstVisibleHour: CGFloat = 7
-    static let gutterWidth: CGFloat = 30
-    static let allDayChipHeight: CGFloat = 16
-    static let allDayRowMinHeight: CGFloat = 22
+    /// The hour gutter: wide enough for the one-line "all day" label at the 12 pt floor; it scales with the text.
+    static let gutterWidth: CGFloat = 42
+    /// Only a very large text size may shrink "all day" a little to keep it on one line.
+    static let allDayLabelLeastScale: CGFloat = 0.85
+    static let allDayRowMinHeight: CGFloat = 24
+    /// Room above the first hour line of the week grid, so the label centred on it is never cut (#2436).
+    static let gridTopInset: CGFloat = 10
     static let weekHeaderCircle: CGFloat = 26
     static let eventRadius: CGFloat = 5
     static let eventRing: CGFloat = 1
@@ -17,7 +21,20 @@ enum JarvisCalendarMetrics {
     static let nowLineHeight: CGFloat = 1.5
     static let nowDot: CGFloat = 7
     static let handleSize: CGFloat = 9
-    static let minimumEventHeight: CGFloat = 14
+    /// The least height of an event block: one line of the title inside `blockInset`.
+    static let minimumEventHeight: CGFloat = 21
+    /// The text inset of every event block, on all sides (#2436).
+    static let blockInset: (horizontal: CGFloat, vertical: CGFloat) = (5, 3)
+    /// A block narrower than this (overlapping events side by side) keeps `narrowBlockInset` at the sides and shows
+    /// its title in whole lines (`JarvisNarrowTitle`), never only an ellipsis (#2436, #2449).
+    static let narrowBlockWidth: CGFloat = 40
+    static let narrowBlockInset: CGFloat = 2
+
+    /// Sideways paging (`JarvisCalendarPaging`): a drag pages only when it is this much wider than tall; it commits
+    /// past this share of the width (or a fling twice as far); the next period enters one frame after the jump.
+    static let pagingAxisRatio: CGFloat = 1.2
+    static let pagingCommitShare: CGFloat = 0.25
+    static let pagingEntryDelayMilliseconds = 16
     /// The editor box is scrolled to start at least this share of the visible height below the top, so a long event
     /// above it never leaves the box too little room.
     static let editorLeadShare: CGFloat = 0.3
@@ -36,7 +53,6 @@ enum JarvisCalendarMetrics {
     static let rowVertical: CGFloat = 9
     static let rowBarHeight: CGFloat = 30
     static let stripDot: CGFloat = 4
-    static let stripButtonRadius: CGFloat = 12
     static let stripButtonHeight: CGFloat = 60
     static let calendarDot: CGFloat = 9
     static let calendarSwatchRadius: CGFloat = 2
@@ -44,19 +60,12 @@ enum JarvisCalendarMetrics {
     /// Month.
     static let monthCellHeight: CGFloat = 66
     static let monthDayCircle: CGFloat = 22
-    static let monthPillHeight: CGFloat = 11
-    static let monthPillRadius: CGFloat = 3
-    static let monthPillMix: Double = 0.32
     static let monthCellRadius: CGFloat = 8
     static let monthPills = 2
 
-    /// The round add button above the floating bar.
-    static let addButton: CGFloat = 48
-    static let addButtonIcon: CGFloat = 20
-
     /// The inline editor.
     static let weekdayCircle: CGFloat = 30
-    static let fieldLabelWidth: CGFloat = 52
+    static let fieldLabelWidth: CGFloat = 68
     static let editorNotesMinHeight: CGFloat = 56
     static let chipHeight: CGFloat = 24
     static let chipHitInset: CGFloat = 4

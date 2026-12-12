@@ -166,6 +166,9 @@ function gymTool(kind: Kind, access: GymAccess): JarvisTool {
       values: { type: 'object', properties: kind === 'lifts' ? liftFields : sessionFields, additionalProperties: false },
     }, required: ['operation'], additionalProperties: false },
     execution: { defaultEffect: 'action', operation: { field: 'operation', effects: { list: 'read', create: 'action', update: 'action', delete: 'action' } } },
+    wakeRefusal: (input) => (input !== null && typeof input === 'object' && !Array.isArray(input) && (input as Record<string, unknown>).operation === 'list'
+      ? undefined
+      : `Background wakes can only read ${kind === 'lifts' ? 'max lifts' : 'workouts'} with operation "list"; creating, updating, or deleting requires an explicit owner chat or voice turn. Nothing was changed.`),
     sensitive: true, denyOnPhone: true,
     validateInput: raw => { try { parse(raw, kind); return true; } catch { return false; } },
     // parse() refusals are static wording that names the invalid field; none echoes a supplied value.
@@ -200,7 +203,7 @@ function gymTool(kind: Kind, access: GymAccess): JarvisTool {
           limit: input.limit,
           ...(input.muscleGroup ? { muscleGroup: input.muscleGroup } : {}),
         }, signal);
-        return { ...result, limited: result.items.length >= input.limit };
+        return { ...result, limited: result.hasMore };
       }
       const source = await sourceMessage(request, signal);
       if (input.operation === 'create') {

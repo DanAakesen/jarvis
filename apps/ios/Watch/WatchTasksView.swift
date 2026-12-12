@@ -2,287 +2,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-struct WatchTasksView: View {
-    private enum Tab: Hashable { case today, upcoming }
-    @EnvironmentObject private var connection: WatchConnection
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var tab = Tab.today
-    @State private var tasks: [VaultTask] = []
-    @State private var loading = true
-    @State private var failure: String?
-    @State private var showCreate = false
-    @State private var previewDetail: VaultTask?
-    @State private var readID = UUID()
-    @State private var taskDay: String?
-    @State private var taskPages = WatchTaskPageCollection()
-    @State private var hasMore = false
-    private var groups: JarvisTodayTaskLists {
-        .init(tasks: tasks, today: taskDay ?? JarvisTodayTaskLists.dayKey(Date()))
-    }
-    private var undated: [VaultTask] {
-        JarvisNotesLogic.taskGroups(tasks, today: taskDay ?? JarvisTodayTaskLists.dayKey(Date())).noDate
-    }
-    private var visible: [VaultTask] { tab == .today ? groups.today : groups.upcoming }
-    private var tabCounts: [Tab: String] {
-        guard !loading, failure == nil, connection.reachable else { return [:] }
-        return [.today: "\(groups.today.count)" + (hasMore ? "+" : "")]
-    }
-
-    var body: some View {
-        List {
-            WatchChoiceBar(
-                choices: [(.today, "Today"), (.upcoming, "Upcoming")],
-                selection: $tab, compact: true, counts: tabCounts
-            ).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            if loading { JarvisProgressIndicator(title: Text("Loading tasks")).listRowBackground(Color.clear) }
-            if let failure {
-                JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                    Text(failure).font(.footnote)
-                    Button("Retry") { Task { await load() } }
-                }.listRowBackground(Color.clear)
-            }
-            if !loading && failure == nil && visible.isEmpty && !hasMore && (tab == .today || undated.isEmpty) {
-                Text(tab == .today ? "No open tasks due today" : "No upcoming tasks")
-                    .foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
-            }
-            ForEach(visible) { task in
-                taskRow(task)
-            }
-            if tab == .upcoming && !undated.isEmpty {
-                Section("No due date") {
-                    ForEach(undated) { task in
-                        taskRow(task)
-                    }
-                }
-            }
-            if hasMore {
-                if visible.isEmpty {
-                    Text("More tasks are available. Load more to continue.")
-                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
-                }
-                Button("Load more tasks") { Task { await load(more: true) } }.disabled(loading)
-            }
-        }
-        .navigationTitle(tab == .today ? "Today" : "Upcoming")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                WatchAddButton(title: "New task") { showCreate = true }
-            }
-        }
-        .task(id: connection.reachable) { await load() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await load() } }
-        }
-        .refreshable { await load() }
-        .sheet(isPresented: $showCreate) {
-            NavigationStack {
-                WatchPersonalTaskEditor { task in
-                    replace(task)
-                    Task { await load(); await connection.refresh() }
-                }
-            }
-        }
-        .navigationDestination(isPresented: Binding(
-            get: { previewDetail != nil }, set: { if !$0 { previewDetail = nil } }
-        )) {
-            if let task = previewDetail { WatchTaskDetailView(task: task, today: taskDay) { replace($0) } }
-        }
-    }
-
-    private func taskRow(_ task: VaultTask) -> some View {
-        NavigationLink {
-            WatchTaskDetailView(task: task, today: taskDay) { changed in
-                replace(changed)
-                Task { await load(); await connection.refresh() }
-            }
-        } label: { WatchPersonalTaskRow(task: task, today: taskDay) }
-            .buttonStyle(.plain)
-            .accessibilityHint("Opens task details")
-            .listRowBackground(Color.clear)
-    }
-
-    private func replace(_ task: VaultTask) {
-        tasks.removeAll { $0.id == task.id }
-        if !task.done { tasks.append(task) }
-    }
-    private func load(more: Bool = false) async {
-        let read = UUID(); readID = read
-        loading = true; failure = nil
-        defer { if read == readID { loading = false } }
-        guard connection.reachable else {
-            failure = WatchFailure.unavailable.message
-            return
-        }
-        do {
-            let result = try await WatchPersonalTaskRead.load(connection, starting: more ? taskPages : .init())
-            guard read == readID, !Task.isCancelled else { return }
-            tasks = result.tasks.filter { !$0.done }
-            taskPages = result; hasMore = result.nextOffset != nil
-            if let date = result.dayStart, let zone = result.timeZoneID.flatMap(TimeZone.init(identifier:)) {
-                var calendar = Calendar.current; calendar.timeZone = zone
-                taskDay = JarvisTodayTaskLists.dayKey(date, calendar: calendar)
-            }
-            #if DEBUG
-            let arguments = ProcessInfo.processInfo.arguments
-            if arguments.contains("--watch-screen=personal-new-task") ||
-                arguments.contains("--watch-screen=task-auto") || arguments.contains("--watch-screen=task-manual") {
-                showCreate = true
-            }
-            if arguments.contains("--watch-screen=task-detail") || arguments.contains("--watch-screen=task-edit") {
-                previewDetail = tasks.first
-            }
-            WatchPreview.captureReady("tasks")
-            #endif
-        } catch {
-            guard read == readID, !Task.isCancelled else { return }
-            failure = (error as? WatchFailure)?.message ?? "Tasks could not refresh. Try again on your iPhone."
-        }
-    }
-}
-
-struct WatchPersonalTaskRow: View {
-    let task: VaultTask
-    var today: String? = nil
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            JarvisIcon(task.done ? .checkmarkSquare : .square)
-                .foregroundStyle(JarvisPalette.shared.primaryDarkColor).jarvisPadding(.top, .xxSmall).accessibilityHidden(true)
-            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                Text(task.text).font(.system(.body, design: .rounded, weight: .semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(WatchTaskPresentation.due(task, today: today)).font(.caption).foregroundStyle(JarvisPalette.shared.secondaryDarkColor)
-            }
-            Spacer(minLength: 0)
-            JarvisIcon(.chevronRight).font(.caption)
-                .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
-        }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .jarvisPadding(.vertical, .xSmall).contentShape(Rectangle())
-            .accessibilityElement(children: .combine)
-    }
-}
-
-struct WatchTaskDetailView: View {
-    @State var task: VaultTask
-    var today: String? = nil
-    var saved: (VaultTask) -> Void
-    @EnvironmentObject private var connection: WatchConnection
-    @Environment(\.dismiss) private var dismiss
-    @State private var showEdit = false
-    @State private var busy = false
-    @State private var failure: String?
-    @State private var needsRefresh = false
-
-    var body: some View {
-        List {
-            HStack {
-                Spacer(minLength: 0)
-                Button("Edit") { showEdit = true }
-                    .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                    .frame(minHeight: 40).disabled(busy || needsRefresh)
-            }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            Text(task.text).font(.system(.title3, design: .rounded, weight: .semibold))
-                .fixedSize(horizontal: false, vertical: true).listRowBackground(Color.clear)
-            LabeledContent("Due", value: WatchTaskPresentation.due(task, today: today)).listRowBackground(Color.clear)
-            LabeledContent("Priority", value: task.priority.watchLabel).listRowBackground(Color.clear)
-            LabeledContent("List", value: task.scope == .personal ? "Personal" : "Work").listRowBackground(Color.clear)
-            if let heading = task.heading, !heading.isEmpty {
-                LabeledContent("Heading", value: heading).listRowBackground(Color.clear)
-            }
-            if let notes = task.notes, !notes.isEmpty {
-                Text(notes).fixedSize(horizontal: false, vertical: true).listRowBackground(Color.clear)
-            }
-            LabeledContent("Status", value: task.done ? "Completed" : "Open").listRowBackground(Color.clear)
-            if let reminder = task.watchReminderLabel {
-                LabeledContent("Reminder", value: reminder).listRowBackground(Color.clear)
-            }
-            if let timeZone = task.timeZone {
-                LabeledContent("Time zone", value: timeZone).listRowBackground(Color.clear)
-            }
-            NavigationLink("Vault source") {
-                List {
-                    sourceField("Path", task.path)
-                    sourceField("Line", String(task.line))
-                    if let dueAt = task.dueAt { sourceField("Due instant", dueAt) }
-                    sourceField("Task ID", task.id)
-                    sourceField("Version", task.version)
-                }.navigationTitle("Vault source")
-            }.listRowBackground(Color.clear)
-            if let failure {
-                Text(failure).font(.footnote).listRowBackground(Color.clear)
-                if needsRefresh {
-                    Button("Refresh task") { Task { await refreshTask() } }.disabled(busy || !connection.reachable)
-                }
-            }
-            if !connection.reachable {
-                Text(WatchFailure.unavailable.message).font(.footnote).listRowBackground(Color.clear)
-            }
-            Button { Task { await complete() } } label: {
-                Label(busy ? "Saving…" : task.done ? "Completed" : "Mark complete",
-                      systemImage: task.done ? "checkmark.square" : "square")
-            }.foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                .disabled(busy || task.done || needsRefresh || !connection.reachable)
-                .listRowBackground(Color.clear)
-        }.navigationTitle("Task")
-        .sheet(isPresented: $showEdit) {
-            NavigationStack {
-                WatchPersonalTaskEditor(task: task) { changed in task = changed; saved(changed) }
-            }
-        }
-        .task {
-            #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--watch-fixture") {
-                if ProcessInfo.processInfo.arguments.contains("--watch-screen=task-edit") {
-                    showEdit = true
-                }
-                if ProcessInfo.processInfo.arguments.contains("--watch-screen=task-detail") {
-                    WatchPreview.captureReady("task-detail")
-                }
-            }
-            #endif
-        }
-    }
-
-    private func sourceField(_ title: String, _ value: String) -> some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-            Text(value).font(.footnote).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-    private func refreshTask() async {
-        guard !busy, connection.reachable else { return }
-        busy = true; defer { busy = false }
-        do {
-            guard let fresh = try await WatchPersonalTaskRead.task(task.id, connection: connection) else {
-                failure = "This task is no longer in the open list. Return to Tasks to see the latest."
-                return
-            }
-            task = fresh; failure = nil; needsRefresh = false
-        } catch { failure = "The task could not refresh. \(WatchTaskPresentation.failure(error))" }
-    }
-    private func complete() async {
-        guard !busy, !needsRefresh, !task.done, connection.reachable else { return }
-        busy = true; failure = nil; defer { busy = false }
-        do {
-            let reply = try await connection.request(.init(action: .completeWatchTask,
-                itemID: task.id, data: WatchCodec.encode(task), flag: true))
-            if let detail = reply.taskError { throw detail }
-            guard let data = reply.data,
-                  let write = try? JSONDecoder().decode(VaultTaskWrite.self, from: data),
-                  write.id == task.id, write.path == task.path, write.line == task.line,
-                  write.done else { throw WatchTaskMutationFailure.unknown }
-            saved(VaultTask(id: task.id, text: task.text, done: true,
-                dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
-                priority: task.priority, path: task.path, line: task.line, heading: task.heading,
-                version: write.version, notes: task.notes, timeZone: task.timeZone, remindAtDue: task.remindAtDue, scope: task.scope))
-            dismiss()
-        } catch {
-            failure = WatchTaskPresentation.failure(error)
-            needsRefresh = true
-        }
-    }
-}
-
 struct WatchPersonalTaskEditor: View {
     let task: VaultTask?
     var saved: (VaultTask) -> Void
@@ -301,11 +20,14 @@ struct WatchPersonalTaskEditor: View {
     @State private var customDue = false
     @State private var includeTime = true
     @State private var remindAtDue = false
-    @State private var store: WatchTaskDraftStore?
+    @State private var storage: WatchTaskDraftStore?
+    @State private var attempt: (id: UUID, body: Data)?
     @State private var storagePrepared = false
     @State private var storageAvailable = false
     @State private var storageFailure: String?
     @State private var savedResult: VaultTask?
+    /// The draft file is never written while signed out: a save that fails because of sign-out resumes after the drafts were removed.
+    private var store: WatchTaskDraftStore? { connection.isSignedOut ? nil : storage }
     private var locked: Bool {
         busy || !storageAvailable || submissions.request != nil || update != nil
     }
@@ -336,116 +58,138 @@ struct WatchPersonalTaskEditor: View {
     }
 
     var body: some View {
-        Form {
-            if let savedResult {
-                Label(task == nil ? "Task saved" : "Changes saved", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                Text(savedResult.text).fixedSize(horizontal: false, vertical: true)
-                Button(task == nil ? "Create another task" : "Done") {
-                    if task == nil { startAnother() }
-                    else { saved(savedResult); dismiss() }
-                }.disabled(!storageAvailable)
-            } else {
-                if task == nil {
-                    WatchChoiceBar(
-                        choices: [(.auto, "Auto"), (.manual, "Manual")], selection: modeBinding
-                    )
-                    .disabled(locked).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-                }
-                if task == nil && draft.mode == .auto {
-                    WatchTextInput(title: "Describe your task…", text: inputBinding, multiline: true)
-                        .disabled(locked)
-                    Text("English or Danish. Missing due date/time defaults to one hour after Save; priority defaults to Low.")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
+        ScrollView {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                if let savedResult {
+                    WatchStateView(icon: .checkmarkCircleFill, title: task == nil ? "Task saved" : "Changes saved",
+                                   message: savedResult.text)
+                    WatchPill(title: task == nil ? "Create another task" : "Done", kind: .go,
+                              isEnabled: storageAvailable) {
+                        if task == nil { startAnother() }
+                        else { saved(savedResult); dismiss() }
+                    }
                 } else {
-                    manualFields
+                    form
                 }
-                if !connection.reachable {
-                    Text(WatchFailure.unavailable.message).font(.footnote).listRowBackground(Color.clear)
-                }
-                if let failure {
-                    Text(failure).font(.footnote).listRowBackground(Color.clear)
-                    if submissions.canRevise {
-                        Button("Edit draft") { reviseRejectedCreate() }
-                    }
-                    if requiresRefresh {
-                        Button("Refresh task") { Task { await refreshSource() } }
-                            .disabled(busy || !storageAvailable || !connection.reachable)
-                    }
-                }
-                if let refreshedSource {
-                    NavigationLink("Current saved task") {
-                        List {
-                            Text(refreshedSource.text).fixedSize(horizontal: false, vertical: true)
-                            LabeledContent("Due", value: WatchTaskPresentation.due(refreshedSource))
-                            LabeledContent("Priority", value: refreshedSource.priority.watchLabel)
-                            if let notes = refreshedSource.notes, !notes.isEmpty {
-                                Text(notes).fixedSize(horizontal: false, vertical: true)
-                            }
-                            LabeledContent("Reminder", value: refreshedSource.watchReminderLabel ?? "Not recorded")
-                        }.navigationTitle("Current saved task")
-                    }
-                }
-                if let validation = validationMessage, hasEnteredContent, !locked {
-                    Text(validation).font(.caption).listRowBackground(Color.clear)
-                }
-                if submissions.request != nil && !submissions.canRevise {
-                    Text("Retry keeps the original task, submission time and time zone. Check Tasks before starting another task.")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
-                }
-                Button(busy ? "Saving…" : reapplying ? "Save my edits" :
-                        submissions.request != nil || update != nil ? "Retry save" : "Save") {
-                    Task { await save() }
-                }
-                .tint(JarvisPalette.shared.primaryDarkColor)
-                .disabled(busy || !storageAvailable || requiresRefresh ||
-                          !connection.reachable || validationMessage != nil)
-                if requiresRefresh {
-                    Text("Refresh the saved task before trying again. Your entered details are kept.")
-                        .font(.caption).listRowBackground(Color.clear)
+                if let storageFailure { WatchNote(text: storageFailure, kind: .critical) }
+            }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle(task == nil ? "New task" : "Edit task")
+        .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(busy)
+        .watchDismissOnSignOut()
+        .onChange(of: connection.signOutGeneration) { _, _ in
+            storage = nil; draft = WatchTaskDraft(); failure = nil; refreshedSource = nil
+        }
+        .task {
+            prepareStorage()
+        }
+    }
+
+    @ViewBuilder private var form: some View {
+        if task == nil {
+            WatchChoiceBar(choices: [(.auto, "Auto"), (.manual, "Manual")], selection: modeBinding)
+                .disabled(locked)
+        }
+        if task == nil && draft.mode == .auto {
+            WatchTextInput(title: "Describe your task…", text: inputBinding, multiline: true)
+                .disabled(locked)
+            WatchNote(text: "English or Danish. Missing due date/time defaults to one hour after Save; priority defaults to Low.")
+        } else {
+            manualFields
+        }
+        if !connection.reachable {
+            WatchNote(text: WatchFailure.unavailable.message, kind: .caution)
+        }
+        if let failure {
+            WatchNote(text: failure, kind: .critical)
+            if submissions.canRevise {
+                WatchPill(title: "Edit draft", isSmall: true) { reviseRejectedCreate() }
+            }
+            if requiresRefresh {
+                WatchPill(title: "Refresh task", icon: .arrowClockwise, isSmall: true,
+                          isEnabled: !busy && storageAvailable && connection.reachable) {
+                    Task { await refreshSource() }
                 }
             }
-            if let storageFailure {
-                Text(storageFailure).font(.footnote).listRowBackground(Color.clear)
+        }
+        if let refreshedSource {
+            NavigationLink { currentSaved(refreshedSource) } label: { WatchNavRowLabel(title: "Current saved task") }
+                .buttonStyle(.plain)
+        }
+        if let validation = validationMessage, hasEnteredContent, !locked {
+            WatchNote(text: validation, kind: .caution)
+        }
+        if submissions.request != nil && !submissions.canRevise {
+            WatchNote(text: "Retry keeps the original task, submission time and time zone. Check Tasks before starting another task.")
+        }
+        WatchPill(title: busy ? "Saving…" : reapplying ? "Save my edits" :
+                    submissions.request != nil || update != nil ? "Retry save" : "Save",
+                  kind: .go,
+                  isEnabled: !(busy || !storageAvailable || requiresRefresh || !connection.reachable
+                               || validationMessage != nil)) {
+            Task { await save() }
+        }
+        if requiresRefresh {
+            WatchNote(text: "Refresh the saved task before trying again. Your entered details are kept.")
+        }
+    }
+
+    private func currentSaved(_ value: VaultTask) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                Text(value.text).watchType(.headline).foregroundStyle(WatchColor.ink)
+                WatchFactRow(label: "Due", value: WatchTaskPresentation.due(value))
+                WatchFactRow(label: "Priority", value: value.priority.watchLabel)
+                if let notes = value.notes, !notes.isEmpty { WatchFactRow(label: "Notes", value: notes) }
+                WatchFactRow(label: "Reminder", value: value.watchReminderLabel ?? "Not recorded")
             }
-        }.navigationTitle(task == nil ? "New task" : "Edit task")
-            .interactiveDismissDisabled(busy)
-            .task {
-                prepareStorage()
-            }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle("Current saved task")
+        .navigationBarTitleDisplayMode(.inline)
+        .watchDismissOnSignOut()
     }
 
     @ViewBuilder private var manualFields: some View {
         WatchTextInput(title: "Title", text: fieldTextBinding).disabled(locked)
-        Toggle(task == nil ? "Choose due date" : "Due date", isOn: customDueBinding)
+        WatchToggleRow(title: task == nil ? "Choose due date" : "Due date", isOn: customDueBinding)
             .disabled(locked)
         if customDue {
-            DatePicker("Due", selection: selectedDueBinding,
-                       displayedComponents: includeTime ? [.date, .hourAndMinute] : [.date])
-                .environment(\.timeZone, editingTimeZone)
-                .disabled(locked)
+            WatchRow {
+                DatePicker("Due", selection: selectedDueBinding,
+                           displayedComponents: includeTime ? [.date, .hourAndMinute] : [.date])
+                    .environment(\.timeZone, editingTimeZone)
+                    .watchType(.body)
+            }
+            .disabled(locked)
             if task != nil {
-                Toggle("Include time", isOn: includeTimeBinding).disabled(locked)
+                WatchToggleRow(title: "Include time", isOn: includeTimeBinding).disabled(locked)
             }
         } else if task == nil {
-            Text("No due date").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+            WatchNote(text: "No due date")
         }
-        Picker("Priority", selection: priorityBinding) {
-            Text("Low").tag(VaultTask.Priority.normal)
-            Text("Medium").tag(VaultTask.Priority.medium)
-            Text("High").tag(VaultTask.Priority.high)
-        }.disabled(locked)
+        WatchSectionLabel(title: "Priority")
+        WatchChoiceBar(
+            choices: [(.normal, "Low"), (.medium, "Medium"), (.high, "High")],
+            selection: priorityBinding, compact: true
+        ).disabled(locked)
         if task == nil {
-            Picker("List", selection: scopeBinding) {
-                Text("Personal").tag(VaultTaskScope.personal)
-                Text("Work").tag(VaultTaskScope.work)
-            }.disabled(locked)
+            WatchSectionLabel(title: "List")
+            WatchChoiceBar(
+                choices: [(.personal, "Personal"), (.work, "Work")], selection: scopeBinding
+            ).disabled(locked)
         } else {
-            LabeledContent("List", value: draft.fields.scope == .personal ? "Personal" : "Work")
-            Text("Edits stay in the existing vault source.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+            WatchFactRow(label: "List", value: draft.fields.scope == .personal ? "Personal" : "Work")
+            WatchNote(text: "Edits stay in the existing vault source.")
         }
         if task != nil {
-            Toggle("Remind at due time", isOn: remindAtDueBinding).disabled(locked)
+            WatchToggleRow(title: "Remind at due time", isOn: remindAtDueBinding).disabled(locked)
         }
         WatchTextInput(title: "Notes", text: notesBinding, multiline: true).disabled(locked)
     }
@@ -556,7 +300,7 @@ struct WatchPersonalTaskEditor: View {
                     createSelectedDue: selectedDue
                 )
             }
-            store = value
+            storage = value
             storageAvailable = true
             apply(value.record)
         } catch {
@@ -633,7 +377,7 @@ struct WatchPersonalTaskEditor: View {
         }
     }
     private func save() async {
-        guard !busy, storageAvailable, !requiresRefresh,
+        guard !busy, storageAvailable, !requiresRefresh, !connection.isSignedOut,
               connection.reachable, validationMessage == nil else { return }
         busy = true; failure = nil; defer { busy = false }
         var requestDispatched = false
@@ -657,7 +401,13 @@ struct WatchPersonalTaskEditor: View {
                        return
                    }
                 }
-                request = .init(action: .updateWatchTask, itemID: task.id, data: try WatchCodec.encode(value))
+                let body = try WatchCodec.encode(value)
+                // One id per attempt, kept only while the outcome is unknown and the content is the same, so the iPhone
+                // bridge recognises a retry. A finished attempt never lends its id: the same content sent again later (an
+                // edit reverted and made again) is a new write.
+                let id = attempt?.body == body ? attempt!.id : UUID()
+                attempt = (id, body)
+                request = .init(action: .updateWatchTask, itemID: task.id, data: body, id: id)
             } else {
                 let value: WatchTaskCreateRequest
                 if isFixture {
@@ -699,8 +449,11 @@ struct WatchPersonalTaskEditor: View {
             }
             saved(result); dismiss()
         } catch {
+            // A failure caused by signing out is not a draft state: nothing is written and the screen is going away.
+            if connection.isSignedOut || (error as? WatchFailure) == .signInRequired { return }
             let detail = error as? WatchTaskMutationFailure
             let definitelyRejected = !requestDispatched || detail?.outcomeUnknown == false
+            if definitelyRejected { attempt = nil }
             if isFixture {
                 if task == nil { submissions.finish(rejectedWithoutSaving: definitelyRejected) }
                 if task != nil {
@@ -766,7 +519,7 @@ struct WatchPersonalTaskEditor: View {
     }
 }
 
-private enum WatchPersonalTaskRead {
+enum WatchPersonalTaskRead {
     @MainActor static func load(
         _ connection: WatchConnection, starting: WatchTaskPageCollection = .init()
     ) async throws -> WatchTaskPageCollection {

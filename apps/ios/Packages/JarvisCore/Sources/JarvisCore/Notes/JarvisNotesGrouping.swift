@@ -36,9 +36,7 @@ public struct JarvisNoteFolderTarget: Identifiable, Equatable, Sendable {
 /// last changed, and the "Today 09:12" stamp under each title. Only what the backend sends is used.
 public enum JarvisNotesGrouping {
     public static func date(_ iso: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions.insert(.withFractionalSeconds)
-        return fractional.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        JarvisInsightsDates.parse(iso)
     }
 
     /// Top-level folders with the number of notes in each, most notes first, then by name.
@@ -144,12 +142,13 @@ public enum JarvisNotesGrouping {
     public static func stamp(_ iso: String, now: Date = Date(), calendar: Calendar = .current) -> String {
         guard let modified = date(iso) else { return iso }
         func text(_ format: String) -> String {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_GB")
-            formatter.calendar = calendar
-            formatter.timeZone = calendar.timeZone
-            formatter.dateFormat = format
-            return formatter.string(from: modified)
+            let key = "en_GB|\(calendar.identifier)|\(calendar.timeZone.identifier)|format|\(format)"
+            return JarvisDateFormatterCache.shared.formatter(for: key) { formatter in
+                formatter.locale = Locale(identifier: "en_GB")
+                formatter.calendar = calendar
+                formatter.timeZone = calendar.timeZone
+                formatter.dateFormat = format
+            }.string(from: modified)
         }
         if calendar.isDate(modified, inSameDayAs: now) { return "Today " + text("HH:mm") }
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: modified), to: calendar.startOfDay(for: now)).day ?? 0

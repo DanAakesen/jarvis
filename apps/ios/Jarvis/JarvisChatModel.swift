@@ -1165,9 +1165,6 @@ final class JarvisChatModel: ObservableObject {
         } else if let error = error as? JarvisApprovalsClientError,
                   error == .confirmationUnavailable {
             chatCopy(.errConfirmationGone)
-        } else if let error = error as? JarvisApprovalsClientError,
-                  error == .awayMode {
-            chatCopy(.errAwayMode)
         } else {
             chatCopy(.errLoad)
         }

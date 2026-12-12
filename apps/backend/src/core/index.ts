@@ -4,7 +4,7 @@ import { generatedViewSchema, isGeneratedView } from '@jarvis/contracts';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
-import { effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { declaredEffectOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
@@ -15,7 +15,6 @@ import { proactiveXWatchTool } from '../proactive/x-watch-tool.js';
 import { renewCredentialTool } from './credential-tools.js';
 import { manageFoundryAgentTool } from './foundry-agents.js';
 import { manageModelDeploymentTool, registerModelDeploymentRoutes } from './model-deployments.js';
-import { setAwayModeTool, setPresenceModeTool } from './away-mode.js';
 import { getStatusSummaryTool } from './status.js';
 import { getSystemHealthTool } from './system-health.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
@@ -82,7 +81,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, setPresenceModeTool, setAwayModeTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerModelDeploymentRoutes(app);
@@ -367,7 +366,12 @@ export const coreModule: BackendModule = {
           }
           activity('tool-call-finished', outcome);
         }
-        return { tool: tool.name, outcome, result, confirmation: confirmToolCall(tool.name, outcome, result) };
+        const confirmation = confirmToolCall(tool.name, outcome, result, {
+          effect: declaredEffectOf(tool, request.body),
+          ...(tool.receipt ? { receipt: tool.receipt } : {}),
+          input: request.body,
+        });
+        return { tool: tool.name, outcome, result, confirmation };
       });
     }
   },

@@ -214,6 +214,16 @@ public struct JarvisShadowToken: Equatable, Sendable {
 
 public enum JarvisFontWeight: Int, Sendable {
     case regular = 400, medium = 500, semibold = 600
+
+    /// The PostScript name of the bundled Geist (or Geist Mono) face for this weight, shared by iPhone and Watch.
+    public func fontFaceName(mono: Bool = false) -> String {
+        let family = mono ? "GeistMono" : "Geist"
+        switch self {
+        case .regular: return family + "-Regular"
+        case .medium: return family + "-Medium"
+        case .semibold: return family + "-SemiBold"
+        }
+    }
 }
 
 /// One text style of the type scale. Sizes are points; tracking is in em.
@@ -239,29 +249,51 @@ public enum JarvisDesignTokens {
     public static let monoFontFamily = "Geist Mono"
 
     public enum TypeRole: String, CaseIterable, Sendable {
-        case numXL, numLG, numMD, numSM, title, heading, subheading, body, bodySmall, caption, micro, code
-        case watchNum, watchTitle, watchBody, watchCaption
+        case numXL, numLG, numMD, numSM, title, heading, section, subheading, body, bodySmall, caption, tag, micro, code
+        case watchNum, watchTitle, watchBody, watchCaption, watchSmall
     }
 
+    /// The iPhone scale, one step above the design's first ramp (#2436): section headings above lists and cards,
+    /// body and secondary text and pills read one size larger, and nothing on iPhone is smaller than
+    /// `minimumReadableSize` at the default text size. Density changes spacing only, never these sizes; Dynamic Type
+    /// scales them all. The Watch keeps its own roles.
     public static func typeStyle(_ role: TypeRole) -> JarvisTypeStyle {
         switch role {
         case .numXL: .init(size: 32, lineHeight: 36, weight: .semibold, tracking: -0.02, isMono: false, isNumeral: true)
         case .numLG: .init(size: 24, lineHeight: 28, weight: .semibold, tracking: -0.015, isMono: false, isNumeral: true)
-        case .numMD: .init(size: 18, lineHeight: 24, weight: .semibold, tracking: -0.01, isMono: false, isNumeral: true)
-        case .numSM: .init(size: 13, lineHeight: 18, weight: .semibold, tracking: 0, isMono: false, isNumeral: true)
-        case .title: .init(size: 20, lineHeight: 26, weight: .semibold, tracking: -0.01, isMono: false, isNumeral: false)
-        case .heading: .init(size: 15, lineHeight: 20, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
-        case .subheading: .init(size: 13, lineHeight: 18, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
-        case .body: .init(size: 14, lineHeight: 20, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
-        case .bodySmall: .init(size: 13, lineHeight: 18, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
-        case .caption: .init(size: 12, lineHeight: 16, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
-        case .micro: .init(size: 11, lineHeight: 14, weight: .medium, tracking: 0.01, isMono: false, isNumeral: false)
-        case .code: .init(size: 12, lineHeight: 18, weight: .regular, tracking: 0, isMono: true, isNumeral: true)
+        case .numMD: .init(size: 19, lineHeight: 24, weight: .semibold, tracking: -0.01, isMono: false, isNumeral: true)
+        case .numSM: .init(size: 14, lineHeight: 19, weight: .semibold, tracking: 0, isMono: false, isNumeral: true)
+        case .title: .init(size: 22, lineHeight: 28, weight: .semibold, tracking: -0.01, isMono: false, isNumeral: false)
+        case .heading: .init(size: 17, lineHeight: 22, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
+        // The one heading above a list or a group of cards (Needs you, Running, a Settings group): heavier and larger
+        // than a row label, in ink.
+        case .section: .init(size: 16, lineHeight: 21, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
+        case .subheading: .init(size: 15, lineHeight: 20, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
+        case .body: .init(size: 15, lineHeight: 21, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
+        case .bodySmall: .init(size: 14, lineHeight: 19, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
+        case .caption: .init(size: 13, lineHeight: 17, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
+        // Text in a pill, tag, chip or count.
+        case .tag: .init(size: 13, lineHeight: 17, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
+        case .micro: .init(size: 12, lineHeight: 15, weight: .medium, tracking: 0.01, isMono: false, isNumeral: false)
+        case .code: .init(size: 13, lineHeight: 18, weight: .regular, tracking: 0, isMono: true, isNumeral: true)
         case .watchNum: .init(size: 34, lineHeight: 36, weight: .semibold, tracking: -0.02, isMono: false, isNumeral: true)
         case .watchTitle: .init(size: 16, lineHeight: 20, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
         case .watchBody: .init(size: 14, lineHeight: 18, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
         case .watchCaption: .init(size: 12, lineHeight: 14, weight: .medium, tracking: 0, isMono: false, isNumeral: true)
+        case .watchSmall: .init(size: 11, lineHeight: 14, weight: .medium, tracking: 0.01, isMono: false, isNumeral: false)
         }
+    }
+
+    /// The least size of iPhone text at the default text size (#2436).
+    public static let minimumReadableSize: Double = 12
+
+    /// A size written as a number instead of a role, moved onto the iPhone scale: one step up for the small sizes
+    /// (below 18 pt), never under `minimumReadableSize`. Larger sizes (figures, the More wheel) stay as drawn. Every
+    /// `JarvisFont.font(size:)` call goes through this, so a fixed size in a screen follows the scale too.
+    public static func readableSize(_ size: Double) -> Double {
+        guard size.isFinite, size > 0 else { return minimumReadableSize }
+        guard size < 18 else { return size }
+        return max(minimumReadableSize, size + 1)
     }
 
     // MARK: Spacing, radius, size, blur
@@ -288,6 +320,8 @@ public enum JarvisDesignTokens {
         public static let pill: Double = 999
         /// The Corners setting that leaves every radius as drawn.
         public static let referenceSetting: Double = 24
+        /// The top of the Corners setting: twice the radii as drawn.
+        public static let maximumSetting: Double = 48
     }
 
     public enum Size {
@@ -297,6 +331,11 @@ public enum JarvisDesignTokens {
         public static let icon: Double = 16
         public static let iconSmall: Double = 14
         public static let row: Double = 32
+        /// The one icon button (#2436): the floating plus, Search in the Home and Chat headers, the Chat bell, the
+        /// back button and every other `JarvisIconButton` draw at this size inside the 44 pt touch target.
+        public static let iconButton: Double = 40
+        /// The glyph inside `iconButton`.
+        public static let iconButtonGlyph: Double = 20
     }
 
     /// Backdrop blur of floating layers at Frost 100%.
@@ -333,10 +372,24 @@ public enum JarvisDesignTokens {
         /// The `motionScale` setting when nothing is stored.
         public static let defaultScale: Double = 1.1
 
+        /// Appearance > Motion as a `motionScale`: Full keeps the design's timing, Calm is slower and Reduced (0)
+        /// moves nothing, as the iOS Reduce Motion setting does.
+        public static let calmScale: Double = 0.6
+
+        /// How much longer a transition takes at `scale`. A scale below 1 is Calm: transitions take `1 / scale` as
+        /// long, while loops that divide their period by the scale run slower too. Above 1 the scale is the factor.
+        public static func durationFactor(scale: Double) -> Double {
+            guard scale.isFinite, scale > 0 else { return 0 }
+            return min(2, scale < 1 ? 1 / scale : scale)
+        }
+
+        /// Ambient drift (the dot grid) runs only at Full motion; Calm and Reduced hold it still.
+        public static func allowsAmbient(scale: Double) -> Bool { scale.isFinite && scale >= 1 }
+
         /// A duration scaled by `motionScale`, or nil when nothing may move (Reduce Motion, or a scale of 0).
         public static func duration(_ base: Double, scale: Double, reduceMotion: Bool) -> Double? {
             guard !reduceMotion, scale.isFinite, scale > 0 else { return nil }
-            return base * min(2, scale)
+            return base * durationFactor(scale: scale)
         }
     }
 

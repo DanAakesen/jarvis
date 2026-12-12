@@ -2,56 +2,16 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// One list row in the Software Factory style: a small dot, the title and one muted line.
-struct JarvisWidgetListRow: View {
-    @Environment(\.jarvisTheme) private var theme
-    let dot: Color
-    let title: String
-    var detail: String?
-
-    var body: some View {
-        HStack(spacing: theme.spacing.small) {
-            Circle().fill(dot).frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: theme.spacing.xxSmall / 2) {
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                if let detail {
-                    Text(detail).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1)
-                }
-            }
-            Spacer(minLength: theme.spacing.xSmall)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// Rows inside one outlined, rounded container with hairline separators, as the Software Factory page lists them.
-struct JarvisWidgetOutlinedList<Content: View>: View {
-    @Environment(\.jarvisTheme) private var theme
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.compact) { content }
-            .padding(.horizontal, theme.spacing.listRowVertical)
-            .padding(.vertical, theme.spacing.small)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay {
-                RoundedRectangle(cornerRadius: theme.radius.surface / 2)
-                    .strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.5)
-            }
-            .jarvisPadding(.leading, .small)
-    }
-}
-
+/// Upcoming tasks: a header, then open tasks as rings with their time, and the next task of a coming day under a line.
 struct JarvisUpcomingWidgetView: View {
     let entry: JarvisWidgetEntry
     let family: WidgetFamily
 
     private var rowLimit: Int {
         switch family {
-        case .systemSmall: 1
-        case .systemLarge: 4
-        default: 2
+        case .systemSmall: 3
+        case .systemLarge: 7
+        default: 3
         }
     }
 
@@ -70,56 +30,46 @@ struct JarvisUpcomingWidgetView: View {
     }
 
     private func layout(_ data: JarvisNotesWidgetData?) -> some View {
-        ViewThatFits(in: .vertical) {
-            if family != .systemSmall, (data?.tasks.count ?? 0) > rowLimit {
-                list(data, limit: rowLimit + 1, titleLines: 2).fixedSize(horizontal: false, vertical: true)
-            }
-            list(data, limit: rowLimit, titleLines: 2).fixedSize(horizontal: false, vertical: true)
-            list(data, limit: rowLimit, titleLines: 1)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    }
-
-    private func list(_ data: JarvisNotesWidgetData?, limit: Int, titleLines: Int) -> some View {
-        VStack(alignment: .leading, spacing: family == .systemSmall ? 8 : 10) {
+        let language = entry.language
+        let count = data?.tasksToday ?? 0
+        return VStack(alignment: .leading, spacing: 8) {
+            JarvisWidgetHeader(
+                title: JarvisWidgetCopy.upcoming.text(language: language),
+                trailing: count > 0 ? String(count) : nil
+            )
             if let data, !data.tasks.isEmpty {
-                ForEach(data.tasks.prefix(limit)) { task in row(task, future: false, titleLines: titleLines) }
+                ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false) }
             } else {
-                Label {
-                    Text(JarvisWidgetCopy.upToDate.text(language: entry.language)).font(.subheadline.weight(.semibold))
-                } icon: {
-                    JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor)
+                Spacer(minLength: 0)
+                Text(JarvisWidgetCopy.upToDate.text(language: language))
+                    .font(JarvisWidgetType.text(14, .semibold))
+                    .foregroundStyle(JarvisWidgetTone.ink)
+            }
+            if family != .systemSmall, let next = data?.futureTasks?.first {
+                JarvisWidgetDivider()
+                row(next, future: true)
+            }
+            Spacer(minLength: 0)
+            if family == .systemSmall, let data {
+                let more = data.moreThisWeek(shown: min(data.tasks.count, rowLimit), at: entry.date, calendar: .current)
+                if more > 0 {
+                    JarvisWidgetFooter(text: JarvisWidgetCopy.moreThisWeek.formatted(String(more), language: language))
                 }
             }
-            if let next = data?.futureTasks?.first {
-                Divider()
-                row(next, future: true, titleLines: titleLines)
-            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func row(_ task: JarvisNotesWidgetData.Task, future: Bool, titleLines: Int) -> some View {
-        let title = Text(JarvisTaskTitle.plain(task.title)).font(.subheadline.weight(.semibold)).lineLimit(titleLines)
-        let due = Text(JarvisWidgetPhrase.due(task, future: future, language: entry.language))
-            .font(.caption).monospacedDigit().lineLimit(1).foregroundStyle(JarvisWidgetPalette.secondaryText)
-        return Group {
-            if family == .systemSmall {
-                VStack(alignment: .leading, spacing: 1) {
-                    title
-                    due
-                }
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    JarvisIcon(future ? .circle : .circleFill)
-                        .font(.system(size: 6)).foregroundStyle(JarvisPalette.shared.primaryColor)
-                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
-                        .accessibilityHidden(true)
-                    title.frame(maxWidth: .infinity, alignment: .leading)
-                    due.layoutPriority(1)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
+    private func row(_ task: JarvisNotesWidgetData.Task, future: Bool) -> some View {
+        let language = entry.language
+        return JarvisWidgetTaskRow(
+            title: JarvisTaskTitle.plain(task.title),
+            trailing: future
+                ? JarvisWidgetPhrase.due(task, future: true, language: language)
+                : JarvisWidgetAgenda.trailing(task, now: entry.date, language: language),
+            late: !future && JarvisWidgetAgenda.isLate(task, now: entry.date)
+        )
+        .privacySensitive()
         .accessibilityIdentifier("widget.tasks.row.\(task.id)")
     }
 }

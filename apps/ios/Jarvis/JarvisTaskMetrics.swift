@@ -33,18 +33,13 @@ enum JarvisTaskMetrics {
     static let swipeTrayPadding: CGFloat = 8
     static let swipePillWidth: CGFloat = 34
     static let swipePillHeight: CGFloat = 20
-    static let swipePillRadius: CGFloat = 10
     static let swipeCaptionGap: CGFloat = 3
     static let swipeIcon: CGFloat = 13
     static let swipeCaption: CGFloat = 10.5
     static let fullSwipeShare: CGFloat = 0.6
     static let sourceChipWidth: CGFloat = 170
-    static let datePopoverWidth: CGFloat = 320
-    static let timePopoverWidth: CGFloat = 280
     /// The new-task chips start under the title: checkbox slot plus the gap.
     static let newChipsIndent = CGFloat(JarvisDesignTokens.Size.control + JarvisDesignTokens.Space.s2)
-    static let fabSize: CGFloat = 48
-    static let fabIcon: CGFloat = 18
     static let closeIcon: CGFloat = 12
     static let skeletonShort: CGFloat = 120
     static let skeletonLong: CGFloat = 200

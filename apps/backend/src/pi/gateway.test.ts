@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
-import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
@@ -457,7 +456,7 @@ describe('PI gateway', () => {
 
     it('shares the trusted context, environment, compact situation and tool overview with the first chat turn', async () => {
       const environment = buildPiEnvironment({ BACKEND_CONTAINER_APP_RESOURCE_ID: containerApp });
-      const context = buildPiContext(defaultSettings, defaultAwayModeState, environment);
+      const context = buildPiContext(defaultSettings, environment);
       const { gateway, calls, run, setSituation } = setup([reply, reply], { context: async () => context });
       const situation = '[Current PI situational state from Jarvis.]\n{"revision":2,"freshSources":["calendar"]}';
       setSituation(situation);
@@ -479,7 +478,7 @@ describe('PI gateway', () => {
       const context = buildPiContext({
         ...defaultSettings,
         identity: { ...defaultSettings.identity, description },
-      }, defaultAwayModeState);
+      });
       const soul = context.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
       expect(soul).toContain(description);
 
@@ -504,6 +503,33 @@ describe('PI gateway', () => {
       expect(turnLogs.slice(0, 2).map(({ channel, contextAttached, contextResent }) => [channel, contextAttached, contextResent]))
         .toEqual([['voice', true, false], ['chat', false, false]]);
       expect(JSON.stringify(turnLogs)).not.toContain(description);
+    });
+
+    it('adds shared internal-browser hints on Windows Chat and Voice turns and uses the internal-browser default when unshared', async () => {
+      const { gateway, calls } = setup([reply, reply, reply]);
+      const signal = new AbortController().signal;
+      for await (const chunk of gateway.stream({
+        messageId: '61', sessionId: '7', text: 'Can you see the browser window?', windowsSurface: 'browser', windowsTabShared: true,
+      }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({
+        messageId: '62', sessionId: '7', text: 'Open the browser', windowsSurface: 'browser',
+      }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({
+        messageId: '63', sessionId: '7', text: 'What is on this page?', channel: 'voice', windowsSurface: 'browser', windowsVoiceTabShared: true,
+      }, '', signal)) void chunk;
+
+      const texts = turnTexts(calls);
+      expect(texts).toHaveLength(3);
+      expect(texts[0]).toContain('The owner shared the originating internal browser tab for this turn.');
+      expect(texts[0]).toContain('make ONE call with mode "observe"');
+      expect(texts[0]).toContain('ONLY when Dan explicitly asks for the external browser (Chrome)');
+      expect(texts[0]).not.toContain('ask Dan to share the tab before reading');
+      expect(texts[1]).not.toContain('The owner shared the originating internal browser tab for this turn.');
+      expect(texts[1]).toContain('By default, web navigation');
+      expect(texts[1]).toContain('internal browser');
+      expect(texts[2]).toContain('The owner shared the originating internal browser tab for this call.');
+      expect(texts[2]).toContain('explicitly shared with this turn');
+      expect(texts[2]).toContain('make ONE call with mode "observe"');
     });
   });
 
@@ -571,6 +597,19 @@ describe('PI gateway', () => {
       start(controller) { controller.enqueue(new TextEncoder().encode(tool)); },
     }), { headers: { 'content-type': 'text/event-stream' } })], { turnTimeoutMs: 30 });
     await expect(afterTool.run('slow')).rejects.toMatchObject({ code: 'pi_timeout', kind: 'took_too_long', userMessage: failureCopy.took_too_long.chat });
+    // A refused receipt from an earlier call must not hide that a later in-flight call may have happened.
+    const afterRefusalAndTool = setup([call => {
+      const grant = afterRefusalAndTool.registry.resolve(turnOf(call))!;
+      grant.receipts.push({ confirmation: 'Not done. Need confirmation.', action: true, failed: true });
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode(tool)); },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    }], { turnTimeoutMs: 30 });
+    await expect(afterRefusalAndTool.run('slow')).rejects.toMatchObject({
+      code: 'pi_timeout',
+      kind: 'took_too_long',
+      receipt: `Not done. Need confirmation. ${failureCopy.took_too_long.chat} ${failureCopy.reply_not_written.chat}`,
+    });
   });
 
   it('forgets a conversation Foundry no longer knows, so the next message starts a new one', async () => {

@@ -99,120 +99,6 @@ struct JarvisProactiveSettingsRow: View {
     }
 }
 
-struct JarvisRoutinesSettingsView: View {
-    @Environment(\.jarvisTheme) private var theme
-    let client: JarvisSettingsClient?
-    let language: JarvisAppLanguage
-    let readOnly: Bool
-    let onFailure: (Error) -> Void
-
-    @State private var routines: [JarvisRoutine] = []
-    @State private var hasLoaded = false
-    @State private var loadGeneration = 0
-    @State private var loading = true
-    @State private var error: String?
-    @State private var deleting = false
-
-    private func copy(_ key: JarvisSettingsLocalizationKey) -> String {
-        JarvisSettingsLocalization.string(key, language: language)
-    }
-
-    var body: some View {
-        JarvisList {
-            if let error {
-                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
-            }
-            if loading && !hasLoaded {
-                JarvisLoadingView(title: copy(.loading))
-            } else if hasLoaded && routines.isEmpty {
-                Text(copy(.noRoutines)).foregroundStyle(JarvisTextTone.secondary.style)
-            }
-            ForEach(routines) { routine in
-                HStack {
-                    VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
-                        Text(routine.title)
-                            .font(.body.weight(.medium))
-                        Text(routine.goal)
-                            .font(.subheadline)
-                            .foregroundStyle(JarvisTextTone.secondary.style)
-                    }
-                    Spacer()
-                    JarvisIconButton(
-                        title: copy(.delete),
-                        systemImage: "trash",
-                        identifier: "settings.routine.delete",
-                        isDisabled: readOnly || deleting,
-                        tint: .red
-                    ) { Task { await delete(routine) } }
-                    .accessibilityHint(readOnly ? copy(.readOnly) : "")
-                }
-                .frame(minHeight: JarvisSettingsMetrics.rowMinimumHeight)
-            }
-            if error != nil {
-                JarvisLabelledButton(title: copy(.retry), isDisabled: loading) { Task { await load(force: true) } }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .jarvisPageBackground()
-        .navigationTitle(copy(.routinesRow))
-        .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await load(force: true) }
-        .task {
-            if !hasLoaded { await load() }
-        }
-        .onDisappear { loadGeneration += 1; loading = false }
-
-    }
-
-    private func load(force: Bool = true) async {
-        guard !deleting else { return }
-        loadGeneration += 1
-        let generation = loadGeneration
-        defer { if loadGeneration == generation { loading = false } }
-        guard let client else {
-            error = copy(.unavailable)
-            loading = false
-            return
-        }
-        loading = true
-        let repository: JarvisRepository<[JarvisRoutine]> = await JarvisAppCache.repository(.settings, scope: "routines") { _ in
-            .modified(try await client.loadRoutines(), validator: nil)
-        }
-        guard !Task.isCancelled, loadGeneration == generation else { return }
-        for await update in repository.updates(force: force) {
-            guard !Task.isCancelled, loadGeneration == generation else { return }
-            switch update {
-            case .cached(let fresh, _), .fresh(let fresh):
-                routines = fresh
-                hasLoaded = true
-                error = nil
-            case .refreshing: break
-            case .failed(let failure, _):
-                error = copy(.loadFailed)
-                onFailure(failure)
-            }
-        }
-        loading = false
-    }
-
-    private func delete(_ routine: JarvisRoutine) async {
-        guard let client, !readOnly, !deleting else { return }
-        loadGeneration += 1
-        loading = false
-        deleting = true
-        error = nil
-        do {
-            try await client.deleteRoutine(id: routine.id)
-            routines.removeAll { $0.id == routine.id }
-            await JarvisAppCache.invalidate(.settings, scope: "routines")
-        } catch {
-            self.error = copy(.deleteFailed)
-            onFailure(error)
-        }
-        deleting = false
-    }
-}
-
 struct JarvisMemorySettingsView: View {
     @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
@@ -241,6 +127,10 @@ struct JarvisMemorySettingsView: View {
 
     var body: some View {
         JarvisList {
+            // Search sits in the list: the page has no system navigation bar to hold it (#2436).
+            JarvisSearchField(placeholder: copy(.memorySearch), text: $query, identifier: "settings.memory.search",
+                              clearTitle: "Clear search")
+                .onSubmit { Task { await load(reset: true, force: true) } }
             if let error {
                 Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
@@ -255,10 +145,10 @@ struct JarvisMemorySettingsView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         Text(memory.title)
-                            .font(.body.weight(.medium))
+                            .font(JarvisFont.font(.body, weight: .medium))
                             .foregroundStyle(JarvisTextTone.primary.style)
                         Text(memory.text)
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(2)
                     }
@@ -282,10 +172,7 @@ struct JarvisMemorySettingsView: View {
         }
         .listStyle(.insetGrouped)
         .jarvisPageBackground()
-        .navigationTitle(copy(.memoryRow))
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: copy(.memorySearch))
-        .onSubmit(of: .search) { Task { await load(reset: true, force: true) } }
+        .jarvisPushedPage(title: copy(.memoryRow))
         .onChange(of: query) { _, _ in
             loading = true
             loadingMore = false
@@ -655,7 +542,7 @@ struct JarvisTargetsSettingsView: View {
                         .accessibilityHint(targets?.bounds[key] == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
                     if let bound = targets?.bounds[key] {
                             Text("\(bound.min)–\(bound.max) \(localizedUnit(bound.unit))")
-                                .font(.footnote)
+                                .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                     } else if loading {
                         JarvisLoadingView(title: copy(.loading))
@@ -666,14 +553,9 @@ struct JarvisTargetsSettingsView: View {
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading || saving) { Task { await load(force: true) } }
             }
         }
-        .navigationTitle(copy(kind.screenTitle))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisSheetConfirmButton(title: copy(.save), isWorking: saving, isDisabled: readOnly || targets == nil || saving || !dirty || !valid) { Task { await save() } }
-                    .accessibilityHint(targets == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
-            }
-            .sharedBackgroundVisibility(.hidden)
+        .jarvisPushedPage(title: copy(kind.screenTitle)) {
+            JarvisSheetConfirmButton(title: copy(.save), isWorking: saving, isDisabled: readOnly || targets == nil || saving || !dirty || !valid) { Task { await save() } }
+                .accessibilityHint(targets == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
         }
         .task {
             if targets == nil { await load() }
@@ -831,8 +713,7 @@ struct JarvisHealthCredentialView: View {
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading) { Task { await load(force: true) } }
             }
         }
-        .navigationTitle(copy(.uploadCredentialRow))
-        .navigationBarTitleDisplayMode(.inline)
+        .jarvisPushedPage(title: copy(.uploadCredentialRow))
         .refreshable { await load(force: true) }
         .task {
             if credential == nil { await load() }
@@ -985,7 +866,7 @@ struct JarvisCredentialsSettingsView: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack {
                         Text(credentialTitle(credential.name))
-                            .font(.body.weight(.medium))
+                            .font(JarvisFont.font(.body, weight: .medium))
                         Spacer()
                         Text(statusTitle(credential.status))
                             .foregroundStyle(JarvisTextTone.secondary.style)

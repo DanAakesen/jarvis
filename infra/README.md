@@ -226,10 +226,10 @@ Deploy retries the idempotent teardown on every later infrastructure run while
 the switch remains explicitly `false`; a push-triggered teardown failure emits a
 warning and does not block the rest of infrastructure deployment.
 
-## Google Calendar and Gmail setup
+## Google Calendar, Gmail and Drive setup
 
 After the approved core deployment, Dan creates an OAuth **Desktop app** client
-in Google Cloud Console, enables the Gmail and Calendar APIs, and publishes the
+in Google Cloud Console, enables the Gmail, Calendar and Drive APIs, and publishes the
 consent screen **In production**. From Windows PowerShell 5.1 at the repository
 root, run `& .\infra\setup-google.ps1`. If a new scope is added, Dan must add it
 under Google Auth Platform **Data Access** and rerun the script to re-consent
@@ -238,6 +238,29 @@ client ID, client secret, and refresh token only in the deployed Key Vault, then
 removes the temporary Key Vault Secrets Officer assignment. It sets
 `JARVIS_GOOGLE_TIME_ZONE` as a nonsecret GitHub Actions variable; deploy `main`
 afterwards to enable the tools. The setup script lists the required consent scopes.
+
+**Google Drive (#2414).** The Drive tools need two more scopes:
+`https://www.googleapis.com/auth/drive.readonly` (search and read) and
+`https://www.googleapis.com/auth/drive.file` (only the files Jarvis creates,
+such as the Jarvis folder and the mail attachments filed in it). Jarvis never
+asks for the full `drive` scope. A sign-in from before these scopes keeps Gmail
+and Calendar working; each Drive tool then answers `needs_consent`. To connect
+Drive once:
+
+1. In Google Cloud Console, open the Jarvis project and enable the **Google
+   Drive API** (APIs & Services → Library).
+2. Under Google Auth Platform → **Data Access**, add the two Drive scopes above.
+3. From Windows PowerShell 5.1 at the repository root, run
+   `& .\infra\setup-google.ps1`, sign in as the owner and allow every listed
+   permission. The script replaces the `google-refresh-token` secret.
+4. Drive works after the backend's next access-token refresh, within an hour;
+   restart the backend revision to make it immediate.
+
+Drive caps are environment variables with defaults:
+`JARVIS_GOOGLE_DRIVE_MAX_FILE_MB` (20, the largest file read or filed),
+`JARVIS_GOOGLE_DRIVE_MAX_PDF_PAGES` (100, PDF pages read per file) and
+`JARVIS_GOOGLE_DRIVE_DAILY_DOWNLOAD_MB` (200, bytes downloaded from Drive and
+Gmail attachments per UTC day, counted per backend process).
 
 ## Apple Maps server setup
 

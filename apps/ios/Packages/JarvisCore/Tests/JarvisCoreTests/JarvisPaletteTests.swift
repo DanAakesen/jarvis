@@ -10,7 +10,7 @@ final class JarvisPaletteTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let phone = JarvisPalette(defaults: defaults), widget = JarvisPalette(defaults: defaults)
         XCTAssertEqual(phone.primaryHex, "FFB45C")
-        XCTAssertEqual(phone.secondaryHex, "52DCFA")
+        XCTAssertEqual(phone.secondaryHex, "5F9FF9")
 
         let changed = expectation(description: "SwiftUI reads invalidate on change")
         withObservationTracking {

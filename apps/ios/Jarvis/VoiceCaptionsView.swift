@@ -63,7 +63,7 @@ struct VoiceCaptionsView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: VoiceDesign.captionsHeight)
+        .frame(minHeight: VoiceDesign.captionsHeight, maxHeight: .infinity)
         .mask {
             VStack(spacing: 0) {
                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
@@ -111,7 +111,7 @@ struct VoiceCaptionsView: View {
                         .overlay(alignment: .bottomTrailing) {
                             if media.kind != .photo {
                                 JarvisIcon(media.kind == .video ? .videoFill : .rectangleOnRectangle)
-                                    .font(.caption2)
+                                    .font(JarvisFont.font(.micro))
                                     .foregroundStyle(.white)
                                     .jarvisPadding(.xxSmall)
                             }

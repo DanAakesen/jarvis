@@ -5,13 +5,15 @@ import {
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { isRecord, receiptName, type ToolReceipt } from './tool-receipt.js';
 import { hasCredentialMarker } from './memory-policy.js';
+import { recordWorkMirrorEmailChange } from '../google/calendar-mirror.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
 
 const getSettingsSchema = {
   type: 'object',
   properties: {
-    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'research', 'memory', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
+    area: { type: 'string', enum: ['identity', 'aboutMe', 'roles', 'voice', 'research', 'memory', 'calendar', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
   },
   additionalProperties: false,
 } as const;
@@ -49,6 +51,11 @@ export async function applySettingsPatch(
       request.jarvisPi !== 'turn') {
     throw new ToolRefusal('Personal Memory preferences can be changed in Settings or by the owner in Chat or Voice.');
   }
+  if (isObject(value) && isObject(value.calendar) &&
+      (Object.hasOwn(value.calendar, 'workMirrorEmail') || Object.hasOwn(value.calendar, 'workMirrorPrivate')) &&
+      request.jarvisPi !== 'turn') {
+    throw new ToolRefusal('Work calendar mirror settings can be changed in Settings or by the owner in Chat or Voice.');
+  }
   if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
     throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
   }
@@ -71,8 +78,12 @@ export async function applySettingsPatch(
     const embeddingModelChanged = acceptedPatch.roles?.embedding?.model !== undefined &&
       acceptedPatch.roles.embedding.model !== latest.roles.embedding.model;
     await store.write(acceptedPatch);
+    const workMirrorChanged = acceptedPatch.calendar?.workMirrorEmail !== undefined
+      ? await recordWorkMirrorEmailChange(store, latest.calendar.workMirrorEmail, acceptedPatch.calendar.workMirrorEmail)
+      : false;
     publishSettingsChanged(request.server);
     if (embeddingModelChanged) await request.server.onEmbeddingModelChanged?.(request.server.backgroundJobs);
+    if (workMirrorChanged) await request.server.onCalendarWorkMirrorChanged?.(request.server.backgroundJobs);
     return readSettings(store, catalogue);
   };
 
@@ -94,9 +105,77 @@ export const getCurrentLocationTool: JarvisTool = {
   },
 };
 
+function maskEmailAddress(email: string): string {
+  const clean = receiptName(email, 254);
+  if (!clean) return '***';
+  const at = clean.lastIndexOf('@');
+  if (at <= 0 || at === clean.length - 1) return '***';
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at + 1);
+  const visible = local.length > 1 ? Array.from(local)[0] ?? '' : '';
+  return `${visible}***@${domain}`;
+}
+
+const updateSettingsReceipt: ToolReceipt = {
+  intent(input) {
+    const patch = isRecord(input.settings) ? input.settings : undefined;
+    const keys = patch ? Object.keys(patch) : [];
+    const calendar = patch && isRecord(patch.calendar) ? patch.calendar : undefined;
+    if (keys.length === 1 && keys[0] === 'calendar' && calendar) {
+      const hasMirror = Object.hasOwn(calendar, 'workMirrorEmail') || Object.hasOwn(calendar, 'workMirrorPrivate');
+      const hasAlerts = Object.hasOwn(calendar, 'eventAlerts');
+      if (hasMirror && !hasAlerts) return 'update your work calendar mirror setting';
+      if (hasAlerts && !hasMirror) return 'update your calendar event alerts setting';
+      if (hasMirror && hasAlerts) return 'update your calendar mirror and event alert settings';
+    }
+    return 'update your Jarvis settings';
+  },
+  changed(result, input) {
+    const saved = isRecord(result.settings) ? result.settings : undefined;
+    const requested = isRecord(input.settings) ? input.settings : undefined;
+    if (!saved || !requested) return undefined;
+
+    const lines: string[] = [];
+    const requestedCalendar = isRecord(requested.calendar) ? requested.calendar : undefined;
+    const savedCalendar = isRecord(saved.calendar) ? saved.calendar : undefined;
+    let calendarHandled = false;
+    let otherRequested = Object.keys(requested).some((key) => key !== 'calendar' && Object.hasOwn(saved, key) && saved[key] !== undefined);
+
+    if (requestedCalendar && savedCalendar) {
+      if (Object.hasOwn(requestedCalendar, 'workMirrorEmail') && typeof requestedCalendar.workMirrorEmail === 'string' &&
+          typeof savedCalendar.workMirrorEmail === 'string' &&
+          savedCalendar.workMirrorEmail.trim().toLowerCase() === requestedCalendar.workMirrorEmail.trim().toLowerCase()) {
+        calendarHandled = true;
+        lines.push(savedCalendar.workMirrorEmail.trim()
+          ? `Work calendar mirror is on for ${maskEmailAddress(savedCalendar.workMirrorEmail)}.`
+          : 'Work calendar mirror is off.');
+      }
+      if (Object.hasOwn(requestedCalendar, 'workMirrorPrivate') && typeof requestedCalendar.workMirrorPrivate === 'boolean' &&
+          savedCalendar.workMirrorPrivate === requestedCalendar.workMirrorPrivate) {
+        calendarHandled = true;
+        lines.push(`Work calendar mirror private visibility is ${savedCalendar.workMirrorPrivate ? 'on' : 'off'}.`);
+      }
+      if (Object.hasOwn(requestedCalendar, 'eventAlerts') && typeof requestedCalendar.eventAlerts === 'boolean' &&
+          savedCalendar.eventAlerts === requestedCalendar.eventAlerts) {
+        calendarHandled = true;
+        lines.push(`Event alerts are ${savedCalendar.eventAlerts ? 'on' : 'off'}.`);
+      }
+      const hasOtherCalendarKey = Object.keys(requestedCalendar).some((key) =>
+        key !== 'workMirrorEmail' && key !== 'workMirrorPrivate' && key !== 'eventAlerts' &&
+        Object.hasOwn(savedCalendar, key) && savedCalendar[key] !== undefined);
+      if (hasOtherCalendarKey) otherRequested = true;
+    }
+
+    if (calendarHandled) {
+      return otherRequested ? `${lines.join(' ')} Other Jarvis settings were updated.` : lines.join(' ');
+    }
+    return otherRequested ? 'Updated your Jarvis settings.' : undefined;
+  },
+};
+
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
-  description: 'Read non-secret settings and valid options before updates. Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
+  description: 'Read non-secret settings and valid options before updates. Use the calendar area for work calendar mirror (calendar.workMirrorEmail, calendar.workMirrorPrivate) and phone event alerts (calendar.eventAlerts). Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
   inputSchema: getSettingsSchema,
   sensitive: true,
   async execute(input, request, signal) {
@@ -113,6 +192,7 @@ export const getSettingsTool: JarvisTool = {
       voice: [],
       research: ['researchDepths', 'researchSettings'],
       memory: ['memorySettings'],
+      calendar: [],
       timeouts: ['timeoutSettings'],
       appearance: ['themes', 'backgrounds', 'themeMotions', 'themeDensities'],
       personality: ['personalityResponseStyles'],
@@ -142,9 +222,10 @@ export const getSettingsTool: JarvisTool = {
 
 export const updateSettingsTool: JarvisTool = {
   name: 'update_settings',
-  description: 'Update supported non-secret Jarvis settings; read get_settings first when unsure of fields or values. Execute requested model-role and vision-budget changes directly.',
+  description: 'Update supported non-secret Jarvis settings; read get_settings first when unsure of fields or values. Use calendar.workMirrorEmail for the owner’s work email address (empty string disables it): the work calendar mirror invites that address to eligible personal primary-calendar events so the work calendar shows him busy (calendar.workMirrorPrivate, default true, marks them private) and never reads the work calendar or work mail. When the owner gives a work email without saying what for, either set calendar.workMirrorEmail or ask one short question first before saving it anywhere, and never say the mirror is saved unless this tool wrote calendar.workMirrorEmail. First save or changing calendar.workMirrorEmail triggers a bounded backfill sending invitations for up to 100 upcoming eligible events per pass (and update mail to any other guests on those events), so tell the owner what will happen. Use calendar.eventAlerts (boolean, default false) to turn calendar event alerts on or off: event alerts are iPhone push notifications shortly before a calendar event, not email and unrelated to the work email address. Execute requested model-role and vision-budget changes directly.',
   inputSchema: updateSettingsSchema,
   sensitive: true,
+  receipt: updateSettingsReceipt,
   async execute(input, request, signal) {
     if (!isObject(input) || !isObject(input.settings) || Object.keys(input).some((key) => key !== 'settings')) {
       throw new ToolRefusal('Provide a settings object with supported keys and values.');
@@ -156,7 +237,7 @@ export const updateSettingsTool: JarvisTool = {
 
 export const updateProfileTool: JarvisTool = {
   name: 'update_profile',
-  description: 'Update Jarvis Soul and/or Dan About me during an interactive Dan turn. Preserve existing meaning and cite the current Dan message. Set interview to false when Dan asks to stop morning profile questions, and true only if he asks to resume. Never call this from a background wake.',
+  description: 'Update Jarvis Soul and/or Dan About me during an interactive Dan turn. Preserve existing meaning and cite the current Dan message. Do not put the owner’s work email address in About me: use update_settings (calendar.workMirrorEmail) for the work calendar mirror instead. Set interview to false when Dan asks to stop morning profile questions, and true only if he asks to resume. Never call this from a background wake.',
   inputSchema: {
     type: 'object', minProperties: 1, additionalProperties: false,
     properties: {

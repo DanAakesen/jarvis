@@ -9,7 +9,47 @@ export type WindowsBrowserRequest =
   | { kind: 'act'; tabId: string; input: BrowserActionInput };
 export type WindowsBrowserFrame = WindowsBrowserRequest & { id: string; expiresAt: number; grant?: string };
 type Sender = (frame: WindowsBrowserFrame | { id: string; kind: 'cancel' }) => boolean;
-type Pending = { owner: string; session: string; tabId: string; settle: (success: boolean, value?: unknown) => void };
+type Pending = {
+  owner: string;
+  session: string;
+  tabId: string;
+  kind: WindowsBrowserRequest['kind'];
+  settle: (success: boolean, value?: unknown) => void;
+};
+
+function notPerformedReasonError(value: unknown): ToolRefusal | ToolFailure | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const reason = (value as Record<string, unknown>).reason;
+  if (typeof reason !== 'string') return undefined;
+  switch (reason) {
+    case 'sharing_ended':
+      return new ToolRefusal('Sharing ended for this tab. Ask Dan to share the tab again.');
+    case 'widget_mode':
+      return new ToolRefusal('The compact Windows widget has no internal browser pane. Offer Chrome or desktop Chat instead.');
+    case 'tab_limit':
+      return new ToolRefusal('The internal browser has reached its tab limit. Ask Dan to close a tab or use the external browser (Chrome).');
+    case 'pane_unavailable':
+      return new ToolFailure('The internal browser pane is currently unavailable.');
+    case 'tab_unavailable':
+      return new ToolRefusal('That internal browser tab is no longer available.');
+    case 'invalid_address':
+      return new ToolRefusal('The internal browser rejected that web address.');
+    case 'action_unavailable':
+      return new ToolRefusal('That action is not available in this internal browser tab.');
+    case 'tab_exists':
+      return new ToolRefusal('That internal browser tab already exists.');
+    case 'page_changed':
+      return new ToolFailure('The page changed before the action could run.');
+    case 'confirmation_required':
+      return new ToolRefusal('That action needs Dan’s confirmation before it can run in the internal browser, so nothing was performed.');
+    case 'covered':
+      return new ToolRefusal('That control is covered by another element on the page, so it was not clicked.');
+    case 'blocked':
+      return new ToolRefusal('The internal browser blocked this action because it targets a password, payment-card, or verification-code field or value, or a restricted frame.');
+    default:
+      return undefined;
+  }
+}
 
 /** DOM results stay in memory only for the authenticated call awaiting this receipt. */
 export class WindowsBrowserChannel {
@@ -27,11 +67,19 @@ export class WindowsBrowserChannel {
   async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
     signal.throwIfAborted();
     const connection = this.connections.get(session);
-    if (connection?.owner !== owner) throw new ToolRefusal('The originating Windows browser is disconnected.');
-    if (this.pending.size >= 16) throw new ToolRefusal('The Windows browser is busy.');
+    if (connection?.owner !== owner) throw new ToolRefusal('The originating internal browser is disconnected.');
+    if (this.pending.size >= 16) throw new ToolRefusal('The internal browser is busy.');
+    for (const existing of this.pending.values()) {
+      if (existing.session === session && existing.tabId === request.tabId) {
+        throw new ToolRefusal(existing.kind === 'open'
+          ? 'This internal browser tab is still loading. Wait for navigation to finish before starting another action.'
+          : 'This internal browser tab is busy with another operation. Wait for it to finish and try again.');
+      }
+    }
     const id = randomUUID();
     const expiresAt = Date.now() + 10_000;
     return new Promise((resolve, reject) => {
+      let sent = false;
       const stop = () => {
         if (!this.pending.has(id)) return;
         settle(false);
@@ -43,12 +91,31 @@ export class WindowsBrowserChannel {
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
         if (success) resolve(value);
-        else reject(new ToolFailure('The Windows browser did not confirm the requested operation.'));
+        else if (!sent) reject(new ToolFailure('The internal browser could not accept the requested operation.'));
+        else {
+          const notPerformed = notPerformedReasonError(value);
+          if (notPerformed) {
+            reject(notPerformed);
+          } else if (request.kind === 'open') {
+            reject(new ToolFailure(
+              'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
+              { outcomeUnknown: true },
+            ));
+          } else if (request.kind === 'act') {
+            reject(new ToolFailure(
+              'The internal browser did not confirm the page action; it may already have taken effect. Check the page before repeating it.',
+              { outcomeUnknown: true },
+            ));
+          } else {
+            reject(new ToolFailure('The internal browser did not return the page snapshot.'));
+          }
+        }
       };
-      this.pending.set(id, { owner, session, tabId: request.tabId, settle });
+      this.pending.set(id, { owner, session, tabId: request.tabId, kind: request.kind, settle });
       signal.addEventListener('abort', stop, { once: true });
       try {
-        if (!connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) })) stop();
+        sent = connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) });
+        if (!sent) stop();
       } catch { stop(); }
     });
   }

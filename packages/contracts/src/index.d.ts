@@ -12,17 +12,55 @@ export const defaultTiboResetWatch: Readonly<XWatch>;
 export function normalizeXWatchHandle(input: string): string | null;
 export function normalizeXWatches(value: unknown): XWatch[] | null;
 
+export declare const appearanceBuiltInThemeIds: readonly ['orange', 'red', 'teal', 'blue'];
+export type AppearanceBuiltInThemeId = typeof appearanceBuiltInThemeIds[number];
 export declare const appearanceSurfaceKeys: readonly ['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda'];
-export type AppearanceAppIcon = 'orange' | 'red' | 'teal' | 'violet';
-export declare const appearanceOrbPresets: readonly { readonly id: AppearanceAppIcon; readonly label: string; readonly primary: string }[];
+export type AppearanceAppIcon = AppearanceBuiltInThemeId | 'violet';
+export type AppearanceDensity = 'compact' | 'cosy' | 'standard' | 'spacious' | 'comfortable';
+export type AppearanceBuiltInThemeAccentPair = Readonly<{
+  accent: string;
+  'accent-secondary': string;
+}>;
+export declare const appearanceBuiltInThemeAccents: Readonly<Record<AppearanceBuiltInThemeId, AppearanceBuiltInThemeAccentPair>>;
+export declare const appearanceOrbPresets: readonly {
+  readonly id: AppearanceBuiltInThemeId;
+  readonly label: string;
+  readonly primary: string;
+  readonly secondary: string;
+}[];
+export declare const appearanceThemesMaxCount: 24;
+export declare const appearanceThemesMaxBytes: 32768;
+export type AppearanceSurfaceKey = typeof appearanceSurfaceKeys[number];
+export type AppearanceThemeValueKey =
+  | 'accent' | 'accent-secondary' | 'card-glow' | 'card-glow-color'
+  | 'gradient' | 'frost' | 'glass' | 'glow' | 'radius' | 'background' | 'app-icon';
+export declare const appearanceThemeValueKeys: readonly AppearanceThemeValueKey[];
+export type AppearanceThemeValues = {
+  accent?: string | null;
+  'accent-secondary'?: string | null;
+  'card-glow'?: 'primary' | 'secondary' | 'custom';
+  'card-glow-color'?: string | null;
+  gradient?: number;
+  frost?: number;
+  glass?: number;
+  glow?: number;
+  radius?: number;
+  background?: 'living-aurora' | 'daylight-studio';
+  'app-icon'?: AppearanceAppIcon;
+};
+export interface AppearanceTheme {
+  id: string;
+  name: string;
+  values: AppearanceThemeValues;
+}
 export declare const appearanceDefaults: Readonly<{
-  theme: 'light'; accent: '#FFB45C'; 'accent-secondary': '#52DCFA'; 'card-glow': 'primary';
-  'card-glow-color': '#FFB45C'; gradient: 50; frost: 20; glass: 65;
+  theme: 'system'; accent: '#FFB45C'; 'accent-secondary': '#5F9FF9'; 'card-glow': 'primary';
+  'card-glow-color': '#FFB45C'; gradient: 85; frost: 60; glass: 48;
   'app-icon': 'orange'; 'opening-screen': true; 'background-motion': true;
-  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 18; density: 'comfortable';
+  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 24; density: 'cosy';
+  themes: readonly AppearanceTheme[];
 }>;
 
-export type AppearanceSurfaceKey = typeof appearanceSurfaceKeys[number];
 export type AppearancePreferences = {
   theme: 'light' | 'dark' | 'system';
   'app-icon'?: AppearanceAppIcon;
@@ -37,35 +75,45 @@ export type AppearancePreferences = {
   glow?: number;
   motion?: 'full' | 'calm' | 'reduced';
   radius?: number;
-  density?: 'compact' | 'comfortable';
+  density?: AppearanceDensity;
   gradient?: number;
   frost?: number;
   glass?: number;
+  themes?: AppearanceTheme[];
+  'theme-id'?: string | null;
 } & Partial<Record<AppearanceSurfaceKey, string>>;
 export type AppearanceFieldSchema = {
-  readonly type: 'string' | 'boolean' | 'number' | 'integer' | readonly ['string', 'null'];
+  readonly type: 'string' | 'boolean' | 'number' | 'integer' | 'array' | readonly ['string', 'null'];
   readonly enum?: readonly string[];
   readonly minimum?: number;
   readonly maximum?: number;
   readonly pattern?: string;
+  readonly minLength?: number;
   readonly maxLength?: number;
+  readonly maxItems?: number;
+  readonly items?: Readonly<Record<string, unknown>>;
 };
 export interface AppearanceFieldDefinition {
   readonly group: 'basic' | 'advanced';
   readonly nativeEditor?: boolean;
   readonly label: { readonly en: string; readonly da: string };
-  readonly default: string | number | boolean | null;
+  readonly default: string | number | boolean | null | readonly AppearanceTheme[];
   readonly schema: AppearanceFieldSchema;
 }
 export declare const appearanceFieldRegistry: Readonly<Record<keyof AppearancePreferences, AppearanceFieldDefinition>>;
 export declare const appearanceFieldSchemas: Readonly<Record<keyof AppearancePreferences, AppearanceFieldSchema>>;
-export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color')[];
+export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color' | 'theme-id')[];
+export declare function isAppearanceThemeId(value: unknown): value is string;
+export declare function isAppearanceTheme(value: unknown): value is AppearanceTheme;
+export declare function isAppearanceThemes(value: unknown): value is AppearanceTheme[];
+export declare function isValidAppearanceThemeId(themeId: unknown, themes?: readonly AppearanceTheme[]): boolean;
 export declare function isAppearanceFieldValue(key: string, value: unknown): boolean;
 export interface AppearanceSnapshot {
   appearance: AppearancePreferences;
-  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint'>> & Record<AppearanceSurfaceKey | 'surface-tint', string | null>;
+  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint' | 'theme-id'>> & Record<AppearanceSurfaceKey | 'surface-tint' | 'theme-id', string | null>;
   options: {
     orbPresets: typeof appearanceOrbPresets;
+    builtInThemeAccents?: typeof appearanceBuiltInThemeAccents;
     fields: typeof appearanceFieldSchemas;
     registry?: typeof appearanceFieldRegistry;
   };
@@ -144,6 +192,11 @@ export const workoutSessionTypes: readonly [
   'chest_triceps_core', 'back_biceps_core', 'arms_shoulders', 'legs_core', 'cardio', 'other',
 ];
 export type WorkoutSessionType = typeof workoutSessionTypes[number];
+export const workoutHistoryDays: readonly [7, 14, 30, 90, 182, 365];
+export type WorkoutHistoryDays = typeof workoutHistoryDays[number];
+export function isWorkoutHistoryDays(value: unknown): value is WorkoutHistoryDays;
+export const workoutHistoryDefaultLimit: 50;
+export const workoutHistoryMaxLimit: 500;
 export interface TrainingWorkoutEntry {
   readonly id: string;
   readonly sessionType: WorkoutSessionType;
@@ -156,6 +209,10 @@ export interface TrainingWorkoutEntry {
   readonly updatedAt: string;
   readonly revision: number;
   readonly vault: 'synced' | 'pending';
+}
+export interface TrainingWorkoutsResponse {
+  readonly items: readonly TrainingWorkoutEntry[];
+  readonly hasMore: boolean;
 }
 export interface MaxLiftEntry {
   readonly id: string;
@@ -269,24 +326,6 @@ export const healthQuerySchema: Readonly<Record<string, unknown>>;
 export function isHealthQuery(value: unknown): value is HealthQuery;
 
 export const generatedViewVersion: 1;
-export const presenceModes: readonly ['present', 'away', 'on_the_move'];
-export type PresenceMode = typeof presenceModes[number];
-export const presenceSources: readonly ['manual', 'device', 'jarvis', 'browser'];
-export type PresenceSource = typeof presenceSources[number];
-export type PresenceUpdateSource = 'manual' | 'device';
-export interface PresenceUpdate {
-  mode: PresenceMode;
-  source?: PresenceUpdateSource;
-}
-export interface PresenceState {
-  mode: PresenceMode;
-  source: PresenceSource;
-  changedAt: string | null;
-  ignored?: 'recent_manual';
-}
-export const presenceUpdateSchema: Readonly<Record<string, unknown>>;
-export const presenceStateSchema: Readonly<Record<string, unknown>>;
-export function isPresenceState(value: unknown): value is PresenceState;
 export const modelRoles: readonly ['chat', 'vision', 'research', 'image', 'voice', 'embedding', 'codex', 'copilot'];
 export type ModelRole = typeof modelRoles[number];
 export const reasoningEfforts: readonly ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
@@ -328,6 +367,18 @@ export const memorySettingsSchema: Readonly<{
   minProperties: 1;
   additionalProperties: false;
   properties: Readonly<Record<keyof MemorySettings, Readonly<Record<string, unknown>>>>;
+}>;
+export interface CalendarSettings {
+  workMirrorEmail: string;
+  workMirrorPrivate: boolean;
+  /** Jarvis sends the alert before a calendar event itself (#2413). Off by default, so the phone's calendar app does not alert twice. */
+  eventAlerts: boolean;
+}
+export const calendarSettingsSchema: Readonly<{
+  type: 'object';
+  minProperties: 1;
+  additionalProperties: false;
+  properties: Readonly<Record<keyof CalendarSettings, Readonly<Record<string, unknown>>>>;
 }>;
 export interface HomeLocationSettings {
   city: string;

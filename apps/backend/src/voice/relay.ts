@@ -1,4 +1,5 @@
 import { WindowsVoiceVision } from './windows-vision.js';
+import { IphoneVoiceVision, type VoiceFrameCaptioner } from './iphone-vision.js';
 import { withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
@@ -77,6 +78,7 @@ interface OutputGroup {
 export interface VoiceRelayOptions {
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   readonly connect?: VoiceConnectionFactory;
+  readonly vision?: VoiceFrameCaptioner;
   readonly visionWatch?: Pick<VisionWatchService, 'registerVoice'>;
   readonly drainTimeoutMs?: number;
   readonly clock?: VoiceRelayClock;
@@ -172,6 +174,7 @@ function registerVoiceRoute(
   app: Parameters<BackendModule['registerRoutes']>[0],
   connect: VoiceConnectionFactory,
   getToken: VoiceRelayOptions['getToken'],
+  vision?: VoiceRelayOptions['vision'],
   visionWatch?: VoiceRelayOptions['visionWatch'],
   drainTimeoutMs = CLEAN_END_TIMEOUT_MS,
   clock: VoiceRelayClock = realClock,
@@ -326,6 +329,17 @@ function registerVoiceRoute(
       }
       browser.send(serialized, (error) => callback?.(error));
     };
+
+    const iphoneVision = vision
+      ? new IphoneVoiceVision({
+        captioner: vision,
+        ownerObjectId: request.principal.objectId,
+        getSessionId: () => sessionId,
+        sendClient,
+        clock,
+        log: (level, fields) => log[level](fields, 'visual.path'),
+      })
+      : undefined;
 
     const sendUpstream = (event: Record<string, unknown>): boolean => {
       if (upstream?.readyState !== WebSocket.OPEN || !providerReady) {
@@ -720,12 +734,17 @@ function registerVoiceRoute(
         textLength: turnText.length,
         language,
       }, 'voice.pi_turn_started');
-      if (group.windowsOrigin) piTurns.cancel();
-      const visualContext = group.windowsOrigin
-        ? await windowsVision.capture(sendClient, AbortSignal.any([signal, controller.signal]), turnText)
+      const captureSignal = AbortSignal.any([signal, controller.signal]);
+      if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
+      const iphoneCapture = !group.windowsOrigin && iphoneVision
+        ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
+      const visualContext = group.windowsOrigin
+        ? await windowsVision.capture(sendClient, captureSignal, turnText)
+        : iphoneCapture?.context;
       if (signal.aborted || controller.signal.aborted || !termination.isActive ||
           pendingDelegationGroup !== group) return;
+      iphoneCapture?.commit();
       piTurns.start({
         ...(visualContext ? {visualContext} : {}),
         text: turnText,
@@ -1037,6 +1056,7 @@ function registerVoiceRoute(
       pendingDelegation?.abort();
       piTurns.cancel();
       statusAnnouncer?.close();
+      iphoneVision?.close();
       unregisterVisionVoice?.();
       unregisterVisionVoice = undefined;
       if (activeOutput) {
@@ -1233,6 +1253,7 @@ function registerVoiceRoute(
         return;
       }
       if (windowsVision.receive(event)) return;
+      if (!windowsOrigin && iphoneVision?.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||
           event.type === 'jarvis.screen.context') {
         sendClient({
@@ -1324,6 +1345,7 @@ export function createVoiceRelayModule(options: VoiceRelayOptions): BackendModul
         app,
         options.connect,
         (_scope, signal) => credentialCache.get(signal),
+        options.vision,
         options.visionWatch,
         options.drainTimeoutMs,
         options.clock,

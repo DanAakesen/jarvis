@@ -6,12 +6,17 @@ enum JarvisSettingsMetrics {
     static let iconSize: CGFloat = 18
 }
 
-/// The four app-icon themes. Blue replaces violet (owner decision): it keeps the shared contract's `violet`
-/// id until the contract is renamed, so a stored violet opens as Blue and the backend accepts the choice.
+/// The four app-icon themes. Blue is written as `blue`; a `violet` stored by older builds opens as Blue.
 enum JarvisIconTheme: String, CaseIterable {
     case orange = "Orange", red = "Red", teal = "Teal", blue = "Blue"
 
-    var setting: String { self == .blue ? "violet" : rawValue.lowercased() }
+    var setting: String { rawValue.lowercased() }
+
+    init?(setting: String?) {
+        guard let normalized = JarvisThemeLibrary.normalizedIcon(setting),
+              let icon = Self.allCases.first(where: { $0.setting == normalized }) else { return nil }
+        self = icon
+    }
     var iconName: String? { self == .orange ? nil : "Orb" + rawValue }
     /// The design's theme swatch (`project/tokens.json`).
     var primary: String {
@@ -137,7 +142,7 @@ enum JarvisSettingsCopy {
     static let groupPhoneNote = "Appearance, notifications, location"
     static let groupAccount = "Account"
 
-    static let instructionsNote = "Soul, About me, presence, daily brief"
+    static let instructionsNote = "Soul, About me, standing instruction, daily brief"
     static let minimiseWindows = "Minimise windows for voice"
     static let minimiseWindowsNote = "On the PC, when voice starts"
     static let memory = "Memory"
@@ -151,7 +156,6 @@ enum JarvisSettingsCopy {
     static let memoryUnavailable = "Memory settings are not in this account's settings yet."
     static let proactive = "Proactive"
     static let savedMemories = "Saved memories"
-    static let routines = "Routines"
 
     static let chatModel = "Chat model"
     static let reasoning = "Reasoning"
@@ -185,23 +189,43 @@ enum JarvisSettingsCopy {
     static let primary = "Primary"
     static let secondary = "Secondary"
     static let mode = "Mode"
+    static let cardGlow = "Card glow"
     static let glow = "Glow"
+    static let glowNote = "The corner glow on cards"
     static let density = "Density"
     static let corners = "Corners"
+    static func cornersNote(_ points: Int) -> String { "Cards are drawn at \(points) pt" }
     static let gradient = "Gradient"
+    static let gradientNote = "How strongly accents glow and fade"
     static let glass = "Glass"
+    static let glassNote = "How much the floating bar, dock, menus and sheets let the page through"
     static let frost = "Frost"
+    static let frostNote = "How much the page behind them is blurred"
     static let motion = "Motion"
+    static let motionNote = "Calm is slower and still; Reduced moves nothing"
+    static let background = "Background"
+    static let backgroundNote = "Living drifts the dot grid; Studio is an even page"
+    static let backgroundLiving = "Living"
+    static let backgroundStudio = "Studio"
     static let backgroundMotion = "Background motion"
     static let backgroundMotionNote = "The dot grid drifting behind the panels"
     static let openingScreen = "Opening screen"
     static let openingScreenNote = "Shown when the app starts"
-    static let moreAppearance = "More appearance"
-    static let moreAppearanceNote = "Colours for single cards and other fine detail"
     static let appearance = "Appearance"
     static let glowColour = "Glow colour"
     static let dials = "Surfaces"
-    static let resetAppearance = "Reset surfaces and motion"
+    static let resetAppearance = "Reset appearance"
+    static let editTheme = "Edit theme"
+    static let themeName = "Name"
+    static let themeNamePlaceholder = "Theme name"
+    static let themeSavesLook = "Saving keeps these colours with the current glow, gradient, frost, glass and corners."
+    static let themesFull = "24 saved themes is the limit. Delete one first."
+    static let resetToOriginal = "Reset to original"
+    static let themeGone = "That theme no longer exists. The saved theme is shown again."
+    static let themeNotSaved = "The theme could not be saved. The saved themes are shown again."
+    static let changeRefused = "Jarvis refused that change. The saved value is shown again."
+    static let save = "Save"
+    static let delete = "Delete"
     static let notSyncedKept = "Kept on this iPhone, not synced yet."
 
     static let instructions = "Instructions"
@@ -226,7 +250,6 @@ enum JarvisSettingsCopy {
     static let appearanceNote = "Theme, mode and surfaces"
     static let proactiveNote = "Checks, sources and budget"
     static let savedMemoriesNote = "What Jarvis has kept"
-    static let routinesNote = "Daily and weekly routines"
     static let modelsNote = "Chat model and coding agents"
     static let roleModelsNote = "A model for each role"
     static let deploymentsNote = "Model deployments"

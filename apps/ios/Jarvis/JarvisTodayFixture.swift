@@ -46,17 +46,10 @@ struct JarvisTodayFixture {
         return try? JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: Data(json.utf8))
     }
 
-    var maxBriefLines: Int {
-        let value = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--home-brief-lines=") }
-            .flatMap { Int($0.dropFirst("--home-brief-lines=".count)) } ?? 3
-        return min(6, max(1, value))
-    }
+    /// The brief only gives the Today card its "Brief 14:30" time; its text is not shown on Home.
     func brief() -> JarvisHomeBrief {
-        let long = ProcessInfo.processInfo.arguments.contains("--home-brief-long")
-        let text = "Design review starts at 15:00. You have two tasks due today."
-        return JarvisHomeBrief(text: long ? Array(repeating: text, count: 8).joined(separator: " ") : text,
-            maxVisibleLines: maxBriefLines,
-            generatedAt: "2026-11-02T13:30:00Z", highlights: ["Design review"])
+        JarvisHomeBrief(text: "Design review starts at 15:00. You have two tasks due today.",
+                        generatedAt: "2026-11-02T13:30:00Z", highlights: ["Design review"])
     }
 
     /// Monday 2 November 2026, 14:30 in Copenhagen.
@@ -102,12 +95,12 @@ struct JarvisTodayFixture {
             JarvisGymLogEntry(
                 performedAt: date(2, 7),
                 session: .chest,
-                lift: JarvisGymLift(exercise: "Bench press", weightKg: 80, reps: 5, sets: 3), durationMinutes: 48
+                muscleGroups: [.chest, .triceps, .core], durationMinutes: 48
             ),
-            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, durationMinutes: 51),
+            JarvisGymLogEntry(performedAt: date(1, 18), session: .back, muscleGroups: [.back, .biceps], durationMinutes: 51),
             JarvisGymLogEntry(
                 performedAt: calendar.date(byAdding: .day, value: -3, to: date(2, 18)) ?? now,
-                session: .legs, durationMinutes: 54
+                session: .legs, muscleGroups: [.quads, .hamstrings, .calves], durationMinutes: 54
             ),
         ]
         return JarvisTodayFixture(
@@ -121,8 +114,7 @@ struct JarvisTodayFixture {
     }
 }
 
-/// Stands in for the vault in the fixture run so the gym sheet can show its saved state.
+/// Stands in for the server in the fixture run.
 struct JarvisFixtureGymLogStore: JarvisGymLogStore {
-    func save(_ entry: JarvisGymLogEntry) async throws {}
     func entries(since: Date) async throws -> [JarvisGymLogEntry] { [] }
 }

@@ -1,19 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import { compileWatchInterests, compileXInterest } from './x-watch-interest.js';
-import { desiredWatchRules, matchWatchPost } from './x-watch-rules.js';
+import { defaultTiboResetWatch } from '@jarvis/contracts';
+import { desiredWatchRules, matchWatchPost, personRule } from './x-watch-rules.js';
 
 describe('X interest matching', () => {
+  it('follows a person with one wordless rule, sends every post to PI review and keeps exclusions and the reset alert', () => {
+    const first = { id: 'first', handle: 'example', interest: 'Foundry pricing but not hiring', enabled: true, delivery: 'push' as const };
+    const second = { ...first, id: 'second', interest: 'Anything about the harness', delivery: 'inbox' as const };
+    const reset = { ...defaultTiboResetWatch };
+    const rules = desiredWatchRules({ watches: [first, second, reset] });
+    expect([...rules.keys()]).toEqual([personRule('example'), expect.stringMatching(/^from:thsottiaux \(reset /u)]);
+    expect(personRule('a23456789012345').length).toBeLessThanOrEqual(46);
+    const post = { id: '112', text: 'Lunch was good today.', authorId: '44', createdAt: '2026-01-03T10:00:00Z' };
+    expect(matchWatchPost(post, [rules.get(personRule('example'))!])).toMatchObject({
+      semanticReviewCandidate: true, watchIds: ['first', 'second'], push: true, title: 'Post candidate for @example',
+    });
+    expect(matchWatchPost({ ...post, text: 'We are hiring.' }, [rules.get(personRule('example'))!])).toMatchObject({ watchIds: ['second'] });
+    const resetPost = { ...post, authorId: '1953337039510003712', text: 'Global reset tomorrow around 4pm PST.' };
+    expect(matchWatchPost(resetPost, [...rules.values()])).toMatchObject({ reset: true, watchIds: ['tibo-resets'] });
+  });
   it('accepts a single subject in a multi-paragraph watch and combines overlapping subscriptions into one notice', () => {
     const watches = [
       { id: 'person', handle: 'example', interest: 'Foundry news, new models available and updates to the managed harness.\n\nInterviews with the lead designer', enabled: true, delivery: 'inbox' as const },
       { id: 'topic', handle: null, interest: 'Foundry news', enabled: true, delivery: 'push' as const },
     ];
     const rules = [...desiredWatchRules({ watches }).values()];
-    const matching = rules.filter(rule => rule.value.includes('"foundry"'));
     const post = { id: '111', text: 'Foundry added mobile handoffs today.', authorId: '44', createdAt: '2026-01-03T10:00:00Z' };
-    expect(matchWatchPost(post, matching)).toMatchObject({ watchIds: ['person', 'topic'], push: true });
+    // An exact topic match takes precedence over a person candidate for the same post, as before.
+    expect(matchWatchPost(post, rules)).toMatchObject({ watchIds: ['topic'], push: true });
+    expect(matchWatchPost(post, rules)?.semanticReviewCandidate).toBeUndefined();
     expect(matchWatchPost({ ...post, text: 'The cafeteria is open.' }, [])).toBeNull();
-    expect(rules.filter(rule => rule.criteria.some(c => c.watch.id === 'person')).every(rule => rule.value.startsWith('from:example '))).toBe(true);
     const excluded = compileWatchInterests('"red, green", Foundry but not pricing');
     expect(excluded).toHaveLength(2);
     expect(excluded.some(rule => rule.matches('Foundry pricing'))).toBe(false);

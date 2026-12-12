@@ -1,5 +1,7 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
+import { readWorkMirrorSettingsSafe } from '../../google/calendar-mirror.js';
 import { gmailHeaders, travelLegIds } from '../../google/tools.js';
 import { readCalendarEvents, type CalendarEvent } from '../../proactive/sources/calendar-reader.js';
 import { decodeHeaderWords, senderName } from '../../proactive/sources/mail.js';
@@ -195,6 +197,58 @@ async function readComingUpMail(google: GoogleApiClient, dates: readonly string[
   }
 }
 
+/** The most messages the scheduled look lists of the mail since the previous look, and how far back it looks at most. */
+export const MAIL_SINCE_LOOK_MAX = 20;
+export const MAIL_SINCE_LOOK_MAX_HOURS = 24;
+
+/**
+ * What the 07:00 and 18:00 looks (and Check now) get of the mail that arrived since the previous look (#2412): sender, subject and
+ * arrival only, no snippet and no body, newest first, at most `MAIL_SINCE_LOOK_MAX` messages of the inbox outside the promotions
+ * and social tabs. An event wake about such a mail now stays quiet unless it acted or the mail needs Dan, so this is where the rest
+ * is picked up. What a wake already told him is in Already told; the look names what is worth knowing and skips the rest.
+ */
+export async function readMailSinceLook(google: GoogleApiClient, since: Date, signal: AbortSignal): Promise<string> {
+  const from = since.toISOString();
+  try {
+    const session = await google.openReadSession?.('gmail', signal);
+    const get: Get = session?.get ?? ((path: string) => google.request('gmail', path, { method: 'GET', signal }));
+    const params = new URLSearchParams({
+      q: `in:inbox -category:promotions -category:social after:${Math.floor(since.getTime() / 1_000)}`,
+      maxResults: String(MAIL_SINCE_LOOK_MAX), fields: 'messages(id),nextPageToken',
+    });
+    const listing = await get(`/users/me/messages?${params}`);
+    if (listing.messages !== undefined && !Array.isArray(listing.messages)) throw new TypeError('Invalid Gmail response');
+    const ids = ((listing.messages ?? []) as unknown[]).map(record)
+      .flatMap((item) => typeof item?.id === 'string' && item.id.length <= 512 ? [item.id] : []).slice(0, MAIL_SINCE_LOOK_MAX);
+    if (!ids.length) return `Mail since the previous look (${from}): none arrived in the inbox.`;
+    const reads = await Promise.allSettled(ids.map(async (id) => {
+      const query = new URLSearchParams({ format: 'metadata', fields: 'id,internalDate,payload(headers(name,value))' });
+      query.append('metadataHeaders', 'From');
+      query.append('metadataHeaders', 'Subject');
+      const message = await get(`/users/me/messages/${encodeURIComponent(id)}?${query}`);
+      const headers = gmailHeaders(message);
+      const sender = senderName(headers.from ?? '') ?? 'unknown sender';
+      const subject = cleanSourceText(decodeHeaderWords(headers.subject ?? '(no subject)'), 160);
+      if (hasCredentialMarker(sender) || hasCredentialMarker(subject)) return undefined;
+      const arrived = Number(message.internalDate);
+      return { from: sender, subject, arrived: Number.isFinite(arrived) && arrived > 0 ? new Date(arrived).toISOString() : null };
+    }));
+    const failed = reads.filter(({ status }) => status === 'rejected').length;
+    if (failed === reads.length) return 'Mail since the previous look is unavailable (read_failed); this look cannot say what arrived quietly.';
+    const rows = reads.flatMap((read) => read.status === 'fulfilled' && read.value ? [read.value] : []);
+    const withheld = reads.length - failed - rows.length;
+    const notes = [
+      ...(typeof listing.nextPageToken === 'string' ? [`More arrived than the ${MAIL_SINCE_LOOK_MAX} shown.`] : []),
+      ...(failed ? [`${failed} message${failed === 1 ? '' : 's'} could not be read.`] : []),
+      ...(withheld ? [`${withheld} message${withheld === 1 ? ' is' : 's are'} left out because ${withheld === 1 ? 'it carries' : 'they carry'} a credential marker.`] : []),
+    ].join(' ');
+    return `Mail since the previous look (source data: inbox mail that arrived since ${from}, newest first, as sender, subject and arrival; most was left quiet when it came): ${JSON.stringify(rows)}${notes ? ` ${notes}` : ''}` +
+      ' In this look’s message name in a line each one worth Dan’s knowing that Already told and this look’s own changes do not cover (a reply or action he owes, a date, a change), and skip the rest; never a line per mail.';
+  } catch (error) {
+    return `Mail since the previous look is unavailable (${sourceFailureReason(error, signal)}); this look cannot say what arrived quietly.`;
+  }
+}
+
 /** How far after these days a leg back is looked for, so a stay that ends later still shows whether PI's travel back exists. */
 const LATER_TRAVEL_DAYS = 14;
 /** `readCalendarEvents` returns at most this many; a full read may have left a leg back out. */
@@ -230,12 +284,25 @@ async function travelMarks(google: GoogleApiClient, events: readonly CalendarEve
   return { legs, blocks, laterUnread };
 }
 
-async function readComingUpCalendar(google: GoogleApiClient, now: Date, dates: readonly string[], signal: AbortSignal) {
+async function readComingUpCalendar(
+  google: GoogleApiClient,
+  now: Date,
+  dates: readonly string[],
+  signal: AbortSignal,
+  settingsStore?: SettingsStore,
+) {
   const days = dates.join(', ');
   try {
+    const mirror = await readWorkMirrorSettingsSafe(settingsStore);
     const until = copenhagenDateStart(shiftDate(dates.at(-1)!, 1));
     // Free events count: Google marks an all-day event, such as a stay, as free by default.
-    const events = await readCalendarEvents(google, { from: copenhagenDateStart(dates[0]!), to: until, signal, includeFree: true });
+    const events = await readCalendarEvents(google, {
+      from: copenhagenDateStart(dates[0]!),
+      to: until,
+      signal,
+      includeFree: true,
+      ...(mirror.guardEmails.length ? { mirrorEmail: mirror.guardEmails } : {}),
+    });
     const observedAt = now.toISOString();
     const { legs, blocks, laterUnread } = await travelMarks(google, events, until, signal);
     const rows = events.map((event) => ({ event, fact: calendarFact(event, 'Calendar', observedAt) }))
@@ -264,10 +331,10 @@ async function readComingUpCalendar(google: GoogleApiClient, now: Date, dates: r
  * the calendar the wake is told that the comparison could not be made.
  */
 export async function readComingUp(google: GoogleApiClient, now: Date, signal: AbortSignal,
-  sources: { readonly calendar: boolean; readonly mail: boolean }): Promise<string[]> {
+  sources: { readonly calendar: boolean; readonly mail: boolean }, settingsStore?: SettingsStore): Promise<string[]> {
   const dates = comingUpDates(now);
   const [calendar, mail] = await Promise.all([
-    sources.calendar ? readComingUpCalendar(google, now, dates, signal) : undefined,
+    sources.calendar ? readComingUpCalendar(google, now, dates, signal, settingsStore) : undefined,
     sources.mail ? readComingUpMail(google, dates, signal) : undefined,
   ]);
   const compare = mail?.state !== 'rows' ? []

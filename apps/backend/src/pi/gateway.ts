@@ -487,7 +487,8 @@ function actionUnverified(turn: ResponseTurn): boolean {
 /** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
 function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
   if (!turn) return error;
-  const uncertain = actionUnverified(turn);
+  const hasSuccessfulReceipt = turn.grant.receipts.some(receipt => !receipt.failed);
+  const uncertain = actionUnverified(turn) || (error.kind === 'took_too_long' && !hasSuccessfulReceipt);
   const actions = turn.grant.receipts.filter(receipt => receipt.action);
   // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
   const receipts = actions.length > 0 ? actions : turn.grant.receipts.slice(-1);
@@ -1250,9 +1251,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes = [personalContextNote];
     if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
-    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
-    if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
-      notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
+    const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');
+    const typedTabShared = Boolean(input.windowsTabShared && input.windowsSurface === 'browser');
+    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface, typedTabShared || voiceTabShared));
+    if (voiceTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this call. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome). For look-only questions ("can you see?", "what is on this page"), make ONE call with mode "observe" and answer directly from its observed data without calling again. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
+    } else if (typedTabShared) {
+      notes.push('[The owner shared the originating internal browser tab for this turn. "The browser", "the browser window", "this page" and "what I’m looking at" mean that shared internal browser tab. By default, navigation ("go to", "open", "show me") and supported page tasks stay in that shared internal browser tab via browser_do or browser_do_shared (pass url to navigate it): it can navigate, read, scroll, wait, click any listed control (links, buttons, checkboxes, radios, textboxes to focus; use select for native dropdowns), type an exact quoted value from the goal (replaces the field’s content) and submit by clicking the page’s own button, select quoted options, type an exact quoted value into the focused editable field (type_focused), and send supported keys (Tab, Escape, Backspace, Home, End, PageUp, PageDown, arrows, printable ASCII alone or with Shift, Ctrl+A). Pressing Enter, Space, Delete or Ctrl+Enter and irreversible clicks require confirmation and are not available yet (refused rather than performed); password, payment-card and code fields and values are never available; unsupported shortcuts (Alt, Win, F1–F12, Insert, other Ctrl chords) and Dan’s sign-ins are unavailable: for anything needing those or submitting without a page button, tell Dan so and ask whether to use the external browser (Chrome) instead of switching silently. For look-only questions ("can you see it", "what is on this page", summarise, read), make ONE call with mode "observe" and answer directly from its observed data without calling again; use mode "act" (the default) when navigating, clicking, typing or changing the page. Do not use pc_browser_tabs or Chrome for that page. Use browser_do with surface "chrome" ONLY when Dan explicitly asks for the external browser (Chrome). If sharing ends, ask the owner to share again.]');
     }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
@@ -1274,8 +1279,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let rounds = 1;
     let timeoutFailure: PiGatewayError | undefined;
     const deadlineFailure = () => {
+      const hasSuccessfulReceipt = turn !== undefined && turn.grant.receipts.some(receipt => !receipt.failed);
       const actionPossible = turn !== undefined && (actionUnverified(turn) ||
-        (turn.grant.receipts.length === 0 && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
+        (!hasSuccessfulReceipt && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
       return timeoutFailure ??= withRecordedOutcome(new PiGatewayError('pi_timeout', actionPossible ? 'took_too_long' : 'took_too_long_clean', {
         cause: deadline.reason, detail: 'turn_deadline',
       }), turn);
@@ -1395,7 +1401,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
           if (segment.trim() && Array.from(segment).length <= 500) {
             yield { type: boundaries === 0 ? 'acknowledgment' : 'commentary', text: segment };
             boundaries += 1;
-          } else if (segment.trim()) retainedReply = true;
+          } else if (segment.trim()) {
+            retainedReply = true;
+          }
           segment = '';
         } else if (event.kind === 'round_calls') {
           nativeCalls += event.native;

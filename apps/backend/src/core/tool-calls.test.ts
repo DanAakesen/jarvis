@@ -32,8 +32,99 @@ describe('the confirmation of a failed or refused tool call', () => {
       .toBe('Apple Maps found no matches within 10 km.');
   });
 
-  it('is unchanged for a successful call', () => {
-    expect(confirmToolCall('weather', 'ok', {})).toBe('Done: weather succeeded.');
+  it('names which browser was used in plain words for browser_do and browser_do_shared', () => {
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'completed',
+      acted: false,
+      browser: 'shared internal browser tab',
+      observed: { title: 'Docs', url: 'https://example.org', elements: [] },
+    })).toBe('Observed the shared internal browser tab; nothing was clicked or changed.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'not_completed',
+      acted: false,
+      browser: 'shared internal browser tab',
+      observed: { title: 'Docs', url: 'https://example.org', elements: [] },
+    })).toBe('Not done. Could not complete the browser task in the shared internal browser tab; nothing was clicked or changed.');
+    expect(confirmToolCall('browser_do_shared', 'ok', {
+      status: 'completed',
+      browser: 'shared internal browser tab',
+    })).toBe('Completed the browser task in the shared internal browser tab.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'completed',
+      browser: 'internal browser',
+    })).toBe('Completed the browser task in the internal browser.');
+    expect(confirmToolCall('browser_do', 'ok', {
+      status: 'completed',
+      browser: 'external browser (Chrome)',
+    })).toBe('Completed the browser task in the external browser (Chrome).');
+    expect(confirmToolCall('browser_do', 'error', {
+      error: 'Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.',
+      outcomeUnknown: true,
+    })).toBe('Opened https://www.youtube.com/ in the external browser (Chrome), but reading the page failed: The PC could not complete that command.');
+  });
+
+  it('says Looked it up for declared reads and falls back neutrally for unreceipted writes', () => {
+    expect(confirmToolCall('weather', 'ok', {}, { effect: 'read' })).toBe('Looked it up.');
+    expect(confirmToolCall('get_settings', 'ok', {})).toBe('Looked it up.');
+    expect(confirmToolCall('custom_write_tool', 'ok', { ok: true })).toBe('custom_write_tool answered.');
+    expect(confirmToolCall('custom_write_tool', 'ok', { status: 'completed' })).toBe('custom_write_tool answered.');
+  });
+
+  it('uses a tool’s declared receipt when present, and never says Done without proof', () => {
+    const receipt = {
+      intent: () => 'send the update',
+      changed: (result: Record<string, unknown>) => (typeof result.id === 'string' ? `Sent update ${result.id}.` : undefined),
+    };
+    expect(confirmToolCall('custom_send', 'ok', { id: 'u1' }, { effect: 'action', receipt, input: {} })).toBe('Sent update u1.');
+    expect(confirmToolCall('custom_send', 'ok', { status: 'unverified' }, { effect: 'action', receipt, input: {} }))
+      .toContain('may have');
+    expect(confirmToolCall('custom_send', 'ok', { changed: false }, { effect: 'action', receipt, input: {} }))
+      .toBe('Nothing was changed.');
+    expect(confirmToolCall('custom_send', 'ok', {}, { effect: 'action', receipt, input: {} }))
+      .toBe('Nothing was changed.');
+  });
+
+  it('reports not-logged meals, requested/queued work, unchanged/replayed writes, and unavailable reads honestly', () => {
+    expect(confirmToolCall('health_food', 'ok', {
+      status: 'needs_estimate',
+      intakeLogged: false,
+      presentation: 'Meal not logged. Estimate the portion and nutrients first, then ask to confirm.',
+    })).toBe('Meal not logged. Estimate the portion and nutrients first, then ask to confirm.');
+    expect(confirmToolCall('health_food', 'ok', { status: 'needs_label_or_estimate', intakeLogged: false }))
+      .toMatch(/not logged/iu);
+    expect(confirmToolCall('health_food_review', 'ok', { status: 'declined', intakeLogged: false }))
+      .toMatch(/^Not done\./u);
+    expect(confirmToolCall('backend_sleep', 'ok', { status: 'requested' })).toBe('Requested; not finished yet.');
+    expect(confirmToolCall('steer_task', 'ok', { id: 'task-1', state: 'running', status: 'queued' }))
+      .toBe('Queued for the worker.');
+    expect(confirmToolCall('owner_reminders', 'ok', { operation: 'create', created: false }))
+      .toBe('Already there; nothing was changed.');
+    expect(confirmToolCall('proactive_x_watch', 'ok', { status: 'already_exists' }))
+      .toBe('Already there; nothing was changed.');
+    expect(confirmToolCall('azure_storage_queue_create', 'ok', { created: false }))
+      .toBe('Already there; nothing was changed.');
+    expect(confirmToolCall('mail_send', 'ok', { status: 'completed', replayed: true }))
+      .toBe('Already handled; nothing was changed.');
+    expect(confirmToolCall('calendar_create_event', 'ok', { status: 'completed', replayed: true }))
+      .toBe('Already handled; nothing was changed.');
+    expect(confirmToolCall('gym_lifts', 'ok', { status: 'unavailable', reason: 'Max lift history is temporarily unavailable.' }, { effect: 'read' }))
+      .toBe('Not done. Max lift history is temporarily unavailable.');
+    expect(confirmToolCall('pi_note', 'ok', { path: 'PI/Notes/Deploys.md', created: false, changed: true }, { effect: 'action' }))
+      .toBe('pi_note answered.');
+    expect(confirmToolCall('weather', 'ok', { status: 'failed', reason: 'Provider returned 502.' }, { effect: 'read' }))
+      .toBe('Could not look it up. Provider returned 502.');
+    expect(confirmToolCall('weather', 'ok', { status: 'timeout' }, { effect: 'read' }))
+      .toBe('Could not look it up.');
+    expect(confirmToolCall('weather', 'ok', { status: 'error' }, { effect: 'read' }))
+      .toBe('Could not look it up.');
+    expect(confirmToolCall('show_in_chat', 'ok', { blockId: 'b1', confirmation: 'The block will appear under your reply.' }, { effect: 'read' }))
+      .toBe('The block will appear under your reply.');
+    expect(confirmToolCall('workspaces_open', 'ok', { id: 'w1', opened: true }, { effect: 'read' }))
+      .toBe('Shown.');
+    expect(confirmToolCall('folio_open', 'ok', { id: 'f1', attached: true, confirmation: 'Visual saved in Chat.' }, { effect: 'read' }))
+      .toBe('Visual saved in Chat.');
+    expect(confirmToolCall('pin_restore', 'ok', { viewId: 'v1', restored: true }, { effect: 'read' }))
+      .toBe('Shown.');
   });
 });
 

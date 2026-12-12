@@ -59,6 +59,7 @@ import type { BackendModule } from './modules.js';
 import {
   createVoiceRelayModule,
 } from './voice/relay.js';
+import { createVoiceFrameCaptioner } from './voice/iphone-vision.js';
 import {
   createFoundryVoiceAgentConnector,
   normalizeFoundryProjectEndpoint,
@@ -75,9 +76,7 @@ import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
-import { createJevRecipePlanner } from './core/task-recipes.js';
 import { createRecipeModule } from './core/recipe-management.js';
-import { createRecipeStore } from './database/recipe-store.js';
 import { SandboxHeartbeat } from './factory/heartbeat.js';
 import { TaskDispatcher } from './factory/dispatcher.js';
 import { runCodexRenewalOnce, startHealthCodexRenewalJob } from './credentials/codex-renewal.js';
@@ -157,7 +156,6 @@ import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createWatches } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
 import { createStorageQueueTools } from './pi/storage-queue-tools.js';
-import { defaultAwayModeState } from './core/away-mode.js';
 import { createInboxStatusRoute } from './inbox/status.js';
 import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
@@ -176,8 +174,11 @@ import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
 import { createGoogleApiClient } from './google/api-client.js';
+import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
 import { createGoogleModule } from './google/tools.js';
+import { createGoogleDriveModule } from './google/drive-tools.js';
+import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
 import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
@@ -194,7 +195,6 @@ import { createOwnerInteractionService } from './core/owner-interactions.js';
 import { createAzureWatchTranscriber, SPEECH_AUTH_SCOPE } from './voice/watch-transcription.js';
 import { createVoiceCredentialCache } from './voice/credential-cache.js';
 import { createWatchCredentialStore, WatchCredentials } from './auth/watch-credential.js';
-import { createAwayModeStore } from './database/away-mode-store.js';
 import { createImageGenerationModule } from './core/image-generation.js';
 import { WorkspaceArtifactStore } from './database/workspace-artifact-store.js';
 import { attachmentRetentionDays, ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -236,7 +236,7 @@ import { registerProactive } from './proactive/composition.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSearchTool } from './pi/x-search-tool.js';
-import { createXSource, searchRecentX } from './proactive/sources/x.js';
+import { createXStreamSource, searchRecentX } from './proactive/sources/x.js';
 import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
@@ -367,13 +367,6 @@ try {
     const event = workerEvent(taskEvent, new Date());
     if (event) enqueueProactiveEvent(event);
   });
-  const awayModeStore = database
-    ? createAwayModeStore(database.pool, (state) => nowEventHub.publish({
-      type: 'mode_changed',
-      mode: state.mode,
-      away: state.mode !== 'present',
-    }))
-    : undefined;
   const alertNotifier = createAlertNotifier(telemetry);
   const credentialStatusStore = database ? createCredentialStatusStore(database.pool, {
     alertNotifier,
@@ -414,7 +407,9 @@ try {
   const googleSecretClient = config.googleTimeZone && config.keyVaultUri && credential
     ? new SecretClient(config.keyVaultUri, credential)
     : undefined;
-  const googleApiClient = config.googleTimeZone && googleSecretClient
+  // A calendar write through Jarvis (tools or the owner Calendar API) re-plans event alerts at once (#2413).
+  let triggerEventAlertPlanning: () => void = () => {};
+  const rawGoogleApiClient = config.googleTimeZone && googleSecretClient
     ? createGoogleApiClient({
       tokens: createGoogleTokenProvider({
         getCredentials: async (): Promise<GoogleOAuthCredentials> => {
@@ -453,9 +448,16 @@ try {
       }),
     })
     : undefined;
-  const googleModule = googleApiClient
-    ? createGoogleModule(googleApiClient, { timeZone: config.googleTimeZone! })
+  const googleApiClient = rawGoogleApiClient
+    ? withCalendarWriteSignal(rawGoogleApiClient, () => triggerEventAlertPlanning())
     : undefined;
+  const googleModule = googleApiClient
+    ? createGoogleModule(googleApiClient, {
+      timeZone: config.googleTimeZone!,
+      ...(settingsStore ? { settingsStore } : {}),
+    })
+    : undefined;
+  const googleDriveModule = googleApiClient ? createGoogleDriveModule(googleApiClient, config.googleDrive) : undefined;
   const getGitHubAppPrivateKey = async () => {
     if (!githubAppKeyVault) throw new Error('GitHub App private key is unavailable');
     const secret = await githubAppKeyVault.getSecret('github-app-private-key');
@@ -535,10 +537,6 @@ try {
   const reflexClassifier = createJevReflexClassifier(decisions.resolve, decisions.fetch);
   const decisionsAvailable = Boolean(jevSecretClient || (credential && decisionHosts.length > 0));
   const pcActPlanner = decisionsAvailable ? createJevPcActPlanner(decisions.resolve, decisions.fetch) : undefined;
-  const recipeStore = database ? createRecipeStore(database.pool) : undefined;
-  const recipes = recipeStore && decisionsAvailable
-    ? { store: recipeStore, planner: createJevRecipePlanner(decisions.resolve, decisions.fetch) }
-    : undefined;
   const browserAgent = decisionsAvailable && config.foundryProjectEndpoint && credential
     ? createBrowserAgent(
       createJevBrowserPlanner(decisions.resolve, decisions.fetch),
@@ -547,7 +545,6 @@ try {
         if (!token) throw new Error('Foundry browser identity unavailable');
         return token.token;
       }),
-      { ...(recipes ? { recipes } : {}) },
     )
     : undefined;
   let webhookSecret: string | undefined;
@@ -685,7 +682,6 @@ try {
       },
       context: async () => buildPiContext(
         await readSettings(settingsStore, await modelCatalogue.read()),
-        await awayModeStore?.read() ?? defaultAwayModeState,
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
@@ -1140,7 +1136,6 @@ try {
     ...(screenVisionModel ? { pcActVisionModel: screenVisionModel } : {}),
     ...(pcActPlanner ? {
       pcActPlanner,
-      ...(recipes ? { recipes } : {}),
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
     } : {}),
     ...(pcStatusStore ? {
@@ -1243,8 +1238,23 @@ try {
     visionWatch = new VisionWatchService(screenVisionModel, visionUsage, createConversationStore(database.pool));
     visionWatchModule = createVisionWatchModule(visionWatch);
   }
+  const voiceVision = screenVision && settingsStore
+    ? createVoiceFrameCaptioner({
+      frameStore,
+      screenVision,
+      readVisionSettings: async () => {
+        const settings = await readSettings(settingsStore, await modelCatalogue.read());
+        return {
+          model: settings.roles.vision.model,
+          reasoningEffort: settings.roles.vision.reasoningEffort,
+          limitUsd: settings.global.visionDailyBudgetUsd,
+        };
+      },
+    })
+    : undefined;
   const voiceRelayModule = config.foundryProjectEndpoint && config.foundryVoiceAgentName && credential
     ? createVoiceRelayModule({
+      ...(voiceVision ? { vision: voiceVision } : {}),
       ...(visionWatch ? { visionWatch } : {}),
       getToken: async (scope, signal) => {
         const token = await credential.getToken(scope, { abortSignal: signal });
@@ -1281,7 +1291,8 @@ try {
     ? createBrainComms({
       conversations: conversationStore, ownerObjectId: config.auth.ownerObjectId,
       pushEnabled: notifyReply !== undefined,
-      push: (message) => notifyReply?.(message), announce: () => announceSharedMessage(), now: () => new Date(),
+      push: (message, signal) => replyNotificationWorker?.deliverMessage?.(message.messageId, signal) ?? notifyReply?.(message),
+      announce: () => announceSharedMessage(), now: () => new Date(),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
@@ -1303,7 +1314,9 @@ try {
       throw error;
     }
   };
-  const xSource = createXSource(config.xBearerToken, vaultClient);
+  // The stream worker is created further down; until then, and without one, the X row reports no provider.
+  let xStream: ReturnType<typeof createTiboResetStream> | undefined;
+  const xSource = createXStreamSource(() => xStream?.status());
   piSources = buildSourceRegistry({
     xSource,
     ownerObjectId: config.auth.ownerObjectId,
@@ -1350,6 +1363,7 @@ try {
         inbox: inboxStore,
         ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist, liveXContext.textUnavailable) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
+        ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
         now: () => new Date(),
       }) : []),
       ...(brainComms && piStore ? [createProactiveMessageFeedbackTool(piStore, config.auth.ownerObjectId)] : []),
@@ -1390,7 +1404,7 @@ try {
     conversation: createConversationModule(frameStore),
     factory: factoryModule,
     sleep: createSleepModule(containerAppScaler),
-    recipes: createRecipeModule(recipeStore),
+    recipes: createRecipeModule(),
     vault: vaultModule,
     inbox: inboxModule,
     pi: piModule,
@@ -1398,6 +1412,7 @@ try {
     webSearch: webSearchModule,
     htmlResearch: htmlResearchModule,
     google: googleModule,
+    googleDrive: googleDriveModule,
     githubWebhook: githubWebhookModule,
     pc: pcModule,
     phoneCall: undefined,
@@ -1466,6 +1481,15 @@ try {
     })
     : undefined;
   let activeEmbeddingReindex: { readonly controller: AbortController; readonly pending: Promise<void> } | undefined;
+  const workMirrorRunner = googleApiClient && settingsStore
+    ? createWorkCalendarMirrorRunner({
+      google: googleApiClient,
+      settingsStore,
+      timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      log: logger,
+      onError: (error) => logger.warn(safeErrorFields(error), 'calendar.work_mirror_backfill_failed'),
+    })
+    : undefined;
   const foundryCapabilityStatus = async (
     configured: boolean,
     capability: 'chat' | 'realtime' | 'embeddings',
@@ -1768,7 +1792,11 @@ try {
         void pending.then(clearActive, clearActive);
       },
     } : {}),
-    ...(awayModeStore ? { awayModeStore } : {}),
+    ...(workMirrorRunner ? {
+      onCalendarWorkMirrorChanged: async () => {
+        workMirrorRunner.trigger();
+      },
+    } : {}),
     ...(credentialStatusStore ? { credentialStatusStore } : {}),
     ...(credentialStatusStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName ? {
       renewCodexCredential: () => runCodexRenewalOnce(
@@ -2001,7 +2029,8 @@ try {
     }
     : undefined;
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
-  if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && xPosts) {
+  let xDailyPosts: ReturnType<typeof createTiboResetStream>['dailyPosts'] | undefined;
+  if (config.proactiveEnabled && inboxStore && settingsStore && readXWatchlist && chatDelivery && xPosts) {
     const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
@@ -2026,10 +2055,18 @@ try {
         if (notice) delivery.wake();
       },
       token: readXToken,
+      dailyCap: {
+        limit: async () => (await readSettings(settingsStore)).global.xDailyPostCap,
+        receivedToday: day => posts.readsOnDay(day),
+      },
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
-    if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) xStatus = stream.status;
+    if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) {
+      xStatus = stream.status;
+      xDailyPosts = stream.dailyPosts;
+      xStream = stream;
+    }
     app.addHook('onReady', async () => {
       delivery.start();
       if (xStatus) stream.start();
@@ -2055,7 +2092,7 @@ try {
   }
   // The brain's context readers and scorer, shared by the real brain and the PI rehearsal (#2249), so a rehearsed wake reads what a real one would.
   const brainContext: BrainContextReaders = {
-    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient),
+    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore),
     takeLiveSourceContext: liveXContext.take,
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
@@ -2067,7 +2104,7 @@ try {
       return result.count ? [result.context] : [];
     } } : {}),
     readOwnerContext: async () => settingsStore
-      ? buildPiOwnerContext(await readSettings(settingsStore), await awayModeStore?.read() ?? defaultAwayModeState)
+      ? buildPiOwnerContext(await readSettings(settingsStore))
       : '',
   };
   const priorityScorer = createFoundryPriorityScorer({
@@ -2099,6 +2136,7 @@ try {
   if (config.proactiveEnabled) registerProactive(app, {
     xSource,
     ...(xStatus ? { xStatus } : {}),
+    ...(xDailyPosts ? { xDailyPosts } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),
@@ -2112,6 +2150,7 @@ try {
     ...(googleApiClient ? { googleApiClient } : {}),
     ...(vaultClient ? { vaultClient } : {}),
     ...(settingsStore ? { settingsStore } : {}),
+    ...(config.googleTimeZone ? { timeZone: config.googleTimeZone } : {}),
     modelCatalogue,
     ...(credential ? {
       getCredentialToken: async (scope: string, signal?: AbortSignal) => {
@@ -2150,7 +2189,8 @@ try {
       },
     } : {}),
     ...(alertPushStore ? { pushStore: alertPushStore } : {}),
-    ...(ownerReminderStore ? { ownerReminderStore } : {}),
+    ...(ownerReminderStore ? { ownerReminderStore, calendarEventAlertStore: ownerReminderStore } : {}),
+    registerEventAlertTrigger: (trigger: () => void) => { triggerEventAlertPlanning = trigger; },
     ...(alertPushSender ? { systemPushSender: alertPushSender } : {}),
     registerReminderWakeHandler: (handler: (fireAt: Date) => void) => { scheduleOwnerReminderWake = handler; },
     pushEnabled: config.pushEnabled,
@@ -2158,6 +2198,8 @@ try {
     now: () => new Date(),
     logger,
   });
+  // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
+  app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,
     settingsStore,
@@ -2169,6 +2211,8 @@ try {
       ...(vaultClient ? { vaultClient } : {}),
       settingsStore,
     }),
+    // The brief names mail waiting for a reply only while the owner's Proactive Mail switch is on (#2412).
+    ...(proactiveStore ? { mailEnabled: async () => (await proactiveStore.settings.read()).sources.mail } : {}),
     ...(approvalEndpoint && credential && usageStore?.recordFoundryUsage ? {
       model: createFoundryJsonCompletion({
         endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE,
@@ -2200,6 +2244,9 @@ try {
     app.addHook('onReady', async () => { projectPolicyEvaluator.start(); });
   }
   if (dispatcher) app.addHook('onClose', async () => { await dispatcher.stop(); });
+  app.addHook('onClose', async () => {
+    await workMirrorRunner?.stop();
+  });
   if (database) registerDatabase(app, database);
   else logger.info('database.not_configured');
   app.addHook('onClose', () => systemStatusReader.flush());
@@ -2311,6 +2358,12 @@ try {
               msg: 'vault.index', outcome: 'error', added: 0, changed: 0, removed: 0,
             }, 'vault.index');
           });
+        }
+      }
+      if (googleApiClient && settingsStore && app.onCalendarWorkMirrorChanged) {
+        const check = await workMirrorNeedsBackfill(settingsStore).catch(() => ({ needed: false }));
+        if (check.needed) {
+          await app.onCalendarWorkMirrorChanged(app.backgroundJobs);
         }
       }
       void checksLoop?.start();

@@ -78,17 +78,17 @@ struct JarvisHealthCards<Lifts: View>: View {
                 } else { trainingSummary }
                 Divider()
                 lifts()
-            }.environment(\.jarvisCardRole, "training").accessibilityIdentifier("health.hero.training")
+            }.accessibilityIdentifier("health.hero.training")
             JarvisPageHeroCard(title: "Steps", accessory: { range($stepRange, .steps) }) {
                 if fullHistory.contains(.steps) {
                     historyChart(.steps)
                 } else { stepSummary }
-            }.environment(\.jarvisCardRole, "steps")
+            }
             JarvisPageHeroCard(title: "Sleep", accessory: { range($sleep, .sleep) }) {
                 if fullHistory.contains(.sleep) {
                     historyChart(.sleep)
                 } else { sleepSummary }
-            }.environment(\.jarvisCardRole, "sleep").accessibilityIdentifier("health.hero.sleep").id("sleep")
+            }.accessibilityIdentifier("health.hero.sleep").id("sleep")
             JarvisPageHeroCard(title: "Nutrition", accessory: { range($nutrition, .nutrition) }) {
                 if fullHistory.contains(.nutrition) {
                     historyChart(.nutrition)
@@ -101,8 +101,8 @@ struct JarvisHealthCards<Lifts: View>: View {
                         Task { await openCamera() }
                     }
                 }.frame(maxWidth: .infinity).jarvisPadding(.top, .xSmall).id("meal-actions")
-                if let captureError { Text(captureError).font(.footnote) }
-                if let mealReceipt { Text("\(number(mealReceipt.energyKcal)) kcal logged").font(.footnote).accessibilityIdentifier("health.nutrition.saved") }
+                if let captureError { Text(captureError).font(JarvisFont.font(.bodySmall)) }
+                if let mealReceipt { Text("\(number(mealReceipt.energyKcal)) kcal logged").font(JarvisFont.font(.bodySmall)).accessibilityIdentifier("health.nutrition.saved") }
                 Divider()
                 DisclosureGroup(isExpanded: $showingMealLog) {
                     if showingMealLog {
@@ -113,12 +113,12 @@ struct JarvisHealthCards<Lifts: View>: View {
                     }
                 } label: {
                     Text(showingMealLog ? "Show fewer meals" : "Show more")
-                        .font(.subheadline.weight(.semibold))
+                        .jarvisType(.subheading)
                         .accessibilityLabel(showingMealLog ? "Hide logged meals" : "Show more logged meals")
                 }
                 .tint(accent)
                 .accessibilityIdentifier("health.nutrition.mealLog")
-            }.environment(\.jarvisCardRole, "nutrition").accessibilityIdentifier("health.hero.nutrition").id("nutrition")
+            }.accessibilityIdentifier("health.hero.nutrition").id("nutrition")
         }
         .onChange(of: training) { _, _ in selectedDay = nil }
         .onChange(of: fullHistory.contains(.training)) { _, _ in selectedDay = nil }
@@ -179,13 +179,13 @@ struct JarvisHealthCards<Lifts: View>: View {
             DisclosureGroup {
                 ForEach(names, id: \.self) { title in
                     LabeledContent(title, value: (groups[title]?.count ?? 0).formatted())
-                        .font(.subheadline).padding(.vertical, theme.spacing.compact / 2)
+                        .jarvisType(.bodySmall).padding(.vertical, theme.spacing.compact / 2)
                 }
             } label: {
                 HStack {
-                    Text("Workout types").font(.headline)
+                    Text("Workout types").jarvisType(.heading)
                     Spacer()
-                    if recentOnly { Text("Last 30 days").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                    if recentOnly { Text("Last 30 days").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
                 .foregroundStyle(JarvisTextTone.primary.style)
             }
@@ -218,7 +218,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             if readable {
                 if rows.isEmpty {
                     Text(partial ? "Workout history is incomplete" : "No workouts recorded")
-                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+                        .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
                 } else if training == .today {
                     workoutInspector(rows)
                 } else {
@@ -235,7 +235,7 @@ struct JarvisHealthCards<Lifts: View>: View {
         let days = JarvisHealthChartValues(values: [:], endingOn: window.endDate, count: window.dayCount, target: nil).days
         let grouped = Dictionary(grouping: rows) { day($0) ?? "" }
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Workout calories").font(.subheadline.weight(.semibold))
+            Text("Workout calories").jarvisType(.subheading)
             if rows.contains(where: { workoutKcal($0) != nil }) {
                 Chart(days) { item in
                     let values = (grouped[item.date] ?? []).compactMap(workoutKcal)
@@ -254,11 +254,11 @@ struct JarvisHealthCards<Lifts: View>: View {
                     SpatialTapGesture().onEnded { event in proxy.selectXValue(at: event.location.x) }
                 }
                 .frame(height: JarvisHealthChartLayout.workoutEnergyHeight)
-            } else { Text("Workout calories unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+            } else { Text("Workout calories unavailable").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
             if let selectedDay {
-                Text(JarvisHealthLocalization.formattedDate(selectedDay, language: language)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                Text(JarvisHealthLocalization.formattedDate(selectedDay, language: language)).jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 if let sessions = grouped[selectedDay] { workoutInspector(sessions).id(selectedDay) }
-                else { Text("No workouts recorded").font(.footnote) }
+                else { Text("No workouts recorded").font(JarvisFont.font(.bodySmall)) }
             }
         }
     }
@@ -278,7 +278,7 @@ struct JarvisHealthCards<Lifts: View>: View {
         return VStack(alignment: .leading, spacing: 8) {
             if stepRange == .today {
                 Text(number(values[window.endDate]) + " steps")
-                    .font(.title2.bold()).foregroundStyle(accent)
+                    .jarvisType(.numLG).foregroundStyle(accent)
                 if let steps, values[window.endDate] != nil {
                     let hour = JarvisHealthSyncWindow.calendar.component(.hour, from: data.activityNow)
                     Chart {
@@ -294,9 +294,9 @@ struct JarvisHealthCards<Lifts: View>: View {
                         }
                     }.chartXScale(domain: 0...24).frame(height: JarvisHealthChartLayout.hourlyStepsHeight)
                     if let usual = steps.typicalCumulative {
-                        Text("Usually \(number(usual[hour])) by the end of this hour").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Usually \(number(usual[hour])) by the end of this hour").jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
-                } else { Text("Hourly steps unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                } else { Text("Hourly steps unavailable").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
             } else {
                 let series = JarvisHealthChartValues(values: values, endingOn: window.endDate,
                     count: window.dayCount, target: data.trainingTargets?.targets.dailySteps)
@@ -321,26 +321,26 @@ struct JarvisHealthCards<Lifts: View>: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading) {
-                    Text(duration(average.total)).font(.title.bold()).foregroundStyle(accent)
-                    Text(sleep == .today ? "Asleep last night" : "Average sleep").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                    Text(duration(average.total)).jarvisType(.numXL).foregroundStyle(accent)
+                    Text(sleep == .today ? "Asleep last night" : "Average sleep").jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Spacer()
-                Text("\(duration(goals.sleepHours)) goal").font(.footnote)
+                Text("\(duration(goals.sleepHours)) goal").font(JarvisFont.font(.bodySmall))
             }
             if sleep == .today {
-                if measured.stagedHours == 0 { Text("Sleep stage timeline unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
+                if measured.stagedHours == 0 { Text("Sleep stage timeline unavailable").font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style) }
                 else {
                     JarvisNightChart(timeline: measured)
                     if let total = average.total, total - measured.stagedHours >= 1.0 / 60 {
-                        Text("Stages recorded for \(duration(measured.stagedHours)) of sleep").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Stages recorded for \(duration(measured.stagedHours)) of sleep").jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 Divider()
                 HStack {
                     ForEach(Array(zip(["Awake", "REM", "Core", "Deep"], [average.awake, average.rem, average.light, average.deep])), id: \.0) { label, hours in
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(label).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                            Text(duration(hours)).font(.footnote.bold())
+                            Text(label).jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                            Text(duration(hours)).jarvisType(.numSM)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -349,7 +349,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 JarvisHealthBarChart(values: .init(values: values, endingOn: window.endDate, count: window.dayCount, target: goals.sleepHours),
                     unit: "", title: "Sleep by night", identifier: "health.chart.sleep", language: language, state: data.sleep.state,
                     showSummary: false, barColor: secondary, format: { duration($0) })
-                Text("\(average.nightCount) of \(window.dayCount) nights recorded").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                Text("\(average.nightCount) of \(window.dayCount) nights recorded").jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -363,8 +363,8 @@ struct JarvisHealthCards<Lifts: View>: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading) {
-                    Text("\(number(amount)) kcal").font(.title2.bold()).foregroundStyle(accent)
-                    Text(today ? "Food logged today" : "Average per logged day").font(.caption)
+                    Text("\(number(amount)) kcal").jarvisType(.numLG).foregroundStyle(accent)
+                    Text(today ? "Food logged today" : "Average per logged day").jarvisType(.caption)
                 }
                 Spacer()
                 if today, let remaining = budget?.remainingKcal {
@@ -381,7 +381,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                     }
                     Spacer()
                     Text("Intake target \(number(budget?.allowanceKcal)) kcal")
-                }.font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                }.jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top))
                 layout {
                     budgetValue("Resting target", budget?.restingKcal)
@@ -396,13 +396,13 @@ struct JarvisHealthCards<Lifts: View>: View {
             macro("Protein", recorded.average(.protein), data.nutritionTargets?.targets.proteinGrams ?? goals.proteinGrams, accent)
             macro("Carbs", recorded.average(.carbs), goals.carbsGrams, secondary)
             macro("Fat", recorded.average(.fat), goals.fatGrams, .secondary)
-        }.font(.subheadline)
+        }.jarvisType(.bodySmall)
     }
 
     private func budgetValue(_ title: String, _ kcal: Double?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-            Text(kcal.map { number($0) + " kcal" } ?? "—").font(.footnote.weight(.semibold))
+            Text(title).jarvisType(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+            Text(kcal.map { number($0) + " kcal" } ?? "—").font(JarvisFont.font(.subheading))
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -411,7 +411,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             Text(title).frame(width: macroLabelWidth, alignment: .leading)
             if let value, target > 0 { ProgressView(value: min(value, target), total: target).tint(tint) }
             Spacer(minLength: 4)
-            Text("\(number(value)) / \(number(target)) g").font(.caption.monospacedDigit())
+            Text("\(number(value)) / \(number(target)) g").jarvisType(.caption).monospacedDigit()
         }
     }
 
@@ -461,7 +461,7 @@ private struct JarvisNightChart: View {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(stages, id: \.self) {
-                        Text($0).font(.caption2).frame(height: JarvisHealthChartLayout.sleepStageRowHeight)
+                        Text($0).jarvisType(.micro).frame(height: JarvisHealthChartLayout.sleepStageRowHeight)
                     }
                 }.foregroundStyle(JarvisTextTone.secondary.style)
                 VStack(spacing: 4) {
@@ -497,7 +497,7 @@ private struct JarvisNightChart: View {
                         Text(first.start, style: .time)
                         Spacer()
                         Text(last.end, style: .time)
-                    }.font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
+                    }.jarvisType(.micro).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }.accessibilityElement(children: .combine)
             .accessibilityLabel("Sleep stages from \(first.start.formatted(date: .omitted, time: .shortened)) to \(last.end.formatted(date: .omitted, time: .shortened))")

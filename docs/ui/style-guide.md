@@ -60,8 +60,8 @@ Semantic colours (**Token**, `styles.css`):
 | Presence: present / away / on the move | `#3ddc84` / `#ffd23f` / `#3b8bff` | `#2db35d` / `#f2c200` / `#2f80ed` |
 
 - **Native appearance.** Settings → General → Appearance sets the primary (default `#FFB45C`) and secondary
-  (default `#52DCFA`) on iPhone and Watch. Primary marks actions and the orb core. Secondary colours the network
-  and orb rim. The shared palette preserves the selected sRGB accent when contrast allows. It adjusts brightness before adding white. The Red preset is `#FF0000`. Use neutral ink for labels and independent colours for alerts.
+  (default `#5F9FF9`) on iPhone and Watch. Primary marks actions and the orb core. Secondary colours the network
+  and orb rim. The shared palette preserves the selected sRGB accent when contrast allows. It adjusts brightness before adding white. The Red preset is `#F66E5D`. Use neutral ink for labels and independent colours for alerts.
 - **Decision:** light mode keeps the same states and layout. The page is warm cream, the network lines are deeper teal.
 - The web supports a per-user `--theme-accent` override; defaults above apply otherwise.
 
@@ -69,7 +69,7 @@ Semantic colours (**Token**, `styles.css`):
 
 **Card headings.** Put the page title in the page header and each section title inside its card. A collapsed card uses its title as the disclosure label.
 
-**Native material ownership.** Settings → General → Appearance has one Gradient, Frost and Glass slider for all app-owned iPhone and Watch surfaces. Use the shared card and control components, backed by `JarvisMaterialSurface` and `JarvisMaterialSettings`. Card glow sets the upper-left highlight for every dashboard card, including Sleep. It follows Primary by default, or Secondary or a custom colour. A role can override its base tint. The renderer alone sets wash strength, backdrop frosting and lens strength. Reduce Transparency uses a solid surface. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
+**Native material ownership.** Settings → Appearance has one Gradient, Frost, Glass and Glow slider for all app-owned iPhone surfaces. Use the shared card and control components, backed by `JarvisMaterialSettings` and `JarvisDesign`. Card glow sets the upper-left highlight of every panel and dashboard card (`JarvisPanelBackground`); Glow scales it from 0 to 1. It follows Primary by default, or Secondary or a custom colour. Frost and Glass act on the floating layers only (`JarvisFrostFill` and `JarvisDesign.floating`: the floating bar, the composer dock, the More menu and sheets). There are no per-card colours. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
 
 Use the JarvisCore stack and padding components for shared spacing on iPhone, Watch, widgets and Live Activities. Widget layouts and independent Dynamic Island regions that read theme values load the saved Appearance profile at their roots.
 
@@ -99,11 +99,13 @@ Use the JarvisCore stack and padding components for shared spacing on iPhone, Wa
 - **Token:** web radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills
   only for noninteractive status; `apps/web/src/styles.css`). Appearance → Corner radius overrides the first three
   through `--theme-radius`.
-- **Token:** iOS corner roles (`JarvisThemeSpec.baseline`): tiny 4 pt, control 10 pt, card 16 pt, surface 24 pt, pill 999.
-  Dashboard cards, list rows, shared controls and sheets use the surface role. The card role covers the Apple Maps card,
-  generated windows and success feedback. Appearance → Corner radius (0–24 pt) sets the surface role and scales tiny,
-  control and card with it; the pill stays 999. This includes the composer rim, joined row corners, photo masks and the
-  Voice panel overlay.
+- **Token:** iOS corner roles (`JarvisDesignTokens.Radius`, `JarvisThemeSpec.baseline`): tiny 3 pt, control 6 pt, card
+  10 pt, surface 12 pt, pill 999. Dashboard cards, list rows, shared controls and sheets use the surface role. The card
+  role covers the Apple Maps card, generated windows and success feedback. Appearance → Corners (0–48) scales every
+  role linearly by setting ÷ 24: 24 is the default and the radii as drawn, 0 is square, 48 doubles them (6, 12, 20, 24);
+  the pill stays 999. Radii without a role of their own use `theme.radius.scaled(_:)`. A radius above half a control's
+  height shows as a pill, never a broken shape. This includes the composer rim, joined row corners, photo masks and the
+  Voice panel overlay. The Watch keeps its own fixed radii.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.

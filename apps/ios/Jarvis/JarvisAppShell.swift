@@ -18,15 +18,70 @@ enum JarvisShellMetrics {
     static let navSpacing: CGFloat = 26
     static let navIcon: CGFloat = 22
     static let touch: CGFloat = 44
-    /// The page fades out behind the navigation over this height.
-    static let navFade: CGFloat = 30
+    /// How far above the navigation row the dock's transparency fade starts.
+    static let navFade: CGFloat = 36
+    /// The page colour behind the dock (#2436): nearly clear at the top of the fade, denser at the icons and most at
+    /// the bottom edge, so content fades out under it. Opacity only; one colour, never a colour gradient.
+    static let dockFadeTop = 0.0
+    static let dockFadeIcons = 0.62
+    static let dockFadeBottom = 0.9
     static let maximumPins = 2
-    static let wheelHeight: CGFloat = 312
-    static let wheelRow: CGFloat = 44
+    /// The More wheel (#2436): it reaches from up to `wheelMaximumHeight` above the bottom of the navigation row, so
+    /// its last titles fade out under the dock; the selected title sits `wheelSelectionLift` above the navigation.
+    static let wheelMaximumHeight: CGFloat = 600
+    static let wheelTopClearance: CGFloat = 24
+    static let wheelSelectionLift: CGFloat = 130
+    static let wheelRow: CGFloat = 52
     static let wheelTitle: CGFloat = 30
     static let liftDelay = 0.38
     static let unpinDelay = 0.42
     static let floatingBarHeight: CGFloat = 46
+}
+
+/// How the More wheel marks its selected title, from the row's distance to the selection line in rows (0 on the
+/// line, 1 one row away). One smooth curve drives size, fade and the accent light, so the change follows the finger
+/// with no step: the selected title is largest, its direct neighbours in between, the rest smallest.
+enum JarvisWheelEmphasis {
+    /// The size of a title two or more rows away, as a share of the selected title.
+    static let smallestScale: CGFloat = 0.55
+    /// The opacity of a title two or more rows away.
+    static let faintestOpacity: Double = 0.45
+    /// The accent light at the default Glow setting: its opacity and blur radius.
+    static let lightOpacity: Double = 0.55
+    static let lightRadius: CGFloat = 14
+    /// How strongly the selected title takes the accent.
+    static let tint: Double = 0.28
+    /// How many titles either side of the selected one draw the accent light. Two rows away the light is already
+    /// under 2 %, so titles further out skip its blurred copy (#2436).
+    static let lightReach = 2
+
+    /// Whether `item` is close enough to the selected title in `order` to draw the accent light.
+    static func isWithinLightReach<Item: Equatable>(_ item: Item, of selected: Item?, in order: [Item]) -> Bool {
+        guard let selected, let index = order.firstIndex(of: item),
+              let selectedIndex = order.firstIndex(of: selected) else { return false }
+        return abs(index - selectedIndex) <= lightReach
+    }
+
+    /// 1 on the selection line, about 0.38 one row away and nearly 0 two rows away (a bell curve).
+    nonisolated static func closeness(rows: CGFloat) -> CGFloat {
+        exp(-0.973 * rows * rows)
+    }
+
+    /// The title's scale: 1 selected, about 0.72 for a neighbour, `smallestScale` further away.
+    nonisolated static func scale(rows: CGFloat) -> CGFloat {
+        smallestScale + (1 - smallestScale) * closeness(rows: rows)
+    }
+
+    nonisolated static func opacity(rows: CGFloat) -> Double {
+        faintestOpacity + (1 - faintestOpacity) * Double(closeness(rows: rows))
+    }
+
+    /// How many rows a view's centre is from the selection line. Both are on screen (global) coordinates: the wheel
+    /// records where its top is once, and `selection` is that top plus the line. The scroll view's own coordinate
+    /// space did not resolve inside the wheel's rows, which left every title at the far size.
+    nonisolated static func rows(_ proxy: GeometryProxy, selection: CGFloat, row: CGFloat) -> CGFloat {
+        abs(proxy.frame(in: .global).midY - selection) / max(1, row)
+    }
 }
 
 // MARK: - Shell state
@@ -67,16 +122,32 @@ private struct JarvisShellModelKey: EnvironmentKey {
     static let defaultValue: JarvisShellModel? = nil
 }
 
-private struct JarvisFloatingBarOpaqueKey: EnvironmentKey {
-    static let defaultValue = false
+private struct JarvisDockClearanceKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+/// Keeps a page's content and bottom docks above the navigation while its scroll views reach under it (#2436).
+private struct JarvisDockClearance: ViewModifier {
+    @Environment(\.jarvisDockClearance) private var clearance
+
+    func body(content: Content) -> some View {
+        content.safeAreaPadding(.bottom, clearance)
+    }
+}
+
+extension View {
+    /// The navigation's height as bottom safe area. The shell applies it to every root page; a page pushed inside
+    /// the shell's navigation stack applies it to its destination, because the stack does not pass it on.
+    func jarvisDockClearance() -> some View {
+        modifier(JarvisDockClearance())
+    }
 }
 
 extension EnvironmentValues {
-    /// A page whose rows scroll under its floating bar and search field sets this so the surface is solid and
-    /// nothing behind it can be read. The default keeps the card's blurred surface.
-    var jarvisFloatingBarOpaque: Bool {
-        get { self[JarvisFloatingBarOpaqueKey.self] }
-        set { self[JarvisFloatingBarOpaqueKey.self] = newValue }
+    /// The height the bottom navigation takes over the page, set by the shell; 0 while it is hidden.
+    var jarvisDockClearance: CGFloat {
+        get { self[JarvisDockClearanceKey.self] }
+        set { self[JarvisDockClearanceKey.self] = newValue }
     }
 
     var jarvisSearchPlacement: JarvisSearchPlacement {
@@ -107,10 +178,10 @@ extension EnvironmentValues {
 // MARK: - Pages in the wheel
 
 /// The pages in More, in the design's order: the daily pages in the middle where the wheel opens (on Notes),
-/// Status, Usage and Banking at the ends. Settings is the gear, not a title.
+/// Status, Usage and Banking at the ends, and Settings last as an ordinary title (#2436: it was a gear).
 enum JarvisMorePages {
     static let order: [JarvisDestination] = [
-        .status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage, .banking,
+        .status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage, .banking, .settings,
     ]
     static let opensOn: JarvisDestination = .notes
 
@@ -216,9 +287,15 @@ struct JarvisBottomNavigation: View {
             }
         }
         .background(alignment: .bottom) {
-            LinearGradient(stops: [.init(color: palette.page.opacity(0), location: 0),
-                                   .init(color: palette.page, location: 0.55)],
-                           startPoint: .top, endPoint: .bottom)
+            // No bar and no line: the page colour at rising opacity from above the icons to the bottom edge, so the
+            // page scrolls on under the dock and fades out. Glass lets more of the page through.
+            let total = JarvisShellMetrics.navFade + JarvisShellMetrics.navHeight + bottomInset
+            let icons = (JarvisShellMetrics.navFade + JarvisShellMetrics.navHeight / 2) / max(1, total)
+            LinearGradient(stops: [
+                .init(color: palette.page.opacity(JarvisShellMetrics.dockFadeTop), location: 0),
+                .init(color: palette.page.opacity(design.floatingOpacity(JarvisShellMetrics.dockFadeIcons)), location: icons),
+                .init(color: palette.page.opacity(design.floatingOpacity(JarvisShellMetrics.dockFadeBottom)), location: 1),
+            ], startPoint: .top, endPoint: .bottom)
                 .padding(.top, -JarvisShellMetrics.navFade)
                 .padding(.bottom, -bottomInset)
                 .allowsHitTesting(false)
@@ -291,96 +368,109 @@ struct JarvisBottomNavigation: View {
 
 // MARK: - More
 
-/// More (ScreenPhoneApp): no card; the page behind blurs and the other pages are a wheel of titles in the lower part
-/// of the screen. The title in the middle is the biggest; the others get smaller and fainter. It opens on Notes.
-/// The gear at the top right, level with the grabber, opens Settings. Drag the top down, or press More again, to
-/// close it. Hold a title to lift it and drop it on the navigation to pin it there.
+/// More (ScreenPhoneApp): no card; the page behind blurs and the pages are a wheel of titles that reaches from the
+/// upper part of the screen down under the dock. The title on the selection line is the biggest and carries a soft
+/// light in the accent; its neighbours are a step smaller and the rest smaller still, changing smoothly with the
+/// scroll (`JarvisWheelEmphasis`). It opens on Notes; Settings is the last title. Press More again, tap above the
+/// wheel or drag that area down to close it. Hold a title to lift it and drop it on the navigation to pin it there.
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
+    /// The top of the safe area (the status bar) in this view's coordinates.
+    var topInset: CGFloat = 0
     /// The top of the navigation row in this view's coordinates: dropping below it pins.
     let navigationTop: CGFloat
     let onNavigate: (JarvisDestination) -> Void
-    let onSettings: () -> Void
     let onClose: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
     @State private var dragDown: CGFloat = 0
-    @State private var liftStart: CGPoint?
+    /// The title on the selection line once the wheel settles.
+    @State private var selected: JarvisDestination? = JarvisMorePages.opensOn
+    /// The wheel's top on screen; the selection line is measured from it (`JarvisWheelEmphasis.rows`).
+    @State private var wheelTop: CGFloat = 0
+    /// When the last lift ended. A row's tap is ignored while a title is lifted and just after, so releasing a held
+    /// title never also opens its page, whichever of the two gestures hears the finger leave first.
+    @State private var liftEndedAt = Date.distantPast
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The wheel's frame: from above the dock's row down to the bottom of the navigation row.
+    private var wheelBottom: CGFloat { navigationTop + JarvisShellMetrics.navHeight }
+    private var wheelHeight: CGFloat {
+        let top = max(topInset + JarvisShellMetrics.wheelTopClearance, wheelBottom - JarvisShellMetrics.wheelMaximumHeight)
+        return max(JarvisShellMetrics.wheelRow * 3, wheelBottom - top)
+    }
+    /// The selection line, measured from the wheel's top.
+    private var selectionY: CGFloat {
+        max(JarvisShellMetrics.wheelRow,
+            wheelHeight - JarvisShellMetrics.navHeight - JarvisShellMetrics.wheelSelectionLift)
+    }
+
     var body: some View {
         let palette = design.palette
         VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            ZStack {
-                Capsule().fill(palette.lineStrong).frame(width: 36, height: 4)
-                HStack {
-                    Spacer()
-                    Button(action: onSettings) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 22, weight: .regular))
-                            .foregroundStyle(palette.inkFaint)
-                            .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(JarvisDestination.settings.localizedTitle(language: language))
-                    .accessibilityIdentifier("navigation.settings")
-                    .padding(.trailing, -14)
-                }
-            }
-            .frame(height: 36)
-            .padding(.bottom, 14)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance)
-                .onChanged { dragDown = max(0, $0.translation.height) }
-                .onEnded { value in
-                    if value.translation.height > 80 || value.predictedEndTranslation.height > 160 { onClose() }
-                    dragDown = 0
-                })
+            // Above the wheel: a tap closes More (the background), a drag down closes it too.
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(maxHeight: .infinity)
+                .onTapGesture(perform: onClose)
+                .gesture(DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance)
+                    .onChanged { dragDown = max(0, $0.translation.height) }
+                    .onEnded { value in
+                        if value.translation.height > 80 || value.predictedEndTranslation.height > 160 { onClose() }
+                        dragDown = 0
+                    })
+                .accessibilityHidden(true)
             wheel
+                .frame(height: wheelHeight)
+                .padding(.horizontal, 28)
         }
-        .padding(.horizontal, 28)
-        .padding(.bottom, JarvisShellMetrics.navHeight + 18)
+        .frame(height: wheelBottom, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .offset(y: dragDown)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                palette.page.opacity(0.8)
+                JarvisFrostFill(shape: Rectangle())
+                design.floating(palette.page, opacity: 0.8)
             }
             .ignoresSafeArea()
             .onTapGesture(perform: onClose)
         }
+        .ignoresSafeArea()
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, onClose)
         .accessibilityIdentifier("navigation.moreSheet")
+        .onDisappear { resetLift() }
     }
 
     private var wheel: some View {
-        ScrollViewReader { reader in
+        let row = JarvisShellMetrics.wheelRow
+        let height = wheelHeight
+        let line = selectionY
+        return ScrollViewReader { reader in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
                     ForEach(JarvisMorePages.order, id: \.self) { destination in
-                        row(destination)
-                            .frame(height: JarvisShellMetrics.wheelRow)
+                        self.row(destination)
+                            .frame(height: row)
                             .id(destination)
                     }
                 }
                 .scrollTargetLayout()
             }
             .scrollIndicators(.hidden)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { wheelTop = $0 }
             .scrollTargetBehavior(.viewAligned)
+            .scrollPosition(id: $selected, anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
             .scrollDisabled(shell?.lifted != nil)
-            .contentMargins(.vertical, (JarvisShellMetrics.wheelHeight - JarvisShellMetrics.wheelRow) / 2,
-                            for: .scrollContent)
-            .frame(height: JarvisShellMetrics.wheelHeight)
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.2),
-                                         .init(color: .black, location: 0.8), .init(color: .clear, location: 1)],
+            // The first and last titles can reach the selection line.
+            .contentMargins(.top, line - row / 2, for: .scrollContent)
+            .contentMargins(.bottom, max(0, height - line - row / 2), for: .scrollContent)
+            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.14),
+                                         .init(color: .black, location: 0.86), .init(color: .clear, location: 1)],
                                  startPoint: .top, endPoint: .bottom))
-            .onAppear { reader.scrollTo(JarvisMorePages.opensOn, anchor: .center) }
+            .onAppear { reader.scrollTo(JarvisMorePages.opensOn, anchor: UnitPoint(x: 0.5, y: line / max(1, height))) }
         }
     }
 
@@ -389,12 +479,43 @@ struct JarvisMoreSheet: View {
         let note = JarvisMorePages.note(destination)
         let isEnabled = destination.isNavigable
         let isHeld = shell?.lifted == destination
+        let title = JarvisMorePages.title(destination, language: language)
+        let line = wheelTop + selectionY
+        let row = JarvisShellMetrics.wheelRow
+        // Reduce Motion: no size or light that moves with the scroll; the settled title is marked, the rest are not.
+        let isStatic = reduceMotion
+        let isSettled = selected == destination
+        let isNearSelection = isStatic ? isSettled
+            : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: JarvisMorePages.order)
+        let light = isEnabled && isNearSelection ? min(1, max(0, design.glowStrength)) : 0
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(JarvisMorePages.title(destination, language: language))
-                .font(JarvisFont.font(size: JarvisShellMetrics.wheelTitle, weight: .semibold, relativeTo: .largeTitle))
-                .tracking(JarvisShellMetrics.wheelTitle * -0.02)
-                .foregroundStyle(isEnabled ? palette.ink : palette.inkFaint)
-                .lineLimit(1)
+            ZStack(alignment: .leading) {
+                if light > 0 {
+                    // The accent light: the title in the accent with a soft shadow behind the ink title, faded in by
+                    // the same closeness as the size. Glow scales it; Glow 0 leaves only size and weight.
+                    wheelTitle(title)
+                        .foregroundStyle(palette.accent)
+                        .shadow(color: palette.accent.opacity(JarvisWheelEmphasis.lightOpacity * light),
+                                radius: JarvisWheelEmphasis.lightRadius)
+                        .visualEffect { content, proxy in
+                            content.opacity(isStatic ? (isSettled ? 1 : 0)
+                                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row))))
+                        }
+                        .accessibilityHidden(true)
+                }
+                wheelTitle(title)
+                    .foregroundStyle(isEnabled ? palette.ink : palette.inkFaint)
+                if isEnabled {
+                    // A slight accent tint on the selected title.
+                    wheelTitle(title)
+                        .foregroundStyle(palette.accentInk)
+                        .visualEffect { content, proxy in
+                            content.opacity(JarvisWheelEmphasis.tint * (isStatic ? (isSettled ? 1 : 0)
+                                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row)))))
+                        }
+                        .accessibilityHidden(true)
+                }
+            }
             if let note {
                 Text(note.text)
                     .font(JarvisFont.font(size: 12.5))
@@ -404,57 +525,117 @@ struct JarvisMoreSheet: View {
         .opacity(isHeld ? 0.18 : 1)
         .frame(maxWidth: .infinity, alignment: .leading)
         .visualEffect { content, proxy in
-            // How far this row's centre is from the middle of the visible wheel, from 0 (middle) to 1 (an end).
-            let visible = proxy.bounds(of: .scrollView) ?? CGRect(origin: .zero, size: proxy.size)
-            let half = max(1, visible.height / 2)
-            let distance = min(1, abs(visible.midY - proxy.size.height / 2) / half)
+            let rows = JarvisWheelEmphasis.rows(proxy, selection: line, row: row)
             return content
-                .scaleEffect(1 - 0.52 * distance, anchor: .leading)
-                .opacity(1 - 0.72 * distance)
+                .scaleEffect(isStatic ? (isSettled ? 1 : JarvisWheelEmphasis.smallestScale)
+                             : JarvisWheelEmphasis.scale(rows: rows), anchor: .leading)
+                .opacity(isStatic ? (isSettled ? 1 : JarvisWheelEmphasis.faintestOpacity)
+                         : JarvisWheelEmphasis.opacity(rows: rows))
         }
         .contentShape(Rectangle())
-        .onTapGesture { if isEnabled { onNavigate(destination) } }
-        .gesture(lift(destination), including: isEnabled ? .all : .subviews)
+        .onTapGesture {
+            guard isEnabled, shell?.lifted == nil, Date().timeIntervalSince(liftEndedAt) > 0.5 else { return }
+            onNavigate(destination)
+        }
+        .gesture(lift(destination, isEnabled: isEnabled))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(JarvisMorePages.title(destination, language: language)
-            + (note.map { ", " + $0.text } ?? ""))
+        .accessibilityLabel(title + (note.map { ", " + $0.text } ?? ""))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { if isEnabled { onNavigate(destination) } }
         .accessibilityAction(named: "Pin to bar") { if isEnabled { pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw) } }
         .accessibilityIdentifier("navigation.\(destination.rawValue)")
     }
 
+    private func wheelTitle(_ title: String) -> some View {
+        Text(title)
+            .font(JarvisFont.font(size: JarvisShellMetrics.wheelTitle, weight: .semibold, relativeTo: .largeTitle))
+            .tracking(JarvisShellMetrics.wheelTitle * -0.02)
+            .lineLimit(1)
+    }
+
     /// Hold a title (380 ms), then drag: it lifts as a tile and shrinks to the page's icon on the way down. Dropped
-    /// on the navigation it is pinned; anywhere else it goes back.
-    private func lift(_ destination: JarvisDestination) -> some Gesture {
-        LongPressGesture(minimumDuration: JarvisShellMetrics.liftDelay)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .onChanged { value in
-                guard let shell, case .second(true, let drag) = value else { return }
-                guard let drag else {
-                    if shell.lifted == nil { shell.lifted = destination }
-                    return
-                }
-                if liftStart == nil { liftStart = drag.startLocation }
-                let start = liftStart ?? drag.startLocation
+    /// on the navigation it is pinned; anywhere else it goes back. A UIKit long press (`JarvisLiftRecognizer`), not
+    /// a SwiftUI long press sequenced into a drag: that one claimed every touch on the wheel, so the wheel did not
+    /// scroll (#2395). Now a finger that moves first scrolls the wheel and a finger that holds still lifts the title.
+    private func lift(_ destination: JarvisDestination, isEnabled: Bool) -> JarvisLiftRecognizer {
+        JarvisLiftRecognizer(
+            minimumDuration: JarvisShellMetrics.liftDelay,
+            isEnabled: isEnabled,
+            onMove: { start, location in
+                guard let shell else { return }
                 shell.lifted = destination
-                shell.liftLocation = drag.location
+                shell.liftLocation = location
                 let travel = max(1, navigationTop - start.y)
-                let t = min(1, max(0, (drag.location.y - start.y) / travel))
+                let t = min(1, max(0, (location.y - start.y) / travel))
                 shell.liftProgress = t * t * (3 - 2 * t)
-                shell.isOverNavigation = drag.location.y >= navigationTop - JarvisShellMetrics.touch / 2
-            }
-            .onEnded { _ in
-                if let shell {
-                    if shell.isOverNavigation, let lifted = shell.lifted {
-                        pinsRaw = JarvisNavigationPins.adding(lifted, to: pinsRaw)
-                    }
-                    shell.lifted = nil
-                    shell.liftProgress = 0
-                    shell.isOverNavigation = false
+                shell.isOverNavigation = location.y >= navigationTop - JarvisShellMetrics.touch / 2
+            },
+            onEnd: { location in
+                liftEndedAt = Date()
+                // A drop pins from the finger's own end location; a cancel (nil) only puts the lift back.
+                if let location, location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
+                    pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw)
                 }
-                liftStart = nil
+                resetLift()
             }
+        )
+    }
+
+    /// Puts the lift state back. It never pins, so running it before or after a drop, or on a cancel, is harmless.
+    private func resetLift() {
+        if let shell {
+            shell.lifted = nil
+            shell.liftProgress = 0
+            shell.isOverNavigation = false
+        }
+    }
+}
+
+/// The lift on a More wheel title: a UIKit long press, which UIKit resolves against the wheel's own scrolling. It
+/// reports the finger in window coordinates (the shell fills the window) from the moment the hold is recognised.
+struct JarvisLiftRecognizer: UIGestureRecognizerRepresentable {
+    let minimumDuration: TimeInterval
+    let isEnabled: Bool
+    /// Where the hold started and where the finger is now.
+    let onMove: (_ start: CGPoint, _ location: CGPoint) -> Void
+    /// Where the finger was lifted, or nil when the lift was cancelled. Only for a hold that was recognised.
+    let onEnd: (_ location: CGPoint?) -> Void
+
+    final class Recognizer: UILongPressGestureRecognizer {
+        var start = CGPoint.zero
+        var isLifting = false
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> Recognizer {
+        let recognizer = Recognizer()
+        recognizer.minimumPressDuration = minimumDuration
+        recognizer.isEnabled = isEnabled
+        return recognizer
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
+        recognizer.minimumPressDuration = minimumDuration
+        recognizer.isEnabled = isEnabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: Recognizer, context: Context) {
+        let location = recognizer.location(in: nil)
+        switch recognizer.state {
+        case .began:
+            recognizer.start = location
+            recognizer.isLifting = true
+            onMove(location, location)
+        case .changed:
+            onMove(recognizer.start, location)
+        case .ended where recognizer.isLifting:
+            recognizer.isLifting = false
+            onEnd(location)
+        case .cancelled where recognizer.isLifting, .failed where recognizer.isLifting:
+            recognizer.isLifting = false
+            onEnd(nil)
+        default:
+            break
+        }
     }
 }
 
@@ -536,6 +717,9 @@ struct JarvisFloatingBar<Content: View>: View {
                 }
             }
         }
+        // The bar is the one surface: an icon or menu button placed in it (a back button, a "…" menu) draws only
+        // its glyph.
+        .environment(\.jarvisInsideFloatingSurface, true)
         .padding(.horizontal, 5)
         .frame(maxWidth: isHug ? nil : .infinity)
         .frame(height: JarvisShellMetrics.floatingBarHeight)
@@ -547,19 +731,10 @@ struct JarvisFloatingBar<Content: View>: View {
     }
 }
 
-/// The floating bar's surface, shared with the search bar it turns into.
+/// The floating bar's surface, shared with the search bar it turns into: the shared floating surface in a capsule.
 struct JarvisFloatingBarChrome: View {
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.jarvisFloatingBarOpaque) private var isOpaque
-
     var body: some View {
-        let palette = design.palette
-        Capsule()
-            .fill(isOpaque ? AnyShapeStyle(palette.surfaceRaised) : AnyShapeStyle(.ultraThinMaterial))
-            .overlay { Capsule().fill(palette.surfaceRaised.opacity(isOpaque ? 0 : 0.84)) }
-            .overlay { Capsule().strokeBorder(palette.lineStrong, lineWidth: 1) }
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.75 : 0.18), radius: 14, y: 14)
+        JarvisFloatingSurface(shape: Capsule())
     }
 }
 
@@ -578,6 +753,7 @@ struct JarvisFloatingBarButton: View {
     let systemImage: String?
     var showsTitle = false
     var isExpanded = false
+    var isDisabled = false
     var identifier = ""
     let action: () -> Void
     @Environment(\.jarvisDesign) private var design
@@ -600,6 +776,47 @@ struct JarvisFloatingBarButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.4 : 1)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// A menu button in the floating bar (`.jv-pfl__x`), used for thumb-reachable filters and period pickers.
+struct JarvisFloatingBarMenu<MenuContent: View>: View {
+    let title: String
+    let systemImage: String?
+    var showsTitle = false
+    var isActive = false
+    var identifier = ""
+    @ViewBuilder let content: () -> MenuContent
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(isActive ? palette.accentInk : palette.inkMuted)
+                }
+                if showsTitle || systemImage == nil {
+                    Text(title)
+                        .font(JarvisFont.font(size: 12.5, weight: .semibold))
+                        .foregroundStyle(isActive ? palette.accentInk : palette.ink)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(minWidth: 40, minHeight: 36)
+            .background(isActive ? palette.accentSoft : Color.clear, in: Capsule())
+            .frame(minHeight: JarvisShellMetrics.touch)
+            .contentShape(Rectangle())
+        }
         .accessibilityLabel(title)
         .accessibilityIdentifier(identifier)
     }
@@ -771,27 +988,16 @@ struct JarvisSearchOverlay: View {
     }
 }
 
-/// Search in the header of Home and Chat, which have no floating bar: the one accepted control at the top.
+/// Search in the header of Home and Chat, which have no floating bar: the one accepted control at the top. The
+/// shared icon button in its accent variant, the same size as the Chat bell and the floating plus.
 struct JarvisHeaderSearchButton: View {
     @Environment(\.jarvisShell) private var shell
 
-    @Environment(\.jarvisDesign) private var design
-
     var body: some View {
         if let shell {
-            let palette = design.palette
-            Button { shell.presentSearch() } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.accentInk)
-                    .frame(width: 28, height: 28)
-                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
-                    .contentShape(Rectangle())
+            JarvisIconButton(title: "Search", systemImage: "magnifyingglass", identifier: "search.open", isAccent: true) {
+                shell.presentSearch()
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Search")
-            .accessibilityIdentifier("search.open")
         }
     }
 }

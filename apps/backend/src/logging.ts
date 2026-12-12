@@ -42,7 +42,7 @@ const failureEvents = new Set([
   'google.calendar_batch_item_failed',
   'daily.health_processing_retry',
   'telemetry.close_failed', 'server.shutdown_failed', 'request.failed', 'connection.upgrade_failed',
-  'attachment.extraction_failed', 'away_mode.task_notification_failed', 'away_mode.task_route_failed',
+  'attachment.extraction_failed',
   'codex.image_cancel_failed', 'codex.image_session_cleanup_failed', 'conversation_attachments.cleanup_failed',
   'conversation_summary.read_failed', 'conversation_summary.save_failed',
   'credentials.codex_renewal_failed', 'credentials.copilot_check_failed', 'credentials.github_app_status_failed',
@@ -70,8 +70,8 @@ const failureEvents = new Set([
   'phone.call_cleanup_failed', 'phone.call_media_cleanup_failed', 'phone.call_shutdown_cleanup_failed',
   'phone.incoming_call_processing_failed', 'phone.status_unavailable', 'phone.transcript_persistence_failed',
   'phone.voice_connection_failed', 'task_status_notification.failed', 'usage.codex_tool_counts_unavailable',
-  'usage.embedding_tokens_unavailable', 'voice.away_mode_settings_unavailable', 'voice.memory_settings_unavailable',
-  'voice.partial_reflex_failed', 'voice.personality_settings_unavailable', 'voice.presence_mode_update_failed',
+  'usage.embedding_tokens_unavailable', 'voice.memory_settings_unavailable',
+  'voice.partial_reflex_failed', 'voice.personality_settings_unavailable',
   'voice.session_persistence_failed', 'voice.transcript_persistence_failed',
   'health_host_shutdown_failed', 'health_host_configuration_or_startup_failed',
   'workspace_artifact.html_open_url_failed', 'workspace_artifact.html_pin_failed',
@@ -126,6 +126,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
+  'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.smoke_failed', 'pi.watches', 'pi.rehearsal', 'pi.rehearsal_failed', 'pi.rehearsal_listener_unavailable',
   'weather.phase',
@@ -199,7 +200,6 @@ const reconciliationDecisions = new Set([
 ]);
 const chatLatencyPhases = new Set([
   'reflex_targets', 'jev', 'agent_first_byte', 'turn_first_token', 'turn_complete',
-  'recipe_select', 'recipe_verify', 'recipe_plan', 'recipe_run',
   'chat_history_verification', 'chat_context', 'tool_catalogue', 'settings',
   'turn_context', 'prompt_build', 'model_coordination', 'model_request', 'model_first_delta',
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
@@ -701,7 +701,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     } else if (input.msg === 'pi.brain') {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
-      for (const key of ['events', 'sent', 'tools', 'pending']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (count(input.actions, 10_000)) fields.actions = input.actions;
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
@@ -740,6 +740,12 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       fields.activationId = input.activationId;
     }
     if (input.msg === 'pi.watches' && input.reason === 'watch_index_refresh_failed') fields.reason = input.reason;
+    return fields;
+  }
+  if (input.msg === 'pi.unbacked_action_claim') {
+    const fields: Record<string, unknown> = {};
+    if (input.surface === 'message_dan' || input.surface === 'morning_checkin') fields.surface = input.surface;
+    if (typeof input.noteAppended === 'boolean') fields.noteAppended = input.noteAppended;
     return fields;
   }
   if (input.msg === 'pi.conversation_cleanup_failed') {

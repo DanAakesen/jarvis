@@ -1,5 +1,12 @@
+import Combine
 import JarvisCore
 import SwiftUI
+
+/// A tapped event alert asks Calendar to open one event. Each value opens once.
+struct JarvisCalendarOpenRequest: Equatable {
+    let id = UUID()
+    let target: JarvisCalendarEventTarget
+}
 
 /// Calendar: Agenda, Week and Month over the owner's Google calendars, with create, edit, move and delete in place.
 /// The title, view switch, Today, calendars and search sit in the page chrome; the plus floats above the bar.
@@ -7,11 +14,17 @@ struct JarvisCalendarPage: View {
     let language: JarvisAppLanguage
 
     @State private var model: JarvisCalendarModel
+    /// A tapped event alert waiting to open its event; cleared once it has been opened.
+    @Binding private var openRequest: JarvisCalendarOpenRequest?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
 
-    init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage, onChanged: @escaping () async -> Void) {
+    init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage,
+         openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
+         onChanged: @escaping () async -> Void) {
         self.language = language
+        _openRequest = openRequest
         let created = JarvisCalendarModel(
             source: source, language: language, calendar: JarvisHealthSyncWindow.calendar, onChanged: onChanged
         )
@@ -42,8 +55,23 @@ struct JarvisCalendarPage: View {
 #endif
         }
         .task(id: model.searchText) { await model.runSearch() }
+        .task(id: openRequest?.id) {
+            guard let request = openRequest else { return }
+            await model.openEvent(request.target)
+            if openRequest?.id == request.id { openRequest = nil }
+        }
         .task { await keepNowCurrent() }
-        .onDisappear { Task { await model.closeEditor() } }
+        .onAppear { model.reloadDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
+            model.reloadDrafts()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.persistEditorDraft() }
+        }
+        .onDisappear {
+            model.persistEditorDraft()
+            Task { await model.closeEditor() }
+        }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
         .confirmationDialog(
             unsavedTitle, isPresented: unsavedBinding, titleVisibility: .visible, presenting: model.unsavedPrompt
@@ -118,6 +146,7 @@ struct JarvisCalendarPage: View {
                 case .month: JarvisCalendarMonth(model: model)
                 }
             }
+            .jarvisCalendarPaging(model)
             .jarvisStale(model.isStale)
         }
     }
@@ -167,15 +196,30 @@ struct JarvisCalendarPage: View {
     }
 
     @ViewBuilder private var toast: some View {
-        if let message = model.toast {
-            JarvisToast(
-                text: message.text, systemImage: message.systemImage, actionTitle: message.actionTitle,
-                action: message.action.map { run in { run(); model.dismissToast() } }
-            )
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.bottom, theme.spacing.small)
-            .transition(.opacity)
+        VStack(spacing: theme.spacing.xSmall) {
+            if model.toast == nil, let newest = model.waitingDrafts.first, model.editor == nil {
+                draftsBanner(newest)
+            }
+            if let message = model.toast {
+                JarvisToast(
+                    text: message.text, systemImage: message.systemImage, actionTitle: message.actionTitle,
+                    action: message.action.map { run in { run(); model.dismissToast() } }
+                )
+                .transition(.opacity)
+            }
         }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.bottom, theme.spacing.small)
+    }
+
+    private func draftsBanner(_ newest: JarvisDraftRecord) -> some View {
+        let count = model.waitingDrafts.count
+        return JarvisStatusBanner(
+            systemImage: "tray.and.arrow.up",
+            title: count == 1 ? "1 change waiting to be sent" : "\(count) changes waiting to be sent",
+            message: "Kept on this phone. Open it to send it or discard it.",
+            actionTitle: "Review"
+        ) { Task { await model.openDraft(newest) } }
     }
 }
 
@@ -213,7 +257,8 @@ private struct JarvisCalendarHeader: View {
         VStack(alignment: .trailing, spacing: theme.spacing.small) {
             if !model.isSearching, model.editor == nil {
                 JarvisIconButton(
-                    title: "New event", systemImage: "plus", identifier: "calendar.add", isPrimary: true
+                    title: "New event", systemImage: "plus", identifier: "calendar.add", isPrimary: true,
+                    isFloating: true
                 ) { model.create(on: model.selectedDay) }
                 .padding(.trailing, theme.spacing.large)
             }

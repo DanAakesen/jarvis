@@ -213,6 +213,24 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: body), valid)
     }
 
+    func testOnlyThePresentStandingInstructionIsAcceptedAsAModeInstruction() throws {
+        func patch(_ mode: String) -> JarvisSettingsPatch {
+            .init(areas: ["personality": ["modeInstructions": .object([mode: .string("Be brief.")])]])
+        }
+        try JarvisSettingsLogic.validateSettingsPatch(patch("present"))
+        for retired in ["away", "on_the_move"] {
+            XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(patch(retired)))
+        }
+    }
+
+    func testNowFeedDecodesWithAndWithoutTheRetiredAwayModeField() throws {
+        let base = #""running":[],"items":[],"updatedAt":"2026-10-30T09:34:00Z","confirmations":[]"#
+        for body in ["{\(base),\"awayMode\":false}", "{\(base)}"] {
+            let feed = try JSONDecoder().decode(JarvisNowFeed.self, from: Data(body.utf8))
+            XCTAssertEqual(feed.updatedAt, "2026-10-30T09:34:00Z")
+        }
+    }
+
     func testOwnerCanReadEditAndReopenBothTargetPages() async throws {
         for training in [true, false] {
             let kind = training ? "training" : "nutrition"
@@ -437,6 +455,126 @@ final class JarvisClientTransportTests: XCTestCase {
         saving.cancel()
         _ = await saving.value
         XCTAssertFalse(session.fieldsLocked)
+    }
+
+    @MainActor
+    func testRetriedCreateThatAlreadyLandedAdoptsTheEventInsteadOfSendingASecond() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let draft = CalendarEventDraft(start: Date(timeIntervalSince1970: 1_797_238_800))
+        let landed = jsonResponse(status: 200, body: [
+            "event": [
+                "id": draft.id, "subject": "Planning", "start": "2026-12-14T09:00:00.000Z",
+                "end": "2026-12-14T10:00:00.000Z", "allDay": false, "etag": "\"1\"",
+            ],
+            "timeZone": "UTC",
+        ])
+        let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 409)), .response(landed)])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let session = JarvisCalendarEditSession(
+            draft: draft, source: source, calendar: calendar, readOnly: false, calendarName: nil, drafts: store,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        session.update { $0.title = "Planning" }
+
+        let saved = await session.save()
+
+        XCTAssertTrue(saved)
+        XCTAssertFalse(session.hasUnsavedChanges)
+        XCTAssertNil(session.conflict)
+        XCTAssertTrue(store.all(.event).isEmpty)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.post, .get])
+    }
+
+    @MainActor
+    func testThisAndLaterDraftKeepsItsScopeWhenReopenedAndSent() async throws {
+        func event(_ id: String, _ etag: String, start: String, recurrence: Any) -> HTTPResponse {
+            var body: [String: Any] = [
+                "id": id, "subject": "Standup", "start": start, "end": start.replacingOccurrences(of: "09", with: "10"),
+                "allDay": false, "etag": etag, "recurrence": recurrence,
+            ]
+            if id != "s1" { body["recurringEventId"] = "s1" }
+            return jsonResponse(status: 200, body: ["event": body, "timeZone": "UTC"])
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let occurrenceId = "s1_20261214T090000Z"
+        let occurrence = event(occurrenceId, "\"occ\"", start: "2026-12-14T09:00:00.000Z", recurrence: [])
+        let transport = FakeHTTPTransport([
+            .response(occurrence),
+            .response(event("s1", "\"master\"", start: "2026-11-02T09:00:00.000Z", recurrence: ["RRULE:FREQ=WEEKLY"])),
+            .response(occurrence), .response(HTTPResponse(statusCode: 204)),
+        ])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let draft = CalendarEventDraft(JarvisTodayCalendarEntry(
+            id: occurrenceId, title: "Standup", start: start, end: start.addingTimeInterval(3_600),
+            recurringEventId: "s1", etag: "\"stale\""
+        ))
+        func openSession() -> JarvisCalendarEditSession {
+            JarvisCalendarEditSession(draft: draft, source: source, calendar: calendar, readOnly: false,
+                                      calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in })
+        }
+
+        let first = openSession()
+        await first.load()
+        await first.choose(.following)
+        first.update { $0.title = "Daily standup" }
+        XCTAssertTrue(first.persistDraft())
+
+        let reopened = openSession()
+        await reopened.load()
+        XCTAssertEqual(reopened.scope, .following)
+        XCTAssertEqual(reopened.occurrence.title, "Daily standup")
+        let saved = await reopened.save()
+
+        XCTAssertTrue(saved)
+        let requests = await transport.recordedRequests()
+        let patch = try XCTUnwrap(requests.last)
+        XCTAssertEqual(patch.method, .patch)
+        XCTAssertEqual(patch.url.path, "/api/calendar/events/\(occurrenceId)")
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(patch.body)) as? [String: Any])
+        XCTAssertEqual(body["scope"] as? String, "following")
+    }
+
+    @MainActor
+    func testFailedCreateIsKeptOnDiskAndReopensWithTheOwnersText() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 500))])
+        let source = JarvisBackendCalendarSource(client: try makeClient(transport: transport))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let start = Date(timeIntervalSince1970: 1_797_238_800)
+        let draft = CalendarEventDraft(start: start)
+        let session = JarvisCalendarEditSession(
+            draft: draft, source: source, calendar: calendar, readOnly: false, calendarName: nil, drafts: store,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        session.update { $0.title = "Planning" }
+
+        let saved = await session.save()
+
+        XCTAssertFalse(saved)
+        XCTAssertTrue(session.draftStored)
+        XCTAssertEqual(session.failure, "Could not save. Kept on this phone.")
+        let record = try XCTUnwrap(store.read(.event, key: draft.id))
+        let reopened = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(start: start), source: source, calendar: calendar, readOnly: false,
+            calendarName: nil, drafts: store, restoring: record, onSaved: {}, onDeleted: { _ in }
+        )
+        XCTAssertEqual(reopened.occurrence.id, draft.id)
+        XCTAssertEqual(reopened.occurrence.title, "Planning")
+        XCTAssertTrue(reopened.isNew)
+        XCTAssertTrue(reopened.draftStored)
     }
 
     @MainActor
@@ -1000,22 +1138,6 @@ final class JarvisClientTransportTests: XCTestCase {
             "idleExpiresAt": "2030-01-01T00:00:00.000Z",
             "absoluteExpiresAt": "2030-01-20T00:00:00.000Z",
         ]
-    }
-
-    func testGymLogNotesLiveOnlyUnderPersonalHealth() async throws {
-        let utc = TimeZone(identifier: "UTC")!
-        XCTAssertEqual(JarvisGymLogNote.parse(path: "Personal/Health/Gym log/2026-11-16-1000-legs.md", timeZone: utc)?.session, .legs)
-        XCTAssertNil(JarvisGymLogNote.parse(path: "Personal/Gym log/2026-11-16-1000-legs.md", timeZone: utc))
-
-        let transport = FakeHTTPTransport([.response(jsonResponse(status: 201, body: [
-            "path": "Personal/Health/Gym log/2026-11-16-1000-legs.md", "commit": String(repeating: "c", count: 40),
-            "url": "https://github.com/example/vault/blob/master/note.md",
-        ]))])
-        let store = JarvisVaultGymLogStore(client: JarvisNotesClient(client: try makeClient(transport: transport)), timeZone: utc)
-        try await store.save(JarvisGymLogEntry(performedAt: Date(timeIntervalSince1970: 1_794_823_200), session: .legs))
-        let requests = await transport.recordedRequests()
-        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests.first?.body)) as? [String: String])
-        XCTAssertEqual(body["path"], "Personal/Health/Gym log/2026-11-16-1000-legs.md")
     }
 
     func testReopeningSavedImageResolvesANewOwnerURLAndRejectsAnotherStorageHost() async throws {

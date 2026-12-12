@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { memoryConversations } from './brain.testkit.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGES_PER_DAY, createBrainComms } from './comms.js';
+import {
+  BrainCommsRefusal,
+  MAX_BRAIN_MESSAGES_PER_DAY,
+  actionReceiptText,
+  createBrainComms,
+  reconcileWakeActions,
+  type BrainPushState,
+} from './comms.js';
 
 const signal = new AbortController().signal;
 let runSequence = 0;
@@ -11,14 +18,27 @@ const run = (id = `r${++runSequence}`) => ({
   looked: [] as string[],
 });
 
-function setup(options: { empty?: boolean; announce?: () => void; pushEnabled?: boolean } = {}) {
+function setup(options: {
+  empty?: boolean;
+  announce?: () => void;
+  pushEnabled?: boolean;
+  pushDeliveries?: number;
+  pushResult?: BrainPushState;
+} = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
-  const conversations = memoryConversations(options.empty === true ? { empty: true } : {});
+  const conversations = memoryConversations({
+    ...(options.empty === true ? { empty: true } : {}),
+    ...(options.pushDeliveries !== undefined ? { pushDeliveries: options.pushDeliveries } : {}),
+  });
   const pushes: unknown[] = [];
   const comms = createBrainComms({
     conversations: conversations.store, ownerObjectId: 'o',
     pushEnabled: options.pushEnabled,
-    push: (message) => pushes.push(message), announce: options.announce ?? (() => {}), now,
+    push: async (message) => {
+      pushes.push(message);
+      return options.pushResult;
+    },
+    announce: options.announce ?? (() => {}), now,
   });
   return { comms, conversations, pushes };
 }
@@ -187,5 +207,70 @@ describe('the brain\'s chat message', () => {
     const deadlock = Object.assign(new Error('Transaction was deadlocked'), { number: 1205 });
     (conversations.store as { addProactiveMessage: unknown }).addProactiveMessage = async () => { throw deadlock; };
     await expect(comms.send({ text: 'Deadlocked.' }, run(), signal)).rejects.toBe(deadlock);
+  });
+
+  it.each(['sent', 'refused', 'failed'] as const)('reports the push worker outcome %s truthfully', async (pushResult) => {
+    const { comms } = setup({ pushResult });
+    const sent = await comms.send({ text: `Status ${pushResult}.` }, run(), signal);
+    expect(sent.delivery).toBe(pushResult);
+  });
+
+  it('reports no_devices without waking the push worker when no device was queued', async () => {
+    const { comms, pushes } = setup({ pushDeliveries: 0, pushResult: 'sent' });
+    const sent = await comms.send({ text: 'No devices.' }, run(), signal);
+    expect(sent.delivery).toBe('no_devices');
+    expect(pushes).toEqual([]);
+  });
+
+  it('formats failed wake action receipts plainly and redacts sensitive details', () => {
+    expect(actionReceiptText([{
+      certainty: 'failed',
+      confirmation: 'I tried to update the calendar, but it reported an error: quota exceeded.',
+    }])).toBe('I tried to update the calendar, but it reported an error: quota exceeded.');
+    expect(actionReceiptText([{
+      certainty: 'failed',
+      confirmation: 'Token ghp_' + 'A'.repeat(36),
+    }])).toBe('I tried to make a change for you, but it reported an error and sensitive details were withheld.');
+  });
+
+  it('keeps distinct failures alongside successes and merges repeating continuing failures within 24 hours', () => {
+    const now = new Date('2026-11-16T10:00:00Z');
+    const keptBoth = reconcileWakeActions([
+      { id: '1', tool: 'calendar_add_travel_buffer', certainty: 'failed', confirmation: 'I tried to add travel time out, but it reported an error: timeout.' },
+      { id: '2', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'I added travel time home.' },
+    ], undefined, now);
+    expect(keptBoth.kept.map(a => a.id)).toEqual(['1', '2']);
+    expect(keptBoth.dropped).toEqual([]);
+
+    const recentPrior = new Map([
+      ['calendar_update_event', {
+        certainty: 'failed' as const,
+        confirmation: 'I tried to update the event, but it reported an error: quota exceeded.',
+        createdAt: new Date(now.getTime() - 23 * 60 * 60_000),
+      }],
+    ]);
+    const continuing = reconcileWakeActions([
+      { id: '3', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' },
+      { id: '4', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' },
+    ], recentPrior, now);
+    expect(continuing.kept).toEqual([]);
+    expect(continuing.dropped.map(a => a.id)).toEqual(['3', '4']);
+
+    const stalePrior = new Map([
+      ['calendar_update_event', {
+        certainty: 'failed' as const,
+        confirmation: 'I tried to update the event, but it reported an error: quota exceeded.',
+        createdAt: new Date(now.getTime() - 24 * 60 * 60_000),
+      }],
+    ]);
+    const afterExpiry = reconcileWakeActions([
+      { id: '5', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: quota exceeded.' },
+    ], stalePrior, now);
+    expect(afterExpiry.kept.map(a => a.id)).toEqual(['5']);
+
+    const changed = reconcileWakeActions([
+      { id: '6', tool: 'calendar_update_event', certainty: 'failed', confirmation: 'I tried to update the event, but it reported an error: auth expired.' },
+    ], recentPrior, now);
+    expect(changed.kept.map(a => a.id)).toEqual(['6']);
   });
 });

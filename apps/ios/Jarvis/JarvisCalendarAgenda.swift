@@ -50,12 +50,6 @@ struct JarvisCalendarAgenda: View {
         HStack(spacing: theme.spacing.xxSmall) {
             ForEach(format.weekDays(of: model.selectedDay), id: \.self) { day in stripButton(day) }
         }
-        .gesture(
-            DragGesture(minimumDistance: theme.spacing.xLarge).onEnded { value in
-                if value.translation.width < -theme.spacing.xxLarge { model.shift(by: 1) }
-                if value.translation.width > theme.spacing.xxLarge { model.shift(by: -1) }
-            }
-        )
         .jarvisMotion(.fast, value: model.selectedDay)
     }
 
@@ -63,7 +57,7 @@ struct JarvisCalendarAgenda: View {
         let isSelected = format.isSameDay(day, model.selectedDay)
         let isToday = format.isSameDay(day, model.now)
         let slots = Array(Set(model.entries(on: day).map { model.colourSlot(for: $0) })).sorted().prefix(3)
-        let shape = RoundedRectangle(cornerRadius: JarvisCalendarMetrics.stripButtonRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
         return Button { model.selectedDay = day } label: {
             VStack(spacing: theme.spacing.xxSmall) {
                 Text(format.weekdayShort(day))
@@ -184,6 +178,9 @@ struct JarvisCalendarAgenda: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if model.hasDraft(entry) {
+                    JarvisInlineTag(title: "Waiting to be sent", isAccent: true)
+                }
                 if entry.isRepeating {
                     JarvisIcon(systemName: "repeat").foregroundStyle(palette.inkFaint)
                         .accessibilityLabel("Repeats")

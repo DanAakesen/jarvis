@@ -9,28 +9,32 @@ extension JarvisSettingsResponse {
             values[control.rawValue] = (value(area: "appearance", key: control.rawValue)
                 ?? options["appearanceDefaults"]?[control.rawValue])?.integerValue
         }
+        func stored(_ key: String) -> JarvisSettingsValue? {
+            let raw = self.value(area: "appearance", key: key)
+            return raw == nil || raw == .null ? options["appearanceDefaults"]?[key] : raw
+        }
         return JarvisMaterialSettings(values,
-            glow: string(area: "appearance", key: "card-glow").flatMap(JarvisCardGlow.init(rawValue:)) ?? .primary,
-            customHex: string(area: "appearance", key: "card-glow-color") ?? JarvisPalette.defaultPrimaryHex)
+            glow: stored("card-glow")?.stringValue.flatMap(JarvisCardGlow.init(rawValue:)) ?? .primary,
+            customHex: stored("card-glow-color")?.stringValue ?? JarvisPalette.defaultPrimaryHex,
+            glowStrength: stored("glow")?.numberValue ?? 1,
+            background: stored("background")?.stringValue.flatMap(JarvisBackgroundStyle.init(rawValue:)) ?? .livingAurora)
     }
 
     @MainActor
     func applyNativePalette(profileChanged: Bool) {
         guard case .object? = settings["appearance"] else { return }
-        // A built-in theme keeps the design's canonical pair (the old cyan second accent is dropped); any other
-        // pair is the owner's Custom theme and stays as stored.
-        let theme = JarvisThemeSelection(storedPrimary: string(area: "appearance", key: "accent"),
-                                         storedSecondary: string(area: "appearance", key: "accent-secondary"))
-        let primary = theme.primaryHex
-        let secondary = theme.secondaryHex
-        JarvisSurfacePalette.shared.apply(self)
+        // The theme is applied by `theme-id`: a built-in id with its own pair uses the design's table, any other
+        // selected theme is drawn from the stored colours. Without a `theme-id` (older data) the colours decide.
+        let theme = JarvisThemeLibrary.selection(themeID: string(area: "appearance", key: "theme-id"),
+                                                 primary: string(area: "appearance", key: "accent"),
+                                                 secondary: string(area: "appearance", key: "accent-secondary"))
         let material = JarvisMaterialPreferences.shared
         let previousMaterial = material.current
         material.apply(materialSettings)
         let palette = JarvisPalette.shared
-        let previous = (palette.primaryHex, palette.secondaryHex)
-        palette.set(primaryHex: primary, secondaryHex: secondary)
-        guard profileChanged || previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
+        let previous = palette.designSelection
+        palette.set(primaryHex: theme.primaryHex, secondaryHex: theme.secondaryHex, theme: theme.id)
+        guard profileChanged || previous != palette.designSelection || previousMaterial != material.current else { return }
         WidgetCenter.shared.reloadAllTimelines()
         JarvisWatchBridge.shared.syncPalette()
     }
@@ -100,6 +104,7 @@ struct JarvisSettingsArea: View {
 
     let client: JarvisSettingsClient?
     var proactiveClient: JarvisProactiveClient?
+    @Binding var initialPage: JarvisSettingsPageID?
     let onSignedOut: () -> Void
 
     @State private var model: JarvisSettingsSaveModel
@@ -115,9 +120,15 @@ struct JarvisSettingsArea: View {
     @State private var loadGeneration = 0
     @State private var debugState: String?
 
-    init(client: JarvisSettingsClient?, proactiveClient: JarvisProactiveClient? = nil, onSignedOut: @escaping () -> Void) {
+    init(
+        client: JarvisSettingsClient?,
+        proactiveClient: JarvisProactiveClient? = nil,
+        initialPage: Binding<JarvisSettingsPageID?> = .constant(nil),
+        onSignedOut: @escaping () -> Void
+    ) {
         self.client = client
         self.proactiveClient = proactiveClient
+        self._initialPage = initialPage
         self.onSignedOut = onSignedOut
         _model = State(initialValue: JarvisSettingsSaveModel(client: client, didSave: { await JarvisAppCache.invalidate(.settings) }))
     }
@@ -146,10 +157,19 @@ struct JarvisSettingsArea: View {
                 footer: { bottomBar }
             )
             .task {
+                if let target = initialPage {
+                    path = [target]
+                    initialPage = nil
+                }
                 if model.response == nil { await reload() }
                 #if DEBUG
                 applyDebugState()
                 #endif
+            }
+            .onChange(of: initialPage) { _, target in
+                guard let target else { return }
+                path = [target]
+                initialPage = nil
             }
             .onDisappear {
                 model.flush()
@@ -160,7 +180,7 @@ struct JarvisSettingsArea: View {
                 if phase == .background { model.flush() }
             }
             .navigationDestination(for: JarvisSettingsPageID.self) { id in
-                page(id)
+                page(id).jarvisDockClearance()
             }
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -248,8 +268,6 @@ struct JarvisSettingsArea: View {
                       action: .page(.proactive)),
                 .init(id: "savedMemories", title: JarvisSettingsCopy.savedMemories, note: JarvisSettingsCopy.savedMemoriesNote,
                       action: .page(.savedMemories)),
-                .init(id: "routines", title: JarvisSettingsCopy.routines, note: JarvisSettingsCopy.routinesNote,
-                      action: .page(.routines)),
             ]
         case .models:
             [
@@ -283,7 +301,7 @@ struct JarvisSettingsArea: View {
                 .init(id: "appearance", title: JarvisSettingsCopy.appearance, note: JarvisSettingsCopy.appearanceNote,
                       action: .page(.appearance), needsSettings: true),
                 .init(id: "notifications", title: JarvisSettingsCopy.notifications, note: JarvisSettingsCopy.notificationsNote,
-                      value: JarvisSettingsCopy.unavailable, action: .unavailable),
+                      action: .page(.notifications)),
                 .init(id: "location", title: JarvisSettingsCopy.location, note: JarvisSettingsCopy.locationNote,
                       action: .page(.location)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
@@ -491,34 +509,26 @@ struct JarvisSettingsArea: View {
             ) { allDevices in Task { await signOut(allDevices: allDevices) } }
         case .location:
             JarvisSettingsLocationPage(proactiveClient: proactiveClient, language: language)
+        case .notifications:
+            JarvisSettingsNotificationsPage()
         case .savedMemories:
             JarvisMemorySettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
-        case .routines:
-            JarvisRoutinesSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         case .trainingTargets:
             JarvisTargetsSettingsView(
                 client: client, language: language, kind: .training, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
-            .toolbar(.visible, for: .navigationBar)
         case .nutritionTargets:
             JarvisTargetsSettingsView(
                 client: client, language: language, kind: .nutrition, readOnly: model.readOnly, onFailure: noteResourceFailure
             )
-            .toolbar(.visible, for: .navigationBar)
         case .healthGoals:
             JarvisHealthGoalsSettingsView(language: language)
-                .toolbar(.visible, for: .navigationBar)
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         case .deployments:
             JarvisDeploymentsSettingsView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         case .newDeployment:
             JarvisNewDeploymentView(client: client, language: language, readOnly: model.readOnly, onFailure: noteResourceFailure)
-                .toolbar(.visible, for: .navigationBar)
         }
     }
 

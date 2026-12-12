@@ -57,7 +57,7 @@ struct JarvisComponentGallery: View {
         ProcessInfo.processInfo.arguments.contains("--gallery-accessibility-size") ? .accessibility2 : nil
     }
 
-    /// `--gallery-page=controls|selection|data|charts|messages|composer|states-empty|states-offline|states-failed` shows one page of the
+    /// `--gallery-page=controls|selection|data|charts|messages|composer|gate|states-empty|states-offline|states-failed` shows one page of the
     /// approved design's components instead of the legacy kit, for the screenshot comparison with the cards.
     private static var launchDesignPage: JarvisDesignGallery.Page? {
         ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--gallery-page=") })
@@ -99,7 +99,6 @@ struct JarvisComponentGallery: View {
             )
         }
         .environment(\.colorScheme, previewColorScheme ?? systemColorScheme)
-        .environment(\.jarvisReduceTransparencyPreview, previewReduceTransparency ?? false)
         .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
         .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
@@ -129,7 +128,7 @@ struct JarvisComponentGallery: View {
                 ForEach(states, id: \.0) { name, activity in
                     VStack(spacing: 6) {
                         JarvisOrb(activity: activity, size: 96)
-                        Text(name).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text(name).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
             }
@@ -261,9 +260,9 @@ struct JarvisComponentGallery: View {
                     Button("Reset profile") { themeProfile = .init() }
                         .accessibilityIdentifier("gallery.themeProfile.reset")
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                        Text("Sample surface").font(.headline)
+                        Text("Sample surface").font(JarvisFont.font(.heading))
                         Text("Spacing, surface radius and optional motion follow the selected profile.")
-                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                            .font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisStatusPill(title: "Profile preview", systemImage: "slider.horizontal.3",
                                          identifier: "gallery.themeProfile.status")
                     }
@@ -348,7 +347,7 @@ struct JarvisComponentGallery: View {
                 ForEach(0..<2, id: \.self) { index in
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text("Row \(index + 1)").accessibilityIdentifier("gallery.row.\(index).title")
-                        Text("Supporting line").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Supporting line").font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityIdentifier("gallery.row.\(index).detail")
                     }
                     .jarvisListRow(separator: index == 0)
@@ -366,7 +365,7 @@ struct JarvisComponentGallery: View {
             JarvisScrollPageScaffold(title: "Scroll page", language: .en, actions: {
                 JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
             }) {
-                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(.body) }
+                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(JarvisFont.font(.body)) }
                     .jarvisPadding(.horizontal, .large)
             }
         } else {
@@ -399,7 +398,7 @@ struct JarvisComponentGallery: View {
 /// comparison with the design cards; no screen ships it.
 struct JarvisDesignGallery: View {
     enum Page: String {
-        case controls, selection, data, charts, messages, composer
+        case controls, selection, data, charts, messages, composer, gate
         case statesEmpty = "states-empty"
         case statesOffline = "states-offline"
         case statesFailed = "states-failed"
@@ -420,7 +419,7 @@ struct JarvisDesignGallery: View {
     @State private var filter = "All"
     @State private var composer = ""
     @State private var search = "leg"
-    @State private var theme = JarvisThemeID.orange
+    @State private var theme = "orange"
 
     var body: some View {
         NavigationStack {
@@ -433,6 +432,7 @@ struct JarvisDesignGallery: View {
                     case .charts: charts
                     case .messages: messages
                     case .composer: composerStates
+                    case .gate: gateComponents
                     case .statesEmpty: statesEmpty
                     case .statesOffline: statesOffline
                     case .statesFailed: statesFailed
@@ -463,6 +463,7 @@ struct JarvisDesignGallery: View {
         case .charts: "Charts"
         case .messages: "Messages"
         case .composer: "Composer"
+        case .gate: "Gate"
         case .statesEmpty, .statesOffline, .statesFailed: "Notes"
         }
     }
@@ -486,7 +487,7 @@ struct JarvisDesignGallery: View {
                 .padding(.horizontal, Self.pagePad)
                 JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, onNavigate: { _ in }, onMore: {})
             }
-        case .controls, .selection, .data, .charts, .composer:
+        case .controls, .selection, .data, .charts, .composer, .gate:
             EmptyView()
         }
     }
@@ -553,7 +554,8 @@ struct JarvisDesignGallery: View {
                                 selection: $tab)
         }
         JarvisPanel(title: "Theme") {
-            JarvisThemePicker(selection: theme, onSelect: { theme = $0 }, onCustom: { theme = .custom })
+            JarvisThemePicker(swatches: JarvisThemeSwatch.builtIn + [JarvisThemeSwatch(id: "theme-1", title: "Night shift", hex: "#E0B341")],
+                              selection: theme, onSelect: { theme = $0 }, onAdd: {})
             JarvisAppearanceRow(title: "Glass", note: "How much the page shows through floating surfaces") {
                 JarvisSlider(title: "Glass", value: $slider)
             }
@@ -563,6 +565,11 @@ struct JarvisDesignGallery: View {
             JarvisFloatingBar(isHug: true) {
                 JarvisFloatingBarTabs(title: "Range", items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
                                       selection: $segment, isHug: true)
+                JarvisFloatingBarSeparator()
+                JarvisFloatingBarMenu(title: "Filter", systemImage: "line.3.horizontal.decrease") {
+                    Button("All") {}
+                    Button("Open") {}
+                }
             }
             JarvisSearchBar(text: $search, focusesOnAppear: false, onClose: {})
         }
@@ -605,9 +612,65 @@ struct JarvisDesignGallery: View {
                 JarvisLegendItem(id: "protein", title: "Protein", value: "17%", color: design.palette.data3),
             ])
         }
+        JarvisPanel(title: "Week forms") {
+            JarvisStatusTag(tone: .warn, title: "Sample behind")
+            JarvisProgressTrack(fraction: 0.47, leadingLabel: "start", trailingLabel: "goal", middleLabel: "halfway",
+                                summary: "Sample track, about half way")
+            JarvisSessionStrip(days: ["M", "T", "W", "T", "F", "S", "S"].enumerated().map { index, label -> JarvisSessionStrip.Day in
+                JarvisSessionStrip.Day(
+                    id: "\(index)", label: label, isToday: index == 4,
+                    blocks: index % 2 == 0 ? [JarvisSessionStrip.Block(id: "b\(index)", title: "Gym", color: design.palette.accent)] : []
+                )
+            }, summary: "Sample week of sessions")
+            HStack(spacing: 12) {
+                JarvisRing(progress: 0.6, value: "820", caption: "left", diameter: 96, summary: "Sample ring")
+                JarvisDotWeek(values: [6.5, 7.1, nil, 7.8, 6.9, nil, nil], labels: ["M", "T", "W", "T", "F", "S", "S"],
+                              todayIndex: 4, target: 7.5, targetLabel: "target", summary: "Sample nights")
+            }
+        }
         JarvisPanel(title: "Sleep by hour") {
             JarvisHeatmap(rows: Self.sleepGrid, rowLabels: ["Mon", "Tue", "Wed", "Thu"],
                           columnLabels: ["22", "", "", "01", "", "", "04", "", "", "07", "", ""])
+        }
+        JarvisPanel(title: "Stacked spend") {
+            JarvisStackedBarChart(buckets: stackedSample, topAxisLabel: "24")
+            JarvisShareBarRow(title: "Chat", note: "42%", value: "12.4 DKK", share: 0.42, tint: design.palette.data1)
+            JarvisOpsTable(
+                leadingHeader: "Model",
+                columnHeaders: ["In", "Out", "DKK"],
+                rows: [JarvisOpsTableRow(id: "m1", leading: "gpt-5.4", columns: ["120k", "14k", "8.4"])],
+                isLeadingMono: true
+            )
+        }
+        JarvisPanel(title: "Operational") {
+            JarvisStatusStrip(segments: [.ok, .ok, .warn, .bad, .off])
+            JarvisKeyValueRow(label: "Last check", value: "09:42", isMono: true, tone: .ok)
+            JarvisOpsRow(title: "Service row", note: "Healthy", trailing: "09:42", dot: .ok, showsChevron: true) {}
+            HStack(spacing: 8) {
+                JarvisStatusDot(tone: .ok)
+                JarvisInlineTag(title: "Notes")
+                JarvisInlineTag(title: "In Tasks", isAccent: true)
+                JarvisFeedbackPair(selection: .useful, onUseful: {}, onWrong: {})
+            }
+            JarvisOpsOpenCard(title: "Expanded detail", subtitle: "Updated 09:42", leadingDot: .warn, onClose: {}) {
+                Text("Supporting detail inside an in-place open card.")
+                    .font(JarvisFont.font(size: 13))
+                    .foregroundStyle(design.palette.inkMuted)
+            }
+        }
+    }
+
+    private var stackedSample: [JarvisStackedBarBucket] {
+        let palette = design.palette
+        return (1...7).map { day in
+            JarvisStackedBarBucket(
+                id: "d\(day)",
+                label: "D\(day)",
+                segments: [
+                    JarvisStackedBarSegment(id: "a", value: Double(day * 2), color: palette.data1),
+                    JarvisStackedBarSegment(id: "b", value: Double(day), color: palette.data2),
+                ]
+            )
         }
     }
 
@@ -723,6 +786,42 @@ struct JarvisDesignGallery: View {
             .environment(\.jarvisComposerFocused, isFocused)
             .environment(\.jarvisComposerAnimated, false)
         }
+    }
+
+    // MARK: Gate and first run (ScreenPhoneFirstRun)
+
+    @ViewBuilder private var gateComponents: some View {
+        JarvisPanel(title: "Page text and logo") {
+            JarvisThemeVStack(spacing: .small) {
+                JarvisBrandMark(isSmall: true)
+                JarvisGateText("Jarvis", .title)
+                JarvisGateText("What should Jarvis tell you about?", .heading)
+                JarvisGateText("You can change this later in Settings.", .body)
+                JarvisGateText("Locks again after 30 minutes away.", .small)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        JarvisPanel(title: "Large buttons") {
+            JarvisLargeButton(title: "Continue") {}
+            JarvisLargeButton(title: "Use passcode", role: .plain) {}
+            JarvisLargeButton(title: "Not now", role: .text) {}
+            JarvisLargeButton(title: "Signing in", isBusy: true) {}
+        }
+        JarvisPanel(title: "Notes") {
+            JarvisNote(title: "Sign-in failed", message: "Jarvis could not sign you in.", isCritical: true)
+            JarvisNote(title: "You are signed out", message: "Sign in again to continue.")
+        }
+        JarvisPanel(title: "Face ID tile") {
+            JarvisFaceTile(label: "Face ID").frame(maxWidth: .infinity)
+        }
+        JarvisPermissionList(items: JarvisFirstRunCopy.kinds)
+        JarvisGatePage {
+            JarvisGateText("Jarvis is locked", .heading)
+        } actions: {
+            JarvisLargeButton(title: "Use passcode", role: .plain) {}
+        }
+        .aspectRatio(0.7, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.radius.card, style: .continuous))
     }
 
     // MARK: States (ScreenPhoneStates)

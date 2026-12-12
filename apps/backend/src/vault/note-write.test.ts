@@ -358,7 +358,9 @@ describe('natural-language Vault export intent', () => {
     const authorizedRequest = requestForOwnerText(ownerText, model);
 
     await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
-      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Task inbox.md' });
+      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Task inbox.md', confirmation: 'Added task: Call the dentist.' });
+    await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
+      .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Call the dentist.' });
     expect(model).toHaveBeenCalledOnce();
     expect(vault.files.get('Personal/Task inbox.md')).toContain('Call the dentist');
   });

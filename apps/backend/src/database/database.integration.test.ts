@@ -293,6 +293,7 @@ describe('real SQL Server migration contract', () => {
     await events.recordResearchReads(['123', '125', '125'], at);
     await events.recordResearchReads(['125'], at);
     expect(await events.next()).toBeNull();
+    expect([await events.readsOnDay('2026-12-01'), await events.readsOnDay('2026-11-30')]).toEqual([3, 1]);
     await events.receive('125', ['alpha'], at, { ...notice, id: '125', watchIds: ['alpha'] });
     const researchedMatch = await events.next();
     expect(researchedMatch?.notice).toMatchObject({ id: '125', watchIds: ['alpha'] });
@@ -737,11 +738,21 @@ describe('real SQL Server migration contract', () => {
         expect(await store.recentTurns(1, chatKinds, signal)).toHaveLength(1);
 
         // The brain's wakes are a kind of their own: they never count against the chat cap, nor show as the last chat turn.
-        await store.recordTurn({ ...turn, kind: 'brain', messageId: null, costDkk: 0.2 }, signal);
+        const activationId = randomUUID();
+        await store.recordTurn({
+          ...turn, kind: 'brain', messageId: null, costDkk: 0.2,
+          activationId, activationType: 'scheduled', pushCount: 0, activationResult: 'silence',
+        }, signal);
         expect((await store.spendSince(new Date(Date.now() - 60_000), chatKinds, signal)).turns).toBe(2);
         expect(await store.spendSince(new Date(Date.now() - 60_000), ['brain'], signal)).toMatchObject({ turns: 1 });
         expect(await store.lastTurn(chatKinds, signal)).toMatchObject({ kind: 'warm' });
-        expect(await store.lastTurn(['brain'], signal)).toMatchObject({ kind: 'brain', costDkk: 0.2 });
+        expect(await store.lastTurn(['brain'], signal)).toMatchObject({
+          kind: 'brain', costDkk: 0.2, activationId, pushCount: 0, activationResult: 'silence',
+        });
+        await store.recordTurnDelivery(activationId, 1, signal);
+        expect(await store.lastTurn(['brain'], signal)).toMatchObject({
+          kind: 'brain', activationId, pushCount: 1, activationResult: 'push',
+        });
 
         expect(await store.readBrainSwitch(owner, signal)).toEqual({ enabled: false, updatedAt: null });
         await store.writeBrainSwitch(owner, true, at, signal);
@@ -1915,7 +1926,7 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch('DELETE FROM dbo.pi_situational_state;');
         await pool.request().batch(
           'DELETE FROM dbo.proactive_events; DELETE FROM dbo.proactive_event_batches; ' +
-          'DELETE FROM dbo.pi_message; DELETE FROM dbo.proactive_spend; ' +
+          'DELETE FROM dbo.pi_message; DELETE FROM dbo.pi_turn; DELETE FROM dbo.proactive_spend; ' +
           'DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
         );
         const rollback = async (name: string, script: string) => {

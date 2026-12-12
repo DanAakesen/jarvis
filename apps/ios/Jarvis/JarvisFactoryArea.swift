@@ -1,11 +1,6 @@
 import JarvisCore
 import SwiftUI
 
-private enum JarvisFactoryViewMetrics {
-    static let factoryIconSize: CGFloat = 18
-    static let factoryStateIconSize: CGFloat = 28
-}
-
 enum JarvisFactoryMetrics {
     static let multilineMinimumLines = 4
     static let multilineMaximumLines = 10
@@ -55,8 +50,11 @@ struct JarvisFactoryCopy {
     }
 }
 
+/// The states a screenshot or preview opens in. Every one uses made-up fixture data.
 enum JarvisFactoryPreviewState: String {
+    case floor
     case board
+    case tasks
     case needs
     case releases
     case empty
@@ -67,6 +65,7 @@ enum JarvisFactoryPreviewState: String {
     case reconnecting
     case search
     case detail
+    case merge
     case release
     case steer
     case newtask
@@ -76,10 +75,22 @@ enum JarvisFactoryPreviewState: String {
     }
 
     var target: FactoryNavigationTarget {
-        FactoryNavigationTarget(legacySegment: self == .release ? "releases" : rawValue)
+        switch self {
+        case .release: FactoryNavigationTarget(legacySegment: "releases")
+        case .detail, .steer, .merge: FactoryNavigationTarget(legacySegment: "tasks")
+        default: FactoryNavigationTarget(legacySegment: rawValue)
+        }
     }
 }
 
+private enum FactoryConnectionState {
+    case connected
+    case reconnecting
+    case offline
+}
+
+/// The Factory area: the Floor, the Board, Tasks and Releases. A task, a release and the new-task card open in
+/// place. Opening anything only reads; every action that starts work needs its own explicit tap.
 struct JarvisFactoryArea: View {
     @Environment(\.jarvisTheme) private var theme
     let client: JarvisFactoryClient?
@@ -101,38 +112,60 @@ struct JarvisFactoryArea: View {
     @State private var contentRequest = UUID()
     @State private var projectsRequest = UUID()
     @State private var connection: FactoryConnectionState = .connected
+    @State private var streamConnected = false
+    @State private var releasesLoadedAt: [String: Date] = [:]
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
     @State private var searchText = ""
+    @State private var searching = false
     @State private var selectedAgent = ""
     @State private var selectedState = ""
-    @State private var collapsedColumns = JarvisFactoryPresentation.defaultCollapsedColumns()
-    @State private var createPresented = false
-    @State private var taskPresented = false
-    @State private var selectedTaskID: String?
-    @State private var releasePresented = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var collapsedColumns = FactoryBoardView.foldedByDefault
+    @State private var expandedTaskID: String?
+    @State private var scrollTarget: String?
+    @State private var expandedReleaseID: String?
+    @State private var releaseTab = FactoryReleaseTab.releases
+    @State private var newTaskOpen = false
+    @StateObject private var draft = FactoryNewTaskModel()
     @EnvironmentObject private var navigation: JarvisNavigationModel
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
+    private var isReleases: Bool { segment == .releases }
     private var board: FactoryBoard? { boards[selectedProjectID] }
     private var releaseView: FactoryReleaseView? { releaseViews[selectedProjectID] }
-    private var contentContext: String { "\(selectedProjectID)|\(segment.rawValue)" }
-    private var contentError: Bool { contentErrors.contains(contentContext) }
     private var project: FactoryProject? { projects.first { $0.id == selectedProjectID } }
-    private var filteredCards: [(column: FactoryBoardColumnID, card: FactoryBoardCard)] {
-        guard let board else { return [] }
-        return JarvisFactoryPresentation.cards(
-            from: board,
-            segment: segment,
-            search: searchText,
-            agent: FactoryAgent(rawValue: selectedAgent),
-            state: FactoryTaskState(rawValue: selectedState)
+    private var contentContext: String { "\(selectedProjectID)|\(isReleases ? "releases" : "board")" }
+    private var contentError: Bool { contentErrors.contains(contentContext) }
+    private var contentKey: String { "\(selectedProjectID)-\(isReleases)-\(refreshVersion)" }
+    private var canWrite: Bool { client != nil && !projects.isEmpty }
+
+    private var taskContext: FactoryTaskContext? {
+        guard let client else { return nil }
+        return FactoryTaskContext(
+            client: client,
+            copy: copy,
+            liveUpdatesEnabled: liveUpdatesEnabled || JarvisFactoryFixtureScenario.taskDetailLiveUpdatesEnabled,
+            showsSteeringAtLaunch: previewState == .steer
         )
     }
-    private var boardTaskID: String {
-        "\(selectedProjectID)-\(segment.rawValue)-\(refreshVersion)"
+
+    /// Live only while the update stream is connected and the last refresh worked. Otherwise the mark says when the
+    /// data on screen is from. Releases have no stream, so they never say Live.
+    private var freshness: (state: JarvisFreshnessState, text: String)? {
+        if connection == .offline { return (.failed, copy.text(.offline)) }
+        if connection == .reconnecting { return (.partial, copy.text(.reconnecting)) }
+        if isReleases ? releaseView == nil : board == nil { return nil }
+        let asOf = dataTime.map { "As of \(JarvisFactoryTime.clock($0, language: language))" }
+        if contentError { return (.partial, asOf ?? copy.text(.cached)) }
+        if board?.stale == true && !isReleases { return (.stale, copy.text(.cached)) }
+        if !isReleases && streamConnected && previewState == nil { return (.live, "Live") }
+        return (.stale, asOf ?? copy.text(.cached))
+    }
+
+    private var dataTime: Date? {
+        if isReleases { return releasesLoadedAt[selectedProjectID] }
+        return board.flatMap { JarvisFactoryTime.date($0.fetchedAt) }
     }
 
     init(
@@ -147,11 +180,12 @@ struct JarvisFactoryArea: View {
         self.onRetryConfiguration = onRetryConfiguration
         self.previewState = previewState
         self.liveUpdatesEnabled = liveUpdatesEnabled
-        _segment = State(initialValue: previewState?.segment ?? .board)
+        _segment = State(initialValue: previewState?.segment ?? .floor)
         if let column = previewState?.target.column {
-            _collapsedColumns = State(initialValue: JarvisFactoryPresentation.defaultCollapsedColumns().subtracting([column]))
+            _collapsedColumns = State(initialValue: FactoryBoardView.foldedByDefault.subtracting([column]))
         }
         _searchText = State(initialValue: previewState == .search ? "Synthetic" : "")
+        _searching = State(initialValue: previewState == .search)
         if previewState == .offline {
             _connection = State(initialValue: .offline)
         } else if previewState == .reconnecting {
@@ -160,396 +194,328 @@ struct JarvisFactoryArea: View {
     }
 
     var body: some View {
-        JarvisPageChromeScaffold(
-            hidesNavigationBar: false,
-            header: {
-                VStack(spacing: 0) {
-                    JarvisTaskActivityNotice(language: language)
-                    header
-                }
-            },
-            content: {
-                VStack(spacing: 0) {
-                    if previewState == .loading {
-                        FactoryLoadingView(copy: copy, releases: segment == .releases)
-                    } else if client == nil {
-                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
-                    } else if projectLoading && projects.isEmpty {
-                        FactoryLoadingView(copy: copy, releases: segment == .releases)
-                    } else if projectsError && projects.isEmpty {
-                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
-                    } else if projects.isEmpty {
-                        FactoryStateMessage(title: copy.text(.emptyProjects))
-                    } else if segment == .releases {
-                        releaseContent
-                    } else {
-                        boardContent
-                    }
-                }
-            },
-            decorate: { page in
-                page.environment(\.locale, language.locale)
-            },
-            footer: {
-                VStack(spacing: 0) {
-                    segmentRow
-                    bottomDock
-                }
-            }
-        )
-        .toolbarBackground(.hidden, for: .bottomBar)
-        .scrollEdgeEffectHidden(true, for: .bottom)
-        .task {
-            await loadProjects()
+        VStack(spacing: 0) {
+            banners
+            content
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .jarvisPageBackground()
+        .jarvisPageHeader {
+            FactoryHeader(
+                copy: copy,
+                language: language,
+                segment: $segment,
+                searching: $searching,
+                searchText: $searchText,
+                projects: projects,
+                selectedProjectID: $selectedProjectID,
+                newTaskOpen: newTaskOpen,
+                canWrite: canWrite,
+                freshness: freshness,
+                draft: draft,
+                openNewTask: openNewTask,
+                cancelNewTask: { newTaskOpen = false },
+                createTask: createTask
+            )
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .environment(\.locale, language.locale)
+        .task { await loadProjects() }
         .task(id: navigation.requestedFactoryTaskID) {
             guard let taskID = navigation.requestedFactoryTaskID else { return }
-            selectedTaskID = taskID
+            showTask(taskID)
             await Task.yield()
             guard !Task.isCancelled else { return }
-            taskPresented = true
             navigation.consumeFactoryTaskRequest(taskID)
         }
-        .task(id: boardTaskID) {
-            await loadSelectedContent()
-        }
-        .task {
-            await watchBoardUpdates()
-        }
+        .task(id: contentKey) { await loadSelectedContent() }
+        .task { await watchBoardUpdates() }
+        .task(id: previewKey) { applyPreviewState() }
         .onDisappear {
             projectsRequest = UUID()
             contentRequest = UUID()
         }
-        .onChange(of: segment) { _, value in
-            if value == .releases {
-                selectedAgent = ""
-                selectedState = ""
-            }
+        .onChange(of: selectedProjectID) { old, _ in
+            guard !old.isEmpty else { return }
+            expandedTaskID = nil
+            expandedReleaseID = nil
         }
-        .sheet(isPresented: $createPresented) {
-            if let client, let project {
-                JarvisFactoryNewTaskSheet(
-                    client: client,
-                    projects: projects,
-                    selectedProject: project,
-                    language: language,
-                    onPolicyUpdated: { updated in
-                        projects = projects.map { $0.id == updated.id ? updated : $0 }
-                    },
-                    onCreated: {
-                        createPresented = false
-                        refreshVersion += 1
-                    }
+    }
+
+    // MARK: - Content
+
+    @ViewBuilder
+    private var content: some View {
+        if previewState == .loading {
+            loadingView(releases: isReleases)
+        } else if client == nil {
+            failureView(retry: onRetryConfiguration)
+        } else if projectLoading && projects.isEmpty {
+            loadingView(releases: isReleases)
+        } else if projectsError && projects.isEmpty {
+            failureView { Task { await loadProjects(force: true) } }
+        } else if projects.isEmpty {
+            ScrollView {
+                JarvisEmptyState(
+                    title: copy.text(.emptyProjects),
+                    message: "Add a project in the Factory to put work on the line."
                 )
-                .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
+                .padding(.horizontal, theme.spacing.large)
             }
-        }
-        .navigationDestination(isPresented: $taskPresented) {
-            if let client {
-                JarvisFactoryTaskDetailView(
-                    client: client,
-                    taskID: selectedTaskID ?? "21",
-                    language: language,
-                    liveUpdatesEnabled: liveUpdatesEnabled || JarvisFactoryFixtureScenario.taskDetailLiveUpdatesEnabled,
-                    showSteeringAtLaunch: previewState == .steer
-                )
-            }
-        }
-        .navigationDestination(isPresented: $releasePresented) {
-            if let client,
-               let destinationProject = releaseProject ?? project,
-               let destinationView = releaseViewForDestination ?? releaseView,
-               let release = selectedRelease ?? destinationView.releases.first {
-                JarvisFactoryReleaseDetailView(
-                    client: client,
-                    project: destinationProject,
-                    releaseView: destinationView,
-                    release: release,
-                    language: language
-                )
-            }
-        }
-        .toolbar(.hidden, for: .navigationBar)
-        .accessibilityLabel(copy.text(.title))
-        .task(id: contentIdentity) {
-            guard previewState == .detail || previewState == .steer else { return }
-            if board != nil {
-                selectedTaskID = "21"
-                taskPresented = true
-            }
-        }
-        .task(id: releaseIdentity) {
-            guard previewState == .release else { return }
-            if releaseView?.releases.isEmpty == false { releasePresented = true }
-        }
-        .task(id: createIdentity) {
-            guard previewState == .newtask else { return }
-            if board != nil { createPresented = true }
+        } else if isReleases {
+            releasesContent
+        } else {
+            boardContent
         }
     }
 
-    private var contentIdentity: String { board == nil ? "waiting" : "task-ready" }
-    private var releaseIdentity: String { releaseView == nil ? "waiting" : "release-ready" }
-    private var createIdentity: String { board == nil ? "waiting" : "create-ready" }
-
-    private var header: some View {
-        JarvisPageHeader(title: copy.text(.title), language: language)
+    private func loadingView(releases: Bool) -> some View {
+        JarvisLoadingView(title: copy.text(releases ? .loadingReleases : .loadingTasks), size: .area)
+            .accessibilityIdentifier("factory.loading")
     }
 
-    /// The full-width toggle above the search row, below the page's scrolling content.
-    private var segmentRow: some View {
-        JarvisThemeHStack(spacing: .medium) {
-            JarvisSegmentedBar(
-                title: copy.text(.title),
-                identifierPrefix: "factory.segment",
-                items: FactorySegment.allCases.map {
-                    JarvisTabItem(tag: $0, title: segmentTitle($0), identifier: "factory.segment.\($0.rawValue)")
-                },
-                selection: $segment
-            )
-            filterButton
-        }
-        .jarvisPadding(.horizontal, .large)
-        .jarvisPadding(.bottom, .small)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("factory.segmentRow")
-    }
-
-    /// The new-task plus sits beside the search field, below the full-width toggle.
-    private var plusButton: some View {
-        JarvisIconButton(
-            title: copy.text(.newTask),
-            systemImage: "plus",
-            identifier: "factory.plus",
-            isDisabled: client == nil || projects.isEmpty
-        ) {
-            createPresented = true
-        }
-        .accessibilityHint(projects.isEmpty
-            ? copy.text(projectsError || client == nil ? .actionFailed : .loadingTasks)
-            : copy.text(.newTask))
-    }
-
-    /// One round glass filter button right of the segmented bar. Its small menu has a checkmark on the
-    /// selected project and, on the board, the agent and state filters.
-    private var filterButton: some View {
-        JarvisMenuButton(
-            title: copy.text(.filters),
-            systemImage: "line.3.horizontal.decrease",
-            identifier: "factory.filters",
-            isDisabled: client == nil
-        ) {
-            Picker(copy.text(.project), selection: $selectedProjectID) {
-                if projects.isEmpty {
-                    Text(copy.text(.project)).tag("")
-                }
-                ForEach(projects) { item in
-                    Text(item.name).tag(item.id)
-                }
-            }
-            .disabled(projects.isEmpty)
-            .accessibilityHint(projects.isEmpty
-                ? copy.text(projectsError ? .actionFailed : .loadingTasks)
-                : copy.text(.project))
-            if segment != .releases {
-                Picker(copy.text(.agent), selection: $selectedAgent) {
-                    Text(copy.text(.all)).tag("")
-                    ForEach(FactoryAgent.allCases, id: \.rawValue) { agent in
-                        Text(copy.agent(agent)).tag(agent.rawValue)
-                    }
-                }
-                Picker(copy.text(.state), selection: $selectedState) {
-                    Text(copy.text(.all)).tag("")
-                    ForEach(FactoryTaskState.allCases, id: \.rawValue) { state in
-                        Text(copy.state(state)).tag(state.rawValue)
-                    }
-                }
-            }
+    private func failureView(retry: @escaping () -> Void) -> some View {
+        ScrollView {
+            JarvisFailureNotice(
+                title: "Factory did not load",
+                message: "Nothing was changed. Try again in a moment.",
+                actionTitle: copy.text(.retry)
+            ) { retry() }
+            .padding(.horizontal, theme.spacing.large)
+            .accessibilityIdentifier("factory.failure")
         }
     }
 
     @ViewBuilder
     private var boardContent: some View {
         if board == nil && contentLoading {
-            FactoryLoadingView(copy: copy, releases: false)
+            loadingView(releases: false)
         } else if board == nil && contentError {
-            FactoryLoadingView(copy: copy, releases: false, retry: { refreshVersion += 1 })
-        } else if let board {
+            failureView { refreshVersion += 1 }
+        } else if let board, let context = taskContext {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
-                        if board.stale {
-                            FactoryStatusLine(symbol: "tray.full", text: copy.text(.cached))
-                        }
-                        if connection != .connected {
-                            FactoryStatusLine(
-                                symbol: connection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath",
-                                text: connection == .offline ? copy.text(.offline) : copy.text(.reconnecting)
+                    VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                        if newTaskOpen, let client {
+                            FactoryNewTaskCard(
+                                draft: draft,
+                                client: client,
+                                projects: projects,
+                                copy: copy,
+                                onPolicyUpdated: { updated in
+                                    projects = projects.map { $0.id == updated.id ? updated : $0 }
+                                },
+                                onClose: { newTaskOpen = false }
                             )
                         }
-                        if contentError {
-                            FactoryStatusLine(symbol: "exclamationmark.triangle", text: copy.text(.actionFailed))
-                                .overlay(alignment: .trailing) {
-                                    JarvisLabelledButton(title: copy.text(.retry), identifier: "factory.retry") { refreshVersion += 1 }
-                                }
-                        }
-                        if projectsError {
-                            FactoryStateMessage(
-                                title: copy.text(.actionFailed),
-                                actionTitle: copy.text(.retry),
-                                action: { Task { await loadProjects(force: true) } }
-                            )
-                        }
-                        let filtering = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedState.isEmpty || !selectedAgent.isEmpty
-                        if filtering {
-                            JarvisInsightsCard(title: jarvisInsightsText(.searchResults, language)) {
-                                if filteredCards.isEmpty { Text(copy.text(.noSearchResults)).foregroundStyle(JarvisTextTone.secondary.style) }
-                                boardRows(filteredCards.map(\.card))
-                            }
-                        } else {
-                            let needs = filteredCards.filter { $0.column == .needsDan }.map(\.card)
-                            JarvisInsightsCard(title: jarvisInsightsText(.needsYou, language)) {
-                                if needs.isEmpty {
-                                    Text(jarvisInsightsText(.noReview, language)).foregroundStyle(JarvisTextTone.secondary.style)
-                                } else {
-                                    HStack(alignment: .firstTextBaseline) {
-                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
-                                        Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
-                                    }
-                                    boardRows(needs)
-                                }
-                            }
-                            .id(FactoryBoardColumnID.needsDan)
-                            let columns = JarvisFactoryPresentation.boardColumnOrder.filter { id in
-                                id != .needsDan && filteredCards.contains(where: { $0.column == id })
-                            }
-                            if !columns.isEmpty {
-                                JarvisInsightsCard(title: copy.text(.pipeline)) {
-                                    ForEach(columns, id: \.self) { column in columnSection(column).id(column) }
-                                }
-                            }
-                        }
+                        segmentBody(board, context: context, proxy: proxy)
                     }
-                    .jarvisPadding(.horizontal, .large)
-                    .jarvisPadding(.top, .small)
-                    .jarvisPadding(.bottom, .medium)
+                    .padding(.horizontal, theme.spacing.large)
+                    .padding(.top, theme.spacing.small)
+                    .padding(.bottom, newTaskOpen
+                        ? JarvisShellMetrics.floatingBarHeight + theme.spacing.xxxLarge : theme.spacing.large)
                 }
                 .refreshable { await refresh() }
-                .accessibilityIdentifier("factory.board")
-                .onAppear {
-                    if previewState == .detail || previewState == .steer {
-                        selectedTaskID = "21"
-                        taskPresented = true
-                    }
-                    if previewState == .newtask { createPresented = true }
+                .jarvisStale(board.stale)
+                .accessibilityIdentifier("factory.page")
+                .onChange(of: draft.createFailed) { _, failed in
+                    if failed { scrollToNewTaskFailure(proxy) }
                 }
-                .task(id: boardTaskID) {
+                .onChange(of: draft.policySaveFailed) { _, failed in
+                    if failed { scrollToNewTaskFailure(proxy) }
+                }
+                .task(id: scrollTarget) {
+                    guard let target = scrollTarget else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(target, anchor: .top)
+                    scrollTarget = nil
+                }
+                .task(id: contentKey) {
                     if let column = previewState?.target.column {
                         await Task.yield()
-                        proxy.scrollTo(column, anchor: .top)
+                        proxy.scrollTo("column-\(column.rawValue)", anchor: .top)
                     }
                 }
             }
         } else {
-            FactoryLoadingView(copy: copy, releases: false)
+            loadingView(releases: false)
         }
     }
 
-    private func columnSection(_ id: FactoryBoardColumnID) -> some View {
-        let cards = filteredCards.filter { $0.column == id }.map(\.card)
-        let expanded = !collapsedColumns.contains(id)
-        return DisclosureGroup(isExpanded: Binding(
-            get: { expanded },
-            set: { if $0 { collapsedColumns.remove(id) } else { collapsedColumns.insert(id) } }
-        )) {
-            boardRows(cards)
-        } label: {
-            HStack {
-                Text(copy.column(id)).font(.headline)
-                Spacer()
-                Text("\(cards.count)").foregroundStyle(JarvisTextTone.secondary.style)
-            }
-            .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-            .accessibilityIdentifier("factory.column.\(id.rawValue)")
+    private func scrollToNewTaskFailure(_ proxy: ScrollViewProxy) {
+        Task {
+            await Task.yield()
+            proxy.scrollTo(FactoryNewTaskCard.failureAnchor, anchor: .bottom)
         }
-        .tint(JarvisPalette.shared.primaryColor)
     }
 
-    private func boardRows(_ cards: [FactoryBoardCard]) -> some View {
-        ForEach(cards) { card in
-            Divider()
-            JarvisFactoryBoardRow(card: card, copy: copy) {
-                guard let taskID = card.task?.id else { return }
-                selectedTaskID = taskID
-                taskPresented = true
-            }
+    private func clearFilters() {
+        selectedAgent = ""
+        selectedState = ""
+        searchText = ""
+        searching = false
+    }
+
+    @ViewBuilder
+    private func segmentBody(_ board: FactoryBoard, context: FactoryTaskContext, proxy: ScrollViewProxy) -> some View {
+        switch segment {
+        case .floor:
+            FactoryFloorView(
+                board: board,
+                projectName: project?.name ?? "",
+                searchText: searchText,
+                selectedAgent: $selectedAgent,
+                context: context,
+                expandedTaskID: $expandedTaskID,
+                onNewTask: openNewTask,
+                onClearFilters: clearFilters
+            )
+        case .board:
+            FactoryBoardView(
+                board: board,
+                searchText: searchText,
+                context: context,
+                expandedTaskID: $expandedTaskID,
+                collapsedColumns: $collapsedColumns,
+                onJump: { column in
+                    collapsedColumns.remove(column)
+                    scrollTarget = "column-\(column.rawValue)"
+                }
+            )
+        case .tasks:
+            FactoryTasksView(
+                board: board,
+                searchText: searchText,
+                selectedState: $selectedState,
+                context: context,
+                expandedTaskID: $expandedTaskID,
+                onClearFilters: clearFilters
+            )
+        case .releases:
+            EmptyView()
         }
     }
 
     @ViewBuilder
-    private var releaseContent: some View {
+    private var releasesContent: some View {
         if releaseView == nil && contentLoading {
-            FactoryLoadingView(copy: copy, releases: true)
+            loadingView(releases: true)
         } else if releaseView == nil && contentError {
-            FactoryLoadingView(copy: copy, releases: true, retry: { refreshVersion += 1 })
-        } else if let releaseView {
-            VStack(spacing: 0) {
-                if contentError || projectsError {
-                    FactoryStateMessage(
-                        title: copy.text(.actionFailed),
-                        actionTitle: copy.text(.retry),
-                        action: { Task { await refresh() } }
-                    )
-                }
-                JarvisFactoryReleaseListView(
+            failureView { refreshVersion += 1 }
+        } else if let releaseView, let project {
+            ScrollView {
+                FactoryReleasesView(
+                    project: project,
                     releaseView: releaseView,
                     language: language,
-                    searchText: searchText
-                ) { selected in
-                    guard let project else { return }
-                    self.selectedRelease = selected
-                    self.releaseProject = project
-                    self.releaseViewForDestination = releaseView
-                    self.releasePresented = true
-                }
-                .refreshable { await refresh() }
-            }
-        } else {
-            FactoryLoadingView(copy: copy, releases: true)
-        }
-    }
-
-    @State private var selectedRelease: FactoryRelease?
-    @State private var releaseProject: FactoryProject?
-    @State private var releaseViewForDestination: FactoryReleaseView?
-
-    private var bottomDock: some View {
-        JarvisThemeHStack(spacing: .medium) {
-            JarvisSearchField(
-                placeholder: copy.text(segment == .releases ? .searchReleases : .search),
-                text: $searchText,
-                identifier: "factory.search",
-                clearTitle: copy.text(.clearSearch),
-                accessibilityTitle: copy.text(
-                    segment == .releases ? .searchReleasesAccessibility : .searchAccessibility
+                    searchText: searchText,
+                    tab: $releaseTab,
+                    expandedReleaseID: $expandedReleaseID,
+                    onOpenTask: { showTask($0) }
                 )
-            )
-            plusButton
-        }
-        .jarvisPadding(.horizontal, .large)
-        .jarvisPadding(.vertical, .medium)
-    }
-
-    private var emptyBoardTitle: String {
-        copy.text(.emptyBoard)
-    }
-
-    private func segmentTitle(_ value: FactorySegment) -> String {
-        switch value {
-        case .board: copy.text(.board)
-        case .releases: copy.text(.releases)
+                .padding(.horizontal, theme.spacing.large)
+                .padding(.top, theme.spacing.small)
+                .padding(.bottom, theme.spacing.large)
+            }
+            .refreshable { await refresh() }
+        } else {
+            loadingView(releases: true)
         }
     }
+
+    @ViewBuilder
+    private var banners: some View {
+        let showsCached = !isReleases && board?.stale == true
+        let showsConnection = connection != .connected
+        let showsError = (contentError && (isReleases ? releaseView != nil : board != nil))
+            || (projectsError && !projects.isEmpty)
+        if showsCached || showsConnection || showsError {
+            VStack(spacing: theme.spacing.xSmall) {
+                if showsConnection {
+                    JarvisStatusBanner(
+                        systemImage: connection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath",
+                        title: connection == .offline ? "Offline." : "Reconnecting.",
+                        message: connection == .offline
+                            ? "Showing what was here. Nothing can be started until you are back."
+                            : "Updates continue when the connection is back."
+                    )
+                }
+                if showsCached && !showsConnection {
+                    JarvisStatusBanner(
+                        systemImage: "tray.full",
+                        title: "Cached.",
+                        message: "Showing the last board that was loaded."
+                    )
+                }
+                if showsError {
+                    JarvisStatusBanner(
+                        systemImage: "exclamationmark.circle",
+                        title: "Could not refresh.",
+                        message: "Showing what was loaded before.",
+                        isBad: true,
+                        actionTitle: copy.text(.retry)
+                    ) { Task { await refresh() } }
+                }
+            }
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.bottom, theme.spacing.small)
+        }
+    }
+
+    // MARK: - Actions
+
+    private func openNewTask() {
+        guard canWrite else { return }
+        draft.begin(projects: projects, preferred: selectedProjectID)
+        if isReleases { segment = .floor }
+        searching = false
+        searchText = ""
+        newTaskOpen = true
+    }
+
+    /// Only the Create task button calls this. The model refuses a second call while one is running.
+    private func createTask() {
+        guard let client else { return }
+        Task {
+            await draft.create(client: client, language: language) {
+                newTaskOpen = false
+                refreshVersion += 1
+            }
+        }
+    }
+
+    /// Opens a task in place on Tasks, where every card with a task is listed.
+    private func showTask(_ taskID: String) {
+        segment = .tasks
+        searching = false
+        searchText = ""
+        selectedState = ""
+        expandedTaskID = taskID
+        scrollTarget = "task-\(taskID)"
+    }
+
+    private var previewKey: String {
+        "\(board == nil ? "waiting" : "board")-\(releaseView == nil ? "waiting" : "releases")-\(projects.isEmpty)"
+    }
+
+    private func applyPreviewState() {
+        switch previewState {
+        case .detail, .steer, .merge:
+            if board != nil { expandedTaskID = "21" }
+        case .release:
+            if let first = releaseView?.releases.first { expandedReleaseID = first.id }
+        case .newtask:
+            if board != nil, !projects.isEmpty, !newTaskOpen {
+                draft.begin(projects: projects, preferred: selectedProjectID)
+                newTaskOpen = true
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Loading
 
     private func loadProjects(force: Bool = false) async {
         let request = UUID()
@@ -589,20 +555,23 @@ struct JarvisFactoryArea: View {
         contentRequest = request
         guard let client, !selectedProjectID.isEmpty, previewState != .loading else { return }
         let projectID = selectedProjectID
-        let selectedSegment = segment
+        let loadsReleases = isReleases
         let context = contentContext
         contentLoading = true
         contentErrors.remove(context)
         defer { if contentRequest == request { contentLoading = false } }
         do {
-            if selectedSegment == .releases {
+            if loadsReleases {
                 let repository: JarvisRepository<FactoryReleaseView> = await JarvisAppCache.repository(.factory, scope: "releases:\(projectID)") { _ in
                     .modified(try await client.releases(projectId: projectID), validator: nil)
                 }
                 for await update in repository.updates(force: force || refreshVersion > 0) {
                     guard !Task.isCancelled, contentRequest == request, contentContext == context else { return }
                     switch update {
-                    case .cached(let result, _), .fresh(let result): releaseViews[projectID] = result
+                    case .cached(let result, _): releaseViews[projectID] = result
+                    case .fresh(let result):
+                        releaseViews[projectID] = result
+                        releasesLoadedAt[projectID] = Date()
                     case .failed(let error, _): throw error
                     case .refreshing: break
                     }
@@ -648,6 +617,7 @@ struct JarvisFactoryArea: View {
                         guard !Task.isCancelled else { return }
                         boardEventFailures = 0
                         boardRetrySeconds = 1
+                        streamConnected = true
                         connection = .connected
                     }
                 }) { update in
@@ -659,11 +629,13 @@ struct JarvisFactoryArea: View {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
+                streamConnected = false
                 boardEventFailures += 1
                 let failedOffline = JarvisFactoryConnectionPolicy.isNetworkFailure(error)
                     && boardEventFailures >= JarvisFactoryConnectionPolicy.offlineAfterFailures
                 connection = failedOffline ? .offline : .reconnecting
             }
+            streamConnected = false
             do {
                 try await Task.sleep(for: .seconds(boardRetrySeconds))
             } catch {
@@ -674,251 +646,140 @@ struct JarvisFactoryArea: View {
     }
 }
 
-private enum FactoryConnectionState {
-    case connected
-    case reconnecting
-    case offline
-}
-
-private struct FactoryStatusLine: View {
-    let symbol: String
-    let text: String
-
-    var body: some View {
-        Label(text, systemImage: symbol)
-            .font(.subheadline)
-            .foregroundStyle(JarvisTextTone.secondary.style)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .jarvisPadding(.vertical, .small)
-            .accessibilityElement(children: .combine)
-    }
-}
-
-struct FactoryStateMessage: View {
-    let title: String
-    var actionTitle: String? = nil
-    var action: (() -> Void)? = nil
-
-    var body: some View {
-        JarvisThemeVStack(spacing: .medium) {
-            JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
-                .font(.system(size: JarvisFactoryViewMetrics.factoryStateIconSize))
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.body)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .multilineTextAlignment(.center)
-            if let actionTitle, let action {
-                JarvisLabelledButton(title: actionTitle, identifier: "factory.retry", action: action)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .jarvisPadding(.large)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct FactoryLoadingView: View {
+/// The page header in both slots: the title and the live mark at the top; the tabs, the project and search in the
+/// floating bar at the bottom, with the plus floating above it. While a new task is open, Cancel and Create task
+/// take the place of the tabs.
+private struct FactoryHeader: View {
     let copy: JarvisFactoryCopy
-    let releases: Bool
-    var retry: (() -> Void)? = nil
+    let language: JarvisAppLanguage
+    @Binding var segment: FactorySegment
+    @Binding var searching: Bool
+    @Binding var searchText: String
+    let projects: [FactoryProject]
+    @Binding var selectedProjectID: String
+    let newTaskOpen: Bool
+    let canWrite: Bool
+    let freshness: (state: JarvisFreshnessState, text: String)?
+    @ObservedObject var draft: FactoryNewTaskModel
+    let openNewTask: () -> Void
+    let cancelNewTask: () -> Void
+    let createTask: () -> Void
+
+    @Environment(\.jarvisHeaderSlot) private var slot
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        ScrollView {
-            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                if let retry {
-                    FactoryStateMessage(
-                        title: copy.text(.actionFailed),
-                        actionTitle: copy.text(.retry),
-                        action: retry
+        switch slot {
+        case .bottom: bottom
+        case .top, .inline: top
+        }
+    }
+
+    private var top: some View {
+        JarvisPageHeader(title: "Factory", language: language)
+            .overlay(alignment: .trailing) {
+                if let freshness {
+                    JarvisFreshness(state: freshness.state, text: freshness.text)
+                        .padding(.trailing, theme.spacing.large)
+                        .accessibilityIdentifier("factory.freshness")
+                }
+            }
+    }
+
+    private func title(_ value: FactorySegment) -> String {
+        switch value {
+        case .floor: "Floor"
+        case .board: copy.text(.board)
+        case .tasks: "Tasks"
+        case .releases: copy.text(.releases)
+        }
+    }
+
+    private var bottom: some View {
+        VStack(alignment: .trailing, spacing: theme.spacing.small) {
+            if newTaskOpen {
+                FactoryNewTaskBar(
+                    draft: draft, copy: copy, projects: projects, onCancel: cancelNewTask, onCreate: createTask)
+            } else if searching {
+                JarvisSearchBar(
+                    text: $searchText,
+                    placeholder: copy.text(segment == .releases ? .searchReleases : .search),
+                    onClose: {
+                        searching = false
+                        searchText = ""
+                    }
+                )
+                .padding(.horizontal, theme.spacing.xSmall)
+            } else {
+                JarvisIconButton(
+                    title: copy.text(.newTask),
+                    systemImage: JarvisFactoryGlyph.plus,
+                    identifier: "factory.plus",
+                    isDisabled: !canWrite,
+                    isPrimary: true,
+                    isFloating: true,
+                    action: openNewTask
+                )
+                .padding(.trailing, theme.spacing.large)
+                JarvisFloatingBar(isHug: true, showsSearch: false) {
+                    JarvisFloatingBarTabs(
+                        title: copy.text(.title),
+                        items: FactorySegment.allCases.map {
+                            JarvisTabItem(tag: $0, title: title($0), identifier: "factory.segment.\($0.rawValue)")
+                        },
+                        selection: $segment,
+                        isHug: true
                     )
-                }
-                if retry == nil {
-                    JarvisInsightsCard(title: releases ? copy.text(.releases) : jarvisInsightsText(.needsYou, copy.language)) {
-                        JarvisLoadingView(title: copy.text(releases ? .loadingReleases : .loadingTasks), size: .inline)
+                    JarvisFloatingBarSeparator()
+                    JarvisMenuButton(
+                        title: copy.text(.project),
+                        systemImage: JarvisFactoryGlyph.folder,
+                        identifier: "factory.project",
+                        isDisabled: projects.isEmpty,
+                        showsBackground: false
+                    ) {
+                        Picker(copy.text(.project), selection: $selectedProjectID) {
+                            ForEach(projects) { item in
+                                Text(item.name).tag(item.id)
+                            }
+                        }
                     }
+                    JarvisFloatingBarButton(
+                        title: copy.text(.search),
+                        systemImage: JarvisFactoryGlyph.search,
+                        identifier: "factory.search"
+                    ) { searching = true }
                 }
             }
-            .jarvisPadding(.large)
-            .accessibilityIdentifier("factory.loading")
         }
+        .padding(.bottom, theme.spacing.small)
     }
 }
 
-private struct JarvisFactoryBoardRow: View {
-    let card: FactoryBoardCard
-    let copy: JarvisFactoryCopy
-    let openTask: () -> Void
-    @Environment(\.openURL) private var openURL
-
-    private var task: FactoryBoardTask? { card.task }
-    private var issueURL: URL? {
-        guard let url = URL(string: card.issue.url),
-              url.scheme == "https",
-              url.host == "github.com" else { return nil }
-        return url
-    }
-    var body: some View {
-        JarvisThemeHStack(alignment: .top, spacing: .small) {
-            rowButton
-            if let issueURL {
-                Link(destination: issueURL) {
-                    Image("GitHubMark")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: JarvisFactoryViewMetrics.factoryIconSize, height: JarvisFactoryViewMetrics.factoryIconSize)
-                        .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .accessibilityLabel("\(copy.text(.openInGitHub)) #\(card.issue.number)")
-                .accessibilityIdentifier("factory.row.github.\(card.issue.number)")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var rowButton: some View {
-        if task != nil || issueURL != nil {
-            JarvisRowButton(identifier: "factory.row.open.\(card.issue.number)") {
-                if task != nil { openTask() }
-                else if let issueURL { openURL(issueURL) }
-            } content: {
-                rowContent
-            }
-            .accessibilityHint(task == nil ? copy.text(.openInGitHub) : "")
-        } else {
-            rowContent
-        }
-    }
-
-    private var rowContent: some View {
-        JarvisThemeHStack(alignment: .top, spacing: .small) {
-            JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                Text(card.issue.title)
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(JarvisTextTone.primary.style)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                JarvisThemeHStack(spacing: .small) {
-                    Text("#\(card.issue.number)")
-                        .foregroundStyle(JarvisTextTone.secondary.style)
-                    if let task {
-                        Label(copy.agent(task.agent), systemImage: task.agent == .codex ? "terminal" : "sparkles")
-                        Label(copy.state(task.state), systemImage: symbol(for: task.state))
-                    } else if let worker = card.issue.worker,
-                              let agent = FactoryAgent(rawValue: worker.lowercased()) {
-                        Label(copy.agent(agent), systemImage: agent == .codex ? "terminal" : "sparkles")
-                        Label(issueState, systemImage: issueStateSymbol)
-                    } else {
-                        Label(issueState, systemImage: issueStateSymbol)
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .lineLimit(1)
-                JarvisThemeHStack(spacing: .medium) {
-                    if let cardPR = card.pr {
-                        Label(
-                            "#\(cardPR.number)",
-                            systemImage: cardPR.draft ? "arrow.up.right.square" : "arrow.up.right"
-                        )
-                        FactoryChecksStatus(value: cardPR.checks, copy: copy)
-                    }
-                    ForEach(card.issue.blockedBy, id: \.self) { blocker in
-                        Text(String(format: copy.text(.blockedBy), blocker))
-                    }
-                }
-                .font(.caption2)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-            }
-            Spacer(minLength: 0)
-            if task != nil || issueURL != nil {
-                JarvisIcon(task == nil ? .arrowUpRight : .chevronRight)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(JarvisTextTone.tertiary.style)
-                    .jarvisPadding(.top, .xSmall)
-                    .accessibilityHidden(true)
-            }
-        }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-
-    private func symbol(for state: FactoryTaskState) -> String {
-        switch state {
-        case .ready: "circle"
-        case .running: "play.circle"
-        case .pauseRequested: "pause.circle"
-        case .paused: "pause.circle.fill"
-        case .needsAttention: "exclamationmark.circle"
-        case .done: "checkmark.circle"
-        case .cancelled: "xmark.circle"
-        }
-    }
-
-    private var issueState: String {
-        card.issue.state.lowercased() == "closed" ? copy.text(.closed) : copy.text(.open)
-    }
-
-    private var issueStateSymbol: String {
-        card.issue.state.lowercased() == "closed" ? "checkmark.circle" : "circle"
-    }
-}
-
-private struct FactoryChecksStatus: View {
-    let value: String
-    let copy: JarvisFactoryCopy
-
-    private var key: JarvisFactoryLocalizationKey {
-        switch value.lowercased() {
-        case "success", "successful", "passed", "passing", "completed": .checksPassed
-        case "failure", "failed", "failing", "error": .checksFailed
-        case "none": .checksNone
-        default: .checksPending
-        }
-    }
-
-    private var symbol: String {
-        switch key {
-        case .checksPassed: "checkmark.circle"
-        case .checksFailed: "xmark.circle"
-        case .checksNone: "minus.circle"
-        default: "clock"
-        }
-    }
-
-    var body: some View {
-        Label(copy.text(key), systemImage: symbol)
-            .foregroundStyle(key == .checksPassed ? JarvisStatusRole.success.color : key == .checksFailed ? JarvisStatusRole.failure.color : .secondary)
-            .accessibilityLabel(copy.text(.checks) + ": " + copy.text(key))
-    }
-}
-
-#Preview("Software Factory") {
+#if DEBUG
+#Preview("Factory · Floor") {
     JarvisFactoryArea(
-        client: try? JarvisFactoryFixtureScenario.makeClient(state: .board),
-        language: .default,
-        onRetryConfiguration: {},
-        liveUpdatesEnabled: false
-    )
-    .environmentObject(JarvisNavigationModel())
-}
-
-#Preview("Software Factory · Needs Dan") {
-    JarvisFactoryArea(
-        client: try? JarvisFactoryFixtureScenario.makeClient(state: .needs),
+        client: try? JarvisFactoryFixtureScenario.makeClient(state: .floor),
         language: .en,
         onRetryConfiguration: {},
-        previewState: .needs,
+        previewState: .floor,
         liveUpdatesEnabled: false
     )
     .environmentObject(JarvisNavigationModel())
 }
 
-#Preview("Software Factory · Task detail") {
+#Preview("Factory · Board") {
+    JarvisFactoryArea(
+        client: try? JarvisFactoryFixtureScenario.makeClient(state: .board),
+        language: .en,
+        onRetryConfiguration: {},
+        previewState: .board,
+        liveUpdatesEnabled: false
+    )
+    .environmentObject(JarvisNavigationModel())
+}
+
+#Preview("Factory · Task") {
     JarvisFactoryArea(
         client: try? JarvisFactoryFixtureScenario.makeClient(state: .detail),
         language: .en,
@@ -929,7 +790,7 @@ private struct FactoryChecksStatus: View {
     .environmentObject(JarvisNavigationModel())
 }
 
-#Preview("Software Factory · New task") {
+#Preview("Factory · New task") {
     JarvisFactoryArea(
         client: try? JarvisFactoryFixtureScenario.makeClient(state: .newtask),
         language: .en,
@@ -940,7 +801,7 @@ private struct FactoryChecksStatus: View {
     .environmentObject(JarvisNavigationModel())
 }
 
-#Preview("Software Factory · Release detail") {
+#Preview("Factory · Releases") {
     JarvisFactoryArea(
         client: try? JarvisFactoryFixtureScenario.makeClient(state: .release),
         language: .en,
@@ -950,3 +811,4 @@ private struct FactoryChecksStatus: View {
     )
     .environmentObject(JarvisNavigationModel())
 }
+#endif

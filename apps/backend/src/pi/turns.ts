@@ -15,6 +15,10 @@ import type { PiActionCertainty } from '../database/pi-action-receipts.js';
  * message and session server-side; nothing the model sends can change either. A grant ends with its turn, so a
  * reference replayed later, forged, or lifted from another session resolves to nothing.
  */
+/** What a message from a wake asks of Dan, as `message_dan` declares it (#2412): a decision, an action, or PI was unsure whether to act. */
+export const messageNeeds = ['decision', 'action', 'unsure'] as const;
+export type MessageNeed = (typeof messageNeeds)[number];
+
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
   readonly runId: string;
@@ -26,9 +30,19 @@ export interface PiBrainRun {
     readonly eventRefs?: readonly string[];
     /** Server-created durable-action receipts included in this message. */
     readonly actionIds?: readonly string[];
+    /** What the message asks of Dan, when `message_dan` declared it. */
+    readonly needs?: MessageNeed;
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
-  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
+  actions?: {
+    readonly id: string;
+    readonly tool: string;
+    readonly confirmation: string;
+    readonly certainty: PiActionCertainty;
+    readonly receiptPersisted?: boolean;
+    /** Replay key for the call that opened this receipt, used to reconcile retries of an unconfirmed wake write. */
+    readonly asked?: string;
+  }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */
@@ -116,7 +130,7 @@ export interface PiTurnGrant {
   /** What each tool this turn actually ran returned, recorded by the MCP server itself, never taken from model text. */
   readonly results: { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
   /** Owner-facing confirmations from the dispatcher, once per actual call, for a reply the model could not finish. */
-  readonly receipts: { readonly confirmation: string; readonly action: boolean }[];
+  readonly receipts: { readonly confirmation: string; readonly action: boolean; readonly failed?: boolean }[];
   /** Bridge calls which might have changed something but did not return a trusted, local confirmation. */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */

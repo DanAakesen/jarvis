@@ -2,6 +2,7 @@ import type { FastifyRequest } from 'fastify';
 import { isPiWake } from '../core/pi-authority.js';
 import { readSettings } from '../core/settings.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about } from '../core/tool-receipt.js';
 import type { CreateProject } from './projects.js';
 
 export interface RepositoryCreationInput {
@@ -54,6 +55,10 @@ function messageId(request: FastifyRequest): string | undefined {
 export const createProjectTool: JarvisTool = {
   name: 'create_project',
   description: 'Create and scaffold a new managed project from its name and description. Use when Dan asks to start a new project.',
+  receipt: {
+    intent: (input) => `create ${about('project', input.name)}`,
+    changed: (result, input) => (typeof result.projectId === 'string' ? `I created ${about('project', result.repository ?? input.name)}.` : undefined),
+  },
   inputSchema,
   async execute(input, request, signal) {
     const { projectRepositoryCreator, projectStore, settingsStore, taskStore } = request.server;

@@ -20,23 +20,39 @@ struct WatchFactoryTaskEditor: View {
         .init(projectID: project.id, title: title, request: request, agent: agent)
     }
     var body: some View {
-        Form {
-            WatchTextInput(title: "Title", text: $title).disabled(busy)
-            WatchTextInput(title: "Request", text: $request).disabled(busy)
-            Picker("Agent", selection: $agent) {
-                Text("Codex").tag(FactoryAgent.codex)
-                Text("Copilot").tag(FactoryAgent.copilot)
-            }.disabled(busy)
-            if title.utf16.count > 200 { Text("Keep the title within 200 characters.").font(.caption) }
-            if request.utf8.count > 8_000 { Text("This request is too long for Watch. Continue on iPhone.").font(.caption) }
-            if !connection.reachable { Text(WatchFailure.unavailable.message).font(.footnote) }
-            if let failure { Text(failure).font(.footnote) }
-            Button(busy ? "Starting…" : "Start task") { Task { await submit() } }
-                .disabled(busy || !draft.isValid || !connection.reachable)
-        }.navigationTitle("New task")
+        ScrollView {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                WatchTextInput(title: "Title", text: $title).disabled(busy)
+                WatchTextInput(title: "Request", text: $request, multiline: true).disabled(busy)
+                WatchSectionLabel(title: "Agent")
+                WatchChoiceBar(choices: [(FactoryAgent.codex, "Codex"), (FactoryAgent.copilot, "Copilot")],
+                               selection: $agent)
+                    .disabled(busy)
+                if title.utf16.count > 200 { WatchNote(text: "Keep the title within 200 characters.", kind: .caution) }
+                if request.utf8.count > 8_000 {
+                    WatchNote(text: "This request is too long for Watch. Continue on iPhone.", kind: .caution)
+                }
+                if !connection.reachable { WatchNote(text: WatchFailure.unavailable.message, kind: .caution) }
+                if let failure { WatchNote(text: failure, kind: .critical) }
+                WatchPill(title: busy ? "Starting…" : "Start task", kind: .go,
+                          isEnabled: !(busy || !draft.isValid || !connection.reachable)) {
+                    Task { await submit() }
+                }
+            }
+            .padding(.horizontal, WatchDesignMetrics.pagePadding)
+            .padding(.bottom, WatchDesignMetrics.pagePadding)
+        }
+        .background(WatchColor.ground)
+        .navigationTitle("New task")
+        .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(busy)
+        .watchDismissOnSignOut()
+        .onChange(of: connection.signOutGeneration) { _, _ in
+            title = ""; request = ""; failure = nil; submissions = WatchFactorySubmissions()
+        }
         .watchCaptureReady("new-task")
     }
+
     private func submit() async {
         guard !busy, connection.reachable else { return }
         guard let value = submissions.submission(for: draft),

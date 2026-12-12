@@ -97,7 +97,7 @@ jobs:
         if: env.CAPTURE == 'true'
         # Screenshots are evidence, not a gate: a flaky simulator launch must not turn the build red.
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           source "$RUNNER_TEMP/sim-helpers.sh"
@@ -112,7 +112,20 @@ jobs:
           boot_and_install "$RUNNER_TEMP/WatchBuild/Build/Products/Debug-watchsimulator/JarvisWatch.app"
           snap() { local name="$1" wait="$2"; shift 2; launch com.danaakesen.jarvis.watchkitapp --watch-fixture "$@"; sleep "$wait"; shot "$name"; }
           snap home 3
+          snap home-lower 3 --watch-dashboard-section=pages
+          snap home-offline 2 --watch-home-state=offline
+          snap home-signedout 2 --watch-home-state=signedout
+          snap home-failed 2 --watch-home-state=failed
+          snap home-loading 2 --watch-home-state=loading
+          snap home-empty 2 --watch-home-state=empty
+          snap start-chat 2 --watch-screen=start-chat
           snap chat 2 --watch-screen=chat
+          snap chat-offline 2 --watch-screen=chat --watch-chat-state=offline
+          snap chat-signedout 2 --watch-screen=chat --watch-chat-state=signedout
+          snap chat-failed 2 --watch-screen=chat --watch-chat-state=failed
+          snap chat-loading 2 --watch-screen=chat --watch-chat-state=loading
+          snap chat-empty 2 --watch-screen=chat --watch-chat-state=empty
+          snap chat-notsent 2 --watch-screen=chat --watch-chat-state=notsent
           snap menu 2 --watch-screen=actions
           snap chat-ready 2 --watch-screen=chat --watch-chat-long
           snap chat-draft 2 --watch-screen=chat --watch-chat-draft
@@ -123,7 +136,21 @@ jobs:
           snap health 2 --watch-screen=health
           snap lifts 2 --watch-screen=lifts
           snap new-lift 2 --watch-screen=new-lift
-          snap reps-picker 2 --watch-screen=new-lift --watch-picker=reps
+          snap lift-capture 2 --watch-screen=log-lift
+          snap workouts 2 --watch-screen=workouts
+          snap agenda 2 --watch-screen=agenda
+          snap tasks 2 --watch-screen=tasks
+          snap task-detail 2 --watch-screen=task-detail
+          snap task-edit 2 --watch-screen=task-edit
+          snap task-auto 2 --watch-screen=task-auto
+          snap task-manual 2 --watch-screen=task-manual
+          snap notes 2 --watch-screen=notes
+          snap home-brief 2 --watch-screen=home
+          snap nutrition 2 --watch-screen=nutrition
+          snap body-fat 2 --watch-screen=body-fat
+          for state in loading offline signedout failed empty; do
+            snap "agenda-$state" 2 --watch-screen=agenda --watch-state=$state
+          done
           snap new-task 2 --watch-screen=new-task
           snap project-tasks 2 --watch-screen=project
       - name: Build paired iPhone bridge without signing
@@ -318,7 +345,7 @@ jobs:
             audit "$mode" voice "${VOICE[@]}"
             audit "$mode" notes --screenshot-screen=notes --screenshot-notes-swipe
             audit "$mode" health --screenshot-screen=health --screenshot-health-fixture
-            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=board
+            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=floor
             audit "$mode" usage --screenshot-screen=usage
             audit "$mode" status --screenshot-screen=status
             audit "$mode" proactive --screenshot-screen=proactive
@@ -348,6 +375,42 @@ jobs:
           polish voice-panel-fullscreen-light "${VOICE[@]}" --screenshot-voice-fullscreen
           polish notes-pinned-light "${NOTES[@]}" --screenshot-notes-state=pinned
           polish today-light --ui-test-navigation --ui-test-today
+          bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
+      - name: Capture Factory states
+        if: ${{ !cancelled() && env.CAPTURE == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          set -uo pipefail
+          source "$RUNNER_TEMP/sim-helpers.sh"
+          SIM_ID="$(phone_id)"
+          if [[ -z "$SIM_ID" ]]; then
+            echo "::warning::No iPhone Pro simulator; skipping Factory captures."
+            exit 0
+          fi
+          sim_gate "$SIM_ID" "the Factory captures" || exit 0
+          OUT="$RUNNER_TEMP/iphone-screenshots"
+          mkdir -p "$OUT"
+          APP=com.danaakesen.jarvis
+          bounded xcrun simctl boot "$SIM_ID" || true
+          bounded_for 300 xcrun simctl bootstatus "$SIM_ID" -b || true
+          # Made-up fixture data only: the Factory fixture transport, no network and no owner data.
+          capture() {
+            local name="$1" state="$2"
+            bounded xcrun simctl launch --terminate-running-process "$SIM_ID" "$APP" \
+              --ui-test-navigation --screenshot-screen=factory --screenshot-factory-fixture \
+              "--screenshot-factory-state=$state" || return 0
+            sleep 9
+            bounded xcrun simctl io "$SIM_ID" screenshot "$OUT/factory-$name.png" || true
+          }
+          bounded xcrun simctl ui "$SIM_ID" content_size large || true
+          for mode in dark light; do
+            bounded xcrun simctl ui "$SIM_ID" appearance "$mode" || continue
+            for state in floor board needs tasks detail steer merge release newtask search empty loading error offline stale; do
+              capture "$mode-$state" "$state"
+            done
+          done
+          bounded xcrun simctl ui "$SIM_ID" appearance dark || true
           bounded xcrun simctl terminate "$SIM_ID" "$APP" || true
       - name: Upload build logs
         if: always()

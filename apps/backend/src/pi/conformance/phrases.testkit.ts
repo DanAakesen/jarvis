@@ -51,6 +51,10 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'mail', en: 'reply to the email from Anna', da: 'svar på mailen fra Anna', tools: ['mail_draft_reply'] },
   { intent: 'mail', en: 'send an email to Anna', da: 'send en mail til Anna', tools: ['mail_send'] },
   { intent: 'mail', en: 'show my email drafts', da: 'vis mine mailudkast', tools: ['mail_list_drafts'] },
+  // Google Drive
+  { intent: 'drive', en: 'find my insurance policy in Google Drive', da: 'find min forsikringspolice i Google Drev', tools: ['drive_search'] },
+  { intent: 'drive', en: 'what does the contract in my Drive say about notice', da: 'hvad står der i kontrakten i mit Drev om opsigelse', tools: ['drive_read', 'drive_search'] },
+  { intent: 'drive', en: 'save the attachment from the mail to Drive', da: 'gem vedhæftningen fra mailen i Drev', tools: ['drive_save_attachment'] },
   // Tasks
   { intent: 'tasks', en: 'add a task to buy milk', da: 'tilføj en opgave om at købe mælk', tools: ['vault_task_create'] },
   { intent: 'tasks', en: 'I need to arrange a padel game sometime', da: 'jeg skal arrangere en padelkamp en dag', tools: ['vault_task_create'] },
@@ -128,7 +132,6 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'pc', en: 'what is the active window on my pc', da: 'hvad er det aktive vindue på min pc', tools: ['pc_active_window'] },
   { intent: 'pc', en: 'open google.com in Chrome on my pc', da: 'åbn google.com i Chrome på min pc', tools: ['pc_open', 'browser_do'] },
   // Settings and system
-  { intent: 'settings', en: 'switch to away mode', da: 'skift til væk-tilstand', tools: ['set_presence_mode', 'set_away_mode'] },
   { intent: 'settings', en: 'change my settings', da: 'ændr mine indstillinger', tools: ['update_settings', 'get_settings'] },
   { intent: 'settings', en: 'which model are you using', da: 'hvilken model bruger du', tools: ['get_settings'] },
   { intent: 'settings', en: 'change the theme to dark', da: 'skift tema til mørkt', tools: ['set_theme'] },
@@ -168,8 +171,6 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'factory', en: 'review the source code', da: 'gennemgå kildekoden', tools: ['repo_read'] },
   { intent: 'factory', en: 'code review', da: 'gennemgå koden', tools: ['repo_read'] },
   { intent: 'github', en: 'what changed in the repo this week', da: 'hvad er ændret i repoet i denne uge', tools: ['gh_list_commits', 'repo_issues', 'github_read'] },
-  { intent: 'settings', en: 'I am leaving the house', da: 'jeg kører bil nu', tools: ['set_presence_mode', 'set_away_mode'] },
-  { intent: 'settings', en: 'I am back home', da: 'jeg er hjemme igen', tools: ['set_presence_mode', 'set_away_mode'] },
   { intent: 'settings', en: 'switch to dark mode', da: 'skift til mørk tilstand', tools: ['set_theme'] },
   { intent: 'settings', en: 'reduce the animations', da: 'reducer animationerne', tools: ['set_theme'] },
   { intent: 'settings', en: 'turn up the reasoning', da: 'skru op for tænkningen', tools: ['set_jarvis_model', 'update_settings'] },
@@ -180,7 +181,6 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'system', en: 'why did you fail yesterday', da: 'hvorfor fejlede du i går', tools: ['read_backend_logs'] },
   { intent: 'system', en: 'why did that request fail', da: 'hvorfor fejlede den anmodning', tools: ['read_backend_logs'] },
   { intent: 'workspace', en: 'tidy up my windows', da: 'ryd op i mine vinduer', tools: ['workspace_command'] },
-  { intent: 'workspace', en: 'delete my routine', da: 'slet min rutine', tools: ['task_routines', 'task_recipes'] },
   { intent: 'workspace', en: 'what do I have pinned', da: 'hvad har jeg fastgjort', tools: ['pins_list'] },
   { intent: 'workspace', en: 'bring back my pinned spending window', da: 'gendan det fastgjorte vindue', tools: ['pin_restore'] },
   { intent: 'workspace', en: 'pin that report', da: 'fastgør rapporten', tools: ['workspaces_manage', 'folio_manage'] },
@@ -254,18 +254,16 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'pc', en: 'start the program', da: 'start programmet', tools: ['pc_open'] },
   { intent: 'pc', en: 'press a button in the program', da: 'tryk på en knap i programmet', tools: ['pc_act'] },
   { intent: 'pc', en: 'do something in Chrome', da: 'gør noget i Chrome', tools: ['browser_do'] },
-  // Said in the desktop app's Chat: the browser is Dan's Chrome, not the app's panel, and the follow-up acts on the page just opened.
+  // Said on a browser task: open the browser and follow up on the opened page.
   { intent: 'pc', en: 'open the browser and go to google', da: 'åbn browseren og gå til google', tools: ['pc_open', 'browser_do'] },
   { intent: 'pc', en: 'click the first result on that page', da: 'klik på det første resultat på den side', tools: ['browser_do', 'pc_browser_act'] },
   { intent: 'watch', en: 'what are you keeping an eye on', da: 'hvad overvåger du', tools: ['watch_list'] },
   { intent: 'watch', en: 'check the price less often', da: 'tjek prisen sjældnere', tools: ['watch_update'] },
   { intent: 'watch', en: 'stop the watch on the price', da: 'afslut overvågningen af prisen', tools: ['watch_stop'] },
   { intent: 'settings', en: 'switch the chat model', da: 'skift chatmodel', tools: ['update_settings', 'set_jarvis_model'] },
-  { intent: 'settings', en: 'set Jarvis to away mode', da: 'sæt Jarvis i fraværstilstand', tools: ['set_presence_mode', 'set_away_mode'] },
   { intent: 'tasks', en: 'put this with my loose ends', da: 'læg det her i mine løse ender', tools: ['vault_task_create'] },
   { intent: 'proactive', en: 'that finding was not useful', da: 'den observation var ikke nyttig', tools: ['proactive_item_feedback', 'proactive_recent_items', 'proactive_preferences'] },
   { intent: 'proactive', en: 'Find the company on X and follow their product launches', da: 'Find virksomheden på X og følg deres produktlanceringer', tools: ['proactive_x_watch'] },
-  { intent: 'workspace', en: 'rename the browser routine', da: 'omdøb browserrutinen', tools: ['task_routines', 'task_recipes'] },
 ];
 
 /**

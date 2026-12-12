@@ -80,6 +80,12 @@ async function deliveredOwnerReminder(
     proactiveItemID: request.itemId,
     kind: request.kind,
     ownerReminderID: metadata.scheduleId,
+    // A tap opens the event in Jarvis Calendar; an app without that support opens the alert in Chat.
+    // The main calendar (`primary`) is left out, so the owner's address is never in a push; the iPhone reads nil as main.
+    ...(request.eventAlert ? {
+      calendarEventID: request.eventAlert.eventId,
+      ...(request.eventAlert.calendarId === 'primary' ? {} : { calendarID: request.eventAlert.calendarId }),
+    } : {}),
   }));
   const claimed = await deliveries.claimNativeDeliveries({
     scheduleId: metadata.scheduleId,

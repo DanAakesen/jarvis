@@ -28,14 +28,16 @@ targets:
         excludes:
           - "Broadcast/**"
       - path: Shared
-      # The simulator gallery renders the extension's actual layouts, not copies.
+      # The simulator gallery and the debug previews render the extension's actual layouts, not copies.
       - path: Widgets/JarvisWidgetComponents.swift
       - path: Widgets/JarvisHomeWidgetViews.swift
-      - path: Widgets/JarvisWidgetOrb.swift
+      - path: Widgets/JarvisAgendaWidgetViews.swift
+      - path: Widgets/JarvisLockWidgetViews.swift
       - path: Widgets/JarvisGymWidgetViews.swift
       - path: Widgets/JarvisFactoryWidgetViews.swift
       - path: Widgets/JarvisNotesWidgetViews.swift
       - path: Widgets/JarvisWidgetSamples.swift
+      - path: WidgetPreviews
     dependencies:
       - package: JarvisCore
         product: JarvisCore
@@ -76,6 +78,7 @@ targets:
     sources:
       - path: Watch
       - path: Jarvis/VoiceAudioEngine.swift
+      - path: Jarvis/Fonts
     dependencies:
       - package: JarvisCore
         product: JarvisCore
@@ -97,7 +100,10 @@ targets:
     sources:
       - path: WatchWidgets
       - path: Watch/WatchDesign.swift
+      - path: Watch/WatchComplicationDesign.swift
       - path: Watch/WatchComplicationViews.swift
+      - path: Jarvis/Fonts
+      - path: Widgets/Assets.xcassets
     dependencies:
       - package: JarvisCore
         product: JarvisCore
@@ -136,8 +142,8 @@ targets:
     sources:
       - path: VoiceActivity
       - path: Shared
+      - path: Jarvis/Fonts
       - path: Jarvis/JarvisDesignSystem.swift
-      - path: Jarvis/JarvisSurfacePalette.swift
       - path: Jarvis/JarvisControls.swift
       - path: Jarvis/JarvisSwipeRow.swift
       - path: Jarvis/JarvisLoadingView.swift
@@ -162,7 +168,9 @@ targets:
       - path: Jarvis/JarvisTaskTitle.swift
       - path: Shared/FactoryTaskActivityAttributes.swift
       - path: Shared/FactoryTaskActivitySurface.swift
+      - path: Shared/JarvisWidgetDesign.swift
       - path: Shared/FactoryWidgetIntents.swift
+      - path: Jarvis/Fonts
     dependencies:
       - package: JarvisCore
         product: JarvisCore
@@ -177,11 +185,31 @@ targets:
         GENERATE_INFOPLIST_FILE: "NO"
         SKIP_INSTALL: "YES"
         APPLICATION_EXTENSION_API_ONLY: "YES"
+  # Taps the bottom navigation in the simulator (#2395). Built and run only by iOS CI's test step, never archived.
+  JarvisUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Tests/UITests
+    dependencies:
+      - target: Jarvis
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danaakesen.jarvis.uitests
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: Jarvis
 schemes:
   Jarvis:
     build:
       targets:
         Jarvis: all
+    test:
+      targets:
+        - JarvisUITests
 
   JarvisWatch:
     build:

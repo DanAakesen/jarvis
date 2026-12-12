@@ -32,8 +32,7 @@ def deploy_parts(path: str) -> set[str]:
     if path.startswith(("apps/ios/", "apps/windows/")):
         return set()
     # These Markdown/JSON files really enter the backend image.
-    if path in {"docs/features.md", "agents/jarvis/presence-instructions.json",
-                "agents/jarvis/identity-contract.json"}:
+    if path in {"docs/features.md", "agents/jarvis/identity-contract.json"}:
         return {"backend"} | ({"agent"} if path.startswith("agents/") else set())
     # The backend Dockerfile copies this one PI skill into the image.
     if path == "agents/pi/skills/jarvis-brain/SKILL.md":
@@ -94,7 +93,7 @@ def pi_agent_inputs_changed(base: str, head: str) -> bool:
 def checks_for(path: str) -> set[str]:
     if path.startswith("apps/ios/"):
         return {"ios"}
-    if path in {"docs/features.md", "agents/pi/skills/jarvis-brain/SKILL.md"}:
+    if path == "docs/features.md" or path.startswith("agents/pi/"):
         return {"backend"}
     if is_documentation(path):
         return set()
@@ -111,8 +110,6 @@ def checks_for(path: str) -> set[str]:
         return NODE_CHECKS | {"jarvis-agent"}
     if path.startswith("agents/jarvis/"):
         return {"jarvis-agent", "python", "backend", "foundry"}
-    if path.startswith("agents/pi/"):
-        return {"backend"}
     if path.startswith("runner/"):
         return {"runner", "python", "backend", "database"}
     if path.startswith("pc-bridge/"):

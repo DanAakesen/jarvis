@@ -19,16 +19,29 @@ public enum JarvisCardGlow: String, CaseIterable, Sendable {
     case primary, secondary, custom
 }
 
+/// Appearance > Background, as on the desktop: `living-aurora` is the moving backdrop (on iPhone the drifting dot
+/// grid), `daylight-studio` the even, neutral page.
+public enum JarvisBackgroundStyle: String, CaseIterable, Sendable {
+    case livingAurora = "living-aurora"
+    case daylightStudio = "daylight-studio"
+}
+
 /// One set of normalized intensities for every app-owned glass surface.
 public struct JarvisMaterialSettings: Equatable, Sendable {
     public let percentages: [String: Int]
 
     public let glow: JarvisCardGlow
     public let customHex: String
+    /// Appearance > Glow, 0 to 1: scales the corner glow on cards. 1 is as designed.
+    public let glowStrength: Double
+    public let background: JarvisBackgroundStyle
 
     public init(_ saved: [String: Int] = [:], glow: JarvisCardGlow = .primary,
-                customHex: String = JarvisPalette.defaultPrimaryHex) {
+                customHex: String = JarvisPalette.defaultPrimaryHex, glowStrength: Double = 1,
+                background: JarvisBackgroundStyle = .livingAurora) {
         self.glow = glow
+        self.glowStrength = min(1, max(0, glowStrength.isFinite ? glowStrength : 1))
+        self.background = background
         self.customHex = JarvisPaletteSelection(primaryHex: customHex, secondaryHex: JarvisPalette.defaultSecondaryHex)?.primaryHex
             ?? JarvisPalette.defaultPrimaryHex
         percentages = Dictionary(uniqueKeysWithValues: JarvisMaterialControl.allCases.map { control in
@@ -52,7 +65,9 @@ public struct JarvisMaterialSettings: Equatable, Sendable {
         self.defaults = defaults
         current = JarvisMaterialSettings(defaults.dictionary(forKey: Self.key) as? [String: Int] ?? [:],
             glow: JarvisCardGlow(rawValue: defaults.string(forKey: "appearance.cardGlow") ?? "") ?? .primary,
-            customHex: defaults.string(forKey: "appearance.customGlow") ?? JarvisPalette.defaultPrimaryHex)
+            customHex: defaults.string(forKey: "appearance.customGlow") ?? JarvisPalette.defaultPrimaryHex,
+            glowStrength: defaults.object(forKey: "appearance.glowStrength") as? Double ?? 1,
+            background: JarvisBackgroundStyle(rawValue: defaults.string(forKey: "appearance.background") ?? "") ?? .livingAurora)
     }
 
     public func apply(_ settings: JarvisMaterialSettings) {
@@ -60,6 +75,8 @@ public struct JarvisMaterialSettings: Equatable, Sendable {
         current = settings
         defaults.set(settings.glow.rawValue, forKey: "appearance.cardGlow")
         defaults.set(settings.customHex, forKey: "appearance.customGlow")
+        defaults.set(settings.glowStrength, forKey: "appearance.glowStrength")
+        defaults.set(settings.background.rawValue, forKey: "appearance.background")
         defaults.set(settings.percentages, forKey: Self.key)
     }
 }
