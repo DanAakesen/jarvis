@@ -46,7 +46,21 @@ export interface NotesPreferences {
   noteSort: z.infer<typeof noteSort>;
   taskSort: z.infer<typeof taskSort>;
 }
+export interface PendingRename {
+  readonly from: string;
+  readonly to: string;
+  readonly commit: string;
+  readonly parent: string;
+}
+
+export interface RenameJournal {
+  pending(): Promise<PendingRename | undefined>;
+  prepare(intent: PendingRename): Promise<boolean>;
+  finish(commit: string, published: boolean): Promise<void>;
+}
+
 export interface StoredNotesPreferences extends NotesPreferences {
+  pendingRename?: PendingRename;
   // A legacy import must never restore an item another client explicitly removed.
   unpinnedNotes: string[];
   unpinnedTasks: string[];
@@ -172,6 +186,16 @@ export function applyPreferenceOperations(
     }
   }
 }
+// The journal lives in the same locked row as pins and visits. A stale worker cannot replay
+// an old move over a new pin, or clear a newer worker's intent.
+export function finishRename(state: StoredNotesPreferences, commit: string, published: boolean): boolean {
+  const intent = state.pendingRename;
+  if (!intent || intent.commit !== commit) return false;
+  if (published) applyPreferenceOperations(state, [{ op: 'renameNote', from: intent.from, to: intent.to }]);
+  delete state.pendingRename;
+  return true;
+}
+
 export interface NotesPreferencesStore {
   read(owner: string): Promise<NotesPreferences>;
   apply(owner: string, change: NotesPreferenceBatch): Promise<NotesPreferences & { appliedSequence: number }>;

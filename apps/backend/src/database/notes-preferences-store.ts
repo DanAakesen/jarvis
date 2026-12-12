@@ -2,7 +2,7 @@ import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import {
   applyNotesPreferences, applyPreferenceOperations, emptyNotesPreferences, publicNotesPreferences,
-  type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
+  finishRename, type RenameJournal, type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
 } from '../vault/notes-preferences.js';
 
 function decode(row?: { state_json: string }): StoredNotesPreferences {
@@ -10,6 +10,7 @@ function decode(row?: { state_json: string }): StoredNotesPreferences {
 }
 
 export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPreferencesStore & {
+  renameJournal(owner: string): RenameJournal;
   reconcile(owner: string, operation: VaultPreferenceChange): Promise<void>;
 } {
   async function modify(owner: string, apply: (state: StoredNotesPreferences) => boolean) {
@@ -34,11 +35,32 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
       throw error;
     }
   }
+  async function load(owner: string) {
+    const row = await databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner)
+      .query<{ state_json: string }>('SELECT state_json FROM dbo.notes_preferences WHERE owner_object_id = @owner');
+    return decode(row.recordset[0]);
+  }
   return {
+    renameJournal(owner) {
+      return {
+        async pending() { return (await load(owner)).pendingRename; },
+        async prepare(intent) {
+          let saved = false;
+          await modify(owner, state => {
+            if (state.pendingRename) return false;
+            state.pendingRename = intent;
+            saved = true;
+            return true;
+          });
+          return saved;
+        },
+        async finish(commit, published) {
+          await modify(owner, state => finishRename(state, commit, published));
+        },
+      };
+    },
     async read(owner) {
-      const row = await databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner)
-        .query<{ state_json: string }>('SELECT state_json FROM dbo.notes_preferences WHERE owner_object_id = @owner');
-      return publicNotesPreferences(decode(row.recordset[0]));
+      return publicNotesPreferences(await load(owner));
     },
     async apply(owner, change) {
       const state = await modify(owner, current => applyNotesPreferences(current, change));

@@ -108,23 +108,36 @@ export class AttachmentAlreadyStored extends Error {
   }
 }
 
+// Match both decomposed filenames and case variants on the mirror.
+export const foldVaultPath = (path: string): string => path.normalize('NFC').toLowerCase();
+
 const schemePattern = /^[a-z][a-z\d+.-]*:/iu;
 const isNote = (path: string): boolean => path.toLowerCase().endsWith('.md');
 
 /** The files an embed can point at, by lower-case file name: every file outside dot-prefixed folders (Obsidian ignores those). */
 export interface VaultFileSet {
   readonly paths: ReadonlySet<string>;
+  readonly folded?: ReadonlyMap<string, string>;
   readonly byName: ReadonlyMap<string, readonly string[]>;
 }
 
-export function vaultFileSet(paths: Iterable<string>): VaultFileSet {
+export function vaultFileSet(paths: Iterable<string>, mode: 'attachments' | 'notes' = 'attachments'): VaultFileSet {
   const kept = [...paths].filter((path) => !path.split('/').some((segment) => segment.startsWith('.'))).sort();
   const byName = new Map<string, string[]>();
   for (const path of kept) {
-    const key = posix.basename(path).toLowerCase();
+    const key = mode === 'notes' ? foldVaultPath(posix.basename(path)) : posix.basename(path).toLowerCase();
     byName.set(key, [...(byName.get(key) ?? []), path]);
   }
-  return { paths: new Set(kept), byName };
+  // Preserve the attachment reader's exact paths. For note links, a folded lookup must
+  // never break a tie by the order of the Git listing.
+  const files = { paths: new Set(kept), byName };
+  if (mode === 'attachments') return files;
+  const folded = new Map<string, string>();
+  for (const path of kept) {
+    const key = foldVaultPath(path);
+    folded.set(key, folded.has(key) ? '' : path);
+  }
+  return { ...files, folded };
 }
 
 /**
@@ -141,11 +154,15 @@ export function resolveVaultLink(
     const candidates = [form, posix.normalize(posix.join(posix.dirname(source), form))]
       .filter((candidate) => candidate !== '.' && !candidate.startsWith('../') && !candidate.startsWith('/'));
     for (const candidate of candidates) if (files.paths.has(candidate)) return { path: candidate };
+    for (const candidate of candidates) {
+      const match = files.folded?.get(foldVaultPath(candidate));
+      if (match) return { path: match };
+    }
   }
   for (const form of forms) {
-    const lower = form.toLowerCase();
+    const lower = files.folded ? foldVaultPath(form) : form.toLowerCase();
     const matches = (files.byName.get(posix.basename(lower)) ?? []).filter((path) => {
-      const folded = path.toLowerCase();
+      const folded = files.folded ? foldVaultPath(path) : path.toLowerCase();
       return folded === lower || folded.endsWith(`/${lower}`);
     });
     if (matches.length === 1) return { path: matches[0]! };

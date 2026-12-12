@@ -147,6 +147,34 @@ describe('vault client rewriteTree', () => {
     expect(requests.at(-1)).toMatchObject({ method: 'PATCH', body: { sha: newCommit, force: false } });
   });
 
+  it('journals before publication, resumes the exact commit, and uses ancestry after another edit', async () => {
+    const { client, requests } = rewriteFixture();
+    await expect(client.rewriteTree(() => ({
+      changes: [{ path: 'Work/a.md', sha: null }], result: null,
+      async beforePublish(commit: string, parent: string) {
+        expect([commit, parent]).toEqual([newCommit, head]);
+        throw new Error('journal offline');
+      },
+    }), 'rename', signal)).rejects.toThrow('journal offline');
+    expect(requests.some(req => req.method === 'PATCH')).toBe(false);
+    expect(await client.recoverRename!(newCommit, head, signal)).toBe(true);
+    expect(requests.at(-1)).toMatchObject({ method: 'PATCH', body: { sha: newCommit, force: false } });
+    for (const status of ['ahead', 'diverged', 'behind']) {
+      const later = createGitHubVaultClient({
+        tokenIssuer: { issueForContentsWrite: async () => 'token' },
+        fetcher: async (url, init) => {
+          expect(init?.method).toBe('GET');
+          if (String(url).endsWith('/git/ref/heads/master')) return json({ object: { sha: newTree } });
+          expect(String(url)).toContain('/compare/' + newCommit + '...' + newTree);
+          return json({ status });
+        },
+      });
+      const outcome = later.recoverRename!(newCommit, head, signal);
+      if (status === 'behind') await expect(outcome).rejects.toThrow('ancestry');
+      else expect(await outcome).toBe(status === 'ahead');
+    }
+  });
+
   it('writes nothing when the plan refuses, and reports a moved branch as a conflict', async () => {
     const refused = rewriteFixture();
     await expect(refused.client.rewriteTree(() => { throw new Error('refused'); }, 'x', signal)).rejects.toThrow('refused');

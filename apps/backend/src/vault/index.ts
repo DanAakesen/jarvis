@@ -1,4 +1,5 @@
-import type { VaultPreferenceChange } from './notes-preferences.js';
+import { historyLimit, noteCreatedAt, recoverRename, renameNote, RenameError } from './note-rename.js';
+import type { RenameJournal, VaultPreferenceChange } from './notes-preferences.js';
 import type { FastifyRequest } from 'fastify';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
@@ -66,6 +67,7 @@ import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 import { createDictateCapture, dictateNoteMarkerPattern, DictateError, DictateOrderNotSent, type DictateCaptureStore, type DictateOrderSender } from './dictate-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
+import { extractLinkTargets } from './note-links.js';
 import { createTagIndex, hasTag, tagCounts } from './note-tags.js';
 import {
   AttachmentAlreadyStored, AttachmentError, attachmentFileName, attachmentTypeByName, folderAttachments, isAttachmentName,
@@ -95,15 +97,12 @@ const maxThrottleDelayMs = 15_000;
 const maxNotesApiResults = 100;
 const maxNotesApiOffset = 10_000;
 const maxNoteSummaryPaths = 50;
-/** One GitHub page of commits for a note's dates; a note with more commits shows no creation date. */
-const maxNoteHistoryCommits = 100;
 const maxNoteTags = 2_000;
 const maxVaultTaskResults = 500;
 const maxVaultTaskToolResults = 40;
 const maxDirectoryEntries = 10_000;
 const maxGraphNodes = 2_000;
 const maxGraphEdges = 8_000;
-const maxLinksPerNote = 512;
 const sourceMessagePattern = /^[1-9]\d{0,18}$/u;
 const maxSqlMessageId = 9_223_372_036_854_775_807n;
 const ownerMessageIdProperty = { type: 'string', pattern: '^[1-9][0-9]{0,18}$', description: 'For a background task that continues an earlier owner request, the exact stored Dan message that requested this action.' };
@@ -896,53 +895,6 @@ export const taskWriteHelpers = {
   loggedFolder, validateWritePath, inTaskScope, shouldRedact,
 };
 
-function extractLinkTargets(content: string): string[] {
-  const targets = new Set<string>();
-  const add = (target: string | undefined) => {
-    if (!target) return;
-    const cleaned = target.trim().replace(/^<|>$/gu, '').split(/[|#]/u, 1)[0]?.trim();
-    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('//')) return;
-    let decoded: string;
-    try {
-      if (/^[a-z][a-z\d+.-]*:/iu.test(cleaned)) {
-        const url = new URL(cleaned);
-        const prefix = `/${VAULT_REPOSITORY}/blob/${VAULT_BRANCH}/`;
-        if (url.protocol !== 'https:' || url.hostname !== 'github.com' || !url.pathname.startsWith(prefix)) return;
-        decoded = decodeURIComponent(url.pathname.slice(prefix.length));
-      } else {
-        decoded = decodeURIComponent(cleaned);
-      }
-    } catch {
-      return;
-    }
-    if (decoded.length <= maxPathLength && !decoded.includes('\\') && !hasControlCharacters(decoded)) {
-      targets.add(decoded);
-    }
-  };
-
-  for (const match of content.matchAll(/\[\[([^\]]+)\]\]/gu)) {
-    add(match[1]);
-  }
-  for (const match of content.matchAll(/\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\)/gu)) {
-    add(match[1] ?? match[2]);
-  }
-  return [...targets].slice(0, maxLinksPerNote);
-}
-
-function resolveLinkTarget(sourcePath: string, rawTarget: string, paths: ReadonlySet<string>): string | undefined {
-  let target = rawTarget.replace(/[?#].*$/u, '').replace(/^\/+/u, '');
-  if (!target || target.startsWith('//') || /^[a-z][a-z\d+.-]*:/iu.test(target) || target.includes('\\')) return undefined;
-  if (!target.toLowerCase().endsWith('.md')) target += '.md';
-  const candidates = [target, posix.normalize(posix.join(posix.dirname(sourcePath), target))]
-    .filter((candidate) => candidate !== '.' && !candidate.startsWith('../') && !candidate.startsWith('/'));
-  for (const candidate of candidates) if (paths.has(candidate)) return candidate;
-  if (!target.includes('/')) {
-    const matches = [...paths].filter((path) => posix.basename(path).toLowerCase() === target.toLowerCase());
-    if (matches.length === 1) return matches[0];
-  }
-  return undefined;
-}
-
 interface KnowledgeGraphNode {
   readonly id: string;
   readonly path: string;
@@ -1068,6 +1020,7 @@ export function createVaultModule(options: {
   readonly indexStore: VaultIndexStore;
   readonly memoryStore: Pick<MemoryStore, 'getSourceMessage'>;
   readonly apiMemoryStore?: MemoryStore;
+  readonly renameJournal?: RenameJournal;
   readonly onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   readonly onTaskListRenamed?: (moves: readonly TaskListMove[], signal: AbortSignal) => Promise<void>;
   readonly onFolderChange?: (change: VaultFolderChange) => Promise<void>;
@@ -1097,6 +1050,7 @@ export function createVaultModule(options: {
   let queuedSynchronization: Promise<VaultSyncSummary> | undefined;
   let queuedOrigin: VaultSyncOrigin | undefined;
   let indexStatus: 'pending' | 'ready' | 'failed' = 'pending';
+  let renameGeneration = 0;
   let appMissing = false;
   let lastVaultSyncAt: string | null = null;
   let latestSyncAttemptAt: string | null = null;
@@ -1248,6 +1202,13 @@ export function createVaultModule(options: {
   }
 
   async function performSynchronization(signal: AbortSignal, origin?: VaultSyncOrigin) {
+    if (options.renameJournal) {
+      try { await recoverRename(options.client, options.renameJournal, signal); }
+      catch {
+        // A pending preference repair blocks another rename. Keep indexing the actual Git head.
+        log('vault.write', { outcome: 'error', folder: 'rename-recovery' });
+      }
+    }
     const embedder = await activeEmbedder();
     const embeddingModel = await activeEmbeddingModel(embedder);
     // Snapshot the index first so an old tree cannot retire a note newly indexed by a concurrent write.
@@ -1441,11 +1402,14 @@ export function createVaultModule(options: {
 
   function synchronize(signal: AbortSignal, origin?: VaultSyncOrigin) {
     if (!synchronization) {
+      const generation = renameGeneration;
       latestSyncAttemptAt = new Date().toISOString();
       lastIndexOutcome = { outcome: 'pending', at: latestSyncAttemptAt };
       synchronization = performSynchronization(signal, origin)
         .then(async ({ summary, directoryTree: nextDirectoryTree, titlesToBackfill, repairEmbeddings }) => {
-          indexStatus = 'ready';
+          // A sync already reading the old tree cannot make the index ready while the
+          // post-rename sync is queued. Only a fresh tree can do that.
+          indexStatus = generation === renameGeneration ? 'ready' : 'pending';
           appMissing = false;
           lastSuccessfulSyncAt = new Date().toISOString();
           lastVaultSyncAt = lastSuccessfulSyncAt;
@@ -1530,6 +1494,7 @@ export function createVaultModule(options: {
       .slice(0, maxGraphNodes);
     const paths = files.map(({ path }) => path);
     const pathSet = new Set(paths);
+    const graphFiles = vaultFileSet(paths, 'notes');
     const graphData = await options.indexStore.graphData(paths, embeddingModel, signal, similarityThreshold);
     const ids = new Map(paths.map((path) => [path, graphNodeId(path)]));
     const nodes: KnowledgeGraphNode[] = files.map((file) => ({
@@ -1537,11 +1502,11 @@ export function createVaultModule(options: {
     }));
     const links: KnowledgeGraphEdge[] = [];
     const seenLinks = new Set<string>();
-    const contentLinks = (graphData.contents ?? []).flatMap(({ path, content }) =>
-      extractLinkTargets(content).map((targetPath) => ({ sourcePath: path, targetPath })));
-    for (const link of [...graphData.links, ...contentLinks]) {
+    // Chunks have lost their original indentation, fences and frontmatter boundaries.
+    // Only the links extracted from the complete note have Markdown context.
+    for (const link of graphData.links) {
       if (!pathSet.has(link.sourcePath)) continue;
-      const target = resolveLinkTarget(link.sourcePath, link.targetPath, pathSet);
+      const target = resolveVaultLink(link.sourcePath, link.targetPath, graphFiles).path;
       if (!target || target === link.sourcePath) continue;
       const sourceId = ids.get(link.sourcePath)!;
       const targetId = ids.get(target)!;
@@ -1961,9 +1926,9 @@ export function createVaultModule(options: {
     await indexWrittenNote(MANAGED_VAULT_MAP_PATH, content, signal, false);
   }
 
-  function indexAfterNoteWrite(): void {
+  function indexAfterNoteWrite(origin?: VaultSyncOrigin): void {
     graphCache = undefined;
-    void queueSynchronization().catch(() => {
+    void queueSynchronization(origin).catch(() => {
       log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 });
     });
   }
@@ -3426,14 +3391,13 @@ export function createVaultModule(options: {
           // Dates come from the commits at this path: a missing history leaves them null rather than failing the read.
           const [note, history] = await Promise.all([
             options.client.read(path, signal),
-            Promise.resolve().then(() => options.client.history(path, maxNoteHistoryCommits, signal)).catch(() => undefined),
+            Promise.resolve().then(() => options.client.history(path, historyLimit, signal)).catch(() => undefined),
           ]);
           if (!note) return reply.code(404).send({ error: 'Vault note not found' });
           return {
             path, content: note.content, sha: note.sha, url: noteUrl(path),
             // A full page may not reach the first commit, so the creation date is then unknown.
-            createdAt: history && history.length > 0 && history.length < maxNoteHistoryCommits
-              ? history.at(-1)!.updatedAt.toISOString() : null,
+            createdAt: noteCreatedAt(path, history),
             updatedAt: history?.[0]?.updatedAt.toISOString() ?? null,
             size: Buffer.byteLength(note.content, 'utf8'),
           };
@@ -3626,6 +3590,67 @@ export function createVaultModule(options: {
           logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           return reply.code(503).send({ error: 'Vault note could not be edited' });
+        }
+      });
+
+      app.patch<{ Body: { path: string; destination: string; sha: string } }>('/notes/note', {
+        bodyLimit: 2048,
+        schema: {
+          body: {
+            type: 'object', additionalProperties: false, required: ['path', 'destination', 'sha'],
+            properties: {
+              path: { type: 'string', minLength: 1, maxLength: maxPathLength },
+              destination: { type: 'string', minLength: 1, maxLength: maxPathLength },
+              sha: { type: 'string', pattern: '^[\\da-fA-F]{40}$' },
+            },
+          },
+          response: {
+            ...folderChangeErrors,
+            200: {
+              type: 'object', additionalProperties: false,
+              required: ['path', 'sha', 'commit', 'url', 'changedLinks', 'rewrittenNotes', 'preferencesPending'],
+              properties: {
+                path: { type: 'string' }, sha: { type: 'string' }, commit: { type: 'string' }, url: { type: 'string' },
+                changedLinks: { type: 'integer' }, preferencesPending: { type: 'boolean' },
+                rewrittenNotes: { type: 'array', items: {
+                  type: 'object', required: ['path', 'sha'], additionalProperties: false,
+                  properties: { path: { type: 'string' }, sha: { type: 'string' } },
+                } },
+              },
+            },
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        const { path, destination, sha } = request.body;
+        if (!isVaultNotePath(path) || !isVaultNotePath(destination)) {
+          return reply.code(400).send({ error: 'Use exact, normalized Markdown paths.' });
+        }
+        if (!options.renameJournal) return reply.code(503).send({ error: 'Rename recovery is unavailable.' });
+        if (folderChangeActive || pendingVaultDeletions.size > 0) {
+          return reply.code(409).send({ error: 'Another vault change is in progress.' });
+        }
+        folderChangeActive = true;
+        try {
+          const result = await renameNote(options.client, options.renameJournal, {
+            writable: isIndexedNotePath, checkIndex: chunkMarkdown,
+          }, path, destination, sha.toLowerCase(), AbortSignal.timeout(120_000));
+          renameGeneration++;
+          indexStatus = 'pending';
+          indexAfterNoteWrite({
+            commit: result.commit, jarvisPaths: [path, destination, ...result.rewrittenNotes.map(note => note.path)],
+          });
+          return { ...result, url: commitUrl(result.commit) };
+        } catch (error) {
+          if (error instanceof RenameError) return reply.code(error.status).send({ error: error.message });
+          if (error instanceof VaultWriteConflictError) return reply.code(409).send({ error: 'The vault changed. Refresh before retrying.' });
+          // A lost ref-update reply is indeterminate. Reconcile the recorded commit, never replan blindly.
+          renameGeneration++;
+          indexStatus = 'pending';
+          indexAfterNoteWrite();
+          return reply.code(503).send({ error: 'Rename could not be verified. Wait for sync and refresh before retrying.' });
+        } finally {
+          folderChangeActive = false;
         }
       });
 

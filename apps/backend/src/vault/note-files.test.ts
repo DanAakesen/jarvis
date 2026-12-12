@@ -3,7 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
-import { gitBlobSha, type VaultTreeEntry } from './github-client.js';
+import { noteCreatedAt, renameNote } from './note-rename.js';
+import { noteLinks, vaultUrl } from './note-links.js';
+import { resolveVaultLink, vaultFileSet } from './note-attachments.js';
+import { emptyNotesPreferences, finishRename, type RenameJournal } from './notes-preferences.js';
+import { gitBlobSha, MAX_VAULT_FILE_BYTES, type VaultTreeEntry, type VaultTreeRewrite } from './github-client.js';
 import { createVaultModule } from './index.js';
 
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
@@ -26,6 +30,7 @@ function vaultWithBlobs() {
   };
   return Object.assign(vault, {
     binaries,
+    async recoverRename() { return true; },
     async createBlob(bytes: Uint8Array) {
       const sha = gitBlobSha(bytes);
       blobs.set(sha, Buffer.from(bytes));
@@ -39,10 +44,12 @@ function vaultWithBlobs() {
       return [...await textTree(treeSignal), ...[...binaries].map(([path, bytes]) => ({ path, sha: gitBlobSha(bytes), size: bytes.length }))]
         .sort((left, right) => left.path.localeCompare(right.path));
     },
-    async rewriteTree<T>(plan: (entries: readonly VaultTreeEntry[]) => { changes: readonly { path: string; sha: string | null }[]; result: T }) {
+    async rewriteTree<T>(plan: (entries: readonly VaultTreeEntry[]) => VaultTreeRewrite<T>) {
       const files = new Map<string, Buffer>([...[...texts].map(([path, text]) => [path, Buffer.from(text, 'utf8')] as const), ...binaries]);
       for (const bytes of files.values()) blobs.set(gitBlobSha(bytes), bytes);
-      const { changes, result } = plan([...files].map(([path, bytes]) => ({ path, type: 'blob', mode: '100644', sha: gitBlobSha(bytes) })));
+      const { changes, result, beforePublish } = plan([...files].map(([path, bytes]) => ({ path, type: 'blob', mode: '100644', sha: gitBlobSha(bytes) })));
+      const commit = createHash('sha1').update(`commit ${commits + 1}`).digest('hex');
+      await beforePublish?.(commit, '1'.repeat(40));
       for (const change of changes) {
         texts.delete(change.path);
         binaries.delete(change.path);
@@ -52,7 +59,7 @@ function vaultWithBlobs() {
         else binaries.set(change.path, bytes);
       }
       commits += 1;
-      return { commit: createHash('sha1').update(`commit ${commits}`).digest('hex'), result };
+      return { commit, result };
     },
   });
 }
@@ -175,5 +182,155 @@ describe('note attachments', () => {
       method: 'GET', url: `/notes/attachment?path=${encodeURIComponent('Personal/Garden/Beds.md')}&target=${encodeURIComponent('Personal/Garden/photo.png')}`, headers,
     });
     expect(embedded.rawPayload.equals(photo)).toBe(true);
+  });
+});
+
+describe('atomic note rename', () => {
+  const from = 'Work/Café (1).md';
+  const to = 'Work/Green (2).md';
+  const other = 'General/Index.md';
+  const rules = { writable: () => true, checkIndex: () => {} };
+
+  function setup(notes: Record<string, string>) {
+    const vault = vaultWithBlobs();
+    for (const [path, content] of Object.entries(notes)) vault.seed(path, content);
+    const state = emptyNotesPreferences();
+    state.pinnedNotePaths.push(from);
+    state.recentVisits.push({ path: from, openedAt: '2025-01-01T00:00:00.000Z' });
+    const journal: RenameJournal = {
+      async pending() { return state.pendingRename; },
+      async prepare(intent) {
+        if (state.pendingRename) return false;
+        state.pendingRename = intent;
+        return true;
+      },
+      async finish(commit, published) { finishRename(state, commit, published); },
+    };
+    return {
+      vault, journal, state,
+      run: (source = from, dest = to) => renameNote(vault, journal, rules, source, dest, vault.shaOf(source)!, signal),
+    };
+  }
+
+  it('round trips a varied vault, reaching the same files and preserving every byte outside known destinations', async () => {
+    const make = (name: string, url: string) => {
+      const files: Record<string, string> = {
+        [name === 'Café (1)' ? from : to]: '\uFEFF# Title\r\n\r\n[[' + name + '#Heading|alias]] ![[file.png]]  \r\n',
+        'General/Other.md': 'No links here.\t ',
+      };
+      for (const eol of ['\n', '\r\n', '\r']) {
+        for (const prefix of ['', '> ', '- ']) {
+          const path = 'General/Page' + Object.keys(files).length + '.md';
+          files[path] = [
+            '\uFEFF---', 'tags: [blue]', 'info: |', '  ---', '  [literal](Café%20(1).md)', '---', '',
+            '    [[Café (1)]]', '', '> ~~~md [[Café (1)]]', '> [[Café (1)]]', '> ~~~', '',
+            '- code', '', '      [[Café (1)]]', '', '<div>', '[[Café (1)]]', '</div>', '',
+            '\\[[Café (1)]] \x60multi', '[[Café (1)]]\x60', '',
+            prefix + '🪐 ![[ ' + name + ' |label]] [nested [text]](../Work/' + url + '.md#end "title")  ',
+            '', '[reference][] ![reference] [[Other]]', '', '[reference]: <Work/' + url + '.md> "keep"  ',
+            '[reference]: <Work/Café (1).md>', '[unused]: <Work/Café (1).md>',
+            '', '<' + vaultUrl + 'Work/' + url + '.md?raw=1#heading>', '\t',
+          ].join(eol);
+        }
+      }
+      return files;
+    };
+    const original = make('Café (1)', 'Caf%C3%A9%20%281%29');
+    const expected = make('Green (2)', 'Green%20%282%29');
+    const { vault, state, run } = setup(original);
+    const picture = Buffer.from([0, 1, 2]);
+    vault.binaries.set('Work/file.png', picture);
+    const targets = () => {
+      const files = vaultFileSet([...vault.files.keys(), ...vault.binaries.keys()], 'notes');
+      return [...vault.files].flatMap(([path, text]) => noteLinks(text).map(link =>
+        resolveVaultLink(path, link.target, files).path)).sort();
+    };
+    const before = targets();
+    expect(before.filter(path => path === from)).toHaveLength(37);
+    expect((await run()).changedLinks).toBe(37);
+    expect(Object.fromEntries(vault.files)).toEqual(expected);
+    expect(targets()).toEqual(before.map(path => path === from ? to : path).sort());
+    expect(state.pinnedNotePaths).toEqual([to]);
+    expect(state.recentVisits[0]?.path).toBe(to);
+    expect(vault.binaries.get('Work/file.png')).toEqual(picture);
+    await run(to, from);
+    expect(Object.fromEntries(vault.files)).toEqual(original);
+    expect(targets()).toEqual(before);
+  });
+
+  it('understands escape syntax, Unicode, nested parentheses, images and multiline reference destinations', async () => {
+    const { run, vault } = setup({
+      [from]: '# Alpha',
+      [other]: '[[cafe\u0301 (1)]] ![a](Café%20\\(1\\).md) [b](Café%20(1).md) [c][k]\n\n[k]:\n  <Work/Café (1).md>\n',
+    });
+    expect((await run()).changedLinks).toBe(4);
+    expect(vault.files.get(other)).toBe('[[Green (2)]] ![a](Green%20%282%29.md) [b](Green%20%282%29.md) [c][k]\n\n[k]:\n  <Work/Green%20%282%29.md>\n');
+  });
+
+  it('refuses the whole change before staging on a collision, protected link, task identity, uncertain range or size limit', async () => {
+    const link = '[[Café (1)]]';
+    const short = '[a](Café%20(1).md)';
+    const cases: Array<[Record<string, string>, RegExp]> = [
+      [{ 'Work/GREEN (2).MD': '' }, /already uses/u],
+      [{ 'General/cafe\u0301 (1).md': '' }, /already uses/u],
+      [{ 'PI/Summary.md': link }, /protected/u],
+      [{ 'inBoX/Entry.md': link }, /protected/u],
+      [{ '.hidden/Entry.md': link }, /protected/u],
+      [{ 'Work/Green (2)': '' }, /already uses/u],
+      [{ [other]: '<span>' + link + '</span>' }, /inline HTML/u],
+      [{ [other]: '[[Café (1)\\|alias]]' }, /separator/u],
+      [{ [other]: '---\nrelated: "' + link + '"\n---\n' }, /frontmatter/u],
+      [{ [other]: '[x](Café%20(1).md%23heading)' }, /separator/u],
+      [{ [from]: '- [ ] Check 🆔 a1' }, /task/u],
+      [{ [other]: '- [x] ' + link + ' 🆔 a1' }, /task/u],
+      [{ [other]: '- [ ] ' + link + ' 🔺 📅 2030-07-01 🕒 08:00 [reminder:: at_due_time]' }, /reminder/u],
+      [{ [other]: '[[Green (2)]]' }, /meaning/u],
+      [{ [other]: '\uFEFF' + short + 'x'.repeat(MAX_VAULT_FILE_BYTES - Buffer.byteLength(short) - 3) }, /256 KiB/u],
+    ];
+    for (const [overrides, reason] of cases) {
+      const seed = { [from]: 'Source', 'Work/Backlink.md': link, ...overrides };
+      const { run, vault, state } = setup(seed);
+      const create = vi.spyOn(vault, 'createBlob');
+      await expect(run()).rejects.toThrow(reason);
+      expect(create).not.toHaveBeenCalled();
+      expect(Object.fromEntries(vault.files)).toEqual(seed);
+      expect(state.pinnedNotePaths).toEqual([from]);
+      expect(state.pendingRename).toBeUndefined();
+    }
+  });
+
+  it('rejects a stale tree and recovers a published rename exactly once after losing the SQL reply', async () => {
+    const { run, vault, journal, state } = setup({ [from]: 'Source', [other]: '[[Café (1)]]' });
+    const real = vault.rewriteTree.bind(vault);
+    vi.spyOn(vault, 'rewriteTree').mockImplementationOnce(async (...args) => {
+      vault.seed(other, 'new edit [[Café (1)]]');
+      return real(...args);
+    });
+    await expect(run()).rejects.toMatchObject({ status: 409 });
+    expect(vault.files.get(other)).toBe('new edit [[Café (1)]]');
+    expect(vault.files.has(to)).toBe(false);
+    const created = new Date('2024-06-02T00:00:00Z');
+    vi.spyOn(vault, 'history').mockResolvedValue([{ message: 'created', sha: 'a'.repeat(40), updatedAt: created }]);
+    vi.spyOn(journal, 'finish').mockRejectedValueOnce(new Error('offline'));
+    const result = await run();
+    expect(result.preferencesPending).toBe(true);
+    expect(state.pendingRename?.commit).toBe(result.commit);
+    expect(vault.files.get(other)).toBe('new edit [[Green (2)]]');
+    await expect(run(to, from)).rejects.toMatchObject({ status: 409 });
+    const index = createVaultIndexFake();
+    const restarted = createVaultModule({
+      client: vault, indexStore: index, renameJournal: journal, memoryStore: { getSourceMessage: async () => undefined },
+    });
+    await restarted.synchronize(signal);
+    expect((await index.files(null, signal)).map(note => note.path).sort()).toEqual([other, to]);
+    expect((await index.graphData([other, to], '', signal)).links).toEqual([{ sourcePath: other, targetPath: 'Green (2)' }]);
+    expect(state.pinnedNotePaths).toEqual([to]);
+    state.pinnedNotePaths.push(from);
+    await journal.finish(result.commit, true);
+    expect(state.pinnedNotePaths).toEqual([to, from]);
+    const message = vi.mocked(vault.rewriteTree).mock.calls.at(-1)![1];
+    const history = [{ message, sha: result.commit, updatedAt: new Date('2026-01-01') }];
+    expect(noteCreatedAt(to, history)).toBe(created.toISOString());
+    expect(noteCreatedAt(other, history)).toBe(history[0]!.updatedAt.toISOString());
   });
 });
