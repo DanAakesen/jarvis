@@ -370,10 +370,12 @@ export function createPiMcpRoutes(options: {
       return {
         id,
         reused: true as const,
-        async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+        async settle(certainty: PiActionCertainty, confirmation: string, complete = true): Promise<void> {
           const settled = { certainty, confirmation: line(certainty, confirmation) };
           replace(settled);
-          if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+          if (persisted) await store!.settle(owner, id, {
+          ...settled, ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
+        }).catch(() => undefined);
           if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
         },
         /** Reused receipts stay `unconfirmed` on an unchanged or refused retry because the first attempt may still have committed. */
@@ -406,10 +408,12 @@ export function createPiMcpRoutes(options: {
       id,
       reused: false as const,
       /** The result showed the outcome. A store failure leaves the stored `unconfirmed` text, which is honest. */
-      async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+      async settle(certainty: PiActionCertainty, confirmation: string, complete = true): Promise<void> {
         const settled = { certainty, confirmation: line(certainty, confirmation) };
         replace(settled);
-        if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+        if (persisted) await store!.settle(owner, id, {
+          ...settled, ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
+        }).catch(() => undefined);
         if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
       },
       /** The tool did not change anything, so there is nothing to tell the owner. */
@@ -837,7 +841,8 @@ export function createPiMcpRoutes(options: {
                 await ahead.discard();
                 if (ahead.reused) actionReceiptId = ahead.id;
               } else {
-                await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation);
+                await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation,
+                  !(isRecord(parsed.result) && parsed.result.retryJourney));
                 actionReceiptId = ahead.id;
               }
             } else if (outcomeUnknown) {

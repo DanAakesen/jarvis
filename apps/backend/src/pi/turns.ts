@@ -31,6 +31,7 @@ export interface PiBrainRun {
   incomplete?: Set<string>;
   reported?: Set<string>;
   previouslyTold?: Set<string>;
+  uncertain?: Set<string>;
   derived?: Set<string>;
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */

@@ -174,12 +174,22 @@ export function createBrainComms(options: BrainCommsOptions) {
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
     // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
     const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
-    const textHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
+    const messageHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
       materialHash: entry.materialHash ?? null,
     }));
+    // Use the ordinary atomic run/hash receipt. A paraphrase next week still refers to the same uncertainty.
+    const subjects = evidence.map(entry => {
+      const basis = entry.ref ? run.basis?.get(entry.ref) : undefined;
+      return [entry.source, basis?.identity ?? entry.identity ?? entry.ref] as const;
+    });
+    const main = subjects.find(([source]) => source === 'mail') ?? subjects[0];
+    const doubt = input.needs === 'unsure' && main?.[1] && !watchFinding && !input.actionIds?.length
+      ? createHash('sha256').update(JSON.stringify(['unsure', ...main])).digest('hex') : undefined;
+    const runId = doubt ? 'doubt:' + doubt.slice(0, 30) : run.runId;
+    const textHash = doubt ?? messageHash;
     if (!options.conversations.addProactiveMessage) {
       throw new BrainCommsRefusal('The chat continuation ledger is unavailable, so nothing was sent.');
     }
@@ -217,8 +227,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         model: 'pi',
         language: session.language,
         ownerObjectId: options.ownerObjectId,
-        runId: run.runId,
-        textHash,
+        runId, textHash,
         evidence,
         followUpIds: input.followUpIds ?? [],
         ...(input.actionIds?.length ? {

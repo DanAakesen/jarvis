@@ -218,3 +218,5 @@ Roll back the dependent backend before running it.
 `0138_pi_action_receipt_failed.sql` (#2427) adds `'failed'` to `CK_pi_action_receipts_certainty` on `dbo.pi_action_receipts` so a failed background wake write settles to a persistent `failed` receipt instead of being discarded, and reaches the owner as a plain failure line. It changes no existing rows and follows 0137. The down migration rewrites any `'failed'` receipt rows to `'unconfirmed'`, then restores `IN ('confirmed', 'reported', 'unconfirmed')`.
 
 `0139_priority_context.sql` adds a nullable SHA-256 digest on `dbo.proactive_events`. Existing revisions ignore it. Roll back the application with the column in place. The down script drops only cached digests after all readers are retired.
+
+`0140_pi_action_source.sql` adds nullable `job_key` and `source_event_id` to the existing action receipts. Leave the links in place on application rollback. Older writers omit them. The down script removes the links alone after all readers retire.

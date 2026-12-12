@@ -234,6 +234,37 @@ describe('repeating a write', () => {
     expect(writes(calls)).toHaveLength(1);
   });
 
+  it.each([false, true])('links both legs to one confirmation and retries only a missing leg (interrupted=%s)', async interrupted => {
+    const { call, calls, events } = tools({
+      fail: (c, n) => interrupted && c.method === 'POST' && n === 2 ? throttled() : undefined,
+    });
+    const leg = { from: 'Origin', to: 'Destination', summary: 'Outbound estimate',
+      startDateTime: '2026-12-20T08:00:00Z', endDateTime: '2026-12-20T09:00:00Z' };
+    const booking = {
+      subject: 'Workshop', location: 'Destination', mailThreadId: 'original-1',
+      startDateTime: '2026-12-20T09:00:00Z', endDateTime: '2026-12-20T11:00:00Z',
+      journey: { there: leg, back: { ...leg, from: leg.to, to: leg.from, summary: 'Return estimate',
+        startDateTime: '2026-12-20T11:00:00Z', endDateTime: '2026-12-20T12:00:00Z' } },
+    };
+    const create = (n: number) => call('calendar_create_event', booking, null, '00000000-0000-4000-8000-00000000070' + n);
+    const first = await create(1);
+    expect(first).toMatchObject({ outcome: 'ok', result: { status: 'completed', retryJourney: interrupted,
+      journey: { there: interrupted ? 'retry' : 'added', back: 'added' } } });
+    expect(receiptOutcome(declared('calendar_create_event'), booking, first.result)).toMatchObject({
+      kind: 'changed', confirmation: expect.stringContaining(interrupted ? 'outbound travel still needs checking' : 'outbound travel added, return travel added'),
+    });
+    const primary = String(events[0]!.id);
+    const legs = travelLegIds(primary);
+    const retry = await create(interrupted ? 1 : 2);
+    expect(retry).toMatchObject({ outcome: 'ok', result: { eventId: primary, resumed: true, retryJourney: false,
+      journey: { there: interrupted ? 'added' : 'covered', back: 'covered' } } });
+    expect(events.map(e => e.id).sort()).toEqual([primary, legs.there, legs.back].sort());
+    expect(writes(calls).filter(c => c.method === 'PATCH')).toEqual([]);
+    const again = await create(3);
+    expect(receiptOutcome(declared('calendar_create_event'), booking, again.result)).toEqual({ kind: 'unchanged' });
+    expect(writes(calls)).toHaveLength(interrupted ? 4 : 3);
+  });
+
   it('keys a wake entry to its mail thread, so a reworded or later entry from the same thread is never added, even after a deletion', async () => {
     const { call, calls, events } = tools({ normalizeCalendarWrite: (body) => ({ id: 'thread-stay', ...body }) });
     const stay = { subject: 'Invented stay', startDate: '2026-12-20', endDate: '2026-12-22', mailThreadId: 'thread1a' };

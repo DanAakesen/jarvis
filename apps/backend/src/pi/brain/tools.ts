@@ -230,7 +230,7 @@ export function createBrainTools(options: {
         brain.holdCode = code;
         brain.heldEventIds = concerned;
         for (const id of concerned) {
-          if (isCorrectableHold(outreachRefusalReason(code))) (brain.heldEvents ??= {})[id] = code;
+          if (isCorrectableHold(outreachRefusalReason(code)) || outreachRefusalReason(code) === 'message_limit') (brain.heldEvents ??= {})[id] = code;
           else delete brain.heldEvents?.[id];
         }
         const seen = (brain.refusalCodes ??= []);
@@ -492,8 +492,15 @@ export function createBrainTools(options: {
           body = item.text;
           deliveryTitle = item.title;
         } else {
-          let activePending = pendingActions;
-          if (pendingActions.length) {
+          // A doubt is one question about a verified source, never a vehicle for an unrelated write receipt.
+          if (needs === 'unsure') {
+            for (const entry of canonicalEvidence) {
+              const basis = entry.ref ? brain.basis?.get(entry.ref) : undefined;
+              if (basis) (brain.uncertain ??= new Set()).add(basis.source + ':' + basis.identity);
+            }
+          }
+          let activePending = needs === 'unsure' ? [] : pendingActions;
+          if (activePending.length) {
             const failedTools = [...new Set(pendingActions.filter(a => a.certainty === 'failed').map(a => a.tool))];
             const prior = failedTools.length && options.actionReceipts?.latestDelivered
               ? await options.actionReceipts.latestDelivered(grant.ownerObjectId, failedTools).catch(() => undefined)
@@ -574,6 +581,9 @@ export function createBrainTools(options: {
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
+        if (sent.delivery === 'existing') {
+          for (const id of concerned) (brain.previouslyTold ??= new Set()).add(id);
+        }
         const pushNote = pushStateNote(sent.delivery);
         return {
           sent: true,

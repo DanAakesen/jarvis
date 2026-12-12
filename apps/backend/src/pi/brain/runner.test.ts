@@ -84,7 +84,10 @@ function setup(options: {
     conversations: conversations.store, ownerObjectId: owner, pushEnabled: options.pushEnabled,
     push: (message) => pushes.push(message), announce: () => {}, now,
   });
-  const gateway = scriptedGateway(options.decide ?? (async () => ({ text: 'Nothing needs Dan.' })));
+  const gateway = scriptedGateway(options.decide ?? (async ({ body }) => ({
+    text: JSON.stringify({ ...(body.includes('For this 07:00 morning check-in') ? { message: 'Good morning.' } : {}),
+      quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }),
+  })));
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, actionReceipts: options.receipts,
     decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
@@ -314,12 +317,15 @@ describe('autonomous durable action receipts', () => {
       for (const [n, confirmation] of [[42, 'Updated the 10:00 meeting title.'], [43, 'Added a 20 minute travel buffer.']] as const) {
         const action = receiptFor(n, 41, { runId: run.runId, confirmation, tool: n === 42 ? 'calendar_update_event' : 'calendar_add_travel_buffer' });
         await receipts.record(action);
-        run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation, receiptPersisted: true });
+        run.actions!.push({ eventRef: run.evidence![0]!.ref!, id: action.id, tool: action.tool, certainty: 'confirmed', confirmation, receiptPersisted: true });
       }
-      return { text: 'Done.' };
+      return { text: JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'covered' } }) };
     } });
     await t.enqueue(event(907));
     await t.tick();
+    // A model's quiet code cannot wipe out a confirmed action's undelivered report.
+    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, outcome: 'report pending' });
+    expect(t.log()).toContain('Reports pending: 2.');
     // The message, its outbox row and the coverage are one write: nothing is half done.
     expect(sentToDan(t)).toHaveLength(0);
     expect(t.conversations.addMessageInputs).toHaveLength(0);
@@ -429,7 +435,7 @@ describe('autonomous durable action receipts', () => {
     const t = setup({ receipts, decide: async ({ run }) => {
       const action = receiptFor(72, 71, { runId: run.runId, confirmation: 'Updated the 10:00 meeting title.' });
       await receipts.record(action);
-      run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      run.actions!.push({ eventRef: run.evidence![0]!.ref!, id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
       return { text: 'Done.' };
     } });
     await t.enqueue(event(910));
@@ -495,11 +501,12 @@ describe('autonomous durable action receipts', () => {
     expect(receipts.pending()).toEqual([]);
   });
 
-  it('gives up on a run after a few attempts, says so once in the log, and stops trying', async () => {
+  it('retains an owed report after four delivery failures and delivers once after recovery', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
     await receipts.record(receiptFor(86, 85, { confirmation: 'I renamed the meeting.' }));
     const logs = captureLogs();
-    const t = setup({ receipts, logger: logs.logger, start: '2026-11-16T10:07:00Z', failBeforeCommit: () => true });
+    let down = true;
+    const t = setup({ receipts, logger: logs.logger, start: '2026-11-16T10:07:00Z', failBeforeCommit: () => down });
     await t.ready;
     await t.brain.start();
     // Each wait is longer than the last: one minute, five minutes, a quarter of an hour.
@@ -508,17 +515,16 @@ describe('autonomous durable action receipts', () => {
       t.advance(wait);
       await t.tick();
     }
-    expect(receipts.pending()).toEqual([]);
-    expect(receipts.abandoned()).toEqual([expect.objectContaining({ id: uuid(86), confirmation: 'I renamed the meeting.' })]);
-    const failures = logs.named('pi.brain').filter(line => String(line.data.reason).startsWith('action_receipt_'));
-    expect(failures.map(line => [line.data.reason, line.data.attempt])).toEqual([
-      ['action_receipt_delivery_failed', 1], ['action_receipt_delivery_failed', 2], ['action_receipt_delivery_failed', 3], ['action_receipt_abandoned', 4],
-    ]);
-
-    // A given-up run is not claimed again and the log stays quiet.
-    for (let n = 0; n < 5; n += 1) { t.advance(60 * 60_000); await t.tick(); }
-    expect(logs.named('pi.brain').filter(line => String(line.data.reason).startsWith('action_receipt_'))).toHaveLength(4);
+    expect(receipts.pending()).toHaveLength(1);
+    expect(receipts.abandoned()).toEqual([]);
     expect(sentToDan(t)).toHaveLength(0);
+    down = false;
+    t.advance(60 * 60_000);
+    await t.tick();
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(receipts.pending()).toEqual([]);
+    expect(t.gateway.wakes).toHaveLength(0);
   });
 
   it('does not count receipt messages toward the daily limit of proactive messages', async () => {
@@ -702,23 +708,21 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.enqueue(digestChange(event(43, 'github', t.now().toISOString()), t.now()));
     t.clock.t = nextDigestAt(t.now());
     expect((await t.tick()).outcome).toBe('done');
-    expect(await t.queue.lastDigest()).toEqual({
-      at: t.now(), outcome: 'digest outreach held', reason: 'The source evidence could not be verified.',
-    });
+    expect(await t.queue.lastDigest()).toBeNull();
+    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence' });
     expect(t.pushes).toEqual([]);
   });
 
   it('records a bounded reason for a held ordinary event outreach and keeps silence distinct', async () => {
-    // The owner's own limit is not retried: the event settles as held by it.
+    // The daily limit defers the owed notice until tomorrow.
     const held = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'message_limit';
       return { text: 'I reviewed the change.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
     } });
     await held.enqueue(event(100));
     expect((await held.tick()).outcome).toBe('done');
-    expect(await held.queue.lastOutreach()).toEqual({
-      at: held.now(), outcome: 'held', reason: 'The daily notification limit was reached.',
-    });
+    expect(await held.queue.lastOutreach()).toBeNull();
+    expect((await held.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:message_limit' });
 
     // A failed delivery is one PI can try again: the event is not settled, so nothing is the last outreach yet.
     const rejected = setup({ decide: async () => ({
@@ -763,9 +767,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await digest.enqueue(digestChange(event(43, 'github', digest.now().toISOString()), digest.now()));
     digest.clock.t = nextDigestAt(digest.now());
     expect((await digest.tick()).outcome).toBe('done');
-    expect(outcomes(digestSettles)).toEqual(['digest outreach held:missing_evidence:no_match']);
-    expect(await digest.queue.lastDigest()).toEqual({
-      at: digest.now(), outcome: 'digest outreach held', reason: 'The source evidence could not be verified.',
+    expect(outcomes(digestSettles)).toEqual([]);
+    expect((await digest.queue.explain({ limit: 1 }))[0]).toMatchObject({
+      processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match',
     });
 
     const scheduled = setup({ start: '2026-11-16T17:00:00Z', decide: refusedWith('source_policy', 'policy_off') });
@@ -868,9 +872,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
     expect(settled).toEqual(new Map([
       [ids.get('Meeting 120 changed'), 'background_outreach:sent'],
-      [ids.get('Meeting 122 changed'), 'background_outreach:quiet:not_worth_message'],
     ]));
-    const returned = (await t.queue.explain({ limit: 10 })).find(row => row.id === ids.get('Meeting 121 changed'));
+    const rows = await t.queue.explain({ limit: 10 });
+    expect(rows.find(row => row.id === ids.get('Meeting 122 changed'))).toMatchObject({ processedAt: null, outcome: 'review pending' });
+    const returned = rows.find(row => row.id === ids.get('Meeting 121 changed'));
     expect(returned).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match' });
   });
 
@@ -885,7 +890,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
         const calendarOnly = (run.evidence ?? []).filter(entry => entry.label === 'Calendar item cancelled');
         await t.comms.send({ text: 'Your afternoon calendar item was cancelled.', evidence: calendarOnly }, run, signal());
         run.inboxEventIds = [ids.get('Watched account post 3')!];
-        return { text: 'Calendar cancellation sent; watched post 1 was off-interest, watched post 2 had no live text, watched post 3 went to Inbox only.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+        return { text: JSON.stringify({ quiet: { [ids.get('Watched account post 1')!]: 'irrelevant' } }), tools: [{ tool: 'message_dan', outcome: 'ok' }] };
       },
     });
     await t.proactive.settings.patch({ sources: { x: true } });
@@ -908,8 +913,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
     expect(settled).toEqual(new Map([
       [ids.get('Calendar item cancelled'), 'background_outreach:sent'],
-      [ids.get('Watched account post 1'), 'background_outreach:quiet:not_worth_message'],
-      [ids.get('Watched account post 2'), 'background_outreach:quiet:text_unavailable'],
+      [ids.get('Watched account post 1'), 'background_outreach:quiet:irrelevant'],
+      [ids.get('Watched account post 2'), 'unread:text_unavailable'],
       [ids.get('Watched account post 3'), 'background_outreach:quiet:inbox_only'],
     ]));
     expect(await t.queue.lastOutreach()).toMatchObject({ outcome: 'sent' });
@@ -1023,7 +1028,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     restarted.wake();
     expect((await restarted.tick(signal())).outcome).toBe('done');
     const outcomes = settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
-    expect(outcomes).toContain('background_outreach:quiet:text_unavailable');
+    expect(outcomes).toContain('unread:text_unavailable');
 
     // 4. Reserve check: with fewer than or equal to 6 daily turns left (used 8 of 14 -> remaining 6) on a fresh allowance,
     //    a live X watch match cannot force a wake either.
@@ -1045,7 +1050,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await reserve.tick()).outcome).toBe('waiting');
   });
 
-  it('keeps non-retryable final outreach refusals settled as held when heldEventIds names the refused event (#2462)', async () => {
+  it('defers only the cited daily-limit refusal (#2462)', async () => {
     const ids = new Map<string, string>();
     const t = setup({
       decide: async ({ run }) => {
@@ -1053,7 +1058,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
         run.outreachHeld = 'message_limit';
         run.holdCode = 'daily_limit';
         run.heldEventIds = [ids.get('Held calendar event')!];
-        return { text: 'Daily limit reached on one event; left the other quiet.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+        return { text: JSON.stringify({ quiet: { [ids.get('Quiet calendar event')!]: 'irrelevant' } }), tools: [{ tool: 'message_dan', outcome: 'refused' }] };
       },
     });
     const settles = vi.spyOn(t.queue, 'settle');
@@ -1062,12 +1067,11 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.tick()).outcome).toBe('done');
     const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
     expect(settled).toEqual(new Map([
-      [ids.get('Held calendar event'), 'background_outreach:held:message_limit:daily_limit'],
-      [ids.get('Quiet calendar event'), 'background_outreach:quiet:not_worth_message'],
+      [ids.get('Quiet calendar event'), 'background_outreach:quiet:irrelevant'],
     ]));
   });
 
-  it('consumes live X context on a scheduled look so expired text settles quiet:text_unavailable instead of sent or not_worth_message (#2462)', async () => {
+  it('consumes live X context on a scheduled look so expired text records an unread gap (#2462)', async () => {
     const liveX = createLiveXContext();
     const t = setup({
       start: '2026-11-16T17:00:00Z',
@@ -1095,7 +1099,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]!.body).toContain('its source text is unavailable');
     expect(t.gateway.wakes[0]!.body).toContain('leave this candidate quiet');
     expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual([
-      'background_outreach:quiet:text_unavailable',
+      'unread:text_unavailable',
     ]);
   });
 
@@ -1106,7 +1110,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       takeLiveSourceContext: liveX.take,
       isLiveSourceTextUnavailable: (item) =>
         item.source === 'x' && item.kind === 'watch.matched' && typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
-      decide: async () => ({ text: 'Reviewed quoted post; not worth messaging.' }),
+      decide: async ({ run }) => ({ text: JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'irrelevant' } }) }),
     });
     await t.ready;
     await t.proactive.settings.patch({ sources: { x: true } });
@@ -1129,7 +1133,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3),
     );
     expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual([
-      'background_outreach:quiet:not_worth_message',
+      'background_outreach:quiet:irrelevant',
     ]);
   });
 
@@ -1163,9 +1167,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       .toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match' });
   });
 
-  it('settles a returned event as quiet with its hold on record when the next wake sends nothing, without a notice or another wake', async () => {
+  it('settles a returned event when the next wake explicitly records why it stayed quiet', async () => {
     const t = setup({ decide: async ({ run }) => {
-      if (t.gateway.wakes.length > 1) return { text: 'On reflection this needs no message.' };
+      if (t.gateway.wakes.length > 1) return { text: JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'covered' } }) };
       run.outreachHeld = 'missing_evidence';
       run.holdCode = 'no_match';
       return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
@@ -1177,7 +1181,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       t.advance(MIN_WAKE_GAP_MS);
     }
     expect(t.gateway.wakes).toHaveLength(2);
-    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['quiet_after_hold:missing_evidence:no_match']);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['background_outreach:quiet:covered']);
     expect(sentToDan(t)).toEqual([]);
     expect(t.pushes).toEqual([]);
   });
@@ -1186,7 +1190,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const t = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';
       run.holdCode = 'no_match';
-      return { text: 'Retried.', tools: [{ tool: 'message_dan', outcome: 'refused' }, { tool: 'message_dan', outcome: 'ok' }] };
+      return { text: JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'covered' } }), tools: [{ tool: 'message_dan', outcome: 'refused' }, { tool: 'message_dan', outcome: 'ok' }] };
     } });
     await t.enqueue(event(104));
     expect((await t.tick()).outcome).toBe('done');
@@ -1248,7 +1252,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const digestSlot = await morningDigest.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: morningDigest.now() });
     await morningDigest.brain.runScheduled(digestSlot!, signal());
     expect(await morningDigest.proactive.runs.latest()).toMatchObject({ status: 'done', reason: null });
-    expect(await morningDigest.queue.lastDigest()).toEqual({ at: morningDigest.now(), outcome: 'digest sent outreach' });
+    expect(await morningDigest.queue.lastDigest()).toBeNull();
+    expect((await morningDigest.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, outcome: 'review pending' });
     expect(await morningDigest.brain.lastOutreach()).toBeNull();
   });
 
@@ -1950,13 +1955,13 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const t = setup({ logger: logs.logger, decide: async ({ body, run }) => {
       expect(body).toContain(quietMailRule);
       if (body.includes('Invented booking confirmed')) {
-        run.actions!.push({ id: 'action-stay', tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'I added "Invented stay" to your calendar.' });
+        run.actions!.push({ eventRef: run.evidence![0]!.ref!, id: 'action-stay', tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'I added "Invented stay" to your calendar.' });
       } else if (body.includes('Invented invoice due')) {
-        run.actions!.push({ id: 'action-task', tool: 'vault_task_create', certainty: 'confirmed', confirmation: 'I added the task "Pay the invented invoice".' });
+        run.actions!.push({ eventRef: run.evidence![0]!.ref!, id: 'action-task', tool: 'vault_task_create', certainty: 'confirmed', confirmation: 'I added the task "Pay the invented invoice".' });
       } else if (body.includes('Invented unclear request')) {
-        await t.comms.send({ text: 'An invented sender asks for an answer by Friday; I was not sure whether to act.', needs: 'unsure' }, run, signal());
+        await t.comms.send({ text: 'An invented sender asks for an answer by Friday; I was not sure whether to act.', evidence: run.evidence!, needs: 'unsure' }, run, signal());
       }
-      return { text: body.includes('Invented newsletter') ? 'quiet: newsletter' : 'Handled.' };
+      return { text: body.includes('Invented newsletter') ? JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'no_action' } }) : 'Handled.' };
     } });
     const mail = (n: number, subject: string): ProactiveEventInput => ({
       source: 'mail', kind: 'message.new', dedupeKey: `gmail:${n}`, summary: `Inbox new: ${subject} — Invented Sender`,

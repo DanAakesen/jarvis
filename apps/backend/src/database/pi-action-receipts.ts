@@ -10,6 +10,8 @@ export type PiActionCertainty = 'confirmed' | 'reported' | 'unconfirmed' | 'fail
 export interface PiActionReceipt {
   readonly id: string;
   readonly runId: string;
+  readonly jobKey?: string;
+  readonly eventRef?: string;
   readonly tool: string;
   readonly certainty: PiActionCertainty;
   readonly confirmation: string;
@@ -46,7 +48,7 @@ export interface DeliveredPiActionReceipt {
  */
 export interface PiActionReceiptStore {
   record(action: PiActionReceipt): Promise<void>;
-  settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation'>): Promise<void>;
+  settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation' | 'eventRef'>): Promise<void>;
   discard(owner: string, id: string, claimToken?: string): Promise<void>;
   ready(owner: string, runId: string): Promise<void>;
   touch(owner: string, runId: string): Promise<void>;
@@ -86,10 +88,11 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .input('run', sql.Char(36), canonical(action.runId))
         .input('tool', sql.VarChar(128), action.tool)
         .input('certainty', sql.VarChar(12), action.certainty)
+        .input('job', sql.Char(64), action.jobKey ?? null)
         .input('confirmation', sql.NVarChar(1500), action.confirmation)
         .query(`IF NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts WITH (UPDLOCK, HOLDLOCK) WHERE id = @id)
-          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation)
-          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation);`);
+          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation, job_key)
+          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation, @job);`);
     },
     async settle(ownerInput, id, outcome) {
       ownReceipt(ownerInput, id);
@@ -100,8 +103,9 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .input('id', sql.UniqueIdentifier, canonical(id))
         .input('owner', sql.UniqueIdentifier, ownerId)
         .input('certainty', sql.VarChar(12), outcome.certainty)
+        .input('source', sql.UniqueIdentifier, outcome.eventRef ?? null)
         .input('confirmation', sql.NVarChar(1500), outcome.confirmation)
-        .query(`UPDATE dbo.pi_action_receipts SET certainty = @certainty, confirmation = @confirmation,
+        .query(`UPDATE dbo.pi_action_receipts SET certainty = @certainty, confirmation = @confirmation, source_event_id = @source,
           updated_at = SYSUTCDATETIME() WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL;`);
     },
     async discard(ownerInput, id, claimToken) {

@@ -1,3 +1,7 @@
+import { jobFor, jobQueue } from '../pi/brain/job.js';
+import { withWakeReadEvidence } from '../pi/brain/read-evidence.js';
+import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
+import type { PiBrainRun } from '../pi/turns.js';
 import { createHmac } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
@@ -435,6 +439,36 @@ describe('natural-language Vault export intent', () => {
     }, requestForOwnerText(ownerText, model))).resolves.toMatchObject({ text: 'Call the clinic' });
 
     expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Call the clinic');
+  });
+
+  it('binds reworded task writes to the original thread and keeps only a reference for recovery', async () => {
+    const { call, write } = await fixture();
+    const at = new Date('2026-11-27T09:00:00Z');
+    const queue = createMemoryEventQueueStore();
+    const prepare = jobQueue(queue, () => at);
+    const add = async (id: string, text: string) => {
+      const run: PiBrainRun = { runId: id, sent: [], wrote: [], looked: [] };
+      const args = { text, sourceRef: 'gmail-message:' + id };
+      expect(typeof jobFor(run, 'vault_task_create', args)).toBe('string');
+      withWakeReadEvidence(run, 'mail_search', { messages: [{ id, threadId: 'source-1', receivedDateTime: at.toISOString() }] }, at);
+      const job = jobFor(run, 'vault_task_create', args);
+      if (!job || typeof job === 'string') throw new Error('Missing source');
+      const finish = await prepare(job);
+      const result = await call('vault_task_create', args, { ...request, jarvisPi: 'wake',
+        headers: { 'x-jarvis-brain': id, 'x-jarvis-task-key': job.key.slice(0, 36) } } as unknown as FastifyRequest);
+      return { result, finish };
+    };
+    const due = new Date(at.getTime() + 16 * 60_000);
+    const first = await add('first', 'Return the sample');
+    expect(first.result).toMatchObject({ commit: expect.any(String) });
+    const pending = await queue.peekDue(due, 2);
+    expect(pending).toHaveLength(1);
+    expect(JSON.stringify(pending)).not.toContain('Return the sample');
+    const retry = await add('second', 'Send the sample back');
+    expect(retry.result).toMatchObject({ commit: null });
+    await retry.finish();
+    expect(await queue.peekDue(due, 2)).toEqual([]);
+    expect(write).toHaveBeenCalledOnce();
   });
 
   it('lets a wake add its own task once, without an owner request or a reminder time, and only as a new task', async () => {

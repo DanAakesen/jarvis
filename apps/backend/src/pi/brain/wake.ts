@@ -107,11 +107,11 @@ export function parseMorningCheckIn(text: string): { text: string; notificationT
 
   try {
     const result = JSON.parse(json) as { title?: unknown; message?: unknown };
-    if (typeof result.message !== 'string') return { text: trimmed };
+    if (typeof result.message !== 'string') return { text: '' };
     const notificationTitle = typeof result.title === 'string' ? result.title.trim() : '';
     return { text: result.message.trim(), ...(notificationTitle ? { notificationTitle } : {}) };
   } catch {
-    return { text: trimmed };
+    return { text: '' };
   }
 }
 

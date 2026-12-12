@@ -403,14 +403,17 @@ export function createBrain(options: BrainOptions) {
     const { quiet } = wakeDecisions(succeeded ? outcome.text : '');
     const told = new Set(run.sent.flatMap(message => message.eventRefs ?? []));
     const actionIds = new Set(run.sent.flatMap(message => message.actionIds ?? []));
+    const pending = new Set<string>();
     for (const action of run.actions ?? []) {
-      if (action.eventRef && action.certainty === 'confirmed' && (actionIds.has(action.id) || run.reported?.has(action.id))) {
-        told.add(action.eventRef);
-      }
+      if (!action.eventRef || action.certainty !== 'confirmed') continue;
+      if (actionIds.has(action.id) || run.reported?.has(action.id)) told.add(action.eventRef);
+      else pending.add(action.eventRef);
     }
     const returning: HeldEvent[] = [];
     const settled: { id: string; outcome: string; batchId: string }[] = [];
     const held = heldOutreach(outcome);
+    const unnamed = !run.heldEventIds?.length && !run.sent.length && held &&
+      (events.length === 1 || isCorrectableHold(held.reason)) ? held : undefined;
     for (const event of events) {
       const { id } = event;
       const digest = isDigestChange(event);
@@ -418,19 +421,24 @@ export function createBrain(options: BrainOptions) {
       const missingRead = isWatchChange(event) && !run.readChanges?.has(id);
       const eventCode = run.heldEvents?.[id];
       const refusal = eventCode ? { reason: outreachRefusalReason(eventCode), code: eventCode }
-        : run.heldEventIds?.includes(id) || (!run.heldEventIds?.length && !run.sent.length && isCorrectableHold(held?.reason ?? 'repeat'))
-          || (events.length === 1 && !run.heldEventIds?.length && !run.sent.length) ? held : undefined;
+        : run.heldEventIds?.includes(id) ? held : unnamed;
       const reason = quiet.get(id);
       if (run.stoppedChanges?.has(id)) finish('watch stopped');
       else if (run.incomplete?.has(id) && event.kind !== 'action.resume') finish('follow-up queued');
+      else if (pending.has(id)) {
+        // A later receipt transaction can credit this exact row. Don't let a quiet code overwrite that debt.
+        const retryAt = new Date(at.getTime() + 6 * HOUR_MS);
+        await queue.retryLater([id], retryAt, undefined, 'report pending');
+        wake(retryAt);
+      }
       else if (run.inboxEventIds?.includes(id)) finish(backgroundOutreachReceipt('quiet', 'inbox_only'));
       else if (!missingRead && !run.incomplete?.has(id) && told.has(id)) finish(digest ? 'digest sent outreach' : backgroundOutreachReceipt('sent'));
       else if (run.previouslyTold?.has(id)) finish(backgroundOutreachReceipt('quiet', 'covered'));
       else if (options.isLiveSourceTextUnavailable?.(event)) {
         // Transient text cannot be recovered or persisted. Record the gap, never train on it as silence.
         finish('unread:text_unavailable');
-      } else if (refusal && isCorrectableHold(refusal.reason)) returning.push({ event, held: refusal });
-      else if (refusal && refusal.reason !== 'message_limit') {
+      } else if (!missingRead && refusal && isCorrectableHold(refusal.reason)) returning.push({ event, held: refusal });
+      else if (!missingRead && refusal && refusal.reason !== 'message_limit') {
         finish(digest ? digestHeldReceipt(refusal.reason, refusal.code) : backgroundOutreachReceipt('held', refusal.reason, refusal.code));
       } else if (!missingRead && !run.incomplete?.has(id) && !refusal && reason) {
         finish(digest ? 'digest chose silence:' + reason : backgroundOutreachReceipt('quiet', reason));
@@ -439,8 +447,8 @@ export function createBrain(options: BrainOptions) {
         const retryAt = refusal?.reason === 'message_limit' ? nextCopenhagenDayStart(at)
           : new Date(at.getTime() + (!missingRead && event.attempts >= MAX_EVENT_ATTEMPTS ? 12 * HOUR_MS
             : succeeded ? HOUR_MS : event.attempts * RETRY_MS));
-        await queue.retryLater([id], retryAt, undefined, refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
-          : missingRead ? 'watch unread' : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
+        await queue.retryLater([id], retryAt, undefined, missingRead ? 'watch unread' : refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
+          : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
         wake(retryAt);
       }
     }
@@ -665,7 +673,9 @@ export function createBrain(options: BrainOptions) {
             { runId: claimed.runId, sent: [], actions: [...kept], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
           if (receipt.delivery !== 'existing') await recordTurnDelivery(claimed.runId, 1);
           if (run && claimed.runId === run.runId) {
-            for (const action of group.actions) (run.reported ??= new Set()).add(action.id);
+            for (const action of group.actions) {
+              if (run.actions?.some(a => a.id === action.id && a.certainty === action.certainty)) (run.reported ??= new Set()).add(action.id);
+            }
           }
           delivered += group.actions.length;
           rememberDelivered(group.actions);
@@ -955,7 +965,7 @@ export function createBrain(options: BrainOptions) {
       wake(retryAt);
     }
     const deferredFollowUps = isQuietHour(current) && !extraNow
-      ? survivors.filter((event) => event.source === 'followup')
+      ? survivors.filter((event) => event.source === 'followup' || event.kind === 'action.resume')
       : [];
     if (deferredFollowUps.length > 0) {
       const retryAt = nextSlotAfter(current).at;

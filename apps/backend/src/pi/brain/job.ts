@@ -13,7 +13,12 @@ export interface WakeJob {
 
 export function jobFor(run: PiBrainRun, tool: string, args: Record<string, unknown>): WakeJob | string | undefined {
   const task = tool === 'vault_task_create' && args.ownerMessageId === undefined;
-  const booking = tool === 'calendar_create_event' && args.mailThreadId !== undefined;
+  const calendar = tool === 'calendar_create_event';
+  const booking = calendar && args.mailThreadId !== undefined;
+  if (calendar && !booking && run.evidence?.some(e => e.origin === 'event' && e.source === 'mail') &&
+      !run.evidence.some(e => e.origin === 'event' && e.source !== 'mail')) {
+    return 'For a mail confirmation read the thread and supply mailThreadId with both journey decisions.';
+  }
   if (!task && !booking) return undefined;
   const ref = booking ? 'thread:' + String(args.mailThreadId) : args.sourceRef;
   const basis = typeof ref === 'string' ? run.basis?.get(ref) : undefined;
@@ -21,6 +26,10 @@ export function jobFor(run: PiBrainRun, tool: string, args: Record<string, unkno
     return booking ? 'Read the original thread with mail_search. Supply its mailThreadId and journey with both travel decisions.'
       : 'Use sourceRef from an offered event ID or the evidence.ref returned by a direct read. Search all Vault tasks first.';
   }
+  if (typeof ref === 'string' && run.watchChanges?.some(e => e.id === ref) && !run.readChanges?.has(ref)) {
+    return 'Read this change with watch_list before using it as evidence.';
+  }
+  if (run.uncertain?.has(basis.source + ':' + basis.identity)) return 'You raised a doubt about this source. Leave it unchanged.';
   const item = task && typeof args.item === 'number' ? args.item : 1;
   const key = createHash('sha256').update(JSON.stringify([tool, basis.source, basis.identity, item])).digest('hex');
   const matches = run.evidence?.filter(entry => entry.origin === 'event' && entry.ref && entry.source === basis.source &&
@@ -36,7 +45,8 @@ export function jobQueue(queue: EventQueueStore, now: () => Date) {
     const at = now();
     const { source, identity } = job.basis;
     const { id } = await queue.enqueue({
-      source: 'followup', kind: 'action.resume', dedupeKey: 'action:' + job.key,
+      // The situation outbox retires every unmatched 'followup' row, including during an overlapping roll.
+      source: 'action', kind: 'action.resume', dedupeKey: 'action:' + job.key,
       summary: 'Recheck the original and the destination. Finish only the missing work. If resolved or withdrawn record covered.',
       occurredAt: at, notBeforeAt: new Date(at.getTime() + 15 * 60_000),
       identity: 'action:' + job.key, material: job.key,

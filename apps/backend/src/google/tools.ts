@@ -1201,6 +1201,15 @@ export function createGoogleModule(
           : baseBody;
         const sendUpdates = shouldMirror ? 'all' : wake ? 'none' : undefined;
         const source = await currentDanMessage(request);
+        const checkOriginal = (prior: Record<string, unknown>) => {
+          const when = eventTimes(prior, timeZone);
+          if (prior.status === 'cancelled' || declinedByDan(prior) ||
+              object(object(prior.extendedProperties)?.private)?.[mailThreadProperty] !== threadId ||
+              when?.start.getTime() !== event.window.start.getTime() || when.end.getTime() !== event.window.end.getTime() ||
+              prior.location !== event.body.location) {
+            throw new ToolRefusal('This entry was removed or changed. Recheck it and leave owner changes intact.');
+          }
+        };
         const result = await pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
           scope: 'calendar',
@@ -1212,13 +1221,7 @@ export function createGoogleModule(
               if (plan && stableId) {
                 const prior = await getCalendarEvent(google, stableId, signal);
                 if (prior) {
-                  const when = eventTimes(prior, timeZone);
-                  if (prior.status === 'cancelled' || declinedByDan(prior) ||
-                      object(object(prior.extendedProperties)?.private)?.[mailThreadProperty] !== threadId ||
-                      when?.start.getTime() !== event.window.start.getTime() || when.end.getTime() !== event.window.end.getTime() ||
-                      prior.location !== event.body.location) {
-                    throw new ToolRefusal('This entry was removed or changed. Recheck it and leave owner changes intact.');
-                  }
+                  checkOriginal(prior);
                   return { status: 'completed', resumed: true, eventId: stableId };
                 }
               }
@@ -1250,7 +1253,13 @@ export function createGoogleModule(
           },
         });
         const saved = object(result);
-        if (!plan || saved?.status !== 'completed' || typeof saved.eventId !== 'string' || saved.replayed) return result;
+        if (!plan || saved?.status !== 'completed' || typeof saved.eventId !== 'string') return result;
+        // A replay of the primary write says nothing about either leg. Check for changes since that write.
+        if (saved.replayed) {
+          const prior = await getCalendarEvent(google, saved.eventId, signal);
+          if (!prior) throw new ToolRefusal('Recheck the original entry before adding travel.');
+          checkOriginal(prior);
+        }
         // Reuse the normal writer and its checks. The server supplies the endpoint.
         const addTravel = tools.find(tool => tool.name === 'calendar_add_travel_buffer')!;
         const ids = travelLegIds(saved.eventId);
@@ -1261,7 +1270,10 @@ export function createGoogleModule(
           if (typeof leg === 'string') { journey[direction] = leg; continue; }
           try {
             const prior = await getCalendarEvent(google, ids[direction], signal);
-            if (prior) { journey[direction] = 'covered'; continue; }
+            if (prior) {
+              journey[direction] = prior.status === 'cancelled' || declinedByDan(prior) ? 'conflict' : 'covered';
+              continue;
+            }
             const written = object(await addTravel.execute({
               from: leg.from, to: leg.to, summary: leg.summary, startDateTime: leg.startDateTime, endDateTime: leg.endDateTime,
               [direction === 'there' ? 'toEventId' : 'fromEventId']: saved.eventId,
@@ -1272,9 +1284,10 @@ export function createGoogleModule(
           } catch { journey[direction] = 'retry'; }
         }
         const states = Object.values(journey);
-        return { ...saved, journey, retryJourney: states.includes('retry'),
+        const resumed = saved.resumed || saved.replayed;
+        return { ...saved, ...(saved.replayed ? { replayed: false, resumed: true } : {}), journey, retryJourney: states.includes('retry'),
           ...(mirrored ? { workCalendarMirrored: true } : {}),
-          ...(saved.resumed && !states.includes('added') ? { changed: false } : {}) };
+          ...(resumed && !states.includes('added') ? { changed: false } : {}) };
       },
     },
     {
