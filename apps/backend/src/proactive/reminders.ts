@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { ParsedVaultTodo } from './todo-file.js';
 import type { FindingsStoredContext } from './types.js';
 import { deterministicDedupeKey, normaliseFactText, todosDueWithin } from './detect.js';
 import { proactiveAlertKey } from './alerts.js';
@@ -16,6 +17,17 @@ export function reminderKey(text: string, dueAt: string, remindAtDue = false): s
   return createHash('sha256')
     .update(['todo_due_soon', normaliseFactText(text), dueAt, ...(remindAtDue ? ['at_due_time'] : [])].join('|'))
     .digest('hex').slice(0, 32);
+}
+
+export function taskReminderKey(task: ParsedVaultTodo) {
+  return task.dueAt && Number.isFinite(Date.parse(task.dueAt))
+    ? reminderKey(task.text, new Date(task.dueAt).toISOString(), task.remindAtDue) : undefined;
+}
+
+// Never put a vault path or task content in the action identifier. Freeze ambiguity too.
+export function reminderTarget(tasks: readonly ParsedVaultTodo[]) {
+  const identities = tasks.map(({ path, line, version }) => JSON.stringify([path, line, version])).sort();
+  return createHash('sha256').update(JSON.stringify(identities)).digest('hex');
 }
 
 export function reminderTitle(text: string): string {

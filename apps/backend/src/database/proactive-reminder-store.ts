@@ -12,6 +12,8 @@ import type {
 interface ReminderDatabaseRow {
   id: string;
   reminder_key: string;
+  original_key: string | null;
+  snooze_target: string | null;
   deadline_alert_key: string | null;
   fire_at: Date | string;
   due_at: Date | string;
@@ -27,7 +29,7 @@ interface ReminderDatabaseRow {
   updated_at: Date | string;
 }
 
-const columns = `id, reminder_key, deadline_alert_key, fire_at, due_at, title, state, reason,
+const columns = `id, reminder_key, original_key, snooze_target, deadline_alert_key, fire_at, due_at, title, state, reason,
   verify_attempts, send_attempts, item_id, sent_day_key, planned_run_id, created_at, updated_at`;
 const insertedColumns = columns.split(',').map((column) => `inserted.${column.trim()}`).join(', ');
 
@@ -39,6 +41,7 @@ function mapRow(row: ReminderDatabaseRow): ReminderRow {
   return {
     id: row.id.toLowerCase(),
     reminderKey: row.reminder_key,
+    ...(row.original_key && row.snooze_target ? { originalKey: row.original_key, snoozeTarget: row.snooze_target } : {}),
     deadlineAlertKey: row.deadline_alert_key,
     fireAt: date(row.fire_at),
     dueAt: date(row.due_at),

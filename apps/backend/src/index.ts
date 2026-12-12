@@ -237,6 +237,8 @@ import {
 } from './push/approval-notifications.js';
 import { createReplyNotificationWorker } from './push/reply-notifications.js';
 import { registerPushRoutes } from './push/routes.js';
+import { createReminderActions } from './database/reminder-actions.js';
+import { registerReminderActions } from './proactive/reminder-actions.js';
 import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushSender } from './proactive/push-delivery.js';
@@ -1903,6 +1905,14 @@ try {
       database && config.staticWebAppOrigin
     ? createPushStore(database.pool)
     : undefined;
+  const reminderActions = ownerReminderStore && vaultClient && vaultModule && database
+    ? createReminderActions(database.pool, config.auth.ownerObjectId) : undefined;
+  if (reminderActions && vaultClient && vaultModule) {
+    registerReminderActions(app, {
+      actions: reminderActions, vault: vaultClient, complete: vaultModule.completeReminderTask,
+      wake: at => scheduleOwnerReminderWake(at), now: () => new Date(),
+    });
+  }
   const nativeProactive = approvalNotifications
     ? createNativeProactiveDelivery(
       config.auth.ownerObjectId,
@@ -1910,6 +1920,7 @@ try {
       () => new Date(),
       ownerReminderStore,
       database ? createAutomaticReminderReceipts(database.pool, config.auth.ownerObjectId) : undefined,
+      reminderActions,
     )
     : undefined;
   const alertPushSender = alertPushStore && config.staticWebAppOrigin

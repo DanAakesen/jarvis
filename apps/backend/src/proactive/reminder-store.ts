@@ -12,6 +12,8 @@ export interface PlannedReminder {
 }
 
 export interface ReminderRow extends PlannedReminder {
+  originalKey?: string;
+  snoozeTarget?: string;
   id: string;
   state: ReminderState;
   reason: string | null;

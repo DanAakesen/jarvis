@@ -23,6 +23,7 @@ import { calendarEventAlertLimit, summarizeOwnerReminderDeliveries } from '../pr
 interface OwnerReminderDatabaseRow {
   id: string;
   kind: OwnerReminderKind;
+  snooze_target: string | null;
   idempotency_key: string;
   task_identity: string;
   task_title: string;
@@ -50,7 +51,7 @@ interface OwnerReminderDatabaseRow {
   updated_at: Date | string;
 }
 
-const columns = `id, kind, idempotency_key, task_identity, task_title, fire_at, local_time, anchor_date, cadence,
+const columns = `id, kind, snooze_target, idempotency_key, task_identity, task_title, fire_at, local_time, anchor_date, cadence,
   until_task_done, state, reason, verify_attempts, send_attempts, next_attempt_at, item_id, last_fire_at,
   last_delivery, last_provider, last_provider_outcome, last_provider_status_code, recipient_count, accepted_recipient_count,
   claim_token, lease_until, created_at, updated_at`;
@@ -64,6 +65,7 @@ function mapRow(row: OwnerReminderDatabaseRow): OwnerReminderSchedule {
   return {
     id: row.id.toLowerCase(),
     kind: row.kind,
+    ...(row.snooze_target ? { snoozeTarget: row.snooze_target } : {}),
     idempotencyKey: row.idempotency_key,
     taskIdentity: row.task_identity,
     taskTitle: row.task_title,
@@ -131,6 +133,8 @@ interface OwnerReminderDeliveryDatabaseRow {
   item_id: string;
   registration_id: string;
   device_token: string;
+  reminder_actions: boolean;
+  show_actions: boolean;
   notification_id: string;
   expires_at: Date | string;
   attempt_count: number;
@@ -155,6 +159,7 @@ function mapClaimedDelivery(row: OwnerReminderDeliveryDatabaseRow): ClaimedOwner
     itemId: row.item_id.toLowerCase(),
     registrationId: row.registration_id.toLowerCase(),
     deviceToken: row.device_token,
+    ...(row.reminder_actions ? { reminderActions: true, showActions: row.show_actions } : {}),
     notificationId: row.notification_id,
     expiresAt: date(row.expires_at),
     attemptCount: row.attempt_count,
@@ -620,7 +625,7 @@ export function createOwnerReminderStore(
           INNER JOIN due ON due.id = d.id;
           SELECT d.id, CONVERT(nvarchar(36), d.lease_owner) AS claim_token,
             d.reminder_id, d.occurrence_at, d.item_id, d.registration_id,
-            r.device_token, d.notification_id, d.expires_at, d.attempt_count
+            r.device_token, r.reminder_actions, r.show_actions, d.notification_id, d.expires_at, d.attempt_count
           FROM dbo.owner_reminder_deliveries d
           INNER JOIN @claimed claimed ON claimed.id = d.id
           INNER JOIN dbo.approval_notification_registrations r

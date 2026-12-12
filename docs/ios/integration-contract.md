@@ -210,6 +210,37 @@ Before each unattended background write, the app fetches the authenticated owner
 - `POST /ios/approval-notifications` registers token, timezone and preview actions; `DELETE` removes the registration. The APNs alert carries `confirmationID` and expires with the request. The last registered `showActions` selects whether the category offers actions; denial of notifications does not block in-app decisions.
 - `jarvis.approval` actions require authentication. The handler uses the Keychain session, an eight-second timeout and no retry. In-app Chat suppresses duplicate banners when showing the action bar. An alert resolved elsewhere may remain until refresh; a stale action gets 404. These alerts are not Live Activities.
 
+### Reminder buttons and Focus
+
+After registering the `jarvis.reminder` category and its three actions locally, send `reminderActions: true` in `POST /ios/approval-notifications`. This is a per-registration capability. Omission or false restores the existing categories and sound policy, including after a downgrade. The installed client treats an unknown category as a system banner in the foreground and ignores its default tap target. Keep handling `jarvis.proactive` and the existing reply and approval categories.
+
+Only a single task reminder with this capability and `showActions: true` carries `aps.category = jarvis.reminder` and a top-level `reminderActionID` (opaque UUID). Its default tap opens the existing `proactiveItemID`. Other task alerts keep `jarvis.proactive` with no buttons. Never derive an action from a title, an item ID, a link or `ownerReminderID`. Calendar alerts have no task actions.
+
+Use the authenticated owner session for `POST /now/reminders/:id`, with the exact `reminderActionID` and JSON body below. One answer wins across devices.
+
+| Button | Body | Effect |
+| --- | --- | --- |
+| Done | `{"decision":"done"}` | Complete the exact unchanged task using the usual task writer. If the original match was ambiguous or the writer refuses the edit, stop only this reminder. |
+| In 1 hour | `{"decision":"in_one_hour"}` | Schedule one follow-up an elapsed hour from the answer. |
+| Tomorrow | `{"decision":"tomorrow"}` | Schedule one follow-up at 09:00 on the next Copenhagen calendar day (#2199). |
+
+Snoozes preserve the deadline and repeat schedule. If the next repeat already falls at the snooze time, it supplies the follow-up. Explicit owner reminders and tasks set to remind at the due time may fire during 22:00–07:00 Copenhagen time. Ordinary automatic reminders wait until quiet hours end. Existing delivery checks, including pause, task changes, daily limits and automatic expiry 24 hours after the deadline, still apply. A scheduled time does not guarantee delivery.
+
+| HTTP | Response and handling |
+| --- | --- |
+| 200 | `{status}` with `done`, `already_done`, `stopped` (no task edit) or `moved` (also `fireAt`, UTC ISO 8601). Repeats report the recorded outcome, including the original snooze time. |
+| 400 / 401 / 403 | Invalid input, missing authentication or non-owner. |
+| 404 / 409 | `gone` if missing or cancelled, `changed` if stale, or `too_late` if the snooze reaches automatic expiry. Refresh Tasks. |
+| 503 / 502 | `busy` or `completing` means retry the same ID later. On `unverified` or a service error, check Tasks. Never substitute a later occurrence. |
+
+Every alert carries `aps.thread-id`. Only capable registrations receive an explicit `aps.interruption-level`. No alert is critical.
+
+| Thread | Level with capability |
+| --- | --- |
+| `jarvis.approval` (both privacy variants), `jarvis.reminder` (task reminders) | `time-sensitive` |
+| `jarvis.reply`, `jarvis.proactive`, `jarvis.calendar` | `active` |
+| `jarvis.factory`, `jarvis.morning` | `passive`, no sound |
+
 ## 8. Reply notifications and Live Activities
 
 Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct. Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. `POST /ios/task-activities` (owner only) takes `{taskID, activityID, pushToken}` in a body of at most 2 KB; a UUID `taskID` names a durable job and any other ID a Factory task. A registration lasts eight hours unless the app registers the same `activityID` again, and at most 20 can be active. It returns 204, 400 for an invalid registration, 404 for an unknown task, 429 above 60 registrations a minute or at the 20-activity limit, and 503 when ActivityKit push is not configured. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.

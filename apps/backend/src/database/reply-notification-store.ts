@@ -19,6 +19,7 @@ export interface ClaimedApprovalNotificationDelivery {
   readonly registrationId: string;
   readonly deviceToken: string;
   readonly showActions: boolean;
+  readonly reminderActions?: boolean;
   readonly timeZone: string;
 }
 
@@ -43,6 +44,8 @@ export interface ClaimedReplyNotificationDelivery {
   readonly proactiveRunId?: string | null;
   readonly proactiveCategory?: string | null;
   readonly morningCheckIn?: boolean;
+  readonly reminderActions?: boolean;
+  readonly factory?: boolean;
   readonly expiresAt: Date;
   readonly attemptCount: number;
 }
@@ -114,6 +117,8 @@ interface ClaimedDeliveryRow {
   proactive_run_id: string | null;
   proactive_category: string | null;
   morning_check_in: boolean;
+  reminder_actions: boolean;
+  factory: boolean;
   expires_at: Date;
   attempt_count: number;
 }
@@ -124,6 +129,7 @@ interface ClaimedApprovalDeliveryRow {
   registration_id: string | null;
   device_token: string | null;
   show_actions: boolean | null;
+  reminder_actions: boolean | null;
   time_zone: string | null;
 }
 
@@ -194,7 +200,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           END;
           SELECT @claimed AS claimed, c.confirmation_id,
             CONVERT(nvarchar(36), r.registration_id) AS registration_id,
-            r.device_token, r.show_actions, r.time_zone
+            r.device_token, r.show_actions, r.reminder_actions, r.time_zone
           FROM (VALUES (1)) seed(n)
           LEFT JOIN dbo.reply_notification_approval_claims c
             ON @claimed = 1 AND c.confirmation_id = @confirmationId
@@ -215,6 +221,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           registrationId: String(row.registration_id).toLowerCase(),
           deviceToken: row.device_token,
           showActions: row.show_actions === true,
+          ...(row.reminder_actions ? { reminderActions: true } : {}),
           timeZone: row.time_zone,
         }]),
       };
@@ -466,7 +473,9 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
             r.device_token, CONVERT(varchar(20), d.jarvis_session_id) AS session_id,
             CONVERT(varchar(20), d.message_id) AS message_id,
             d.notification_id, d.preview, proactive.message_text AS proactive_text,
-            proactive.run_id AS proactive_run_id,
+            proactive.run_id AS proactive_run_id, r.reminder_actions,
+            CAST(CASE WHEN JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
+              '$.notificationKind') = N'factory' THEN 1 ELSE 0 END AS bit) AS factory,
             JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
               '$.notificationTitle') AS notification_title,
             JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
@@ -511,6 +520,8 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
         proactiveRunId: row.proactive_run_id,
         proactiveCategory: row.proactive_category,
         morningCheckIn: row.morning_check_in,
+        ...(row.reminder_actions ? { reminderActions: true } : {}),
+        ...(row.factory ? { factory: true } : {}),
         expiresAt: row.expires_at,
         attemptCount: row.attempt_count,
       }));

@@ -4,6 +4,10 @@ import { createMemoryProactiveStore } from './store.js';
 import { createMemoryProactiveReminderStore } from './reminder-store.js';
 import { createMemoryOwnerReminderStore, type OwnerReminderDeliverySummary } from './owner-reminder-store.js';
 import { createReminderTicker, type ReminderTickerLogger } from './reminder-ticker.js';
+import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
+import { createVaultModule } from '../vault/index.js';
+import { answerReminder, type ReminderAction, type ReminderActions } from './reminder-actions.js';
+import { reminderTarget, taskReminderKey } from './reminders.js';
 import { readVaultTasks } from './todo-discovery.js';
 import type { SystemPushOutcome, SystemPushRequest } from './push-delivery.js';
 import { createMemoryEventQueueStore } from './events/event-queue.js';
@@ -103,6 +107,78 @@ async function setup(options: {
     advance: (milliseconds: number) => { clock.at = new Date(clock.at.getTime() + milliseconds); },
   };
 }
+
+describe('reminder answers', () => {
+  async function fixture(automatic = false, duplicate = false) {
+    const path = 'Personal/Tasks.md';
+    const line = '- [ ] Review draft ⏫ 📅 2026-03-28 🕒 15:00';
+    const content = duplicate ? line + '\n' + line : line;
+    const vault = createMemoryVault();
+    vault.seed(path, content);
+    const tasks = await readVaultTasks(vault, AbortSignal.timeout(1000));
+    const task = tasks[0]!;
+    const row: ReminderAction = {
+      targetHash: reminderTarget(tasks), outcome: null, fireAt: null,
+      taskIdentity: automatic ? null : task.taskIdentity,
+      reminderKey: automatic ? taskReminderKey(task)! : null,
+      dueAt: automatic ? new Date(task.dueAt!) : null,
+    };
+    const actions: ReminderActions = {
+      prepare: async () => undefined,
+      read: async () => ({ ...row }),
+      claim: async (_id, outcome, fireAt) => {
+        if (row.outcome) return false;
+        Object.assign(row, { outcome, fireAt });
+        return true;
+      },
+      finish: async (_id, outcome) => { row.outcome = outcome; },
+    };
+    const complete = vi.fn(createVaultModule({
+      client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() },
+    }).completeReminderTask);
+    const wake = vi.fn();
+    const id = randomUUID();
+    const options = { actions, vault, complete, wake, now: () => new Date('2026-03-28T20:30:00Z') };
+    return { task, complete, wake, options, id, line };
+  }
+
+  it('completes one exact line once across devices and refuses later snoozes', async () => {
+    const { options, task, complete, id, wake } = await fixture();
+    await Promise.all([answerReminder(options, id, 'done'), answerReminder(options, id, 'done')]);
+    expect(complete).toHaveBeenCalledExactlyOnceWith({
+      path: task.path, line: task.line, version: task.version, text: task.text, done: true,
+    }, expect.any(AbortSignal));
+    expect(options.vault.files.get(task.path)).toContain('- [x] Review draft');
+    expect(await answerReminder(options, id, 'tomorrow')).toEqual({ status: 'already_done' });
+    expect(wake).not.toHaveBeenCalled();
+  });
+
+  it('keeps the first snooze across retries, including quiet hours and the spring clock change', async () => {
+    for (const [decision, at] of [['in_one_hour', '2026-03-28T21:30:00.000Z'], ['tomorrow', '2026-03-29T07:00:00.000Z']] as const) {
+      const { options, complete, id, wake } = await fixture(true);
+      const result = await answerReminder(options, id, decision);
+      expect(result).toEqual({ status: 'moved', fireAt: at });
+      expect(await answerReminder(options, id, 'done')).toEqual(result);
+      expect(wake).toHaveBeenCalledExactlyOnceWith(new Date(at));
+      expect(complete).not.toHaveBeenCalled();
+    }
+  });
+
+  it('never promotes an ambiguous, changed or missing task to a completion', async () => {
+    const ambiguous = await fixture(true, true);
+    expect(await answerReminder(ambiguous.options, ambiguous.id, 'done')).toEqual({ status: 'stopped' });
+    expect(ambiguous.complete).not.toHaveBeenCalled();
+    const { options, complete, task, id, line } = await fixture(true);
+    options.vault.seed(task.path, '\n' + line);
+    expect(await answerReminder(options, id, 'in_one_hour')).toEqual({ status: 'changed' });
+    options.vault.seed(task.path, line.replace('[ ]', '[x]'));
+    expect(await answerReminder(options, id, 'done')).toEqual({ status: 'already_done' });
+    options.vault.seed(task.path, '');
+    expect(await answerReminder(options, id, 'done')).toEqual({ status: 'gone' });
+    expect(complete).not.toHaveBeenCalled();
+    expect(options.wake).not.toHaveBeenCalled();
+  });
+});
 
 describe('owner reminder ticker delivery boundary', () => {
   it('fires an explicit reminder during quiet hours and records provider acceptance separately', async () => {
