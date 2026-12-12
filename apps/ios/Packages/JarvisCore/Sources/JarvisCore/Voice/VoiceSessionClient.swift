@@ -495,7 +495,7 @@ public actor VoiceSessionClient {
         case .responseCancelled(let responseID):
             apply(.responseCancelled(responseID: responseID))
         case .sessionEnded, .transcriptionCompleted, .transcriptionDelta, .assistantTranscriptDelta,
-            .visualContext, .screenContextUnavailable, .unknown:
+            .visualContext, .screenContextUnavailable, .toolStarted, .toolFinished, .unknown:
             break
         }
     }

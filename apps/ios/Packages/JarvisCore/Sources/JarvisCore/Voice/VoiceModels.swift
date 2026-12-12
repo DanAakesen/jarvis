@@ -126,6 +126,9 @@ public enum VoiceServerMessage: Equatable, Sendable {
     case responseCancelled(responseID: String)
     case visualContext(itemID: String?, path: String, reason: String?)
     case screenContextUnavailable(itemID: String?, reason: String?)
+    /// A tool started or finished on a delegated turn (#2323): an opaque id and how many tools still run after it.
+    case toolStarted(toolCallID: String, running: Int)
+    case toolFinished(toolCallID: String, running: Int)
     case unknown(type: String?, raw: String)
 
     public static func decode(_ raw: String) -> Self {
@@ -208,6 +211,15 @@ public enum VoiceServerMessage: Equatable, Sendable {
         case "jarvis.screen.context.unavailable":
             let payload = try? JSONDecoder().decode(ScreenContextUnavailablePayload.self, from: data)
             return .screenContextUnavailable(itemID: payload?.itemID, reason: payload?.reason)
+        case "jarvis.voice.tool.started", "jarvis.voice.tool.finished":
+            // A tool event without its id or count is ignored like any unknown event, never guessed.
+            guard let payload = try? JSONDecoder().decode(ToolActivityPayload.self, from: data),
+                  !payload.toolCallId.isEmpty, payload.running >= 0 else {
+                return .unknown(type: type, raw: raw)
+            }
+            return type == "jarvis.voice.tool.started"
+                ? .toolStarted(toolCallID: payload.toolCallId, running: payload.running)
+                : .toolFinished(toolCallID: payload.toolCallId, running: payload.running)
         default:
             return .unknown(type: type, raw: raw)
         }
@@ -353,4 +365,9 @@ private struct ScreenContextUnavailablePayload: Decodable {
         case itemID = "itemId"
         case reason
     }
+}
+
+private struct ToolActivityPayload: Decodable {
+    let toolCallId: String
+    let running: Int
 }

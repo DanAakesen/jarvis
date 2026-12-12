@@ -13,6 +13,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     // StateObject owns the lifetime; views observe individual fields, not objectWillChange.
     private(set) var voiceState: VoiceSessionState = .idle {
         didSet {
+            // Connecting again, reconnecting, a failure or the end: the server starts its tool count again at zero.
+            switch voiceState {
+            case .listening, .thinking, .speaking: break
+            case .idle, .connecting, .reconnecting, .failed, .ended: clearToolActivity()
+            }
             // A minimised call that ends or fails by itself gives the composer back at once, and says so.
             guard isMinimized, !isSessionActive else { return }
             isMinimized = false
@@ -52,9 +57,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private(set) var camera: VoiceCameraCapture?
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
-    /// True while Jarvis runs a tool for the current turn, so the orb can act. The voice socket reports no tool
-    /// events yet, so only the simulator fixture sets it.
+    /// True while Jarvis runs a tool for the current turn, so the orb can act (#2323): from the relay's
+    /// `jarvis.voice.tool.started` and `.finished` through `VoiceToolActivity`, which also lets a lost finish lapse.
     private(set) var isRunningTool = false
+    private var toolActivity = VoiceToolActivity()
+    private var toolLapseTask: Task<Void, Never>?
     /// Simulator screenshots only: opens the plus sheet on launch.
     private(set) var screenshotOpensPlus = false
     /// Simulator screenshots only: the live video is shown expanded on launch.
@@ -864,7 +871,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             // Keep the pending state until playback starts or the relay explicitly returns to listening.
             if activity != .speaking { relayThinking = activity == .thinking }
             updateSpeechPresentation()
+        case .toolStarted(let id, let running):
+            toolActivity.started(id, running: running, at: Date())
+            refreshToolActivity()
+        case .toolFinished(let id, let running):
+            toolActivity.finished(id, running: running, at: Date())
+            refreshToolActivity()
         case .sessionReady(let sessionID):
+            clearToolActivity()
             voiceSessionID = String(sessionID)
             updateLiveStream()
             beginAudioIfNeeded()
@@ -916,6 +930,26 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             }
         case .unknown:
             break
+        }
+    }
+
+    private func clearToolActivity() {
+        guard screenshotState == nil else { return }
+        toolActivity.reset()
+        refreshToolActivity()
+    }
+
+    /// Shows acting while a tool runs and looks again when a lost finish would lapse, so acting never sticks.
+    private func refreshToolActivity() {
+        guard screenshotState == nil else { return }
+        isRunningTool = toolActivity.isRunning(at: Date())
+        toolLapseTask?.cancel()
+        toolLapseTask = nil
+        guard isRunningTool, let lapse = toolActivity.lapsesAt() else { return }
+        toolLapseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, lapse.timeIntervalSinceNow) + 0.5))
+            guard !Task.isCancelled else { return }
+            self?.refreshToolActivity()
         }
     }
 
