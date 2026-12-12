@@ -189,8 +189,13 @@ final class JarvisNavigationUITests: XCTestCase {
             attachTree("settings-\(attempt)-no-row")
             return XCTFail("[settings-\(attempt)] the Settings row is not in the open More wheel")
         }
-        let frame = row.frame
-        point(frame.minX + 60, frame.midY).tap()
+        point(row.frame.minX + 60, row.frame.midY).tap()
+        // A tap while the wheel is still gliding after a drag only stops it, as on a device; tap the settled row
+        // once more, with the tree attached.
+        if !screen(.settings).waitForExistence(timeout: 3), moreSheet.exists, row.exists {
+            attachTree("settings-\(attempt)-retry")
+            point(row.frame.minX + 60, row.frame.midY).tap()
+        }
         let opened = screen(.settings).waitForExistence(timeout: 5)
         if !opened { attachTree("settings-\(attempt)-not-opened") }
         XCTAssertTrue(opened, "[settings-\(attempt)] Settings did not open from More")
