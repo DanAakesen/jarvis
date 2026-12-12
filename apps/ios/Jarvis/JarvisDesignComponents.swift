@@ -1404,28 +1404,35 @@ struct JarvisKeyValueRow: View {
     var tone: JarvisStatusDot.Tone?
     var showsTopDivider = false
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let palette = design.palette
+        // At accessibility text sizes the value goes under its label, so neither runs off the screen (#2389).
+        let isStacked = dynamicTypeSize.isAccessibilitySize
+        let layout = isStacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
         VStack(spacing: 0) {
             if showsTopDivider {
                 Rectangle().fill(palette.line).frame(height: 1)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            layout {
                 Text(label)
                     .font(JarvisFont.font(size: 12.5))
                     .foregroundStyle(palette.inkMuted)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
+                    .lineLimit(isStacked ? nil : 1)
+                if !isStacked { Spacer(minLength: 8) }
                 HStack(spacing: 6) {
                     if let tone { JarvisStatusDot(tone: tone) }
                     Text(value)
                         .font(JarvisFont.font(size: isMono ? 11.5 : 12.5, weight: .medium, mono: isMono))
                         .monospacedDigit()
                         .foregroundStyle(valueColor(palette: palette))
-                        .multilineTextAlignment(.trailing)
+                        .multilineTextAlignment(isStacked ? .leading : .trailing)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 6)
         }
         .accessibilityElement(children: .combine)
@@ -1449,17 +1456,23 @@ struct JarvisShareBarRow: View {
     let share: Double
     var tint: Color?
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let palette = design.palette
         let clamped = min(1, max(0, share))
+        // At accessibility text sizes the value goes under the name (#2389).
+        let isStacked = dynamicTypeSize.isAccessibilitySize
+        let layout = isStacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            layout {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(JarvisFont.font(size: 13, weight: .medium))
                         .foregroundStyle(palette.ink)
-                        .lineLimit(1)
+                        .lineLimit(isStacked ? 2 : 1)
                     if let note {
                         Text(note)
                             .font(JarvisFont.font(size: 11.5))
@@ -1609,6 +1622,7 @@ struct JarvisOpsRow: View {
     var showsTopDivider = false
     var identifier = ""
     var action: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -1630,22 +1644,30 @@ struct JarvisOpsRow: View {
     }
 
     private func rowContent(palette: JarvisDesignPalette) -> some View {
-        HStack(spacing: 9) {
+        // At accessibility text sizes the trailing value goes under the note and lines wrap fully (#2389).
+        let isStacked = dynamicTypeSize.isAccessibilitySize
+        return HStack(spacing: 9) {
             if let dot { JarvisStatusDot(tone: dot) }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(JarvisFont.font(size: 13.5, weight: .medium))
                     .foregroundStyle(palette.ink)
-                    .lineLimit(2)
+                    .lineLimit(isStacked ? nil : 2)
                 if let note, !note.isEmpty {
                     Text(note)
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(palette.inkMuted)
-                        .lineLimit(2)
+                        .lineLimit(isStacked ? nil : 2)
+                }
+                if isStacked, let trailing, !trailing.isEmpty {
+                    Text(trailing)
+                        .font(JarvisFont.font(size: isTrailingMono ? 11.5 : 12.5, mono: isTrailingMono))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkFaint)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let trailing, !trailing.isEmpty {
+            if !isStacked, let trailing, !trailing.isEmpty {
                 Text(trailing)
                     .font(JarvisFont.font(size: isTrailingMono ? 11.5 : 12.5, mono: isTrailingMono))
                     .monospacedDigit()

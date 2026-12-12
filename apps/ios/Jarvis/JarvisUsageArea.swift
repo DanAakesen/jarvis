@@ -29,6 +29,7 @@ struct JarvisUsageArea: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var tab: Tab = .azure
     @State private var azurePeriod: JarvisUsagePeriod = .thirtyDays
@@ -428,9 +429,13 @@ struct JarvisUsageArea: View {
         let maxValue = sourceBuckets.map(\.total).max() ?? 0
         let headline = spendHeadline(summary)
 
+        // At accessibility text sizes the currency chips go under the total instead of squeezing it (#2389).
+        let heroLayout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.small))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: theme.spacing.medium))
         return JarvisPanel {
             JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                HStack(alignment: .top, spacing: theme.spacing.medium) {
+                heroLayout {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(headline.value)
                             .jarvisType(.numXL)
