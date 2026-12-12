@@ -73,7 +73,10 @@ export function changeBasis(event: QueuedEvent): Basis[] {
     : typeof d.eventId === 'string' ? 'calendar-event:' + d.eventId
       : typeof d.ref === 'string' ? d.ref : event.identity ?? event.id;
   return eventSourceSwitches(event).flatMap(source => {
-    const b = basisSchema.safeParse({ source, identity, version: d.blob ?? event.materialHash ?? event.id,
+    // Direct Gmail reads use the message reference too. A read/unread change is still the same message.
+    const version = source === 'mail' && typeof d.ref === 'string' && d.ref.startsWith('gmail-message:')
+      ? d.ref : d.blob ?? event.materialHash ?? event.id;
+    const b = basisSchema.safeParse({ source, identity, version,
       verifiedAt: event.receivedAt.toISOString() });
     return b.success ? [b.data] : [];
   });
@@ -99,7 +102,12 @@ export function createPicture(options: {
   let warned = false;
   async function read(signal: AbortSignal) {
     try {
-      const value = parse((await area.read(picturePath, signal))?.content);
+      const current = await area.read(picturePath, signal);
+      // A pre-picture revision can file this document as a closed standing watch. Never start over its owner stops.
+      if (!current && await area.read('PI/Watches/Closed/Current.focus.md', signal)) {
+        throw new WatchError('unavailable', 'The current watches were archived. Restore the original document before making changes.');
+      }
+      const value = parse(current?.content);
       warned = false;
       return value;
     } catch (error) {
@@ -262,6 +270,7 @@ export function createPicture(options: {
   }
   return {
     active, verified, reconcile, poll, stop, revise,
+    readable: (signal: AbortSignal) => read(signal).then(() => true, () => false),
     async list(signal: AbortSignal) {
       const p = await read(signal).catch(() => { signal.throwIfAborted(); return null; });
       if (!p) return { derived: [], stopped: [], unavailable: true };

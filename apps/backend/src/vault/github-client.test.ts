@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { blobSha } from '../inbox/note.js';
-import { VaultFileTooLargeError, VaultWriteConflictError, createGitHubVaultClient, createGitHubVaultReadClient } from './github-client.js';
+import { VaultFileTooLargeError, VaultWriteConflictError, createGitHubVaultClient, createGitHubVaultReadClient, gitBlobSha } from './github-client.js';
 
 const head = '1'.repeat(40);
 const baseTree = '2'.repeat(40);
@@ -222,5 +222,25 @@ describe('read-only vault source client', () => {
       fetcher: (async () => json({ sha: sourceSha, encoding: 'base64', content: Buffer.from('wrong').toString('base64') })) as typeof fetch,
     });
     await expect(client.readBlob(baseTree, signal)).rejects.toThrow(/Could not read the previous Vault revision/);
+  });
+});
+
+describe('vault client binary read', () => {
+  it.each([5, 10])('reads a %i MiB file through the blob, as GitHub wraps it, without exhausting the stack', async (mebibytes) => {
+    const bytes = Buffer.alloc(mebibytes * 1024 * 1024);
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = (index * 7919) % 251;
+    const sha = gitBlobSha(bytes);
+    const wrapped = bytes.toString('base64').replace(/.{60}/gu, '$&\n');
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/contents/')) return json({ type: 'file', path: 'Garden/scan.pdf', sha, size: bytes.length, encoding: 'none', content: '' });
+      if (url.endsWith(`/git/blobs/${sha}`)) return json({ sha, encoding: 'base64', content: wrapped });
+      return json({}, 404);
+    }) as typeof fetch;
+    const client = createGitHubVaultClient({ tokenIssuer: { issueForContentsWrite: async () => 'token' }, fetcher });
+
+    const read = await client.readFileBytes!('Garden/scan.pdf', 10 * 1024 * 1024, signal);
+    expect(read?.sha).toBe(sha);
+    expect(read?.bytes.equals(bytes)).toBe(true);
   });
 });

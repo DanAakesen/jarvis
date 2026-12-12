@@ -73,6 +73,25 @@ const confirmationSchema = {
   required: ['confirmationCode'],
   additionalProperties: false,
 };
+const noLeg = ['not_needed', 'covered', 'unknown_home', 'unknown_place'];
+const legSchema = {
+  anyOf: [
+    { type: 'string', enum: noLeg },
+    {
+      type: 'object', additionalProperties: false,
+      properties: {
+        from: { type: 'string', minLength: 1, maxLength: 200 }, to: { type: 'string', minLength: 1, maxLength: 200 },
+        summary: { type: 'string', minLength: 1, maxLength: 200 },
+        startDateTime: dateTimeSchema, endDateTime: dateTimeSchema,
+      },
+      required: ['from', 'to', 'summary', 'startDateTime', 'endDateTime'],
+    },
+  ],
+};
+const journeySchema = {
+  description: 'For a mail confirmation in a wake, supply both directions. Label estimates in summary. One call saves the entry and both missing legs. Retry with original evidence after interruption.',
+  type: 'object', properties: { there: legSchema, back: legSchema }, required: ['there', 'back'], additionalProperties: false,
+};
 const createEventSchema = {
   type: 'object',
   properties: {
@@ -496,6 +515,44 @@ function travelWakeRefusal(input: Record<string, unknown>): string | undefined {
     return 'from and to must name real places, such as Dan’s home town from his records and the destination’s town. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
   }
   return undefined;
+}
+
+const directions = ['there', 'back'] as const;
+type Direction = (typeof directions)[number];
+type TravelPlan = Record<Direction, string | Record<string, unknown>>;
+
+function travelPlan(raw: unknown, thread: unknown, wake: boolean): TravelPlan | undefined {
+  if (raw === undefined) return undefined;
+  const plan = object(raw);
+  if (!wake || !thread || !plan) throw new ToolRefusal('Journey is only for a background mail confirmation.');
+  for (const direction of directions) {
+    const choice = plan[direction];
+    if (typeof choice === 'string' && noLeg.includes(choice)) continue;
+    const leg = object(choice);
+    if (!leg) throw new ToolRefusal('Supply the decision for each travel leg.');
+    const refusal = travelWakeRefusal(leg);
+    if (refusal) throw new ToolRefusal(refusal);
+    for (const field of ['from', 'to', 'summary']) string(leg[field], field, 1, 200);
+    validateWindow(dateTime(leg.startDateTime, 'startDateTime'), dateTime(leg.endDateTime, 'endDateTime'), 14);
+  }
+  return plan as TravelPlan;
+}
+
+function journeyReceipt(result: Record<string, unknown>, input: Record<string, unknown>, zone: string) {
+  const subject = about('event', input.subject);
+  const entry = result.resumed ? 'I kept ' + subject : 'I added ' + subject + ' to your calendar' + requestedWhen(input, zone);
+  const travel = directions.flatMap(direction => {
+    const state = object(result.journey)?.[direction];
+    const label = direction === 'there' ? 'outbound' : 'return';
+    if (state === 'added') return [label + ' travel added'];
+    if (state === 'conflict') return [label + ' travel conflicts with your calendar'];
+    if (state === 'retry') return [label + ' travel still needs checking'];
+    if (state === 'unknown_home') return ['travel skipped because home is unknown'];
+    if (state === 'unknown_place') return ['travel skipped because the destination is unknown'];
+    return [];
+  });
+  const mirror = result.workCalendarMirrored ? 'work calendar invited' : result.workCalendarOptedOut ? 'kept off work calendar' : '';
+  return [...new Set([entry, ...travel, mirror].filter(Boolean))].join(', ') + '.';
 }
 
 function sameTravelBody(event: Record<string, unknown>, body: Record<string, unknown>, requiredMirrorEmail?: string): boolean {
@@ -1063,17 +1120,19 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId so it is never added twice.',
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId.',
       inputSchema: {
         ...createEventSchema,
-        properties: { ...createEventSchema.properties, mailThreadId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' } },
+        properties: { ...createEventSchema.properties, journey: journeySchema,
+          sourceRef: { type: 'string', description: 'For a non-mail commitment in a wake only, cite its verified record instead of mailThreadId.' },
+          mailThreadId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' } },
       },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       receipt: {
         intent: (input) => `add ${about('event', input.subject)} to your calendar`,
         changed: (result, input) => result.status === 'completed'
-          ? `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}${result.workCalendarMirrored === true ? ' and invited your work calendar' : result.workCalendarOptedOut === true ? ' and kept it out of your work calendar' : ''}.`
+          ? result.journey ? journeyReceipt(result, input, timeZone) : `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}${result.workCalendarMirrored === true ? ' and invited your work calendar' : result.workCalendarOptedOut === true ? ' and kept it out of your work calendar' : ''}.`
           : undefined,
       },
       execute: async (raw, request, signal) => {
@@ -1086,8 +1145,10 @@ export function createGoogleModule(
         if (threadId !== undefined && (typeof threadId !== 'string' || !/^[0-9A-Za-z_-]{1,128}$/u.test(threadId))) {
           throw new ToolRefusal('mailThreadId must be the Gmail thread id.');
         }
+        const plan = travelPlan(object(raw)?.journey, threadId, wake);
+        const stableId = wake && threadId ? createHash('sha256').update('jarvis-primary-confirmation:' + threadId).digest('hex') : undefined;
         let baseBody: Record<string, unknown> = threadId
-          ? { ...event.body, extendedProperties: { private: { [mailThreadProperty]: threadId } } }
+          ? { ...event.body, ...(stableId ? { id: stableId } : {}), extendedProperties: { private: { [mailThreadProperty]: threadId } } }
           : { ...event.body };
         const optedOut = event.workMirror === false;
         if (optedOut) {
@@ -1106,7 +1167,18 @@ export function createGoogleModule(
           : baseBody;
         const sendUpdates = shouldMirror ? 'all' : wake ? 'none' : undefined;
         const source = await currentDanMessage(request);
-        return pendingActions.executeRequested({
+        const checkOriginal = (prior: Record<string, unknown>) => {
+          const when = eventTimes(prior, timeZone);
+          if (prior.status === 'cancelled' || declinedByDan(prior) ||
+              object(object(prior.extendedProperties)?.private)?.[mailThreadProperty] !== threadId) {
+            throw new ToolRefusal('Leave the removed or changed entry intact. If this mail is a new booking in the same thread, tell Dan in one line.');
+          }
+          if (when?.start.getTime() !== event.window.start.getTime() || when.end.getTime() !== event.window.end.getTime() ||
+              prior.location !== event.body.location) {
+            throw new ToolRefusal('This thread already has a different time or place. Leave owner edits intact. If this mail is a new booking in the same thread, tell Dan in one line.');
+          }
+        };
+        const result = await pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
           scope: 'calendar',
           sourceMessageId: source.id,
@@ -1114,6 +1186,13 @@ export function createGoogleModule(
           summary: event.summary,
           execute: async (signal) => {
             try {
+              if (plan && stableId) {
+                const prior = await getCalendarEvent(google, stableId, signal);
+                if (prior) {
+                  checkOriginal(prior);
+                  return { status: 'completed', resumed: true, eventId: stableId };
+                }
+              }
               if (wake && threadId) await refuseThreadDuplicate(google, threadId, signal);
               if (wake) await refuseWakeDuplicate(google, event.subject, event.window, signal);
               const created = await google.request('calendar', withSendUpdates('/calendars/primary/events', sendUpdates), {
@@ -1141,6 +1220,42 @@ export function createGoogleModule(
             } catch (error) { googleFailure(error); }
           },
         });
+        const saved = object(result);
+        if (!plan || saved?.status !== 'completed' || typeof saved.eventId !== 'string') return result;
+        // A replay of the primary write says nothing about either leg. Check for changes since that write.
+        if (saved.replayed) {
+          const prior = await getCalendarEvent(google, saved.eventId, signal);
+          if (!prior) throw new ToolRefusal('Recheck the original entry before adding travel.');
+          checkOriginal(prior);
+        }
+        // Reuse the normal writer and its checks. The server supplies the endpoint.
+        const addTravel = tools.find(tool => tool.name === 'calendar_add_travel_buffer')!;
+        const ids = travelLegIds(saved.eventId);
+        const journey: Partial<Record<Direction, string>> = {};
+        let mirrored = false;
+        for (const direction of directions) {
+          const leg = plan[direction];
+          if (typeof leg === 'string') { journey[direction] = leg; continue; }
+          try {
+            const prior = await getCalendarEvent(google, ids[direction], signal);
+            if (prior) {
+              journey[direction] = prior.status === 'cancelled' || declinedByDan(prior) ? 'removed' : 'covered';
+              continue;
+            }
+            const written = object(await addTravel.execute({
+              from: leg.from, to: leg.to, summary: leg.summary, startDateTime: leg.startDateTime, endDateTime: leg.endDateTime,
+              [direction === 'there' ? 'toEventId' : 'fromEventId']: saved.eventId,
+            }, request, signal));
+            journey[direction] = written?.status === 'completed' ? written.changed === false ? 'covered' : 'added'
+              : written?.status === 'conflict' ? 'conflict' : 'retry';
+            mirrored ||= written?.workCalendarMirrored === true;
+          } catch { journey[direction] = 'retry'; }
+        }
+        const states = Object.values(journey);
+        const resumed = saved.resumed || saved.replayed;
+        return { ...saved, ...(saved.replayed ? { replayed: false, resumed: true } : {}), journey, retryJourney: states.includes('retry'),
+          ...(mirrored ? { workCalendarMirrored: true } : {}),
+          ...(resumed && !states.includes('added') ? { changed: false } : {}) };
       },
     },
     {
@@ -1989,6 +2104,7 @@ export function createGoogleModule(
             const match = /^(?:(.*?)\s*<)?([^<>\s]+@[^<>\s]+)>?$/u.exec(from);
             return {
               id: message.id,
+              ...(typeof detail.threadId === 'string' ? { threadId: detail.threadId } : thread ? { threadId: input?.threadId } : {}),
               subject: (headers.subject ?? '(no subject)').slice(0, 300),
               from: {
                 name: (match?.[1] ?? '').replace(/^"|"$/gu, '').slice(0, 200),

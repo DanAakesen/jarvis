@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type {
   ConversationMessage, ConversationSession, ConversationStore, ProactiveConversationEvidence,
 } from '../../core/conversation-store.js';
+import { changeBasis } from '../watch/picture.js';
 import type { DeliveredPiActionReceipt, PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { VaultWriteConflictError } from '../../vault/github-client.js';
 import type { PiVault } from '../area.js';
@@ -295,7 +296,8 @@ export function scriptedGateway(
     wakes,
     async runBrain(input) {
       const run: PiBrainRun = {
-        runId: input.runId, sent: [], actions: [], wrote: [], looked: [],
+        runId: input.runId, sent: [], actions: [], wrote: [], looked: [], startJob: input.startJob,
+        basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
         evidence: input.evidence ? [...input.evidence] : [],
       };
       // Offline proxy: ~16.5k for the harness envelope, plus a conservative 3 UTF-8 bytes per token for replay text.

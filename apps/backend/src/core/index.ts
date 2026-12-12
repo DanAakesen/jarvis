@@ -10,6 +10,7 @@ import { registerSettingsRoutes } from './settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
+import { registerUsageBillingRoutes } from './usage-billing.js';
 import { setJarvisModelTool } from './model-tools.js';
 import { getCurrentLocationTool, getSettingsTool, updateProfileTool, updateSettingsTool } from './settings-tools.js';
 import { proactiveXWatchTool } from '../proactive/x-watch-tool.js';
@@ -88,6 +89,7 @@ export const coreModule: BackendModule = {
     registerModelDeploymentRoutes(app);
     registerNowRoutes(app);
     await registerUsageRoutes(app);
+    registerUsageBillingRoutes(app);
     registerWorkspaceCommandRoutes(app);
     registerJobRoutes(app);
     app.get('/database/status', {
