@@ -201,6 +201,8 @@ export interface EventSettlement {
   outcome: string;
   /** The model call this event was part of, when it reached the model. */
   batchId?: string;
+  /** Attribute a server decision to a wake without counting it as model outreach or X prompt admission. */
+  noticeWakeId?: string;
   /** State/policy invalidations can be reactivated by a later valid observation. */
   reopenable?: boolean;
   /** The still-waiting event that stands for this one in a burst; its collapsed count grows by `collapsedCount`. */
@@ -305,7 +307,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
   /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
-  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeBatchId?: string): Promise<void>;
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeWakeId?: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -624,17 +626,16 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.processedAt = now;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
-        row.batchId = batchId ?? row.batchId;
+        row.batchId = batchId ?? null;
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt, reason, held, noticeBatchId) {
+    async retryLater(ids, retryAt, reason, held) {
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || row.processedAt) continue;
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
-        if (noticeBatchId) row.batchId = noticeBatchId;
         row.claimedUntil = null;
         row.retryAt = retryAt;
       }

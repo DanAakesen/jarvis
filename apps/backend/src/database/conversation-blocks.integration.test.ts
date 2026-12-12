@@ -228,16 +228,39 @@ it('links a wake to its own changes and Chat receipt even when a question has it
   expect(await createProactiveStore(pool, other).recentWakes(1)).toEqual([]);
 });
 
+it('keeps a delayed server notice in the wake log without charging it to X prompt admission', async () => {
+  const owner = randomUUID(), runId = randomUUID(), at = new Date(Date.now() - 10_000);
+  const store = createProactiveStore(pool, owner);
+  const events = createProactiveEventStore(pool, owner);
+  const match = () => events.enqueue({ source: 'x', kind: 'watch.matched', occurredAt: at,
+    dedupeKey: randomUUID(), summary: 'Watch match', detail: { delivery: 'push' } }, at);
+  const held = await match();
+  await events.startBatch(runId, at, 1);
+  await events.retryLater([held.id], at, undefined, 'background_outreach:held:missing_evidence', runId);
+  await events.settle([{ id: held.id, outcome: 'held_notice_sent:missing_evidence' }], at);
+  expect(await events.xWatchPromptBatchesSince(at)).toBe(0);
+  expect((await store.recentWakes(1))[0]?.outcomes.map(item => item.code)).toEqual(['running', 'held']);
+  await store.spend.record({ runId, month: at.toISOString().slice(0, 7), createdAt: at, estimatedDkk: 0,
+    inputTokens: 0, outputTokens: 0, wake: { trigger: 'x', ok: true } });
+  expect((await store.recentWakes(1))[0]?.outcomes.map(item => item.code)).toEqual(['held']);
+  await events.settle([{ id: (await match()).id, outcome: 'background_outreach:quiet:covered', batchId: runId }], at);
+  expect(await events.xWatchPromptBatchesSince(at)).toBe(1);
+});
+
 it('marks only a selected finding as asked in Chat and keeps that fact separate from Inbox feedback', async () => {
   const owner = randomUUID();
   const { items } = createProactiveStore(pool, owner);
-  const handoff = createProactiveConversationContext(owner, items, createSqlConversationSelectionStore(pool, owner));
+  const selections = createSqlConversationSelectionStore(pool, owner);
+  const handoff = createProactiveConversationContext(owner, items, selections);
   const input = { dedupeKey: randomUUID(), title: 'Check the date', body: 'Tomorrow', category: 'status' as const,
     urgency: 'normal' as const, dueAt: null, runId: null, evidence: [] };
   const item = await items.upsertFinding(input);
   expect(await handoff.select(randomUUID(), item.id)).toBe(false);
   expect((await items.get(item.id, true))?.conversationState).toBeUndefined();
   expect(await handoff.select(owner, item.id)).toBe(true);
+  expect(await items.get(item.id)).toMatchObject({ state: 'new', conversationState: 'asked_in_chat' });
+  expect(await selections.select({ itemId: randomUUID(), selectedAt: new Date() })).toBe(false);
+  expect((await selections.read())?.itemId).toBe(item.id);
   await items.applyFeedback(item.id, 'dismiss');
   expect(await items.list('asked_in_chat', 1, new Date())).toMatchObject([
     { id: item.id, state: 'dismissed', conversationState: 'asked_in_chat' },

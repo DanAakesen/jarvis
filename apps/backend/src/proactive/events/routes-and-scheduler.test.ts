@@ -133,6 +133,7 @@ describe('owner wake log', () => {
     const row = { id: OWNER, at: NOW, eventCount: 1, source: 'private source', scheduled: false,
       turnOutcome: 'ok', result: 'action', facts: null, messages: [], actions: [], events: [] };
     expect(wakeLogEntry(row)).toMatchObject({ trigger: 'event', outcomes: [{ code: 'unknown' }] });
+    expect(wakeLogEntry({ ...row, running: true, result: 'silence' }).outcomes.map(item => item.code)).toEqual(['running']);
     expect(wakeLogEntry({ ...row, result: 'silence' }).outcomes[0]?.code).toBe('quiet');
     const facts = wakeFacts('mail', true, { runId: OWNER, wrote: [], looked: [],
       sent: [{ messageId: '4', needs: 'unsure', text: 'private question', title: 'private title' }] }, 1);

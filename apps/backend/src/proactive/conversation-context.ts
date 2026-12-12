@@ -7,7 +7,7 @@ export interface ConversationSelection {
 }
 export interface ConversationSelectionStore {
   read(): Promise<ConversationSelection | undefined>;
-  select(selection: ConversationSelection): Promise<void>;
+  select(selection: ConversationSelection): Promise<boolean>;
 }
 export interface ProactiveConversationContext {
   select(owner: string, itemId: string): Promise<boolean>;
@@ -35,7 +35,7 @@ export function createProactiveConversationContext(
       const current = await selections.read();
       const age = current ? now().getTime() - current.selectedAt.getTime() : Infinity;
       if (!item.conversationState || current?.itemId.toLowerCase() !== item.id.toLowerCase() || age < 0 || age >= lifetimeMs) {
-        await selections.select({ itemId: item.id, selectedAt: now() });
+        if (!await selections.select({ itemId: item.id, selectedAt: now() })) return false;
       }
       // Refresh an already-running voice session without creating a response or history row.
       await Promise.all([...listeners].map(listener => listener()));

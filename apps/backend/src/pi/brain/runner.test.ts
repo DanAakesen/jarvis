@@ -859,7 +859,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
       notificationTitle: 'Please check this yourself', notificationBody: 'Open Chat for details.',
     });
-    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:missing_evidence:no_match']);
+    expect(settles.mock.calls.flatMap(([items]) => items)).toEqual([{
+      id: expect.any(String), noticeWakeId: t.gateway.wakes.at(-1)!.runId, outcome: 'held_notice_sent:missing_evidence:no_match',
+    }]);
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
     expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
   });

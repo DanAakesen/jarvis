@@ -56,6 +56,7 @@ const labels = {
   write_failed: 'A change failed.',
   unverified: 'Could not confirm a change.',
   quiet: 'Stayed quiet.',
+  running: 'Waiting for the final outcome.',
   unknown: 'No reliable outcome was recorded.',
 } as const;
 type Outcome = { code: keyof typeof labels; line: string; count: number; reason?: OutreachQuietReason };
@@ -69,7 +70,7 @@ export interface WakeLogEntry {
 }
 
 interface WakeEvidence {
-  id: string; at: Date; eventCount: number; scheduled: boolean; source: string | null;
+  id: string; at: Date; eventCount: number; scheduled: boolean; running?: boolean; source: string | null;
   facts: WakeFacts | null; turnOutcome: string | null; result: string | null;
   actions: { tool: string; certainty: string }[];
   events: { outcome: string }[];
@@ -86,6 +87,7 @@ export function wakeLogEntry(row: WakeEvidence): WakeLogEntry {
     if (prior) prior.count += count;
     else outcomes.push({ code, line: reason ? labels[code] + ' ' + outreachQuietLabels[reason] : labels[code], count, ...(reason ? { reason } : {}) });
   }
+  if (row.running) add('running');
   for (const action of row.actions) {
     if (action.certainty === 'failed') add('write_failed');
     else if (action.certainty !== 'confirmed') add('unverified');
