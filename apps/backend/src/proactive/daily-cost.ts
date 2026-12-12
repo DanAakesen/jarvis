@@ -1,3 +1,4 @@
+import { queryAzureActualCost } from '../operations/azure-cost.js';
 import { dayKey, localTimeLabel } from './time.js';
 
 interface ReportOptions {
@@ -12,22 +13,6 @@ interface ReportOptions {
 
 interface QueryResult {
   properties?: { columns?: { name: string }[]; rows?: unknown[][]; nextLink?: string | null };
-}
-
-export function queryAzureActualCost(
-  scope: string, from: string, to: string, token: string, fetcher: typeof fetch, signal: AbortSignal,
-  granularity: 'None' | 'Daily' = 'None', filter?: Record<string, unknown>,
-) {
-  return fetcher('https://management.azure.com' + scope +
-    '/providers/Microsoft.CostManagement/query?api-version=2025-03-01', {
-    method: 'POST', redirect: 'error', signal,
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      type: 'ActualCost', timeframe: 'Custom',
-      timePeriod: { from, to },
-      dataset: { granularity, ...(filter && Object.keys(filter).length ? { filter } : {}), aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } } },
-    }),
-  });
 }
 
 async function queryCost(scope: string, from: string, to: string, token: string, fetcher: typeof fetch, signal: AbortSignal) {

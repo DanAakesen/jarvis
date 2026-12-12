@@ -1,14 +1,24 @@
 import type { FastifyRequest } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig } from '../config.js';
 import {
   createMemoryWebSearchStore, createTavilyProvider, createWebSearchModule, WebSearchProviderError,
-  type WebSearchProvider, type WebSearchUsageStore,
+  type WebSearchCall, type WebSearchProvider, type WebSearchUsageStore,
 } from './web-search.js';
 
 const request = () => {
   const lines: Record<string, unknown>[] = [];
   const log = { info: (line: Record<string, unknown>) => lines.push(line), warn: () => {} };
   return { request: { log } as unknown as FastifyRequest, lines };
+};
+const recordingStore = (now?: () => Date): WebSearchUsageStore & { readonly calls: WebSearchCall[] } => {
+  const base = createMemoryWebSearchStore(now);
+  const calls: WebSearchCall[] = [];
+  return {
+    calls,
+    creditsUsedSince: (since) => base.creditsUsedSince(since),
+    async record(call) { calls.push(call); await base.record(call); },
+  };
 };
 const hit = { title: 'Library', url: 'https://example.org/library', snippet: 'Opens at 10.', page: '# Hours\n\n[Mon](https://example.org/m) 10-18 ![x](https://example.org/x.png)', date: '2026-05-04T08:00:00Z' };
 const run = (provider: WebSearchProvider | undefined, store: WebSearchUsageStore, input: object = { query: 'library hours' }, extra: { cap?: number; dailyCap?: number; timeoutMs?: number; now?: () => Date; signal?: AbortSignal } = {}) => {
@@ -91,6 +101,88 @@ describe('search_web', () => {
     }
     const broken: WebSearchProvider = { search: async () => { throw new Error('boom'); } };
     expect(await run(broken, createMemoryWebSearchStore()).result).toMatchObject({ status: 'unavailable', reason: 'provider_error' });
+  });
+
+  it('retries once on 5xx and succeeds inside 8 seconds, recording one ok row with two credits', async () => {
+    vi.useFakeTimers();
+    const store = recordingStore();
+    const send = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { setTimeout(() => resolve(new Response('{}', { status: 503 })), 1_500); }))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        setTimeout(() => resolve(new Response(JSON.stringify({ results: [{ title: 'Library', url: 'https://example.org/library', content: 'Opens at 10.' }], usage: { credits: 1 } }), { status: 200 })), 1_500);
+      }));
+    const provider = createTavilyProvider({ apiKey: 'test-key', fetch: send as unknown as typeof fetch });
+    const { result, lines } = run(provider, store);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await result).toMatchObject({ status: 'ok', results: [{ title: 'Library', url: 'https://example.org/library' }] });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(store.calls).toEqual([expect.objectContaining({ outcome: 'ok', credits: 2, results: 1, durationMs: 3_000 })]);
+    expect(await store.creditsUsedSince(new Date(0))).toBe(2);
+    expect(lines).toEqual([expect.objectContaining({ event: 'search_web.call', outcome: 'ok', credits: 2, attempts: 2 })]);
+  });
+
+  it('keeps a network-error retry inside the shared 8-second limit and counts both attempts on timeout', async () => {
+    vi.useFakeTimers();
+    const store = recordingStore();
+    const send = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((_resolve, reject) => { setTimeout(() => reject(new TypeError('network down')), 2_000); }))
+      .mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const provider = createTavilyProvider({ apiKey: 'test-key', fetch: send as unknown as typeof fetch });
+    const { result } = run(provider, store);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(await result).toMatchObject({ status: 'unavailable', reason: 'timeout' });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(store.calls).toEqual([expect.objectContaining({ outcome: 'timeout', credits: 2, results: 0, durationMs: 8_000 })]);
+  });
+
+  it('does not retry on 400, 401, 429, 432 or 433 refusals and counts zero credits', async () => {
+    for (const [status, reason] of [[400, 'provider_error'], [401, 'provider_error'], [429, 'rate_limited'], [432, 'quota_exhausted'], [433, 'quota_exhausted']] as const) {
+      const store = recordingStore();
+      const send = vi.fn(async () => new Response('{}', { status }));
+      const provider = createTavilyProvider({ apiKey: 'test-key', fetch: send as unknown as typeof fetch });
+      expect(await run(provider, store).result).toMatchObject({ status: 'unavailable', reason });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(store.calls).toEqual([expect.objectContaining({ outcome: reason, credits: 0, results: 0 })]);
+    }
+  });
+
+  it('does not retry when fewer than 3 seconds remain inside the 8-second limit, and counts one credit', async () => {
+    vi.useFakeTimers();
+    const store = recordingStore();
+    const send = vi.fn(() => new Promise<Response>((resolve) => { setTimeout(() => resolve(new Response('{}', { status: 502 })), 5_500); }));
+    const provider = createTavilyProvider({ apiKey: 'test-key', fetch: send as unknown as typeof fetch });
+    const { result } = run(provider, store);
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(await result).toMatchObject({ status: 'unavailable', reason: 'provider_error' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(store.calls).toEqual([expect.objectContaining({ outcome: 'provider_error', credits: 1, results: 0, durationMs: 5_500 })]);
+  });
+
+  it('does not start a retry when the caller cancels during or right as the first attempt fails', async () => {
+    const caller = new AbortController();
+    const store = recordingStore();
+    const search = vi.fn(async () => {
+      caller.abort();
+      throw new WebSearchProviderError('provider_error', { retryable: true, mayHaveCharged: true });
+    });
+    await expect(run({ search }, store, undefined, { signal: caller.signal }).result).rejects.toThrow('provider_error');
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(store.calls).toEqual([expect.objectContaining({ outcome: 'aborted', credits: 1, results: 0 })]);
+  });
+
+  it('skips retry when the failed first attempt reaches the remaining daily credit cap', async () => {
+    const store = recordingStore();
+    await store.record({ outcome: 'ok', credits: 4, results: 1, durationMs: 100 });
+    const search = vi.fn(async () => { throw new WebSearchProviderError('provider_error', { retryable: true, mayHaveCharged: true }); });
+    expect(await run({ search }, store, undefined, { cap: 100, dailyCap: 5 }).result).toMatchObject({ status: 'unavailable', reason: 'provider_error' });
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(await store.creditsUsedSince(new Date(0))).toBe(5);
+  });
+
+  it('defaults config caps to 2,000 monthly and 150 daily credits and accepts overrides', () => {
+    expect(loadConfig({}).webSearch).toEqual({ monthlyCreditCap: 2_000, dailyCreditCap: 150 });
+    expect(loadConfig({ JARVIS_WEB_SEARCH_MONTHLY_CREDIT_CAP: '2500', JARVIS_WEB_SEARCH_DAILY_CREDIT_CAP: '200' }).webSearch)
+      .toEqual({ monthlyCreditCap: 2_500, dailyCreditCap: 200 });
   });
 });
 
