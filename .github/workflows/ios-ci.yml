@@ -3,6 +3,12 @@ name: iOS CI
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run the full Simulator tap-through and design/legibility pictures on Pro and Pro Max
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: '17 3 * * *'
 
@@ -12,12 +18,14 @@ permissions:
 jobs:
   app:
     name: iPhone app builds
-    # The full iPhone app with every target it embeds must build before merge. A pull request that changes the
-    # app's Swift sources also runs the Simulator tap test (JarvisUITests, #2395); every other run is compile only.
+    # Fast lane (every PR push via CI, and manual dispatch without full=true): compiles the full iPhone app with every
+    # embedded target, checks built icons, and runs the fast Simulator view-type size guard (#2465, #2471).
+    # Full lane (manual dispatch with full=true, and the nightly schedule on main): builds for testing and runs the
+    # full Simulator tap-through and design/legibility pictures on Pro and Pro Max (#2395, #2435, #2455, #2471).
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-26
-    # A slow macOS runner builds in about 14 minutes; the tap test, which opens every page (#2435), the design
-    # pictures and the legibility pictures again on a Pro Max (#2455) take up to 65 more.
+    # Fast lane compiles and runs the single-Simulator view-type probe; full lane adds the tap-through and Pro Max
+    # pictures, which can take up to 65 more minutes on a slow runner.
     timeout-minutes: 85
     concurrency:
       group: ios-app-build-${{ github.event.pull_request.number || github.ref }}
@@ -32,31 +40,36 @@ jobs:
           echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $RUNNER_TEMP/xcodegen.zip" | shasum --check
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-      - name: Decide whether the navigation tap test runs
-        id: navigation
+      - name: Select iPhone CI lane
+        id: lane
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FULL: ${{ inputs.full }}
         run: |
-          # Only pull requests that change the app's Swift sources (apps/ios/Jarvis/), the navigation model, the UI
-          # test or this setup pay for the Simulator run. The pull request check is the gate; TestFlight does not run it.
-          RUN=false
-          if [[ -n "$BASE" ]] && git fetch --no-tags --depth=1 origin "$BASE"             && git diff --name-only "$BASE" HEAD | grep -qE '^(apps/ios/Jarvis/|apps/ios/Shared/JarvisNavigationModel\.swift|apps/ios/Tests/UITests/|apps/ios/project\.yml|\.github/scripts/ios_navigation_tap_test\.sh|\.github/workflows/ios-ci\.yml)'; then
-            RUN=true
+          # Full lane runs only on nightly schedule or manual dispatch with full=true (never on ordinary PR pushes,
+          # including when ci.yml calls this workflow via workflow_call).
+          FULL=false
+          if [[ "$EVENT_NAME" == "schedule" || ( "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_FULL" == "true" ) ]]; then
+            FULL=true
           fi
-          echo "Navigation tap test: $RUN"
-          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "iPhone CI lane: $([[ "$FULL" == "true" ]] && echo full || echo fast) (event=$EVENT_NAME, full=$INPUT_FULL)"
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
       - name: Build the iPhone app for the simulator
         working-directory: apps/ios
         env:
-          ACTION: ${{ steps.navigation.outputs.run == 'true' && 'build-for-testing' || 'build' }}
+          ACTION: ${{ steps.lane.outputs.full == 'true' && 'build-for-testing' || 'build' }}
         run: |
           set -o pipefail
           xcodegen generate
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO "$ACTION" | tee "$RUNNER_TEMP/phone-build.log"
       - name: Check the built app's icons
         run: python3 .github/scripts/check_ios_icons.py --app "$RUNNER_TEMP/PhoneBuild/Build/Products/Debug-iphonesimulator/Jarvis.app"
+      - name: Check view-type sizes in the Simulator
+        if: steps.lane.outputs.full != 'true'
+        timeout-minutes: 15
+        run: bash .github/scripts/ios_navigation_tap_test.sh "$RUNNER_TEMP/PhoneBuild" "$RUNNER_TEMP/navigation" --built --view-types-only
       - name: Tap the bottom navigation in the Simulator
-        if: steps.navigation.outputs.run == 'true'
+        if: steps.lane.outputs.full == 'true'
         # Booting the Simulator and preparing the UI test alone took 11 minutes on a slow runner, and the test opens
         # every page as well (#2435), then takes the primary legibility pictures again on a Pro Max (#2455); a slow
         # runner took 32 minutes for the tests alone.
@@ -69,9 +82,18 @@ jobs:
           name: iphone-app-build-log
           path: ${{ runner.temp }}/phone-build.log
           retention-days: 7
+      - name: Upload view-type guard logs
+        if: ${{ failure() && steps.lane.outputs.full != 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: iphone-view-type-guard
+          path: |
+            ${{ runner.temp }}/navigation/view-types.log
+            ${{ runner.temp }}/navigation/crash-reports
+          retention-days: 7
       - name: Upload navigation tap test results
         # Also after a timeout, so the pictures taken so far are kept.
-        if: ${{ always() && steps.navigation.outputs.run == 'true' }}
+        if: ${{ always() && steps.lane.outputs.full == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: iphone-navigation-tap-test
