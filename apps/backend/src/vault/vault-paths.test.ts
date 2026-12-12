@@ -6,8 +6,8 @@ import { taskLineVersion } from '../proactive/todo-file.js';
 import { createMemoryProactiveTodoReceiptStore } from '../proactive/todo-store.js';
 import { createProactiveTodoWriter } from '../proactive/todo-writer.js';
 import type { FindingsStoredContext } from '../proactive/types.js';
-import { VaultWriteConflictError } from './github-client.js';
-import { createVaultModule, taskWriteHelpers, type VaultIndexChange } from './index.js';
+import { VaultWriteConflictError, type VaultMoveOptions } from './github-client.js';
+import { createVaultModule, taskWriteHelpers, type VaultIndexChange, type VaultLogFields } from './index.js';
 import { applyPreferenceOperations, emptyNotesPreferences } from './notes-preferences.js';
 import { VAULT_TASK_LIST_PATHS, LEGACY_VAULT_TASK_LIST_PATHS } from './task-paths.js';
 import { createTaskWriter } from './task-writes.js';
@@ -34,12 +34,14 @@ function memoryVault(initial: Record<string, string>) {
       expectedSha: string,
       _message: string,
       _signal: AbortSignal,
-      expectedTargetSha?: string,
+      moveOptions?: VaultMoveOptions,
     ) => {
+      const expectedTargetSha = moveOptions?.expectedTargetSha;
       const targetOk = expectedTargetSha === undefined ? !files.has(to) : shaOf(to) === expectedTargetSha.toLowerCase();
       if (shaOf(from) !== expectedSha.toLowerCase() || !targetOk) throw new VaultWriteConflictError();
+      const next = moveOptions?.reuseSourceBlob ? files.get(from)! : content;
       files.delete(from);
-      files.set(to, content);
+      files.set(to, next);
       return 'd'.repeat(40);
     }),
   };
@@ -62,6 +64,7 @@ describe('vault paths', () => {
     const writer = createTaskWriter({ ...taskWriteHelpers, client: vault as never, onWrite: () => {}, log: () => {} });
     expect((await writer.create({ text: 'Buy milk' }, signal)).path).toBe(VAULT_TASK_LIST_PATHS.personal);
     expect((await writer.create({ text: 'Plan sprint', scope: 'work' }, signal)).path).toBe(VAULT_TASK_LIST_PATHS.work);
+    expect(vault.files.get(VAULT_TASK_LIST_PATHS.work)).toBe('# Work tasks\n\n- [ ] Plan sprint\n');
     expect([...vault.files.keys()].sort()).toEqual([VAULT_TASK_LIST_PATHS.personal, VAULT_TASK_LIST_PATHS.work]);
   });
 
@@ -122,6 +125,7 @@ describe('vault paths', () => {
     await module.synchronize(signal);
 
     expect(vault.move).toHaveBeenCalledTimes(2);
+    expect(vault.move.mock.calls.every(call => call[6]?.reuseSourceBlob === true)).toBe(true);
     expect(vault.files.has(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(false);
     expect(vault.files.has(LEGACY_VAULT_TASK_LIST_PATHS.work)).toBe(false);
     expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe(personalBody);
@@ -145,7 +149,7 @@ describe('vault paths', () => {
     const legacyOnlyLine = '- [ ] Buy milk 🆔 m999';
     const targetOnlyLine = '- [ ] Book flights';
     const vault = memoryVault({
-      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: `# Task inbox\n\n${sharedLine}\n${legacyOnlyLine}\nKeep receipt in folder.\n`,
+      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: `# Inbox\n\n${sharedLine}\n${legacyOnlyLine}\nKeep receipt in folder.\n`,
       [VAULT_TASK_LIST_PATHS.personal]: `# Personal tasks\n\n${targetOnlyLine}\n${sharedLine}\n`,
     });
     const module = createVaultModule({
@@ -160,10 +164,79 @@ describe('vault paths', () => {
     expect(vault.files.has(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(false);
     const merged = vault.files.get(VAULT_TASK_LIST_PATHS.personal)!;
     expect(merged.startsWith('# Personal tasks\n')).toBe(true);
-    expect(merged).not.toContain('# Task inbox');
+    expect(merged).not.toContain('# Inbox');
     expect(merged).toContain(targetOnlyLine);
     expect(merged).toContain(legacyOnlyLine);
     expect(merged).toContain('Keep receipt in folder.');
     expect(merged.match(/Pay rent/gu)).toHaveLength(1);
+  });
+
+  it('leaves both notes untouched and logs once when the same stable id differs between legacy and target notes', async () => {
+    const legacyBody = '# Task inbox\n\n- [x] Water balcony plants 🆔 t100 ✅ 2026-12-12\n';
+    const targetBody = '# Personal tasks\n\n- [ ] Water balcony plants 🆔 t100\n';
+    const vault = memoryVault({
+      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: legacyBody,
+      [VAULT_TASK_LIST_PATHS.personal]: targetBody,
+    });
+    const logs: Array<{ event: string; fields: VaultLogFields }> = [];
+    const module = createVaultModule({
+      client: vault as never,
+      indexStore: indexStoreFake(),
+      memoryStore: { getSourceMessage: vi.fn() },
+      log: (event, fields) => { logs.push({ event, fields }); },
+    });
+
+    await module.synchronize(signal);
+    const readsAfterFirstSync = vault.read.mock.calls.length;
+    await module.synchronize(signal);
+
+    expect(vault.move).not.toHaveBeenCalled();
+    expect(vault.write).not.toHaveBeenCalled();
+    expect(vault.read).toHaveBeenCalledTimes(readsAfterFirstSync);
+    expect(vault.files.get(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(legacyBody);
+    expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe(targetBody);
+    const writeLogs = logs.filter(({ event }) => event === 'vault.write');
+    expect(writeLogs).toEqual([{ event: 'vault.write', fields: { outcome: 'refused', folder: 'Personal' } }]);
+  });
+
+  it('preserves repeated plain lines and indented identical sub-tasks under separate parents during merge', async () => {
+    const legacyBody = [
+      '# Task inbox',
+      '',
+      '- [ ] Check meter',
+      '- [ ] Check meter',
+      '- [ ] Parent alpha',
+      '  - [ ] Review checklist',
+      '- [ ] Parent beta',
+      '  - [ ] Review checklist',
+      '',
+    ].join('\n');
+    const targetBody = '# Personal tasks\n\n- [ ] Check meter\n- [ ] Review checklist\n';
+    const vault = memoryVault({
+      [LEGACY_VAULT_TASK_LIST_PATHS.personal]: legacyBody,
+      [VAULT_TASK_LIST_PATHS.personal]: targetBody,
+    });
+    const module = createVaultModule({
+      client: vault as never,
+      indexStore: indexStoreFake(),
+      memoryStore: { getSourceMessage: vi.fn() },
+    });
+
+    await module.synchronize(signal);
+
+    expect(vault.move).toHaveBeenCalledTimes(1);
+    expect(vault.files.has(LEGACY_VAULT_TASK_LIST_PATHS.personal)).toBe(false);
+    expect(vault.files.get(VAULT_TASK_LIST_PATHS.personal)).toBe([
+      '# Personal tasks',
+      '',
+      '- [ ] Check meter',
+      '- [ ] Review checklist',
+      '- [ ] Check meter',
+      '- [ ] Parent alpha',
+      '  - [ ] Review checklist',
+      '- [ ] Parent beta',
+      '  - [ ] Review checklist',
+      '',
+    ].join('\n'));
   });
 });

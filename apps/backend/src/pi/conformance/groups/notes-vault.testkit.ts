@@ -68,14 +68,16 @@ export function createMemoryVault(): MemoryVault {
       files.set(path, content);
       return commit(path, message);
     },
-    async move(from, to, content, expectedSha, message, signal, expectedTargetSha) {
+    async move(from, to, content, expectedSha, message, signal, moveOptions) {
       signal.throwIfAborted();
+      const expectedTargetSha = moveOptions?.expectedTargetSha;
       const targetMatches = expectedTargetSha === undefined
         ? !files.has(to)
         : shaOf(to) === expectedTargetSha.toLowerCase();
       if (shaOf(from) !== expectedSha.toLowerCase() || !targetMatches) throw new VaultWriteConflictError();
+      const next = moveOptions?.reuseSourceBlob ? files.get(from)! : content;
       files.delete(from);
-      files.set(to, content);
+      files.set(to, next);
       return commit(to, message);
     },
     async delete(path, sha, message, signal) {

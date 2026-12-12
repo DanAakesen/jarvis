@@ -34,6 +34,11 @@ export interface VaultTreeRewrite<T> {
   readonly result: T;
 }
 
+export interface VaultMoveOptions {
+  readonly expectedTargetSha?: string;
+  readonly reuseSourceBlob?: boolean;
+}
+
 export interface VaultTreeSnapshot {
   readonly treeSha: string;
   readonly files: readonly VaultTreeFile[];
@@ -303,6 +308,7 @@ export function createGitHubVaultClient(options: {
     /**
      * Renames one note as a single commit through the Git Data API; the source must still match expectedSha.
      * When expectedTargetSha is omitted the target must not exist; when supplied it must match the target at HEAD (atomic merge-move).
+     * When reuseSourceBlob is true, the destination reuses the source blob SHA byte for byte instead of writing decoded text.
      */
     async move(
       from: string,
@@ -311,11 +317,16 @@ export function createGitHubVaultClient(options: {
       expectedSha: string,
       message: string,
       signal: AbortSignal,
-      expectedTargetSha?: string,
+      moveOptions?: VaultMoveOptions,
     ): Promise<string> {
+      const expectedTargetSha = moveOptions?.expectedTargetSha;
+      const reuseSourceBlob = moveOptions?.reuseSourceBlob === true;
       if (!/^[\da-f]{40}$/iu.test(expectedSha)) throw new TypeError('Invalid vault note version');
       if (expectedTargetSha !== undefined && !/^[\da-f]{40}$/iu.test(expectedTargetSha)) {
         throw new TypeError('Invalid target vault note version');
+      }
+      if (reuseSourceBlob && expectedTargetSha !== undefined) {
+        throw new TypeError('Cannot reuse the source blob when merging into an existing target');
       }
       const repository = `/repos/${VAULT_REPOSITORY}/git`;
       const sha = (value: unknown): string => {
@@ -334,10 +345,13 @@ export function createGitHubVaultClient(options: {
         ? target === null
         : target?.sha === expectedTargetSha.toLowerCase();
       if (source?.sha !== expectedSha.toLowerCase() || !targetMatches) throw new VaultWriteConflictError();
+      const destination = reuseSourceBlob
+        ? { path: to, mode: '100644', type: 'blob', sha: source.sha }
+        : { path: to, mode: '100644', type: 'blob', content };
       const tree = await request(`${repository}/trees`, signal, {
         base_tree: baseTree,
         tree: [
-          { path: to, mode: '100644', type: 'blob', content },
+          destination,
           { path: from, mode: '100644', type: 'blob', sha: null },
         ],
       }, maxContentsResponseBytes, 'POST');

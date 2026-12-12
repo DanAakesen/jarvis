@@ -840,9 +840,9 @@ function setTaskText(content: string, path: string, line: number, text: string, 
   return { status: 'changed', content: parts.join(''), version: reread.version, done: todo.done };
 }
 
-/** Appends one checkbox line to a task note; a missing note starts as an Inbox. Null when the note ends inside a code fence. */
-function appendVaultTask(existing: string | null, taskLine: string): { content: string; line: number } | null {
-  if (existing === null) return { content: `# Inbox\n\n${taskLine}\n`, line: 3 };
+/** Appends one checkbox line to a task note; a missing note starts with its list heading. Null when the note ends inside a code fence. */
+function appendVaultTask(existing: string | null, taskLine: string, heading = 'Personal tasks'): { content: string; line: number } | null {
+  if (existing === null) return { content: `# ${heading}\n\n${taskLine}\n`, line: 3 };
   if (!isTodoFileWritable(existing)) return null;
   const ending = existing.includes('\r\n') ? '\r\n' : '\n';
   const base = existing && !existing.endsWith('\n') ? `${existing}${ending}` : existing;
@@ -1091,6 +1091,7 @@ export function createVaultModule(options: {
   const pendingVaultDeletions = new Set<string>();
   let folderChangeActive = false;
   let checkedLegacyTaskState = false;
+  const skippedLegacyTaskRenames = new Map<string, string>();
   let graphCache: { readonly key: string; readonly value: Promise<KnowledgeGraph> } | undefined;
 
   async function memorySettings() {
@@ -1236,8 +1237,9 @@ export function createVaultModule(options: {
       tree,
       client: options.client,
       signal,
+      skipped: skippedLegacyTaskRenames,
       log: (_event, data) => log('vault.write', {
-        outcome: data.outcome === 'error' ? 'error' : 'ok',
+        outcome: data.outcome === 'error' ? 'error' : data.outcome === 'refused' ? 'refused' : 'ok',
         folder: data.scope === 'work' ? 'Work' : 'Personal',
       }),
     });

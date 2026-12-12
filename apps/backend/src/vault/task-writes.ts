@@ -215,7 +215,7 @@ export interface TaskWriterOptions {
     content: string, path: string, line: number, text: string, version: string,
     edit: { newText: string; scope?: TaskScope | undefined; due?: string | null | undefined; time?: string | null | undefined; priority?: 'high' | 'medium' | 'normal' | undefined; remindAtDue?: boolean | undefined; notes?: string | undefined; timeZone?: string | undefined },
   ) => TextChange;
-  appendVaultTask: (existing: string | null, taskLine: string) => { content: string; line: number } | null;
+  appendVaultTask: (existing: string | null, taskLine: string, heading?: string) => { content: string; line: number } | null;
   vaultTaskId: (path: string, line: number) => string;
   loggedFolder: (path: string) => string;
   onWrite: () => void;
@@ -456,7 +456,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
             const existing = current.content.split(/\r?\n/u).findIndex((line) => new RegExp(`🆔\\s*${stableId}(?![a-z\\d-])`, 'iu').test(line));
             if (existing >= 0) return persisted(current.content, path, existing + 1, null);
           }
-          const next = options.appendVaultTask(current?.content ?? null, taskLine);
+          const next = options.appendVaultTask(current?.content ?? null, taskLine, vaultTaskListLabel(input.scope));
           if (!next) throw new TaskWriteError(400, `The ${vaultTaskListLabel(input.scope)} note ends inside a code block, so nothing was added.`);
           checkSize(next.content, true);
           const result = persisted(next.content, path, next.line, null);
