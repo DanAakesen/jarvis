@@ -33,6 +33,8 @@ enum JarvisShellMetrics {
     /// the selection line in its middle, over the page dimmed by `wheelBacking` (never under its floor) and blurred by
     /// at least the thin material.
     static let wheelVisibleRows: CGFloat = 7
+    /// The wheel titles' inset from the screen's sides.
+    static let wheelInset: CGFloat = 28
     static let wheelTopClearance: CGFloat = 24
     static let wheelRow: CGFloat = 52
     static let wheelTitle: CGFloat = 30
@@ -51,12 +53,17 @@ enum JarvisWheelEmphasis {
     static let smallestScale: CGFloat = 0.55
     /// The opacity of a title two or more rows away.
     static let faintestOpacity: Double = 0.45
-    /// The accent light (#2455): a soft blur of the accent behind the title, its opacity in the dark and light themes
-    /// at full strength, how far it reaches past the title and how soft it is.
-    static let lightOpacityDark: Double = 0.5
-    static let lightOpacityLight: Double = 0.34
-    static let lightSpread: CGFloat = 14
-    static let lightRadius: CGFloat = 16
+    /// The accent light (#2455): a halo of the accent behind and around the title in two layers, a brighter core
+    /// close to the title and a wide soft glow around it. The opacity is the core's at full strength in the dark and
+    /// light themes; the glow takes `lightGlowShare` of it. Spread is how far each layer reaches past the title
+    /// (sideways, then up and down) and radius how soft it is.
+    static let lightOpacityDark: Double = 0.82
+    static let lightOpacityLight: Double = 0.56
+    static let lightGlowShare: Double = 0.55
+    static let lightCoreSpread = CGSize(width: 12, height: 2)
+    static let lightCoreRadius: CGFloat = 10
+    static let lightGlowSpread = CGSize(width: 34, height: 16)
+    static let lightGlowRadius: CGFloat = 24
     /// The least share of the light that shows at Glow 0. Glow tunes the light between this and full strength.
     static let lightFloor: Double = 0.6
     /// How strongly the selected title takes the accent.
@@ -442,7 +449,6 @@ struct JarvisMoreSheet: View {
                 .accessibilityHidden(true)
             wheel
                 .frame(height: wheelHeight)
-                .padding(.horizontal, 28)
                 .padding(.top, wheelTop)
         }
         .frame(height: navigationTop, alignment: .top)
@@ -496,7 +502,9 @@ struct JarvisMoreSheet: View {
             .scrollTargetBehavior(.viewAligned)
             .scrollPosition(id: $selected, anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
             .scrollDisabled(shell?.lifted != nil)
-            // The first and last titles can reach the selection line.
+            // The side inset is a content margin of a scroll view that spans the screen, so the accent light's halo
+            // is never cut off at the wheel's sides. The first and last titles can reach the selection line.
+            .contentMargins(.horizontal, JarvisShellMetrics.wheelInset, for: .scrollContent)
             .contentMargins(.top, line - row / 2, for: .scrollContent)
             .contentMargins(.bottom, max(0, height - line - row / 2), for: .scrollContent)
             .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.12),
@@ -538,18 +546,26 @@ struct JarvisMoreSheet: View {
             }
             .background {
                 if isEnabled {
-                    // The accent light: a soft blur of the accent behind the title, faded in by the same closeness as
-                    // the size, so it follows each title into and out of the selection line.
-                    Capsule()
-                        .fill(palette.accent.opacity(light))
-                        .padding(.horizontal, -JarvisWheelEmphasis.lightSpread)
-                        .blur(radius: JarvisWheelEmphasis.lightRadius)
-                        .visualEffect { content, proxy in
-                            content.opacity(isStatic ? (isSettled ? 1 : 0)
-                                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row))))
-                        }
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    // The accent light: a halo of the accent behind and around the title, faded in by the same
+                    // closeness as the size, so it follows each title into and out of the selection line.
+                    ZStack {
+                        Capsule()
+                            .fill(palette.accent.opacity(light * JarvisWheelEmphasis.lightGlowShare))
+                            .padding(.horizontal, -JarvisWheelEmphasis.lightGlowSpread.width)
+                            .padding(.vertical, -JarvisWheelEmphasis.lightGlowSpread.height)
+                            .blur(radius: JarvisWheelEmphasis.lightGlowRadius)
+                        Capsule()
+                            .fill(palette.accent.opacity(light))
+                            .padding(.horizontal, -JarvisWheelEmphasis.lightCoreSpread.width)
+                            .padding(.vertical, -JarvisWheelEmphasis.lightCoreSpread.height)
+                            .blur(radius: JarvisWheelEmphasis.lightCoreRadius)
+                    }
+                    .visualEffect { content, proxy in
+                        content.opacity(isStatic ? (isSettled ? 1 : 0)
+                            : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row))))
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }
             if let note {

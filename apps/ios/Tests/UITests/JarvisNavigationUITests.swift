@@ -197,15 +197,20 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at
-    /// its top, and the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0). For each, the busy
-    /// Health overview with its action bar, tab bar and the dock floating over it, then the open More wheel over the
-    /// same page with the light on its selected title. Then the Calendar's day view, which must show five days from
-    /// today and move by five with a swipe. Synthetic fixture data only.
+    /// its top, the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0), and last the primary set,
+    /// `device-profile-a`: a saved mix seen on a phone (dark, Glass 100, Frost 10, Gradient 7, Glow full, a custom card
+    /// glow, density cosy, corners 48). For each, the dock over Home, the busy Health overview with its action bar,
+    /// tab bar and the dock floating over it, then the open More wheel over the same page with the light on its
+    /// selected title. Then, still in the primary set, the Calendar's day view, which must show five days from today
+    /// and move by five with a swipe. Synthetic fixture data only.
     func testLegibilityPictures() {
-        for material in ["lowest", "highest", "thinnest"] {
+        for material in ["lowest", "highest", "thinnest", "device-profile-a"] {
             app.terminate()
             launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture",
-                    "--appearance-material=\(material)"])
+                    "--appearance-material=\(material)"]
+                   + (material == "device-profile-a" ? ["--appearance-audit=\(material)"] : []))
+            _ = waitUntil(timeout: 1) { false }
+            picture("legibility-\(material)-home-dock")
             openFromWheel("navigation.health", picture: nil)
             if !element("health.overview.logMeal").waitForExistence(timeout: 20) { attachTree("\(material)-no-health") }
             _ = waitUntil(timeout: 2) { false }
@@ -226,14 +231,14 @@ final class JarvisNavigationUITests: XCTestCase {
             .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.day.'"))
         XCTAssertEqual(heads.count, 5, "The day view does not show five days")
         let first = heads.firstMatch.identifier
-        picture("legibility-calendar-days")
+        picture("legibility-device-profile-a-calendar-days")
         // A sideways swipe across the hours moves the five days on by five; Today brings them back.
         let bounds = app.frame
         point(bounds.maxX - 40, bounds.midY).press(forDuration: 0.05, thenDragTo: point(bounds.minX + 60, bounds.midY),
                                                    withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0.1)
         XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier != first }, "A swipe did not move the days")
         XCTAssertEqual(heads.count, 5, "The day view does not show five days after a swipe")
-        picture("legibility-calendar-days-next")
+        picture("legibility-device-profile-a-calendar-days-next")
         tapElement("calendar.today")
         XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier == first }, "Today did not bring back today")
     }

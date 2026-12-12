@@ -78,6 +78,9 @@ private enum JarvisAppearanceAudit: String {
     case lightCompact = "light-compact"
     case darkSpacious = "dark-spacious"
     case darkComposer = "dark-composer-radius"
+    /// The density and corners of a saved appearance seen on a phone (#2455); its material settings come with
+    /// `--appearance-material=device-profile-a`.
+    case deviceProfileA = "device-profile-a"
 
     static var launchArgument: Self? {
         let arguments = ProcessInfo.processInfo.arguments
@@ -92,6 +95,7 @@ private enum JarvisAppearanceAudit: String {
         case .lightCompact: .init(density: .compact, radius: 0, motionScale: 0)
         case .darkSpacious: .init(density: .spacious, radius: 24, motionScale: 0)
         case .darkComposer: .init(radius: 8, motionScale: 0)
+        case .deviceProfileA: .init(density: .cosy, radius: 48, motionScale: 1)
         }
     }
 

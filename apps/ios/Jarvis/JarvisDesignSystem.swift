@@ -140,9 +140,10 @@ private struct JarvisDesignRoot: ViewModifier {
         #endif
     }
 
-    /// Simulator pictures pick appearance extremes with `--appearance-material=lowest|highest|thinnest` without writing
-    /// the owner's settings (#2455): every setting at 0, every setting at its top, and the most see-through mix (Glass
-    /// at its top with Frost, Gradient and Glow at 0).
+    /// Simulator pictures pick appearance settings with `--appearance-material=` without writing the owner's settings
+    /// (#2455): `lowest` every setting at 0, `highest` every setting at its top, `thinnest` the most see-through mix
+    /// (Glass at its top with Frost, Gradient and Glow at 0), and `device-profile-a` a saved mix seen on a phone
+    /// (Glass 100, Frost 10, Gradient 7, Glow full, a custom card glow).
     private static var launchMaterial: JarvisMaterialSettings? {
         #if DEBUG && targetEnvironment(simulator)
         guard let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--appearance-material=") })?
@@ -151,6 +152,8 @@ private struct JarvisDesignRoot: ViewModifier {
         case "lowest": return JarvisMaterialSettings(["gradient": 0, "frost": 0, "glass": 0], glowStrength: 0)
         case "highest": return JarvisMaterialSettings(["gradient": 100, "frost": 100, "glass": 100], glowStrength: 1)
         case "thinnest": return JarvisMaterialSettings(["gradient": 0, "frost": 0, "glass": 100], glowStrength: 0)
+        case "device-profile-a":
+            return JarvisMaterialSettings(["gradient": 7, "frost": 10, "glass": 100], glow: .custom, glowStrength: 1)
         default: return nil
         }
         #else
