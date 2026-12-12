@@ -1234,6 +1234,15 @@ describe('structured log export', () => {
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });
 
+  it('logs a meal estimate as outcome, model and tokens only', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    const fields = { outcome: 'estimated', model: 'gpt-6-luna', inputTokens: 900, outputTokens: 120 };
+    logger.info({ ...fields, image: 'private-image', name: 'private-meal', energyKcal: 640 }, 'health.meal_estimate');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'health.meal_estimate', ...fields });
+  });
+
   it('exports watch metadata without images, summaries, comments, or watch instructions', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
