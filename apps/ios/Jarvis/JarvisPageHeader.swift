@@ -178,7 +178,8 @@ struct JarvisPageHeaderContent: View {
     let content: AnyView
 
     var body: some View {
-        content.jarvisPageHeader { header }
+        // The header is already erased by the scaffold; attach it as it is rather than erase it a second time.
+        content.modifier(JarvisPageHeaderModifier(header: header))
     }
 }
 

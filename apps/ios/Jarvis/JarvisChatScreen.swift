@@ -374,15 +374,15 @@ struct JarvisChatScreen: View {
                                 JarvisChatDayDivider(label: label)
                                     .accessibilityIdentifier("chat.day.\(row.id)")
                             }
-                            // A message is its own type (#2454): inside the transcript's type it made the conversation
-                            // too large to build safely on the phone. Every row has the same type, so rows still diff.
                             messageRow(row)
-                                .jarvisTypeBoundary()
                                 .id(row.message.id)
                             if !row.unansweredTools.isEmpty && !model.isSending {
                                 completedTools(row.unansweredTools, messageID: "unanswered-\(row.id)")
                             }
                         }
+                        // The messages are their own type (#2454): inside the transcript's type they made the
+                        // conversation too large to build safely on the phone. Erased once, as a list, never per row.
+                        .jarvisTypeBoundary()
                         if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
                             JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                 if model.isSending, let startedAt = model.turnStartedAt {

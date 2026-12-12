@@ -199,9 +199,11 @@ struct JarvisSettingsArea: View {
                 if isSearching {
                     searchResults.jarvisTypeBoundary()
                 } else {
+                    // The groups are erased once, as a list, never per group: each group keeps its own diffing.
                     ForEach(JarvisSettingsGroupID.allCases) { group in
-                        groupPanel(group).jarvisTypeBoundary()
+                        groupPanel(group)
                     }
+                    .jarvisTypeBoundary()
                     Text(JarvisSettingsCopy.footnote)
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(JarvisTextTone.secondary.style)
