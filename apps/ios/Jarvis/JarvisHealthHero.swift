@@ -163,10 +163,10 @@ struct JarvisHealthBarChart: View {
                 HStack(alignment: .top) {
                     (
                         Text(values.headline(selected: selected).map(format) ?? "—")
-                            .jarvisType(prominentHeadline ? .title : .heading)
+                            .font(JarvisFont.font(prominentHeadline ? .title : .heading))
                             .foregroundColor(prominentHeadline ? JarvisPalette.shared.primaryColor : .primary)
                         + Text(" \(unit) · \(caption)")
-                            .jarvisType(.caption)
+                            .font(JarvisFont.font(.caption))
                             .foregroundColor(.secondary)
                     )
                     .fixedSize(horizontal: false, vertical: true)
