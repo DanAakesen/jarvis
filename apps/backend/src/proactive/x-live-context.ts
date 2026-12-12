@@ -123,6 +123,10 @@ export function createLiveXContext() {
         expiry,
       });
     },
+    scoringText(id: string) {
+      const entry = pending.get(id);
+      return entry ? [entry.text.slice(0, 220), entry.quotedText?.slice(0, 160)].filter(Boolean).join(' ') : undefined;
+    },
     take(events: readonly Pick<QueuedEvent, 'source' | 'kind' | 'detail'>[]): string[] { return render(events, true); },
     /** The same sections without using them up, for a PI rehearsal: the text stays for the real review and nothing is marked. */
     peek(events: readonly Pick<QueuedEvent, 'source' | 'kind' | 'detail'>[]): string[] { return render(events, false); },

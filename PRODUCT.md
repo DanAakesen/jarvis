@@ -81,6 +81,8 @@ Answer for the current Copenhagen day: kcal logged, kcal left and protein still 
 
 ### Proactive
 
+Jarvis derives what matters from the whole priorities note, linked notes and allowed evidence. It keeps the reason, supporting revisions, what would change the next move, when to check again and when to stop. No setup list is required. Ask in Chat what is being watched, why, or to correct or stop it. A stopped question stays stopped. An important change deserves one timely line with its consequence and source link.
+
 Manage People and topics on X from Proactive on iPhone. Each person needs a handle and a description of what matters. Jarvis receives every post a saved person writes (not reposts or replies) and tells Dan only what matters against that description. Topics use the description alone. Because X bills per post, Jarvis receives at most the owner's daily cap of posts (default 100 per UTC day, changed in Chat) and then pauses X until the next UTC day, which the Proactive status says. Dan can also ask Jarvis in Chat or Voice to look up a named person's public X handle and add the person or a specific topic to the shared list. Delivery is Inbox only unless Dan selects or asks for a phone notification.
 
 Keep Findings distinct from the owner's Jarvis Inbox section in Proactive on iPhone, Windows desktop and web. List open notes with All, Work and Personal filters. Preserve explicit scope and leave old unscoped items unclassified; do not infer scope from their contents or paths.
