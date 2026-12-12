@@ -121,7 +121,7 @@ const events = new Set([
   'pc_act.step', 'browser_do.verification_failed',
   'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
-  'vision.watch', 'visual.path',
+  'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
@@ -978,6 +978,14 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
   if (input.msg === 'inbox.tool') {
     if (['inbox_capture', 'inbox_items', 'inbox_close'].includes(String(input.tool))) fields.tool = input.tool;
     if (input.outcome === 'error') fields.outcome = input.outcome;
+  }
+  if (input.msg === 'health.meal_estimate') {
+    // Outcome, deployment name and token counts: never the image, the model's answer or the estimated values.
+    if (['estimated', 'could_not_estimate', 'unavailable'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(input.model)) fields.model = input.model;
+    for (const key of ['inputTokens', 'outputTokens']) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= 10_000_000) fields[key] = input[key];
+    }
   }
   if (input.msg === 'vision.watch') {
     if (input.source === 'screen' || input.source === 'camera') fields.source = input.source;
