@@ -119,6 +119,7 @@ export function createCostSpikeProducer(options: {
  * use their own durable provider cursors so a bounded situation sample never limits event discovery.
  */
 export function createSourceChangePoller(options: {
+  pollWatches?: ((sink: ProactiveEventSink, signal: AbortSignal) => Promise<void>) | undefined;
   sources: readonly ProactiveSource[];
   sink: ProactiveEventSink;
   queue: Pick<EventQueueStore, 'hasSource'>;
@@ -297,6 +298,10 @@ export function createSourceChangePoller(options: {
     const enabled = options.sources.filter((source) =>
       source.id !== 'weather' && !settings.paused && settings.sources[source.id] &&
       (source.id === 'mail' || source.id === 'calendar' || options.observe !== undefined));
+    if (options.pollWatches && !settings.paused && settings.sources.notes && settings.sources.news) {
+      try { await options.pollWatches(options.sink, controller.signal); }
+      catch { options.logger?.warn?.({ reason: 'watch_poll_failed' }, 'proactive.event_producer'); }
+    }
     let googleStatuses: Promise<readonly SourceStatus[]> | undefined;
     for (let offset = 0; offset < enabled.length && !stopped; offset += 3) {
       await Promise.all(enabled.slice(offset, offset + 3).map(async (source) => {
