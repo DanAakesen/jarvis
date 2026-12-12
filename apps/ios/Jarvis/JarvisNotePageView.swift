@@ -28,6 +28,7 @@ struct JarvisNotePageView: View {
     enum PageSheet: Identifiable {
         case tools, move, properties, attach
         case linkPicker(embed: Bool)
+        case tag(String)
 
         var id: String {
             switch self {
@@ -36,6 +37,7 @@ struct JarvisNotePageView: View {
             case .properties: "properties"
             case .attach: "attach"
             case let .linkPicker(embed): embed ? "embed" : "link"
+            case let .tag(name): "tag-" + name
             }
         }
     }
@@ -535,7 +537,12 @@ struct JarvisNotePageView: View {
                 onClose: { sheet = nil }
             )
         case .properties:
-            JarvisNotePropertiesSheet(copy: copy, info: propertiesInfo, onClose: { sheet = nil })
+            JarvisNotePropertiesSheet(copy: copy, info: propertiesInfo, onTag: { sheet = .tag($0) }, onClose: { sheet = nil })
+        case let .tag(name):
+            JarvisNoteTagsSheet(client: client, copy: copy, initialTag: name, onOpen: { path in
+                sheet = nil
+                onOpen(path)
+            }, onClose: { sheet = nil })
         case .attach:
             JarvisNoteAttachSheet(copy: copy, onClose: { sheet = nil })
         case let .linkPicker(embed):

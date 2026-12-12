@@ -20,6 +20,7 @@ enum JarvisNotesSheet: Identifiable {
     case reorderPins, reorderTaskPins
     case reorderFolders
     case graphList
+    case tags
 
     var id: String {
         switch self {
@@ -32,6 +33,7 @@ enum JarvisNotesSheet: Identifiable {
         case .reorderTaskPins: "reorderTaskPins"
         case .reorderFolders: "reorderFolders"
         case .graphList: "graphList"
+        case .tags: "tags"
         }
     }
 }
@@ -280,6 +282,11 @@ struct JarvisNotesArea: View {
                 )
             case .graphList:
                 graphListSheet
+            case .tags:
+                JarvisNoteTagsSheet(client: client, copy: copy, onOpen: { path in
+                    sheet = nil
+                    Task { await openNote(path: path) }
+                }, onClose: { sheet = nil })
             }
         } else if case .graphList = presented {
             graphListSheet

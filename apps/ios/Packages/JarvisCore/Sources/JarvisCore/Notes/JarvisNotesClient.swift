@@ -64,15 +64,42 @@ public struct VaultNote: Codable, Equatable, Sendable, Identifiable {
     public let content: String
     public let sha: String
     public let url: String
+    /// UTF-8 bytes of `content`, from the note read.
+    public let size: Int?
+    /// From the Vault's history for this path. Nil when the server does not know it: show nothing, never a guess.
+    public let createdAt: String?
+    public let updatedAt: String?
 
-    public init(path: String, content: String, sha: String, url: String) {
+    public init(path: String, content: String, sha: String, url: String, size: Int? = nil, createdAt: String? = nil,
+                updatedAt: String? = nil) {
         self.path = path
         self.content = content
         self.sha = sha
         self.url = url
+        self.size = size
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
     }
 
     public var id: String { path }
+}
+
+/// One vault tag and how many notes carry it (`GET /notes/tags`, most used first).
+public struct VaultNoteTag: Codable, Equatable, Sendable, Identifiable {
+    public let name: String
+    public let count: Int
+
+    public init(name: String, count: Int) {
+        self.name = name
+        self.count = count
+    }
+
+    public var id: String { name.lowercased() }
+}
+
+public struct VaultNoteTagList: Codable, Equatable, Sendable {
+    public let tags: [VaultNoteTag]
+    public let truncated: Bool
 }
 
 public struct VaultNoteWrite: Codable, Equatable, Sendable {
@@ -379,9 +406,15 @@ public final class JarvisNotesClient: Sendable {
         query: String? = nil,
         folder: String? = nil,
         offset: Int = 0,
-        recentFirst: Bool = false
+        recentFirst: Bool = false,
+        tag: String? = nil
     ) async throws -> VaultNotePage {
-        let items = try Self.noteQuery(directory: directory, query: query, folder: folder, offset: offset, recentFirst: recentFirst)
+        var items = try Self.noteQuery(directory: directory, query: query, folder: folder, offset: offset, recentFirst: recentFirst)
+        if let tag {
+            let name = tag.hasPrefix("#") ? String(tag.dropFirst()) : tag
+            guard !name.isEmpty, name.count <= 100 else { throw JarvisNotesClientError.invalidRequest }
+            items.append(URLQueryItem(name: "tag", value: name))
+        }
         let response = try await client.performAuthenticatedRequest(
             method: .get, path: ["notes"], queryItems: items, headers: ["Cache-Control": "no-cache"], idempotent: true
         )
@@ -472,6 +505,18 @@ public final class JarvisNotesClient: Sendable {
                 $0.directory == Self.directory($0.path) && JarvisNotesLogic.isISODateTime($0.updatedAt) &&
                 seen.insert($0.path).inserted
         }
+    }
+
+    /// The vault's tags with how many notes carry each. Throws `JarvisClientError.serviceUnavailable` while the index
+    /// is not ready.
+    public func tags() async throws -> VaultNoteTagList {
+        let response = try await request(method: .get, path: ["notes", "tags"], idempotent: true)
+        guard response.body.count <= 1024 * 1024,
+              let list = try? JSONDecoder().decode(VaultNoteTagList.self, from: response.body),
+              list.tags.allSatisfy({ !$0.name.isEmpty && $0.count > 0 }) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return list
     }
 
     public func readNote(path: String) async throws -> VaultNote {
