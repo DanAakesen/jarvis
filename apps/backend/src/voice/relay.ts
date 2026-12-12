@@ -235,6 +235,8 @@ function registerVoiceRoute(
     let microphoneActive = false;
     let microphoneMuted = true;
     let piBusy = false;
+    // Tools Dan's app was told started and not yet that they finished: it shows the orb acting while this is not empty.
+    const runningTools = new Set<string>();
     let finalization: Promise<void> | undefined;
     let proactiveRead: Promise<string | undefined> | undefined;
     let currentInput: InputGroup | undefined;
@@ -528,10 +530,27 @@ function registerVoiceRoute(
       }
     };
 
+    const finishRunningTools = () => {
+      for (const toolCallId of [...runningTools]) {
+        runningTools.delete(toolCallId);
+        sendClient({ type: 'jarvis.voice.tool.finished', toolCallId, running: runningTools.size });
+      }
+    };
+
     const piTurns = createPiVoiceTurns({
       agent: piAgent,
       signal: controller.signal,
       speak: (text, delegationId) => sendCommentary(text, delegationId ?? null),
+      // A side message: sent as it happens, never waited on, and nothing in the audio path waits for it.
+      tool: ({ state, toolCallId }) => {
+        if (state === 'started') {
+          if (!termination.isActive || controller.signal.aborted || runningTools.has(toolCallId)) return;
+          runningTools.add(toolCallId);
+          sendClient({ type: 'jarvis.voice.tool.started', toolCallId, running: runningTools.size });
+        } else if (runningTools.delete(toolCallId)) {
+          sendClient({ type: 'jarvis.voice.tool.finished', toolCallId, running: runningTools.size });
+        }
+      },
       busy: (active) => {
         piBusy = active;
         refreshActivity(active ? 'pi_started' : 'pi_finished');
@@ -1055,6 +1074,8 @@ function registerVoiceRoute(
       clearCommentaryAudioWait();
       pendingDelegation?.abort();
       piTurns.cancel();
+      // Every tool the app saw start is finished before the session's last word, so its orb never stays acting.
+      finishRunningTools();
       statusAnnouncer?.close();
       iphoneVision?.close();
       unregisterVisionVoice?.();

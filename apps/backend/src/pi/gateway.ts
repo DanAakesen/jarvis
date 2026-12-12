@@ -31,9 +31,10 @@ export interface PiRuntimeTurnEvidence {
 
 export type PiEvent =
   | { readonly kind: 'delta'; readonly text: string }
-  | { readonly kind: 'tool'; readonly server: string }
+  /** A call began. An MCP call carries its item `id` when the provider gave one, so its `tool_done` can be paired. */
+  | { readonly kind: 'tool'; readonly server: string; readonly id?: string }
   /** An MCP call finished. `failed` is the harness's own report, for servers whose results we do not record ourselves. */
-  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number }
+  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number; readonly id?: string }
   /** The harness listed a server's tools at the start of a response: the proof that a server is attached and reachable. */
   | { readonly kind: 'tools_listed'; readonly server: string; readonly tools: number; readonly failed: boolean; readonly code?: string; readonly status?: number }
   /** A follow-up request is about to answer the harness's client-side items; `answered` counts every item answered so far in the turn. */
@@ -153,9 +154,21 @@ export interface PiBrainRunResult {
   readonly error?: PiGatewayError | undefined;
 }
 
+/**
+ * A tool call of a turn began or ended, for a caller that shows it (the voice orb's acting state). `id` is opaque and only pairs
+ * the two: no tool name, arguments or results. Every `started` gets one `finished`: an MCP call's own done event, else the next
+ * reply text, the next round or the end of the stream, whichever comes first.
+ */
+export interface PiToolActivity {
+  readonly state: 'started' | 'finished';
+  readonly id: string;
+}
+
 interface PiTurnInput extends ConversationAgentInput {
   /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
   readonly onTurnDeadline?: (spokenMessage: string) => void;
+  /** Told when a tool call starts and ends; it must not throw or wait, and it never changes the turn. */
+  readonly onToolActivity?: (activity: PiToolActivity) => void;
   /** Monotonic deadline when the channel has a shorter wait than the gateway. */
   readonly deadlineAt?: number;
 }
@@ -897,7 +910,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
               phase.sawTool = true;
               slotFor(payload.item.id, payload.output_index);
               laterOutput();
-              yield { kind: 'tool', server: label(payload.item.server_label) };
+              const id = plainId(payload.item.id);
+              yield { kind: 'tool', server: label(payload.item.server_label), ...(id ? { id } : {}) };
             } else if (typeof itemType === 'string' && callItemTypes.has(itemType)) {
               phase.sawHarnessCall = true;
               phase.sawTool = true;
@@ -923,7 +937,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             } else if (item.type === 'mcp_call') {
               noteMcp(item, true);
               laterOutput(slotFor(item.id, payload.output_index));
-              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item) };
+              const id = plainId(item.id);
+              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item), ...(id ? { id } : {}) };
             } else if (item.type === 'mcp_list_tools') {
               laterOutput(slotFor(item.id, payload.output_index));
               yield {
@@ -1333,6 +1348,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let contextAttached = false;
     let contextResent = false;
     let conversationPrefix: string | undefined;
+    // Tool calls the caller was told started and not yet that they finished, by opaque id.
+    const openTools = new Set<string>();
+    let unnamedTools = 0;
+    const toolActivity = (activity: PiToolActivity) => {
+      try { input.onToolActivity?.(activity); } catch { /* Showing a tool never changes the turn. */ }
+    };
+    const finishTools = () => {
+      for (const id of openTools) toolActivity({ state: 'finished', id });
+      openTools.clear();
+    };
     try {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
@@ -1383,6 +1408,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
         if (overviewSent) { noteSent = overviewSent; overviewSent = undefined; }
+        // Reply text, a new round or the end means every call before it has returned, whether or not its own done event came.
+        if (event.kind === 'delta' || event.kind === 'round_start' || event.kind === 'done') finishTools();
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           sawText = true;
@@ -1394,12 +1421,20 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool_done') {
+          if (event.id !== undefined && openTools.delete(`item:${event.id}`)) toolActivity({ state: 'finished', id: `item:${event.id}` });
           if (event.failed && event.server !== PI_MCP_SERVER_LABEL) log('pi.mcp_call_failed', {
             server: event.server, tool: event.name, ...(event.code ? { code: event.code } : {}), ...(event.status ? { status: event.status } : {}),
             elapsedMs: Math.round(performance.now() - started),
           });
         } else if (event.kind === 'tool') {
           sawTool = true;
+          if (input.onToolActivity) {
+            const id = event.id === undefined ? `call:${unnamedTools += 1}` : `item:${event.id}`;
+            if (!openTools.has(id)) {
+              openTools.add(id);
+              toolActivity({ state: 'started', id });
+            }
+          }
           // Text before a tool call is a progress note; very long text stays in the answer.
           if (segment.trim() && Array.from(segment).length <= 500) {
             yield { type: boundaries === 0 ? 'acknowledgment' : 'commentary', text: segment };
@@ -1440,6 +1475,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       throw outcome === 'failed' && error instanceof PiGatewayError ? withRecordedOutcome(error, turn) : error;
     } finally {
       stopWatchingDeadline();
+      finishTools();
       outcome ??= timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
       lastTurnEnd = { outcome, at: performance.now() };
       if (grant) options.registry.close(grant.turn);
