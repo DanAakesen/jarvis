@@ -75,6 +75,7 @@ import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
+import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
 import { createRecipeModule } from './core/recipe-management.js';
 import { SandboxHeartbeat } from './factory/heartbeat.js';
@@ -763,7 +764,10 @@ try {
           ? notesFolderOrderStore.moveFolder(config.auth.ownerObjectId, change.from, change.to, AbortSignal.timeout(30_000))
           : notesFolderOrderStore.removeFolder(config.auth.ownerObjectId, change.path, AbortSignal.timeout(30_000)),
       } : {}),
-      ...(database ? { watchTaskSubmissions: createWatchTaskSubmissionStore(database.pool) } : {}),
+      ...(database ? {
+        watchTaskSubmissions: createWatchTaskSubmissionStore(database.pool),
+        dictateCaptures: createDictateCaptureStore(database.pool),
+      } : {}),
       ...(approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage ? {
         watchTaskModel: createFoundryJsonCompletion({
           endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,

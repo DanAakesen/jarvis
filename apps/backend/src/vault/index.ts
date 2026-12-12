@@ -64,6 +64,7 @@ import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
+import { createDictateCapture, DictateError, DictateOrderNotSent, type DictateCaptureStore, type DictateOrderSender } from './dictate-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
@@ -1075,6 +1076,7 @@ export function createVaultModule(options: {
   readonly logEmbedding?: (fields: MemoryEmbeddingLogFields) => void;
   readonly watchTaskModel?: ApprovalModelPort;
   readonly watchTaskSubmissions?: WatchTaskSubmissionStore;
+  readonly dictateCaptures?: DictateCaptureStore;
   readonly now?: () => Date;
 }): VaultModule {
   const log = options.log ?? (() => {});
@@ -1861,6 +1863,41 @@ export function createVaultModule(options: {
     return { path, content, reason, folder };
   }
 
+  /** Creates a note only where none exists. An occupied path is reported with what is there, never overwritten. */
+  async function createNewNote(pathValue: unknown, contentValue: unknown, reasonValue: unknown, signal: AbortSignal): Promise<
+    | { readonly created: true; readonly path: string; readonly commit: string; readonly content: string }
+    | { readonly created: false; readonly path: string; readonly current: { readonly sha: string; readonly content: string } | null }
+  > {
+    let folder: string | undefined;
+    const logWrite = (outcome: VaultLogFields['outcome']) =>
+      log('vault.write', { outcome, folder: folder !== undefined && folderNames.has(folder) ? folder : 'other' });
+    try {
+      const note = validateNoteWrite(pathValue, contentValue, reasonValue);
+      folder = note.folder;
+      const current = await options.client.read(note.path, signal);
+      if (current) {
+        logWrite('error');
+        return { created: false, path: note.path, current: { sha: current.sha, content: current.content } };
+      }
+      let commit: string;
+      try {
+        commit = await options.client.write(note.path, note.content, `jarvis: ${note.reason}`, undefined, signal);
+      } catch (error) {
+        if (!(error instanceof VaultWriteConflictError)) throw error;
+        const latest = await options.client.read(note.path, signal);
+        logWrite('error');
+        return { created: false, path: note.path, current: latest ? { sha: latest.sha, content: latest.content } : null };
+      }
+      await indexWrittenNote(note.path, note.content, signal);
+      indexAfterNoteWrite();
+      logWrite('ok');
+      return { created: true, path: note.path, commit, content: note.content };
+    } catch (error) {
+      logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
+      throw error;
+    }
+  }
+
   /** The sha Git and the vault tree give a file: the hash of "blob <size>", a NUL and the bytes. */
   function gitBlobSha(content: string): string {
     const bytes = Buffer.from(content, 'utf8');
@@ -1992,6 +2029,22 @@ export function createVaultModule(options: {
   });
   const captureWatchTask = createWatchTaskCapture({
     writer: taskWriter, store: options.watchTaskSubmissions, model: options.watchTaskModel, shouldRedact,
+  });
+  // Dictate decides with the same routine model the Watch task parser uses, then applies through the existing writes.
+  const dictate = createDictateCapture({
+    store: options.dictateCaptures, model: options.watchTaskModel, shouldRedact,
+    captureTask: captureWatchTask,
+    createNote: (path, content, signal) => createNewNote(path, content, 'dictated note', signal),
+    isRefusal: (error): error is Error => error instanceof ToolRefusal,
+    isConflict: (error) => error instanceof VaultWriteConflictError || error instanceof ToolRefusal,
+    blobSha: gitBlobSha,
+    readFile: async (path, signal) => {
+      const file = await options.client.read(path, signal);
+      return file ? { sha: file.sha, content: file.content } : null;
+    },
+    removeTask: (input, signal) => taskWriter.remove(input, signal),
+    deleteNote: (path, sha, signal) => deleteNote(path, sha, signal),
+    ...(options.now ? { now: options.now } : {}),
   });
   /** A task write is a change only when it produced a commit; a replay or an unchanged edit has none. */
   const taskReceipt = (intent: string, changed: (result: Record<string, unknown>) => string): ToolReceipt => ({
@@ -3134,6 +3187,128 @@ export function createVaultModule(options: {
         } catch (error) { return watchTaskFailure(error, reply, true); }
       });
 
+      // Dictate (#2301). An order is the owner's own chat turn: the same route, checks and history as typing it in Chat.
+      const sendDictateOrder = (authorization: string): DictateOrderSender => async (text, signal) => {
+        const headers = { authorization, 'content-type': 'application/json' };
+        let sessionId: unknown;
+        try {
+          const created = await app.inject({
+            method: 'POST', url: '/conversation/sessions', headers, payload: JSON.stringify({ channel: 'chat' }), signal,
+          });
+          sessionId = created.statusCode === 201 ? (created.json() as { id?: unknown }).id : undefined;
+        } catch { throw new DictateOrderNotSent(); }
+        if (typeof sessionId !== 'string') throw new DictateOrderNotSent();
+        // The turn is not bound to this request: it runs on after the first frame is read, like a Chat reply after backgrounding.
+        const turn = await app.inject({
+          method: 'POST', url: `/conversation/sessions/${sessionId}/turns`, headers, payload: JSON.stringify({ text }), payloadAsStream: true,
+        });
+        const stream = turn.stream();
+        stream.on('error', () => {});
+        if (turn.statusCode !== 200) {
+          stream.resume();
+          // A refusal before the stream starts saves no owner message.
+          if (turn.statusCode >= 400 && turn.statusCode < 500 || turn.statusCode === 503) throw new DictateOrderNotSent();
+          throw new Error('Order outcome unknown');
+        }
+        return await new Promise((resolve, reject) => {
+          let buffered = '';
+          let settled = false;
+          const unknown = () => { if (!settled) { settled = true; reject(new Error('Order outcome unknown')); } };
+          stream.on('data', (chunk: Buffer | string) => {
+            if (settled) return; // Keep reading so the reply runs to its end.
+            buffered += String(chunk);
+            for (let end = buffered.indexOf('\n\n'); end >= 0 && !settled; end = buffered.indexOf('\n\n')) {
+              const frame = /^event: user\ndata: (.*)$/su.exec(buffered.slice(0, end));
+              buffered = buffered.slice(end + 2);
+              if (!frame) continue;
+              try {
+                const id = (JSON.parse(frame[1]!) as { id?: unknown }).id;
+                if (typeof id !== 'string') { unknown(); return; }
+                settled = true;
+                resolve({ sessionId, messageId: id });
+              } catch { unknown(); }
+            }
+            if (buffered.length > 256 * 1024) unknown();
+          });
+          stream.on('end', unknown);
+          stream.on('error', unknown);
+        });
+      };
+      const dictateErrorSchema = {
+        type: 'object',
+        properties: {
+          error: { type: 'string' },
+          code: { type: 'string', enum: ['invalid_capture', 'capture_conflict', 'capture_unavailable', 'capture_outcome_unknown', 'not_found', 'undo_expired', 'item_changed', 'order_started'] },
+          retryable: { type: 'boolean' },
+        },
+        required: ['error', 'code', 'retryable'],
+        additionalProperties: false,
+      };
+      const dictateFailure = (error: unknown, reply: import('fastify').FastifyReply) => {
+        if (error instanceof DictateError) return reply.code(error.statusCode).send({ error: error.message, code: error.code, retryable: error.retryable });
+        return reply.code(503).send({ error: 'Dictate could not confirm the outcome. Retry the same request.', code: 'capture_outcome_unknown', retryable: true });
+      };
+      const dictateErrors = { 400: dictateErrorSchema, 403: apiError, 404: dictateErrorSchema, 409: dictateErrorSchema, 410: dictateErrorSchema, 503: dictateErrorSchema };
+      const nullableString = { type: ['string', 'null'] };
+      app.post<{ Body: unknown }>('/capture', {
+        bodyLimit: 16 * 1024,
+        schema: {
+          response: {
+            200: {
+              type: 'object',
+              properties: {
+                submissionId: { type: 'string' }, undoId: { type: 'string' },
+                kind: { type: 'string', enum: ['task', 'note', 'order'] }, summary: { type: 'string' },
+                decidedBy: { type: 'string', enum: ['model', 'fallback'] },
+                fallbackReason: { type: 'string', enum: ['model_unavailable', 'unsure', 'task_not_understood'] },
+                undoable: { type: 'boolean' }, undoExpiresAt: { type: 'string' },
+                task: { type: 'object', properties: {
+                  id: { type: 'string' }, path: { type: 'string' }, line: { type: 'integer' }, text: { type: 'string' },
+                  version: { type: 'string' }, dueDate: nullableString, dueTime: nullableString,
+                }, required: ['id', 'path', 'line', 'text', 'version', 'dueDate', 'dueTime'], additionalProperties: false },
+                note: { type: 'object', properties: { path: { type: 'string' }, sha: { type: 'string' }, title: { type: 'string' } },
+                  required: ['path', 'sha', 'title'], additionalProperties: false },
+                order: { type: 'object', properties: {
+                  status: { type: 'string', enum: ['started'] }, sessionId: { type: 'string' }, messageId: { type: 'string' },
+                }, required: ['status', 'sessionId', 'messageId'], additionalProperties: false },
+              },
+              required: ['submissionId', 'undoId', 'kind', 'summary', 'decidedBy', 'undoable', 'undoExpiresAt'],
+              additionalProperties: false,
+            },
+            ...dictateErrors,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        const authorization = request.headers.authorization;
+        if (!authorization) return reply.code(403).send({ error: 'Forbidden' });
+        try {
+          return await dictate.capture(app.ownerObjectId, request.body, sendDictateOrder(authorization), AbortSignal.timeout(45_000));
+        } catch (error) { return dictateFailure(error, reply); }
+      });
+      app.delete<{ Params: { undoId: string } }>('/capture/:undoId', {
+        schema: {
+          params: { type: 'object', properties: { undoId: { type: 'string', maxLength: 36 } }, required: ['undoId'], additionalProperties: false },
+          response: {
+            200: {
+              type: 'object',
+              properties: {
+                undoId: { type: 'string' }, kind: { type: 'string', enum: ['task', 'note', 'order'] },
+                undone: { type: 'boolean', enum: [true] }, summary: { type: 'string' },
+              },
+              required: ['undoId', 'kind', 'undone', 'summary'],
+              additionalProperties: false,
+            },
+            ...dictateErrors,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        try {
+          return await dictate.undo(app.ownerObjectId, request.params.undoId, AbortSignal.timeout(30_000));
+        } catch (error) { return dictateFailure(error, reply); }
+      });
+
       app.patch<{ Body: { path: string; line: number; text: string; version: string; done: boolean } }>('/vault/tasks', {
         schema: {
           body: taskCompleteSchema,
@@ -3300,46 +3475,19 @@ export function createVaultModule(options: {
         },
       }, async (request, reply) => {
         if (!ownerOnly(request, reply)) return;
-        let folder: string | undefined;
-        const logWrite = (outcome: VaultLogFields['outcome']) =>
-          log('vault.write', {
-            outcome,
-            folder: folder !== undefined && folderNames.has(folder) ? folder : 'other',
-          });
-        const signal = AbortSignal.timeout(30_000);
         try {
-          const note = await validateNoteWrite(
-            request.body.path, request.body.content, request.body.reason,
+          const created = await createNewNote(
+            request.body.path, request.body.content, request.body.reason, AbortSignal.timeout(30_000),
           );
-          folder = note.folder;
-          const current = await options.client.read(note.path, signal);
-          if (current) {
-            logWrite('error');
+          if (!created.created) {
             return reply.code(409).send({
               error: 'A note already exists at this path',
-              currentSha: current.sha,
-              content: current.content,
+              currentSha: created.current?.sha ?? null,
+              content: created.current?.content ?? null,
             });
           }
-          let commit: string;
-          try {
-            commit = await options.client.write(note.path, note.content, `jarvis: ${note.reason}`, undefined, signal);
-          } catch (error) {
-            if (!(error instanceof VaultWriteConflictError)) throw error;
-            const latest = await options.client.read(note.path, signal);
-            logWrite('error');
-            return reply.code(409).send({
-              error: 'A note already exists at this path',
-              currentSha: latest?.sha ?? null,
-              content: latest?.content ?? null,
-            });
-          }
-          await indexWrittenNote(note.path, note.content, signal);
-          indexAfterNoteWrite();
-          logWrite('ok');
-          return { path: note.path, commit, url: commitUrl(commit) };
+          return { path: created.path, commit: created.commit, url: commitUrl(created.commit) };
         } catch (error) {
-          logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           return reply.code(503).send({ error: 'Vault note could not be created' });
         }
