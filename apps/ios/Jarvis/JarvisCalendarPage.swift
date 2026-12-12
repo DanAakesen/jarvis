@@ -136,7 +136,7 @@ struct JarvisCalendarPage: View {
                 .padding(.horizontal, theme.spacing.large)
             }
         } else if model.lastSynced == nil {
-            JarvisLoadingView(title: "Loading calendar", size: .area)
+            JarvisLoadingPlaceholder(shape: .rows(4), label: "Loading calendar", isInset: true)
         } else {
             Group {
                 switch model.mode {

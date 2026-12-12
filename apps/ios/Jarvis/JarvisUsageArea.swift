@@ -290,6 +290,7 @@ struct JarvisUsageArea: View {
                     breakdownBody(summary).jarvisTypeBoundary()
                 }
             }
+            .jarvisRefreshing(isRefreshing && refreshFailure == nil)
         }
     }
 

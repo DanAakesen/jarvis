@@ -270,7 +270,7 @@ struct JarvisFactoryArea: View {
     }
 
     private func loadingView(releases: Bool) -> some View {
-        JarvisLoadingView(title: copy.text(releases ? .loadingReleases : .loadingTasks), size: .area)
+        JarvisLoadingPlaceholder(shape: .rows(4), label: copy.text(releases ? .loadingReleases : .loadingTasks), isInset: true)
             .accessibilityIdentifier("factory.loading")
     }
 
@@ -317,6 +317,7 @@ struct JarvisFactoryArea: View {
                 }
                 .refreshable { await refresh() }
                 .jarvisStale(board.stale)
+                .jarvisRefreshing(refreshing && !board.stale)
                 .accessibilityIdentifier("factory.page")
                 .onChange(of: draft.createFailed) { _, failed in
                     if failed { scrollToNewTaskFailure(proxy) }

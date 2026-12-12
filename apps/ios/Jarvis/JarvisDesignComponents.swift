@@ -872,22 +872,9 @@ struct JarvisSkeletonLine: View {
     var body: some View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.tiny, style: .continuous)
-        Group {
-            if reduceMotion || theme.motion.scale == 0 {
-                shape.fill(palette.track)
-            } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                    let period = 1.4 / min(2, max(0.05, theme.motion.scale))
-                    let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
-                    shape.fill(LinearGradient(
-                        stops: [.init(color: palette.track, location: 0),
-                                .init(color: palette.fillSelected, location: 0.5),
-                                .init(color: palette.track, location: 1)],
-                        startPoint: UnitPoint(x: 2 - 3 * phase, y: 0.5),
-                        endPoint: UnitPoint(x: 3 - 3 * phase, y: 0.5)))
-                }
-            }
-        }
+        // The loading rule (#2424): a quiet opacity pulse, never a sweep; still with Reduce Motion.
+        shape.fill(palette.track)
+        .jarvisBreathing()
         .frame(width: width, height: height)
         .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
         .accessibilityHidden(true)

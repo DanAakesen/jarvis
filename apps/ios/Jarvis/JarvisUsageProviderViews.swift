@@ -273,6 +273,7 @@ struct JarvisAzureUsageTab: View {
                 }
             }
         }
+        .jarvisRefreshing(slot.isLoading && slot.value != nil)
         .accessibilityIdentifier("usage.azure")
     }
 }
@@ -576,6 +577,7 @@ struct JarvisGitHubUsageSection: View {
                 }
             }
         }
+        .jarvisRefreshing(slot.isLoading && slot.value != nil)
         .accessibilityIdentifier("usage.github")
     }
 

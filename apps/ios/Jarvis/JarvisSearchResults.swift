@@ -230,7 +230,7 @@ struct JarvisSearchResultsOverlay: View {
                     actionTitle: "Try again"
                 ) { model.retry(query: shell.query) }
             } else if model.isSearching && model.count(.all) == 0 {
-                JarvisLoadingView(title: "Searching")
+                JarvisLoadingPlaceholder(shape: .rows(4), label: "Searching")
                     .padding(theme.spacing.large)
             } else if model.count(.all) == 0 {
                 JarvisEmptyState(
