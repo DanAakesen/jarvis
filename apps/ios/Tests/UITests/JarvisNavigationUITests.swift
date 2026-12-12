@@ -264,6 +264,11 @@ final class JarvisNavigationUITests: XCTestCase {
         var seen: Set<Bool> = []
         for swipe in 0..<4 {
             let hasAllDay = allDay.count > 0
+            if hasAllDay {
+                // The row is as compact as its events: the hours start right below it.
+                let gap = element("calendar.days").frame.minY - allDay.firstMatch.frame.maxY
+                XCTAssertLessThan(gap, 24, "The all-day row takes \(gap) pt more than its events")
+            }
             if seen.insert(hasAllDay).inserted {
                 picture("legibility-device-profile-a-calendar-days-\(hasAllDay ? "with" : "without")-all-day")
             }

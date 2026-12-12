@@ -159,7 +159,8 @@ struct JarvisCalendarDays: View {
         let gap = theme.spacing.xxSmall
         let height = lanes * allDayLane + max(0, lanes - 1) * gap
         return HStack(alignment: .top, spacing: 0) {
-            Color.clear.frame(width: gutter)
+            // Fixed on both axes: a clear spacer of open height would take every point the row is offered.
+            Color.clear.frame(width: gutter, height: height)
             GeometryReader { proxy in
                 let column = max(1, proxy.size.width / dayCount)
                 ZStack(alignment: .topLeading) {
