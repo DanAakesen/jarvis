@@ -32,10 +32,11 @@ enum JarvisShellMetrics {
     static let backdropBottom = 0.97
     static let backdropBottomFloor = 0.95
     static let maximumPins = 2
-    /// The More wheel (#2455): about `wheelVisibleRows` titles, with the selection line in their middle at the vertical
-    /// centre of the screen, over the page dimmed by `wheelBacking` (never under its floor) and blurred by
-    /// at least the thin material.
-    static let wheelVisibleRows: CGFloat = 7
+    /// The More wheel (#2455): as tall as the screen allows around the selection line at its vertical centre, from
+    /// `wheelTopClearance` under the status bar to the same above the navigation, over the page dimmed by
+    /// `wheelBacking` (never under its floor) and blurred by at least the thin material. Titles fade out over
+    /// `wheelFadeRows` rows at both ends, so they fade to nothing just under the status bar and just above the dock.
+    static let wheelFadeRows: CGFloat = 1.5
     /// The wheel titles' inset from the screen's sides.
     static let wheelInset: CGFloat = 28
     static let wheelTopClearance: CGFloat = 24
@@ -59,7 +60,7 @@ enum JarvisWheelEmphasis {
     /// The size of a title two or more rows away, as a share of the selected title.
     static let smallestScale: CGFloat = 0.62
     /// The opacity of a title two or more rows away.
-    static let faintestOpacity: Double = 0.45
+    static let faintestOpacity: Double = 0.6
     /// The accent light (#2455): a subtle halo of the accent behind the title in two layers, a core close to the title
     /// and a soft glow a little wider. The opacity is the core's at full strength in the dark and light themes; the
     /// glow takes `lightGlowShare` of it. Spread is how far each layer reaches past the title (sideways, then up and
@@ -430,12 +431,12 @@ private struct JarvisWheelLight: View {
 }
 
 /// More (ScreenPhoneApp): no card; the page behind is dimmed and blurred (never less than the floors of #2455, so the
-/// titles never meet the page's text) and the pages are a wheel of about seven titles with the selection line at the
+/// titles never meet the page's text) and the pages are a wheel as tall as the screen allows with the selection line at the
 /// vertical centre of the screen, where the thumb is. The title on the selection line is the biggest and has a soft
 /// light in the accent behind it; its neighbours are a step smaller and the rest smaller still, changing smoothly with
 /// the scroll (`JarvisWheelEmphasis`). It opens on the middle title of the list (`JarvisMorePages.opensOn`), whatever
 /// page is current; the current page has a quiet dot before its title. Settings is the last title. Press More again,
-/// tap above or below the wheel or drag down above it to close it. Hold a title to lift it and drop it on the
+/// tap away from the titles or drag down above them to close it. Hold a title to lift it and drop it on the
 /// navigation to pin it there.
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
@@ -469,10 +470,13 @@ struct JarvisMoreSheet: View {
     private var room: CGFloat {
         navigationTop - topInset - JarvisShellMetrics.wheelTopClearance * 2
     }
-    /// About `wheelVisibleRows` titles, fewer only on a screen too short for them.
+    /// As tall as the room allows with the selection line at the screen's vertical centre: twice the distance from
+    /// the centre to the nearer of the status bar and the navigation (less their clearance), three rows at least.
     private var wheelHeight: CGFloat {
-        let row = JarvisShellMetrics.wheelRow
-        return max(row * 3, min(row * JarvisShellMetrics.wheelVisibleRows, room))
+        let least = topInset + JarvisShellMetrics.wheelTopClearance
+        let greatest = navigationTop - JarvisShellMetrics.wheelTopClearance
+        let centre = screenHeight > 0 ? min(max(screenHeight / 2, least), greatest) : (least + greatest) / 2
+        return max(JarvisShellMetrics.wheelRow * 3, 2 * min(centre - least, greatest - centre))
     }
     /// The wheel's top in this view: its middle, the selection line, at the vertical centre of the screen (#2455), as
     /// far as the room between the status bar and the navigation allows.
@@ -552,6 +556,8 @@ struct JarvisMoreSheet: View {
                 .scrollTargetLayout()
             }
             .scrollIndicators(.hidden)
+            // The wheel now fills the room (#2455): a tap on its empty space, away from the titles, closes More too.
+            .background { Color.clear.contentShape(Rectangle()).onTapGesture(perform: onClose) }
             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { wheelScreenTop = $0 }
             .scrollTargetBehavior(.viewAligned)
             .scrollPosition(id: $selected, anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
@@ -561,9 +567,15 @@ struct JarvisMoreSheet: View {
             .contentMargins(.horizontal, JarvisShellMetrics.wheelInset, for: .scrollContent)
             .contentMargins(.top, line - row / 2, for: .scrollContent)
             .contentMargins(.bottom, max(0, height - line - row / 2), for: .scrollContent)
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.12),
-                                         .init(color: .black, location: 0.88), .init(color: .clear, location: 1)],
-                                 startPoint: .top, endPoint: .bottom))
+            // A gentle fade over `wheelFadeRows` rows at each end, to nothing at the wheel's edges.
+            .mask {
+                let fade = min(0.4, JarvisShellMetrics.wheelFadeRows * row / max(1, height))
+                LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(0.4), location: fade * 0.5),
+                                       .init(color: .black, location: fade), .init(color: .black, location: 1 - fade),
+                                       .init(color: .black.opacity(0.4), location: 1 - fade * 0.5),
+                                       .init(color: .clear, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+            }
             .onAppear { reader.scrollTo(JarvisMorePages.opensOn, anchor: UnitPoint(x: 0.5, y: line / max(1, height))) }
             .accessibilityIdentifier("navigation.wheel")
         }
