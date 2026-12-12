@@ -18,6 +18,64 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-12 · iPhone Health overview page and rolling period selector ([#2447](https://github.com/DanAakesen/jarvis/issues/2447))
+
+Health › Overview becomes a full seven-card page and the period selector works across every Health tab ([#2448](https://github.com/DanAakesen/jarvis/pull/2448)).
+
+- **Rolling periods vs. calendar week.** The Health period selector means rolling windows of 7 days, 4, 13 and 52 weeks on every tab (whole weeks ending today, so every block is a full 7 days, today is excluded from averages and at-target counts, and partial weeks draw faded; Body also keeps All). The Overview's weekly goal cards stay on the calendar week (Monday first) and hide the period selector.
+- **Server goals only.** Overview cards and period charts use server goals only: where a goal is missing on the server, the goal element and its status are left out rather than filled from phone-only goals. The body-fat track spans the 12-week range until a server body-fat goal exists, when it becomes start-to-goal without a layout change.
+- **Year-wide reads, derived cache and placeholders.** Every Health read spans a year up front (workouts split so the newest are never cut) so switching periods needs no new request; `JarvisHealthDerived` memoises parsed rows per snapshot so view bodies never parse dates or build formatters. First-load placeholders use `JarvisSkeletonLine` until [#2424](https://github.com/DanAakesen/jarvis/issues/2424)'s shared placeholder lands. All Health text moves to the shared Jarvis type roles, removing the last allow-list from the `systemTextStyle` design guard.
+
+### 2026-12-12 · iPhone Calendar swipe reset, narrow event titles, Voice spacing and panel edge light ([#2449](https://github.com/DanAakesen/jarvis/issues/2449))
+
+Follow-up to the iPhone design round ([#2450](https://github.com/DanAakesen/jarvis/pull/2450)).
+
+- **Narrow event titles and swipe reset.** Narrow overlapping Calendar event blocks lay out their title in whole lines measured in the title's face (`JarvisNarrowTitle` in `JarvisCore`) instead of breaking after any character, keeping words whole where they fit, avoiding a lone trailing letter and never drawing a half-cut line. Calendar sideways paging resets via `@GestureState` whenever a drag is interrupted, blocked or leaves the active scene, and Voice state, captions and controls scale with Dynamic Type using shared spacing tokens.
+- **Panel edge light stays.** The panel edge light on cards (the top-left radial wash and short top accent line in `JarvisPanelBackground` / `.jv-panel`) is the approved design, tied to the Glow and Gradient settings and absent at Glow 0; it is not a one-sided colour border and stays.
+
+### 2026-12-12 · Shared JarvisCore date formatters and device-cache PR gate ([#2435](https://github.com/DanAakesen/jarvis/issues/2435))
+
+Fixes the Usage main-thread freeze and Proactive slowdown observed on TestFlight 179 ([#2437](https://github.com/DanAakesen/jarvis/pull/2437)).
+
+- **Reuse formatters and precompute derived data.** Date parsing and formatting in `JarvisCore` (`JarvisInsightsDates`, `JarvisNotesGrouping` and Proactive sorting/grouping) reuse shared formatters and calendars instead of allocating per call, and expensive derived data (`JarvisUsageSummary` UTC day keys) is computed once per report instead of on every SwiftUI redraw.
+- **Notes crash unproven.** The Notes crash was not reproduced in the Simulator under any tested data shape and is unproven (no build 179 crash report exists; Notes shares the reused date-formatter fix, but whether that caused the Notes crash is unproven).
+- **Device-cache PR gate.** The iPhone PR gate keeps a phone-sized device-cache run (`--ui-test-device-data`) that fails if a page blocks the main thread for 5 s or more, alongside opening every destination in fixture mode.
+
+### 2026-12-12 · iPhone design round: shared tokens, headers, wheel, dock, calendar swipe and `systemTextStyle` guard ([#2436](https://github.com/DanAakesen/jarvis/issues/2436))
+
+Unifies iPhone typography, chrome and controls at the shared component layer rather than patching individual screens ([#2438](https://github.com/DanAakesen/jarvis/pull/2438)).
+
+- **Shared tokens and components.** The type scale moves one step up with a 12 pt readable-size floor and named roles (`section`, `tag`), backed by one section title (`JarvisSectionTitle`), one tag (`JarvisInlineTag`), one 40 pt icon button / floating plus size, one floating surface (`JarvisFloatingSurface`, suppressing nested backgrounds inside floating bars), one transparent `JarvisPageHeader`, one `jarvisPushedPage` chrome for Settings subpages, one `JarvisCalendarEventBlock`, bottom-sheet date/time pickers (`jarvisPickerSheet`) and one cross-mode sideways calendar swipe (`jarvisCalendarPaging`). A new `systemTextStyle` design-guard rule holds system text styles at zero across iPhone screens (with Health allow-listed until [#2448](https://github.com/DanAakesen/jarvis/pull/2448) cleared it).
+- **Appearance-scaled effects.** New visual effects (the More wheel light and continuous distance emphasis, and the dock bottom fade with scroll clearance) are tied to the existing Appearance settings (Glow, Glass and accent) so themes and saved themes scale them.
+
+### 2026-12-11 · iPhone Home Today card: next up plus a short dated task list ([#2441](https://github.com/DanAakesen/jarvis/issues/2441))
+
+By owner choice of design A on 11 December, the Home Today card on iPhone drops the brief paragraph and day timeline strip in favour of deterministic calendar and task data ([#2442](https://github.com/DanAakesen/jarvis/pull/2442)). The backend brief and Watch brief stay unchanged.
+
+- **Next up and dated rows.** The card shows one next-up row (timed events only, today then tomorrow, reading "Now, until HH:mm" while running) and at most three dated rows. Dated rows are open tasks with a due date only: all-day calendar events are not deadlines and never appear as rows or as "next up", though they still count in the header's event count.
+- **Grouping and shared logic.** All overdue tasks share one "Overdue" row, a multi-task row opens Tasks, and more than three dates show two rows plus "N more" so the card never exceeds three lines. Selection lives in `JarvisCore` (`JarvisHomeTodayCard`) so desktop Home can follow the same rules.
+
+### 2026-12-11 · Per-event work calendar switch (`workMirror`) ([#2443](https://github.com/DanAakesen/jarvis/issues/2443))
+
+Adds the backend contract to opt individual personal calendar events out of (or back into) the work calendar mirror; iPhone, Watch, Windows and web UIs follow separately ([#2445](https://github.com/DanAakesen/jarvis/pull/2445)).
+
+- **Google-stored opt-out.** Per-event opt-out is stored directly on the Google Calendar event (`extendedProperties.private.jarvisWorkMirror = "off"`) rather than in a new SQL table, exposed as an additive optional boolean `workMirror` on owner Calendar routes and Chat/wake tools. Owner REST, Chat/wake tools, 15-minute Calendar sync and backfill share one source of truth, recurring occurrence exceptions and `scope: "following"` splits inherit or override the flag naturally, and existing private keys (`jarvisNoteId`, `jarvisMailThread`) stay intact via key-level merging.
+- **Eligibility-first and free-event refusals.** Events that can never be mirrored (non-primary calendar, not owner-organised, special `eventType` or cancelled) refuse `workMirror` (`true` or `false`) with `400` before checking transparency; otherwise eligible free (`transparent`) events read `workMirror: false` and refuse `workMirror: true` with `400` rather than silently flipping transparency.
+- **Primary calendar ID resolution.** The owner's primary calendar ID is resolved from `calendarList` and cached in memory for 1 hour (never persisted or logged) so clients passing the real calendar ID returned by `GET /calendar/calendars` keep `workMirror` reads and opt-out enforcement.
+
+### 2026-12-11 · Dark logo is the primary iPhone and Watch notification icon ([#2444](https://github.com/DanAakesen/jarvis/issues/2444))
+
+Removes the remaining old glass-orb alternate icon art and adds a CI byte-for-byte icon guard ([#2446](https://github.com/DanAakesen/jarvis/pull/2446)).
+
+- **Primary and alternate icons.** The new dark logo is the primary icon on iPhone and Watch, and the old glass orb is removed from every target. `OrbTeal` and `OrbBlue` alternates hold the same dark icon until approved art exists (alternate names stay so saved Appearance values and an active alternate remain valid; iOS notifications always show the primary icon and cannot follow an alternate).
+- **CI guard.** `.github/scripts/check_ios_icons.py` compares every target's icons and `JarvisMark` byte-for-byte with the approved files in `.agents/skills/jarvis-design/reference/assets/logo` and verifies `CFBundlePrimaryIcon` and alternates in the built app; any new approved icon is added there first.
+
+### 2026-12-11 · Chat sets the work calendar mirror and event alerts when asked plainly ([#2439](https://github.com/DanAakesen/jarvis/issues/2439))
+
+Fixes Chat saving a spoken or typed work address into Personal Memory instead of the work calendar mirror setting ([#2440](https://github.com/DanAakesen/jarvis/pull/2440)).
+
+- **Chat-only steering and owner-worded receipts.** Work calendar mirror (`calendar.workMirrorEmail`, `calendar.workMirrorPrivate`) and event alert (`calendar.eventAlerts`) settings are steered through Chat/Voice-only context (`buildPiContext`), `update_settings`/`get_settings` descriptions and `memory_remember`/`update_profile` steering rather than code-level interception, preserving model judgement plus deterministic result checks without growing background wake prompts. `updateSettingsReceipt` checks the persisted settings against the requested values before confirming in plain owner wording and masks the local part of the work address so the full address is never echoed in receipts.
+
 ### 2026-12-11 · Saved themes, shared appearance defaults and working iPhone controls ([#2420](https://github.com/DanAakesen/jarvis/issues/2420))
 
 The server contract ([#2423](https://github.com/DanAakesen/jarvis/pull/2423)) and the iPhone update ([#2429](https://github.com/DanAakesen/jarvis/pull/2429)) align Appearance across devices, add saved themes and remove dead per-card colour controls. Desktop builds against the same server shape in its own session.
@@ -570,14 +628,6 @@ Log a clear label when asked. For an uncertain portion, store the exact proposal
 
 Use native car tabs and the shared Voice orb; reserve generated visuals for the phone. Pair workout count with measured workout energy, not total daily active energy. Keep installed Tasks widgets working as Upcoming and give the 30-day Gym trends one scale per metric. [#2124](https://github.com/DanAakesen/jarvis/pull/2124).
 
-### 2026-11-27 · Background context is not a wake trigger
-
-Use enabled Vault notes, open tasks and X only after wake admission. Keep focus in Vault `p0.md`, interests in My preferences and the routine under Advanced. The brain skill owns tool and evidence procedures. [#2118](https://github.com/DanAakesen/jarvis/pull/2118).
-
-### 2026-11-27 · Calendar-gated background weather
-
-Do not spend wakes on routine weather changes. Use the forecast for a qualifying calendar trip as context, not a trigger. Reserve at most one automatic attempt per Copenhagen day, including failures. [#2113](https://github.com/DanAakesen/jarvis/pull/2113).
-
 ## Open questions and proposals
 
 The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance. Provider call-ID support and live/device behavior are verification questions, not design decisions.
@@ -599,6 +649,8 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="1517-november-2026--use-the-vault-for-loose-ends-and-keep-the-harness-built-ins"></a>
 <a name="16-november-2026--keep-one-vault-layout-and-the-harness-built-ins"></a>
 <a name="1819-november-2026--pi-is-the-normal-runtime-situational-state-is-not-the-source-archive-1910-1964"></a>
+<a name="2026-11-27--background-context-is-not-a-wake-trigger"></a>
+<a name="2026-11-27--calendar-gated-background-weather"></a>
 <a name="2026-11-26--github-is-project-context"></a>
 <a name="2026-11-26--iphone-information-cards"></a>
 <a name="2026-11-26--carplay-shares-the-phones-authenticated-call"></a>
@@ -641,4 +693,4 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="23-november-2026--iphone-entry-points-and-watch-navigation"></a>
 <a name="23-november-2026--scoped-azure-mcp-capabilities"></a>
 
-The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–26 November and other November decisions.
+The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design, the decisions of 19–27 November and other November decisions.

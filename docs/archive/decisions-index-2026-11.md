@@ -4,6 +4,8 @@
 
 - [November dated index](https://github.com/DanAakesen/jarvis/blob/3851f4d96cc6d33b2c4b55f6a0c8ae29d1816177/docs/archive/decisions-index-2026-11.md) — search by date, title or ID.
 - [Full decision text in source view](https://github.com/DanAakesen/jarvis/blob/3851f4d96cc6d33b2c4b55f6a0c8ae29d1816177/docs/archive/decisions-2026-11.md?plain=1).
+- 27 November — [Background context is not a wake trigger (#2118)](https://github.com/DanAakesen/jarvis/blob/8f8d9131489e363b559345932b5c83e69d1e27b0/docs/decisions.md?plain=1#L573-L575).
+- 27 November — [Calendar-gated background weather (#2113)](https://github.com/DanAakesen/jarvis/blob/8f8d9131489e363b559345932b5c83e69d1e27b0/docs/decisions.md?plain=1#L577-L579).
 - 26 November — [GitHub is project context (#2098)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L515-L517).
 - 26 November — [iPhone information cards (#2094, #2099)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L519-L521).
 - 26 November — [CarPlay shares the phone's authenticated call (#2104)](https://github.com/DanAakesen/jarvis/blob/0a3b96441ca9b0f2064ac179eaf4bbbb5d6298a3/docs/decisions.md?plain=1#L523-L525).
