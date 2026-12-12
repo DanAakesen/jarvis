@@ -8,7 +8,7 @@ import { buildPiContext, buildPiEnvironment } from './context.js';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
 import { personalContextNote } from './prompt.js';
-import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
+import { createPiGateway, createUnconfiguredPiAgent, type PiToolActivity } from './gateway.js';
 import { runPiSmoke } from './smoke.js';
 import { chatTurnKinds, createMemoryPiStore } from './store.js';
 import { createPiTurnRegistry } from './turns.js';
@@ -267,6 +267,33 @@ describe('PI gateway', () => {
     expect(await run('look')).toEqual([
       'Checking.', { type: 'acknowledgment', text: 'Checking.' }, 'Still on it.', { type: 'commentary', text: 'Still on it.' }, 'Done.',
     ]);
+  });
+
+  it('tells a caller each tool call started and finished once, even when no done event comes or the stream breaks', async () => {
+    const call = (id: string) => ({ type: 'mcp_call', id, name: 'call_tool', server_label: 'jarvis', arguments: '{"name":"private"}' });
+    const added = (id: string) => frame({ type: 'response.output_item.added', item: call(id) });
+    const { gateway } = setup([
+      () => sse(added('m1'), added('m2'), frame({ type: 'response.output_item.done', item: { ...call('m1'), output: 'private result' } }),
+        delta('Lunch is in.'), tool, completed(5, 0, 5)),
+      () => sse(added('m3')),
+    ]);
+    const activity: PiToolActivity[] = [];
+    const turn = async () => {
+      const chunks: ConversationAgentChunk[] = [];
+      for await (const chunk of gateway.stream(
+        { messageId: '42', sessionId: '7', text: 'add lunch', onToolActivity: event => activity.push(event) }, 'Bearer x', new AbortController().signal,
+      )) chunks.push(chunk);
+      return chunks;
+    };
+    expect(await turn()).toContain('Lunch is in.');
+    // m1 by its own done event, m2 by the reply text that followed it, the call without an id by the end of the response.
+    expect(activity).toEqual([
+      { state: 'started', id: 'item:m1' }, { state: 'started', id: 'item:m2' }, { state: 'finished', id: 'item:m1' },
+      { state: 'finished', id: 'item:m2' }, { state: 'started', id: 'call:1' }, { state: 'finished', id: 'call:1' },
+    ]);
+    activity.length = 0;
+    await expect(turn()).rejects.toThrow();
+    expect(activity).toEqual([{ state: 'started', id: 'item:m3' }, { state: 'finished', id: 'item:m3' }]);
   });
 
   it('reads the provider\'s own report of reach servers: listed tools and call results, with plain labels only', async () => {

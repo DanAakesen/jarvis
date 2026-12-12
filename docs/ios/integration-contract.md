@@ -45,6 +45,18 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   GPT-Live upstream sends `session.input_transcript.delta`, `session.delegation.created`,
   `session.output_transcript.delta` and `session.output_audio.delta`; this route does not
   send Realtime `speech_started` / `speech_stopped` or `response.done`.
+- Tool activity, for the orb's acting state. While PI runs a tool on a delegated turn the relay sends
+  `{"type":"jarvis.voice.tool.started","toolCallId":"tool_<32 hex>","running":1}` and later exactly one
+  `{"type":"jarvis.voice.tool.finished","toolCallId":"<the same id>","running":0}`. `running` is how many
+  tools are still running after that event, so the client shows acting while the last tool event's `running`
+  is above 0. A tool that returns, fails or times out, a turn superseded by a newer request and a call that
+  ends all send the finish; at a call end it comes before `jarvis.session.ended` or `.failed`. No start is
+  sent once the session is ending, and no finish without its start. The events carry no tool name, arguments
+  or results. A reconnected session starts at zero. They are side messages: nothing waits on them.
+- Unknown server events: the relay sends tool activity to every client without an opt-in, because the
+  current iPhone (and the Watch through it), Windows and web clients ignore a server event whose `type` they
+  do not know. Every client must keep doing so; a new server event that an older build could not ignore
+  needs an opt-in instead. (The `/voice` URL takes no query, so an opt-in would be a client event.)
 - A response completion marks the end of its audio stream, not a saved reply.
   The client's Speaking status lasts until the matching local playback drains
   or is cancelled, then reflects relay Thinking or Listening. A played buffer
