@@ -123,8 +123,10 @@ extension JarvisPageHeader where Actions == EmptyView {
     }
 }
 
-private struct JarvisPageHeaderModifier<Header: View>: ViewModifier {
-    let header: Header
+/// The header is stored type-erased, so a page that attaches it does not carry the header's view type in its own
+/// body type (#2454: deeply nested page body types overflowed the iPhone main thread's stack when a page opened).
+private struct JarvisPageHeaderModifier: ViewModifier {
+    let header: AnyView
 
     func body(content: Content) -> some View {
         // The title and passive information at the top; the same header's back button and actions in a floating
@@ -142,7 +144,7 @@ private struct JarvisPageHeaderModifier<Header: View>: ViewModifier {
 extension View {
     /// Transparent floating header; content scrolls underneath with resting safe-area clearance.
     func jarvisPageHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> some View {
-        modifier(JarvisPageHeaderModifier(header: header()))
+        modifier(JarvisPageHeaderModifier(header: AnyView(header())))
     }
 
     /// The common top-level page chrome. Apply before footer insets so the screen keeps ownership of footer order.
@@ -171,9 +173,9 @@ extension View {
 }
 
 /// A custom page body after its shared header has been attached, so a page scaffold can retain modifier order.
-struct JarvisPageHeaderContent<Header: View, Content: View>: View {
-    let header: Header
-    let content: Content
+struct JarvisPageHeaderContent: View {
+    let header: AnyView
+    let content: AnyView
 
     var body: some View {
         content.jarvisPageHeader { header }
@@ -182,28 +184,67 @@ struct JarvisPageHeaderContent<Header: View, Content: View>: View {
 
 /// Shared page composition for custom page bodies. It owns the floating header, optional docked footer and ambient
 /// page background while the screen keeps its own scroll, list, search and navigation state.
-struct JarvisPageChromeScaffold<Header: View, Content: View, Decorated: View, Footer: View>: View {
-    private let header: Header
-    private let content: Content
-    private let decorate: (JarvisPageHeaderContent<Header, Content>) -> Decorated
-    private let footer: Footer
+///
+/// The scaffold is not generic: it erases the page's header, content and footer when it is made. A page's body type
+/// therefore ends at the scaffold, and the content's own type is resolved on its own when it is first drawn, instead
+/// of nesting inside the page's modifier chain and the scaffold's layers (#2454: Notes, Proactive and Usage overflowed
+/// the iPhone main thread's 1 MB stack while the Swift runtime resolved their nested body types).
+struct JarvisPageChromeScaffold: View {
+    private let decorated: AnyView
+    private let footer: AnyView?
     private let activity: JarvisOrbActivity
     private let hidesNavigationBar: Bool
 
-    init(
+    init<Header: View, Content: View, Decorated: View, Footer: View>(
         activity: JarvisOrbActivity = .calm,
         hidesNavigationBar: Bool = true,
         @ViewBuilder header: () -> Header,
         @ViewBuilder content: () -> Content,
-        decorate: @escaping (JarvisPageHeaderContent<Header, Content>) -> Decorated,
+        decorate: (JarvisPageHeaderContent) -> Decorated,
         @ViewBuilder footer: () -> Footer
     ) {
         self.activity = activity
         self.hidesNavigationBar = hidesNavigationBar
-        self.header = header()
-        self.content = content()
-        self.decorate = decorate
-        self.footer = footer()
+        decorated = AnyView(decorate(JarvisPageHeaderContent(header: AnyView(header()), content: AnyView(content()))))
+        self.footer = Footer.self == EmptyView.self ? nil : AnyView(footer())
+    }
+
+    init<Header: View, Content: View, Decorated: View>(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        decorate: (JarvisPageHeaderContent) -> Decorated
+    ) {
+        self.init(
+            activity: activity, hidesNavigationBar: hidesNavigationBar,
+            header: header, content: content, decorate: decorate, footer: { EmptyView() }
+        )
+    }
+
+    init<Header: View, Content: View>(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            activity: activity, hidesNavigationBar: hidesNavigationBar,
+            header: header, content: content, decorate: { $0 }, footer: { EmptyView() }
+        )
+    }
+
+    init<Header: View, Content: View, Footer: View>(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.init(
+            activity: activity, hidesNavigationBar: hidesNavigationBar,
+            header: header, content: content, decorate: { $0 }, footer: footer
+        )
     }
 
     @ViewBuilder private func navigationBarVisibility<PageBody: View>(_ content: PageBody) -> some View {
@@ -215,62 +256,15 @@ struct JarvisPageChromeScaffold<Header: View, Content: View, Decorated: View, Fo
     }
 
     @ViewBuilder var body: some View {
-        let decoratedContent = decorate(JarvisPageHeaderContent(header: header, content: content))
-        if Footer.self == EmptyView.self {
-            navigationBarVisibility(decoratedContent.jarvisPageBackground(activity: activity))
-        } else {
+        if let footer {
             navigationBarVisibility(
-                decoratedContent
+                decorated
                     .jarvisPageFooter { footer }
                     .jarvisPageBackground(activity: activity)
             )
+        } else {
+            navigationBarVisibility(decorated.jarvisPageBackground(activity: activity))
         }
-    }
-}
-
-extension JarvisPageChromeScaffold where Footer == EmptyView {
-    init(
-        activity: JarvisOrbActivity = .calm,
-        hidesNavigationBar: Bool = true,
-        @ViewBuilder header: () -> Header,
-        @ViewBuilder content: () -> Content,
-        decorate: @escaping (JarvisPageHeaderContent<Header, Content>) -> Decorated
-    ) {
-        self.activity = activity
-        self.hidesNavigationBar = hidesNavigationBar
-        self.header = header()
-        self.content = content()
-        self.decorate = decorate
-        footer = EmptyView()
-    }
-}
-
-extension JarvisPageChromeScaffold where Footer == EmptyView, Decorated == JarvisPageHeaderContent<Header, Content> {
-    init(
-        activity: JarvisOrbActivity = .calm,
-        hidesNavigationBar: Bool = true,
-        @ViewBuilder header: () -> Header,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.init(
-            activity: activity, hidesNavigationBar: hidesNavigationBar,
-            header: header, content: content, decorate: { $0 }
-        )
-    }
-}
-
-extension JarvisPageChromeScaffold where Decorated == JarvisPageHeaderContent<Header, Content> {
-    init(
-        activity: JarvisOrbActivity = .calm,
-        hidesNavigationBar: Bool = true,
-        @ViewBuilder header: () -> Header,
-        @ViewBuilder content: () -> Content,
-        @ViewBuilder footer: () -> Footer
-    ) {
-        self.init(
-            activity: activity, hidesNavigationBar: hidesNavigationBar,
-            header: header, content: content, decorate: { $0 }, footer: footer
-        )
     }
 }
 
@@ -564,16 +558,16 @@ struct JarvisPageStatGrid: View {
 /// (`JarvisPageHeader`), then a data-phrase headline slot, a hero slot and a sections slot, on the shared ambient
 /// background. Without a title (Home) there is no top bar and the headline sits at the very top. Chat, Settings and
 /// Voice keep their own patterns. HIG: Navigation bars, Toolbars, Layout. API: ScrollView, ViewBuilder.
-struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: View>: View {
+/// Not generic, like `JarvisPageChromeScaffold` (#2454): its slots are erased when it is made.
+struct JarvisPageScaffold: View {
     @Environment(\.jarvisTheme) private var theme
     let title: String?
-    let language: JarvisAppLanguage
-    let actions: Actions
-    let headline: Headline
-    let hero: Hero
-    let sections: Sections
+    private let header: AnyView?
+    private let headline: AnyView
+    private let hero: AnyView
+    private let sections: AnyView
 
-    init(
+    init<Actions: View, Headline: View, Hero: View, Sections: View>(
         title: String?,
         language: JarvisAppLanguage,
         @ViewBuilder actions: () -> Actions,
@@ -582,19 +576,17 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
         @ViewBuilder sections: () -> Sections
     ) {
         self.title = title
-        self.language = language
-        self.actions = actions()
-        self.headline = headline()
-        self.hero = hero()
-        self.sections = sections()
+        let actions = actions()
+        header = title.map { title in AnyView(JarvisPageHeader(title: title, language: language) { actions }) }
+        self.headline = AnyView(headline())
+        self.hero = AnyView(hero())
+        self.sections = AnyView(sections())
     }
 
     var body: some View {
         JarvisPageChromeScaffold(
             header: {
-                if let title {
-                    JarvisPageHeader(title: title, language: language) { actions }
-                }
+                if let header { header }
             },
             content: {
                 ScrollView {
@@ -615,16 +607,15 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
 /// Shared recipe for top-level pages whose content is a native scrolling stack. The caller keeps its existing
 /// content hierarchy and owns refresh behavior, selection and navigation; this recipe owns the common title,
 /// safe-area header, page background and navigation-bar treatment.
-struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
-    let title: String
-    let language: JarvisAppLanguage
-    let leading: AnyView?
-    let scrollIdentifier: String?
-    let actions: Actions
-    let content: Content
-    let refresh: (() async -> Void)?
+///
+/// Not generic, like `JarvisPageChromeScaffold` (#2454): its header and content are erased when it is made.
+struct JarvisScrollPageScaffold: View {
+    private let header: AnyView
+    private let scrollIdentifier: String?
+    private let content: AnyView
+    private let refresh: (() async -> Void)?
 
-    init(
+    init<Actions: View, Content: View>(
         title: String,
         language: JarvisAppLanguage,
         leading: AnyView? = nil,
@@ -633,13 +624,11 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
         @ViewBuilder actions: () -> Actions,
         @ViewBuilder content: () -> Content
     ) {
-        self.title = title
-        self.language = language
-        self.leading = leading
+        let actions = actions()
+        header = AnyView(JarvisPageHeader(title: title, language: language, leading: leading) { actions })
         self.scrollIdentifier = scrollIdentifier
         self.refresh = refresh
-        self.actions = actions()
-        self.content = content()
+        self.content = AnyView(content())
     }
 
     @ViewBuilder private var scrollView: some View {
@@ -653,9 +642,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
 
     var body: some View {
         JarvisPageChromeScaffold(
-            header: {
-                JarvisPageHeader(title: title, language: language, leading: leading) { actions }
-            },
+            header: { header },
             content: {
                 Group {
                     if let scrollIdentifier {
@@ -807,26 +794,31 @@ struct JarvisDashboardDisclosure: View {
 /// A pushed page whose body is its own list or form (#2436): the title on the shared page header, and Back plus the
 /// page's own action (Save, Request) in the floating bar at the bottom, as on `JarvisSettingsPage`. The system
 /// navigation bar stays hidden, so nothing to press sits at the top of the page.
-struct JarvisPushedPageChrome<Actions: View>: ViewModifier {
+///
+/// Not generic (#2454): the page's actions are erased, so they do not add to the pushed page's body type.
+struct JarvisPushedPageChrome: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let backTitle: String
     let backIdentifier: String
-    let actions: Actions
+    let actions: AnyView?
 
     func body(content: Content) -> some View {
         content
             .jarvisPageHeader {
-                JarvisPageHeader(
-                    title: title, language: .default,
-                    leading: AnyView(JarvisIconButton(
-                        title: backTitle, systemImage: "chevron.left", identifier: backIdentifier
-                    ) { dismiss() })
-                ) { actions }
+                if let actions {
+                    JarvisPageHeader(title: title, language: .default, leading: back) { actions }
+                } else {
+                    JarvisPageHeader(title: title, language: .default, leading: back) { EmptyView() }
+                }
             }
             .jarvisSwipeBack()
             .toolbar(.hidden, for: .navigationBar)
             .navigationBarBackButtonHidden()
+    }
+
+    private var back: AnyView {
+        AnyView(JarvisIconButton(title: backTitle, systemImage: "chevron.left", identifier: backIdentifier) { dismiss() })
     }
 }
 
@@ -837,7 +829,7 @@ extension View {
         @ViewBuilder actions: () -> Actions
     ) -> some View {
         modifier(JarvisPushedPageChrome(title: title, backTitle: backTitle, backIdentifier: backIdentifier,
-                                        actions: actions()))
+                                        actions: Actions.self == EmptyView.self ? nil : AnyView(actions())))
     }
 
     /// Pushed-page chrome with Back only.
