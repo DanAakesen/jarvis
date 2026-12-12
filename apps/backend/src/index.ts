@@ -142,7 +142,7 @@ import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
-import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
+import { createTiboResetStream, parseXStreamCheckpoint, X_STREAM_CHECKPOINT_KEY } from './proactive/tibo-reset-stream.js';
 import { createLiveXContext } from './proactive/x-live-context.js';
 import { createXPostStore } from './database/x-post-store.js';
 import { createXDeliveryWorker, createXFindingDelivery, createXWatchDelivery } from './proactive/x-watch-delivery.js';
@@ -2041,16 +2041,16 @@ try {
     } }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
       getWatchlist: readXWatchlist,
-      receive: async (postId, watchIds, receivedAt, notice, _signal, liveText) => {
+      receive: async (postId, watchIds, receivedAt, notice, _signal, liveText, quotedText) => {
         if (notice?.semanticReviewCandidate) {
-          liveXContext.offer(postId, liveText);
+          liveXContext.offer(postId, liveText, quotedText);
           // Persist only the candidate flag and IDs so the standard retry worker can
           // enqueue after a restart or transient event-store failure. Post text remains ephemeral.
           await posts.receive(postId, watchIds, receivedAt, notice);
           delivery.wake();
           return;
         }
-        if (notice) liveXContext.offer(postId, liveText);
+        if (notice) liveXContext.offer(postId, liveText, quotedText);
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();
       },
@@ -2059,9 +2059,20 @@ try {
         limit: async () => (await readSettings(settingsStore)).global.xDailyPostCap,
         receivedToday: day => posts.readsOnDay(day),
       },
+      recordExpandedReads: (ids, at) => posts.recordQuotedReads(ids, at),
+      alreadyRead: (ids, sinceUtcDay) => posts.knownWatchPostIds(ids, sinceUtcDay),
+      ...(settingsStore.readInternal && settingsStore.writeInternal ? {
+        checkpoint: {
+          read: async () => parseXStreamCheckpoint(await settingsStore.readInternal!(X_STREAM_CHECKPOINT_KEY)),
+          write: async (value) => { await settingsStore.writeInternal!(X_STREAM_CHECKPOINT_KEY, JSON.stringify(value)); },
+        },
+      } : {}),
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
+    // Close the X stream in preClose (before HTTP drain) so a deploying revision can connect without a 429.
+    const stopStream = async () => { unsubscribe(); await stream.stop(); };
+    app.shutdownConnections.add(stopStream);
     if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) {
       xStatus = stream.status;
       xDailyPosts = stream.dailyPosts;
@@ -2071,7 +2082,7 @@ try {
       delivery.start();
       if (xStatus) stream.start();
     });
-    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); liveXContext.clear(); });
+    app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
