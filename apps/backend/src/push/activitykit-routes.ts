@@ -4,6 +4,7 @@ import type { TaskRecord } from '../factory/task-store.js';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type { ActivityRegistration, ActivityRegistrationStore } from '../database/activitykit-store.js';
+import type { BrowserConfirmation, ConfirmationActionKind } from '../core/owner-interactions.js';
 import type { ActivityContentState, ActivityPhase, ActivityPushSender } from './activitykit.js';
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
@@ -52,7 +53,42 @@ export function activityContent(phase: ActivityPhase): ActivityContentState {
   return { state: states[phase], activity: null, phase };
 }
 
+// The Lock Screen shows this to whoever holds the phone. A confirmation's own summary can name recipients, amounts or
+// files, which the approval alert hides while the phone is locked, so the activity names only the kind of action.
+const approvalSummaries: Record<ConfirmationActionKind, string> = {
+  merge: 'Approve a merge',
+  delete: 'Approve a deletion',
+  send_mail: 'Approve sending mail',
+  calendar_change: 'Approve a calendar change',
+  create_repository: 'Approve a new repository',
+  computer_use: 'Approve a computer action',
+  spend_money: 'Approve spending',
+  model_deployment: 'Approve a model deployment',
+  other: 'Approve an action',
+};
+
 export function factoryActivityContent(
+  task: Pick<TaskRecord, 'state' | 'latestSessionEndReason' | 'startedAt'>,
+  delivery?: Pick<FactoryDeliverySummary, 'flowStep' | 'flowStages' | 'pullRequest'> | null,
+  confirmation?: Pick<BrowserConfirmation, 'id' | 'actionKind' | 'expiresAt'>,
+): ActivityContentState {
+  const content = factoryProgressContent(task, delivery);
+  // A finished task's activity ends; an approval never keeps it open or overrides that.
+  if (!confirmation || content.phase !== 'running' && content.phase !== 'waiting') return content;
+  return {
+    ...content,
+    state: 'Needs you',
+    phase: 'waiting',
+    approval: {
+      confirmationId: confirmation.id,
+      actionKind: confirmation.actionKind,
+      summary: approvalSummaries[confirmation.actionKind],
+      expiresAt: confirmation.expiresAt,
+    },
+  };
+}
+
+function factoryProgressContent(
   task: Pick<TaskRecord, 'state' | 'latestSessionEndReason' | 'startedAt'>,
   delivery?: Pick<FactoryDeliverySummary, 'flowStep' | 'flowStages' | 'pullRequest'> | null,
 ): ActivityContentState {
@@ -89,6 +125,7 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
   let active: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let unsubscribeConfirmations: (() => void) | undefined;
   let stopping = false;
   const key = (resource: Resource) => `${resource.kind}:${resource.resourceId}`;
   async function refreshKnown() {
@@ -113,7 +150,11 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
     }
     const task = await app.taskStore?.get(resource.resourceId, 0, 0);
     if (!task) return;
-    return factoryActivityContent(task, task.pullRequest ? await readFactoryDelivery(app, task.id) : null);
+    return factoryActivityContent(
+      task,
+      task.pullRequest ? await readFactoryDelivery(app, task.id) : null,
+      app.ownerInteractions?.pendingFactoryTaskConfirmation?.(task.id),
+    );
   }
   async function flush() {
     if (!services || stopping) return;
@@ -199,6 +240,11 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
       }
     });
     app.addHook('onReady', async () => {
+      // A confirmation for a task starting or ending in any way (any client's answer, expiry, cancellation)
+      // refreshes that task's activity once; the pending queue coalesces repeated changes.
+      unsubscribeConfirmations = app.ownerInteractions?.subscribeFactoryTaskConfirmations?.((taskId) => {
+        enqueue({ kind: 'factory_task', resourceId: taskId });
+      });
       const registrations = await refreshKnown();
       for (const registration of registrations) enqueue(registration);
       heartbeat = setInterval(() => {
@@ -214,6 +260,7 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
       stopping = true;
       unsubscribeJobs();
       unsubscribeTasks();
+      unsubscribeConfirmations?.();
       if (timer) clearTimeout(timer);
       if (heartbeat) clearInterval(heartbeat);
       controller.abort();

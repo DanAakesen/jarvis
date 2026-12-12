@@ -57,18 +57,29 @@ export interface BrowserConfirmation {
   readonly expiresAt: string;
   /** Internal exact turn identity; public Now responses deliberately omit it. */
   readonly turnMessageId?: string;
+  /** Internal Factory task the requester declared this confirmation for; public Now responses omit it. */
+  readonly factoryTaskId?: string;
 }
 
 export interface BrowserConfirmationDelivery {
   readonly channel: 'browser';
   readonly lifetimeSeconds?: number;
   readonly foodEstimate?: { readonly sessionId: string; readonly sourceMessageId: string };
+  /**
+   * The Factory task this confirmation is for. Only code acting on that exact task may set it; the task's Live
+   * Activity then offers the decision. Absent means the confirmation belongs to no task.
+   */
+  readonly factoryTaskId?: string;
 }
 
 export interface OwnerInteractionService {
   notify(kind: NotificationKind, text: string): Promise<void>;
   expirePendingConfirmations(): Promise<void>;
   pendingBrowserConfirmations(): readonly BrowserConfirmation[];
+  /** The still-pending, unexpired confirmation for this Factory task that expires first, if any. */
+  pendingFactoryTaskConfirmation?(taskId: string): BrowserConfirmation | undefined;
+  /** Calls the listener with the task id whenever a confirmation for that task starts or ends, however it ends. */
+  subscribeFactoryTaskConfirmations?(listener: (taskId: string) => void): () => void;
   resolveBrowserConfirmation(id: string, decision: ConfirmationDecision): Promise<boolean>;
   resolveFoodEstimateReply?(
     message: ConversationMessage,
@@ -91,6 +102,7 @@ export interface OwnerInteractionService {
 }
 
 const confirmationIdPattern = /^[A-Za-z0-9_-]{43}$/u;
+const factoryTaskIdPattern = /^[1-9]\d{0,18}$/u;
 const supportedKinds = new Set<string>(confirmationActionKinds);
 const notificationKinds = new Set<NotificationKind>(['info', 'success', 'warning', 'error']);
 type WaitResult = ConfirmationDecision | 'expired' | 'cancelled';
@@ -125,6 +137,13 @@ export function createOwnerInteractionService({
     readonly view: BrowserConfirmation;
     readonly action: PendingAction;
   }>();
+  const factoryTaskListeners = new Set<(taskId: string) => void>();
+  const factoryTaskChanged = (taskId: string | undefined) => {
+    if (taskId === undefined) return;
+    for (const listener of factoryTaskListeners) {
+      try { listener(taskId); } catch { /* A Live Activity refresh must never decide a confirmation. */ }
+    }
+  };
 
   async function waitForDecision(
     id: string,
@@ -163,7 +182,12 @@ export function createOwnerInteractionService({
       signal?.removeEventListener('abort', abort);
       waiters.delete(id);
       foodEstimates.delete(id);
-      if (browserConfirmations.delete(id)) onConfirmationsChanged();
+      // Every ending (decision, expiry, cancellation, startup expiry) passes here, so a linked task refreshes once.
+      const ended = browserConfirmations.get(id);
+      if (browserConfirmations.delete(id)) {
+        onConfirmationsChanged();
+        factoryTaskChanged(ended?.view.factoryTaskId);
+      }
     }
   }
 
@@ -176,7 +200,10 @@ export function createOwnerInteractionService({
     const lifetimeSeconds = delivery?.lifetimeSeconds ?? confirmationLifetimeSeconds;
     if (!supportedKinds.has(actionKind) || !validText(summary) ||
         delivery !== undefined && (!delivery || typeof delivery !== 'object' || delivery.channel !== 'browser') ||
-        !Number.isInteger(lifetimeSeconds) || lifetimeSeconds < 1 || lifetimeSeconds > confirmationLifetimeSeconds) {
+        !Number.isInteger(lifetimeSeconds) || lifetimeSeconds < 1 || lifetimeSeconds > confirmationLifetimeSeconds ||
+        delivery?.factoryTaskId !== undefined && (typeof delivery.factoryTaskId !== 'string' ||
+          !factoryTaskIdPattern.test(delivery.factoryTaskId) ||
+          BigInt(delivery.factoryTaskId) > 9_223_372_036_854_775_807n)) {
       throw new ToolRefusal('A valid confirmation request is required.');
     }
     signal?.throwIfAborted();
@@ -228,11 +255,13 @@ export function createOwnerInteractionService({
       view: {
         id, actionKind, summary: action.presentation.summary, expiresAt: action.presentation.expiresAt,
         ...(turnMessageId === undefined ? {} : { turnMessageId }),
+        ...(delivery?.factoryTaskId === undefined ? {} : { factoryTaskId: delivery.factoryTaskId }),
       },
       action,
     });
     if (delivery?.foodEstimate) foodEstimates.set(id, { action });
     onConfirmationsChanged();
+    factoryTaskChanged(delivery?.factoryTaskId);
     try {
       await onConfirmationPending?.({ ...browserConfirmations.get(id)!.view }, delivery?.foodEstimate);
       signal?.throwIfAborted();
@@ -280,6 +309,17 @@ export function createOwnerInteractionService({
             expiresAt: view.expiresAt,
           };
         });
+    },
+    pendingFactoryTaskConfirmation(taskId) {
+      // `pending` turns false at expiry by its own clock, before the expiry timer removes the entry.
+      return [...browserConfirmations.values()]
+        .filter(({ view, action }) => view.factoryTaskId === taskId && action.pending)
+        .map(({ view }) => ({ ...view }))
+        .sort((left, right) => Date.parse(left.expiresAt) - Date.parse(right.expiresAt))[0];
+    },
+    subscribeFactoryTaskConfirmations(listener) {
+      factoryTaskListeners.add(listener);
+      return () => { factoryTaskListeners.delete(listener); };
     },
     async resolveBrowserConfirmation(id, decision) {
       const pending = browserConfirmations.get(id);

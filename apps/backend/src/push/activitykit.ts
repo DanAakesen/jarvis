@@ -2,14 +2,24 @@ import type { FactoryFlowStage, FactoryFlowStep } from '@jarvis/contracts';
 import { connect, type ClientHttp2Session } from 'node:http2';
 import { importPKCS8, SignJWT } from 'jose';
 import { ConfigurationError } from '../config.js';
+import type { ConfirmationActionKind } from '../core/owner-interactions.js';
 
 export type ActivityPhase = 'running' | 'waiting' | 'done' | 'failed' | 'cancelled';
+/** A pending owner confirmation for this exact Factory task. Absent when there is none. */
+export interface ActivityApproval {
+  confirmationId: string;
+  actionKind: ConfirmationActionKind;
+  /** Fixed copy per action kind; never the confirmation's free text, because the Lock Screen shows it. */
+  summary: string;
+  expiresAt: string;
+}
 export interface ActivityContentState {
   state: string;
   activity: null;
   phase: ActivityPhase;
   flowStep?: FactoryFlowStep;
   flowStages?: FactoryFlowStage[];
+  approval?: ActivityApproval;
 }
 export interface ActivityPushResult {
   accepted: boolean;
@@ -47,12 +57,15 @@ export function loadActivityKitConfig(env: NodeJS.ProcessEnv = process.env): Act
 export function activityPayload(content: ActivityContentState, now: number): Buffer {
   const timestamp = Math.floor(now / 1000);
   const terminal = ['done', 'failed', 'cancelled'].includes(content.phase);
+  // A pending approval goes stale when it expires, even if the push that clears it never arrives.
+  const approvalExpiry = content.approval ? Math.floor(Date.parse(content.approval.expiresAt) / 1000) : NaN;
+  const staleDate = Number.isFinite(approvalExpiry) ? Math.min(timestamp + 300, approvalExpiry) : timestamp + 300;
   return Buffer.from(JSON.stringify({
     aps: {
       timestamp,
       event: terminal ? 'end' : 'update',
       'content-state': content,
-      ...(terminal ? { 'dismissal-date': timestamp + 300 } : { 'stale-date': timestamp + 300 }),
+      ...(terminal ? { 'dismissal-date': timestamp + 300 } : { 'stale-date': staleDate }),
     },
   }));
 }
@@ -111,7 +124,8 @@ export async function createActivityPushSender(
             authorization,
             'apns-topic': 'com.danaakesen.jarvis.push-type.liveactivity',
             'apns-push-type': 'liveactivity',
-            'apns-priority': '5',
+            // An approval lives for minutes, so it must not wait for an opportune moment; other updates can.
+            'apns-priority': content.approval ? '10' : '5',
             'apns-expiration': '0',
             'content-type': 'application/json',
           });
