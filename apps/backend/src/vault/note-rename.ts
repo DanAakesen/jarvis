@@ -1,4 +1,7 @@
 import { posix } from 'node:path';
+import { unescape as decodePercent } from 'node:querystring';
+import { decodeString } from 'micromark-util-decode-string';
+import { inScope as inTaskScope, isTaskInstructionFile } from '../proactive/todo-discovery.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
 import { reminderKey } from '../proactive/reminders.js';
 import {
@@ -12,7 +15,7 @@ import {
 } from './github-client.js';
 import { foldVaultPath, resolveVaultLink, vaultFileSet, type VaultFileSet } from './note-attachments.js';
 import { noteLinks, type NoteLink } from './note-links.js';
-import type { RenameJournal, TaskVersionChange } from './notes-preferences.js';
+import { canResumeRename, type RenameJournal, type TaskVersionChange } from './notes-preferences.js';
 import { VAULT_TASK_LIST_RENAMES } from './task-paths.js';
 
 type Client = ReturnType<typeof createGitHubVaultClient>;
@@ -22,7 +25,7 @@ export class RenameError extends Error {
 }
 
 const moved = () => new RenameError(409, 'The vault changed during rename. Refresh and try again.');
-const maxNotes = 1_000;
+const maxReads = 1_000;
 const maxBytes = 16 * 1024 * 1024;
 const maxRewrites = 100;
 export const historyLimit = 100;
@@ -45,7 +48,7 @@ export function noteCreatedAt(path: string, history: readonly VaultCommit[] | un
 function protectedPath(path: string, rules: Rules): boolean {
   const key = foldVaultPath(path);
   return !rules.writable(path) || !isMirrorableMarkdown(path) || isReservedFolderPath(path) ||
-    /^(?:p0|agents|tasks?)\.md$/u.test(key) || key.startsWith('personal/health/gym log/') ||
+    isTaskInstructionFile(path) || /^(?:p0|tasks?)\.md$/u.test(key) || key.startsWith('personal/health/gym log/') ||
     VAULT_TASK_LIST_RENAMES.some(({ from, to }) => [from, to].some(name => foldVaultPath(name) === key));
 }
 
@@ -109,6 +112,8 @@ interface RenameFiles {
   before: VaultFileSet;
   after: VaultFileSet;
   versions: TaskVersionChange[];
+  openIdentities: Set<string>;
+  completedChanges: Map<string, string>;
 }
 
 function canvasName(path: string) {
@@ -117,18 +122,36 @@ function canvasName(path: string) {
 
 /** Canvas stores file cards as JSON paths, alongside Markdown text cards. Never reserialize it. */
 function checkCanvas(text: string, path: string, files: RenameFiles) {
-  const invalid = () => new RenameError(422, 'Cannot check references in ' + canvasName(path) + '.');
+  // A damaged canvas may not have a parseable node list. Check the original bytes as
+  // text and plausible JSON/Markdown/URL spellings, including extensionless wiki names.
+  const checkDamaged = () => {
+    const stems = [files.from, files.to].map(name => foldVaultPath(posix.basename(name).slice(0, -3)));
+    // A one-letter stem inside an unrelated word is not a filename.
+    const possibleName = (value: string, stem: string) => {
+      for (let i = value.indexOf(stem); i !== -1; i = value.indexOf(stem, i + 1)) {
+        if (!/[\p{L}\p{N}]/u.test(value.charAt(i - 1)) && !/[\p{L}\p{N}]/u.test(value.charAt(i + stem.length))) return true;
+      }
+      return false;
+    };
+    const unquoted = text.replace(/\\(?:u[\da-fA-F]{4}|["\\/bfnrt])/gu, escape => JSON.parse('"' + escape + '"') as string);
+    const decoded = decodeString(unquoted);
+    for (const candidate of [text, unquoted, decoded, decodePercent(decoded)]) {
+      const folded = foldVaultPath(candidate);
+      if (stems.some(stem => possibleName(folded, stem))) {
+        throw new RenameError(422, 'A possible reference in damaged ' + canvasName(path) + ' needs review.');
+      }
+    }
+  };
   let canvas: { nodes?: unknown[] };
   try { canvas = JSON.parse(text.replace(/^\uFEFF/u, '')) as typeof canvas; }
-  catch { throw invalid(); }
-  if (!canvas || typeof canvas !== 'object' || Array.isArray(canvas) ||
-      (canvas.nodes !== undefined && !Array.isArray(canvas.nodes))) throw invalid();
-  for (const node of canvas.nodes ?? []) {
-    if (!node || typeof node !== 'object') throw invalid();
+  catch { return checkDamaged(); }
+  if (!canvas || !Array.isArray(canvas.nodes)) return checkDamaged();
+  for (const node of canvas.nodes) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return checkDamaged();
     const targets: string[] = [];
     for (const [field, value] of Object.entries(node)) {
       if (!['file', 'background', 'text', 'url'].includes(field)) continue;
-      if (typeof value !== 'string') throw invalid();
+      if (typeof value !== 'string') return checkDamaged();
       if (field === 'file' || field === 'background') targets.push(value);
       else targets.push(...noteLinks(value).map(link => link.target));
     }
@@ -141,36 +164,55 @@ function checkCanvas(text: string, path: string, files: RenameFiles) {
 
 // Owner reminders match taskIdentity. Automatic reminders match the normalized title and due time.
 // Neither depends on the note path. Pins and finding evidence do depend on the path and raw line SHA.
-function checkTasks(text: string, result: string, path: string, versions: TaskVersionChange[]) {
+function checkTasks(text: string, result: string, path: string, files: RenameFiles) {
+  const tracked = inTaskScope(path);
+  if (!tracked && text === result) return;
   const before = parseTodosWithContext(text, path);
+  if (tracked) for (const task of before) if (!task.done) files.openIdentities.add(task.taskIdentity);
+  if (text === result) return;
   const after = parseTodosWithContext(result, path);
-  if (before.length !== after.length) throw new RenameError(422, 'The edit would add or remove a task.');
-  const oldIds = new Set<string>();
-  const newIds = new Set<string>();
-  const ambiguous = new Set<string>();
-  for (const [tasks, ids] of [[before, oldIds], [after, newIds]] as const) {
-    for (const task of tasks) {
-      if (ids.has(task.version)) ambiguous.add(task.version);
-      ids.add(task.version);
-    }
+  const location = (line: number) => path + ', line ' + line + '. ';
+  if (before.length !== after.length) {
+    const longer = before.length > after.length ? before : after;
+    const first = longer.find((_, i) => before[i]?.line !== after[i]?.line)!;
+    throw new RenameError(422, location(first.line) + 'The edit would add or remove a task.');
   }
+  const forward = new Map<string, string>();
+  const reverse = new Map<string, string>();
   for (const [index, task] of before.entries()) {
     const next = after[index]!;
+    const where = location(task.line);
+    if (task.line !== next.line || task.done !== next.done) {
+      throw new RenameError(422, where + 'Editing this link would change task status or position.');
+    }
+    // Even outside reminder scope, keep the raw line references used by task pins and evidence.
+    // Repeated identical lines can move together only when their versions still map one to one.
+    if ((forward.has(task.version) && forward.get(task.version) !== next.version) ||
+        (reverse.has(next.version) && reverse.get(next.version) !== task.version)) {
+      throw new RenameError(422, where + 'This change would split or combine task pins.');
+    }
+    if (task.version !== next.version && !forward.has(task.version)) {
+      files.versions.push({ path, before: task.version, after: next.version });
+    }
+    forward.set(task.version, next.version);
+    reverse.set(next.version, task.version);
+    if (!tracked) continue;
+    if (task.done) {
+      // The owner reminder reader matches by identity before checking completion.
+      if (task.taskIdentity !== next.taskIdentity) files.completedChanges.set(next.taskIdentity, where);
+      continue;
+    }
     if (task.taskIdentity !== next.taskIdentity) {
-      throw new RenameError(422, 'Editing a task link would change its identity and could cancel its reminder.');
+      throw new RenameError(422, where + 'Editing this open task would change its identity and could cancel its reminder.');
     }
     if (JSON.stringify({ ...task, heading: next.heading, text: next.text, version: next.version }) !== JSON.stringify(next)) {
-      throw new RenameError(422, 'Editing this link would change task metadata or scheduling.');
+      throw new RenameError(422, where + 'Editing this link would change task metadata or scheduling.');
     }
     if (task.version === next.version) continue;
-    if (!task.done && task.dueAt && reminderKey(task.text, task.dueAt, task.remindAtDue) !==
+    if (task.highPriority && task.dueHasTime && task.dueAt && reminderKey(task.text, task.dueAt, task.remindAtDue) !==
         reminderKey(next.text, task.dueAt, next.remindAtDue)) {
-      throw new RenameError(422, 'Editing this dated task would change its automatic reminder key.');
+      throw new RenameError(422, where + 'Editing this timed task would change its automatic reminder key.');
     }
-    if (ambiguous.has(task.version) || ambiguous.has(next.version)) {
-      throw new RenameError(422, 'Identical task lines prevent moving a task pin unambiguously.');
-    }
-    versions.push({ path, before: task.version, after: next.version });
   }
 }
 
@@ -231,19 +273,20 @@ function rewrite(text: string, path: string, files: RenameFiles, rules: Rules, l
     if (path === MANAGED_VAULT_MAP_PATH && (parseManagedVaultMap(result)?.length ?? Infinity) > MANAGED_VAULT_MAP_MAX_CHARACTERS) {
       throw new RenameError(422, 'The renamed link would exceed the managed Vault map limit.');
     }
-    checkTasks(text, result, path, files.versions);
     try { rules.checkIndex(result); }
     catch { throw new RenameError(422, 'A note would exceed the search index limits.'); }
   }
+  checkTasks(text, result, path, files);
   return { text: result, count };
 }
 
 export async function recoverRename(client: Client, journal: RenameJournal, signal: AbortSignal) {
   const pending = await journal.pending();
   if (!pending) return;
-  if (!client.recoverRename) throw new Error('Vault rename recovery unavailable');
-  const published = await client.recoverRename(pending.commit, pending.parent, signal);
-  await journal.finish(pending.commit, published);
+  const verify = client.recoverRename;
+  if (!verify) throw new Error('Vault rename recovery unavailable');
+  await journal.finish(pending.commit, intent =>
+    verify(intent.commit, intent.parent, signal, canResumeRename(intent)));
 }
 
 export async function renameNote(
@@ -260,38 +303,64 @@ export async function renameNote(
   const files: RenameFiles = {
     from, to, before: vaultFileSet(snapshot.keys(), 'notes'),
     after: vaultFileSet(tree.map(f => f.path === from ? to : f.path), 'notes'),
-    versions: [],
+    versions: [], openIdentities: new Set(), completedChanges: new Map(),
   };
   const notes = tree.filter(f => /\.(?:md|canvas)$/iu.test(f.path));
-  if (notes.length > maxNotes || notes.reduce((n, file) => n + (file.size ?? 0), 0) > maxBytes) {
-    throw new RenameError(422, 'Checking every link would exceed 1,000 notes or 16 MiB.');
-  }
+  let reads = notes.length;
+  const chargeRead = () => {
+    signal.throwIfAborted();
+    if (++reads > maxReads) throw new RenameError(422, 'Checking links would exceed 1,000 file reads.');
+  };
+  if (reads > maxReads) throw new RenameError(422, 'Checking links would exceed 1,000 file reads.');
   let bytes = 0;
+  const chargeBytes = (size: number, canvas?: string) => {
+    bytes += size;
+    if (bytes > maxBytes) {
+      throw new RenameError(422, 'Checking links' + (canvas ? ' in ' + canvasName(canvas) : '') + ' would exceed 16 MiB.');
+    }
+  };
+  // Reserve known sizes first, counting canvases last so an over-budget canvas can be named.
+  for (const file of notes) if (/\.md$/iu.test(file.path)) chargeBytes(file.size ?? 0);
+  for (const file of notes) if (/\.canvas$/iu.test(file.path)) chargeBytes(file.size ?? 0, file.path);
   let changedLinks = 0;
   const writes: Array<{ path: string; sha: string; content?: Buffer }> = [];
   const history = await client.history(from, historyLimit, signal);
   const parent = reverseParent(history[0], from, to);
   const read = client.readFileBytes;
   const check = async (file: VaultTreeFile) => {
-    const blob = await read(file.path, MAX_VAULT_FILE_BYTES, signal).catch((error: unknown) => {
-      if (error instanceof VaultFileTooLargeError) {
-        const name = /\.canvas$/iu.test(file.path) ? canvasName(file.path) : 'a note';
-        throw new RenameError(422, 'Cannot check links because ' + name + ' exceeds 256 KiB.');
-      }
-      throw error;
-    });
-    if (!blob || blob.sha !== file.sha || gitBlobSha(blob.bytes) !== file.sha) throw moved();
-    bytes += blob.bytes.length;
-    if (bytes > maxBytes) throw new RenameError(422, 'Checking every link would exceed 16 MiB.');
+    signal.throwIfAborted();
+    const canvas = /\.canvas$/iu.test(file.path);
+    const blob = await read(file.path, canvas ? maxBytes : MAX_VAULT_FILE_BYTES, signal, undefined, chargeRead)
+      .catch((error: unknown) => {
+        signal.throwIfAborted();
+        if (error instanceof RenameError) throw error;
+        // Even a single "file" field and quoted value take more than eight bytes.
+        if (canvas && (file.size ?? Infinity) < 8) return undefined;
+        if (canvas) throw new RenameError(503, 'Cannot rule out references in ' + canvasName(file.path) + '. Try again after sync.');
+        if (error instanceof VaultFileTooLargeError) throw new RenameError(422, 'A note exceeds 256 KiB.');
+        throw error;
+      });
+    if (blob === undefined) return;
+    if (!blob || blob.sha !== file.sha || gitBlobSha(blob.bytes) !== file.sha) {
+      if (canvas) throw new RenameError(409, 'Cannot verify ' + canvasName(file.path) + '. Refresh and try again.');
+      throw moved();
+    }
+    chargeBytes(blob.bytes.length - (file.size ?? 0), canvas ? file.path : undefined);
     const text = blob.bytes.toString('utf8');
+    if (canvas) return checkCanvas(text, file.path, files);
     if (!Buffer.from(text).equals(blob.bytes) || text.includes('\0')) throw new RenameError(422, 'A note is not valid UTF-8 text.');
-    if (/\.canvas$/iu.test(file.path)) return checkCanvas(text, file.path, files);
     const links = noteLinks(text);
-    const previous = parent && links.some(link => resolveVaultLink(file.path, link.target, files.before).path === from)
-      ? await read(file.path === from ? to : file.path, MAX_VAULT_FILE_BYTES, signal, parent) : null;
-    const prior = previous?.bytes.toString('utf8');
-    const result = rewrite(text, file.path, files, rules, links,
-      previous && prior && Buffer.from(prior).equals(previous.bytes) ? prior : undefined);
+    let prior: string | undefined;
+    if (parent && links.some(link => resolveVaultLink(file.path, link.target, files.before).path === from)) {
+      chargeRead();
+      const previous = await read(file.path === from ? to : file.path, MAX_VAULT_FILE_BYTES, signal, parent, chargeRead);
+      if (previous) {
+        chargeBytes(previous.bytes.length);
+        const hint = previous.bytes.toString('utf8');
+        if (Buffer.from(hint).equals(previous.bytes)) prior = hint;
+      }
+    }
+    const result = rewrite(text, file.path, files, rules, links, prior);
     if (!result.count && file.path !== from) return;
     if (writes.length >= maxRewrites) throw new RenameError(422, 'More than 100 files would need to change.');
     changedLinks += result.count;
@@ -299,6 +368,9 @@ export async function renameNote(
     writes.push({ path: file.path === from ? to : file.path, sha: gitBlobSha(content), ...(result.count ? { content } : {}) });
   };
   for (let i = 0; i < notes.length; i += 6) await Promise.all(notes.slice(i, i + 6).map(check));
+  for (const [id, where] of files.completedChanges) {
+    if (files.openIdentities.has(id)) throw new RenameError(422, where + 'This completed task would duplicate an open reminder identity.');
+  }
   const renamed = writes.find(write => write.path === to);
   if (!renamed) throw new RenameError(422, 'The source note cannot be checked.');
   const createdAt = noteCreatedAt(from, history);

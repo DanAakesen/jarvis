@@ -3,10 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
-import { noteCreatedAt, renameNote } from './note-rename.js';
+import { noteCreatedAt, recoverRename, renameNote } from './note-rename.js';
 import { noteLinks, vaultUrl } from './note-links.js';
 import { resolveVaultLink, vaultFileSet } from './note-attachments.js';
-import { emptyNotesPreferences, finishRename, type RenameJournal } from './notes-preferences.js';
+import { createRenameJournal, emptyNotesPreferences, publicNotesPreferences } from './notes-preferences.js';
 import { gitBlobSha, MAX_VAULT_FILE_BYTES, type VaultTreeEntry, type VaultTreeRewrite } from './github-client.js';
 import { createVaultModule } from './index.js';
 
@@ -197,17 +197,13 @@ describe('atomic note rename', () => {
     const state = emptyNotesPreferences();
     state.pinnedNotePaths.push(from);
     state.recentVisits.push({ path: from, openedAt: '2025-01-01T00:00:00.000Z' });
-    const journal: RenameJournal = {
-      async pending() { return state.pendingRename; },
-      async prepare(intent) {
-        if (state.pendingRename) return false;
-        state.pendingRename = intent;
-        return true;
-      },
-      async finish(commit, published) { finishRename(state, commit, published); },
-    };
+    const moveEvidence = vi.fn(async () => {});
+    const journal = createRenameJournal(async () => state, async apply => {
+      await apply(state, moveEvidence);
+      return state;
+    });
     return {
-      vault, journal, state,
+      vault, journal, state, moveEvidence,
       run: (source = from, dest = to) => renameNote(vault, journal, rules, source, dest, vault.shaOf(source)!, signal),
     };
   }
@@ -278,9 +274,15 @@ describe('atomic note rename', () => {
   it('understands escape syntax, Unicode, nested parentheses, images and multiline reference destinations', async () => {
     const { run, vault } = setup({
       [from]: '# Alpha',
+      'Work/List.md': '- [x] Read [[Café (1)]]\n- [ ] Read [text](Café%20(1).md)\n- [ ] Read [[Café (1)]] 🆔 stable',
+      'Work/Board.canvas': JSON.stringify({ nodes: [{ text: 'a'.repeat(MAX_VAULT_FILE_BYTES) }] }),
+      'Work/Damaged.canvas': '{"nodes": [missing',
       [other]: '[[cafe\u0301 (1)]] ![a](Café%20\\(1\\).md) [b](Café%20(1).md) [c][k]\n\n[k]:\n  <Work/Sub/Café (1).md>\n',
     });
-    expect((await run()).changedLinks).toBe(4);
+    expect((await run()).changedLinks).toBe(7);
+    expect(vault.files.get('Work/List.md')).toBe('- [x] Read [[Green (2)]]\n- [ ] Read [text](Green%20(2).md)\n- [ ] Read [[Green (2)]] 🆔 stable');
+    const root = setup({ 'Book.md': 'Body' });
+    await expect(root.run('Book.md', 'ClAuDe.md')).rejects.toMatchObject({ status: 400 });
     expect(vault.files.get(other)).toBe('[[Green (2)]] ![a](Green%20\\(2\\).md) [b](Green%20(2).md) [c][k]\n\n[k]:\n  <Work/Sub/Green (2).md>\n');
   });
 
@@ -297,8 +299,10 @@ describe('atomic note rename', () => {
       [{ [other]: '[[Café (1)\\|alias]]' }, /separator/u],
       [{ [other]: '---\nrelated: "' + link + '"\n---\n' }, /frontmatter/u],
       [{ [other]: '[x](Café%20(1).md%23heading)' }, /separator/u],
-      [{ [other]: '- [x] ' + link }, /task/u],
-      [{ [other]: '- [ ] ' + link + ' 🔺 📅 2030-07-01 🕒 08:00 [reminder:: at_due_time]' }, /reminder/u],
+      [{ 'Work/List.md': '# Tasks\n- [ ] Read ' + link }, /Work\/List.md, line 2.*identity/u],
+      [{ 'Work/Board.canvas': '{"nodes":[{"file":"Work/Sub/Café (1).md"}]}' }, /Board\.canvas/u],
+      [{ 'Work/Damaged.canvas': '{"file":"Caf\\u00e9 (1).md"' }, /Damaged\.canvas/u],
+      [{ 'Work/List.md': '- [ ] ' + link + ' 🆔 stable 🔺 📅 2030-07-01 🕒 08:00 [reminder:: at_due_time]' }, /reminder/u],
       [{ [other]: '[[Green (2)]]' }, /meaning/u],
       [{ [other]: '\uFEFF' + short + 'x'.repeat(MAX_VAULT_FILE_BYTES - Buffer.byteLength(short) - 3) }, /256 KiB/u, 'Work/Sub/Longer name.md'],
     ];
@@ -312,6 +316,57 @@ describe('atomic note rename', () => {
       expect(state.pinnedNotePaths).toEqual([from]);
       expect(state.pendingRename).toBeUndefined();
     }
+  });
+
+  it('keeps an expired published rename through an outage and repairs it without replaying Git', async () => {
+    const task = (name: string) => '- [ ] Read [[' + name + ']] 🆔 stable';
+    const version = (name: string) => createHash('sha256').update(task(name)).digest('hex');
+    const { vault, journal, state, run, moveEvidence } = setup({ [from]: task('Café (1)') });
+    state.pinnedTaskIds.push(from + '#' + version('Café (1)'));
+    vi.spyOn(journal, 'finish').mockRejectedValueOnce(new Error('offline'));
+    const { commit } = await run();
+    const intent = state.pendingRename!;
+    intent.preparedAt -= 25 * 60 * 60_000;
+    const verify = vi.spyOn(vault, 'recoverRename').mockRejectedValueOnce(new Error('unknown ancestry'));
+    await expect(recoverRename(vault, journal, signal)).rejects.toThrow('unknown ancestry');
+    expect(publicNotesPreferences(state)).toMatchObject({ renameRecovery: 'needs_review', renameRecoveryPaths: { from, to } });
+    expect(state.pinnedNotePaths).toEqual([from]);
+    expect(moveEvidence).not.toHaveBeenCalled();
+    await recoverRename(vault, journal, signal);
+    expect(verify.mock.calls).toEqual([[commit, intent.parent, signal, false], [commit, intent.parent, signal, false]]);
+    expect(moveEvidence).toHaveBeenCalledExactlyOnceWith(intent);
+    expect(state.pinnedNotePaths).toEqual([to]);
+    expect(intent.versions).toEqual([{ path: from, before: version('Café (1)'), after: version('Green (2)') }]);
+    expect(state.pinnedTaskIds).toEqual([to + '#' + version('Green (2)')]);
+    expect(state.recentVisits[0]?.path).toBe(to);
+    expect(publicNotesPreferences(state)).not.toHaveProperty('renameRecovery');
+    expect(publicNotesPreferences(state)).not.toHaveProperty('renameRecoveryPaths');
+    await journal.prepare(intent);
+    verify.mockResolvedValueOnce(false);
+    await recoverRename(vault, journal, signal);
+    expect(publicNotesPreferences(state)).not.toHaveProperty('renameRecovery');
+    expect(moveEvidence).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishes the SQL moves when the fast-forward crosses the recovery deadline', async () => {
+    const { vault, journal, state, moveEvidence } = setup({ [from]: 'Source' });
+    const commit = 'a'.repeat(40);
+    const parent = 'b'.repeat(40);
+    const preparedAt = Date.now() - (24 * 60 - 1) * 60_000;
+    await journal.prepare({ from, to, commit, parent, preparedAt, versions: [] });
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const verify = vi.spyOn(vault, 'recoverRename').mockImplementationOnce(async () => {
+        clock.mockReturnValue(preparedAt + 24 * 60 * 60_000);
+        return true;
+      });
+      await recoverRename(vault, journal, signal);
+      expect(verify).toHaveBeenCalledWith(commit, parent, signal, true);
+      expect(moveEvidence).toHaveBeenCalledTimes(1);
+      expect(state.pinnedNotePaths).toEqual([to]);
+      expect(state.recentVisits[0]?.path).toBe(to);
+      expect(await journal.pending()).toBeUndefined();
+    } finally { clock.mockRestore(); }
   });
 
   it('rejects a stale tree and recovers a published rename exactly once after losing the SQL reply', async () => {

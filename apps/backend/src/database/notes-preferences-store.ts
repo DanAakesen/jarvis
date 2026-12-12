@@ -3,7 +3,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import { renameTaskEvidence } from './proactive-store.js';
 import {
   applyNotesPreferences, applyPreferenceOperations, emptyNotesPreferences, publicNotesPreferences,
-  finishRename, validRenameIntent, type RenameJournal, type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
+  createRenameJournal, type RenameJournal, type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
 } from '../vault/notes-preferences.js';
 
 function decode(row?: { state_json: string }): StoredNotesPreferences {
@@ -43,39 +43,12 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
   }
   return {
     renameJournal(owner) {
-      return {
-        async pending() {
-          const current = (await load(owner)).pendingRename;
-          if (current === undefined || validRenameIntent(current, Date.now())) return current;
-          // Recheck under the owner lock. An expired or malformed intent is never published
-          // or applied to a newly reused path. Keep a visible warning instead of retrying forever.
-          const updated = await modify(owner, state => {
-            if (state.pendingRename === undefined || validRenameIntent(state.pendingRename, Date.now())) return false;
-            delete state.pendingRename;
-            state.renameRecovery = 'needs_review';
-            return true;
-          });
-          return updated.pendingRename;
-        },
-        async prepare(intent) {
-          let saved = false;
-          await modify(owner, state => {
-            if (state.pendingRename) return false;
-            state.pendingRename = intent;
-            saved = true;
-            return true;
-          });
-          return saved;
-        },
-        async finish(commit, published) {
-          await modify(owner, async (state, transaction) => {
-            const intent = state.pendingRename;
-            if (!intent || intent.commit !== commit || !validRenameIntent(intent, Date.now())) return false;
-            if (published) await renameTaskEvidence(transaction, owner, [intent], intent.versions);
-            return finishRename(state, commit, published);
-          });
-        },
-      };
+      return createRenameJournal(
+        () => load(owner),
+        apply => modify(owner, (state, transaction) => apply(state, async intent => {
+          await renameTaskEvidence(transaction, owner, [intent], intent.versions);
+        })),
+      );
     },
     async read(owner) {
       return publicNotesPreferences(await load(owner));

@@ -68,7 +68,7 @@ export interface VaultBlobAccess {
   /** Stores bytes as a Git blob and returns its sha, checked against the bytes. No branch changes until a rewriteTree names it. */
   createBlob(bytes: Uint8Array, signal: AbortSignal): Promise<string>;
   /** Reads one regular file at a revision (default head), checked against its blob SHA and size. */
-  readFileBytes(path: string, maxBytes: number, signal: AbortSignal, ref?: string): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
+  readFileBytes(path: string, maxBytes: number, signal: AbortSignal, ref?: string, beforeExtraRead?: () => void): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
 }
 
 export interface VaultCommit {
@@ -289,7 +289,7 @@ export function createGitHubVaultClient(options: {
       return expected;
     },
 
-    async readFileBytes(path, maxBytes, signal, ref = VAULT_BRANCH) {
+    async readFileBytes(path, maxBytes, signal, ref = VAULT_BRANCH, beforeExtraRead) {
       // Base64 grows the bytes by a third, and GitHub wraps it in lines.
       const limit = Math.ceil(maxBytes * 1.4) + 64 * 1024;
       const { response, value } = await request(
@@ -309,6 +309,7 @@ export function createGitHubVaultClient(options: {
       if (size > maxBytes) throw new VaultFileTooLargeError();
       if (file.encoding === 'base64') return { sha, bytes: decodeBytes(file.content, size, sha) };
       // Above 1 MB the contents answer carries no content; the blob does.
+      beforeExtraRead?.();
       const blob = await request(`/repos/${VAULT_REPOSITORY}/git/blobs/${sha}`, signal, undefined, limit)
         .catch((error: unknown) => {
           throw error instanceof ResponseTooLargeError ? new VaultFileTooLargeError() : error;
