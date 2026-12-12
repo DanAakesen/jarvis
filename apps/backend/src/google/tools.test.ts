@@ -216,6 +216,14 @@ describe('repeating a write', () => {
     });
   });
 
+  it('checks a second page before adding a same-titled event in a wake', async () => {
+    const { call, calls } = tools({ calendarPage: calendarPages([[], [event('second', 'Sample', '10:00', '11:00')]]) });
+    const result = await call('calendar_create_event', { subject: 'Sample', startDate: '2026-11-23', endDate: '2026-11-24' },
+      null, '00000000-0000-4000-8000-000000000701');
+    expect(result).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('already on the calendar') } });
+    expect(writes(calls)).toHaveLength(0);
+  });
+
   it('lets a wake create a guest-free event once, without Google updates, and refuses guests or a same-titled event at that time', async () => {
     const wake = '00000000-0000-4000-8000-000000000702';
     const stay = { subject: 'Invented stay', startDate: '2026-11-26', endDate: '2026-11-28', location: 'Invented place' };
@@ -530,8 +538,18 @@ ${selected.description}`,
       result: { status: 'conflict', detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' } });
   });
 
-  it('in a wake writes no block without two known ends, and tells what it changed in a block it patches', async () => {
+  it('does not write a travel block with a placeholder or the same place at both ends', async () => {
     const { call, calls } = tools();
+    for (const from of ['my home', 'current location', 'none', '-', 'TBA', 'unspecified', '  sample town  ']) {
+      expect(await call('calendar_add_travel_buffer', { legKey: 'sample', summary: 'Travel', from, to: 'Sample Town',
+        startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' },
+      null, '00000000-0000-4000-8000-000000000707'), from).toMatchObject({ outcome: 'refused' });
+    }
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('requires two known, distinct ends in a wake and leaves an owner-edited block alone until asked', async () => {
+    const { call, calls, events } = tools();
     const leg = { legKey: 'invented-leg', summary: 'Travel to the invented stay (estimate)', startDateTime: '2026-11-23T12:00:00Z', endDateTime: '2026-11-23T14:00:00Z' };
     const wake = '00000000-0000-4000-8000-000000000707';
     for (const ends of [{}, { from: 'Invented Town' }, { from: 'origin unknown', to: 'Invented Town' }, { from: 'Home', to: 'Invented Town' }]) {
@@ -548,9 +566,13 @@ ${selected.description}`,
     expect(receiptOutcome(declared('calendar_add_travel_buffer'), routed, added.result)).toEqual({ kind: 'changed',
       confirmation: 'I added the travel block "Drive Invented Home Town to Invented Stay Town" to your calendar, 23 Nov 13:00–15:00.' });
     const later = { ...leg, ...ends, startDateTime: '2026-11-23T11:30:00Z' };
-    const patched = await call('calendar_add_travel_buffer', later, null, wake);
-    expect(receiptOutcome(declared('calendar_add_travel_buffer'), later, patched.result)).toEqual({ kind: 'changed',
-      confirmation: 'I changed the travel block "Travel to the invented stay (estimate)" on your calendar: time from 23 Nov 13:00–15:00 to 23 Nov 12:30–15:00.' });
+    Object.assign(events[0]!, { summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' }, etag: '"owner"' });
+    expect(await call('calendar_add_travel_buffer', later, null, wake)).toMatchObject({ outcome: 'ok', result: { changed: false } });
+    expect(writes(calls)).toHaveLength(1);
+    expect(events[0]).toMatchObject({ summary: 'Adjusted route', start: { dateTime: '2026-11-23T12:15:00Z' } });
+    const patched = await call('calendar_add_travel_buffer', { ...later, summary: 'Adjusted route' });
+    expect(receiptOutcome(declared('calendar_add_travel_buffer'), { ...later, summary: 'Adjusted route' }, patched.result)).toEqual({ kind: 'changed',
+      confirmation: 'I changed the travel block "Adjusted route" on your calendar: time from 23 Nov 13:15–15:00 to 23 Nov 12:30–15:00.' });
   });
 });
 describe('recurring calendar events', () => {

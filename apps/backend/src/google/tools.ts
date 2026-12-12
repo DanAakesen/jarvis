@@ -296,10 +296,20 @@ async function refuseThreadDuplicate(google: GoogleApiClient, threadId: string, 
 /** A wake adds an event once: an event with the same title already in that time is the one to keep, in any form. */
 async function refuseWakeDuplicate(google: GoogleApiClient, subject: string, window: { start: Date; end: Date }, signal: AbortSignal): Promise<void> {
   const title = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
-  const payload = await google.request('calendar', calendarViewPath(window.start, window.end, 100), { signal });
-  if (calendarEvents(payload, 100).some((event) => event.status !== 'cancelled' && title(event.summary) === title(subject))) {
-    throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+  const tokens = new Set<string>();
+  let pageToken: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const payload = await google.request('calendar', calendarViewPath(window.start, window.end, 100, undefined, pageToken), { signal });
+    if (calendarEvents(payload, 100).some((event) => event.status !== 'cancelled' && title(event.summary) === title(subject))) {
+      throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+    }
+    const next = payload.nextPageToken;
+    if (typeof next !== 'string' || !next) return;
+    if (tokens.has(next)) break;
+    tokens.add(next);
+    pageToken = next;
   }
+  throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
@@ -550,7 +560,7 @@ function changesText(value: unknown): string {
 }
 
 /** A travel block's stated end that names no place, such as "unknown", "?" or a bare "home". */
-const unknownPlace = /\?|\b(?:unknown|ukendt|placeholder|tbd|n\/a)\b|^\s*(?:home|hjem(?:me)?)\s*$/iu;
+const unknownPlace = /\?|\b(?:unknown|ukendt|placeholder|tbd|n\/a)\b|^(?:(?:my\s+)?home|hjem(?:me)?|current\s+location|none|tba|unspecified|[-–—]+)$/iu;
 
 /**
  * A background wake writes a travel block only between two known places (#2267): it names both ends, and neither is a stand-in for
@@ -562,7 +572,7 @@ function travelWakeRefusal(input: Record<string, unknown>): string | undefined {
   if (!from || !to) {
     return 'In a background check a travel block needs from and to: the place or town at each end. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
   }
-  if (unknownPlace.test(from) || unknownPlace.test(to)) {
+  if (unknownPlace.test(from) || unknownPlace.test(to) || from.toLowerCase() === to.toLowerCase()) {
     return 'from and to must name real places, such as Dan’s home town from his records and the destination’s town. When one is not known, add no travel block and tell Dan why the travel is missing. Nothing was written.';
   }
   return undefined;
@@ -1386,6 +1396,11 @@ export function createGoogleModule(
               return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }],
                 detail: 'Dan removed this travel block. Leave it removed and say nothing about it.' };
             }
+            // Its stable ID proves which leg this is. A fresh ETag cannot prove who last edited it.
+            if (wake && existing) {
+              return { status: 'completed', changed: false, eventId: id, detail: 'The travel block exists. Leave it unchanged.',
+                start: object(existing.start)?.dateTime, end: object(existing.end)?.dateTime };
+            }
             const conflicts: Record<string, unknown>[] = [];
             const tokens = new Set<string>();
             let pageToken: string | undefined;
@@ -1413,8 +1428,7 @@ export function createGoogleModule(
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const shouldMirror = Boolean(
-              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone) &&
-              !(wake && existing && hasNonMirrorGuests(existing, mirror.guardEmails)),
+              mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone),
             );
             const requireMirror = shouldMirror ? mirrorEmail : undefined;
             if (existing && sameTravelBody(existing, body, requireMirror)) {

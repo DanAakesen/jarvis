@@ -1396,6 +1396,23 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
+  it('does not send a second check-in if the store commits the combined message then loses its reply', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push({ id: 'action-task', tool: 'vault_task_create', certainty: 'confirmed', confirmation: 'I added the task.' });
+      return { text: JSON.stringify({ title: 'Morning', message: 'Good morning.' }) };
+    } });
+    await t.ready;
+    const save = t.conversations.store.addProactiveMessage;
+    vi.spyOn(t.conversations.store, 'addProactiveMessage').mockImplementationOnce(async input => {
+      await save(input);
+      throw new Error('Reply lost after commit');
+    });
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() }))!, signal());
+    expect(sentToDan(t).map(message => message.text)).toEqual(['Good morning.\n\nI added the task.']);
+    expect(t.conversations.addMessageInputs).toHaveLength(1);
+    expect((await t.proactive.runs.latest())?.status).toBe('done');
+  });
+
   it('puts what a 07:00 look added into its check-in: one message and one push that cover the receipts', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.actions!.push(

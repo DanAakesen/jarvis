@@ -1303,7 +1303,7 @@ export function createBrain(options: BrainOptions) {
         const told = actions.length ? `${baseText}\n\n${actionReceiptText(actions)}` : '';
         const withActions = told && Array.from(told).length <= MAX_BRAIN_MESSAGE_CHARACTERS
           // The lock screen keeps the check-in's own words; what was changed stays in Chat (as with message_dan).
-          ? { ...baseMessage, text: told, actionIds: actions.map(action => action.id),
+          ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
             notificationBody: safeProactiveNotificationBody(message.text) ?? 'Open Chat for details.' } : undefined;
         try {
           if (cited.length) {
@@ -1316,7 +1316,12 @@ export function createBrain(options: BrainOptions) {
               await options.comms.send(withActions, outcome.run, signal);
               rememberDelivered(actions);
             } catch {
-              await options.comms.send(baseMessage, outcome.run, signal);
+              const retry = await options.comms.send(baseMessage, outcome.run, signal);
+              // The combined write committed but its reply was lost. Its receipts and evidence went with it.
+              if (retry.delivery === 'existing' && !outcome.run.sent.some(sent => sent.messageId === retry.messageId)) {
+                outcome.run.sent.push({ messageId: retry.messageId, text: told, title: message.notificationTitle ?? null,
+                  actionIds: withActions.actionIds, eventRefs: cited.map(event => event.id) });
+              }
             }
           } else {
             await options.comms.send(baseMessage, outcome.run, signal);

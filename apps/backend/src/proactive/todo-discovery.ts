@@ -1,3 +1,4 @@
+import { VAULT_TASK_LIST_RENAMES } from '../vault/task-paths.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
 import { MAX_VAULT_FILE_BYTES, VaultFileTooLargeError } from '../vault/github-client.js';
 import { isVaultNotePath } from '../vault/index.js';
@@ -41,7 +42,10 @@ function createReader(vault: VaultReader, allActiveNotes = false) {
     const controller = new AbortController();
     const boundedSignal = AbortSignal.any([signal, controller.signal]);
     const scan = async () => {
-      const files = (await vault.tree(boundedSignal)).filter(({ path }) => allActiveNotes ? isActiveNote(path) : inScope(path));
+      const tree = await vault.tree(boundedSignal);
+      // A refused merge leaves both notes readable, but only the current list can supply tasks or reminders.
+      const superseded = new Set(VAULT_TASK_LIST_RENAMES.filter(move => tree.some(file => file.path === move.to)).map(move => move.from));
+      const files = tree.filter(({ path }) => !superseded.has(path) && (allActiveNotes ? isActiveNote(path) : inScope(path)));
       boundedSignal.throwIfAborted();
       if (files.length === 0) throw new TodoDiscoveryError('todo_file_missing');
       if (!allActiveNotes && files.filter(({ path }) => !path.includes('/')).length > 1) {
