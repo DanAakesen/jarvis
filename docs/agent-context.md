@@ -142,11 +142,11 @@ The board workflow uses `PROJECT_TOKEN` from the `project-board` environment; it
 
 ### TestFlight build
 
-For an iPhone area round, cut a TestFlight preview from the round branch before merge so the owner can test on his phone and approve what merges in one go ([#2471](https://github.com/DanAakesen/jarvis/issues/2471)); fixes stay unproven until tested on his phone. After a backend or PI merge, wait for the matching normal [Deploy](../.github/workflows/deploy.yml) and its readiness evidence before dispatching [iOS TestFlight](../.github/workflows/ios-testflight.yml). Only the authorised release owner runs this command; it is not an offline check.
+For an iPhone area round, name the round branch `round/<area>-<round issue number>` (for example `round/iphone-2455`) and cut a TestFlight preview from it before merge so the owner can test on his phone and approve what merges in one go ([#2471](https://github.com/DanAakesen/jarvis/issues/2471)); fixes stay unproven until tested on his phone. The `ios-testflight` GitHub environment allows only `main` and `round/*`, and the workflow requires `--ref` and `-f branch` to match. Because workflow code on a round branch runs with the signing keys before merge, developers must not change `.github/workflows/ios-testflight.yml` or its scripts on a round branch; such changes go through a normal PR to `main`. After a backend or PI merge, wait for the matching normal [Deploy](../.github/workflows/deploy.yml) and its readiness evidence before dispatching [iOS TestFlight](../.github/workflows/ios-testflight.yml). Only the authorised release owner runs this command; it is not an offline check.
 
 ```sh
 # Preview from an iPhone round branch before merge:
-gh workflow run ios-testflight.yml --ref main -f branch=<round branch>
+gh workflow run ios-testflight.yml --ref round/<name> -f branch=round/<name>
 
 # Release build from main:
 gh workflow run ios-testflight.yml --ref main -f branch=main
