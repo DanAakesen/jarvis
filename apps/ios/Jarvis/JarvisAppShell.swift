@@ -22,12 +22,12 @@ enum JarvisShellMetrics {
     static let navFade: CGFloat = 44
     /// The bottom backdrop (#2455, `JarvisBottomBackdrop`): the page colour, fully clear at the top of the fade, at
     /// `backdropControls` behind the bars and the navigation's icons and at `backdropBottom` at the bottom edge of the
-    /// screen. Opacity of one colour only. Glass may let more of the page through, never under the floors, so text and
+    /// screen; under a page's floating bars it is at `backdropBottom` from the navigation row down. Opacity of one colour only. Glass may let more of the page through, never under the floors, so text and
     /// icons floating there stay readable over any content.
     static let backdropControls = 0.88
     static let backdropControlsFloor = 0.8
     static let backdropBottom = 0.97
-    static let backdropBottomFloor = 0.92
+    static let backdropBottomFloor = 0.95
     static let maximumPins = 2
     /// The More wheel (#2455): about `wheelVisibleRows` titles, centred between the status bar and the navigation with
     /// the selection line in its middle, over the page dimmed by `wheelBacking` (never under its floor) and blurred by
@@ -746,6 +746,9 @@ struct JarvisBottomBackdrop: View {
     var fade: CGFloat
     /// How far below the fade the controls' strength is reached (the navigation's icons sit half a row down).
     var controlsDepth: CGFloat = 0
+    /// How far from the top the bottom strength is reached, if before the bottom edge: under a page's floating bars,
+    /// at the navigation row, so nothing of the page reads between the navigation's icons.
+    var bottomDepth: CGFloat?
     /// Only the strength of the bottom edge (the strip under the home indicator, continuing a page's backdrop).
     var isBottomEdge = false
     @Environment(\.jarvisDesign) private var design
@@ -761,6 +764,7 @@ struct JarvisBottomBackdrop: View {
             let height = max(1, proxy.size.height)
             let lead = min(1, fade / height)
             let full = min(1, (fade + controlsDepth) / height)
+            let solid = bottomDepth.map { max(full, min(1, $0 / height)) } ?? 1
             if isBottomEdge {
                 page.opacity(bottom)
             } else {
@@ -770,6 +774,7 @@ struct JarvisBottomBackdrop: View {
                     .init(color: page.opacity(controls * 0.18), location: lead * 0.4),
                     .init(color: page.opacity(controls * 0.6), location: lead * 0.75),
                     .init(color: page.opacity(controls), location: full),
+                    .init(color: page.opacity(bottom), location: solid),
                     .init(color: page.opacity(bottom), location: 1),
                 ], startPoint: .top, endPoint: .bottom)
             }
@@ -788,8 +793,9 @@ struct JarvisFloatingFooter<Footer: View>: ViewModifier {
     let footer: Footer
     @Environment(\.jarvisShell) private var shell
     @State private var id = UUID()
-    /// The footer's top on screen while it holds something.
+    /// The footer's top on screen while it holds something, and its bottom (where the navigation row starts).
     @State private var top: CGFloat?
+    @State private var bottom: CGFloat = 0
 
     func body(content: Content) -> some View {
         content
@@ -798,7 +804,8 @@ struct JarvisFloatingFooter<Footer: View>: ViewModifier {
                     GeometryReader { proxy in
                         let frame = proxy.frame(in: .global)
                         let start = max(0, top - JarvisShellMetrics.navFade - frame.minY)
-                        JarvisBottomBackdrop(fade: min(JarvisShellMetrics.navFade, max(0, top - frame.minY)))
+                        JarvisBottomBackdrop(fade: min(JarvisShellMetrics.navFade, max(0, top - frame.minY)),
+                                             bottomDepth: max(0, bottom - frame.minY - start))
                             .frame(width: frame.width, height: max(0, frame.height - start))
                             .offset(y: start)
                     }
@@ -811,6 +818,7 @@ struct JarvisFloatingFooter<Footer: View>: ViewModifier {
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
                         let value: CGFloat? = frame.height > 1 ? frame.minY : nil
                         top = value
+                        bottom = frame.maxY
                         shell?.setFloatingTop(value, for: id)
                     }
             }
