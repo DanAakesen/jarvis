@@ -688,7 +688,7 @@ export function createPiMcpRoutes(options: {
     }));
     server.registerTool('call_tool', {
       title: 'Run a Jarvis tool',
-      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. ' + turnWhere + ' Report what the result says, never more.',
+      description: 'Call search_web directly with {query: public terms}. For other tools use find_tools first. ' + turnWhere + ' Report what the result says, never more.',
       inputSchema: callSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, ledgered<z.infer<typeof callSchema>>((input) => ({ tool: input.name, question: input.arguments }), async (input, ctx, door) => {
@@ -729,7 +729,7 @@ export function createPiMcpRoutes(options: {
       const visible = tool && (grant.brain
         ? isWakeTool(tool.name)
         : isCurrentAssistantTool(tool.name) || isSituationActivationTool(tool.name));
-      if (!tool || !visible || !grant.discovered.has(tool.name)) {
+      if (!tool || !visible || (tool.name !== 'search_web' && !grant.discovered.has(tool.name))) {
         if (azureRequested) grant.azure.undiscoveredRefusals += 1;
         return say({ tool: input.name, outcome: 'refused', result: { refused: notFound } });
       }
