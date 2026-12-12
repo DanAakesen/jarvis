@@ -111,9 +111,9 @@ function setup(options: {
         runId: randomUUID(), month: '2026-11', inputTokens: 0, outputTokens: 0, estimatedDkk: options.spentTodayDkk, createdAt: now(),
       });
     }
-    if (options.budgetDkk !==  || options.paused) await proactive.settings.patch({ ...(options.budgetDkk !==  ? { monthlyBudgetDkk: options.budgetDkk } : {}), ...(options.paused ? { paused: true } : {}) });
+    if (options.budgetDkk !== undefined || options.paused) await proactive.settings.patch({ ...(options.budgetDkk !== undefined ? { monthlyBudgetDkk: options.budgetDkk } : {}), ...(options.paused ? { paused: true } : {}) });
   })();
-  const enqueue = async (event: ProactiveEventInput | ) => { if (event) { await queue.enqueue(event, now()); brain.wake(); } };
+  const enqueue = async (event: ProactiveEventInput | undefined) => { if (event) { await queue.enqueue(event, now()); brain.wake(); } };
   const advance = (ms: number) => { clock.t = new Date(clock.t.getTime() + ms); };
   const tick = async () => { await ready; return brain.tick(signal()); };
   const log = () => [...vault.files].filter(([path]) => path.startsWith('PI/Log/')).map(([, content]) => content).join('\n');
@@ -152,12 +152,12 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
     execution: { defaultEffect: 'action' },
     receipt: {
       intent: input => `rename ${about('meeting', input.text)}`,
-      changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : ),
+      changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : undefined),
     },
     execute: async () => { externalWrite(); return { saved: true }; },
   };
   const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
-  const app = buildApp(config, createLogger(config, , sink), {
+  const app = buildApp(config, createLogger(config, undefined, sink), {
     modules: [coreModule, { id: 'meetings', tools: [rename], registerRoutes: async () => {} },
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({
         gateway: { stream: async function* () {}, status: async () => ({ enabled: true }) } as never,
@@ -2084,7 +2084,7 @@ describe('priority screening before a wake', () => {
     it('starts no wake while every due event only waits, looks again at the first forced wake, then takes the waiting events along', async () => {
       const t = setup({ scorer: byClass({ mail: 35, news: 30 }) });
       await t.enqueue(news(1, t.now()));
-      expect(await t.tick()).toEqual({ outcome: 'waiting', claimed: 0, runId:  });
+      expect(await t.tick()).toEqual({ outcome: 'waiting', claimed: 0, runId: undefined });
       // 11:00 in Copenhagen: with only background events waiting, the next look is the 18:00 one.
       expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
 
@@ -2345,7 +2345,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
         };
       },
     };
-    const t = setup({ readWakeSources: (context, record) => readWakeSources([], context, , record, google) });
+    const t = setup({ readWakeSources: (context, record) => readWakeSources([], context, undefined, record, google) });
     await t.ready;
     await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'earlier', sessionId: 's', messageId: '1', textHash: 'h', text: 'Invented earlier message' }, t.now(), signal());
     await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
@@ -2484,7 +2484,6 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);
     expect(t.gateway.wakes).toHaveLength(batch + 1);
-    if (batchSize === 10) process.stdout.write('REPLAY ' + input.source + ' ' + t.gateway.wakes[batch]!.estimatedInputTokens + '\n');
     // A wake with a mail event also carries the mail rule (#2412); everything else in it must fit the same envelope.
     expect(t.gateway.wakes[batch]!.estimatedInputTokens).toBeLessThanOrEqual(
       ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3) +

@@ -259,13 +259,16 @@ export function createBrainTools(options: {
       const submittedEvidence = isRecord(input) && Array.isArray(input.evidence)
         ? input.evidence
         : [];
+      const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
+        ? input.followUpIds.filter((value): value is string => typeof value === 'string')
+        : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? [...input.eventIds] : [];
       // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
       const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       // Supply a missing citation only for a single ordinary event with its one matching declared source.
       // Never infer an outside read, a scheduled finding, or attribution for a different record.
-      if (!eventIds.length && !submittedEvidence.length && wakeEventIds.size === 1 && evidenceSources.length === 1 &&
+      if (!eventIds.length && !submittedEvidence.length && !followUpIds.length && wakeEventIds.size === 1 && evidenceSources.length === 1 &&
           !brain.watchChanges?.length && grant.activation?.type !== 'scheduled' && !pendingActions.length) {
         const [only] = wakeEventIds;
         const offered = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === only);
@@ -335,9 +338,6 @@ export function createBrainTools(options: {
         addedSources.length ? `Added ${addedSources.join(', ')} to evidenceSources from the cited evidence.` : '',
         droppedSources.length ? `Left ${droppedSources.join(', ')} out of evidenceSources: nothing cited comes from it.` : '',
       ].filter(Boolean).join(' ') };
-      const followUpIds = isRecord(input) && Array.isArray(input.followUpIds)
-        ? input.followUpIds.filter((value): value is string => typeof value === 'string')
-        : [];
       if (!category || !findingCategories.includes(category) || !suggestionScope ||
           !['personal', 'work', 'unknown'].includes(suggestionScope) ||
           evidenceSources.length === 0 || relatedCategories.length > 4 ||

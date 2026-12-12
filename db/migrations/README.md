@@ -219,4 +219,4 @@ Roll back the dependent backend before running it.
 
 `0139_priority_context.sql` adds a nullable SHA-256 digest on `dbo.proactive_events`. Existing revisions ignore it. Roll back the application with the column in place. The down script drops only cached digests after all readers are retired.
 
-`0140_pi_action_source.sql` adds nullable `job_key` and `source_event_id` to the existing action receipts. Leave the links in place on application rollback. Older writers omit them. The down script removes the links alone after all readers retire.
+`0141_pi_action_source.sql` adds nullable `job_key` and `source_event_id` to the existing action receipts. Leave the links in place on application rollback. Older writers omit them. The down script removes the links alone after all readers retire.

@@ -1,4 +1,4 @@
-import { jobFor, jobQueue } from '../pi/brain/job.js';
+import { jobFor, jobQueue, reconcileJob } from '../pi/brain/job.js';
 import { withWakeReadEvidence } from '../pi/brain/read-evidence.js';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import type { PiBrainRun } from '../pi/turns.js';
@@ -446,17 +446,24 @@ describe('natural-language Vault export intent', () => {
     const at = new Date('2026-11-27T09:00:00Z');
     const queue = createMemoryEventQueueStore();
     const prepare = jobQueue(queue, () => at);
+    const runs = new Map<string, PiBrainRun>();
     const add = async (id: string, text: string, item = 1) => {
-      const run: PiBrainRun = { runId: id, sent: [], wrote: [], looked: [] };
+      const run: PiBrainRun = runs.get(id) ?? { runId: id, sent: [], wrote: [], looked: [] };
       const args = { text, item, sourceRef: 'gmail-message:' + id };
-      expect(typeof jobFor(run, 'vault_task_create', args)).toBe('string');
+      if (!runs.has(id)) expect(typeof jobFor(run, 'vault_task_create', args)).toBe('string');
+      runs.set(id, run);
       withWakeReadEvidence(run, 'mail_search', { messages: [{ id, threadId: 'source-1', receivedDateTime: at.toISOString() }] }, at);
       const job = jobFor(run, 'vault_task_create', args);
       if (!job || typeof job === 'string') throw new Error('Missing source');
       const finish = await prepare(job);
-      const result = await call('vault_task_create', args, { ...request, jarvisPi: 'wake',
-        headers: { 'x-jarvis-brain': id, 'x-jarvis-task-key': job.key.slice(0, 36) } } as unknown as FastifyRequest);
-      return { result, finish };
+      try {
+        const result = await call('vault_task_create', args, { ...request, jarvisPi: 'wake',
+          headers: { 'x-jarvis-brain': id, 'x-jarvis-task-key': job.key.slice(0, 36) } } as unknown as FastifyRequest);
+        return { result, finish: () => reconcileJob(run, job, finish, 'ok', result as Record<string, unknown>) };
+      } catch (error) {
+        await reconcileJob(run, job, finish, 'refused', { refused: (error as Error).message });
+        throw error;
+      }
     };
     const due = new Date(at.getTime() + 16 * 60_000);
     const first = await add('first', 'Return the sample');
@@ -474,7 +481,10 @@ describe('natural-language Vault export intent', () => {
     expect(write).toHaveBeenCalledOnce();
     await expect(add('third', 'Complete the survey')).rejects.toThrow(/next unused item/u);
     expect(await queue.peekDue(due, 2)).toHaveLength(1);
-    expect((await add('third', 'Complete the survey', 2)).result).toMatchObject({ commit: expect.any(String) });
+    const separate = await add('third', 'Complete the survey', 2);
+    expect(separate.result).toMatchObject({ commit: expect.any(String) });
+    await separate.finish();
+    expect(await queue.peekDue(due, 2)).toEqual([]);
     expect(write).toHaveBeenCalledTimes(2);
   });
 

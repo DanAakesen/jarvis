@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EventQueueStore } from '../../proactive/events/event-queue.js';
+import { WAKE_TASK_CONFLICT } from '../../vault/task-writes.js';
 import type { PiBrainRun } from '../turns.js';
 import type { Basis } from '../watch/picture.js';
 
@@ -61,6 +62,37 @@ export function jobQueue(queue: EventQueueStore, now: () => Date) {
         ref: identity, tool: job.tool, item: job.item },
       signals: { ownerDirect: true },
     }, at);
-    return async () => { await queue.settle([{ id, outcome: 'action reconciled', reopenable: true }], now()); };
+    return async () => {
+      await queue.settle([{ id, outcome: 'action reconciled', reopenable: true }], now());
+      return id;
+    };
   };
+}
+
+/** A known refusal has no outstanding write. A task marker collision still needs an explicit comparison. */
+export async function reconcileJob(run: PiBrainRun, job: WakeJob, complete: () => Promise<string>,
+  outcome: 'ok' | 'refused' | 'error', result: Record<string, unknown>) {
+  const task = job.tool === 'vault_task_create';
+  const source = JSON.stringify([job.basis.source, job.basis.identity, job.basis.version]);
+  if (task && outcome === 'refused' && result.refused === WAKE_TASK_CONFLICT) {
+    (run.taskConflicts ??= new Map()).set(job.key, { source, complete });
+    return;
+  }
+  const done = outcome === 'ok' && (task ? result.commit === null || typeof result.commit === 'string'
+    : result.status === 'completed' && !result.retryJourney);
+  if (!done && outcome !== 'refused') return;
+  const close = async (finish: () => Promise<string>) => {
+    const id = await finish().catch(() => undefined);
+    if (id) (run.reconciledHandles ??= new Set()).add(id);
+  };
+  await close(complete);
+  if (task && done && run.taskConflicts) {
+    // Checking several occupied ordinals before finding the right one must leave no orphan retries.
+    for (const [key, conflict] of run.taskConflicts) {
+      if (conflict.source !== source) continue;
+      if (key !== job.key) await close(conflict.complete);
+      run.taskConflicts.delete(key);
+    }
+  }
+  if (job.eventRef) run.incomplete?.delete(job.eventRef);
 }

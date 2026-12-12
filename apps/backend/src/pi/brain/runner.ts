@@ -18,7 +18,7 @@ import {
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  dayKey, isQuietHour, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -410,14 +410,16 @@ export function createBrain(options: BrainOptions) {
       else pending.add(action.eventRef);
     }
     const returning: HeldEvent[] = [];
-    const settled: { id: string; outcome: string; batchId: string }[] = [];
+    const settled: { id: string; outcome: string; batchId: string; reopenable: boolean }[] = [];
     const held = heldOutreach(outcome);
     const unnamed = !run.heldEventIds?.length && !run.sent.length && held &&
       (events.length === 1 || isCorrectableHold(held.reason)) ? held : undefined;
     for (const event of events) {
       const { id } = event;
+      // The dispatcher may already have closed this exact handle, including on a known refusal.
+      if (event.kind === 'action.resume' && run.reconciledHandles?.has(id)) continue;
       const digest = isDigestChange(event);
-      const finish = (result: string) => settled.push({ id, outcome: result, batchId: runId });
+      const finish = (result: string) => settled.push({ id, outcome: result, batchId: runId, reopenable: event.kind === 'action.resume' });
       const missingRead = isWatchChange(event) && !run.readChanges?.has(id);
       const eventCode = run.heldEvents?.[id];
       const refusal = eventCode ? { reason: outreachRefusalReason(eventCode), code: eventCode }
@@ -499,16 +501,16 @@ export function createBrain(options: BrainOptions) {
   /** Never start another model turn to close a failed review or to retry a server notice. */
   async function finishUnresolved(event: QueuedEvent, at: Date) {
     const { id } = event;
-    const finish = (outcome: string) => queue.settle([{ id, outcome }], at);
+    const finish = (outcome: string) => queue.settle([{ id, outcome, reopenable: event.kind === 'action.resume' }], at);
     if (event.heldOutreach === 'report pending') return finish('report pending');
     if (event.kind === 'action.resume') {
       const task = event.detail.tool === 'vault_task_create';
       const what = task ? 'the Vault task' : 'the calendar entry and travel';
-      const where = event.detail.evidenceSources instanceof Array && event.detail.evidenceSources.includes('mail')
-        ? 'the original mail' : 'the original record';
-      const text = 'I could not finish checking ' + what + ' from ' + localTimeLabel(event.receivedAt) + '. Please check ' + where + '.';
+      const where = eventSourceSwitches(event).includes('mail') ? 'the original mail' : 'the original record';
+      const when = dayKey(event.receivedAt) + ' at ' + localTimeLabel(event.receivedAt);
+      const text = 'I could not finish checking ' + what + ' I started on ' + when + '. Please check ' + where + '.';
       try {
-        await options.comms.send({ text, notificationTitle: 'Please check this', notificationBody: 'Open Chat for details.',
+        await options.comms.send({ text, unfinishedAction: true, notificationTitle: 'Please check this', notificationBody: 'Open Chat for details.',
           evidence: activationEvidence([event]) }, { runId: id, sent: [], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
       } catch (error) {
         if (!(error instanceof BrainCommsRefusal && error.reason === 'duplicate')) {

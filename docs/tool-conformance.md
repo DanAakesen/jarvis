@@ -15,7 +15,7 @@ and when this file no longer matches the registry.
 - **static**: `ok`, or the violated rule. Rules: a harness-safe unique name (1-64 of `A-Za-z0-9_-`, no `___`, no harness-managed name, no `gh_`/`az_` prefix), an informative description (30+ characters, 6+ words, says when to use it, at most 4,000 characters), a schema the harness accepts (object root, no `strict`, no `$ref`/`$schema`, only plain JSON Schema keywords, no cycles), and a size ceiling.
 - **discoverable**: the phrase that makes `find_tools` return the tool and where it ranks. `curated` phrases are what Dan says (English and Danish) and must rank in the top 3 of the first search. `derived` phrases come from the tool's own description; the tool must be returned by `find_tools` (the top 3 in full, the next 5 as compact entries that can be called by exact name too).
 - **callable**: `ok` (ran against the stubs and answered with a structured result), `refusal` or `failure (typed)` (a write tool answered with a typed, plain-English ToolRefusal/ToolFailure; the note shows the words), `requiresExternal` (cannot run offline: hardware, live credentials or a paid model; it is still run with its dependency down and must fail cleanly), `not advertised` (the legacy confirmation endpoints are HTTP only; the door must treat them as unknown).
-- **schema tokens**: characters / 4 of the parameters schema as the registry holds it (definition tokens in the notes include name and description). A search that returns a tool pays its definition in every turn. Ceiling 2000; the exceptions below are listed with their reason. `find_tools` gives the model a compacted copy of a very large schema (a repeated part written once), so the largest-schemas table also shows what is sent.
+- **schema tokens**: characters / 4 of the parameters schema as the registry holds it (definition tokens in the notes include name and description). A search that returns a tool pays its definition in every turn. Ceiling 2000; the exceptions below are listed with their reason. `find_tools` gives the model a compacted copy of a very large schema (a repeated part written once), so the largest-schemas table also shows what Chat and Voice receive. Background-only travel arguments are omitted there.
 
 ## Summary
 
@@ -45,7 +45,7 @@ and when this file no longer matches the registry.
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
 | 4 | `set_theme` | 941 | 941 | 1020 |
 | 5 | `health_food_review` | 891 | 891 | 1188 |
-| 6 | `calendar_create_event` | 707 | 707 | 889 |
+| 6 | `calendar_create_event` | 791 | 330 | 903 |
 | 7 | `github_write` | 590 | 590 | 946 |
 | 8 | `apple_maps` | 536 | 536 | 938 |
 | 9 | `health_show` | 498 | 498 | 1065 |
@@ -82,7 +82,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 76 |  |
 | `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 239 |  |
 | `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
-| `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 707 |  |
+| `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 791 |  |
 | `calendar_create_events` | google | chat and voice | action | ok | "plan lunch with Peter on Thursday" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 349 |  |
 | `calendar_delete_event` | google | chat and voice | action | ok | "cancel the meeting tomorrow" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 50 |  |
 | `calendar_find_free_slots` | google | chat and voice | unclassified | ok | "when am I free on Friday" (en, #1) | ok (3 calls, 1 typed refusals or failures proven) | 124 |  |

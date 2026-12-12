@@ -10,7 +10,6 @@ import {
   type RegisteredTool, type ToolRegistry,
 } from '../core/tool-registry.js';
 import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remote-mcp.js';
-import { WAKE_TASK_CONFLICT } from '../vault/task-writes.js';
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
@@ -19,7 +18,7 @@ import {
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
-import { jobFor, type WakeJob } from './brain/job.js';
+import { jobFor, reconcileJob, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
@@ -303,7 +302,7 @@ async function runAction(
 }
 
 /** Chat never shows the capability-discovery operation selector; every channel uses this catalogue shape. A very large schema is sent with its repeated parts written once (compact-schema.ts). */
-function shapeSchema(tool: RegisteredTool, wake: boolean): Readonly<Record<string, unknown>> {
+export function shapeSchema(tool: Pick<RegisteredTool, 'name' | 'inputSchema'>, wake: boolean): Readonly<Record<string, unknown>> {
   const hidden = tool.name === 'get_system_health' ? ['operation']
     : !wake && tool.name === 'calendar_create_event' ? ['journey', 'sourceRef'] : [];
   if (!hidden.length) return compactLargeSchema(tool.inputSchema);
@@ -783,7 +782,7 @@ export function createPiMcpRoutes(options: {
       const run = async (): Promise<PiToolAnswer> => {
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
-        let complete: (() => Promise<void>) | undefined;
+        let complete: (() => Promise<string>) | undefined;
         let ahead;
         try {
           if (job && grant.brain) {
@@ -861,22 +860,7 @@ export function createPiMcpRoutes(options: {
             }
           }
           if (job && complete && grant.brain && isRecord(parsed.result)) {
-            const task = tool.name === 'vault_task_create';
-            const source = JSON.stringify([job.basis.source, job.basis.identity, job.basis.version]);
-            const reconciled = outcome === 'ok' && (task
-              ? parsed.result.commit === null || typeof parsed.result.commit === 'string'
-              : parsed.result.status === 'completed' && !parsed.result.retryJourney);
-            if (task && outcome === 'refused' && parsed.result.refused === WAKE_TASK_CONFLICT) {
-              // Keep the original handle until the same record is reconciled, even if it needs another ordinal.
-              (grant.brain.taskConflicts ??= new Map()).set(source, complete);
-            } else if (reconciled || outcome === 'refused') {
-              await complete().catch(() => undefined);
-              if (task && reconciled) {
-                await grant.brain.taskConflicts?.get(source)?.().catch(() => undefined);
-                grant.brain.taskConflicts?.delete(source);
-              }
-              if (job.eventRef) grant.brain.incomplete?.delete(job.eventRef);
-            }
+            await reconcileJob(grant.brain, job, complete, outcome, parsed.result);
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&

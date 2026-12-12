@@ -144,6 +144,8 @@ export interface BrainCommsSend {
   readonly actionClaimToken?: string;
   /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota or counted in it. */
   readonly actionReceipt?: boolean;
+  /** A server notice keyed by the resume event. It still counts toward the daily limit. */
+  readonly unfinishedAction?: boolean;
   /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
   readonly delivery?: { readonly push: boolean };
   /** What the message asks of Dan, recorded on the run so a wake's messages can be counted by it (#2412). */
@@ -190,7 +192,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     const doubt = input.needs === 'unsure' && main?.[1] && !watchFinding && !input.actionIds?.length
       ? createHash('sha256').update(JSON.stringify(['unsure', ...main])).digest('hex') : undefined;
     const runId = doubt ? 'doubt:' + doubt.slice(0, 30) : run.runId;
-    const textHash = doubt ?? messageHash;
+    const textHash = input.unfinishedAction ? hash('unfinished:' + run.runId) : doubt ?? messageHash;
     if (!options.conversations.addProactiveMessage) {
       throw new BrainCommsRefusal('The chat continuation ledger is unavailable, so nothing was sent.');
     }
