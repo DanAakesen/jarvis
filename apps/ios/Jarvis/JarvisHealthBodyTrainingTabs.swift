@@ -198,7 +198,8 @@ struct JarvisHealthTrainingTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.large) {
-            logButtons
+            // Each section is its own type (#2454).
+            logButtons.jarvisTypeBoundary()
                 .confirmationDialog(
                     "Discard this entry?", isPresented: Binding(
                         get: { state.confirmingPending != nil }, set: { if !$0 { state.confirmingPending = nil } }
@@ -209,10 +210,10 @@ struct JarvisHealthTrainingTab: View {
                 } message: { entry in
                     Text("\(pendingTitle(entry)). It was never sent, so it is gone for good.")
                 }
-            pendingPanel
-            againstTarget
-            trainingTime
-            sessionsPanel
+            pendingPanel.jarvisTypeBoundary()
+            againstTarget.jarvisTypeBoundary()
+            trainingTime.jarvisTypeBoundary()
+            sessionsPanel.jarvisTypeBoundary()
                 .confirmationDialog(
                     "Delete this workout?", isPresented: Binding(
                         get: { state.confirmingWorkout != nil }, set: { if !$0 { state.confirmingWorkout = nil } }
@@ -223,8 +224,8 @@ struct JarvisHealthTrainingTab: View {
                 } message: { workout in
                     Text("\(workout.muscleGroups.map(\.title).joined(separator: ", ")). This cannot be undone.")
                 }
-            strength
-            recordsPanel
+            strength.jarvisTypeBoundary()
+            recordsPanel.jarvisTypeBoundary()
                 .confirmationDialog(
                     "Delete this lift?", isPresented: Binding(
                         get: { state.confirmingLift != nil }, set: { if !$0 { state.confirmingLift = nil } }
