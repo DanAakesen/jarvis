@@ -80,50 +80,48 @@ jobs:
           retention-days: 7
 
   view-types-measure:
-    # TEMPORARY (#2454): measures view body types before and after the fix on every iOS runtime; removed before merge.
+    # TEMPORARY (#2454): Release body type sizes (Simulator, probe) and the erased section sizes while every page
+    # opens (Debug, UI tests); removed before merge.
     if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        side: [before, after]
+        mode: [release-probe, debug-pages]
     runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - name: Before the fix is the parent commit
-        if: matrix.side == 'before'
-        run: git checkout -q HEAD~1 && git log --oneline -1
       - name: Select Xcode
-        run: |
-          ls -d /Applications/Xcode*.app
-          sudo xcode-select --switch /Applications/Xcode_26.6.app
+        run: sudo xcode-select --switch /Applications/Xcode_26.6.app
       - name: Install pinned XcodeGen
         run: |
           curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
           echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $RUNNER_TEMP/xcodegen.zip" | shasum --check
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-      - name: Build Release for the Simulator
+      - name: Build and measure
         working-directory: apps/ios
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           xcodegen generate
-          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -configuration Release -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/D" CODE_SIGNING_ALLOWED=NO build > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "error:" "$RUNNER_TEMP/build.log" | head -60; exit 1; }
-      - name: Measure on every installed iOS runtime
-        run: |
-          xcrun simctl list runtimes
-          APP="$RUNNER_TEMP/D/Build/Products/Release-iphonesimulator/Jarvis.app"
-          xcrun simctl list runtimes --json | jq -r '.runtimes[] | select(.platform == "iOS" and .isAvailable) | "\(.identifier) \(.version) \([.supportedDeviceTypes[] | select(.name | test("^iPhone.*Pro$"))][-1].identifier)"' | while read -r RUNTIME VERSION TYPE; do
-            echo "::group::iOS $VERSION"
-            UDID="$(xcrun simctl create "probe-$VERSION" "$TYPE" "$RUNTIME" < /dev/null)" || { echo "cannot create $VERSION"; echo "::endgroup::"; continue; }
-            xcrun simctl boot "$UDID" < /dev/null && xcrun simctl bootstatus "$UDID" -b < /dev/null > /dev/null
-            xcrun simctl install "$UDID" "$APP" < /dev/null
-            perl -e 'alarm 300; exec @ARGV' xcrun simctl launch --console "$UDID" com.danaakesen.jarvis --ui-test-view-types --view-types-exit < /dev/null 2>&1 | grep -E "view-types|rror" | head -60 || true
-            ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i jarvis | head -3
-            xcrun simctl shutdown "$UDID" < /dev/null || true
-            echo "::endgroup::"
-          done
+          CONFIG=Debug; [[ "$MODE" == release-probe ]] && CONFIG=Release
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -configuration $CONFIG -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/D" CODE_SIGNING_ALLOWED=NO build-for-testing > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "error:" "$RUNNER_TEMP/build.log" | head -60; exit 1; }
+          SIM_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          xcrun simctl boot "$SIM_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$SIM_ID" -b > /dev/null
+          if [[ "$MODE" == release-probe ]]; then
+            xcrun simctl install "$SIM_ID" "$RUNNER_TEMP/D/Build/Products/Release-iphonesimulator/Jarvis.app"
+            perl -e 'alarm 300; exec @ARGV' xcrun simctl launch --console "$SIM_ID" com.danaakesen.jarvis --ui-test-view-types --view-types-exit < /dev/null 2>&1 | grep -E "view-types" | head -40 || true
+          else
+            mkdir -p "$RUNNER_TEMP/crash"; touch "$RUNNER_TEMP/started"
+            xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/D" -only-testing:JarvisUITests/JarvisNavigationUITests/testEveryViewTypeFitsTheMainThreadStack -only-testing:JarvisUITests/JarvisNavigationUITests/testEveryDestinationOpens CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/test.log" 2>&1 || true
+            grep -E "error:|Test Case|\[view-types\]|TEST (EXECUTE )?(SUCCEEDED|FAILED)" "$RUNNER_TEMP/test.log" | head -80 || true
+            find ~/Library/Logs/DiagnosticReports -newer "$RUNNER_TEMP/started" -name 'Jarvis*' -exec grep -ho "View type too large[^\"]*" {} \; 2>/dev/null | cut -c1-260 || true
+            DATA="$(xcrun simctl get_app_container "$SIM_ID" com.danaakesen.jarvis data)"
+            echo "== erased section types, largest first"
+            sort -u "$DATA/tmp/view-types.log" | sort -t= -k2 -nr | head -40 | cut -c1-200 || true
+          fi
 
   linux:
     name: JarvisCore build and tests

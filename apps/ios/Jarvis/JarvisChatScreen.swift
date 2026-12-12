@@ -133,10 +133,13 @@ struct JarvisChatScreen: View {
         JarvisChatLocalization.string(key, language: appLanguage)
     }
 
+    /// The conversation, the composer and the page chrome are separate types (#2454): one type for all of Chat came
+    /// close to the size that overflowed the phone's main-thread stack on other pages.
     private var layout: some View {
         conversation
+        .jarvisTypeBoundary()
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer
+            composer.jarvisTypeBoundary()
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -202,6 +205,7 @@ struct JarvisChatScreen: View {
 
     private var attachmentPickers: some View {
         layout
+        .jarvisTypeBoundary()
         .fileImporter(
             isPresented: $fileImporterPresented,
             allowedContentTypes: [.item],

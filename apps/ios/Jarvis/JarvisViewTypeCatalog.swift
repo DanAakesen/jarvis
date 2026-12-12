@@ -197,6 +197,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisPicturePillButton", { JarvisPicturePillButton.Body.self }),
         ("JarvisPictureRoundButton", { JarvisPictureRoundButton.Body.self }),
         ("JarvisPinnedNoteTile", { JarvisPinnedNoteTile.Body.self }),
+        ("JarvisPlusMenuRow", { JarvisPlusMenuRow.Body.self }),
         ("JarvisProactiveArea", { JarvisProactiveArea.Body.self }),
         ("JarvisProactiveSettingsRow", { JarvisProactiveSettingsRow.Body.self }),
         ("JarvisProgressTrack", { JarvisProgressTrack.Body.self }),

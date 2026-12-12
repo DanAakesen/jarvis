@@ -41,8 +41,10 @@ struct JarvisHealthOverviewTab: View {
         _ tab: JarvisHealthTab, id: String? = nil, title: String, subtitle: String? = nil, dimmed: Bool = false,
         failed: Bool = false, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content
     ) -> some View {
+        // Its own type (#2454): the panel appears in both branches below, and seven cards made one type too large.
         let panel = JarvisPanel(title: title, subtitle: subtitle, accessory: accessory, content: content)
             .jarvisStale(dimmed)
+            .jarvisTypeBoundary()
         let identifier = "health.overview.\(id ?? tab.rawValue)"
         if failed {
             panel.accessibilityIdentifier(identifier)

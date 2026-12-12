@@ -74,11 +74,11 @@ struct JarvisFactoryTaskDetailView: View {
             .task(id: taskID) { await loadTask() }
             .task(id: streamIdentity) { await listenForEvents() }
             .sheet(isPresented: $historyPresented) {
-                timelineHistory
+                timelineHistory.jarvisTypeBoundary()
                     .environment(\.locale, language.locale)
             }
             .sheet(isPresented: $detailsPresented) {
-                detailsSheet
+                detailsSheet.jarvisTypeBoundary()
                     .environment(\.locale, language.locale)
             }
             .sheet(item: $pullRequestSheet) { sheet in
@@ -153,10 +153,12 @@ struct JarvisFactoryTaskDetailView: View {
 
     @ViewBuilder
     private func loaded(_ task: FactoryTaskRecord) -> some View {
-        statusBlock(task)
-        progressBlock(task)
+        // Each block is its own type (#2454): as one type the task detail came close to the size that overflowed
+        // the phone's main-thread stack on other pages.
+        statusBlock(task).jarvisTypeBoundary()
+        progressBlock(task).jarvisTypeBoundary()
         if let pull = delivery?.pullRequest {
-            pullRequestBlock(task, pull: pull)
+            pullRequestBlock(task, pull: pull).jarvisTypeBoundary()
         }
         FactoryFacts(items: factItems(task))
         if let branch = task.branch, !branch.isEmpty {
@@ -169,15 +171,15 @@ struct JarvisFactoryTaskDetailView: View {
                     .truncationMode(.middle)
             }
         }
-        doingNow(task)
-        timelineBlock(task)
+        doingNow(task).jarvisTypeBoundary()
+        timelineBlock(task).jarvisTypeBoundary()
         if JarvisFactoryPresentation.availableControls(
             state: task.state, latestSessionEndReason: task.latestSessionEndReason
         ).contains(.steer) {
-            steerBlock(task)
+            steerBlock(task).jarvisTypeBoundary()
         }
-        controlsRow(task)
-        feedback
+        controlsRow(task).jarvisTypeBoundary()
+        feedback.jarvisTypeBoundary()
     }
 
     // MARK: - Status and progress

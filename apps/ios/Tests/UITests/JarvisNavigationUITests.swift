@@ -54,10 +54,11 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
     }
 
-    /// Every view's body type resolves within a quarter of the iPhone main thread's 1 MB stack (#2454: Notes,
-    /// Proactive, Usage and an opened calendar event overflowed it on the phone, which the Simulator's 8 MB main thread
-    /// never shows). The app's probe resolves each catalogued body type on a thread of its own and measures the stack
-    /// it touched; the deepest ones are printed for the log.
+    /// Every catalogued view's body type stays well below the size that overflowed the iPhone main thread's 1 MB stack
+    /// (#2454: Notes, Proactive, Usage and an opened calendar event on iOS 27.3; the Simulator's 8 MB main thread never
+    /// shows it). The app's probe resolves each body type on a thread of its own, measures the stack it touched and
+    /// checks the type's size; the largest are printed for the log. Sections erased at `jarvisTypeBoundary` are
+    /// checked when `testEveryDestinationOpens` opens their page.
     func testEveryViewTypeFitsTheMainThreadStack() {
         app.launchArguments = ["--ui-test-view-types"]
         app.launch()

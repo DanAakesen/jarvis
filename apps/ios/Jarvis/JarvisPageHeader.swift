@@ -144,7 +144,7 @@ private struct JarvisPageHeaderModifier: ViewModifier {
 extension View {
     /// Transparent floating header; content scrolls underneath with resting safe-area clearance.
     func jarvisPageHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> some View {
-        modifier(JarvisPageHeaderModifier(header: AnyView(header())))
+        modifier(JarvisPageHeaderModifier(header: header().jarvisTypeBoundary()))
     }
 
     /// The common top-level page chrome. Apply before footer insets so the screen keeps ownership of footer order.
@@ -182,6 +182,20 @@ struct JarvisPageHeaderContent: View {
     }
 }
 
+extension View {
+    /// Ends a section's view type here (#2454). SwiftUI's view types nest every builder, branch and modifier of a body
+    /// into one generic type, and on the phone the Swift runtime overflowed the main thread's stack while building such
+    /// a type for a large page or form (Notes, Proactive, an opened calendar event). A section behind this boundary is
+    /// built as its own, smaller type when it is drawn. Use it at section boundaries of a large body, never per row of
+    /// a list: type erasure costs SwiftUI its structural diffing inside the section.
+    func jarvisTypeBoundary() -> AnyView {
+        #if targetEnvironment(simulator)
+        JarvisViewTypeProbe.note(Self.self)
+        #endif
+        return AnyView(self)
+    }
+}
+
 /// Shared page composition for custom page bodies. It owns the floating header, optional docked footer and ambient
 /// page background while the screen keeps its own scroll, list, search and navigation state.
 ///
@@ -205,8 +219,10 @@ struct JarvisPageChromeScaffold: View {
     ) {
         self.activity = activity
         self.hidesNavigationBar = hidesNavigationBar
-        decorated = AnyView(decorate(JarvisPageHeaderContent(header: AnyView(header()), content: AnyView(content()))))
-        self.footer = Footer.self == EmptyView.self ? nil : AnyView(footer())
+        decorated = decorate(
+            JarvisPageHeaderContent(header: header().jarvisTypeBoundary(), content: content().jarvisTypeBoundary())
+        ).jarvisTypeBoundary()
+        self.footer = Footer.self == EmptyView.self ? nil : footer().jarvisTypeBoundary()
     }
 
     init<Header: View, Content: View, Decorated: View>(
@@ -578,9 +594,9 @@ struct JarvisPageScaffold: View {
         self.title = title
         let actions = actions()
         header = title.map { title in AnyView(JarvisPageHeader(title: title, language: language) { actions }) }
-        self.headline = AnyView(headline())
-        self.hero = AnyView(hero())
-        self.sections = AnyView(sections())
+        self.headline = headline().jarvisTypeBoundary()
+        self.hero = hero().jarvisTypeBoundary()
+        self.sections = sections().jarvisTypeBoundary()
     }
 
     var body: some View {
@@ -628,7 +644,7 @@ struct JarvisScrollPageScaffold: View {
         header = AnyView(JarvisPageHeader(title: title, language: language, leading: leading) { actions })
         self.scrollIdentifier = scrollIdentifier
         self.refresh = refresh
-        self.content = AnyView(content())
+        self.content = content().jarvisTypeBoundary()
     }
 
     @ViewBuilder private var scrollView: some View {
@@ -829,7 +845,7 @@ extension View {
         @ViewBuilder actions: () -> Actions
     ) -> some View {
         modifier(JarvisPushedPageChrome(title: title, backTitle: backTitle, backIdentifier: backIdentifier,
-                                        actions: Actions.self == EmptyView.self ? nil : AnyView(actions())))
+                                        actions: Actions.self == EmptyView.self ? nil : actions().jarvisTypeBoundary()))
     }
 
     /// Pushed-page chrome with Back only.

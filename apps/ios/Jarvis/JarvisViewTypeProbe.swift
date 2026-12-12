@@ -24,10 +24,13 @@ enum JarvisViewTypeProbe {
     static let argument = "--ui-test-view-types"
     static var isRequested: Bool { ProcessInfo.processInfo.arguments.contains(argument) }
 
-    /// The iPhone main thread's stack is 1 MB and the app is already deep in UIKit and SwiftUI frames when a body type
-    /// is resolved, so no body type may need more than a quarter of it.
+    /// Limits for one view type, set well below the types that overflowed the phone's stack (build 180, iOS 27.3:
+    /// Usage's body type was the smallest, 20,452 characters by this measure, depth 42; Chat at 20,323 characters and
+    /// depth 85 did not crash). The iOS 26 Simulator needs about 100 KB to resolve the largest of them, so the stack
+    /// limit is a quarter of the phone's 1 MB main thread and the name length is the limit that binds.
+    static let lengthLimit = 8_000
+    static let depthLimit = 90
     static let stackLimit = 256 * 1024
-    static let depthLimit = 1_000
 
     private static let stackSize = 8 * 1024 * 1024
     private static let paint: Int32 = 0xA5
@@ -41,7 +44,40 @@ enum JarvisViewTypeProbe {
     }
 
     static func failures(_ measurements: [Measurement]) -> [Measurement] {
-        measurements.filter { $0.stackBytes > stackLimit || $0.depth > depthLimit || $0.stackBytes < 0 }
+        measurements.filter { exceeds(length: $0.length, depth: $0.depth) || $0.stackBytes > stackLimit || $0.stackBytes < 0 }
+    }
+
+    static func exceeds(length: Int, depth: Int) -> Bool { length > lengthLimit || depth > depthLimit }
+
+    private static let noted = NSLock()
+    nonisolated(unsafe) private static var notedTypes = Set<ObjectIdentifier>()
+
+    /// Checks a view type erased at a section boundary (`jarvisTypeBoundary`, the page scaffolds) the first time it is
+    /// built: the catalogue only reaches whole body types. In the navigation UI test, which opens every page, a type
+    /// over the limits stops the app with its size, so the test reports the page; elsewhere it is logged.
+    static func note<V>(_ type: V.Type) {
+        noted.lock()
+        let isNew = notedTypes.insert(ObjectIdentifier(type)).inserted
+        noted.unlock()
+        guard isNew else { return }
+        let name = String(reflecting: type)
+        let depth = nesting(of: name)
+        // Every erased type once, for CI to read from the Simulator's app container.
+        let line = "length=\(name.count) depth=\(depth) \(name.prefix(160))
+"
+        let log = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("view-types.log")
+        if let handle = try? FileHandle(forWritingTo: log) {
+            handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
+            try? handle.close()
+        } else {
+            try? Data(line.utf8).write(to: log)
+        }
+        guard exceeds(length: name.count, depth: depth) else { return }
+        let message = "View type too large to build safely on the phone (#2454): length \(name.count), depth \(depth): "
+            + String(name.prefix(300))
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") { fatalError(message) }
+        print(message)
     }
 
     /// The deepest nesting of `<…>` and `(…)` in a reflected type name; the `>` of a function arrow is not a bracket.
@@ -120,7 +156,7 @@ struct JarvisViewTypeProbeView: View {
     var body: some View {
         VStack(alignment: .leading) {
             if let measurements {
-                let worst = measurements.sorted { $0.stackBytes > $1.stackBytes }.prefix(40)
+                let worst = measurements.sorted { $0.length > $1.length }.prefix(40)
                 let failures = JarvisViewTypeProbe.failures(measurements)
                 Text(failures.isEmpty ? "none" : failures.map(\.name).joined(separator: ", "))
                     .accessibilityIdentifier("viewTypes.failures")
