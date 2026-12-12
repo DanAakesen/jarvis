@@ -99,7 +99,12 @@ export interface BackgroundOutreachDecision {
   readonly reason?: string;
 }
 
+export const reviewReasons = ['covered', 'unchanged', 'irrelevant', 'no_action'] as const;
 const outreachQuietLabels = {
+  covered: 'Already covered.',
+  unchanged: 'No material change.',
+  irrelevant: 'Irrelevant to the owner.',
+  no_action: 'No next step for the owner.',
   not_worth_message: 'Reviewed in a wake without a message about this event.',
   text_unavailable: 'The transient source text was no longer available when the wake ran.',
   inbox_only: 'Delivered to the owner’s Inbox only without a Chat message.',
@@ -165,6 +170,7 @@ export const sentOutcomes = [
   'digest sent outreach',
 ] as const;
 export const quietOutcomes = [
+  ...reviewReasons.flatMap(reason => [backgroundOutreachReceipt('quiet', reason), 'digest chose silence:' + reason]),
   backgroundOutreachReceipt('quiet'),
   backgroundOutreachReceipt('quiet', 'not_worth_message'),
   'digest chose silence',

@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { request as httpsRequest } from 'node:https';
+import { describe, expect, it, vi } from 'vitest';
 import { VaultWriteConflictError } from '../../vault/github-client.js';
 import { createPiArea } from '../area.js';
 import { createMemoryPiStore } from '../store.js';
 import { memoryVault } from '../brain/brain.testkit.js';
-import { redirectTarget } from '../../proactive/sources/safe-fetch.js';
-import { discoverWatchFeed } from '../../proactive/sources/watch-feed.js';
+import { discoverWatchFeed, fetchWatchFeed } from '../../proactive/sources/watch-feed.js';
 import { createPicture, picturePath } from './picture.js';
 import { withWakeReadEvidence } from '../brain/read-evidence.js';
 import type { PiBrainRun } from '../turns.js';
@@ -352,15 +352,22 @@ it('derives from real read handles, carries the question through the compact sit
   expect((await watches.sections(now(), signal)).due).toEqual([]);
   await expect(picture.revise(next.id, 'Checked', null, signal)).rejects.toThrow();
   expect(t.vault.files.get(picturePath)).toBe('Unreadable');
+  t.vault.files.delete(picturePath);
+  t.vault.files.set('PI/Watches/Closed/Current.focus.md', newer);
+  expect(await picture.readable(signal)).toBe(false);
+  await expect(save()).rejects.toThrow(/archived/u);
+  expect(t.vault.files.has(picturePath)).toBe(false);
 });
 
+vi.mock('node:https', async importOriginal => ({ ...await importOriginal<typeof import('node:https')>(), request: vi.fn() }));
+
 it('stops discovery at a redirected private address before trying any fallback paths', async () => {
-  let calls = 0;
-  const result = await discoverWatchFeed('https://example.org', async url => {
-    calls++;
-    redirectTarget(url, 'https://127.0.0.1/feed');
-    return '';
-  }, signal, new Date());
+  const request = vi.mocked(httpsRequest);
+  request.mockImplementationOnce(((_url: URL, _options: unknown, respond: (response: unknown) => void) => ({
+    setTimeout() {}, on() {},
+    end() { respond({ statusCode: 302, headers: { location: 'https://127.0.0.1/feed' }, destroy() {} }); },
+  })) as unknown as typeof httpsRequest);
+  const result = await discoverWatchFeed('https://example.org', fetchWatchFeed, signal, new Date());
   expect(result).toEqual({ failure: 'blocked_address' });
-  expect(calls).toBe(1);
+  expect(request).toHaveBeenCalledOnce();
 });

@@ -264,7 +264,8 @@ export interface TaskWriteResult {
 const changedMessage = 'This task changed in the vault. Refresh the list.';
 const unknownMessage = 'The task save outcome is unknown. Refresh the task list and read the note before trying again; do not blindly retry.';
 
-/** The source of a task a background wake adds itself (no owner message): its identity is its wording and dates. */
+// The marker identifies an ordinal, not what the owner meant. Only PI can reconcile different wording.
+export const WAKE_TASK_CONFLICT = 'This item number already belongs to a differently worded task. Read the stored task and compare it with the original. For the same obligation retry with its saved wording and item. Only for a separate obligation use the next unused item number.';
 export const WAKE_TASK_SOURCE = 'pi-wake';
 
 export function createTaskWriter(options: TaskWriterOptions) {
@@ -314,7 +315,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
     const stableId = submissionId ?? (sourceMessageId ? createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 24) : undefined);
     const metadata = encodeTaskMetadata({ notes: input.notes, timeZone: input.timeZone, dueAt: input.dueAt });
     const taskLine = `- [ ] ${text}${priority}${input.due ? ` 📅 ${input.due}${input.time ? ` ${input.time}` : ''}` : ''}${input.remindAtDue ? ' [reminder:: at_due_time]' : ''}${stableId ? ` 🆔 ${stableId}` : ''}${metadata ? ` ${metadata}` : ''}`;
-    return { folder, path, stableId, taskLine };
+    return { folder, path, stableId, taskLine, text };
   }
 
   function safeLog(outcome: 'ok' | 'error' | 'refused', folder: string) {
@@ -465,7 +466,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
       return run(() => folder, async () => {
         const planned = planCreate(input, sourceMessageId, submissionId);
         folder = planned.folder;
-        const { path, stableId, taskLine } = planned;
+        const { path, stableId, taskLine, text } = planned;
         if (expectedLine !== undefined && taskLine !== expectedLine) {
           throw new TaskWriteError(409, 'This task no longer matches the line that was planned. Nothing was added.');
         }
@@ -478,7 +479,11 @@ export function createTaskWriter(options: TaskWriterOptions) {
               if (expectedLine !== undefined && current.content.split(/\r?\n/u)[existing] !== expectedLine) {
                 throw new TaskWriteError(409, 'A different task line already holds this task identity. Nothing was added.');
               }
-              return persisted(current.content, path, existing + 1, null);
+              const prior = persisted(current.content, path, existing + 1, null);
+              if (submissionId && sourceMessageId === WAKE_TASK_SOURCE && prior.text !== text) {
+                throw new TaskWriteError(409, WAKE_TASK_CONFLICT);
+              }
+              return prior;
             }
           }
           const next = options.appendVaultTask(current?.content ?? null, taskLine, vaultTaskListLabel(input.scope));
