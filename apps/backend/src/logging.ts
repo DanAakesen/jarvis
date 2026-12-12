@@ -121,7 +121,7 @@ const events = new Set([
   'pc_act.step', 'browser_do.verification_failed',
   'reflex.decision',
   'voice.proactive_context_unavailable', 'voice.credential_refresh_failed',
-  'vision.watch', 'visual.path',
+  'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
@@ -717,7 +717,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     } else if (input.msg === 'pi.brain') {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
-      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      for (const key of ['events', 'sent', 'tools', 'pending', 'mail', 'needs', 'derived']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (count(input.actions, 10_000)) fields.actions = input.actions;
       if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
@@ -755,7 +755,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (input.msg === 'pi.situation_stale_failed' && typeof input.activationId === 'string' && uuidShape.test(input.activationId)) {
       fields.activationId = input.activationId;
     }
-    if (input.msg === 'pi.watches' && input.reason === 'watch_index_refresh_failed') fields.reason = input.reason;
+    if (input.msg === 'pi.watches' && (input.reason === 'watch_index_refresh_failed' || input.reason === 'picture_unreadable')) fields.reason = input.reason;
     return fields;
   }
   if (input.msg === 'pi.unbacked_action_claim') {
@@ -978,6 +978,14 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
   if (input.msg === 'inbox.tool') {
     if (['inbox_capture', 'inbox_items', 'inbox_close'].includes(String(input.tool))) fields.tool = input.tool;
     if (input.outcome === 'error') fields.outcome = input.outcome;
+  }
+  if (input.msg === 'health.meal_estimate') {
+    // Outcome, deployment name and token counts: never the image, the model's answer or the estimated values.
+    if (['estimated', 'could_not_estimate', 'unavailable'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (typeof input.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(input.model)) fields.model = input.model;
+    for (const key of ['inputTokens', 'outputTokens']) {
+      if (Number.isSafeInteger(input[key]) && Number(input[key]) >= 0 && Number(input[key]) <= 10_000_000) fields[key] = input[key];
+    }
   }
   if (input.msg === 'vision.watch') {
     if (input.source === 'screen' || input.source === 'camera') fields.source = input.source;

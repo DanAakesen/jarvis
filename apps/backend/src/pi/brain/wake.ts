@@ -47,7 +47,7 @@ const morningCheckInInstructions = [
 ].join(' ');
 
 /** An event wake stays on its events; the 07:00 and 18:00 looks do the general review. Every character is paid for on every round. */
-export const eventWakeScope = 'Apply the routine to these events, related records and [DUE NOW] watches. Run independent lookups together.';
+export const eventWakeScope = 'This is an event wake: apply the routine to these events and their records. Connect each change to its mail thread, calendar entry or task. Give [DUE NOW] watches a full look. Run independent lookups together. The server records your closing statement. Keep a pi_note only for what a later wake must pick up.';
 
 /**
  * Follows the wake's calendar of the coming days whenever it has entries or the mail may add one, in every wake kind (#2269):
@@ -73,7 +73,7 @@ export const actionRule = 'Act yourself, never twice. Mail confirming Dan’s ow
  * every wake. A scheduled look gets its own wording with the mail it lists (`readMailSinceLook`), and a quiet mail is not lost: its
  * event settles quiet and the next scheduled look lists it.
  */
-export const quietMailRule = 'Mail rule: message Dan about a mail only when this wake changed something for it (the server sends that line), or it needs his decision or action that no open task or calendar entry covers, or you are unsure whether to act: one short line, what is needed and by when, with needs set, unless Already told has it. Anything else (an offer, newsletter, receipt, shipping notice, someone else’s booking, a notice that needs nothing, a mail whose only news is that it arrived) gets no message; give the reason in your closing statement. The next scheduled look lists it.';
+export const quietMailRule = 'Mail rule: message Dan about a mail only when this wake changed something for it (the server sends that line), or it needs his decision or action that no open task or calendar entry covers, or you are unsure whether to act: one short line, what is needed and by when, with needs set, unless Already told has it. Anything else (an offer, newsletter, receipt, shipping notice, someone else’s booking, a notice that needs nothing, a mail whose only news is that it arrived) gets no message; give the reason in your closing statement (quiet: offer). The next scheduled look lists it.';
 
 /** Printed next to a work-calendar decline event only, so ordinary wakes stay unchanged. */
 export const workDeclinedRule = 'Work calendar declined this personal entry: tell Dan which entry clashes with work and offer to move it; never move it yourself.';
@@ -218,8 +218,8 @@ export function formatWake(input: WakeInput): string {
   }
   lines.push('', input.morningCheckIn
     ? morningCheckInInstructions
-    : 'In the decision log, account for every change or group of related changes. Name what you checked, each useful finding, what you did, and the specific reason for any silence or follow-up. Record failed lookups as failures.');
-  if (events.length) lines.push('Return JSON. Cite reported eventIds in message_dan or morning message. For each other change you actually reviewed, include "quiet":{"<id>":"covered|unchanged|irrelevant|no_action"} (choose one), reasons in "log". Omit unfinished IDs for retry.');
+    : 'Log checks, findings, failures and follow-ups.');
+  if (events.length) lines.push('Return JSON. Cite reported eventIds in message_dan or morning message. For each other reviewed change include "quiet":{"<id>":"covered|unchanged|irrelevant|no_action"} (one code), reasons in "log". Omit unfinished IDs for retry.');
   let body = lines.join('\n');
   if (hasXWatchEvent && sectionIndices.length > 0) {
     let excess = Buffer.byteLength(body, 'utf8') - eventWakeMaxBytes(hasMailEvent);

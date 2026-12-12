@@ -274,7 +274,8 @@ export function createBrain(options: BrainOptions) {
   }
 
   type Screened = { events: QueuedEvent[]; scored: boolean } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
-  const wakesNow = (screened: Screened, event: QueuedEvent) => screened.decisions?.get(event.id)?.decision !== 'wait';
+  const wakesNow = (screened: Screened, event: QueuedEvent) =>
+    !(isWatchChange(event) && event.attempts >= MAX_EVENT_ATTEMPTS) && screened.decisions?.get(event.id)?.decision !== 'wait';
   /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
   async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<Screened> {
     if (options.priority) {
@@ -436,10 +437,10 @@ export function createBrain(options: BrainOptions) {
       } else {
         // Keep the original queue row. Back off missed decisions and failed looks without losing the obligation.
         const retryAt = refusal?.reason === 'message_limit' ? nextCopenhagenDayStart(at)
-          : new Date(at.getTime() + (event.attempts >= MAX_EVENT_ATTEMPTS ? 12 * HOUR_MS
+          : new Date(at.getTime() + (!missingRead && event.attempts >= MAX_EVENT_ATTEMPTS ? 12 * HOUR_MS
             : succeeded ? HOUR_MS : event.attempts * RETRY_MS));
         await queue.retryLater([id], retryAt, undefined, refusal ? backgroundOutreachReceipt('held', refusal.reason, refusal.code)
-          : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
+          : missingRead ? 'watch unread' : event.heldOutreach ?? (run.incomplete?.has(id) ? 'action pending' : 'review pending'));
         wake(retryAt);
       }
     }
@@ -1080,6 +1081,7 @@ export function createBrain(options: BrainOptions) {
     log(outcome.ok ? 'info' : 'warn', {
       reason: outcome.ok ? 'done' : failedReason, events: survivors.length, sent: outcome.run.sent.length,
       tools: outcome.toolResults.length, costDkk: Number(outcome.costDkk.toFixed(4)), ...mailRuleFields(survivors, outcome),
+      ...(reviewWatches ? { derived: outcome.run.derived?.size ?? 0 } : {}),
       ...(outcome.ok ? holdLogFields(outcome) : {}),
     });
     return result(outcome.ok ? 'done' : 'failed', claimed.length, runId);
@@ -1312,6 +1314,7 @@ export function createBrain(options: BrainOptions) {
       tools: outcome.toolResults.length,
       costDkk: Number(outcome.costDkk.toFixed(4)),
       ...mailRuleFields(folded, outcome),
+      ...(reviewWatches ? { derived: outcome.run.derived?.size ?? 0 } : {}),
       ...(succeeded ? holdLogFields(outcome, morningMessageSent) : {}),
     });
   }

@@ -629,6 +629,19 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]?.body).not.toMatch(/archived posts|previously saved watched posts/i);
   });
 
+  it('keeps an unread watched change for scheduled reviews after four tries without forcing further wakes', async () => {
+    const t = setup();
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { news: true } });
+    await t.enqueue({ ...event(41, 'news'), kind: 'watch.changed', detail: { watchId: 'example' } });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      expect((await t.tick()).outcome).toBe('done');
+      t.advance(60 * 60_000);
+    }
+    expect((await t.tick()).outcome).toBe('waiting');
+    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ attempts: 4, processedAt: null, outcome: 'watch unread' });
+  });
+
   it('coalesces explicitly digest-marked changes and defers overflow to the next window', async () => {
     const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
     const t = setup({ start: '2026-11-16T08:30:00Z', readLooseEnds: looseEnds });

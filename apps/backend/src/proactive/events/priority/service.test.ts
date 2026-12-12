@@ -399,7 +399,7 @@ it('scores transient evidence in memory against the current picture, rescoring o
   const scorer = createFakeScorer();
   let text = 'Waiting for revised capacity';
   const service = createPriorityService({ queue, policies: store.priorities, scorer, spend: store.spend,
-    context: async () => ({ text, related: () => [0] }), transientContent: () => 'Transient observation' });
+    context: async () => { if (!text) throw new Error('unavailable'); return { text, related: () => [0] }; }, transientContent: () => 'Transient observation' });
   await arrive(queue, NOW, 'x', 'watch.matched', { group: 'same' });
   const screen = () => service.screen({ now: NOW, limit: 10, signal: new AbortController().signal,
     budgetDkk: 100, turnsAvailable: async () => true });
@@ -408,6 +408,9 @@ it('scores transient evidence in memory against the current picture, rescoring o
   expect(scorer.calls).toHaveLength(1);
   expect(scorer.calls[0]?.inputs[0]).toMatchObject({ content: 'Transient observation', related: [0] });
   expect(JSON.stringify(unchanged.ordered)).not.toContain('Transient observation');
+  text = '';
+  expect((await screen()).ordered).toHaveLength(1);
+  expect(scorer.calls).toHaveLength(1);
   text = 'Decision made';
   await screen();
   expect(scorer.calls).toHaveLength(2);

@@ -186,6 +186,7 @@ import { withCalendarWriteSignal } from './proactive/calendar-event-alerts.js';
 import { createScreenFrameUsageStore } from './database/screen-usage-store.js';
 import { createBackgroundJobStore } from './database/background-job-store.js';
 import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
+import { chooseMealPhotoModel, createMealPhotoEstimator } from './health/nutrition/photo-estimate.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
 import { createWebResearchModule } from './core/web-research.js';
@@ -1313,6 +1314,7 @@ try {
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
   const picture = piArea && piStore && proactiveStore ? createPicture({
+    unreadable: () => logger.warn({ reason: 'picture_unreadable' }, 'pi.watches'),
     area: piArea, settings: () => proactiveStore.settings.read(), now: () => new Date(), changed: () => brainHandle?.wake(),
   }) : undefined;
   const watches = piArea && piStore ? createWatches({ picture, area: piArea, store: piStore, now: () => new Date(), changed: () => brainHandle?.wake() }) : undefined;
@@ -1340,8 +1342,11 @@ try {
     if (xStream && !xStream.holding()) return (await proactiveStore?.sources.list())?.find(source => source.id === 'x');
     return xStream?.status();
   });
+  const watchedNotes = async (signal: AbortSignal) => [...new Set((await picture?.active(signal) ?? [])
+    .sort((a, b) => (a.next ?? '~').localeCompare(b.next ?? '~'))
+    .flatMap(f => f.basis.filter(b => b.source === 'notes' && b.identity !== 'p0.md').map(b => b.identity)))].slice(0, 6);
   piSources = buildSourceRegistry({
-    xSource,
+    xSource, watchedNotes,
     ownerObjectId: config.auth.ownerObjectId,
     healthEnabled: config.healthEnabled === true,
     ...(database ? { pool: database.pool } : {}),
@@ -1473,6 +1478,16 @@ try {
         }),
       } : {}),
       ...(vaultClient ? { gymVault: { vault: vaultClient } } : {}),
+      ...(screenVisionModel && settingsStore && usageStore?.recordFoundryUsage ? {
+        mealPhotoEstimate: createMealPhotoEstimator({
+          model: screenVisionModel,
+          selectModel: async () => {
+            const catalogue = await modelCatalogue.read();
+            return chooseMealPhotoModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.vision);
+          },
+          recordUsage: usage => usageStore.recordFoundryUsage!(usage),
+        }),
+      } : {}),
     }),
     proactive: proactiveToolsModule,
   });
@@ -2174,7 +2189,7 @@ try {
     app.addHook('onClose', async () => { await listener?.close(); });
   }
   if (config.proactiveEnabled) registerProactive(app, {
-    xSource,
+    xSource, watchedNotes,
     ...(xStatus ? { xStatus } : {}),
     ...(xDailyPosts ? { xDailyPosts } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),

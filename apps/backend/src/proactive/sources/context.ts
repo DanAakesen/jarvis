@@ -21,6 +21,7 @@ export interface ContextDependencies {
   ownerObjectId?: string;
   healthEnabled?: boolean;
   memoryStore?: Pick<MemoryStore, 'list'>;
+  watchedNotes?: (signal: AbortSignal) => Promise<string[]>;
   vaultClient?: Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
 }
 const number = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -160,14 +161,18 @@ export function createContextSources(dependencies: ContextDependencies): Proacti
     }),
     source('notes', 'Notes', Boolean(pool && dependencies.vaultClient), async (now, signal) => {
       // Same single-owner vault index as Notes; read the current blob so deleted notes do not reappear.
-      const request = databaseReadRequest(pool!).input('take', sql.Int, 12);
+      // Keep the twelve-read budget. Give a few currently relevant originals a place even when their edits are old.
+      const linked = await dependencies.watchedNotes?.(signal) ?? [];
+      const request = databaseReadRequest(pool!).input('take', sql.Int, 12)
+        .input('watched', sql.NVarChar(sql.MAX), JSON.stringify(linked));
       const cancel = () => request.cancel(); signal.addEventListener('abort', cancel, { once: true });
       let paths: { path: string }[];
       try {
         signal.throwIfAborted();
         paths = (await request.query<{ path: string }>(`SELECT TOP(@take) path FROM dbo.vault_chunks
           WHERE path NOT LIKE N'PI/Log/%' AND path NOT LIKE N'PI/Notes/%'
-          GROUP BY path ORDER BY CASE WHEN path=N'p0.md' THEN 0 ELSE 1 END, MAX(indexed_at) DESC, path;`)).recordset;
+          GROUP BY path ORDER BY CASE WHEN path=N'p0.md' THEN 0
+            WHEN path IN (SELECT [value] FROM OPENJSON(@watched)) THEN 1 ELSE 2 END, MAX(indexed_at) DESC, path;`)).recordset;
       } finally { signal.removeEventListener('abort', cancel); }
       const notes = await Promise.all(paths.map(async ({ path }) => {
         const note = await dependencies.vaultClient!.read(path, signal);

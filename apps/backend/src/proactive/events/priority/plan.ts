@@ -1,3 +1,4 @@
+import { MAX_EVENT_ATTEMPTS } from '../rules.js';
 import { nextSlotAfter } from '../../time.js';
 import { compareEventsForClaim, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
@@ -106,7 +107,7 @@ export function closeBlock(
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
 ): CloseBlock | undefined {
-  if (event.priorityProtected === true || isPromptXWatchEvent(event)) return 'protected';
+  if (event.priorityProtected === true || isPromptXWatchEvent(event) || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
   if (event.priority?.method !== 'model' || unsaved.has(event.id)) return 'no_model_score';
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
@@ -131,6 +132,7 @@ export function wakeDecision(
   unsaved: ReadonlySet<string> = new Set(),
   allowXWatchPromptWake = false,
 ): WakeDecision {
+  if (event.kind === 'watch.changed' && event.attempts >= MAX_EVENT_ATTEMPTS) return { decision: 'wait' };
   if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore ||
     (allowXWatchPromptWake && isPromptXWatchEvent(event))) {
     return { decision: 'wake' };
