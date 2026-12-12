@@ -333,33 +333,37 @@ struct VoiceScreenView: View {
                 .jarvisAnimation(VoiceDesign.stageAnimation, value: layout)
                 .jarvisAnimation(VoiceDesign.entranceAnimation, value: hasEntered)
 
-            VoiceStateLine(
-                text: stateText,
-                detail: stateDetail,
-                sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
-                cameraNote: model.isCameraEnabled || model.isCameraStarting
-                    ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
-                tone: stateTone,
-                isWaiting: !fixtureMode && model.voiceState == .thinking,
-                live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
-                                                               isMuted: model.isMuted),
-                isAnimated: !fixtureMode
-            )
-            .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
-            .contentShape(Rectangle())
-            .gesture(minimizeGesture)
-            .modifier(VoiceMinimizeAction(
-                isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
-                action: minimizeVoice
-            ))
+            // The state line, captions and any message keep the standard gap, so a large caption never touches the
+            // state line (#2449).
+            VStack(spacing: theme.spacing.medium) {
+                VoiceStateLine(
+                    text: stateText,
+                    detail: stateDetail,
+                    sharing: model.isScreenSharing ? voice(.sharingScreen) : nil,
+                    cameraNote: model.isCameraEnabled || model.isCameraStarting
+                        ? voice(model.isCameraInterrupted ? .videoPaused : .videoOn) : nil,
+                    tone: stateTone,
+                    isWaiting: !fixtureMode && model.voiceState == .thinking,
+                    live: isError ? nil : JarvisLiveIcon.Kind.voice(model.voiceState, isAudioReady: model.isAudioReady,
+                                                                   isMuted: model.isMuted),
+                    isAnimated: !fixtureMode
+                )
+                .opacity(dimmed ? VoiceDesign.sheetDimmedOpacity : 1)
+                .contentShape(Rectangle())
+                .gesture(minimizeGesture)
+                .modifier(VoiceMinimizeAction(
+                    isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
+                    action: minimizeVoice
+                ))
 
-            if showsCaptionsArea {
-                VoiceCaptionsView(model: model)
-                    .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
-                    .transition(.opacity)
+                if showsCaptionsArea {
+                    VoiceCaptionsView(model: model)
+                        .opacity(isReconnecting ? VoiceDesign.captionsReconnectingOpacity : 1)
+                        .transition(.opacity)
+                }
+
+                message
             }
-
-            message
         }
         .padding(.top, VoiceDesign.columnTopInset)
         .padding(.horizontal, VoiceDesign.columnSideInset)
@@ -471,6 +475,8 @@ struct VoiceScreenView: View {
         }
         .padding(.top, VoiceDesign.controlGap)
         .padding(.bottom, max(0, VoiceDesign.controlBottom - insets.bottom))
+        // The page margin at the sides, so CC and End never reach the screen edges at large text (#2449).
+        .padding(.horizontal, theme.spacing.large)
         .frame(maxWidth: .infinity)
         .allowsHitTesting(!fixtureMode)
         .offset(y: hasEntered ? 0 : VoiceDesign.controlsRise)
