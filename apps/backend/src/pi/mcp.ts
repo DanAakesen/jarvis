@@ -18,6 +18,7 @@ import {
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
+import { jobFor, type WakeJob } from './brain/job.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
@@ -337,7 +338,7 @@ export function createPiMcpRoutes(options: {
    */
   async function writeAhead(
     brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt,
-    args: Record<string, unknown>, asked: string,
+    args: Record<string, unknown>, asked: string, job?: WakeJob,
   ) {
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
@@ -382,12 +383,16 @@ export function createPiMcpRoutes(options: {
     const id = randomUUID();
     const action = {
       id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
+      ...(job ? { jobKey: job.key, ...(job.eventRef ? { eventRef: job.eventRef } : {}) } : {}),
       confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
     };
     let persisted = false;
     if (store) {
       try { await store.record(action); persisted = true; }
-      catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+      catch (error) {
+        if (job) throw error;
+        // Other tools can still deliver the in-memory receipt at wake finalization.
+      }
     }
     brain.actions ??= [];
     brain.actions.push({ ...action, receiptPersisted: persisted, asked });
@@ -763,12 +768,26 @@ export function createPiMcpRoutes(options: {
         };
       };
       const declared = grant.brain && effect === 'action' ? tool.receipt : undefined;
+      const job = grant.brain && declared ? jobFor(grant.brain, tool.name, input.arguments) : undefined;
+      if (typeof job === 'string') {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: job } }, true);
+      }
       const run = async (): Promise<PiToolAnswer> => {
         let actionReceiptId: string | undefined;
         // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
-        const ahead = declared && grant.brain
-          ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked)
-          : undefined;
+        let complete: (() => Promise<void>) | undefined;
+        let ahead;
+        try {
+          if (job && grant.brain) {
+            if (!grant.brain.startJob || !options.actionReceipts) return failed(false);
+            complete = await grant.brain.startJob(job);
+            if (job.eventRef) (grant.brain.incomplete ??= new Set()).add(job.eventRef);
+          }
+          ahead = declared && grant.brain
+            ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked, job)
+            : undefined;
+        } catch { return failed(false); }
         try {
           const response = await app.inject({
             method: 'POST',
@@ -776,6 +795,7 @@ export function createPiMcpRoutes(options: {
             headers: {
               authorization: `Bearer ${auth.dispatch.token}`,
               'content-type': 'application/json',
+              ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key.slice(0, 36) } : {}),
               // The stored owner message of this turn, from the grant. A brain wake has no owner message: it carries its run id.
               ...(grant.smoke === true ? { 'x-jarvis-smoke': 'true' }
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }
@@ -831,6 +851,12 @@ export function createPiMcpRoutes(options: {
               await ahead.discard();
               if (ahead.reused) actionReceiptId = ahead.id;
             }
+          }
+          if (job && complete && outcome === 'ok' && isRecord(parsed.result) &&
+              (tool.name === 'vault_task_create' ? parsed.result.commit === null || typeof parsed.result.commit === 'string'
+                : parsed.result.status === 'completed' && !parsed.result.retryJourney)) {
+            await complete().catch(() => undefined);
+            if (job.eventRef) grant.brain?.incomplete?.delete(job.eventRef);
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&

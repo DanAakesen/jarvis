@@ -21,11 +21,16 @@ export type MessageNeed = (typeof messageNeeds)[number];
 
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
+  readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   readonly reviewWatches?: boolean;
   readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
   basis?: Map<string, import('./watch/picture.js').Basis>;
   readChanges?: Map<string, string>;
   stoppedChanges?: Set<string>;
+  /** An action or notice still due for a particular change. */
+  incomplete?: Set<string>;
+  reported?: Set<string>;
+  previouslyTold?: Set<string>;
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
   readonly sent: {
@@ -45,6 +50,8 @@ export interface PiBrainRun {
     readonly confirmation: string;
     readonly certainty: PiActionCertainty;
     readonly receiptPersisted?: boolean;
+    readonly eventRef?: string;
+    readonly jobKey?: string;
     /** Replay key for the call that opened this receipt, used to reconcile retries of an unconfirmed wake write. */
     readonly asked?: string;
   }[];

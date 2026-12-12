@@ -159,7 +159,7 @@ export function createBrainTools(options: {
       `Send the useful findings from this review, grouping related changes. Explain what you established, why it matters and what Dan can do, in his language (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters). Check prior outreach for duplicates.`,
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
-      'For wake evidence, pass the IDs printed next to the events in eventIds; on an event wake with a single event the server cites it for you. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
+      'For wake evidence, pass the IDs printed next to the events in eventIds, even for just one event. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'When the message asks something of Dan, set needs to decision, action, or unsure (you did not act because you were not sure); any other value counts as not set.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
@@ -276,15 +276,9 @@ export function createBrainTools(options: {
         }
         citedEvents.push(...refs);
       }
-      // An event wake with one event is about that event, so the server cites it itself when the model did not (#2263). It is the
-      // server's own tuple, never one the model wrote; one that fails a guard below is left out rather than refused, as the model
-      // did not cite it. A scheduled look takes events along, so there the model still names what its message is about, and an X
-      // watch match keeps its own delivery choice, so it is cited only by name.
-      const autoCited: readonly unknown[] = grant.activation?.type !== 'scheduled' && wakeEventIds.size === 1 && eventIds.length === 0
-        ? (brain.evidence ?? []).filter(entry => entry.origin === 'event' && entry.xDelivery === undefined) : [];
       const claims = (entry: PiProactiveEvidence, value: unknown) => isRecord(value) && [value.ref, value.identity].some(name =>
         typeof name === 'string' && (name === entry.ref || name === entry.identity || entry.names?.includes(name) === true));
-      concerned = [...new Set([...citedEvents, ...autoCited as PiProactiveEvidence[],
+      concerned = [...new Set([...citedEvents,
         ...(brain.evidence ?? []).filter(entry => entry.origin === 'event' && submittedEvidence.some(value => claims(entry, value))),
       ].flatMap(entry => entry.ref ?? []))];
       const evidenceRefusal = (value: unknown): readonly [OutreachRefusalCode, string] | undefined => {
@@ -315,15 +309,12 @@ export function createBrainTools(options: {
         return undefined;
       };
       const evidence: PiProactiveEvidence[] = [];
-      const serverCited = new Set<PiProactiveEvidence>();
-      for (const value of [...submittedEvidence, ...citedEvents, ...autoCited]) {
+      for (const value of [...submittedEvidence, ...citedEvents]) {
         const refusal = evidenceRefusal(value);
-        if (refusal && autoCited.includes(value)) continue;
         if (refusal) return refuse(...refusal);
         const { source, ref, identity, label, observedAt, verifiedAt } = value as PiProactiveEvidence;
         const entry: PiProactiveEvidence = { source, ref, identity, label: label.trim(), observedAt, verifiedAt };
         evidence.push(entry);
-        if (autoCited.includes(value)) serverCited.add(entry);
       }
       // The message's sources are what it cites: a source of a cited tuple is added, and a declared source nothing cites (the model
       // read the calendar to say an entry is missing) is dropped with a note, rather than refusing the message (#2263). The owner's
@@ -415,8 +406,6 @@ export function createBrainTools(options: {
         });
         const canonicalEvidence = evidence.flatMap((claimed): Omit<PiProactiveEvidence, 'names'>[] => {
           const known = findEvidence(authoritativeEvidence, claimed);
-          // The server's own citation of the waking event is left out when its source was switched off since; the model's is refused.
-          if (!known && serverCited.has(claimed)) return [];
           if (!known) {
             // Evidence the server did offer, but verified before its source was switched off, is not a made-up tuple.
             return findEvidence(offeredEvidence, claimed)

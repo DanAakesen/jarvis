@@ -162,6 +162,7 @@ interface PiTurnInput extends ConversationAgentInput {
 
 export interface BrainWakeInput {
   readonly reviewWatches?: boolean;
+  readonly startJob?: PiBrainRun['startJob'];
   readonly changes?: readonly import('../proactive/events/types.js').QueuedEvent[];
   readonly runId: string;
   readonly body: string;
@@ -1513,6 +1514,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
       reviewWatches: input.reviewWatches === true,
+      startJob: input.startJob,
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
       basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
