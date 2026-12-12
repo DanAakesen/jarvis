@@ -8,6 +8,7 @@ import SwiftUI
 /// opens its tab. Goals come from the server only; an area without one shows its data without a goal or a status.
 struct JarvisHealthOverviewTab: View {
     let snapshot: JarvisHealthSnapshot
+    let derived: JarvisHealthDerived
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
     let open: (JarvisHealthTab) -> Void
@@ -17,7 +18,7 @@ struct JarvisHealthOverviewTab: View {
     private var data: JarvisHealthDashboardData { snapshot.data }
     private var today: String { snapshot.today }
     private var dayNumber: Int { JarvisHealthWeek.dayNumber(today) ?? 1 }
-    private var week: [String] { JarvisHealthWeek.days(of: today) }
+    private var week: [String] { derived.week }
     private var todayIndex: Int { dayNumber - 1 }
 
     var body: some View {
@@ -147,7 +148,8 @@ struct JarvisHealthOverviewTab: View {
             } else if list.isEmpty {
                 Text("No area has a goal or a reading to judge yet.").jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
             } else {
-                JarvisHealthFlow(spacing: theme.spacing.xSmall) {
+                // The pills keep a full touch target but their rows sit close; the extra height overlaps the padding.
+                JarvisHealthFlow(spacing: theme.spacing.xSmall, bleed: theme.spacing.small) {
                     ForEach(list) { status in
                         Button { open(status.tab) } label: {
                             JarvisStatusTag(tone: status.tone, title: status.title)
@@ -166,19 +168,12 @@ struct JarvisHealthOverviewTab: View {
 
     // MARK: Weight
 
-    private static let bodyWindowDays = 84
-
-    private var bodyWindow: JarvisHealthPeriod {
-        let start = JarvisHealthDays.adding(-(Self.bodyWindowDays - 1), to: today) ?? today
-        return JarvisHealthPeriod(startDate: start, endDate: today) ?? JarvisHealthPeriod.make(.thirtyDays, now: snapshot.now)
-    }
-
     private func bodySeries(_ kind: JarvisHealthLogic.BodyMetric) -> JarvisHealthMetricSeries? {
         data.bodyMetrics.first { JarvisHealthLogic.bodyMetricName($0.metricName, matching: kind) }
     }
 
     private func bodyTrend(_ kind: JarvisHealthLogic.BodyMetric) -> JarvisBodyTrend? {
-        bodySeries(kind).map { JarvisBodyTrend(rows: $0.read.items, period: bodyWindow) }
+        derived.overviewTrend(kind)
     }
 
     /// No weight goal is served yet, so the pace has no goal: it gives the rate and the reading's age only.
@@ -298,12 +293,9 @@ struct JarvisHealthOverviewTab: View {
 
     // MARK: Steps
 
-    private var stepValues: [String: Double] { JarvisHealthSeries.stepValues(data.steps.items) }
+    private var stepValues: [String: Double] { derived.stepValues }
 
-    private var dailyStepTarget: Double? {
-        guard let target = data.trainingTargets?.targets.dailySteps, target > 0 else { return nil }
-        return target
-    }
+    private var dailyStepTarget: Double? { derived.dailyStepTarget }
 
     private var weekSteps: (total: Double, hasData: Bool) {
         let values = week.filter { $0 <= today }.compactMap { stepValues[$0] }
@@ -338,8 +330,12 @@ struct JarvisHealthOverviewTab: View {
                     JarvisWeekCatchUpChart(catchUp: catchUp, format: format, dailyTarget: daily)
                     JarvisLegend(items: [
                         JarvisLegendItem(id: "walked", title: "Walked", value: nil, color: palette.data1),
-                        JarvisLegendItem(id: "needed", title: "Needed", value: nil, color: palette.inkFaint),
-                        JarvisLegendItem(id: "target", title: "Target \(format.number(daily)) a day", value: nil, color: palette.inkMuted),
+                        JarvisLegendItem(id: "today", title: "Today", value: nil, color: palette.accent),
+                    ] + (catchUp.isReached ? [] : [
+                        JarvisLegendItem(id: "needed", title: "Needed a day", value: nil, color: palette.inkFaint, mark: .dashedOutline),
+                    ]) + [
+                        JarvisLegendItem(id: "target", title: "Target \(format.number(daily)) a day", value: nil, color: palette.inkMuted,
+                                         mark: .dashedLine),
                     ])
                     Text(catchUp.isReached ? "The weekly target is reached."
                          : "\(format.number(catchUp.neededPerDay)) a day for the rest of the week reaches the target.")
@@ -362,7 +358,7 @@ struct JarvisHealthOverviewTab: View {
 
     // MARK: Training
 
-    private var sessions: [JarvisHealthSession] { JarvisHealthSeries.sessions(data.workouts.items, language: snapshot.language) }
+    private var sessions: [JarvisHealthSession] { derived.sessions }
     private var weekSessions: [JarvisHealthSession] {
         guard let first = week.first else { return [] }
         return sessions.filter { $0.day >= first && $0.day <= today }
@@ -465,13 +461,11 @@ struct JarvisHealthOverviewTab: View {
 
     // MARK: Sleep
 
-    private var nights: [String: JarvisHealthSleepNight] { JarvisHealthSleepNight.nights(from: data.sleep.items) }
+
     private var sleepKnown: Bool { data.sleep.state == .available || data.sleep.state == .empty }
 
     /// No sleep target is served yet, so the week has no target.
-    private var sleepWeek: JarvisSleepWeek {
-        JarvisSleepWeek(hours: nights.compactMapValues(\.total), today: today, target: nil)
-    }
+    private var sleepWeek: JarvisSleepWeek { derived.sleepWeek }
 
     /// Last night's stages: from this iPhone's Apple Health when it has them, else from the newest synced night.
     private var lastNightStages: [(stage: JarvisSleepStage, hours: Double)] {
@@ -483,7 +477,7 @@ struct JarvisHealthOverviewTab: View {
             }
             .filter { $0.hours > 0 }
         }
-        guard let night = nights.values.max(by: { $0.date < $1.date }) else { return [] }
+        guard let night = derived.latestNight else { return [] }
         let values: [(JarvisSleepStage, Double?)] = [(.awake, night.awake), (.rem, night.rem), (.core, night.light), (.deep, night.deep)]
         return values.compactMap { stage, hours -> (stage: JarvisSleepStage, hours: Double)? in
             guard let hours, hours > 0 else { return nil }
@@ -493,7 +487,7 @@ struct JarvisHealthOverviewTab: View {
 
     private var lastNightHours: Double? {
         if snapshot.night.asleepHours > 0 { return snapshot.night.asleepHours }
-        return nights.values.max { $0.date < $1.date }?.total
+        return derived.latestNight?.total
     }
 
     private var sleepCard: some View {
@@ -520,7 +514,9 @@ struct JarvisHealthOverviewTab: View {
                     })
                 }
                 JarvisDotWeek(
-                    values: weekNights.nights, labels: week.map { format.weekday($0) }, todayIndex: todayIndex,
+                    values: weekNights.nights, labels: week.map { format.weekday($0) },
+                    valueLabels: weekNights.nights.map { hours in hours.map { format.number($0, fraction: 1) } },
+                    todayIndex: todayIndex,
                     color: JarvisSleepStage.core.color(palette), height: JarvisHealthLayout.overviewDotsHeight,
                     summary: sleepSummary(weekNights)
                 )
@@ -565,7 +561,7 @@ struct JarvisHealthOverviewTab: View {
     private var energyCard: some View {
         let palette = design.palette
         let budget = data.todayBudget?.kcal
-        let logged = JarvisHealthSeries.loggedDays(data.nutritionDays.items)
+        let logged = derived.loggedDays
             .union(snapshot.meals.isEmpty ? [] : [today])
         let days = JarvisHealthWeek.loggedDays(logged, today: today)
         let failed = (budget == nil && data.budgetFailure != nil) || (snapshot.mealsFailed && snapshot.meals.isEmpty)
@@ -649,26 +645,31 @@ struct JarvisHealthOverviewTab: View {
     }
 }
 
-/// Wraps the status pills onto new lines like text, so large type never cuts one off.
+/// Wraps the status pills onto new lines like text, so large type never cuts one off; a pill wider than the card is
+/// offered the card's width and truncates. `bleed` lets each row's touch area reach into the space around the flow,
+/// so full-height touch targets do not spread the rows apart.
 private struct JarvisHealthFlow: Layout {
     var spacing: CGFloat
+    var bleed: CGFloat = 0
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1))
-        return CGSize(width: proposal.width ?? rows.map(\.width).max() ?? 0, height: height)
+        let width = proposal.width ?? .infinity
+        let rows = arrange(width: width, subviews: subviews)
+        let height = rows.map(\.height).reduce(0, +) - 2 * bleed * CGFloat(rows.count)
+            + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: proposal.width ?? rows.map(\.width).max() ?? 0, height: max(0, height))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
+        var y = bounds.minY - bleed
         for row in arrange(width: bounds.width, subviews: subviews) {
             var x = bounds.minX
             for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
+                let size = fitted(subviews[index], width: bounds.width)
                 subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
                 x += size.width + spacing
             }
-            y += row.height + spacing
+            y += row.height - 2 * bleed + spacing
         }
     }
 
@@ -678,10 +679,16 @@ private struct JarvisHealthFlow: Layout {
         var height: CGFloat = 0
     }
 
+    private func fitted(_ subview: LayoutSubview, width: CGFloat) -> CGSize {
+        let ideal = subview.sizeThatFits(.unspecified)
+        guard width.isFinite, ideal.width > width else { return ideal }
+        return subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    }
+
     private func arrange(width: CGFloat, subviews: Subviews) -> [Row] {
         var rows = [Row()]
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let size = fitted(subviews[index], width: width)
             if !rows[rows.count - 1].indices.isEmpty, rows[rows.count - 1].width + spacing + size.width > width {
                 rows.append(Row())
             }

@@ -2,11 +2,8 @@ import Foundation
 
 /// Calendar days as `yyyy-MM-dd` strings, the grain every Health read uses. Weeks start on Monday.
 public enum JarvisHealthDays {
-    private static var calendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
-        return calendar
-    }
+    /// Built once: every day string of every Health read goes through it.
+    private static var calendar: Calendar { .jarvisHealthUTC }
 
     public static func date(_ day: String) -> Date? {
         let parts = day.split(separator: "-").compactMap { Int($0) }
@@ -184,6 +181,27 @@ public enum JarvisTrainingWeeks {
                                              isOnTarget: onTarget, isCurrent: back == 0))
         }
         return result
+    }
+
+    /// The window's weeks of seven days, the last ending today, oldest first: the same weeks every Health tab
+    /// draws. `weekStart` is each week's first day and `isCurrent` marks the one holding today.
+    public static func rolling(
+        entries: [JarvisTrainingEntry], window: JarvisHealthWindow, gymTarget: Double?, runTarget: Double?
+    ) -> [JarvisTrainingWeek] {
+        let hasTarget = (gymTarget ?? 0) > 0 || (runTarget ?? 0) > 0
+        return window.buckets(.week).map { bucket in
+            let inside = entries.filter { bucket.contains($0.day) }
+            func minutes(_ kind: JarvisHealthLogic.WorkoutKind?) -> Double {
+                inside.filter { kind == nil || $0.kind == kind }
+                    .reduce(0) { $0 + ($1.minutes.isFinite && $1.minutes > 0 ? $1.minutes : 0) }
+            }
+            let gym = inside.filter { $0.kind == .gym }.count
+            let runs = inside.filter { $0.kind == .run }.count
+            let onTarget = hasTarget && Double(gym) >= (gymTarget ?? 0) && Double(runs) >= (runTarget ?? 0)
+            return JarvisTrainingWeek(weekStart: bucket.start, gym: gym, runs: runs, minutes: minutes(nil),
+                                      gymMinutes: minutes(.gym), runMinutes: minutes(.run),
+                                      isOnTarget: onTarget, isCurrent: window.isInProgress(bucket))
+        }
     }
 
     /// Finished weeks in a row on target, counted back from the last finished week.

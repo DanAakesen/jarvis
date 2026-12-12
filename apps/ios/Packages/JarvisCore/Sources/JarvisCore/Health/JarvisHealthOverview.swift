@@ -183,11 +183,16 @@ public struct JarvisSleepWeek: Equatable, Sendable {
     }
 }
 
-/// A slice of a period for a chart: one day, one Monday-first week or one calendar month, clipped to the period.
+/// A slice of a period for a chart: one day or seven days in a row.
 public struct JarvisHealthBucket: Equatable, Identifiable, Sendable {
     public let start: String
     public let end: String
     public var id: String { start }
+
+    public init(start: String, end: String) {
+        self.start = start
+        self.end = end
+    }
 
     public var dayCount: Int { (JarvisHealthDays.daysBetween(start, end) ?? 0) + 1 }
 
@@ -195,31 +200,7 @@ public struct JarvisHealthBucket: Equatable, Identifiable, Sendable {
 }
 
 public enum JarvisHealthBuckets {
-    public enum Grain: Sendable { case day, week, month }
-
-    /// Buckets covering `start` to `end`, oldest first.
-    public static func make(from start: String, to end: String, grain: Grain) -> [JarvisHealthBucket] {
-        guard start <= end, JarvisHealthDays.date(start) != nil, JarvisHealthDays.date(end) != nil else { return [] }
-        var result: [JarvisHealthBucket] = []
-        var cursor = start
-        while cursor <= end, result.count < 400 {
-            let last: String
-            switch grain {
-            case .day:
-                last = cursor
-            case .week:
-                let monday = JarvisHealthDays.weekStart(of: cursor) ?? cursor
-                last = JarvisHealthDays.adding(6, to: monday) ?? cursor
-            case .month:
-                last = monthEnd(cursor) ?? cursor
-            }
-            let clipped = min(last, end)
-            result.append(JarvisHealthBucket(start: cursor, end: clipped))
-            guard let next = JarvisHealthDays.adding(1, to: clipped) else { break }
-            cursor = next
-        }
-        return result
-    }
+    public enum Grain: Sendable { case day, week }
 
     /// Sum of the recorded days in the bucket; nil when none is recorded, so a gap is never a zero.
     public static func total(_ values: [String: Double], in bucket: JarvisHealthBucket) -> Double? {
@@ -232,11 +213,86 @@ public enum JarvisHealthBuckets {
         let recorded = values.filter { bucket.contains($0.key) && $0.value.isFinite }.map(\.value)
         return recorded.isEmpty ? nil : recorded.reduce(0, +) / Double(recorded.count)
     }
+}
 
-    private static func monthEnd(_ day: String) -> String? {
-        let parts = day.split(separator: "-")
-        guard parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]) else { return nil }
-        let nextFirst = month == 12 ? String(format: "%04d-01-01", year + 1) : String(format: "%04d-%02d-01", year, month + 1)
-        return JarvisHealthDays.adding(-1, to: nextFirst)
+/// The span every Health tab shows: whole weeks ending today (the last 7 days, 4 weeks, 13 weeks or 52 weeks), so
+/// each tab's charts, counts and averages cover the same days. Today is still running: averages and "at target"
+/// counts use the finished days only, and a day counts toward "N of M days" once it has a reading.
+public struct JarvisHealthWindow: Equatable, Sendable {
+    public let start: String
+    /// Today, the last day of the window.
+    public let today: String
+    /// Every day of the window, oldest first.
+    public let days: [String]
+    public let weekCount: Int
+
+    /// nil for a span that is not whole weeks or a day that is not `yyyy-MM-dd`.
+    public init?(weeks: Int, today: String) {
+        guard weeks > 0, let first = JarvisHealthDays.adding(-(weeks * 7 - 1), to: today),
+              let days = JarvisHealthDays.range(from: first, to: today), days.count == weeks * 7 else { return nil }
+        start = first
+        self.today = today
+        self.days = days
+        weekCount = weeks
     }
+
+    public var dayCount: Int { days.count }
+
+    /// The days that are over: every day but today.
+    public var finishedDays: ArraySlice<String> { days.dropLast() }
+
+    public func contains(_ day: String) -> Bool { day >= start && day <= today }
+
+    /// One bucket a day, or one a week: seven days in a row, the last ending today. Every bucket is whole.
+    public func buckets(_ grain: JarvisHealthBuckets.Grain) -> [JarvisHealthBucket] {
+        switch grain {
+        case .day:
+            return days.map { JarvisHealthBucket(start: $0, end: $0) }
+        case .week:
+            return stride(from: 0, to: days.count, by: 7).map { JarvisHealthBucket(start: days[$0], end: days[$0 + 6]) }
+        }
+    }
+
+    /// The bucket holding today is still filling up, so a chart draws it as in progress.
+    public func isInProgress(_ bucket: JarvisHealthBucket) -> Bool { bucket.contains(today) }
+
+    /// The values recorded in the window.
+    public func recorded(_ values: [String: Double]) -> [String: Double] {
+        values.filter { contains($0.key) && $0.value.isFinite }
+    }
+
+    /// The mean of the finished days that have a value; nil when none has. Today never pulls it down.
+    public func finishedAverage(_ values: [String: Double]) -> Double? {
+        finishedAverage(values, in: JarvisHealthBucket(start: start, end: today))
+    }
+
+    /// The mean of the bucket's finished days that have a value; nil when none has.
+    public func finishedAverage(_ values: [String: Double], in bucket: JarvisHealthBucket) -> Double? {
+        let recorded = values.filter { bucket.contains($0.key) && contains($0.key) && $0.key < today && $0.value.isFinite }
+        return recorded.isEmpty ? nil : recorded.values.reduce(0, +) / Double(recorded.count)
+    }
+
+    /// The days that can be counted: the finished ones, and today once it has a value.
+    public func countableDays(recorded: Set<String>) -> Int {
+        finishedDays.count + (recorded.contains(today) ? 1 : 0)
+    }
+}
+
+extension JarvisHealthDays {
+    /// Every day from `first` to `last`, both included; nil when either is not a day or `last` is before `first`.
+    public static func range(from first: String, to last: String) -> [String]? {
+        guard let count = daysBetween(first, last), count >= 0, let start = date(first) else { return nil }
+        return (0...count).compactMap { offset in
+            Calendar.jarvisHealthUTC.date(byAdding: .day, value: offset, to: start).map(string)
+        }
+    }
+}
+
+extension Calendar {
+    /// The calendar every Health day string is read in: Gregorian, UTC.
+    static let jarvisHealthUTC: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .current
+        return calendar
+    }()
 }

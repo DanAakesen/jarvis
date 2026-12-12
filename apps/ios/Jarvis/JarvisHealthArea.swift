@@ -97,6 +97,30 @@ struct JarvisHealthRead {
         self.state = state
     }
 
+    /// One read made of two adjacent periods, the newest first, so a history served oldest first never loses its
+    /// latest rows to the page limit. The rows are joined oldest first; the state is the best either part reached.
+    static func joined(newest: Self, older: Self) -> Self {
+        var read = Self(state: .empty)
+        read.items = older.items + newest.items
+        read.hasMore = newest.hasMore || older.hasMore
+        read.failure = newest.failure ?? older.failure
+        read.updatedAt = [newest.updatedAt, older.updatedAt].compactMap { $0 }.max()
+        read.isStale = newest.isStale || older.isStale
+        let failed: Set<JarvisHealthReadState> = [.failed, .offline]
+        if !read.items.isEmpty {
+            read.state = .available
+        } else if newest.state == .loading || older.state == .loading {
+            read.state = .loading
+        } else if failed.contains(newest.state) {
+            read.state = newest.state
+        } else if failed.contains(older.state) {
+            read.state = older.state
+        } else if newest.state == .notServed, older.state == .notServed {
+            read.state = .notServed
+        }
+        return read
+    }
+
     private static func latestTimestamp(_ values: [String: JSONValue]?) -> String? {
         guard let values else { return nil }
         return [
@@ -897,10 +921,7 @@ struct JarvisHealthArea: View {
         }
         dashboard?.capabilities = capabilities
 
-        async let workouts: Void = publishRead(
-            \.workouts, source: .workouts, queryPeriod: historyPeriod, limit: 500,
-            client: client, mode: mode, period: selectedPeriod, loadID: loadID
-        )
+        async let workouts: Void = publishWorkouts(client: client, mode: mode, period: selectedPeriod, loadID: loadID)
         async let steps: Void = publishRead(
             \.steps, source: .metrics, queryPeriod: historyPeriod, metric: "step_count", limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
@@ -995,6 +1016,50 @@ struct JarvisHealthArea: View {
                 client: client, mode: mode, selectedPeriod: selectedPeriod, loadID: loadID
             )
         }
+    }
+
+    /// How many recent days of workouts are read on their own, ahead of the rest of the year.
+    private static let recentWorkoutDays = 35
+
+    /// Workout history is served oldest first, one page per read, so a single year-long read could stop before the
+    /// newest sessions. The recent weeks and the rest of the year are read separately, each with its own page, and
+    /// joined. A part that cannot be read leaves the other in place, marked stale.
+    @MainActor
+    private func publishWorkouts(
+        client: JarvisHealthClient, mode: JarvisHealthLoadMode, period selectedPeriod: JarvisHealthPeriod, loadID: UUID
+    ) async {
+        let history = historyPeriod
+        guard let recentStart = JarvisHealthDays.adding(-(Self.recentWorkoutDays - 1), to: history.endDate),
+              recentStart > history.startDate,
+              let olderEnd = JarvisHealthDays.adding(-1, to: recentStart),
+              let recent = JarvisHealthPeriod(startDate: recentStart, endDate: history.endDate),
+              let older = JarvisHealthPeriod(startDate: history.startDate, endDate: olderEnd) else {
+            await publishRead(
+                \.workouts, source: .workouts, queryPeriod: history, limit: 500,
+                client: client, mode: mode, period: selectedPeriod, loadID: loadID
+            )
+            return
+        }
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        let previous = dashboard?.workouts
+        let capabilities = dashboard?.capabilities
+        async let newestRead = read(
+            .workouts, period: recent, limit: 500, capabilities: capabilities, previous: nil, client: client, mode: mode
+        )
+        async let olderRead = read(
+            .workouts, period: older, limit: 500, capabilities: capabilities, previous: nil, client: client, mode: mode
+        )
+        var result = JarvisHealthRead.joined(newest: await newestRead, older: await olderRead)
+        guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        if result.items.isEmpty, let previous, !previous.items.isEmpty {
+            if result.state == .loading { return }
+            if let failure = result.failure {
+                result = previous
+                result.failure = failure
+                result.isStale = true
+            }
+        }
+        dashboard?.workouts = result
     }
 
     private func finishUnavailableReads(_ failure: JarvisHealthFailure) {

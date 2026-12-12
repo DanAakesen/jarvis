@@ -234,17 +234,12 @@ enum JarvisHealthSeries {
 }
 
 extension JarvisHealthSnapshot {
-    /// The period the Body tab reads for a span; All reaches back far enough for the whole stored history.
+    /// The period a tab reads for a span: the same whole weeks ending today as `JarvisHealthWindow`; All reaches back
+    /// far enough for the whole stored history.
     func windowPeriod(span: JarvisHealthSpan) -> JarvisHealthPeriod {
-        let back = (span.days ?? 3650) - 1
+        let back = (span.weeks.map { $0 * 7 } ?? 3650) - 1
         let start = JarvisHealthDays.adding(-back, to: today) ?? today
         return JarvisHealthPeriod(startDate: start, endDate: today) ?? JarvisHealthPeriod.make(.thirtyDays, now: now)
-    }
-
-    /// The bars of a tab's period chart, oldest first.
-    func buckets(span: JarvisHealthSpan) -> [JarvisHealthBucket] {
-        let window = windowPeriod(span: span)
-        return JarvisHealthBuckets.make(from: window.startDate, to: window.endDate, grain: span.grain)
     }
 
     var syncKind: JarvisFreshnessState {

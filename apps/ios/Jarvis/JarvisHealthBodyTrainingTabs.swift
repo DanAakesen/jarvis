@@ -5,6 +5,7 @@ import SwiftUI
 
 struct JarvisHealthBodyTab: View {
     let snapshot: JarvisHealthSnapshot
+    let derived: JarvisHealthDerived
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
     let span: JarvisHealthSpan
@@ -24,7 +25,7 @@ struct JarvisHealthBodyTab: View {
     ]
 
     private func trend(_ kind: JarvisHealthLogic.BodyMetric) -> JarvisBodyTrend? {
-        JarvisHealthSeries.bodyTrend(snapshot, metric: kind, span: span)
+        derived.bodyTrend(kind, span: span)
     }
 
     private var isLoading: Bool {
@@ -45,7 +46,7 @@ struct JarvisHealthBodyTab: View {
     private func panel(_ measure: Measure) -> some View {
         let palette = design.palette
         let series = trend(measure.kind)
-        return JarvisPanel(title: measure.title, subtitle: span.title) {
+        return JarvisPanel(title: measure.title, subtitle: span.periodTitle) {
             if let series, let latest = series.latest {
                 HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
                     Text(format.number(latest.value, fraction: 1)).jarvisType(.numLG).foregroundStyle(palette.ink)
@@ -73,7 +74,7 @@ struct JarvisHealthBodyTab: View {
                       series.read.failure != nil, series.read.items.isEmpty {
                 JarvisHealthReadStatus(read: series.read, emptyText: "", language: snapshot.language, retry: actions.retry)
             } else {
-                JarvisHealthNote(text: "No \(measure.title.lowercased()) reading in this span.")
+                JarvisHealthNote(text: "No \(measure.title.lowercased()) reading in this period.")
             }
         }
     }
@@ -169,6 +170,7 @@ struct JarvisHealthTrainingState {
 
 struct JarvisHealthTrainingTab: View {
     let snapshot: JarvisHealthSnapshot
+    let derived: JarvisHealthDerived
     let actions: JarvisHealthActions
     let format: JarvisHealthFormat
     let span: JarvisHealthSpan
@@ -179,17 +181,16 @@ struct JarvisHealthTrainingTab: View {
 
     private typealias Filter = JarvisHealthTrainingState.Filter
 
-    /// The calendar weeks the period covers, the current one included.
-    private var weekCount: Int { span.weeks }
+    /// The weeks of seven days the period covers, the last ending today.
+    private var weekCount: Int { span.weeks ?? 52 }
 
     private var read: JarvisHealthRead { snapshot.data.workouts }
-    private var sessions: [JarvisHealthSession] { JarvisHealthSeries.sessions(read.items, language: snapshot.language) }
+    private var sessions: [JarvisHealthSession] { derived.sessions }
     private var targets: JarvisHealthTargets.Values? { snapshot.data.trainingTargets?.targets }
-    private var weeks: [JarvisTrainingWeek] {
-        JarvisTrainingWeeks.weeks(
-            entries: JarvisHealthSeries.trainingEntries(sessions), today: snapshot.today, count: weekCount,
-            gymTarget: targets?.gymSessionsPerWeek, runTarget: targets?.runSessionsPerWeek
-        )
+    private var weeks: [JarvisTrainingWeek] { derived.trainingWeeks(span) }
+    /// Each week's last day by its first, read from the period's own days.
+    private var weekEnds: [String: String] {
+        Dictionary(uniqueKeysWithValues: (derived.window(span)?.buckets(.week) ?? []).map { ($0.start, $0.end) })
     }
     private var liftRows: [JarvisHealthSeries.LiftRow] { JarvisHealthSeries.liftRows(snapshot.lifts) }
     private var entries: [JarvisLiftEntry] { JarvisHealthSeries.liftEntries(liftRows) }
@@ -325,6 +326,7 @@ struct JarvisHealthTrainingTab: View {
         let palette = design.palette
         // At most 13 rows: the year's weeks are in Training time below.
         let recent = Array(weeks.reversed().prefix(min(weekCount, 13)))
+        let ends = weekEnds
         return JarvisPanel(title: "Against target") {
             Text(targetText).jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
             if sessions.isEmpty {
@@ -332,7 +334,7 @@ struct JarvisHealthTrainingTab: View {
             } else {
                 VStack(spacing: 0) {
                     JarvisHealthTableRow {
-                        Text("Week of").frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
+                        Text("7 days to").frame(minWidth: JarvisHealthLayout.rowLabelWidth, alignment: .leading)
                         Spacer(minLength: 0)
                         Text("Gym").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
                         Text("Runs").frame(minWidth: JarvisHealthLayout.numberColumnWidth, alignment: .trailing)
@@ -343,7 +345,7 @@ struct JarvisHealthTrainingTab: View {
                     ForEach(recent) { week in
                         JarvisHealthTableRow {
                             VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                                Text(week.isCurrent ? "This week" : format.day(week.weekStart))
+                                Text(week.isCurrent ? "Today" : format.day(ends[week.weekStart] ?? week.weekStart))
                                     .jarvisType(.bodySmall).foregroundStyle(palette.ink)
                                 if week.isOnTarget {
                                     JarvisStatusMark(kind: .positive, title: "On target")
@@ -366,40 +368,56 @@ struct JarvisHealthTrainingTab: View {
 
     private var trainingTime: some View {
         let palette = design.palette
+        // Rates are per finished week: the week holding today is still running, so it never pulls them down.
         let finished = weeks.filter { !$0.isCurrent }
-        let totalGym = weeks.reduce(0) { $0 + $1.gym }
-        let totalRuns = weeks.reduce(0) { $0 + $1.runs }
+        let list = windowSessions
         let totalMinutes = weeks.reduce(0) { $0 + $1.minutes }
-        return JarvisPanel(title: "Training time", subtitle: span.title) {
+        return JarvisPanel(title: "Training time", subtitle: span.periodTitle) {
             if sessions.isEmpty {
-                JarvisHealthNote(text: "Weekly training time appears once a workout is recorded.")
+                JarvisHealthNote(text: "Training time appears once a workout is recorded.")
             } else {
                 if weekCount == 1 {
                     weekStrip
+                    JarvisLegend(items: [
+                        JarvisLegendItem(id: "gym", title: "Gym", value: nil, color: palette.accent),
+                        JarvisLegendItem(id: "run", title: "Run", value: nil, color: palette.accent2),
+                    ] + (list.contains { $0.kind == .other }
+                        ? [JarvisLegendItem(id: "other", title: "Other", value: nil, color: palette.data4)] : []))
                 } else {
                     JarvisTrainingBars(weeks: weeks)
+                    JarvisLegend(items: [
+                        JarvisLegendItem(id: "gym", title: "Gym minutes", value: nil, color: palette.data1),
+                        JarvisLegendItem(id: "run", title: "Run minutes", value: nil, color: palette.data2),
+                        JarvisLegendItem(id: "current", title: "Gym, last 7 days", value: nil, color: palette.accent),
+                    ])
                 }
-                JarvisLegend(items: [
-                    JarvisLegendItem(id: "gym", title: "Gym", value: nil, color: weekCount == 1 ? palette.accent : palette.data1),
-                    JarvisLegendItem(id: "run", title: "Run", value: nil, color: weekCount == 1 ? palette.accent2 : palette.data2),
-                ] + (weekCount == 1 && windowSessions.contains { $0.kind == .other }
-                    ? [JarvisLegendItem(id: "other", title: "Other", value: nil, color: palette.data4)] : []))
-                JarvisHealthFacts(facts: [
-                    JarvisHealthFact(label: "Sessions", value: "\(windowSessions.count)"),
-                    JarvisHealthFact(label: "Gym a week", value: format.number(Double(totalGym) / Double(weekCount), fraction: 1)),
-                    JarvisHealthFact(label: "Runs a week", value: format.number(Double(totalRuns) / Double(weekCount), fraction: 1)),
-                    JarvisHealthFact(label: "Training time", value: format.minutes(totalMinutes)),
-                    JarvisHealthFact(label: "Weeks on target", value: "\(finished.filter(\.isOnTarget).count)", unit: "of \(finished.count)"),
-                    JarvisHealthFact(label: "Current run", value: "\(JarvisTrainingWeeks.currentRun(in: weeks))", unit: "weeks"),
-                ])
+                JarvisHealthFacts(facts: trainingFacts(list: list, finished: finished, minutes: totalMinutes))
             }
         }
     }
 
-    /// This week's sessions, one block each on its day.
+    private func trainingFacts(list: [JarvisHealthSession], finished: [JarvisTrainingWeek], minutes: Double) -> [JarvisHealthFact] {
+        var facts = [JarvisHealthFact(label: "Sessions", value: "\(list.count)")]
+        if finished.isEmpty {
+            facts.append(JarvisHealthFact(label: "Gym", value: "\(list.filter { $0.kind == .gym }.count)"))
+            facts.append(JarvisHealthFact(label: "Runs", value: "\(list.filter { $0.kind == .run }.count)"))
+        } else {
+            let count = Double(finished.count)
+            facts.append(JarvisHealthFact(label: "Gym a week", value: format.number(Double(finished.reduce(0) { $0 + $1.gym }) / count, fraction: 1)))
+            facts.append(JarvisHealthFact(label: "Runs a week", value: format.number(Double(finished.reduce(0) { $0 + $1.runs }) / count, fraction: 1)))
+        }
+        facts.append(JarvisHealthFact(label: "Training time", value: format.minutes(minutes)))
+        if !finished.isEmpty {
+            facts.append(JarvisHealthFact(label: "Weeks on target", value: "\(finished.filter(\.isOnTarget).count)", unit: "of \(finished.count)"))
+            facts.append(JarvisHealthFact(label: "Current run", value: "\(JarvisTrainingWeeks.currentRun(in: weeks))", unit: "weeks"))
+        }
+        return facts
+    }
+
+    /// The last seven days' sessions, one block each on its day.
     private var weekStrip: some View {
         let palette = design.palette
-        let days = JarvisHealthWeek.days(of: snapshot.today)
+        let days = derived.window(span)?.days ?? []
         let list = windowSessions
         return JarvisSessionStrip(days: days.map { day -> JarvisSessionStrip.Day in
             let blocks = list.filter { $0.day == day }.reversed().map { session -> JarvisSessionStrip.Block in
@@ -410,14 +428,11 @@ struct JarvisHealthTrainingTab: View {
                 }
             }
             return JarvisSessionStrip.Day(id: day, label: format.weekday(day), isToday: day == snapshot.today, blocks: Array(blocks))
-        }, summary: "\(list.count) \(list.count == 1 ? "session" : "sessions") this week")
+        }, summary: "\(list.count) \(list.count == 1 ? "session" : "sessions") in the last 7 days")
     }
 
-    /// Only the sessions inside the weeks the totals cover.
-    private var windowSessions: [JarvisHealthSession] {
-        guard let start = weeks.first?.weekStart else { return sessions }
-        return sessions.filter { $0.day >= start && $0.day <= snapshot.today }
-    }
+    /// Only the sessions inside the period.
+    private var windowSessions: [JarvisHealthSession] { derived.sessions(in: span) }
 
     private var filtered: [JarvisHealthSession] {
         switch state.filter {
@@ -434,7 +449,7 @@ struct JarvisHealthTrainingTab: View {
     private var sessionsPanel: some View {
         let palette = design.palette
         let list = filtered
-        return JarvisPanel(title: "Sessions", subtitle: "\(windowSessions.count) in \(weekCount == 1 ? "this week" : "\(weekCount) weeks")") {
+        return JarvisPanel(title: "Sessions", subtitle: "\(windowSessions.count) in the \(span.periodTitle.lowercased())") {
             if let from = snapshot.savedWorkoutsFrom {
                 JarvisHealthNote(text: "Not all older saved workouts are shown. Muscle groups, editing and the muscle-group filter cover workouts since \(format.day(from)) only.")
                     .accessibilityIdentifier("health.sessions.coverage")

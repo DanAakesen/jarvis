@@ -82,7 +82,7 @@ private enum JarvisAppearanceAudit: String {
     static var launchArgument: Self? {
         let arguments = ProcessInfo.processInfo.arguments
         let prefix = "--appearance-audit="
-        guard arguments.contains("--ui-test-navigation"),
+        guard arguments.contains("--ui-test-navigation") || arguments.contains("--screenshot-health-fixture"),
               let value = arguments.first(where: { $0.hasPrefix(prefix) }) else { return nil }
         return Self(rawValue: String(value.dropFirst(prefix.count)))
     }

@@ -55,15 +55,39 @@ final class HealthOverviewTests: XCTestCase {
         XCTAssertEqual(week.pace, .behind(0.5))
     }
 
-    func testBucketsClipToThePeriodAndLeaveGapsEmpty() {
-        let months = JarvisHealthBuckets.make(from: "2026-01-15", to: "2026-03-10", grain: .month)
-        XCTAssertEqual(months.map(\.start), ["2026-01-15", "2026-02-01", "2026-03-01"])
-        XCTAssertEqual(months.map(\.end), ["2026-01-31", "2026-02-28", "2026-03-10"])
-        let weeks = JarvisHealthBuckets.make(from: "2026-12-02", to: "2026-12-11", grain: .week)
-        XCTAssertEqual(weeks.map(\.start), ["2026-12-02", "2026-12-07"])
-        let values = ["2026-02-03": 4_000.0, "2026-02-05": 6_000.0]
-        XCTAssertEqual(JarvisHealthBuckets.total(values, in: months[1]), 10_000)
-        XCTAssertEqual(JarvisHealthBuckets.average(values, in: months[1]), 5_000)
-        XCTAssertNil(JarvisHealthBuckets.total(values, in: months[2]), "a bucket without a reading is a gap, not zero")
+    func testWindowIsWholeWeeksEndingTodayAndTodayNeverPullsAverageDown() throws {
+        // Friday 11 December 2026: the 4-week window starts on Saturday 14 November.
+        let window = try XCTUnwrap(JarvisHealthWindow(weeks: 4, today: "2026-12-11"))
+        XCTAssertEqual(window.start, "2026-11-14")
+        XCTAssertEqual(window.dayCount, 28)
+        let weeks = window.buckets(.week)
+        XCTAssertEqual(weeks.map(\.start), ["2026-11-14", "2026-11-21", "2026-11-28", "2026-12-05"])
+        XCTAssertTrue(weeks.allSatisfy { $0.dayCount == 7 }, "no partial week at either end")
+        XCTAssertEqual(weeks.map(window.isInProgress), [false, false, false, true])
+
+        // Today has only 500 steps so far: the average and the counted days leave it out until it has a full day.
+        let values = ["2026-12-09": 8_000.0, "2026-12-10": 6_000.0, "2026-12-11": 500.0, "2026-11-01": 9_000.0]
+        XCTAssertEqual(window.finishedAverage(values), 7_000)
+        XCTAssertEqual(window.finishedAverage(values, in: weeks[3]), 7_000)
+        XCTAssertNil(window.finishedAverage(values, in: weeks[0]), "a week without a reading is a gap, not zero")
+        XCTAssertEqual(window.recorded(values).count, 3, "a reading before the window is not counted")
+        XCTAssertEqual(window.countableDays(recorded: ["2026-12-10"]), 27)
+        XCTAssertEqual(window.countableDays(recorded: ["2026-12-11"]), 28, "today counts once it has a reading")
+        XCTAssertEqual(JarvisHealthBuckets.total(values, in: weeks[3]), 14_500)
+    }
+
+    func testRollingTrainingWeeksMatchTheWindow() throws {
+        let window = try XCTUnwrap(JarvisHealthWindow(weeks: 2, today: "2026-12-11"))
+        let weeks = JarvisTrainingWeeks.rolling(entries: [
+            JarvisTrainingEntry(day: "2026-11-28", kind: .gym, minutes: 50),
+            JarvisTrainingEntry(day: "2026-12-04", kind: .run, minutes: 30),
+            JarvisTrainingEntry(day: "2026-12-05", kind: .gym, minutes: 45),
+            JarvisTrainingEntry(day: "2026-11-27", kind: .gym, minutes: 60),
+        ], window: window, gymTarget: 1, runTarget: 1)
+        XCTAssertEqual(weeks.map(\.weekStart), ["2026-11-28", "2026-12-05"])
+        XCTAssertEqual(weeks.map(\.gym), [1, 1])
+        XCTAssertEqual(weeks.map(\.runs), [1, 0])
+        XCTAssertEqual(weeks.map(\.isOnTarget), [true, false])
+        XCTAssertEqual(weeks.map(\.isCurrent), [false, true])
     }
 }

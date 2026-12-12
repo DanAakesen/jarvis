@@ -28,6 +28,8 @@ struct JarvisHealthPage: View {
     @State private var syncOpen: Bool
     /// Kept here so the filter, the open session and the visible counts survive a switch of tab.
     @State private var training = JarvisHealthTrainingState()
+    /// The series the tabs draw, read out of the rows once per snapshot rather than in every redraw.
+    @State private var derivedCache = JarvisHealthDerivedCache()
     @Environment(\.jarvisTheme) private var theme
 
     init(
@@ -212,15 +214,21 @@ struct JarvisHealthPage: View {
     }
 
     @ViewBuilder private var tabContent: some View {
+        let derived = derivedCache.derived(for: snapshot)
         switch tab {
         case .overview:
-            JarvisHealthOverviewTab(snapshot: snapshot, actions: actions, format: format) { tab = $0 }
+            JarvisHealthOverviewTab(snapshot: snapshot, derived: derived, actions: actions, format: format) { tab = $0 }
         case .training:
-            JarvisHealthTrainingTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan, state: $training)
-        case .steps: JarvisHealthStepsTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
-        case .sleep: JarvisHealthSleepTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
-        case .nutrition: JarvisHealthNutritionTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
-        case .body: JarvisHealthBodyTab(snapshot: snapshot, actions: actions, format: format, span: tabSpan)
+            JarvisHealthTrainingTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan,
+                                    state: $training)
+        case .steps:
+            JarvisHealthStepsTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
+        case .sleep:
+            JarvisHealthSleepTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
+        case .nutrition:
+            JarvisHealthNutritionTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
+        case .body:
+            JarvisHealthBodyTab(snapshot: snapshot, derived: derived, actions: actions, format: format, span: tabSpan)
         }
     }
 }

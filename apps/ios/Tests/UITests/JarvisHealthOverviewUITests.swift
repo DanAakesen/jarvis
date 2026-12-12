@@ -1,9 +1,9 @@
 import XCTest
 
-/// Opens the Health overview (#2447) on the synthetic Health fixture and attaches a picture of each part of the page,
-/// so a pull request's tap-test artifact shows the cards. It checks that the week card is drawn and that a card opens
-/// its tab, where the Period menu is offered. Kept short: it shares the tap test's time limit. Synthetic fixture data
-/// only.
+/// Opens the Health overview (#2447) on the synthetic Health fixture and attaches pictures, so a pull request's
+/// tap-test artifact shows the page: each part of the overview, the Energy card, every tab on the 13 weeks period and
+/// the overview in the dark theme. It checks that the week card is drawn, that a card opens its tab and that the
+/// Period menu changes the period. Kept short: it shares the tap test's time limit. Synthetic fixture data only.
 final class JarvisHealthOverviewUITests: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
@@ -22,31 +22,56 @@ final class JarvisHealthOverviewUITests: XCTestCase {
         picture("health-overview-middle")
         app.swipeUp()
         picture("health-overview-bottom")
+        if scrollClear(element("health.overview.nutrition")) { picture("health-overview-energy") }
 
         let steps = element("health.overview.steps")
-        guard steps.waitForExistence(timeout: 5) else { return XCTFail("The overview has no Steps card") }
-        tapClear(steps)
-        XCTAssertTrue(element("health.span").waitForExistence(timeout: 5), "The Steps card did not open Steps")
+        guard steps.waitForExistence(timeout: 5), scrollClear(steps) else { return XCTFail("The Steps card never showed") }
+        tapVisiblePart(of: steps)
+        let period = element("health.span")
+        XCTAssertTrue(period.waitForExistence(timeout: 5), "The Steps card did not open Steps")
         picture("health-steps")
+
+        period.tap()
+        let weeks = element("health.span.threeMonths")
+        guard weeks.waitForExistence(timeout: 5) else { return XCTFail("The Period menu did not open") }
+        weeks.tap()
+        XCTAssertEqual(period.value as? String, "13 weeks", "The Period menu did not change the period")
+        picture("health-steps-13-weeks")
+        for tab in ["training", "sleep", "nutrition", "body"] {
+            element("health.tab.\(tab)").tap()
+            picture("health-\(tab)-13-weeks")
+        }
+
+        app.terminate()
+        app.launchArguments = ["--screenshot-health-fixture", "--appearance-audit=dark-composer-radius"]
+        app.launch()
+        XCTAssertTrue(element("health.overview.week").waitForExistence(timeout: 30), "The dark overview did not open")
+        picture("health-overview-dark")
     }
 
-    /// Taps the part of a card that shows between the page header and the log buttons, scrolling it there first. A
-    /// card half under the header still counts as hittable, so a plain tap can land on the header instead.
-    private func tapClear(_ card: XCUIElement) {
+    /// The band between the page header and the log buttons.
+    private var band: (top: CGFloat, bottom: CGFloat) {
         let window = app.frame
-        let top = window.minY + window.height * 0.2, bottom = window.minY + window.height * 0.7
+        return (window.minY + window.height * 0.2, window.minY + window.height * 0.7)
+    }
+
+    /// Scrolls a card until at least a touch's height of it shows in the band. A card half under the header still
+    /// counts as hittable, so a plain tap can land on the header instead.
+    private func scrollClear(_ card: XCUIElement) -> Bool {
+        let window = app.frame
         for _ in 0..<6 {
             let frame = card.frame
-            let low = max(frame.minY, top), high = min(frame.maxY, bottom)
-            if high - low >= 44 {
-                return point(frame.midX, (low + high) / 2).tap()
-            }
+            if min(frame.maxY, band.bottom) - max(frame.minY, band.top) >= 44 { return true }
             // A short drag of a third of the window, up when the card is below the band, down when above it.
-            let distance = window.height / 3 * (frame.midY > bottom ? -1 : 1)
-            let start = point(window.midX, window.midY)
-            start.press(forDuration: 0.05, thenDragTo: point(window.midX, window.midY + distance))
+            let distance = window.height / 3 * (frame.midY > band.bottom ? -1 : 1)
+            point(window.midX, window.midY).press(forDuration: 0.05, thenDragTo: point(window.midX, window.midY + distance))
         }
-        XCTFail("The Steps card never showed between the header and the log buttons")
+        return false
+    }
+
+    private func tapVisiblePart(of card: XCUIElement) {
+        let frame = card.frame
+        point(frame.midX, (max(frame.minY, band.top) + min(frame.maxY, band.bottom)) / 2).tap()
     }
 
     private func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
