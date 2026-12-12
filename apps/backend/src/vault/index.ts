@@ -67,7 +67,6 @@ import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 import { createDictateCapture, dictateNoteMarkerPattern, DictateError, DictateOrderNotSent, type DictateCaptureStore, type DictateOrderSender } from './dictate-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
-import { extractLinkTargets } from './note-links.js';
 import { createTagIndex, hasTag, tagCounts } from './note-tags.js';
 import {
   AttachmentAlreadyStored, AttachmentError, attachmentFileName, attachmentTypeByName, folderAttachments, isAttachmentName,
@@ -895,6 +894,42 @@ export const taskWriteHelpers = {
   loggedFolder, validateWritePath, inTaskScope, shouldRedact,
 };
 
+// Preserve existing index and chunk extraction, including frontmatter wiki edges.
+// These display hints are never a source of edit ranges for a rename.
+const maxLinksPerNote = 512;
+function extractLinkTargets(content: string): string[] {
+  const targets = new Set<string>();
+  const add = (target: string | undefined) => {
+    if (!target) return;
+    const cleaned = target.trim().replace(/^<|>$/gu, '').split(/[|#]/u, 1)[0]?.trim();
+    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('//')) return;
+    let decoded: string;
+    try {
+      if (/^[a-z][a-z\d+.-]*:/iu.test(cleaned)) {
+        const url = new URL(cleaned);
+        const prefix = `/${VAULT_REPOSITORY}/blob/${VAULT_BRANCH}/`;
+        if (url.protocol !== 'https:' || url.hostname !== 'github.com' || !url.pathname.startsWith(prefix)) return;
+        decoded = decodeURIComponent(url.pathname.slice(prefix.length));
+      } else {
+        decoded = decodeURIComponent(cleaned);
+      }
+    } catch {
+      return;
+    }
+    if (decoded.length <= maxPathLength && !decoded.includes('\\') && !hasControlCharacters(decoded)) {
+      targets.add(decoded);
+    }
+  };
+
+  for (const match of content.matchAll(/\[\[([^\]]+)\]\]/gu)) {
+    add(match[1]);
+  }
+  for (const match of content.matchAll(/\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\)/gu)) {
+    add(match[1] ?? match[2]);
+  }
+  return [...targets].slice(0, maxLinksPerNote);
+}
+
 interface KnowledgeGraphNode {
   readonly id: string;
   readonly path: string;
@@ -1502,9 +1537,9 @@ export function createVaultModule(options: {
     }));
     const links: KnowledgeGraphEdge[] = [];
     const seenLinks = new Set<string>();
-    // Chunks have lost their original indentation, fences and frontmatter boundaries.
-    // Only the links extracted from the complete note have Markdown context.
-    for (const link of graphData.links) {
+    const contentLinks = (graphData.contents ?? []).flatMap(({ path, content }) =>
+      extractLinkTargets(content).map((targetPath) => ({ sourcePath: path, targetPath })));
+    for (const link of [...graphData.links, ...contentLinks]) {
       if (!pathSet.has(link.sourcePath)) continue;
       const target = resolveVaultLink(link.sourcePath, link.targetPath, graphFiles).path;
       if (!target || target === link.sourcePath) continue;

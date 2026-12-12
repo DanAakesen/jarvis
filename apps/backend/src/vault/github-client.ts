@@ -67,12 +67,13 @@ export interface VaultBlobAccess {
   recoverRename(commit: string, parent: string, signal: AbortSignal, resume?: boolean): Promise<boolean>;
   /** Stores bytes as a Git blob and returns its sha, checked against the bytes. No branch changes until a rewriteTree names it. */
   createBlob(bytes: Uint8Array, signal: AbortSignal): Promise<string>;
-  /** Reads one regular file at the branch head, checked against its blob sha and size; null when absent. */
-  readFileBytes(path: string, maxBytes: number, signal: AbortSignal): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
+  /** Reads one regular file at a revision (default head), checked against its blob SHA and size. */
+  readFileBytes(path: string, maxBytes: number, signal: AbortSignal, ref?: string): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
 }
 
 export interface VaultCommit {
   readonly sha: string;
+  readonly parent?: string;
   readonly updatedAt: Date;
   readonly message: string;
 }
@@ -288,11 +289,11 @@ export function createGitHubVaultClient(options: {
       return expected;
     },
 
-    async readFileBytes(path, maxBytes, signal) {
+    async readFileBytes(path, maxBytes, signal, ref = VAULT_BRANCH) {
       // Base64 grows the bytes by a third, and GitHub wraps it in lines.
       const limit = Math.ceil(maxBytes * 1.4) + 64 * 1024;
       const { response, value } = await request(
-        `/repos/${VAULT_REPOSITORY}/contents/${encodedPath(path)}?ref=${encodeURIComponent(VAULT_BRANCH)}`, signal, undefined, limit,
+        `/repos/${VAULT_REPOSITORY}/contents/${encodedPath(path)}?ref=${encodeURIComponent(ref)}`, signal, undefined, limit,
       ).catch((error: unknown) => {
         throw error instanceof ResponseTooLargeError ? new VaultFileTooLargeError() : error;
       });
@@ -374,7 +375,9 @@ export function createGitHubVaultClient(options: {
         if (typeof sha !== 'string' || !/^[\da-f]{40}$/iu.test(sha) ||
             typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt)) ||
             typeof message !== 'string') return [];
-        return [{ sha: sha.toLowerCase(), updatedAt: new Date(updatedAt), message: message.slice(0, 500) }];
+        const parent = Array.isArray(commit?.parents) && commit.parents.length === 1 ? object(commit.parents[0])?.sha : undefined;
+        return [{ sha: sha.toLowerCase(), updatedAt: new Date(updatedAt), message: message.slice(0, 500),
+          ...(typeof parent === 'string' && /^[\da-f]{40}$/u.test(parent) ? { parent } : {}) }];
       });
     },
 

@@ -40,17 +40,29 @@ export type FolderPreferenceChange =
   | { readonly op: 'removeNotes'; readonly paths: readonly string[] }
   | { readonly op: 'removeUnder'; readonly folder: string };
 export interface NotesPreferences {
+  renameRecovery?: 'finishing' | 'needs_review';
   pinnedNotePaths: string[];
   pinnedTaskIds: string[];
   recentVisits: z.infer<typeof visit>[];
   noteSort: z.infer<typeof noteSort>;
   taskSort: z.infer<typeof taskSort>;
 }
-export interface PendingRename {
-  readonly from: string;
-  readonly to: string;
-  readonly commit: string;
-  readonly parent: string;
+const version = z.string().regex(/^[a-f0-9]{64}$/u);
+const gitSha = z.string().regex(/^[a-f0-9]{40}$/u);
+const taskVersionChange = z.strictObject({ path: note, before: version, after: version });
+export type TaskVersionChange = z.infer<typeof taskVersionChange>;
+const renameIntent = z.strictObject({
+  from: note, to: note, commit: gitSha, parent: gitSha, preparedAt: z.number().int().positive(),
+  versions: z.array(taskVersionChange),
+});
+export type PendingRename = z.infer<typeof renameIntent>;
+
+/** Never publish an unrecognized or expired intent, even if the branch still has its original head. */
+export function validRenameIntent(value: unknown, now: number): value is PendingRename {
+  const parsed = renameIntent.safeParse(value);
+  if (!parsed.success) return false;
+  const { from, to, commit, parent, preparedAt } = parsed.data;
+  return from !== to && commit !== parent && preparedAt <= now + 60_000 && now - preparedAt < 24 * 60 * 60_000;
 }
 
 export interface RenameJournal {
@@ -75,7 +87,9 @@ export function emptyNotesPreferences(): StoredNotesPreferences {
 }
 export function publicNotesPreferences(state: StoredNotesPreferences): NotesPreferences {
   const { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort } = state;
-  return { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort };
+  const renameRecovery = state.pendingRename && validRenameIntent(state.pendingRename, Date.now())
+    ? 'finishing' : state.pendingRename !== undefined || state.renameRecovery === 'needs_review' ? 'needs_review' : undefined;
+  return { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort, ...(renameRecovery ? { renameRecovery } : {}) };
 }
 export class SequenceGap extends Error {
   constructor(readonly expectedSequence: number) { super('Send the earlier Notes changes first.'); }
@@ -191,7 +205,14 @@ export function applyPreferenceOperations(
 export function finishRename(state: StoredNotesPreferences, commit: string, published: boolean): boolean {
   const intent = state.pendingRename;
   if (!intent || intent.commit !== commit) return false;
-  if (published) applyPreferenceOperations(state, [{ op: 'renameNote', from: intent.from, to: intent.to }]);
+  if (published) {
+    // Replace versions in one pass so a renamed task cannot be mistaken for a second old ID.
+    const changes = new Map(intent.versions.map(v => [v.path + '#' + v.before, v.path + '#' + v.after]));
+    state.pinnedTaskIds = state.pinnedTaskIds.map(id => changes.get(id) ?? id);
+    for (const id of changes.keys()) remember(state.unpinnedTasks, id);
+    applyPreferenceOperations(state, [{ op: 'renameNote', from: intent.from, to: intent.to }]);
+    delete state.renameRecovery;
+  }
   delete state.pendingRename;
   return true;
 }

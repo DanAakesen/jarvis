@@ -186,8 +186,8 @@ describe('note attachments', () => {
 });
 
 describe('atomic note rename', () => {
-  const from = 'Work/Café (1).md';
-  const to = 'Work/Green (2).md';
+  const from = 'Work/Sub/Café (1).md';
+  const to = 'Work/Sub/Green (2).md';
   const other = 'General/Index.md';
   const rules = { writable: () => true, checkIndex: () => {} };
 
@@ -216,6 +216,7 @@ describe('atomic note rename', () => {
     const make = (name: string, url: string) => {
       const files: Record<string, string> = {
         [name === 'Café (1)' ? from : to]: '\uFEFF# Title\r\n\r\n[[' + name + '#Heading|alias]] ![[file.png]]  \r\n',
+        'Work/Local.md': '[a](Sub/' + url + '.md) [b](Sub/' + name.replace(' ', '%20') + '.md)',
         'General/Other.md': 'No links here.\t ',
       };
       for (const eol of ['\n', '\r\n', '\r']) {
@@ -226,10 +227,10 @@ describe('atomic note rename', () => {
             '    [[Café (1)]]', '', '> ~~~md [[Café (1)]]', '> [[Café (1)]]', '> ~~~', '',
             '- code', '', '      [[Café (1)]]', '', '<div>', '[[Café (1)]]', '</div>', '',
             '\\[[Café (1)]] \x60multi', '[[Café (1)]]\x60', '',
-            prefix + '🪐 ![[ ' + name + ' |label]] [nested [text]](../Work/' + url + '.md#end "title")  ',
-            '', '[reference][] ![reference] [[Other]]', '', '[reference]: <Work/' + url + '.md> "keep"  ',
-            '[reference]: <Work/Café (1).md>', '[unused]: <Work/Café (1).md>',
-            '', '<' + vaultUrl + 'Work/' + url + '.md?raw=1#heading>', '\t',
+            prefix + '🪐 ![[ ' + name + ' |label]] [nested [text]](../Work/Sub/' + url + '.md#end "title")  ',
+            '', '[reference][] ![reference] [[Other]]', '', '[reference]: <Work/Sub/' + url + '.md> "keep"  ',
+            '[reference]: <Work/Sub/Café (1).md>', '[unused]: <Work/Sub/Café (1).md>',
+            '', '<' + vaultUrl + 'Work/Sub/' + url + '.md?raw=1#heading>', '\t',
           ].join(eol);
         }
       }
@@ -239,59 +240,73 @@ describe('atomic note rename', () => {
     const expected = make('Green (2)', 'Green%20%282%29');
     const { vault, state, run } = setup(original);
     const picture = Buffer.from([0, 1, 2]);
-    vault.binaries.set('Work/file.png', picture);
+    vault.binaries.set('Work/Sub/file.png', picture);
     const targets = () => {
       const files = vaultFileSet([...vault.files.keys(), ...vault.binaries.keys()], 'notes');
       return [...vault.files].flatMap(([path, text]) => noteLinks(text).map(link =>
         resolveVaultLink(path, link.target, files).path)).sort();
     };
     const before = targets();
-    expect(before.filter(path => path === from)).toHaveLength(37);
-    expect((await run()).changedLinks).toBe(37);
+    const rewrite = vi.spyOn(vault, 'rewriteTree');
+    expect(before.filter(path => path === from)).toHaveLength(39);
+    const result = await run();
+    expect(result.changedLinks).toBe(39);
     expect(Object.fromEntries(vault.files)).toEqual(expected);
     expect(targets()).toEqual(before.map(path => path === from ? to : path).sort());
     expect(state.pinnedNotePaths).toEqual([to]);
     expect(state.recentVisits[0]?.path).toBe(to);
-    expect(vault.binaries.get('Work/file.png')).toEqual(picture);
+    expect(vault.binaries.get('Work/Sub/file.png')).toEqual(picture);
+    const parent = '1'.repeat(40);
+    vi.spyOn(vault, 'history').mockResolvedValue([{ parent, message: rewrite.mock.calls[0]![1], sha: result.commit, updatedAt: new Date(0) }]);
+    const current = vault.readFileBytes.bind(vault);
+    vi.spyOn(vault, 'readFileBytes').mockImplementation(async (path, _max, _signal, ref) => {
+      if (ref !== parent) return current(path);
+      const bytes = Buffer.from(original[path]!);
+      return { bytes, sha: gitBlobSha(bytes) };
+    });
     await run(to, from);
     expect(Object.fromEntries(vault.files)).toEqual(original);
     expect(targets()).toEqual(before);
   });
 
+  it('keeps links above and below an indented thematic break in the body', async () => {
+    const { vault, run } = setup({ 'Work/Café.md': 'Body', 'Work/Index.md': '  ---\n[a](Café.md)\n---\n[b](Café.md)\n' });
+    expect((await run('Work/Café.md', 'Work/Green.md')).changedLinks).toBe(2);
+    expect(vault.files.get('Work/Index.md')).toBe('  ---\n[a](Green.md)\n---\n[b](Green.md)\n');
+  });
+
   it('understands escape syntax, Unicode, nested parentheses, images and multiline reference destinations', async () => {
     const { run, vault } = setup({
       [from]: '# Alpha',
-      [other]: '[[cafe\u0301 (1)]] ![a](Café%20\\(1\\).md) [b](Café%20(1).md) [c][k]\n\n[k]:\n  <Work/Café (1).md>\n',
+      [other]: '[[cafe\u0301 (1)]] ![a](Café%20\\(1\\).md) [b](Café%20(1).md) [c][k]\n\n[k]:\n  <Work/Sub/Café (1).md>\n',
     });
     expect((await run()).changedLinks).toBe(4);
-    expect(vault.files.get(other)).toBe('[[Green (2)]] ![a](Green%20%282%29.md) [b](Green%20%282%29.md) [c][k]\n\n[k]:\n  <Work/Green%20%282%29.md>\n');
+    expect(vault.files.get(other)).toBe('[[Green (2)]] ![a](Green%20\\(2\\).md) [b](Green%20(2).md) [c][k]\n\n[k]:\n  <Work/Sub/Green (2).md>\n');
   });
 
   it('refuses the whole change before staging on a collision, protected link, task identity, uncertain range or size limit', async () => {
     const link = '[[Café (1)]]';
     const short = '[a](Café%20(1).md)';
-    const cases: Array<[Record<string, string>, RegExp]> = [
+    const cases: Array<[Record<string, string>, RegExp, string?]> = [
       [{ 'Work/GREEN (2).MD': '' }, /already uses/u],
       [{ 'General/cafe\u0301 (1).md': '' }, /already uses/u],
       [{ 'PI/Summary.md': link }, /protected/u],
       [{ 'inBoX/Entry.md': link }, /protected/u],
-      [{ '.hidden/Entry.md': link }, /protected/u],
-      [{ 'Work/Green (2)': '' }, /already uses/u],
+      [{ 'Work/Sub/Green (2)': '' }, /already uses/u],
       [{ [other]: '<span>' + link + '</span>' }, /inline HTML/u],
       [{ [other]: '[[Café (1)\\|alias]]' }, /separator/u],
       [{ [other]: '---\nrelated: "' + link + '"\n---\n' }, /frontmatter/u],
       [{ [other]: '[x](Café%20(1).md%23heading)' }, /separator/u],
-      [{ [from]: '- [ ] Check 🆔 a1' }, /task/u],
-      [{ [other]: '- [x] ' + link + ' 🆔 a1' }, /task/u],
+      [{ [other]: '- [x] ' + link }, /task/u],
       [{ [other]: '- [ ] ' + link + ' 🔺 📅 2030-07-01 🕒 08:00 [reminder:: at_due_time]' }, /reminder/u],
       [{ [other]: '[[Green (2)]]' }, /meaning/u],
-      [{ [other]: '\uFEFF' + short + 'x'.repeat(MAX_VAULT_FILE_BYTES - Buffer.byteLength(short) - 3) }, /256 KiB/u],
+      [{ [other]: '\uFEFF' + short + 'x'.repeat(MAX_VAULT_FILE_BYTES - Buffer.byteLength(short) - 3) }, /256 KiB/u, 'Work/Sub/Longer name.md'],
     ];
-    for (const [overrides, reason] of cases) {
+    for (const [overrides, reason, target] of cases) {
       const seed = { [from]: 'Source', 'Work/Backlink.md': link, ...overrides };
       const { run, vault, state } = setup(seed);
       const create = vi.spyOn(vault, 'createBlob');
-      await expect(run()).rejects.toThrow(reason);
+      await expect(run(from, target)).rejects.toThrow(reason);
       expect(create).not.toHaveBeenCalled();
       expect(Object.fromEntries(vault.files)).toEqual(seed);
       expect(state.pinnedNotePaths).toEqual([from]);

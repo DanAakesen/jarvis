@@ -20,7 +20,7 @@ function bodyOffset(text: string): number {
   const bom = text.startsWith('\uFEFF') ? 1 : 0;
   const lines = text.slice(bom).matchAll(/[^\r\n]*(?:\r\n?|\n|$)/gu);
   const first = lines.next().value?.[0] ?? '';
-  if (!/^---(?:[ \t]+#.*)?$/u.test(first.trim())) return bom;
+  if (!/^---(?:[ \t]+#.*)?[ \t]*(?:\r\n?|\n|$)$/u.test(first)) return bom;
   for (const line of lines) {
     if (/^(?:---|\.\.\.)(?:[ \t]+#.*)?[ \t]*(?:\r\n?|\n|$)$/u.test(line[0])) return bom + line.index + line[0].length;
   }
@@ -29,13 +29,14 @@ function bodyOffset(text: string): number {
 
 /** Only parser destinations and wiki syntax in parsed prose are links. No Markdown reserialization. */
 export function noteLinks(text: string): NoteLink[] {
-  if (!text.includes('[') && !text.includes('<')) return [];
+  if (!text.includes('[') && !text.includes('<') && !/https?:\/\//iu.test(text)) return [];
   const links: NoteLink[] = [];
   const header = bodyOffset(text);
   const offset = Math.max(0, header);
   const body = text.slice(offset);
   const events = postprocess(parse().document().write(preprocess()(body, undefined, true)));
   const prose = new Uint8Array(body.length);
+  const label = new Uint8Array(body.length);
   const html = new Uint8Array(body.length);
   const destinations: Array<{ start: number; end: number; auto: boolean; id?: string }> = [];
   const labels: Array<{ id: string; inline: boolean }> = [];
@@ -59,6 +60,8 @@ export function noteLinks(text: string): NoteLink[] {
       opaque += action === 'enter' ? 1 : -1;
     }
     if (action !== 'enter') continue;
+    if (type === 'label') label.fill(1, start.offset, end.offset);
+    if (type === 'codeText' || type === 'characterEscape') label.fill(0, start.offset, end.offset);
     if (type === 'definitionLabelString') definition = normalizeIdentifier(context.sliceSerialize(token));
     if (type === 'labelText' || type === 'referenceString') labels.at(-1)!.id = normalizeIdentifier(context.sliceSerialize(token));
     if (type === 'resource') labels.at(-1)!.inline = true;
@@ -100,6 +103,12 @@ export function noteLinks(text: string): NoteLink[] {
     if (!target) return;
     const prefix = raw.split(/[?#|]/u, 1)[0]!.trimEnd();
     const written = kind === 'github' ? prefix.slice(vaultUrl.length) : prefix;
+    // Obsidian may use the literal name where another reader decodes a URL or HTML entity.
+    // Check both interpretations and never edit either one.
+    if (wiki && kind === 'wiki' && written !== target) {
+      unsafe ??= 'an encoded wiki link';
+      if (written) links.push({ start, end: start + prefix.length, target: written, kind, unsafe });
+    }
     try {
       if (decodeURIComponent(auto ? written : decodeString(written)).trim() !== target) unsafe = 'an encoded link separator';
     } catch { unsafe = 'an invalid URL escape'; }
@@ -119,13 +128,18 @@ export function noteLinks(text: string): NoteLink[] {
   const wiki = /\[\[([^[\]\r\n]+)\]\]/gu;
   for (const match of body.matchAll(wiki)) {
     const i = match.index;
-    if (!prose[i]) continue;
+    if (!prose[i] && !label[i]) continue;
     const inner = match[1]!;
     const raw = inner.trimStart();
     const start = i + 2 + inner.length - raw.length;
-    const unsafe = html[i] ? 'inline HTML' : !prose[i + 1] || !prose[i + match[0].length - 1] ||
+    const unsafe = label[i] ? 'a Markdown label' : html[i] ? 'inline HTML' : !prose[i + 1] || !prose[i + match[0].length - 1] ||
       !prose[i + match[0].length - 2] || /[<>]|\\[|#?]/u.test(inner) ? 'mixed wiki markup' : undefined;
     add(raw.replace(/^<|>(?=[|#?]|$)/gu, ''), offset + start, true, unsafe);
+  }
+  // Bare URLs are not CommonMark destinations. A client might still make one clickable.
+  for (const match of body.matchAll(/https?:\/\/github\.com\/[^\s<>"']+/giu)) {
+    if (!prose[match.index] && !label[match.index]) continue;
+    add(match[0].replace(/[.,;:!?)\]}]+$/u, ''), offset + match.index, false, 'a bare Vault URL', true);
   }
   // Brackets in an alias can introduce a second CommonMark link. Neither interpretation
   // is a safe edit to the alias or to its target.
@@ -137,9 +151,4 @@ export function noteLinks(text: string): NoteLink[] {
     add(match[1]!.trim(), match.index + 2, true, 'a frontmatter property');
   }
   return links.sort((a, b) => a.start - b.start);
-}
-
-export function extractLinkTargets(content: string): string[] {
-  return [...new Set(noteLinks(content).filter(link => link.unsafe !== 'a frontmatter property')
-    .map(link => link.target).filter(target => target.length <= 180 && !/[\\\p{Cc}]/u.test(target)))].slice(0, 512);
 }

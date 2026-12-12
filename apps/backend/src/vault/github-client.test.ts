@@ -113,13 +113,16 @@ describe('vault client rewriteTree', () => {
     { path: 'Work', type: 'tree', mode: '040000', sha: '7'.repeat(40) },
     { path: 'Work/a.md', type: 'blob', mode: '100644', sha: sourceSha },
   ];
-  const rewriteFixture = (refStatus = 200) => {
+  const rewriteFixture = (refStatus = 200, comparison?: 'ahead' | 'diverged') => {
     const requests: Array<{ method: string; url: string; body?: unknown }> = [];
     const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? 'GET';
       requests.push({ method, url, ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) as unknown } : {}) });
-      if (url.endsWith('/git/ref/heads/master')) return json({ object: { sha: head } });
+      if (url.endsWith('/git/ref/heads/master')) {
+        return json({ object: { sha: comparison && requests.some(r => r.method === 'PATCH') ? newTree : head } });
+      }
+      if (url.includes('/compare/' + newCommit + '...' + newTree)) return json({ status: comparison });
       if (url.endsWith(`/git/commits/${head}`)) return json({ tree: { sha: baseTree } });
       if (url.endsWith(`/git/trees/${baseTree}?recursive=1`)) return json({ tree: listing, truncated: false });
       if (method === 'POST' && url.endsWith('/git/trees')) return json({ sha: newTree });
@@ -172,6 +175,22 @@ describe('vault client rewriteTree', () => {
       const outcome = later.recoverRename!(newCommit, head, signal);
       if (status === 'behind') await expect(outcome).rejects.toThrow('ancestry');
       else expect(await outcome).toBe(status === 'ahead');
+    }
+  });
+
+  it('accepts a published commit on 409 and clears only a diverged intent on 422', async () => {
+    for (const [status, ancestry] of [[409, 'ahead'], [422, 'diverged']] as const) {
+      const { client, requests } = rewriteFixture(status, ancestry);
+      let intent: string | undefined;
+      const result = client.rewriteTree(() => ({
+        changes: [{ path: 'Work/a.md', sha: null }], result: null,
+        async beforePublish(commit: string) { intent = commit; },
+        async rejected(commit: string) { expect(commit).toBe(intent); intent = undefined; },
+      }), 'rename', signal);
+      if (ancestry === 'ahead') await expect(result).resolves.toMatchObject({ commit: newCommit });
+      else await expect(result).rejects.toBeInstanceOf(VaultWriteConflictError);
+      expect(intent).toBe(ancestry === 'ahead' ? newCommit : undefined);
+      expect(requests.filter(r => r.method === 'PATCH')).toHaveLength(1);
     }
   });
 

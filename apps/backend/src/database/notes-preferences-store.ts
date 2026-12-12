@@ -1,8 +1,9 @@
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
+import { renameTaskEvidence } from './proactive-store.js';
 import {
   applyNotesPreferences, applyPreferenceOperations, emptyNotesPreferences, publicNotesPreferences,
-  finishRename, type RenameJournal, type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
+  finishRename, validRenameIntent, type RenameJournal, type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
 } from '../vault/notes-preferences.js';
 
 function decode(row?: { state_json: string }): StoredNotesPreferences {
@@ -13,7 +14,7 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
   renameJournal(owner: string): RenameJournal;
   reconcile(owner: string, operation: VaultPreferenceChange): Promise<void>;
 } {
-  async function modify(owner: string, apply: (state: StoredNotesPreferences) => boolean) {
+  async function modify(owner: string, apply: (state: StoredNotesPreferences, transaction: sql.Transaction) => boolean | Promise<boolean>) {
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
     try {
@@ -22,7 +23,7 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
         'SELECT state_json FROM dbo.notes_preferences WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner',
       );
       const state = decode(existing.recordset[0]);
-      if (apply(state)) {
+      if (await apply(state, transaction)) {
         await transaction.request().input('owner', sql.UniqueIdentifier, owner).input('state', sql.NVarChar(sql.MAX), JSON.stringify(state))
           .query(existing.recordset.length
             ? 'UPDATE dbo.notes_preferences SET state_json = @state WHERE owner_object_id = @owner'
@@ -43,7 +44,19 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
   return {
     renameJournal(owner) {
       return {
-        async pending() { return (await load(owner)).pendingRename; },
+        async pending() {
+          const current = (await load(owner)).pendingRename;
+          if (current === undefined || validRenameIntent(current, Date.now())) return current;
+          // Recheck under the owner lock. An expired or malformed intent is never published
+          // or applied to a newly reused path. Keep a visible warning instead of retrying forever.
+          const updated = await modify(owner, state => {
+            if (state.pendingRename === undefined || validRenameIntent(state.pendingRename, Date.now())) return false;
+            delete state.pendingRename;
+            state.renameRecovery = 'needs_review';
+            return true;
+          });
+          return updated.pendingRename;
+        },
         async prepare(intent) {
           let saved = false;
           await modify(owner, state => {
@@ -55,7 +68,12 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
           return saved;
         },
         async finish(commit, published) {
-          await modify(owner, state => finishRename(state, commit, published));
+          await modify(owner, async (state, transaction) => {
+            const intent = state.pendingRename;
+            if (!intent || intent.commit !== commit || !validRenameIntent(intent, Date.now())) return false;
+            if (published) await renameTaskEvidence(transaction, owner, [intent], intent.versions);
+            return finishRename(state, commit, published);
+          });
         },
       };
     },
