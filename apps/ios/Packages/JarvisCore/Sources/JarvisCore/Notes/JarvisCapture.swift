@@ -24,8 +24,10 @@ public struct JarvisCaptureRequest: Equatable, Sendable {
             let text: String
             let timeZone: String
         }
-        return try JSONEncoder().encode(Body(submissionId: submissionId.uuidString.lowercased(), text: text,
-                                             timeZone: timeZone))
+        // Sorted keys, so a retry sends byte-for-byte the same body.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(Body(submissionId: submissionId.uuidString.lowercased(), text: text, timeZone: timeZone))
     }
 }
 
