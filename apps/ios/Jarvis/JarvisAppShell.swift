@@ -31,14 +31,17 @@ enum JarvisShellMetrics {
     static let backdropBottom = 0.97
     static let backdropBottomFloor = 0.95
     static let maximumPins = 2
-    /// The More wheel (#2455): about `wheelVisibleRows` titles, centred between the status bar and the navigation with
-    /// the selection line in its middle, over the page dimmed by `wheelBacking` (never under its floor) and blurred by
+    /// The More wheel (#2455): about `wheelVisibleRows` titles, with the selection line in their middle at the vertical
+    /// centre of the screen, over the page dimmed by `wheelBacking` (never under its floor) and blurred by
     /// at least the thin material.
     static let wheelVisibleRows: CGFloat = 7
     /// The wheel titles' inset from the screen's sides.
     static let wheelInset: CGFloat = 28
     static let wheelTopClearance: CGFloat = 24
     static let wheelRow: CGFloat = 52
+    /// The quiet dot before the current page's title in the wheel, and how far its leading edge sits before the title.
+    static let wheelCurrentDot: CGFloat = 6
+    static let wheelCurrentDotGap: CGFloat = 14
     static let wheelTitle: CGFloat = 30
     static let wheelBacking = 0.88
     static let wheelBackingFloor = 0.84
@@ -227,13 +230,16 @@ extension EnvironmentValues {
 
 // MARK: - Pages in the wheel
 
-/// The pages in More, in the design's order: the daily pages in the middle where the wheel opens (on Notes),
+/// The pages in More, in the design's order: the daily pages in the middle where the wheel opens (its middle title),
 /// Status, Usage and Banking at the ends, and Settings last as an ordinary title (#2436: it was a gear).
 enum JarvisMorePages {
     static let order: [JarvisDestination] = [
         .status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage, .banking, .settings,
     ]
-    static let opensOn: JarvisDestination = .notes
+    /// Where the wheel opens: the middle title of `order` (`JarvisWheelStart`), whatever page is current.
+    static var opensOn: JarvisDestination {
+        JarvisWheelStart.middle(of: order) { $0.isNavigable } ?? .settings
+    }
 
     static func title(_ destination: JarvisDestination, language: JarvisAppLanguage) -> String {
         destination.localizedTitle(language: language)
@@ -419,13 +425,6 @@ struct JarvisBottomNavigation: View {
 
 // MARK: - More
 
-/// More (ScreenPhoneApp): no card; the page behind is dimmed and blurred (never less than the floors of #2455, so the
-/// titles never meet the page's text) and the pages are a wheel of about seven titles, centred between the status bar
-/// and the navigation with the selection line in its middle. The title on the selection line is the biggest and has a
-/// soft light in the accent behind it; its neighbours are a step smaller and the rest smaller still, changing smoothly
-/// with the scroll (`JarvisWheelEmphasis`). It opens on Notes; Settings is the last title. Press More again, tap
-/// above or below the wheel or drag down above it to close it. Hold a title to lift it and drop it on the navigation
-/// to pin it there.
 /// The More wheel's accent light: a halo of the accent behind and around a title, faded in by the title's closeness to
 /// the selection line, so it follows each title into and out of the line (#2455). Its own view keeps the row's type small.
 private struct JarvisWheelLight: View {
@@ -459,12 +458,25 @@ private struct JarvisWheelLight: View {
     }
 }
 
+/// More (ScreenPhoneApp): no card; the page behind is dimmed and blurred (never less than the floors of #2455, so the
+/// titles never meet the page's text) and the pages are a wheel of about seven titles with the selection line at the
+/// vertical centre of the screen, where the thumb is. The title on the selection line is the biggest and has a soft
+/// light in the accent behind it; its neighbours are a step smaller and the rest smaller still, changing smoothly with
+/// the scroll (`JarvisWheelEmphasis`). It opens on the middle title of the list (`JarvisMorePages.opensOn`), whatever
+/// page is current; the current page has a quiet dot before its title. Settings is the last title. Press More again,
+/// tap above or below the wheel or drag down above it to close it. Hold a title to lift it and drop it on the
+/// navigation to pin it there.
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
     /// The top of the safe area (the status bar) in this view's coordinates.
     var topInset: CGFloat = 0
     /// The top of the navigation row in this view's coordinates: dropping below it pins.
     let navigationTop: CGFloat
+    /// The screen's height in this view's coordinates (the sheet spans the screen from its top): the selection line
+    /// sits at half of it. 0 leaves the wheel centred between the status bar and the navigation.
+    var screenHeight: CGFloat = 0
+    /// The page on screen behind More: marked by a quiet dot in the list, never where the wheel opens.
+    var current: JarvisDestination?
     let onNavigate: (JarvisDestination) -> Void
     let onClose: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
@@ -491,9 +503,13 @@ struct JarvisMoreSheet: View {
         let row = JarvisShellMetrics.wheelRow
         return max(row * 3, min(row * JarvisShellMetrics.wheelVisibleRows, room))
     }
-    /// The wheel's top in this view: centred between the status bar and the navigation.
+    /// The wheel's top in this view: its middle, the selection line, at the vertical centre of the screen (#2455), as
+    /// far as the room between the status bar and the navigation allows.
     private var wheelTop: CGFloat {
-        topInset + JarvisShellMetrics.wheelTopClearance + max(0, (room - wheelHeight) / 2)
+        let least = topInset + JarvisShellMetrics.wheelTopClearance
+        let most = max(least, navigationTop - JarvisShellMetrics.wheelTopClearance - wheelHeight)
+        guard screenHeight > 0 else { return least + max(0, (room - wheelHeight) / 2) }
+        return min(most, max(least, screenHeight / 2 - wheelHeight / 2))
     }
     /// The selection line, measured from the wheel's top: its middle.
     private var selectionY: CGFloat { wheelHeight / 2 }
@@ -587,6 +603,7 @@ struct JarvisMoreSheet: View {
         let note = JarvisMorePages.note(destination)
         let isEnabled = destination.isNavigable
         let isHeld = shell?.lifted == destination
+        let isCurrent = current == destination
         let title = JarvisMorePages.title(destination, language: language)
         let line = wheelScreenTop + selectionY
         let row = JarvisShellMetrics.wheelRow
@@ -600,6 +617,16 @@ struct JarvisMoreSheet: View {
             ZStack(alignment: .leading) {
                 wheelTitle(title)
                     .foregroundStyle(isEnabled ? palette.ink : palette.inkFaint)
+                    .overlay(alignment: .leading) {
+                        // The current page: a quiet dot in the margin before its title.
+                        if isCurrent {
+                            Circle()
+                                .fill(palette.inkMuted)
+                                .frame(width: JarvisShellMetrics.wheelCurrentDot, height: JarvisShellMetrics.wheelCurrentDot)
+                                .offset(x: -JarvisShellMetrics.wheelCurrentDotGap)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 if isEnabled {
                     // A slight accent tint on the selected title.
                     wheelTitle(title)
@@ -641,8 +668,8 @@ struct JarvisMoreSheet: View {
         }
         .gesture(lift(destination, isEnabled: isEnabled))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title + (note.map { ", " + $0.text } ?? ""))
-        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(title + (note.map { ", " + $0.text } ?? "") + (isCurrent ? ", current page" : ""))
+        .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { if isEnabled { onNavigate(destination) } }
         .accessibilityAction(named: "Pin to bar") { if isEnabled { pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw) } }
         .accessibilityIdentifier("navigation.\(destination.rawValue)")

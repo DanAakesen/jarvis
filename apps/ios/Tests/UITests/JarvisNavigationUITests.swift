@@ -257,16 +257,57 @@ final class JarvisNavigationUITests: XCTestCase {
                           "The \(mode) tab is cut: \(tab) in \(tabs.frame)")
         }
         let first = heads.firstMatch.identifier
-        picture("legibility-device-profile-a-calendar-days")
-        // A sideways swipe across the hours moves the five days on by five; Today brings them back.
+        // The all-day row is there only while a day shown has an all-day event (#2455): one picture with and one
+        // without, paging on by five days until both were seen (the fixture has one every Sunday).
+        let allDay = app.descendants(matching: .any).matching(NSPredicate(format: "label ENDSWITH ', all day'"))
         let bounds = app.frame
-        point(bounds.maxX - 40, bounds.midY).press(forDuration: 0.05, thenDragTo: point(bounds.minX + 60, bounds.midY),
-                                                   withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0.1)
-        XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier != first }, "A swipe did not move the days")
-        XCTAssertEqual(heads.count, 5, "The day view does not show five days after a swipe")
-        picture("legibility-device-profile-a-calendar-days-next")
+        var seen: Set<Bool> = []
+        for swipe in 0..<4 {
+            let hasAllDay = allDay.count > 0
+            if seen.insert(hasAllDay).inserted {
+                picture("legibility-device-profile-a-calendar-days-\(hasAllDay ? "with" : "without")-all-day")
+            }
+            if seen.count == 2 { break }
+            // A sideways swipe across the hours moves the five days on by five.
+            let before = heads.firstMatch.identifier
+            point(bounds.maxX - 40, bounds.midY).press(forDuration: 0.05, thenDragTo: point(bounds.minX + 60, bounds.midY),
+                                                       withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0.1)
+            XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier != before }, "Swipe \(swipe) did not move the days")
+            XCTAssertEqual(heads.count, 5, "The day view does not show five days after a swipe")
+        }
+        XCTAssertEqual(seen.count, 2, "The day view did not show days both with and without an all-day event")
+        // The bottom of each view: the last hours scroll clear of the bars, and the view runs on under them.
+        scrollToBottom("calendar.days")
+        picture("legibility-device-profile-a-calendar-days-bottom")
         tapElement("calendar.today")
         XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier == first }, "Today did not bring back today")
+        for mode in ["agenda", "month"] {
+            tapElement("calendar.mode.\(mode)")
+            _ = waitUntil(timeout: 2) { false }
+            scrollToBottom(nil)
+            picture("legibility-device-profile-a-calendar-\(mode)-bottom")
+        }
+        // More opens on the middle title, Health, whatever page is current, with the selection line at the vertical
+        // centre of the screen; the current page is marked (#2455).
+        tapIcon("more")
+        XCTAssertTrue(moreSheet.waitForExistence(timeout: 5), "More did not open from Calendar")
+        _ = waitUntil(timeout: 1) { false }
+        let middle = element("navigation.health")
+        XCTAssertEqual(middle.frame.midY, bounds.midY, accuracy: 4,
+                       "More did not open on its middle title at the centre of the screen: \(middle.frame) in \(bounds)")
+        XCTAssertTrue(element("navigation.calendar").label.hasSuffix("current page"), "The current page is not marked")
+        picture("legibility-device-profile-a-wheel-from-calendar")
+        tapIcon("more")
+        _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
+    }
+
+    /// Swipes up a few times over a view (its element, or the middle of the screen) to reach its bottom.
+    private func scrollToBottom(_ identifier: String?) {
+        let target = identifier.map { element($0) }
+        for _ in 0..<4 {
+            if let target, target.exists { target.swipeUp(velocity: .fast) } else { app.swipeUp(velocity: .fast) }
+        }
+        _ = waitUntil(timeout: 1.5) { false }
     }
 
     /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.

@@ -51,7 +51,14 @@ struct JarvisCalendarDays: View {
     var body: some View {
         VStack(spacing: 0) {
             dayHeads
-            allDayRow
+            // All-day events take a row only while a day shown has one (#2455): no label and no empty row, so the
+            // hours keep the room. Paging to days with or without one shows or hides the row with the page's motion.
+            let spans = allDaySpans
+            if !spans.isEmpty {
+                allDayRow(spans)
+                    .jarvisTypeBoundary()
+                    .transition(.opacity)
+            }
             JarvisDivider()
             GeometryReader { viewport in
                 ScrollViewReader { proxy in
@@ -83,6 +90,7 @@ struct JarvisCalendarDays: View {
             }
         }
         .padding(.trailing, theme.spacing.small)
+        .jarvisMotion(.base, value: allDaySpans.isEmpty)
         // Moving an event or holding a slot keeps the sideways paging out of the way.
         .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
         .onDisappear { model.isHandlingEvent = false }
@@ -144,18 +152,14 @@ struct JarvisCalendarDays: View {
         return spans
     }
 
-    private var allDayRow: some View {
-        let spans = allDaySpans
-        let lanes = CGFloat((spans.map(\.lane).max() ?? -1) + 1)
+    /// The all-day events of the days shown, in as few lanes as they fit, each lane one compact event high. The
+    /// gutter is left empty so the columns line up with the grid's.
+    private func allDayRow(_ spans: [AllDaySpan]) -> some View {
+        let lanes = CGFloat((spans.map(\.lane).max() ?? 0) + 1)
         let gap = theme.spacing.xxSmall
-        let height = max(JarvisCalendarMetrics.allDayRowMinHeight, lanes * allDayLane + max(0, lanes - 1) * gap)
-        return HStack(alignment: .top, spacing: theme.spacing.xxSmall) {
-            Text("all day")
-                .jarvisType(.gridLabel)
-                .foregroundStyle(palette.inkFaint)
-                .lineLimit(1)
-                .minimumScaleFactor(JarvisCalendarMetrics.allDayLabelLeastScale)
-                .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
+        let height = lanes * allDayLane + max(0, lanes - 1) * gap
+        return HStack(alignment: .top, spacing: 0) {
+            Color.clear.frame(width: gutter)
             GeometryReader { proxy in
                 let column = max(1, proxy.size.width / dayCount)
                 ZStack(alignment: .topLeading) {
@@ -174,10 +178,9 @@ struct JarvisCalendarDays: View {
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
             }
-            // The label's width and the spacing add up to the gutter, so the columns line up with the grid's.
             .frame(height: height)
         }
-        .padding(.vertical, theme.spacing.xSmall)
+        .padding(.vertical, theme.spacing.xxSmall)
     }
 
     // MARK: Grid
