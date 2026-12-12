@@ -183,7 +183,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pi_notes_list` | pi | chat and voice | read | ok | "List a page of PI private working notes, watches or decision logs fro…" (derived, #1) | ok | 70 |  |
 | `pin_restore` | workspace | chat and voice | unclassified | ok | "bring back my pinned spending window" (en, #2) | ok (2 calls) | 54 |  |
 | `pins_list` | workspace | chat and voice | unclassified | ok | "what do I have pinned" (en, #2) | ok | 16 |  |
-| `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build review file" (derived, #2) | ok (2 calls) | 103 |  |
+| `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build file review" (derived, #2) | ok (2 calls) | 103 |  |
 | `pr_get` | factory | chat and voice | unclassified | ok | "pull request summary and linked issues" (en, #2) | ok (2 calls) | 89 |  |
 | `pr_reviews` | factory | chat and voice | unclassified | ok | "Read bounded pull request review threads and comments, including reso…" (derived, #2) | ok | 89 |  |
 | `proactive_item_feedback` | notes | chat and voice | action | ok | "that finding was not useful" (en, #1) | ok (3 calls) | 106 |  |
@@ -231,8 +231,8 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 110 |  |
 | `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
-| `watch_list` | pi | chat and voice | read | ok | "what are you watching for me" (en, #1) | ok (2 calls) | 16 |  |
-| `watch_look` | pi | background wake | action | ok | "Record one look at a watch in a background wake: result is what I fou…" (derived, #1) | ok | 112 |  |
+| `watch_list` | pi | chat and voice | read | ok | "what are you watching for me" (en, #1) | ok (2 calls) | 32 |  |
+| `watch_look` | pi | background wake | action | ok | "Record one look at a watch in a background wake: result is what I fou…" (derived, #1) | ok | 274 |  |
 | `watch_stop` | pi | chat and voice | action | ok | "stop watching the flight price" (en, #1) | ok (2 calls) | 51 |  |
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
 | `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 61 |  |

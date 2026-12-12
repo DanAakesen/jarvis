@@ -3,11 +3,13 @@ import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
 import { coreModule } from '../../core/index.js';
+import { defaultProactiveSettings } from '../../proactive/store.js';
 import { createPiArea } from '../area.js';
 import { memoryVault } from '../brain/brain.testkit.js';
 import { createPiRoutes } from '../routes.js';
 import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry } from '../turns.js';
+import { createPicture, picturePath } from './picture.js';
 import { createWatchTools } from './tools.js';
 import { createWatches } from './store.js';
 
@@ -24,7 +26,9 @@ function setup() {
   const auth = createPiAuth(config.auth.tenantId, secret);
   const vault = memoryVault();
   const store = createMemoryPiStore(now);
-  const watches = createWatches({ area: createPiArea({ vault }), store, now });
+  const area = createPiArea({ vault });
+  const picture = createPicture({ area, now, settings: async () => defaultProactiveSettings() });
+  const watches = createWatches({ area, store, now, picture });
   const memoryStore = { getSourceMessage: async (id: string) => id === '41' ? { id, text: 'Please keep me updated on the deploy of main, every half hour.', role: 'dan' } : null };
   const app = buildApp(config, undefined, {
     modules: [coreModule, { id: 'pi', tools: createWatchTools({ watches, registry, memoryStore: memoryStore as never }), registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250 }) }],
@@ -75,6 +79,14 @@ describe('watch tools: chat quotes Dan, a wake acts on its own', () => {
     (forged as { messageId: string }).messageId = '99';
     expect((await t.run(forged, 'watch_create', { title: 'A', text: 'x' })).outcome).toBe('refused');
     expect([...t.vault.files.keys()]).toEqual([]);
+  });
+
+  it('refuses to create a standing watch in a wake when owner stops cannot be verified', async () => {
+    const t = setup();
+    t.vault.files.set(picturePath, 'Unreadable');
+    const result = await t.run(t.wake(), 'watch_create', { title: 'Deadline', text: 'Watch for a new deadline.' });
+    expect(result).toMatchObject({ outcome: 'refused', result: { refused: 'The current watches could not be verified. Nothing was created.' } });
+    expect([...t.vault.files.keys()]).toEqual([picturePath]);
   });
 
   it('lets a wake open, change, look at and stop a watch on its own', async () => {

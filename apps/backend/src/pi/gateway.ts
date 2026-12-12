@@ -1,3 +1,4 @@
+import { changeBasis, isWatchChange } from './watch/picture.js';
 import { createHash } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import {
@@ -160,6 +161,8 @@ interface PiTurnInput extends ConversationAgentInput {
 }
 
 export interface BrainWakeInput {
+  readonly reviewWatches?: boolean;
+  readonly changes?: readonly import('../proactive/events/types.js').QueuedEvent[];
   readonly runId: string;
   readonly body: string;
   readonly activationType?: PiActivationType;
@@ -1509,6 +1512,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
     const run: PiBrainRun = {
+      reviewWatches: input.reviewWatches === true,
+      watchChanges: input.changes?.filter(isWatchChange) ?? [],
+      basis: new Map(input.changes?.flatMap(e => changeBasis(e).slice(0, 1).map(b => [e.id, b] as const))),
       runId: input.runId,
       sent: [],
       actions: [],

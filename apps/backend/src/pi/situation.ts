@@ -597,6 +597,7 @@ export function createPiSituationService(options: {
   readonly store: PiSituationStore;
   readonly proactive: ProactiveStore;
   readonly sources: readonly ProactiveSource[] | (() => readonly ProactiveSource[]);
+  readonly watches?: (signal: AbortSignal) => Promise<readonly import('./watch/picture.js').Focus[]>;
   readonly now?: () => Date;
 }): PiSituationService {
   const now = options.now ?? (() => new Date());
@@ -783,7 +784,15 @@ export function createPiSituationService(options: {
         signal,
       );
     }
-    return visible(record, policy.settings, policy.statuses, now());
+    const view = visible(record, policy.settings, policy.statuses, now());
+    // An owner correction, stop or disabled dependency takes effect before the next provider poll.
+    if (options.watches && view.state?.facts.some(f => f.id.startsWith('watch:'))) {
+      const current = new Set((await options.watches(signal).catch(() => [])).map(watchProjectionId));
+      const keep = ({ id }: { id: string }) => !id.startsWith('watch:') || current.has(id);
+      view.state.facts = view.state.facts.filter(keep);
+      view.state.followUps = view.state.followUps.filter(keep);
+    }
+    return view;
   }
 
   function validateTimes(state: PiSituationState): void {
@@ -1133,6 +1142,10 @@ export function createPiSituationService(options: {
     };
   }
 
+  function watchProjectionId(f: import('./watch/picture.js').Focus) {
+    return 'watch:' + f.id + ':' + createHash('sha256').update(JSON.stringify([f.title, f.why, f.inferred, f.change, f.correction])).digest('hex').slice(0, 12);
+  }
+
   async function observeResult(
     source: SourceId,
     result: SourceResult,
@@ -1215,7 +1228,8 @@ export function createPiSituationService(options: {
         ...retainedRefs,
       ];
       const validRefIds = new Set(candidateRefs.map(({ id }) => id));
-      const facts = previous.facts.map((fact) => {
+      const projectWatches = source === 'notes' && options.watches !== undefined;
+      const facts = previous.facts.filter(f => !projectWatches || !f.id.startsWith('watch:')).map((fact) => {
         if (fact.source === source &&
             fact.refIds.some((id) => affectedRefs.has(id))) {
           return {
@@ -1243,6 +1257,7 @@ export function createPiSituationService(options: {
         return fact;
       }).filter((fact) => fact.refIds.every((id) => validRefIds.has(id)));
       const followUps = previous.followUps.filter((entry) =>
+        (!projectWatches || !entry.id.startsWith('watch:')) &&
         entry.refIds.every((id) => validRefIds.has(id)) &&
         !entry.refIds.some((id) => affectedRefs.has(id)));
       const summaryAffected = previous.summaryRefIds.some((id) =>
@@ -1310,9 +1325,46 @@ export function createPiSituationService(options: {
           summary,
           summaryRefIds,
         }) <= PI_SITUATION_MAX_BYTES && candidate.length <= 48;
+      // Fit supported working facts before optional source samples. Never mint a reference or
+      // take space from existing commitments. The watch owns the clock, so no second outbox event.
+      if (projectWatches && result.state === 'ok' && !observationInvalidated) {
+        const watches = await options.watches!(signal).catch(() => []);
+        const versions = new Map<string, string>();
+        for (const note of result.facts) {
+          try {
+            const row = JSON.parse(note.text) as { path: string; sha: string };
+            if (row.path && row.sha) versions.set(row.path, row.sha);
+          } catch { /* No verified revision. */ }
+        }
+        for (const f of [...watches].sort((a, b) => (a.next ?? '~').localeCompare(b.next ?? '~'))) {
+          if (facts.length >= 24 || followUps.length >= 16) break;
+          // p0 is common context. When a linked note supports this fact, require that note's exact revision.
+          const notes = f.basis.filter(b => b.source === 'notes');
+          const linked = notes.filter(b => b.identity !== 'p0.md');
+          const basis = linked.length ? linked : notes;
+          if (basis.some(b => versions.has(b.identity) && versions.get(b.identity) !== b.version)) continue;
+          const ref = observedRefs.find(r => basis.some(b => 'note:' + b.identity === r.identity && versions.get(b.identity) === b.version));
+          if (!ref) continue;
+          const id = watchProjectionId(f);
+          const refIds = [ref.id];
+          const text = ((f.inferred ? 'Inferred' : 'Stated') + ' · ' + f.title + ' — ' + (f.correction?.change ?? f.why)).slice(0, 600);
+          const follow = f.change;
+          if (hasCredentialMarkerDeep([text, follow])) continue;
+          facts.push({ id, source, refIds, text, observedAt: ref.observedAt, expiresAt: ref.expiresAt, stale: false });
+          followUps.push({ id, refIds, text: follow, dueAt: null });
+          const newRef = !refs.includes(ref);
+          if (newRef) refs.push(ref);
+          if (!fitsContext(refs)) {
+            facts.pop();
+            followUps.pop();
+            if (newRef) refs.pop();
+          }
+        }
+      }
       const canProjectObservation = fitsContext(refs);
       for (const ref of optionalRefs) {
         if (!canProjectObservation || refs.length >= 48) break;
+        if (refs.includes(ref)) continue;
         const nextRefs = [...refs, ref];
         if (fitsContext(nextRefs)) refs.push(ref);
       }

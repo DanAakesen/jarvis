@@ -60,7 +60,7 @@ function date(value: Date | string): Date {
 const PRIORITY_COLUMN_LIST = [
   'id', 'source', 'kind', 'dedupe_key', 'summary', 'detail_json', 'occurred_at', 'received_at', 'attempts',
   'identity_key', 'material_hash', 'not_before_at', 'signal_owner_direct', 'signal_subject_at', 'signal_importance',
-  'signal_group', 'priority_score', 'priority_reasons', 'priority_policy_version', 'priority_method', 'priority_scored_at',
+  'signal_group', 'priority_context', 'priority_score', 'priority_reasons', 'priority_policy_version', 'priority_method', 'priority_scored_at',
   'burst_count', 'priority_protected', 'outcome',
 ] as const;
 const PRIORITY_OUTPUT_COLUMNS = PRIORITY_COLUMN_LIST.map((name) => `inserted.${name}`).join(', ');
@@ -70,6 +70,7 @@ interface PriorityEventRow extends EventRow {
   signal_subject_at: Date | string | null;
   signal_importance: EventImportance | null;
   signal_group: string | null;
+  priority_context: string | null;
   priority_score: number | null;
   priority_reasons: string | null;
   priority_policy_version: number | null;
@@ -85,12 +86,14 @@ function reasonsOf(stored: string | null): PriorityReason[] {
 }
 
 function priorityOf(row: {
+  priority_context?: string | null;
   priority_score: number | null; priority_reasons: string | null; priority_policy_version: number | null;
   priority_method: ScoreMethod | null; priority_scored_at: Date | string | null;
 }): EventPriority | undefined {
   if (row.priority_score === null || row.priority_policy_version === null || row.priority_method === null ||
       row.priority_scored_at === null) return undefined;
   return {
+    ...(row.priority_context ? { contextHash: row.priority_context } : {}),
     score: row.priority_score, reasons: reasonsOf(row.priority_reasons), policyVersion: row.priority_policy_version,
     method: row.priority_method, scoredAt: date(row.priority_scored_at),
   };
@@ -763,7 +766,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         const group = groups.get(key) ?? { at: priority.scoredAt, items: [] };
         group.items.push({
           id, score: Math.min(100, Math.max(0, Math.round(priority.score))), reasons: priority.reasons.join(','),
-          version: priority.policyVersion, method: priority.method,
+          version: priority.policyVersion, method: priority.method, picture: priority.contextHash,
         });
         groups.set(key, group);
       }
@@ -773,11 +776,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('at', sql.DateTime2, at)
           .input('scores', sql.NVarChar(sql.MAX), JSON.stringify(items))
           .query(`UPDATE e SET priority_score = s.score, priority_reasons = s.reasons,
-              priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
+              priority_context = s.picture, priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
             FROM dbo.proactive_events AS e
             INNER JOIN OPENJSON(@scores) WITH (
               id uniqueidentifier '$.id', score int '$.score', reasons varchar(120) '$.reasons',
-              version int '$.version', method varchar(8) '$.method'
+              version int '$.version', method varchar(8) '$.method', picture char(64) '$.picture'
             ) AS s ON s.id = e.id
             WHERE e.owner_object_id = @owner AND e.processed_at IS NULL;`);
       }

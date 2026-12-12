@@ -139,6 +139,7 @@ function pushStateNote(state: BrainPushState): string | undefined {
  * an inbox item's trail. Each proves it runs inside a live wake; none can be used from chat or voice.
  */
 export function createBrainTools(options: {
+  readonly picture?: import('../watch/picture.js').WatchPicture | undefined;
   readonly registry: PiTurnRegistry;
   readonly comms: BrainComms;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'sources'>;
@@ -432,6 +433,14 @@ export function createBrainTools(options: {
           other.verifiedAt === entry.verifiedAt && other.observedAt === entry.observedAt) === index);
         if (canonicalEvidence.length === 0) {
           return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
+        }
+        for (const event of brain.watchChanges ?? []) {
+          const cited = canonicalEvidence.some(e => e.origin === 'event' && e.ref === event.id);
+          if (!cited) continue;
+          const link = brain.readChanges?.get(event.id);
+          if (!link || !text.includes(link)) return refuse('no_evidence', 'Read watch_list with eventIds first and include its exact source link.');
+          if (options.picture && !(await options.picture.active(signal)).some(f => f.id === event.detail.watchId))
+            return refuse('source_off_since', 'The watch has stopped.');
         }
         const declaredSources = [...new Set(canonicalEvidence.map(({ source }) => source as SourceId))];
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
