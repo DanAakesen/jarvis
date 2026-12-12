@@ -892,6 +892,18 @@ public final class JarvisUsageClient: Sendable {
         return .modified(report, validator: response.header("ETag"))
     }
 
+    /// One read of the Azure or GitHub usage routes. A server without the route answers 404, which the page reads as
+    /// "not on this server yet".
+    func providerRead(_ path: [String], query: [URLQueryItem]) async throws -> Data {
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: path, queryItems: query, headers: ["Cache-Control": "no-store"], idempotent: true
+        )
+        guard response.statusCode == 200, response.body.count <= Self.responseLimit else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return response.body
+    }
+
     /// One read per call. The page reloads only on retry, refresh or a period change; nothing polls.
     public func report(period: JarvisUsagePeriod) async throws -> JarvisUsageReport {
         let response = try await client.performAuthenticatedRequest(
