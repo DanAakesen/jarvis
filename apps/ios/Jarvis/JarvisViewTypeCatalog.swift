@@ -175,6 +175,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisNotePageView", { JarvisNotePageView.Body.self }),
         ("JarvisNotePropertiesSheet", { JarvisNotePropertiesSheet.Body.self }),
         ("JarvisNoteReaderView", { JarvisNoteReaderView.Body.self }),
+        ("JarvisNoteSheetHeader", { JarvisNoteSheetHeader.Body.self }),
         ("JarvisNoteTableGrid", { JarvisNoteTableGrid.Body.self }),
         ("JarvisNoteTagsSheet", { JarvisNoteTagsSheet.Body.self }),
         ("JarvisNoteToolListSheet", { JarvisNoteToolListSheet.Body.self }),

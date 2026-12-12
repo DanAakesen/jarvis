@@ -544,7 +544,10 @@ struct JarvisNotePageView: View {
                 onOpen(path)
             }, onClose: { sheet = nil })
         case .attach:
-            JarvisNoteAttachSheet(copy: copy, onClose: { sheet = nil })
+            JarvisNoteAttachSheet(
+                client: client, copy: copy, notePath: baseline?.path, content: bodyText,
+                onInsert: { insertAtCursor($0) }, onClose: { sheet = nil }
+            )
         case let .linkPicker(embed):
             JarvisNoteLinkPickerSheet(
                 copy: copy, graph: graph, embed: embed, excluding: baseline?.path,

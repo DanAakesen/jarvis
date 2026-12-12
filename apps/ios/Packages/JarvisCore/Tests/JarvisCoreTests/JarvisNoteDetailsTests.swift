@@ -35,5 +35,10 @@ final class JarvisNoteDetailsTests: XCTestCase {
             VaultNoteTagList.self, from: Data(#"{"tags":[{"name":"planning","count":12}],"truncated":false}"#.utf8)
         )
         XCTAssertEqual(tags.tags, [VaultNoteTag(name: "planning", count: 12)])
+        // The files a note shows are its image and PDF embeds, as the note writes them.
+        let embeds = JarvisNoteAttachmentRules.embeddedFiles(
+            in: "![[Whiteboard.jpg]] ![[Q1 goals]] ![|300](Papers/Budget%20draft.pdf) ![[Whiteboard.jpg|200]] ![](https://x.invalid/a.png)"
+        )
+        XCTAssertEqual(embeds, ["Whiteboard.jpg", "Papers/Budget draft.pdf"])
     }
 }

@@ -3,7 +3,7 @@ import JarvisCore
 import SwiftUI
 
 /// A sheet's title row: the heading and the close button.
-private struct JarvisNoteSheetHeader: View {
+struct JarvisNoteSheetHeader: View {
     let title: String
     let closeTitle: String
     let onClose: () -> Void
@@ -186,49 +186,6 @@ struct JarvisNotePropertiesSheet: View {
         }
         .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// Attach: the four ways the design offers, shown as they are until the vault can store a file from the app. Nothing
-/// is attached and nothing is faked.
-struct JarvisNoteAttachSheet: View {
-    let copy: JarvisNotesCopy
-    let onClose: () -> Void
-    @Environment(\.jarvisDesign) private var design
-
-    var body: some View {
-        let palette = design.palette
-        VStack(alignment: .leading, spacing: 12) {
-            JarvisNoteSheetHeader(title: "Attach", closeTitle: copy.done, onClose: onClose)
-            JarvisStatusBanner(
-                systemImage: "paperclip", title: copy.attachUnavailableTitle, message: copy.attachUnavailableMessage
-            )
-            JarvisPanel(isFlush: true) {
-                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
-                    HStack(spacing: 10) {
-                        Image(systemName: option.image)
-                            .font(JarvisFont.font(size: 15, weight: .regular)).foregroundStyle(palette.inkFaint)
-                            .accessibilityHidden(true)
-                        Text(option.title).font(JarvisFont.font(size: 14)).foregroundStyle(palette.inkFaint)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, NoteSpace.s3).padding(.vertical, NoteSpace.s3)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityHint(copy.notUnavailable)
-                    if index < options.count - 1 { JarvisDivider() }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(NoteSpace.s4)
-        .jarvisAmbientBackground()
-        .jarvisSheetChrome(detents: [.medium], dragIndicator: .visible)
-        .accessibilityIdentifier("note.attach.sheet")
-    }
-
-    private var options: [(title: String, image: String)] {
-        [("Photo library", "photo.on.rectangle"), ("Take a photo", "camera"),
-         ("Scan a document", "doc.viewfinder"), ("Choose a file", "folder")]
     }
 }
 
