@@ -253,7 +253,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       });
       expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply']);
       for (const world of [chatWorld, voiceWorld]) {
-        const inbox = world.daily.vault.files.get('Personal/Task inbox.md')!.content;
+        const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toMatch(/- \[x\] Call the dentist/u);
         expect(inbox).toContain('- [ ] Pay rent');
         expect(world.piTurnLogs().map(record => record.channel)).toEqual(world === chatWorld ? ['chat', 'chat', 'chat'] : ['voice', 'voice', 'voice']);
@@ -753,7 +753,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       });
       for (const world of [chatWorld, voiceWorld]) {
         expect(result(world.foundry.mcp)).toMatchObject({ text: task });
-        const inbox = world.daily.vault.files.get('Personal/Task inbox.md')!.content;
+        const inbox = world.daily.vault.files.get('Personal/Personal tasks.md')!.content;
         expect(inbox).toContain(`- [ ] ${task}`);
       }
       expectParity(rows);
@@ -1044,7 +1044,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         ]);
         expect(world.store.toolCalls.filter(call => call.tool === 'vault_task_complete')).toHaveLength(1);
         expect(world.daily.vault.writes).toHaveLength(1);
-        expect(world.daily.vault.files.get('Personal/Task inbox.md')?.content).toContain('- [x] Pay rent');
+        expect(world.daily.vault.files.get('Personal/Personal tasks.md')?.content).toContain('- [x] Pay rent');
         expect(world.store.messages.filter(message => message.role === 'dan')).toHaveLength(1);
         expect(world.store.messages.filter(message => message.role === 'jarvis')).toHaveLength(1);
       }

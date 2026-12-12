@@ -116,6 +116,7 @@ import { checkAgentContract } from './core/agent-contract.js';
 import { buildAgentSettingsPayload, publishSettingsChanged, readSettings } from './core/settings.js';
 import { createGitHubVaultClient, VAULT_REPOSITORY } from './vault/github-client.js';
 import { createVaultModule } from './vault/index.js';
+import { hasLegacyTaskListPreferences } from './vault/task-list-rename.js';
 import { createInboxModule } from './inbox/module.js';
 import { createInboxRoutes } from './inbox/routes.js';
 import { createInboxMcpRoutes } from './inbox/mcp.js';
@@ -745,6 +746,17 @@ try {
       memoryStore,
       apiMemoryStore: memoryStore,
       ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
+      ...(notesPreferencesStore || proactiveStore ? {
+        onTaskListRenamed: async moves => {
+          if (notesPreferencesStore) {
+            const current = await notesPreferencesStore.read(config.auth.ownerObjectId);
+            if (hasLegacyTaskListPreferences(current, moves)) {
+              await notesPreferencesStore.reconcile(config.auth.ownerObjectId, { op: 'renameNotes', moves });
+            }
+          }
+          await proactiveStore?.items.renameEvidenceTaskPaths?.(moves);
+        },
+      } : {}),
       ...(notesFolderOrderStore ? {
         onFolderChange: change => change.op === 'rename'
           ? notesFolderOrderStore.moveFolder(config.auth.ownerObjectId, change.from, change.to, AbortSignal.timeout(30_000))

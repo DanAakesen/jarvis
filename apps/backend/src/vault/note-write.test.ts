@@ -102,7 +102,7 @@ describe('natural-language Vault export intent', () => {
     }
     const taskEdit = buildVaultExportApprovalPrompt({
       intent: 'vault_task_edit_request',
-      summary: '{"destinationPath":"Personal/Task inbox.md","taskLine":4,"currentTaskText":"Call the dentist"}',
+      summary: '{"destinationPath":"Personal/Personal tasks.md","taskLine":4,"currentTaskText":"Call the dentist"}',
       reply: 'Rename the dentist task.',
     });
     expect(taskEdit.system).toContain('file path, line and current text');
@@ -340,17 +340,17 @@ describe('natural-language Vault export intent', () => {
 
     await expect(call('vault_task_create', {
       text: 'Ring til tandlægen', ownerMessageId: '42',
-    }, wakeRequest)).resolves.toMatchObject({ text: 'Ring til tandlægen', path: 'Personal/Task inbox.md' });
+    }, wakeRequest)).resolves.toMatchObject({ text: 'Ring til tandlægen', path: 'Personal/Personal tasks.md' });
 
     expect(model).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Ring til tandlægen');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Ring til tandlægen');
   });
 
   it('accepts a natural English request to add a task', async () => {
     const ownerText = 'Could you add a task to call the dentist on Tuesday?';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       expect(prompt.user).toContain(ownerText);
-      expect(prompt.user).toContain('"destinationPath":"Personal/Task inbox.md"');
+      expect(prompt.user).toContain('"destinationPath":"Personal/Personal tasks.md"');
       expect(prompt.user).toContain('"text":"Call the dentist"');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
     });
@@ -358,11 +358,11 @@ describe('natural-language Vault export intent', () => {
     const authorizedRequest = requestForOwnerText(ownerText, model);
 
     await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
-      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Task inbox.md', confirmation: 'Added task: Call the dentist.' });
+      .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Personal tasks.md', confirmation: 'Added task: Call the dentist.' });
     await expect(call('vault_task_create', { text: 'Call the dentist' }, authorizedRequest))
       .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Call the dentist.' });
     expect(model).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Call the dentist');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Call the dentist');
   });
 
   it('accepts a clear undated actionable intention as an ordinary task', async () => {
@@ -377,9 +377,9 @@ describe('natural-language Vault export intent', () => {
     const { call, vault } = await fixture(undefined, undefined, ownerText);
 
     await expect(call('vault_task_create', { text: 'Arrange my annual eye exam' }, requestForOwnerText(ownerText, model)))
-      .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Task inbox.md', dueDate: null });
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Arrange my annual eye exam');
-    expect(vault.files.get('Personal/Task inbox.md')).not.toContain('📅');
+      .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Personal tasks.md', dueDate: null });
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Arrange my annual eye exam');
+    expect(vault.files.get('Personal/Personal tasks.md')).not.toContain('📅');
   });
 
   it('does not save a conversational observation as a task when intent is unclear', async () => {
@@ -394,7 +394,7 @@ describe('natural-language Vault export intent', () => {
     await expect(call('vault_task_create', { text: 'Plan another cabin trip' }, requestForOwnerText(ownerText, model)))
       .rejects.toThrow(/does not request this Vault destination/u);
     expect(write).not.toHaveBeenCalled();
-    expect(vault.files.has('Personal/Task inbox.md')).toBe(false);
+    expect(vault.files.has('Personal/Personal tasks.md')).toBe(false);
   });
 
   it('uses only bounded same-session history to resolve a referenced Vault export', async () => {
@@ -414,27 +414,27 @@ describe('natural-language Vault export intent', () => {
 
     await expect(call('vault_task_create', { text: 'Water the plants' }, authorizedRequest))
       .resolves.toMatchObject({ text: 'Water the plants' });
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('Water the plants');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('Water the plants');
   });
 
   it('binds a task edit to the exact existing task and proposed field changes', async () => {
     const ownerText = 'Rename the dentist task to Call the clinic.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
-      expect(prompt.user).toContain('"destinationPath":"Personal/Task inbox.md"');
+      expect(prompt.user).toContain('"destinationPath":"Personal/Personal tasks.md"');
       expect(prompt.user).toContain('"taskLine":3');
       expect(prompt.user).toContain('"currentTaskText":"Call the dentist"');
       expect(prompt.user).toContain('"text":"Call the clinic"');
       expect(prompt.system).toContain('identified task, destination');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
     });
-    const { call, vault } = await fixture(files => files.seed('Personal/Task inbox.md', '# Inbox\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'), undefined, ownerText);
+    const { call, vault } = await fixture(files => files.seed('Personal/Personal tasks.md', '# Personal tasks\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'), undefined, ownerText);
     const version = taskLineVersion('- [ ] Call the dentist');
 
     await expect(call('vault_task_edit', {
-      path: 'Personal/Task inbox.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
+      path: 'Personal/Personal tasks.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
     }, requestForOwnerText(ownerText, model))).resolves.toMatchObject({ text: 'Call the clinic' });
 
-    expect(vault.files.get('Personal/Task inbox.md')).toContain('- [ ] Call the clinic');
+    expect(vault.files.get('Personal/Personal tasks.md')).toContain('- [ ] Call the clinic');
   });
 
   it('lets a wake add its own task once, without an owner request or a reminder time, and only as a new task', async () => {
@@ -445,12 +445,12 @@ describe('natural-language Vault export intent', () => {
     await expect(call('vault_task_create', { ...task, time: '09:00', remindAtDue: true }, wake('first-wake')))
       .rejects.toThrow('A background task cannot set an exact-time reminder. Nothing was written.');
     await expect(call('vault_task_create', task, wake('first-wake')))
-      .resolves.toMatchObject({ text: 'Pay the invented invoice', path: 'Personal/Task inbox.md', commit: expect.any(String), confirmation: 'Added task: Pay the invented invoice.' });
+      .resolves.toMatchObject({ text: 'Pay the invented invoice', path: 'Personal/Personal tasks.md', commit: expect.any(String), confirmation: 'Added task: Pay the invented invoice.' });
     // A later wake with the same wording finds the first task, whatever note it writes.
     await expect(call('vault_task_create', { ...task, notes: 'Reworded note from a later mail.' }, wake('later-wake')))
       .resolves.toMatchObject({ commit: null, confirmation: 'Already in the tasks, nothing added: Pay the invented invoice.' });
     expect(write).toHaveBeenCalledOnce();
-    expect(vault.files.get('Personal/Task inbox.md')?.match(/Pay the invented invoice/gu)).toHaveLength(1);
+    expect(vault.files.get('Personal/Personal tasks.md')?.match(/Pay the invented invoice/gu)).toHaveLength(1);
   });
 });
 

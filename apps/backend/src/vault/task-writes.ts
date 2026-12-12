@@ -4,6 +4,7 @@ import { ToolRefusal } from '../core/tool-registry.js';
 import { dayKey } from '../proactive/time.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, type TaskScope, taskLocalParts, validTaskTimeZone } from './task-metadata.js';
+import { vaultTaskListLabel, vaultTaskListPath } from './task-paths.js';
 import {
   MAX_VAULT_FILE_BYTES,
   VaultWriteConflictError,
@@ -320,7 +321,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
 
   function checkSize(content: string, create = false) {
     if (Buffer.byteLength(content, 'utf8') > MAX_VAULT_FILE_BYTES) {
-      throw new TaskWriteError(400, create ? 'The Inbox note is full. Nothing was added.' : 'The task note is full. Nothing was saved.');
+      throw new TaskWriteError(400, create ? 'The task note is full. Nothing was added.' : 'The task note is full. Nothing was saved.');
     }
   }
 
@@ -433,7 +434,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
         folder = input.scope === 'work' ? 'Work' : 'Personal';
         const text = cleanText(input.text);
         if (input.notes && options.shouldRedact(input.notes)) throw new TaskWriteError(400, 'Secrets and credentials can never be saved to the vault.');
-        const path = options.validateWritePath(`${folder}/Task inbox.md`);
+        const path = options.validateWritePath(vaultTaskListPath(input.scope));
         if (!options.inTaskScope(path)) throw new TaskWriteError(400, 'That note does not hold vault tasks.');
         if (input.time && !input.due) throw new TaskWriteError(400, 'Pick a day for the time.');
         const priority = input.priority === 'high' ? ' ⏫' : input.priority === 'medium' ? ' 🔼' : '';
@@ -456,7 +457,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
             if (existing >= 0) return persisted(current.content, path, existing + 1, null);
           }
           const next = options.appendVaultTask(current?.content ?? null, taskLine);
-          if (!next) throw new TaskWriteError(400, 'The Inbox note ends inside a code block, so nothing was added.');
+          if (!next) throw new TaskWriteError(400, `The ${vaultTaskListLabel(input.scope)} note ends inside a code block, so nothing was added.`);
           checkSize(next.content, true);
           const result = persisted(next.content, path, next.line, null);
           if (input.due && (result.dueDate !== input.due || result.dueTime !== (input.time ?? null))) {

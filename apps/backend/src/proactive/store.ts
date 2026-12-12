@@ -105,6 +105,7 @@ export interface ProactiveItemsStore {
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
   upsertFinding(input: FindingInput, guard?: FindingWriteGuard): Promise<Item>;
   markTodoAdded(itemIds: readonly string[]): Promise<void>;
+  renameEvidenceTaskPaths?(moves: readonly { readonly from: string; readonly to: string }[]): Promise<number>;
 }
 export interface ProactiveRunsStore {
   claim(input: { trigger: RunSummary['trigger']; slot: string | null; now: Date }): Promise<{ run: RunSummary; generation: number } | null>;
@@ -359,6 +360,25 @@ export function createMemoryProactiveStore(
           const item = items.get(id.toLowerCase());
           if (item) items.set(id.toLowerCase(), { ...item, todoAdded: true });
         }
+      },
+      async renameEvidenceTaskPaths(moves) {
+        if (moves.length === 0) return 0;
+        const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
+        let updated = 0;
+        for (const [id, item] of items) {
+          let changed = false;
+          const evidence = item.evidence.map((entry) => {
+            const nextPath = entry.task ? byFrom.get(entry.task.path) : undefined;
+            if (!nextPath || nextPath === entry.task?.path) return entry;
+            changed = true;
+            return { ...entry, task: { ...entry.task!, path: nextPath } };
+          });
+          if (changed) {
+            items.set(id, { ...item, evidence });
+            updated += 1;
+          }
+        }
+        return updated;
       },
     },
     runs: {

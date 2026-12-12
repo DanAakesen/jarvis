@@ -300,7 +300,10 @@ export function createGitHubVaultClient(options: {
       return commitSha.toLowerCase();
     },
 
-    /** Renames one note as a single commit through the Git Data API; the source must still match expectedSha and the target must not exist. */
+    /**
+     * Renames one note as a single commit through the Git Data API; the source must still match expectedSha.
+     * When expectedTargetSha is omitted the target must not exist; when supplied it must match the target at HEAD (atomic merge-move).
+     */
     async move(
       from: string,
       to: string,
@@ -308,8 +311,12 @@ export function createGitHubVaultClient(options: {
       expectedSha: string,
       message: string,
       signal: AbortSignal,
+      expectedTargetSha?: string,
     ): Promise<string> {
       if (!/^[\da-f]{40}$/iu.test(expectedSha)) throw new TypeError('Invalid vault note version');
+      if (expectedTargetSha !== undefined && !/^[\da-f]{40}$/iu.test(expectedTargetSha)) {
+        throw new TypeError('Invalid target vault note version');
+      }
       const repository = `/repos/${VAULT_REPOSITORY}/git`;
       const sha = (value: unknown): string => {
         const found = object(value)?.sha;
@@ -323,7 +330,10 @@ export function createGitHubVaultClient(options: {
       if (!parent.response.ok) throw new Error('Could not read the vault commit');
       const baseTree = sha(object(parent.value)?.tree);
       const [source, target] = await Promise.all([read(from, signal, head), read(to, signal, head)]);
-      if (source?.sha !== expectedSha.toLowerCase() || target !== null) throw new VaultWriteConflictError();
+      const targetMatches = expectedTargetSha === undefined
+        ? target === null
+        : target?.sha === expectedTargetSha.toLowerCase();
+      if (source?.sha !== expectedSha.toLowerCase() || !targetMatches) throw new VaultWriteConflictError();
       const tree = await request(`${repository}/trees`, signal, {
         base_tree: baseTree,
         tree: [

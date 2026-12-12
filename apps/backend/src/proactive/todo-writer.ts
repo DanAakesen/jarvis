@@ -5,6 +5,7 @@ import {
   type createGitHubVaultClient,
 } from '../vault/github-client.js';
 import { isVaultLineSafe } from '../vault/index.js';
+import { LEGACY_VAULT_TASK_LIST_PATHS, VAULT_TASK_LIST_PATHS } from '../vault/task-paths.js';
 import type { FindingsStoredContext } from './types.js';
 import {
   appendTaskLines,
@@ -42,10 +43,8 @@ interface VaultFile {
   content: string;
 }
 
-const inboxes = {
-  personal: 'Personal/Task inbox.md',
-  work: 'Work/Task inbox.md',
-} as const;
+const inboxes = VAULT_TASK_LIST_PATHS;
+const legacyInboxPaths = new Set<string>(Object.values(LEGACY_VAULT_TASK_LIST_PATHS));
 const rootTaskPath = /^(?:task|tasks)\.md$/iu;
 const projectPattern = /\b(?:software|engineering|code(?:base| review|ing)?|repository|repo|pull requests?|merge requests?|pr\b|ci\/cd|pipelines?|deployment|deployments?|commits?|branches|unit tests?|test suites?|release engineering|build checks?|software factory|factory tasks?|project(?:s)?)\b/iu;
 const projectBuildPattern = /\b(?:build|check|test|review|follow[- ]?up)\b.{0,36}\b(?:software|code|repo|branch|pipeline|ci|pull request|pr\b|deployment|engineering|project)\b|\b(?:software|code|repo|branch|pipeline|ci|pull request|pr\b|deployment|engineering|project)\b.{0,36}\b(?:build|check|test|review|follow[- ]?up)\b|\b(?:build|checks?)\b.{0,16}\b(?:failed|failing|failure|passed|passing|pending|blocked|running)\b/iu;
@@ -260,7 +259,9 @@ export function createProactiveTodoWriter(options: ProactiveTodoWriterOptions) {
         groups.set(todo.targetPath, group);
       }
       if (groups.size === 0) return;
-      const legacyPaths = tree.filter(({ path }) => !path.includes('/') && rootTaskPath.test(path)).map(({ path }) => path);
+      const legacyPaths = tree
+        .filter(({ path }) => (!path.includes('/') && rootTaskPath.test(path)) || legacyInboxPaths.has(path))
+        .map(({ path }) => path);
       const inboxPaths = Object.values(inboxes).filter((path) => available.has(path));
       const files = new Map<string, VaultFile>();
       for (const path of new Set([...inboxPaths, ...legacyPaths])) {

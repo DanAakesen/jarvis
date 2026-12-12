@@ -604,6 +604,49 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             INNER JOIN OPENJSON(@ids) WITH (id uniqueidentifier '$') AS requested ON requested.id = item.id
             WHERE item.owner_object_id = @owner AND item.kind = N'finding';`);
       },
+      async renameEvidenceTaskPaths(moves: readonly { readonly from: string; readonly to: string }[]) {
+        if (moves.length === 0) return 0;
+        const byFrom = new Map(moves.map(({ from, to }) => [from, to]));
+        const transaction = new sql.Transaction(pool);
+        await transaction.begin();
+        try {
+          const request = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, owner);
+          const conditions = moves.map((move, index) => {
+            request.input(`from${index}`, sql.NVarChar(512), move.from);
+            return `CHARINDEX(@from${index}, evidence_json) > 0`;
+          });
+          const rows = await request.query<{ id: string; evidence_json: string | null }>(
+            `SELECT id, evidence_json FROM dbo.proactive_items WITH (UPDLOCK, HOLDLOCK)
+             WHERE owner_object_id = @owner AND evidence_json IS NOT NULL AND (${conditions.join(' OR ')});`,
+          );
+          let updated = 0;
+          for (const row of rows.recordset) {
+            let raw: unknown;
+            try { raw = row.evidence_json ? JSON.parse(row.evidence_json) : null; } catch { continue; }
+            const parsed = parseEvidence(row.evidence_json);
+            let changed = false;
+            const evidence = parsed.evidence.map((entry) => {
+              const nextPath = entry.task ? byFrom.get(entry.task.path) : undefined;
+              if (!nextPath || nextPath === entry.task?.path) return entry;
+              changed = true;
+              return { ...entry, task: { ...entry.task!, path: nextPath } };
+            });
+            if (!changed) continue;
+            const nextJson = Array.isArray(raw) ? JSON.stringify(evidence) : JSON.stringify({ ...parsed, evidence });
+            await new sql.Request(transaction)
+              .input('owner', sql.UniqueIdentifier, owner)
+              .input('id', sql.UniqueIdentifier, row.id)
+              .input('evidence', sql.NVarChar(sql.MAX), nextJson)
+              .query('UPDATE dbo.proactive_items SET evidence_json = @evidence WHERE id = @id AND owner_object_id = @owner;');
+            updated += 1;
+          }
+          await transaction.commit();
+          return updated;
+        } catch (error) {
+          try { await transaction.rollback(); } catch { /* Preserve the store failure. */ }
+          throw error;
+        }
+      },
     },
     runs: {
       async claim({ trigger, slot, now }) {
