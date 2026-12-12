@@ -1960,6 +1960,7 @@ try {
       let spendMonth = monthKey(at);
       const noAdmission = new Error('Reflection did not receive a background slot');
       let reflectionStage = 'read_inputs';
+      const wake = { trigger: 'reflection' as const, ok: false, profile: false, memories: 0, map: false };
       const recordUsage = async (item: FoundryModelUsage) => {
         usage.push(item);
         await recordReflectionUsage(item);
@@ -1967,6 +1968,11 @@ try {
       try {
         const job = createProfileReflectionJob({
           onStage: stage => { reflectionStage = stage; },
+          // Keep completed writes even if a later step of this reflection fails.
+          onChange: change => {
+            if (change === 'memory') wake.memories++;
+            else wake[change] = true;
+          },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
           captureSettings: async () => (await readSettings(settingsStore)).memory,
@@ -2028,6 +2034,7 @@ try {
         });
         const result = await job.run(jobSignal);
         if (result.outcome === 'completed') {
+          wake.ok = true;
           void vaultPiContext?.refreshMap(AbortSignal.timeout(3_000)).catch(() => undefined);
         }
         if (result.outcome === 'idle') return 'idle';
@@ -2044,7 +2051,7 @@ try {
           const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
             usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens).estimatedDkk, 0);
           await proactiveStore.spend.record({
-            runId, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            runId, wake, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
             estimatedDkk, createdAt: new Date(),
           }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));

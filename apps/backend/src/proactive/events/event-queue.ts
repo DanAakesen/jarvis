@@ -100,7 +100,7 @@ export interface BackgroundOutreachDecision {
 }
 
 export const reviewReasons = ['covered', 'unchanged', 'irrelevant', 'no_action'] as const;
-const outreachQuietLabels = {
+export const outreachQuietLabels = {
   covered: 'Already covered.',
   unchanged: 'No material change.',
   irrelevant: 'Irrelevant to the owner.',
@@ -305,7 +305,7 @@ export interface EventQueueStore extends PriorityQueueStore {
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
   /** Gives claimed events back until `retryAt`. `held`, the receipt of a wake that held a message about them, stays on the waiting row. */
-  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string): Promise<void>;
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred', held?: string, noticeBatchId?: string): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -624,16 +624,17 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
         row.processedAt = now;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);
-        row.batchId = batchId ?? null;
+        row.batchId = batchId ?? row.batchId;
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt, reason, held) {
+    async retryLater(ids, retryAt, reason, held, noticeBatchId) {
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || row.processedAt) continue;
         if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         if (held !== undefined) row.outcome = held.slice(0, 400);
+        if (noticeBatchId) row.batchId = noticeBatchId;
         row.claimedUntil = null;
         row.retryAt = retryAt;
       }

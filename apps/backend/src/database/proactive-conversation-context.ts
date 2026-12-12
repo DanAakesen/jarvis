@@ -20,12 +20,19 @@ export function createSqlConversationSelectionStore(
         .input('owner', sql.UniqueIdentifier, ownerObjectId)
         .input('item', sql.UniqueIdentifier, selection.itemId)
         .input('at', sql.DateTime2, selection.selectedAt)
-        .query(`MERGE dbo.proactive_conversation_context WITH (HOLDLOCK) AS target
+        .query(`SET XACT_ABORT ON;
+          BEGIN TRANSACTION;
+          UPDATE dbo.proactive_items SET asked_in_chat_at = COALESCE(asked_in_chat_at, @at),
+            state = CASE WHEN state = N'new' THEN N'seen' ELSE state END
+            WHERE owner_object_id = @owner AND id = @item AND kind = N'finding';
+          IF @@ROWCOUNT <> 1 THROW 51001, 'Finding unavailable', 1;
+          MERGE dbo.proactive_conversation_context WITH (HOLDLOCK) AS target
           USING (SELECT @owner AS owner_object_id) AS source
           ON target.owner_object_id = source.owner_object_id
           WHEN MATCHED THEN UPDATE SET item_id = @item, selected_at = @at
           WHEN NOT MATCHED THEN INSERT (owner_object_id, item_id, selected_at)
-            VALUES (@owner, @item, @at);`);
+            VALUES (@owner, @item, @at);
+          COMMIT TRANSACTION;`);
     },
   };
 }

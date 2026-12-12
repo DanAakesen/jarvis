@@ -2138,6 +2138,7 @@ describe('priority screening before a wake', () => {
       });
       await watched.enqueue(news(1, watched.now()));
       expect(await watched.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+      expect(await watched.proactive.recentWakes(1)).toMatchObject([{ trigger: 'watch', eventCount: 1 }]);
     });
 
     it('lets a scheduled look take the waiting events through screening, which closes what is below the floor', async () => {

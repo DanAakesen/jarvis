@@ -70,6 +70,7 @@ export interface ProfileReflectionOptions {
   readonly generate: (prompt: string, signal: AbortSignal) => Promise<string>;
   readonly recordEmbeddingUsage?: ((inputTokens: number, model: string) => Promise<void>) | undefined;
   readonly now: () => Date;
+  readonly onChange?: (change: 'profile' | 'memory' | 'map') => void;
   readonly onStage?: (stage: 'read_inputs' | 'model_request' | 'validate_proposal' | 'write_profile' | 'save_memory' | 'advance_cursor') => void;
 }
 
@@ -219,6 +220,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       options.onStage?.('write_profile');
       await options.profile.write(proposal.aboutMe.content, proposal.aboutMe.sourceMessageIds, currentProfile);
       profileChanged = true;
+      options.onChange?.('profile');
     }
 
     let memoriesSaved = 0;
@@ -241,7 +243,10 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
         embedding: embedded.embedding,
         embeddingModel: embedded.embedding ? currentEmbedder?.model ?? options.embeddingModel : null,
       }, signal);
-      if (saved.changed) memoriesSaved += 1;
+      if (saved.changed) {
+        memoriesSaved += 1;
+        options.onChange?.('memory');
+      }
     }
     if (mapContext && proposal.vaultMap && options.vaultMap) {
       try {
@@ -252,7 +257,10 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
           const updated = await options.vaultMap.update(
             mapContext.current, mapContext.noteExists, mapContext.sourceHash, next, mapSignal,
           );
-          if (updated.changed && updated.content) await options.vaultMap.indexWritten(updated.content, mapSignal);
+          if (updated.changed) {
+            options.onChange?.('map');
+            if (updated.content) await options.vaultMap.indexWritten(updated.content, mapSignal);
+          }
         }
       } catch {
         // Map refresh is best-effort; the existing reflection still advances normally.

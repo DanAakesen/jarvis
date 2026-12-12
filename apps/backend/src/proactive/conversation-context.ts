@@ -34,7 +34,7 @@ export function createProactiveConversationContext(
       if (!item || item.kind !== 'finding') return false;
       const current = await selections.read();
       const age = current ? now().getTime() - current.selectedAt.getTime() : Infinity;
-      if (current?.itemId.toLowerCase() !== item.id.toLowerCase() || age < 0 || age >= lifetimeMs) {
+      if (!item.conversationState || current?.itemId.toLowerCase() !== item.id.toLowerCase() || age < 0 || age >= lifetimeMs) {
         await selections.select({ itemId: item.id, selectedAt: now() });
       }
       // Refresh an already-running voice session without creating a response or history row.

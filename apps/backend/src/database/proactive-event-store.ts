@@ -719,7 +719,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('reopenable', sql.Bit, reopenable === true)
           .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
           .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
-              outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto
+              outcome = @outcome, batch_id = COALESCE(@batch, batch_id), reopenable = @reopenable, collapsed_into = @collapsedInto
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
         if (!collapsedInto || (rowsAffected[0] ?? 0) === 0) continue;
         await pool.request()
@@ -880,15 +880,16 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }));
     },
 
-    async retryLater(ids, retryAt, reason, held) {
+    async retryLater(ids, retryAt, reason, held, noticeBatchId) {
       for (const id of ids) {
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('retryAt', sql.DateTime2, retryAt).input('deferred', sql.Bit, reason === 'deferred')
           .input('held', sql.NVarChar(400), held?.slice(0, 400) ?? null)
+          .input('noticeBatch', sql.UniqueIdentifier, noticeBatchId ?? null)
           .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
-            claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome)
+            claimed_until = NULL, retry_at = @retryAt, outcome = COALESCE(@held, outcome), batch_id = COALESCE(@noticeBatch, batch_id)
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
       }
     },
