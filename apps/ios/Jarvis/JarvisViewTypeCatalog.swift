@@ -213,6 +213,8 @@ enum JarvisViewTypeCatalog {
         ("JarvisPlusMenuRow", { JarvisPlusMenuRow.Body.self }),
         ("JarvisProactiveArea", { JarvisProactiveArea.Body.self }),
         ("JarvisProactiveSettingsRow", { JarvisProactiveSettingsRow.Body.self }),
+        ("JarvisProactiveWakeRow", { JarvisProactiveWakeRow.Body.self }),
+        ("JarvisProactiveWakesSection", { JarvisProactiveWakesSection.Body.self }),
         ("JarvisProgressTrack", { JarvisProgressTrack.Body.self }),
         ("JarvisReorderSheet", { JarvisReorderSheet.Body.self }),
         ("JarvisReply", { JarvisReply.Body.self }),

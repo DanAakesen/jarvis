@@ -1033,6 +1033,11 @@ public final class JarvisProactiveClient: Sendable {
     private struct ItemsEnvelope: Decodable { let items: JarvisLossyArray<JarvisProactiveItem> }
     private struct RunsEnvelope: Decodable { let runs: JarvisLossyArray<JarvisProactiveRun> }
 
+    /// The same checked read for reads kept in other files (the wake log).
+    func read<Value: Decodable>(_ path: [String], query: [URLQueryItem]) async throws -> Value {
+        try await get(path, query: query)
+    }
+
     private func get<Value: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> Value {
         let response = try await client.performAuthenticatedRequest(
             method: .get,
