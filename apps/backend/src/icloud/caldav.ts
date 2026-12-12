@@ -52,8 +52,8 @@ function props(row: DavRow): Properties {
   return Object.assign({}, ...valid.map((p) => p.prop));
 }
 
-export function unavailable() {
-  return new CalendarError(503, 'iCloud Calendar is unavailable. Refresh before retrying.');
+export function unavailable(appleStatus?: number) {
+  return new CalendarError(503, 'iCloud Calendar is unavailable. Refresh before retrying.', 'unavailable', appleStatus);
 }
 
 // Only Apple discovery may choose a shard. Never follow a redirect with Basic credentials.
@@ -73,7 +73,7 @@ async function boundedText(response: Response) {
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks).toString('utf8');
+      if (done) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
       if ((size += value.length) > 4 * 1024 * 1024) throw unavailable();
       chunks.push(value);
     }
@@ -93,11 +93,11 @@ export class CalDav {
     if (response.ok) return response;
     await response.body?.cancel();
     switch (response.status) {
-      case 401: throw new CalendarError(403, 'Sign in to iCloud again with an app-specific password.', 'needs_sign_in');
-      case 403: throw new CalendarError(403, 'iCloud denied access to this calendar.');
-      case 404: case 410: throw new CalendarError(404, 'iCloud calendar or event no longer exists.');
-      case 409: case 412: throw new CalendarError(409, 'Refresh the calendar to see the current event.');
-      default: throw unavailable();
+      case 401: throw new CalendarError(403, 'Sign in to iCloud again with an app-specific password.', 'needs_sign_in', response.status);
+      case 403: throw new CalendarError(403, 'iCloud denied access to this calendar.', 'unavailable', response.status);
+      case 404: case 410: throw new CalendarError(404, 'iCloud calendar or event no longer exists.', 'unavailable', response.status);
+      case 409: case 412: throw new CalendarError(409, 'Refresh the calendar to see the current event.', 'unavailable', response.status);
+      default: throw unavailable(response.status);
     }
   }
 
@@ -107,7 +107,7 @@ export class CalDav {
       { Depth: String(depth), 'Content-Type': 'application/xml; charset=utf-8' },
       `<${root} ${namespaces}><d:prop>${properties}</d:prop>${filter ?? ''}</${root}>`);
     const text = await boundedText(response);
-    if (response.status !== 207 || /<!DOCTYPE/iu.test(text)) throw unavailable();
+    if (response.status !== 207 || /<!DOCTYPE/iu.test(text)) throw unavailable(response.status);
     const result = xml.parse(text, true).multistatus;
     if (result === undefined || result.response?.length > 1000) throw unavailable();
     return result.response ?? [];
@@ -123,14 +123,14 @@ export class CalDav {
     return rows.flatMap((row) => {
       const p = props(row);
       const types = p.resourcetype;
-      if (!types || (types.calendar === undefined && types.subscribed === undefined)) return [];
+      if (!types || types.calendar === undefined || types.subscribed !== undefined) return [];
       const supported = p['supported-calendar-component-set']?.comp;
       if (supported && !supported.some((item) => item['@_name'] === 'VEVENT')) return [];
       const url = trusted(row.href, home);
       if (!url.pathname.endsWith('/')) url.pathname += '/';
       const rights = p['current-user-privilege-set']?.privilege ?? [];
       const has = (key: string) => rights.some((value) => Object.hasOwn(value, key));
-      const readOnly = types.subscribed !== undefined || !(has('all') || has('write') ||
+      const readOnly = !(has('all') || has('write') ||
         (has('write-content') && has('bind') && has('unbind')));
       const colour = /^#[\da-f]{6}(?:[\da-f]{2})?$/iu.test(p['calendar-color'] ?? '') ? p['calendar-color']!.slice(0, 7) : undefined;
       const hash = createHash('sha256').update(this.account.account.toLowerCase() + '\0' + url.pathname).digest('base64url');
@@ -144,11 +144,13 @@ export class CalDav {
       `<c:time-range start="${stamp(from)}" end="${stamp(to)}"/></c:comp-filter></c:comp-filter></c:filter>`;
     const rows = await this.rows(calendar.url, signal, 1, '<d:getetag/><c:calendar-data/>', filter);
     return rows.map((row) => {
-      const url = trusted(row.href, calendar.url);
-      const file = url.pathname.slice(calendar.url.pathname.length);
-      const { 'calendar-data': text, getetag: etag } = props(row);
-      if (new URL('.', url).href !== calendar.url.href || !/^[A-Za-z0-9_-]{1,59}\.ics$/u.test(file) || !text) throw unavailable();
-      return { file: file.slice(0, -4), text, etag };
+      try {
+        const url = trusted(row.href, calendar.url);
+        const file = url.pathname.slice(calendar.url.pathname.length);
+        const { 'calendar-data': text, getetag: etag } = props(row);
+        if (new URL('.', url).href !== calendar.url.href || !/^[A-Za-z0-9_-]{1,59}\.ics$/u.test(file) || !text) return undefined;
+        return { file: file.slice(0, -4), text, etag };
+      } catch { return undefined; }
     });
   }
 
@@ -163,6 +165,6 @@ export class CalDav {
       'Content-Type': 'text/calendar; charset=utf-8',
     }, text);
     await response.body?.cancel();
-    if (![200, 201, 204].includes(response.status)) throw unavailable();
+    if (![200, 201, 204].includes(response.status)) throw unavailable(response.status);
   }
 }

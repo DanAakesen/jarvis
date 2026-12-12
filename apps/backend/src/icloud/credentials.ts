@@ -10,7 +10,7 @@ export interface ICloudCredentials {
 }
 
 export class CalendarError extends Error {
-  constructor(readonly status: number, message: string, readonly state: ConnectionState = 'unavailable') {
+  constructor(readonly status: number, message: string, readonly state: ConnectionState = 'unavailable', readonly appleStatus?: number) {
     super(message);
   }
 }

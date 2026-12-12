@@ -1,5 +1,5 @@
 import { byStart, calendarFailure, calendarPattern, ICloudCalendar } from '../icloud/calendar.js';
-import { eventParts, isCloud, isCloudEvent } from '../icloud/caldav.js';
+import { isCloud, isCloudEvent } from '../icloud/caldav.js';
 import { CalendarError, type ICloudCredentials } from '../icloud/credentials.js';
 import { calendarLocalTime, localDateTimeUtc, validDateParts } from '../calendar-time.js';
 import { createHash } from 'node:crypto';
@@ -948,8 +948,9 @@ export function createGoogleModule(
   const combined = (events: Record<string, unknown>[], truncated: boolean, limit: number,
     extra: Awaited<ReturnType<ICloudCalendar['agenda']>>) => {
     const merged = extra.events.length ? [...events, ...extra.events].sort(byStart) : events;
-    return { timeZone, events: merged.slice(0, limit), truncated: truncated || merged.length > limit || extra.incomplete,
-      ...(extra.incomplete ? { iCloud: 'unavailable' } : {}) };
+    return { timeZone, events: merged.slice(0, limit), truncated: truncated || merged.length > limit || extra.truncated,
+      ...(extra.unavailable ? { iCloud: 'unavailable' } : {}),
+      ...(extra.incompleteCalendarIds.length ? { incompleteCalendarIds: extra.incompleteCalendarIds } : {}) };
   };
 
   const tools: JarvisTool[] = [
@@ -999,7 +1000,7 @@ export function createGoogleModule(
         if (input?.eventId !== undefined) {
           const selected = string(input.eventId, 'eventId', 1, 1024).replace(/^calendar-event:/u, '');
           if (isCloudEvent(selected) || isCloud(selected)) {
-            try { return await cloud.detail(eventParts(selected).calendarId, selected); }
+            try { return await cloud.reflexDetail(selected, signal); }
             catch { throw new ToolFailure('Cannot read this iCloud event. Refresh the calendar.'); }
           }
           const eventId = providerPathId(selected, 'eventId');
@@ -2628,6 +2629,7 @@ export function createGoogleModule(
           if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
           const events: Record<string, unknown>[] = [];
           const failedCalendarIds: string[] = [];
+          const incompleteCalendarIds: string[] = [];
           let truncated = false;
           results.forEach((result, index) => {
             const calendarId = ids[index] ?? 'primary';
@@ -2638,6 +2640,7 @@ export function createGoogleModule(
             }
             truncated ||= result.value.truncated;
             if (isCloud(calendarId)) {
+              if ('incomplete' in result.value && result.value.incomplete) incompleteCalendarIds.push(calendarId);
               events.push(...result.value.events);
               return;
             }
@@ -2653,7 +2656,12 @@ export function createGoogleModule(
           });
           if (ids.length > 1) events.sort(byStart);
           reply.header('Cache-Control', 'private, no-store');
-          return { timeZone, events, truncated, ...(failedCalendarIds.some(isCloud) ? { iCloud: 'unavailable' } : {}), ...(failedCalendarIds.length ? { failedCalendarIds } : {}) };
+          return {
+            timeZone, events, truncated,
+            ...(incompleteCalendarIds.length ? { incompleteCalendarIds } : {}),
+            ...(failedCalendarIds.some(isCloud) ? { iCloud: 'unavailable' } : {}),
+            ...(failedCalendarIds.length ? { failedCalendarIds } : {}),
+          };
         } catch (error) {
           if (error instanceof CalendarError) return calendarFailure(error, reply);
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });

@@ -6,7 +6,6 @@ import { CalendarError } from './credentials.js';
 
 type Time = InstanceType<typeof ICAL.Time>;
 type Event = InstanceType<typeof ICAL.Event>;
-type Component = InstanceType<typeof ICAL.Component>;
 type Resource = { file: string; text: string; etag: string | undefined };
 
 function zoneOf(event: Event, field: string, value: Time, fallback: string) {
@@ -18,9 +17,15 @@ function zoneOf(event: Event, field: string, value: Time, fallback: string) {
 function instant(value: Time, zone: string) {
   if (value.zone === ICAL.Timezone.utcTimezone) return value.toJSDate();
   const local = value.toString() + (value.isDate ? 'T00:00:00' : '');
-  const date = localDateTimeUtc(local, zone);
-  if (!date) throw unavailable();
-  return date;
+  try {
+    const date = localDateTimeUtc(local, zone);
+    if (!date) throw unavailable();
+    return date;
+  } catch (error) {
+    // ICAL resolves VTIMEZONE against this resource only, including non-IANA names.
+    if (error instanceof RangeError && value.zone.component && value.zone.tzid === zone) return value.toJSDate();
+    throw error;
+  }
 }
 
 function parse(text: string) {
@@ -107,22 +112,58 @@ export function readEvents(resource: Resource, calendar: Collection, timeZone: s
 export function checkWritable(text: string) {
   const data = parse(text);
   if (data.blocked) throw new CalendarError(400, 'Repeating events, invitations, alarms, attachments and duration-based events are read-only in iCloud.');
-  return data;
+  return { ...data, text };
 }
 
-function writeTime(input: string, allDay: boolean, zone: string) {
+function writeTime(input: string, allDay: boolean, zone: string, previous?: Time) {
   if (allDay) return ICAL.Time.fromDateString(input);
   const date = new Date(input);
   if (!Number.isFinite(date.getTime()) || date.getUTCMilliseconds()) throw new CalendarError(400, 'Use whole seconds in iCloud.');
   if (zone === 'UTC') return ICAL.Time.fromJSDate(date, true);
-  const local = new Intl.DateTimeFormat('sv-SE', {
-    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).format(date).replace(' ', 'T');
+  let local: string;
+  try {
+    local = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).format(date).replace(' ', 'T');
+  } catch (error) {
+    if (error instanceof RangeError && previous?.zone.component && previous.zone.tzid === zone) {
+      const value = ICAL.Time.fromJSDate(date, true).convertToZone(previous.zone);
+      if (value.toJSDate().getTime() === date.getTime()) return value;
+    }
+    throw new CalendarError(400, 'Cannot preserve this event’s time zone.');
+  }
   if (localDateTimeUtc(local, zone)?.getTime() !== date.getTime()) throw new CalendarError(400, 'Choose an unambiguous local time.');
   return ICAL.Time.fromDateTimeString(local);
 }
 
-export function serialize(input: Appointment, uid: string, now: Date, timeZone: string, existing?: { root: Component; master: Event }) {
+// Re-emitting a full VCALENDAR through ICAL changes escaping, parameters and folding.
+// Only splice complete logical lines inside the one validated, childless VEVENT.
+function patchEvent(original: string, changes: Map<string, string>) {
+  const refuse = () => new CalendarError(400, 'Cannot safely preserve this iCloud event’s properties.');
+  const begin = /(?<=\n)BEGIN:VEVENT\r?\n/giu;
+  const end = /(?<=\n)END:VEVENT(?=\r?\n)/giu;
+  const first = begin.exec(original);
+  const last = end.exec(original);
+  if (!first || !last || first.index >= last.index || begin.test(original) || end.test(original)) throw refuse();
+  const offset = first.index + first[0].length;
+  const eol = first[0].endsWith('\r\n') ? '\r\n' : '\n';
+  const lines = original.slice(offset, last.index).split(/(?<=\n)(?![ \t])/u);
+  const seen = new Set<string>();
+  const body = lines.map((line) => {
+    if (!line) return '';
+    const key = /^([a-z0-9-]+)[:;]/iu.exec(line)?.[1]?.toLowerCase();
+    if (!key || key === 'begin' || key === 'end') throw refuse();
+    if (!changes.has(key)) return line;
+    if (seen.has(key) && key !== 'x-apple-structured-location') throw refuse();
+    seen.add(key);
+    const replacement = changes.get(key)!;
+    return replacement ? replacement + eol : '';
+  });
+  for (const [key, line] of changes) if (!seen.has(key) && line) body.push(line + eol);
+  return original.slice(0, offset) + body.join('') + original.slice(last.index);
+}
+
+export function serialize(input: Appointment, uid: string, now: Date, timeZone: string, existing?: ReturnType<typeof checkWritable>) {
   const root = existing?.root ?? new ICAL.Component('vcalendar');
   const event = existing?.master ?? new ICAL.Event();
   if (!existing) {
@@ -132,21 +173,35 @@ export function serialize(input: Appointment, uid: string, now: Date, timeZone: 
     root.addSubcomponent(event.component);
   }
   const part = event.component;
+  const changes = new Map<string, string>();
+  const change = (key: string, value: string | Time) => {
+    const property = part.updatePropertyWithValue(key, value);
+    changes.set(key, ICAL.helpers.foldline(property.toICALString()));
+  };
   for (const key of ['dtstart', 'dtend']) {
     const current = part.getFirstProperty(key);
-    const old = current?.getFirstValue();
+    const old = current?.getFirstValue() ?? (existing && key === 'dtend' ? event.endDate : undefined);
     const zone = old instanceof ICAL.Time && !old.isDate ? zoneOf(event, key, old, timeZone) : 'UTC';
-    const value = writeTime(key === 'dtstart' ? input.start : input.end, input.allDay, zone);
+    const requested = key === 'dtstart' ? input.start : input.end;
+    if (old instanceof ICAL.Time && old.isDate === input.allDay &&
+      (old.isDate ? old.toString() === requested : instant(old, zone).getTime() === Date.parse(requested))) continue;
+    const value = writeTime(requested, input.allDay, zone, old instanceof ICAL.Time ? old : undefined);
     const tzid = current?.getParameter('tzid');
     part.removeAllProperties(key);
     const property = part.addPropertyWithValue(key, value);
     if (!input.allDay && typeof tzid === 'string' && zone !== 'UTC') property.setParameter('tzid', tzid);
+    changes.set(key, ICAL.helpers.foldline(property.toICALString()));
   }
   const text = (value: string) => value.replace(/\r\n?/gu, '\n');
-  event.summary = text(input.subject.trim());
-  if (input.description !== undefined) event.description = text(input.description);
-  if (input.location !== undefined) event.location = text(input.location);
-  if (input.transparency !== undefined) part.updatePropertyWithValue('transp', input.transparency === 'free' ? 'TRANSPARENT' : 'OPAQUE');
-  for (const key of ['dtstamp', 'last-modified']) part.updatePropertyWithValue(key, ICAL.Time.fromJSDate(now, true));
-  return root.toString() + '\r\n';
+  if (!existing || input.subject !== (event.summary || '(No title)')) change('summary', text(input.subject.trim()));
+  if (input.description !== undefined && text(input.description) !== (event.description ?? '')) change('description', text(input.description));
+  if (input.location !== undefined && text(input.location) !== (event.location ?? '')) {
+    change('location', text(input.location));
+    changes.set('x-apple-structured-location', '');
+  }
+  const transparency = input.transparency === 'free' ? 'TRANSPARENT' : 'OPAQUE';
+  if (input.transparency !== undefined && transparency !== (part.getFirstPropertyValue('transp') ?? 'OPAQUE')) change('transp', transparency);
+  if (existing && !changes.size) return existing.text;
+  for (const key of ['dtstamp', 'last-modified']) change(key, ICAL.Time.fromJSDate(now, true));
+  return existing ? patchEvent(existing.text, changes) : root.toString() + '\r\n';
 }

@@ -2317,7 +2317,7 @@ describe('iCloud in the owner Calendar API', () => {
       ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
       ['holiday', hold('holiday', 'DTSTART;VALUE=DATE:20260329\nDTEND;VALUE=DATE:20260331')],
     ]);
-    const state = { stored: undefined as Account | undefined, down: false, revoked: false, race: false, unsafe: false, discoveries: 0 };
+    const state = { stored: undefined as Account | undefined, down: false, revoked: false, race: false, unsafe: false, discoveries: 0, elapsed: 0 };
     const writes: string[] = [];
     let version = 1;
     const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
@@ -2336,7 +2336,8 @@ describe('iCloud in the owner Calendar API', () => {
           return multi(row('/', `<d:current-user-principal><d:href>${state.unsafe ? 'https://other.invalid' : ''}/principal/</d:href></d:current-user-principal>`));
         }
         if (url.pathname === '/principal/') return multi(row(url.pathname, '<c:calendar-home-set><d:href>https://p01-caldav.icloud.com/home/</d:href></c:calendar-home-set>'));
-        return multi(['family', 'shared'].map((name) => row(`/home/${name}/`, `<d:displayname>${name}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+        return multi(row('/home/feed/', '<d:resourcetype><c:calendar/><c:subscribed/></d:resourcetype>') +
+          ['family', 'shared'].map((name) => row(`/home/${name}/`, `<d:displayname>${name}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
           <d:current-user-privilege-set><d:privilege><d:${name === 'family' ? 'write' : 'read'}/></d:privilege></d:current-user-privilege-set>`)).join(''));
       }
       const etag = `"v${version}"`;
@@ -2357,7 +2358,7 @@ describe('iCloud in the owner Calendar API', () => {
       return new Response(null, { status: 204 });
     };
     const module = createGoogleModule(google.client, {
-      timeZone: 'Europe/Copenhagen', now, iCloudFetch: server,
+      timeZone: 'Europe/Copenhagen', now: () => new Date(now().getTime() + state.elapsed), iCloudFetch: server,
       iCloudCredentials: store ?? {
         read: async () => state.stored,
         async saveVerified(value) { state.stored = value; },
@@ -2415,7 +2416,7 @@ describe('iCloud in the owner Calendar API', () => {
     expect(shared.readOnly).toBe(true);
     const url = base + window + '&calendarIds=primary,' + family.id + ',' + shared.id;
     const result = await get(url);
-    expect(state.discoveries).toBe(2);
+    expect(state.discoveries).toBe(1);
     expect(result.events.map((row: Json) => row.start)).toEqual([
       '2026-03-28', '2026-03-28T08:00:00.000Z', '2026-03-29', '2026-03-29T07:00:00.000Z', '2026-03-30T07:00:00.000Z',
     ]);
@@ -2437,8 +2438,77 @@ describe('iCloud in the owner Calendar API', () => {
     const remove = module.tools.find((item) => item.name === 'calendar_delete_event')!;
     await expect(remove.execute({ eventId: reference }, {} as FastifyRequest, AbortSignal.timeout(5000))).rejects.toThrow('iCloud');
     state.down = true;
+    state.elapsed += 61_000;
     expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
     expect(await get(url)).toMatchObject({ events: [{ id: 'g' }], failedCalendarIds: [family.id, shared.id], iCloud: 'unavailable' });
+  });
+
+  it('edits an untitled Apple event without rewriting its embedded zone, folded location or other properties', async ({ onTestFinished }) => {
+    const { app, calendars, get, files } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    const structured = 'X-APPLE-STRUCTURED-LOCATION;X-ADDRESS="Oak Road\\\\nTown";\r\n X-TITLE=Park:geo:55.1,10.2\r\n';
+    const original = [
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VTIMEZONE', 'TZID:Fixture Standard Time',
+      'BEGIN:STANDARD', 'DTSTART:19700101T000000', 'TZOFFSETFROM:+0300', 'TZOFFSETTO:+0300',
+      'END:STANDARD', 'END:VTIMEZONE', 'BEGIN:VEVENT', 'UID:apple',
+      'DTSTART;TZID="Fixture Standard Time":20260329T120000', 'DTEND;TZID="Fixture Standard Time":20260329T130000',
+      'DTSTAMP:20260101T000000Z', 'LAST-MODIFIED:20260101T000000Z', 'DESCRIPTION:Before',
+      'LOCATION:Park', structured + 'URL:https://example.invalid/day', 'X-FIXTURE;FLAG="A":one\\ntwo',
+      'END:VEVENT', 'END:VCALENDAR', '',
+    ].join('\r\n');
+    files.set('apple', original);
+    const page = await get(base + window + '&calendarIds=' + family.id);
+    const row = page.events.find((item: Json) => item.subject === '(No title)');
+    expect(row.start).toBe('2026-03-29T09:00:00.000Z');
+    const url = base + '/' + row.id;
+    const edit = async (location: string) => {
+      const { event } = await get(url + '?calendarId=' + family.id);
+      const response = await app.inject({ method: 'PATCH', url, headers: { ...owner, 'if-match': event.etag },
+        payload: { subject: event.subject, start: event.start, end: event.end, calendarId: family.id,
+          allDay: false, location, description: 'After', transparency: event.transparency } });
+      expect(response.statusCode).toBe(204);
+    };
+    await edit('Park');
+    const expected = original.replaceAll('20260101T000000Z', '20261123T071500Z').replace('DESCRIPTION:Before', 'DESCRIPTION:After');
+    expect(files.get('apple')).toBe(expected);
+    await edit('Beach');
+    expect(files.get('apple')).toBe(expected.replace(structured, '').replace('LOCATION:Park', 'LOCATION:Beach'));
+  });
+
+  it('keeps good events and identifies only the incomplete calendar when a resource cannot be read', async ({ onTestFinished }) => {
+    const { app, calendars, get, files } = fixture();
+    onTestFinished(() => app.close());
+    const [, family, shared] = await calendars();
+    for (const [file, text] of [
+      ['invalid', 'broken'], ['unknown', hold('unknown', 'DTSTART;TZID=Unknown/Zone:20260329T080000')],
+      ['bad.name', hold('unsupported', 'DTSTART:20260329T120000Z')],
+    ] as const) {
+      files.set(file, text);
+      const result = await get(base + window + '&calendarIds=' + family.id + ',' + shared.id);
+      expect(result).toMatchObject({ truncated: true, incompleteCalendarIds: [family.id] });
+      expect(result.failedCalendarIds).toBeUndefined();
+      expect(result.events.map((row: Json) => row.subject)).toEqual(['daily', 'holiday', 'daily', 'daily']);
+      files.delete(file);
+    }
+  });
+
+  it('refuses both edit and delete on a single event with an alarm or attendee', async ({ onTestFinished }) => {
+    const { app, calendars, get, files, writes } = fixture();
+    onTestFinished(() => app.close());
+    const [, family] = await calendars();
+    for (const extra of ['BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM', 'ATTENDEE:mailto:guest@example.invalid']) {
+      files.set('busy', hold('busy', 'DTSTART:20260329T110000Z\nDTEND:20260329T120000Z\n' + extra));
+      const page = await get(base + window + '&calendarIds=' + family.id);
+      const row = page.events.find((item: Json) => item.subject === 'busy');
+      expect(row.readOnly).toBe(true);
+      const url = base + '/' + row.id;
+      const headers = { ...owner, 'if-match': row.etag };
+      expect((await app.inject({ method: 'PATCH', url, headers,
+        payload: { calendarId: family.id, subject: 'Moved', start: row.start, end: row.end, allDay: false } })).statusCode).toBe(400);
+      expect((await app.inject({ method: 'DELETE', url: url + '?calendarId=' + family.id, headers })).statusCode).toBe(400);
+    }
+    expect(writes).toEqual([]);
   });
 
   it('retains the calendar date and named zone on a move across the spring clock change', async ({ onTestFinished }) => {
