@@ -53,6 +53,7 @@ function setup(options: {
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
   readLooseEnds?: BrainOptions['readLooseEnds'];
+  isLiveSourceTextUnavailable?: BrainOptions['isLiveSourceTextUnavailable'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
@@ -94,6 +95,7 @@ function setup(options: {
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
     ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
+    ...(options.isLiveSourceTextUnavailable ? { isLiveSourceTextUnavailable: options.isLiveSourceTextUnavailable } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   const ready = (async () => {
@@ -848,9 +850,53 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     for (const n of [120, 121, 122]) await t.enqueue(event(n));
     expect((await t.tick()).outcome).toBe('done');
     const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
-    expect(settled).toEqual(new Map([[ids.get('Meeting 120 changed'), 'background_outreach:sent'], [ids.get('Meeting 122 changed'), 'background_outreach:sent']]));
+    expect(settled).toEqual(new Map([
+      [ids.get('Meeting 120 changed'), 'background_outreach:sent'],
+      [ids.get('Meeting 122 changed'), 'background_outreach:quiet:not_worth_message'],
+    ]));
     const returned = (await t.queue.explain({ limit: 10 })).find(row => row.id === ids.get('Meeting 121 changed'));
     expect(returned).toMatchObject({ processedAt: null, outcome: 'background_outreach:held:missing_evidence:no_match' });
+  });
+
+  it('records per-event outcomes in a mixed calendar and X watch wake so uncited or text-lost X matches are never stamped sent (#2462)', async () => {
+    const ids = new Map<string, string>();
+    let seenWake = '';
+    const t = setup({
+      isLiveSourceTextUnavailable: (item) => item.detail.postId === 'lost-post',
+      decide: async ({ body, run }) => {
+        seenWake = body;
+        for (const entry of run.evidence ?? []) if (entry.ref) ids.set(entry.label, entry.ref);
+        const calendarOnly = (run.evidence ?? []).filter(entry => entry.label === 'Calendar item cancelled');
+        await t.comms.send({ text: 'Your afternoon calendar item was cancelled.', evidence: calendarOnly }, run, signal());
+        run.inboxEventIds = [ids.get('Watched account post 3')!];
+        return { text: 'Calendar cancellation sent; watched post 1 was off-interest, watched post 2 had no live text, watched post 3 went to Inbox only.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+      },
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue({ ...event(201, 'calendar'), kind: 'event.cancelled', summary: 'Calendar item cancelled' });
+    await t.enqueue({
+      ...event(202, 'x'), kind: 'watch.matched', summary: 'Watched account post 1',
+      detail: { postId: 'reviewed-post', delivery: 'push', semanticReviewCandidate: true },
+    });
+    await t.enqueue({
+      ...event(203, 'x'), kind: 'watch.matched', summary: 'Watched account post 2',
+      detail: { postId: 'lost-post', delivery: 'push', semanticReviewCandidate: true },
+    });
+    await t.enqueue({
+      ...event(204, 'x'), kind: 'watch.matched', summary: 'Watched account post 3',
+      detail: { postId: 'inbox-post', delivery: 'inbox', semanticReviewCandidate: true },
+    });
+    expect((await t.tick()).outcome).toBe('done');
+    expect(seenWake).toContain('X watch rule:');
+    const settled = new Map(settles.mock.calls.flatMap(([items]) => items.map(item => [item.id, item.outcome])));
+    expect(settled).toEqual(new Map([
+      [ids.get('Calendar item cancelled'), 'background_outreach:sent'],
+      [ids.get('Watched account post 1'), 'background_outreach:quiet:not_worth_message'],
+      [ids.get('Watched account post 2'), 'background_outreach:quiet:text_unavailable'],
+      [ids.get('Watched account post 3'), 'background_outreach:quiet:inbox_only'],
+    ]));
+    expect(await t.queue.lastOutreach()).toMatchObject({ outcome: 'sent' });
   });
 
   it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {

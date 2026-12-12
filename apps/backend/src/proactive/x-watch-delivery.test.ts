@@ -53,10 +53,15 @@ it('queues only the metadata of an ordinary match and never bookmarks it or send
   await service({ ...notice, push: true }, signal);
   expect(create).not.toHaveBeenCalled();
   expect(push).not.toHaveBeenCalled();
-  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: 'watch.matched', detail: {
-    postId: '12345', url: 'https://x.com/i/web/status/12345', watchIds: ['person', 'topic'], delivery: 'inbox',
-  } }));
-  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.objectContaining({ delivery: 'push' }) }));
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+    kind: 'watch.matched',
+    signals: expect.objectContaining({ ownerDirect: true }),
+    detail: { postId: '12345', url: 'https://x.com/i/web/status/12345', watchIds: ['person', 'topic'], delivery: 'inbox' },
+  }));
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({
+    signals: expect.objectContaining({ ownerDirect: true, importance: 'high' }),
+    detail: expect.objectContaining({ delivery: 'push' }),
+  }));
   // Posts of the same watches fold together in a busy day; another watch has its own group.
   await service({ ...notice, id: '12346', watchIds: ['topic', 'person'] }, signal);
   await service({ ...notice, id: '12347', watchIds: ['other'] }, signal);

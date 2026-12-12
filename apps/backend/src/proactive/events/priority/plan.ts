@@ -123,13 +123,19 @@ export function closeBlock(
  * score that is missing, came from the fallback, is not stored or belongs to a row that waited before scoring began never
  * makes an event wait: it wakes PI as before. Waiting never closes an event.
  */
+/** An X watch review candidate carries transient live post text (15m in-memory TTL), so holding it for later loses the text. */
+const needsImmediateXReview = (event: CloseCandidate) =>
+  event.source === 'x' && event.kind === 'watch.matched' && event.detail?.delivery !== 'already_notified';
+
 export function wakeDecision(
   event: CloseCandidate,
   policy: Pick<PlanPolicy, 'wakeScore' | 'targetMinutes' | 'soonMinutes'>,
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
 ): WakeDecision {
-  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore) return { decision: 'wake' };
+  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore || needsImmediateXReview(event)) {
+    return { decision: 'wake' };
+  }
   if (!concernsOwner(event)) return { decision: 'wait' };
   let forcedAt = event.receivedAt.getTime() + Math.max(0, policy.targetMinutes - FORCED_WAKE_MARGIN_MINUTES) * MINUTE_MS;
   const subjectAt = event.signals?.subjectAt?.getTime();

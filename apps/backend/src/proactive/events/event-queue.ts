@@ -98,11 +98,34 @@ export interface BackgroundOutreachDecision {
   readonly reason?: string;
 }
 
+const outreachQuietLabels = {
+  not_worth_message: 'Reviewed in a wake without a message about this event.',
+  text_unavailable: 'The transient source text was no longer available when the wake ran.',
+  inbox_only: 'Delivered to the owner’s Inbox only without a Chat message.',
+  morning_check_in: 'Reviewed during the morning check-in without an event-specific message.',
+  action_only: 'Handled by a durable action without an event-specific message.',
+} as const;
+export type OutreachQuietReason = keyof typeof outreachQuietLabels;
+export const outreachQuietReasons = Object.keys(outreachQuietLabels) as readonly OutreachQuietReason[];
+
+function knownQuietReason(reason: string | undefined): OutreachQuietReason | undefined {
+  return reason !== undefined && Object.hasOwn(outreachQuietLabels, reason) ? reason as OutreachQuietReason : undefined;
+}
+
 export function backgroundOutreachReceipt(outcome: 'held', reason: OutreachHoldReason, code?: OutreachRefusalCode): string;
-export function backgroundOutreachReceipt(outcome: 'sent' | 'quiet'): string;
-export function backgroundOutreachReceipt(outcome: BackgroundOutreachOutcome, reason?: OutreachHoldReason, code?: OutreachRefusalCode): string {
-  if (outcome !== 'held') return `background_outreach:${outcome}`;
-  const held = reason ?? 'delivery_error';
+export function backgroundOutreachReceipt(outcome: 'quiet', reason?: OutreachQuietReason): string;
+export function backgroundOutreachReceipt(outcome: 'sent'): string;
+export function backgroundOutreachReceipt(
+  outcome: BackgroundOutreachOutcome,
+  reason?: OutreachHoldReason | OutreachQuietReason,
+  code?: OutreachRefusalCode,
+): string {
+  if (outcome === 'sent') return 'background_outreach:sent';
+  if (outcome === 'quiet') {
+    const quiet = knownQuietReason(reason);
+    return quiet ? `background_outreach:quiet:${quiet}` : 'background_outreach:quiet';
+  }
+  const held = (reason && Object.hasOwn(outreachHoldLabels, reason) ? reason as OutreachHoldReason : undefined) ?? 'delivery_error';
   const known = knownRefusalCode(held, code);
   return `background_outreach:held:${held}${known ? `:${known}` : ''}`;
 }
@@ -116,7 +139,11 @@ export function digestHeldReceipt(reason: OutreachHoldReason, code?: OutreachRef
 export function backgroundOutreachDecision(at: Date, stored: string | null): BackgroundOutreachDecision | null {
   const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
   if (prefix !== 'background_outreach' || extra.length > 0) return null;
-  if (outcome === 'sent' || outcome === 'quiet') return reason === undefined && code === undefined ? { at, outcome } : null;
+  if (outcome === 'sent') return reason === undefined && code === undefined ? { at, outcome } : null;
+  if (outcome === 'quiet') {
+    if (code !== undefined) return null;
+    return reason === undefined || knownQuietReason(reason) !== undefined ? { at, outcome } : null;
+  }
   if (outcome !== 'held' || !reason || !Object.hasOwn(outreachHoldLabels, reason)) return null;
   if (code !== undefined && !knownRefusalCode(reason as OutreachHoldReason, code)) return null;
   return { at, outcome, reason: outreachHoldLabels[reason as OutreachHoldReason] };
@@ -131,8 +158,18 @@ export function withoutRefusalCode(stored: string | null): string | null {
 }
 
 /** What counts, when learning which classes of event the owner wants to hear about, as a message sent or as silence. */
-export const sentOutcomes = [backgroundOutreachReceipt('sent'), 'digest sent outreach'] as const;
-export const quietOutcomes = [backgroundOutreachReceipt('quiet'), 'digest chose silence'] as const;
+export const sentOutcomes = [
+  backgroundOutreachReceipt('sent'),
+  backgroundOutreachReceipt('quiet', 'inbox_only'),
+  'digest sent outreach',
+] as const;
+export const quietOutcomes = [
+  backgroundOutreachReceipt('quiet'),
+  backgroundOutreachReceipt('quiet', 'not_worth_message'),
+  backgroundOutreachReceipt('quiet', 'morning_check_in'),
+  backgroundOutreachReceipt('quiet', 'action_only'),
+  'digest chose silence',
+] as const;
 
 export function trackedOutcome(stored: string | null): 'sent' | 'quiet' | undefined {
   if (stored === null) return undefined;
@@ -692,10 +729,14 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       return last;
     },
     async lastOutreach() {
+      const rank = (outcome: BackgroundOutreachOutcome) => outcome === 'sent' ? 0 : outcome === 'held' ? 1 : 2;
       let last: BackgroundOutreachDecision | null = null;
       for (const row of rows.values()) {
-        if (row.processedAt && (!last || row.processedAt > last.at)) {
-          last = backgroundOutreachDecision(row.processedAt, row.outcome) ?? last;
+        if (!row.processedAt) continue;
+        const next = backgroundOutreachDecision(row.processedAt, row.outcome);
+        if (!next) continue;
+        if (!last || next.at > last.at || (next.at.getTime() === last.at.getTime() && rank(next.outcome) < rank(last.outcome))) {
+          last = next;
         }
       }
       return last;

@@ -203,4 +203,19 @@ describe('the first look', () => {
       .toEqual(['wake', 'wake', 'wake', 'wake', 'wait']);
     expect(decisionOf(planQueue([plain], policy, NOW, { allowWait: false }), plain.id)).toBe('wake');
   });
+
+  it('wakes PI immediately for a matched X watch candidate even on a low model score, while leaving already-notified reset echoes to wait', () => {
+    const xCandidate = scored(10, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
+      signals: { ownerDirect: true, importance: 'high' },
+      detail: { postId: 'post-1', delivery: 'push', semanticReviewCandidate: true },
+    });
+    const xAlreadyNotified = scored(10, {
+      source: 'x', kind: 'watch.matched', receivedAt: minutesBefore(1),
+      detail: { postId: 'post-2', delivery: 'already_notified' },
+    });
+    const plan = planQueue([xCandidate, xAlreadyNotified], policy, NOW);
+    expect(decisionOf(plan, xCandidate.id)).toBe('wake');
+    expect(decisionOf(plan, xAlreadyNotified.id)).toBe('wait');
+  });
 });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   backgroundOutreachDecision, backgroundOutreachReceipt, digestDecision, digestHeldReceipt,
-  outreachRefusalCodes, outreachRefusalReason, withoutRefusalCode,
+  outreachQuietReasons, outreachRefusalCodes, outreachRefusalReason, trackedOutcome, withoutRefusalCode,
 } from './event-queue.js';
 
 const at = new Date('2026-11-16T10:00:00Z');
@@ -55,5 +55,19 @@ describe('outreach hold receipts', () => {
     expect(withoutRefusalCode('digest outreach held:missing_evidence:no_match')).toBe('digest outreach held:missing_evidence:no_match');
     expect(withoutRefusalCode('background_outreach:held:missing_evidence:invented')).toBe('background_outreach:held:missing_evidence:invented');
     expect(withoutRefusalCode(null)).toBeNull();
+  });
+
+  it('stores per-event quiet reasons within 64 chars, parses them as quiet without breaking clients, and keeps text_unavailable neutral in track record', () => {
+    for (const reason of outreachQuietReasons) {
+      const receipt = backgroundOutreachReceipt('quiet', reason);
+      expect(receipt).toBe(`background_outreach:quiet:${reason}`);
+      expect(receipt.length).toBeLessThanOrEqual(REASON_COLUMN);
+      expect(backgroundOutreachDecision(at, receipt)).toEqual({ at, outcome: 'quiet' });
+    }
+    expect(backgroundOutreachDecision(at, 'background_outreach:quiet:invented')).toBeNull();
+    expect(backgroundOutreachDecision(at, 'background_outreach:quiet:not_worth_message:extra')).toBeNull();
+    expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'not_worth_message'))).toBe('quiet');
+    expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'inbox_only'))).toBe('sent');
+    expect(trackedOutcome(backgroundOutreachReceipt('quiet', 'text_unavailable'))).toBeUndefined();
   });
 });

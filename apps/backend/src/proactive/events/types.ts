@@ -64,6 +64,8 @@ export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
   // Urgent GitHub: a failed Deploy run, and a failed CI check on the default branch (its producer only reports those).
   { source: 'github', kinds: ['workflow_run.failure'], detailFlag: 'deployment' },
   { source: 'github', kinds: ['check_run.failure'] },
+  // Owner-configured X watches carry transient live post text (15m TTL) and need prompt review without daily-budget holds (#2462).
+  { source: 'x', kinds: ['watch.matched'] },
 ];
 
 function matchesOwnerRule(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>, rule: OwnerEventRule): boolean {
