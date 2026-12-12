@@ -163,7 +163,7 @@ export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
   readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
@@ -641,6 +641,7 @@ export function createBrain(options: BrainOptions) {
           // The message, the outbox row and the coverage of these receipts commit together, so a failure here leaves them all pending.
           const receipt = await options.comms.send({ ...receiptMessage(group, delivery), actionClaimToken: claimToken },
             { runId: claimed.runId, sent: [], actions: [...kept], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+          if (receipt.delivery !== 'existing') await recordTurnDelivery(claimed.runId, 1);
           delivered += group.actions.length;
           rememberDelivered(group.actions);
           log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
@@ -662,6 +663,12 @@ export function createBrain(options: BrainOptions) {
           failure: error instanceof BrainCommsRefusal ? error.reason : 'delivery_error' });
       }
     }
+  }
+
+  async function recordTurnDelivery(activationId: string, addedPushes: number): Promise<void> {
+    if (addedPushes <= 0 || !options.piStore.recordTurnDelivery) return;
+    await options.piStore.recordTurnDelivery(activationId, addedPushes, AbortSignal.timeout(10_000))
+      .catch(() => log('warn', { reason: 'turn_delivery_record_failed' }));
   }
 
   async function notifyDurableActions(outcome: PiBrainRunResult): Promise<void> {
@@ -1011,7 +1018,9 @@ export function createBrain(options: BrainOptions) {
         ...(digest ? { digestWindow: digest } : {}),
       }, settings),
     }, signal);
+    const sentBeforeDelivery = outcome.run.sent.length;
     await notifyDurableActions(outcome);
+    await recordTurnDelivery(outcome.run.runId, outcome.run.sent.length - sentBeforeDelivery);
     const at = now();
     // Reconcile the provisional worst case even when the provider returned zero tokens.
     await proactive.spend.record({
@@ -1153,6 +1162,7 @@ export function createBrain(options: BrainOptions) {
         allowQuiet: claim.run.trigger === 'manual',
       }, settings),
     }, signal);
+    const sentBeforeDelivery = outcome.run.sent.length;
     const at = now();
     let morningFailure: BrainLogReason | undefined;
     let morningMessageSent = false;
@@ -1217,6 +1227,7 @@ export function createBrain(options: BrainOptions) {
       morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
     }
     await notifyDurableActions(outcome);
+    await recordTurnDelivery(outcome.run.runId, outcome.run.sent.length - sentBeforeDelivery);
     const succeeded = outcome.ok && morningFailure === undefined;
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {

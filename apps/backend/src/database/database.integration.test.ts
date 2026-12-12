@@ -738,11 +738,21 @@ describe('real SQL Server migration contract', () => {
         expect(await store.recentTurns(1, chatKinds, signal)).toHaveLength(1);
 
         // The brain's wakes are a kind of their own: they never count against the chat cap, nor show as the last chat turn.
-        await store.recordTurn({ ...turn, kind: 'brain', messageId: null, costDkk: 0.2 }, signal);
+        const activationId = randomUUID();
+        await store.recordTurn({
+          ...turn, kind: 'brain', messageId: null, costDkk: 0.2,
+          activationId, activationType: 'scheduled', pushCount: 0, activationResult: 'silence',
+        }, signal);
         expect((await store.spendSince(new Date(Date.now() - 60_000), chatKinds, signal)).turns).toBe(2);
         expect(await store.spendSince(new Date(Date.now() - 60_000), ['brain'], signal)).toMatchObject({ turns: 1 });
         expect(await store.lastTurn(chatKinds, signal)).toMatchObject({ kind: 'warm' });
-        expect(await store.lastTurn(['brain'], signal)).toMatchObject({ kind: 'brain', costDkk: 0.2 });
+        expect(await store.lastTurn(['brain'], signal)).toMatchObject({
+          kind: 'brain', costDkk: 0.2, activationId, pushCount: 0, activationResult: 'silence',
+        });
+        await store.recordTurnDelivery(activationId, 1, signal);
+        expect(await store.lastTurn(['brain'], signal)).toMatchObject({
+          kind: 'brain', activationId, pushCount: 1, activationResult: 'push',
+        });
 
         expect(await store.readBrainSwitch(owner, signal)).toEqual({ enabled: false, updatedAt: null });
         await store.writeBrainSwitch(owner, true, at, signal);

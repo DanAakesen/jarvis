@@ -60,6 +60,8 @@ const toRow = (row: ConversationRecord): PiConversationRow => ({
   agentName: row.agent_name, conversationId: row.conversation_id, warmedAt: row.warmed_at, contextHash: row.context_hash,
 });
 
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
 /** Azure SQL implementation of the PI conversation binding and turn ledger (migration 0086). */
 export function createPiStore(pool: sql.ConnectionPool): PiStore {
   return {
@@ -130,6 +132,16 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
           @activationId, @activationType, @activationSource, @slotKey, @stateRevision, @staleSources,
           @toolCount, @actionCount, @pushCount, @activationResult
         );`, signal);
+    },
+    async recordTurnDelivery(activationId, addedPushes, signal) {
+      if (!Number.isInteger(addedPushes) || addedPushes <= 0 || !uuidPattern.test(activationId)) return;
+      await query(pool.request()
+        .input('activationId', sql.UniqueIdentifier, activationId)
+        .input('added', sql.Int, addedPushes),
+      `UPDATE dbo.pi_turn
+          SET push_count = push_count + @added,
+              activation_result = CASE WHEN outcome = 'ok' THEN 'push' ELSE activation_result END
+        WHERE activation_id = @activationId;`, signal);
     },
     async spendSince(from, kinds, signal) {
       const result = await query<{ cost: number | null; turns: number }>(
