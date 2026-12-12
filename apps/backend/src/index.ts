@@ -178,6 +178,9 @@ import { createSqlOperationalDocuments } from './database/operational-documents.
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
+import { createAzureCostReader } from './operations/azure-cost.js';
+import { createGitHubBillingReader } from './operations/github-billing.js';
+import { createUsageBilling } from './core/usage-billing.js';
 import { createGoogleApiClient } from './google/api-client.js';
 import { createWorkCalendarMirrorRunner, workMirrorNeedsBackfill } from './google/calendar-mirror.js';
 import { createGoogleTokenProvider, type GoogleOAuthCredentials } from './google/oauth.js';
@@ -1723,6 +1726,31 @@ try {
     }, 'voice.credential_refresh_failed');
   }) : undefined;
   watchSpeechToken?.warm();
+  // Usage: the Azure bill and GitHub limits (#2300). The same identity and resource group as the daily cost push.
+  const usageBillingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
+  const usageBillingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
+  const usageTimeZone = config.googleTimeZone ?? 'Europe/Copenhagen';
+  const usageBilling = createUsageBilling({
+    timeZone: usageTimeZone,
+    azure: createAzureCostReader({
+      ...(credential && usageBillingSubscription && usageBillingGroup ? {
+        billScope: '/subscriptions/' + encodeURIComponent(usageBillingSubscription) +
+          '/resourceGroups/' + encodeURIComponent(usageBillingGroup),
+      } : {}),
+      ...(credential && config.monthlyBudgetResourceId ? { budgetResourceId: config.monthlyBudgetResourceId } : {}),
+      timeZone: usageTimeZone,
+      getToken: async signal => {
+        const token = await credential?.getToken('https://management.azure.com/.default', { abortSignal: signal });
+        if (!token) throw new Error('Azure identity unavailable');
+        return token.token;
+      },
+    }),
+    github: createGitHubBillingReader({
+      ...(config.githubUsage?.token ? { token: config.githubUsage.token } : {}),
+      included: config.githubUsage?.included ?? {},
+    }),
+    onRefreshFailed: (key, error) => logger.warn({ ...safeErrorFields(error), part: key.split(':')[0] }, 'usage.billing_refresh_failed'),
+  });
   const app = buildApp(config, logger, {
     piAuth,
     ...(appleMapsServer ? { appleMapsServer } : {}),
@@ -1801,6 +1829,7 @@ try {
       ...(usageStore ? { usageStore } : {}),
     } : {}),
     ...(database ? { backgroundJobStore: createBackgroundJobStore(database.pool) } : {}),
+    usageBilling,
     ...(activityKit ? { activityKit } : {}),
     ...(approvalNotifications ? { approvalNotifications } : {}),
     ...(notifyApproval ? { notifyApproval } : {}),

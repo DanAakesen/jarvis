@@ -45,6 +45,18 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
   GPT-Live upstream sends `session.input_transcript.delta`, `session.delegation.created`,
   `session.output_transcript.delta` and `session.output_audio.delta`; this route does not
   send Realtime `speech_started` / `speech_stopped` or `response.done`.
+- Tool activity, for the orb's acting state. While PI runs a tool on a delegated turn the relay sends
+  `{"type":"jarvis.voice.tool.started","toolCallId":"tool_<32 hex>","running":1}` and later exactly one
+  `{"type":"jarvis.voice.tool.finished","toolCallId":"<the same id>","running":0}`. `running` is how many
+  tools are still running after that event, so the client shows acting while the last tool event's `running`
+  is above 0. A tool that returns, fails or times out, a turn superseded by a newer request and a call that
+  ends all send the finish; at a call end it comes before `jarvis.session.ended` or `.failed`. No start is
+  sent once the session is ending, and no finish without its start. The events carry no tool name, arguments
+  or results. A reconnected session starts at zero. They are side messages: nothing waits on them.
+- Unknown server events: the relay sends tool activity to every client without an opt-in, because the
+  current iPhone (and the Watch through it), Windows and web clients ignore a server event whose `type` they
+  do not know. Every client must keep doing so; a new server event that an older build could not ignore
+  needs an opt-in instead. (The `/voice` URL takes no query, so an opt-in would be a client event.)
 - A response completion marks the end of its audio stream, not a saved reply.
   The client's Speaking status lasts until the matching local playback drains
   or is cancelled, then reflects relay Thinking or Listening. A played buffer
@@ -437,6 +449,25 @@ The [Gym chat tools](../../apps/backend/src/health/tools/gym.ts) (`gym_sessions`
 ## 14. Usage, Status and Proactive
 
 `GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
+
+### Azure bill and GitHub limits
+
+Two owner-only, read-only routes for the Azure and GitHub views of Usage on iPhone and Windows. Both answer `200` with `Cache-Control: no-store`; a part that cannot be read is a state inside the body, never an error status (`401` only without sign-in, `400` for an unknown query value). Every part has one of three shapes:
+
+- `{status: 'ok', fetchedAt, stale, refreshError?, ...data}`: `fetchedAt` is when the server read it (show its age). `stale: true` means it is older than the cache lifetime (Azure 1 hour, GitHub 15 minutes) and a refresh is running or failed; `refreshError` is a plain sentence when the last refresh failed.
+- `{status: 'not_connected', reason, checkedAt}`: a setting or permission is missing; show `reason` as it is (for example that the identity needs the Cost Management Reader role, or that the GitHub token needs the Plan permission).
+- `{status: 'unavailable', reason, checkedAt}`: the provider did not answer and there is no earlier answer; try again later.
+
+Money is a number in the part's `currency` (Azure's billing currency, ISO 4217) or in US dollars where the name says `Usd`; the server never converts. Dates are `YYYY-MM-DD`.
+
+`GET /usage/azure?period=7d|30d|90d|current_month|last_month&groupBy=service|resource|meter` (defaults `30d`, `service`) returns `{period, groupBy, timeZone, today, bill, budget}`. The period is calendar days in the owner's time zone (`timeZone`, `today`): the last 7, 30 or 90 days including today, this month so far, or last month. Azure posts cost per **UTC** usage day, up to a day late.
+
+- `bill` data: `currency` (null when the period has no cost), `from`, `to`, `days`, `billedThrough` (latest day Azure has posted cost for, or null), `total`, `previous: {from, to, total}` (the same number of days just before `from`), `groups: [{name, cost, previousCost}]` (all groups by cost for the chosen grouping, at most 50; `name` is the service, the resource name or the meter), `groupCount`, `series` (the five largest group names, plus `Other` when there are more than six) and `daily: [{date, complete, total, costs}]` with one entry per day of the period and `costs` aligned with `series`. `complete` is false for the UTC day still being charged and for days after `billedThrough`; show those as unfinished.
+- `budget` data: `month` (`YYYY-MM`, the owner's current month), `currency`, `amount`, `spent` (this month so far), `billedThrough`, `alertPercents` (the budget's actual-cost alert thresholds, for example `[80, 100]`), `alert` (`none`, `forecast_over`, `threshold_reached` once `spent` passes the lowest threshold, `over_budget`) and `forecast`: `{status: 'ok', total, reachedOn}` (month-end total from Azure's forecast and the day the budget is or will be reached, or null) or `{status: 'not_connected' | 'unavailable', reason}` while the rest of the budget still shows.
+
+`GET /usage/github` returns one part for the current UTC month, the period GitHub's limits count against. Data: `month`, `resetsOn`, `plan` (the account plan as GitHub names it, for example `free` or `pro`, or null when GitHub did not share it), `premiumRequests: {used, included, daily: [{date, count}]}` (one entry per UTC day so far), `actionsMinutes: {used, byRunner: [{runner, minutes}]}` (minutes as GitHub reports them), `actionsCompute: {usedUsd, included}` (Actions compute at list price; GitHub's plans include a dollar amount of compute, not minutes), `storage: {averageGb, included}` (average over the month so far from GitHub's gigabyte-hours; Actions artifacts and Packages share it), `billedUsd` (what GitHub charges this month after included usage) and `includedNote`. Each `included` is `{amount, source: 'published_plan', plan, checkedOn}` (the amount GitHub publishes for that plan, as checked on `checkedOn`; show it as "included in the plan, as published on" that date), `{amount, source: 'server_setting'}`, or null when the amount is not known: GitHub does not report a personal account's Copilot plan, an unknown plan has no published amounts, and GitHub's pages disagree on Pro storage. `includedNote` then says why in plain words. Show "used" without "of" when `included` is null.
+
+### Proactive findings and wake log
 
 Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|earlier|all|asked_in_chat` and `/proactive/runs`. `GET /proactive/items/:id` reads one finding by UUID; anything else returns 404 `not_found`. `POST /proactive/runs` returns 202. Edit About me through `PATCH /settings` using `settings.aboutMe.text`. Edit the review routine through `PATCH /proactive/settings` using `brainInstructions` and `expectedRevision`. A `409 settings_changed` response requires a refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
 

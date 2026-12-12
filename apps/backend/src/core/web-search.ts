@@ -3,10 +3,12 @@ import { shouldRedact } from '../vault/index.js';
 import { ToolRefusal } from './tool-registry.js';
 
 export const webSearchTimeoutMs = 8_000;
-/** Tavily's free plan gives 1,000 credits a month; a basic search costs one, so 800 leaves a fifth in reserve. */
-export const defaultWebSearchMonthlyCreditCap = 800;
-/** One day must not spend the month: at most 100 credits (an eighth of the 800 monthly cap) a UTC day. */
-export const defaultWebSearchDailyCreditCap = 100;
+/** Minimum remaining budget inside the 8 s limit to attempt one retry (production p50 is ~1.6 s, p95 ~3.6 s). */
+export const webSearchRetryMinRemainingMs = 3_000;
+/** Pay-as-you-go is accepted after Tavily's 1,000 free monthly credits; a basic search costs one credit. */
+export const defaultWebSearchMonthlyCreditCap = 2_000;
+/** One day must not spend the month: at most 150 credits a UTC day. */
+export const defaultWebSearchDailyCreditCap = 150;
 
 const maxResults = 5;
 const maxTextPerResult = 1_600;
@@ -41,10 +43,20 @@ export interface WebSearchProvider {
 }
 
 export type WebSearchFailureReason = 'rate_limited' | 'quota_exhausted' | 'provider_error';
+export interface WebSearchProviderErrorOptions {
+  /** True only for transient faults (network errors or 5xx responses) where one quick retry may succeed. */
+  readonly retryable?: boolean;
+  /** False only when the provider explicitly refused the request without charging (such as 4xx). */
+  readonly mayHaveCharged?: boolean;
+}
 export class WebSearchProviderError extends Error {
-  constructor(readonly reason: WebSearchFailureReason) {
+  readonly retryable: boolean;
+  readonly mayHaveCharged: boolean;
+  constructor(readonly reason: WebSearchFailureReason, options?: WebSearchProviderErrorOptions) {
     super(`Web search provider failed: ${reason}`);
     this.name = 'WebSearchProviderError';
+    this.retryable = reason === 'provider_error' && options?.retryable === true;
+    this.mayHaveCharged = options?.mayHaveCharged ?? (reason === 'provider_error');
   }
 }
 
@@ -162,14 +174,31 @@ export interface WebSearchModuleOptions {
   readonly store: WebSearchUsageStore;
   /** Provider credits allowed per calendar month (UTC). */
   readonly monthlyCreditCap: number;
-  /** Provider credits allowed per day (UTC); defaults to 100. */
+  /** Provider credits allowed per day (UTC); defaults to 150. */
   readonly dailyCreditCap?: number;
   readonly timeoutMs?: number;
+  /** Minimum time that must remain inside `timeoutMs` before attempting one retry; defaults to 3,000 ms. */
+  readonly retryMinRemainingMs?: number;
   readonly now?: () => Date;
+}
+
+function creditsForFailure(error: unknown, timedOut: boolean): number {
+  if (timedOut) return 1;
+  return error instanceof WebSearchProviderError ? (error.mayHaveCharged ? 1 : 0) : 1;
+}
+
+function failureReason(error: unknown, timedOut: boolean): WebSearchFailureReason | 'timeout' {
+  if (timedOut) return 'timeout';
+  return error instanceof WebSearchProviderError ? error.reason : 'provider_error';
+}
+
+function isRetryableFailure(error: unknown): boolean {
+  return error instanceof WebSearchProviderError && error.reason === 'provider_error' && error.retryable;
 }
 
 export function createWebSearchModule(options: WebSearchModuleOptions): BackendModule {
   const timeoutMs = options.timeoutMs ?? webSearchTimeoutMs;
+  const retryMinRemainingMs = options.retryMinRemainingMs ?? webSearchRetryMinRemainingMs;
   const dailyCreditCap = options.dailyCreditCap ?? defaultWebSearchDailyCreditCap;
   const now = options.now ?? (() => new Date());
   return {
@@ -194,9 +223,10 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
         if (!terms || /[\p{Cc}\p{Cf}]/u.test(terms) || /\S+@\S+\.\S+/u.test(terms) || shouldRedact(terms)) {
           throw new ToolRefusal('Use public search terms without private correspondence or credentials.');
         }
-        const started = Date.now();
+        const started = now().getTime();
+        const elapsedMs = () => Math.max(0, now().getTime() - started);
         const log = (outcome: string, extra: Record<string, unknown> = {}) =>
-          request.log.info({ event: 'search_web.call', outcome, durationMs: Date.now() - started, ...extra }, 'search_web');
+          request.log.info({ event: 'search_web.call', outcome, durationMs: elapsedMs(), ...extra }, 'search_web');
         if (!options.provider) {
           log('not_configured', { results: 0 });
           return unavailable('not_configured');
@@ -221,44 +251,69 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
           log('daily_cap', { results: 0, creditsUsed: usedToday, creditCap: dailyCreditCap });
           return unavailable('daily_cap');
         }
+        if (signal.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error('aborted');
+        }
+        const searchRequest: WebSearchRequest = {
+          query: terms, news: news === true, ...(recent ? { recent } : {}), ...(language ? { language } : {}),
+        };
+        const deadlineAt = now().getTime() + timeoutMs;
         const controller = new AbortController();
         let timedOut = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => { timedOut = true; controller.abort(); reject(new Error('timeout')); }, timeoutMs);
         });
+        // Prevent an unhandled rejection if the timer fires between attempts or after settlement.
+        deadline.catch(() => undefined);
         const call = AbortSignal.any([controller.signal, signal]);
-        const searched = options.provider.search({
-          query: terms, news: news === true, ...(recent ? { recent } : {}), ...(language ? { language } : {}),
-        }, call);
-        // A provider that ignores the signal must not hold the turn past the limit; its late rejection is not an unhandled one.
-        searched.catch(() => undefined);
+        const runAttempt = (): Promise<WebSearchResponse> => {
+          const searched = options.provider!.search(searchRequest, call);
+          // A provider that ignores the signal must not hold the turn past the limit; its late rejection is not an unhandled one.
+          searched.catch(() => undefined);
+          return Promise.race([searched, deadline]);
+        };
+
+        let priorCredits = 0;
+        let attempts = 0;
         try {
-          const response = await Promise.race([searched, deadline]);
-          const results = shapeHits(response.hits);
-          const credits = Number.isFinite(response.credits) && response.credits >= 0 ? Math.ceil(response.credits) : 1;
-          await record({ outcome: 'ok', credits, results: results.length });
-          log('ok', { results: results.length, credits });
-          return { status: 'ok', results, note: results.length > 0 ? instruction : `No results. ${instruction}` };
-        } catch (error) {
-          if (signal.aborted && !timedOut) {
-            // The provider may already have charged for a call the caller cancelled, so it counts as one credit, like a timeout.
-            await record({ outcome: 'aborted', credits: 1, results: 0 });
-            log('aborted', { results: 0 });
-            throw error;
+          for (;;) {
+            attempts += 1;
+            try {
+              const response = await runAttempt();
+              const results = shapeHits(response.hits);
+              const credits = priorCredits + (Number.isFinite(response.credits) && response.credits >= 0 ? Math.ceil(response.credits) : 1);
+              await record({ outcome: 'ok', credits, results: results.length });
+              log('ok', { results: results.length, credits, attempts });
+              return { status: 'ok', results, note: results.length > 0 ? instruction : `No results. ${instruction}` };
+            } catch (error) {
+              if (signal.aborted && !timedOut) {
+                // The provider may already have charged for a call the caller cancelled, so it counts as one credit, like a timeout.
+                const credits = priorCredits + 1;
+                await record({ outcome: 'aborted', credits, results: 0 });
+                log('aborted', { results: 0, credits, attempts });
+                throw error;
+              }
+              const attemptCredits = creditsForFailure(error, timedOut);
+              const totalCredits = priorCredits + attemptCredits;
+              const remainingMs = deadlineAt - now().getTime();
+              const hasBudgetForRetry = used + totalCredits < options.monthlyCreditCap && usedToday + totalCredits < dailyCreditCap;
+              if (attempts === 1 && !timedOut && !signal.aborted && isRetryableFailure(error) && remainingMs >= retryMinRemainingMs && hasBudgetForRetry) {
+                priorCredits = totalCredits;
+                continue;
+              }
+              const reason = failureReason(error, timedOut);
+              await record({ outcome: reason, credits: totalCredits, results: 0 });
+              log(reason, { results: 0, credits: totalCredits, attempts });
+              return unavailable(reason);
+            }
           }
-          const reason: WebSearchUnavailableReason = timedOut ? 'timeout'
-            : error instanceof WebSearchProviderError ? error.reason : 'provider_error';
-          // A timed-out call may still have been charged, so it counts as one credit; a refused one was not.
-          await record({ outcome: reason as WebSearchOutcome, credits: reason === 'timeout' ? 1 : 0, results: 0 });
-          log(reason, { results: 0 });
-          return unavailable(reason);
         } finally {
           clearTimeout(timer);
         }
 
-        async function record(call: Omit<WebSearchCall, 'durationMs'>): Promise<void> {
-          try { await options.store.record({ ...call, durationMs: Date.now() - started }); }
+        async function record(entry: Omit<WebSearchCall, 'durationMs'>): Promise<void> {
+          try { await options.store.record({ ...entry, durationMs: elapsedMs() }); }
           catch { request.log.warn({ event: 'search_web.record_failed' }, 'search_web usage not recorded'); }
         }
       },
@@ -276,12 +331,14 @@ const tavilyEndpoint = 'https://api.tavily.com/search';
 
 function text(value: unknown): string { return typeof value === 'string' ? value : ''; }
 
+class ResponseSizeError extends Error {}
+
 /** The response text, read in chunks so a body over the cap is dropped without being held whole. */
 async function readCapped(response: Response): Promise<string> {
   const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxResponseBytes) throw new Error('response too large');
+  if (Number.isFinite(declared) && declared > maxResponseBytes) throw new ResponseSizeError('response too large');
   const reader = response.body?.getReader();
-  if (!reader) throw new Error('no response body');
+  if (!reader) throw new ResponseSizeError('no response body');
   const chunks: Uint8Array[] = [];
   let size = 0;
   for (;;) {
@@ -290,7 +347,7 @@ async function readCapped(response: Response): Promise<string> {
     size += value.byteLength;
     if (size > maxResponseBytes) {
       await reader.cancel().catch(() => undefined);
-      throw new Error('response too large');
+      throw new ResponseSizeError('response too large');
     }
     chunks.push(value);
   }
@@ -325,18 +382,30 @@ export function createTavilyProvider(options: TavilyProviderOptions): WebSearchP
         });
       } catch (error) {
         if (signal.aborted) throw error;
-        throw new WebSearchProviderError('provider_error');
+        throw new WebSearchProviderError('provider_error', { retryable: true, mayHaveCharged: true });
       }
       if (response.status === 429) throw new WebSearchProviderError('rate_limited');
       if (response.status === 432 || response.status === 433) throw new WebSearchProviderError('quota_exhausted');
-      if (!response.ok) throw new WebSearchProviderError('provider_error');
-      let parsed: { results?: unknown; usage?: { credits?: unknown } };
-      try { parsed = JSON.parse(await readCapped(response)) as typeof parsed; }
+      if (response.status >= 500 && response.status <= 599) {
+        throw new WebSearchProviderError('provider_error', { retryable: true, mayHaveCharged: true });
+      }
+      if (!response.ok) {
+        throw new WebSearchProviderError('provider_error', { retryable: false, mayHaveCharged: response.status < 400 });
+      }
+      let raw: string;
+      try { raw = await readCapped(response); }
       catch (error) {
         if (signal.aborted) throw error;
-        throw new WebSearchProviderError('provider_error');
+        throw new WebSearchProviderError('provider_error', { retryable: !(error instanceof ResponseSizeError), mayHaveCharged: true });
       }
-      if (!parsed || !Array.isArray(parsed.results)) throw new WebSearchProviderError('provider_error');
+      let parsed: { results?: unknown; usage?: { credits?: unknown } };
+      try { parsed = JSON.parse(raw) as typeof parsed; }
+      catch {
+        throw new WebSearchProviderError('provider_error', { retryable: false, mayHaveCharged: true });
+      }
+      if (!parsed || !Array.isArray(parsed.results)) {
+        throw new WebSearchProviderError('provider_error', { retryable: false, mayHaveCharged: true });
+      }
       const hits = parsed.results.flatMap((row: unknown): WebSearchHit[] => {
         if (!row || typeof row !== 'object') return [];
         const item = row as Record<string, unknown>;
