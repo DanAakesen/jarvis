@@ -4,7 +4,8 @@ import SwiftUI
 /// The Calendar's measures, from the cards ScreenPhoneCalendar, ScreenPhoneCalendarEdit and DayTimeline. Screens
 /// name them here instead of writing numbers in layout calls.
 enum JarvisCalendarMetrics {
-    /// Week: one hour is 40 pt, so a half-hour event holds a line of the 12 pt title; the day scrolls.
+    /// The day view (`JarvisCalendarDays`): one hour is 40 pt, so a half-hour event holds a line of the 12 pt
+    /// title; the day scrolls.
     static let hourHeight: CGFloat = 40
     static let firstVisibleHour: CGFloat = 7
     /// The hour gutter: wide enough for the one-line "all day" label at the 12 pt floor; it scales with the text.
@@ -12,7 +13,7 @@ enum JarvisCalendarMetrics {
     /// Only a very large text size may shrink "all day" a little to keep it on one line.
     static let allDayLabelLeastScale: CGFloat = 0.85
     static let allDayRowMinHeight: CGFloat = 24
-    /// Room above the first hour line of the week grid, so the label centred on it is never cut (#2436).
+    /// Room above the first hour line of the day grid, so the label centred on it is never cut (#2436).
     static let gridTopInset: CGFloat = 10
     static let weekHeaderCircle: CGFloat = 26
     static let eventRadius: CGFloat = 5
@@ -74,6 +75,9 @@ enum JarvisCalendarMetrics {
     static let dateChipPadding: CGFloat = 8
 
     static let agendaDays = 14
+    /// The day view shows this many consecutive days from the selected day (#2455: seven made each column too narrow).
+    /// A sideways swipe moves by the same number.
+    static let spanDays = 5
     static let monthWeeks = 6
     static let searchDays = 365
     static let searchDaysBefore = 90
@@ -142,6 +146,19 @@ struct JarvisCalendarFormat {
 
     func weekStart(_ date: Date) -> Date {
         weekCalendar.dateInterval(of: .weekOfYear, for: date)?.start ?? startOfDay(date)
+    }
+
+    /// `count` consecutive days from `date`'s day.
+    func days(_ count: Int, from date: Date) -> [Date] {
+        let first = startOfDay(date)
+        return (0..<max(0, count)).map { addDays($0, to: first) }
+    }
+
+    /// "Week 50", or "Week 50–51" when the days reach into the next week.
+    func weekLabel(_ days: [Date]) -> String {
+        guard let first = days.first, let last = days.last else { return "" }
+        let start = weekNumber(first), end = weekNumber(last)
+        return start == end ? "Week \(start)" : "Week \(start)–\(end)"
     }
 
     func weekDays(of date: Date) -> [Date] {

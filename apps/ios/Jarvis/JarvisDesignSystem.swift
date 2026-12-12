@@ -54,7 +54,13 @@ struct JarvisDesign: Equatable, Sendable {
     }
 
     func floatingOpacity(_ opacity: Double) -> Double {
-        min(1, max(0.3, opacity - (glass - JarvisDesignTokens.AppearanceDefault.glass) * 0.5))
+        JarvisMaterialSettings.floatingOpacity(opacity, glass: glass, floor: 0.3)
+    }
+
+    /// A floating tint that must keep what floats over the page readable (the bottom backdrop, the floating bars, the
+    /// More wheel's backing, #2455): Glass tunes it as `floatingOpacity` does, never under `floor`.
+    func legibleOpacity(_ opacity: Double, floor: Double) -> Double {
+        JarvisMaterialSettings.floatingOpacity(opacity, glass: glass, floor: floor)
     }
 
     /// The blur behind a floating surface, scaled by Frost: none at 0, `radius` at 100 %.
@@ -72,6 +78,13 @@ struct JarvisDesign: Equatable, Sendable {
         if rest <= 1.0 / 3 { return (Material.thinMaterial, 1) }
         if rest <= 2.0 / 3 { return (Material.regularMaterial, 1) }
         return (Material.thickMaterial, 1)
+    }
+
+    /// The Frost blur behind a surface whose text must never collide with the page behind it (the More wheel, #2455):
+    /// at least the thin material, thicker when Frost asks for more.
+    var legibleFrostMaterial: Material {
+        guard frost > JarvisDesignTokens.AppearanceDefault.frost, let blur = frostMaterial else { return .thinMaterial }
+        return blur.material
     }
 }
 
@@ -127,9 +140,28 @@ private struct JarvisDesignRoot: ViewModifier {
         #endif
     }
 
+    /// Simulator pictures pick appearance extremes with `--appearance-material=lowest|highest|thinnest` without writing
+    /// the owner's settings (#2455): every setting at 0, every setting at its top, and the most see-through mix (Glass
+    /// at its top with Frost, Gradient and Glow at 0).
+    private static var launchMaterial: JarvisMaterialSettings? {
+        #if DEBUG && targetEnvironment(simulator)
+        guard let value = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--appearance-material=") })?
+            .split(separator: "=", maxSplits: 1).last.map(String.init) else { return nil }
+        switch value {
+        case "lowest": return JarvisMaterialSettings(["gradient": 0, "frost": 0, "glass": 0], glowStrength: 0)
+        case "highest": return JarvisMaterialSettings(["gradient": 100, "frost": 100, "glass": 100], glowStrength: 1)
+        case "thinnest": return JarvisMaterialSettings(["gradient": 0, "frost": 0, "glass": 100], glowStrength: 0)
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
     func body(content: Content) -> some View {
         let palette = Self.launchTheme.map(JarvisDesignPalette.init) ?? JarvisDesignPalette.current
-        let design = JarvisDesign(palette: palette, material: JarvisMaterialPreferences.shared.current)
+        let material = Self.launchMaterial ?? JarvisMaterialPreferences.shared.current
+        let design = JarvisDesign(palette: palette, material: material)
         content
             .environment(\.jarvisDesign, design)
             .tint(palette.accent)
@@ -195,7 +227,7 @@ enum JarvisFont {
         case .body, .watchBody: .body
         case .bodySmall: .callout
         case .caption, .tag, .watchCaption, .code: .caption
-        case .micro, .watchSmall: .caption2
+        case .micro, .event, .watchSmall: .caption2
         }
     }
 }

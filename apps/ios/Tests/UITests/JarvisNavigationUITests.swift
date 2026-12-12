@@ -136,17 +136,17 @@ final class JarvisNavigationUITests: XCTestCase {
     }
 
     /// Pictures only, for the design review (#2436): Home, Chat, the open wheel with its light, a Settings subpage with
-    /// its floating back button, Role models, Calendar's week and Factory. Nothing is asserted beyond reaching each
-    /// page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
+    /// its floating back button, Role models, Calendar's five days and Factory. Nothing is asserted beyond reaching
+    /// each page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
     func testDesignPictures() {
-        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-week"])
+        launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture", "--screenshot-calendar-days"])
         picture("design-home")
         tapIcon("chat")
         _ = screen(.chat).waitForExistence(timeout: 5)
         picture("design-chat")
         openFromWheel("navigation.calendar", picture: "design-wheel")
-        _ = element("calendar.week").waitForExistence(timeout: 10)
-        picture("design-calendar-week")
+        _ = element("calendar.days").waitForExistence(timeout: 10)
+        picture("design-calendar-days")
         openPickers()
         tapIcon("today")
         _ = screen(.today).waitForExistence(timeout: 5)
@@ -164,8 +164,8 @@ final class JarvisNavigationUITests: XCTestCase {
         picture("design-settings-back")
         // From a pushed Settings page, More and a wheel title still reach another page.
         openFromWheel("navigation.calendar", picture: nil)
-        _ = element("calendar.week").waitForExistence(timeout: 10)
-        if !element("calendar.week").exists { attachTree("settings-subpage-to-calendar") }
+        _ = element("calendar.days").waitForExistence(timeout: 10)
+        if !element("calendar.days").exists { attachTree("settings-subpage-to-calendar") }
         picture("design-settings-subpage-to-calendar")
         // Settings opens on its own first page again (the pushed page is gone), and Role models opens from Models.
         tapIcon("more")
@@ -196,6 +196,48 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
+    /// Pictures for #2455 at the appearance extremes (`--appearance-material`): every setting at 0, every setting at
+    /// its top, and the most see-through mix (Glass at its top, Frost, Gradient and Glow at 0). For each, the busy
+    /// Health overview with its action bar, tab bar and the dock floating over it, then the open More wheel over the
+    /// same page with the light on its selected title. Then the Calendar's day view, which must show five days from
+    /// today and move by five with a swipe. Synthetic fixture data only.
+    func testLegibilityPictures() {
+        for material in ["lowest", "highest", "thinnest"] {
+            app.terminate()
+            launch(["--ui-test-navigation", "--ui-test-today", "--screenshot-calendar-fixture",
+                    "--appearance-material=\(material)"])
+            openFromWheel("navigation.health", picture: nil)
+            if !element("health.overview.logMeal").waitForExistence(timeout: 20) { attachTree("\(material)-no-health") }
+            _ = waitUntil(timeout: 2) { false }
+            picture("legibility-\(material)-health-bars")
+            tapIcon("more")
+            _ = moreSheet.waitForExistence(timeout: 5)
+            _ = waitUntil(timeout: 1) { false }
+            picture("legibility-\(material)-wheel")
+            tapIcon("more")
+            _ = waitUntil(timeout: 3) { !self.moreSheet.exists }
+        }
+        openFromWheel("navigation.calendar", picture: nil)
+        tapElement("calendar.mode.days")
+        guard element("calendar.days").waitForExistence(timeout: 10) else {
+            return XCTFail("The Calendar's day view did not open from its mode tab")
+        }
+        let heads = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.day.'"))
+        XCTAssertEqual(heads.count, 5, "The day view does not show five days")
+        let first = heads.firstMatch.identifier
+        picture("legibility-calendar-days")
+        // A sideways swipe across the hours moves the five days on by five; Today brings them back.
+        let bounds = app.frame
+        point(bounds.maxX - 40, bounds.midY).press(forDuration: 0.05, thenDragTo: point(bounds.minX + 60, bounds.midY),
+                                                   withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0.1)
+        XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier != first }, "A swipe did not move the days")
+        XCTAssertEqual(heads.count, 5, "The day view does not show five days after a swipe")
+        picture("legibility-calendar-days-next")
+        tapElement("calendar.today")
+        XCTAssertTrue(waitUntil(timeout: 3) { heads.firstMatch.identifier == first }, "Today did not bring back today")
+    }
+
     /// Opens More, optionally takes its picture, brings the title clear of the navigation and taps it.
     private func openFromWheel(_ identifier: String, picture name: String?) {
         tapIcon("more")
@@ -205,11 +247,11 @@ final class JarvisNavigationUITests: XCTestCase {
         tapElement(identifier)
     }
 
-    /// Opens a timed event of the week in its editor, then its date picker and its time picker, one picture each.
+    /// Opens a timed event of the day view in its editor, then its date picker and its time picker, one picture each.
     private func openPickers() {
         let events = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.week.event.'"))
-        guard events.firstMatch.waitForExistence(timeout: 5) else { return attachTree("no-week-event") }
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.event.'"))
+        guard events.firstMatch.waitForExistence(timeout: 5) else { return attachTree("no-day-view-event") }
         let timed = (0..<min(events.count, 12)).map { events.element(boundBy: $0) }
             .first { $0.frame.height > 30 && $0.isHittable } ?? events.firstMatch
         point(timed.frame.midX, timed.frame.minY + min(12, timed.frame.height / 2)).tap()
@@ -333,15 +375,24 @@ final class JarvisNavigationUITests: XCTestCase {
         record("more-scrolled", page: nil)
     }
 
-    /// Drags the open wheel up a row at a time, as a finger does, until the row is clear of the navigation. The wheel
-    /// is lazy and Settings is its last row, so it may not exist until the wheel has moved.
+    /// Drags the open wheel a row at a time, as a finger does, until the row sits inside the wheel (#2455: the wheel
+    /// is centred on the screen, so a row may be above it or below it). The wheel is lazy and Settings is its last
+    /// row, so it may not exist until the wheel has moved.
     private func revealInWheel(_ identifier: String) {
         let row = element(identifier)
-        let limit = (iconFrames["today"]?.minY ?? app.frame.maxY) - 32
-        let x = app.frame.minX + app.frame.width / 3
-        for _ in 0..<6 where !(row.exists && row.frame.midY < limit) {
-            point(x, limit - 120).press(forDuration: 0.05, thenDragTo: point(x, limit - 172),
-                                        withVelocity: XCUIGestureVelocity(300), thenHoldForDuration: 0.4)
+        let wheel = element("navigation.wheel")
+        // Without the wheel's own element, its place: about seven 52 pt rows around the middle of the screen.
+        let frame = wheel.waitForExistence(timeout: 3) ? wheel.frame
+            : CGRect(x: app.frame.minX + 28, y: app.frame.midY - 182, width: app.frame.width - 56, height: 364)
+        let x = frame.minX + frame.width / 3
+        let margin = frame.height * 0.2
+        for _ in 0..<6 {
+            let isAbove = row.exists && row.frame.midY < frame.minY + margin
+            guard !row.exists || isAbove || row.frame.midY > frame.maxY - margin else { return }
+            // Up brings later rows in; down brings earlier rows in.
+            let step: CGFloat = isAbove ? 52 : -52
+            point(x, frame.midY).press(forDuration: 0.05, thenDragTo: point(x, frame.midY + step),
+                                       withVelocity: XCUIGestureVelocity(300), thenHoldForDuration: 0.4)
         }
     }
 

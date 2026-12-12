@@ -18,21 +18,31 @@ enum JarvisShellMetrics {
     static let navSpacing: CGFloat = 26
     static let navIcon: CGFloat = 22
     static let touch: CGFloat = 44
-    /// How far above the navigation row the dock's transparency fade starts.
-    static let navFade: CGFloat = 36
-    /// The page colour behind the dock (#2436): nearly clear at the top of the fade, denser at the icons and most at
-    /// the bottom edge, so content fades out under it. Opacity only; one colour, never a colour gradient.
-    static let dockFadeTop = 0.0
-    static let dockFadeIcons = 0.62
-    static let dockFadeBottom = 0.9
+    /// How far above the navigation row, or above the topmost floating bar, the bottom backdrop's fade starts.
+    static let navFade: CGFloat = 44
+    /// The bottom backdrop (#2455, `JarvisBottomBackdrop`): the page colour, fully clear at the top of the fade, at
+    /// `backdropControls` behind the bars and the navigation's icons and at `backdropBottom` at the bottom edge of the
+    /// screen. Opacity of one colour only. Glass may let more of the page through, never under the floors, so text and
+    /// icons floating there stay readable over any content.
+    static let backdropControls = 0.88
+    static let backdropControlsFloor = 0.8
+    static let backdropBottom = 0.97
+    static let backdropBottomFloor = 0.92
+    /// The tint of a floating bar's own surface (the floating bar, the search bar) and its floor.
+    static let barSurface = 0.84
+    static let barSurfaceFloor = 0.8
+    /// The floor of the Home and Chat composer's surface (designed at 0.72).
+    static let composerSurfaceFloor = 0.66
     static let maximumPins = 2
-    /// The More wheel (#2436): it reaches from up to `wheelMaximumHeight` above the bottom of the navigation row, so
-    /// its last titles fade out under the dock; the selected title sits `wheelSelectionLift` above the navigation.
-    static let wheelMaximumHeight: CGFloat = 600
+    /// The More wheel (#2455): about `wheelVisibleRows` titles, centred between the status bar and the navigation with
+    /// the selection line in its middle, over the page dimmed by `wheelBacking` (never under its floor) and blurred by
+    /// at least the thin material.
+    static let wheelVisibleRows: CGFloat = 7
     static let wheelTopClearance: CGFloat = 24
-    static let wheelSelectionLift: CGFloat = 130
     static let wheelRow: CGFloat = 52
     static let wheelTitle: CGFloat = 30
+    static let wheelBacking = 0.88
+    static let wheelBackingFloor = 0.84
     static let liftDelay = 0.38
     static let unpinDelay = 0.42
     static let floatingBarHeight: CGFloat = 46
@@ -46,21 +56,16 @@ enum JarvisWheelEmphasis {
     static let smallestScale: CGFloat = 0.55
     /// The opacity of a title two or more rows away.
     static let faintestOpacity: Double = 0.45
-    /// The accent light at the default Glow setting: its opacity and blur radius.
-    static let lightOpacity: Double = 0.55
-    static let lightRadius: CGFloat = 14
+    /// The accent light (#2455): a soft blur of the accent behind the title, its opacity in the dark and light themes
+    /// at full strength, how far it reaches past the title and how soft it is.
+    static let lightOpacityDark: Double = 0.5
+    static let lightOpacityLight: Double = 0.34
+    static let lightSpread: CGFloat = 14
+    static let lightRadius: CGFloat = 16
+    /// The least share of the light that shows at Glow 0. Glow tunes the light between this and full strength.
+    static let lightFloor: Double = 0.6
     /// How strongly the selected title takes the accent.
-    static let tint: Double = 0.28
-    /// How many titles either side of the selected one draw the accent light. Two rows away the light is already
-    /// under 2 %, so titles further out skip its blurred copy (#2436).
-    static let lightReach = 2
-
-    /// Whether `item` is close enough to the selected title in `order` to draw the accent light.
-    static func isWithinLightReach<Item: Equatable>(_ item: Item, of selected: Item?, in order: [Item]) -> Bool {
-        guard let selected, let index = order.firstIndex(of: item),
-              let selectedIndex = order.firstIndex(of: selected) else { return false }
-        return abs(index - selectedIndex) <= lightReach
-    }
+    static let tint: Double = 0.36
 
     /// 1 on the selection line, about 0.38 one row away and nearly 0 two rows away (a bell curve).
     nonisolated static func closeness(rows: CGFloat) -> CGFloat {
@@ -106,6 +111,19 @@ private struct JarvisSearchPlacementKey: EnvironmentKey {
     var liftLocation: CGPoint = .zero
     var liftProgress: CGFloat = 0
     var isOverNavigation = false
+    /// Where each page footer that floats controls at the bottom starts on screen (`JarvisFloatingFooter`). The
+    /// topmost one draws the page's one bottom backdrop; the navigation then only continues it to the screen's edge.
+    private(set) var floatingTops: [UUID: CGFloat] = [:]
+
+    func setFloatingTop(_ top: CGFloat?, for id: UUID) {
+        guard floatingTops[id] != top else { return }
+        floatingTops[id] = top
+    }
+
+    /// True when `top` is the highest floating footer on screen, so its backdrop is the one drawn.
+    func isTopmostFloating(_ top: CGFloat) -> Bool {
+        top <= (floatingTops.values.min() ?? top) + 0.5
+    }
 
     func presentSearch() {
         query = ""
@@ -287,18 +305,18 @@ struct JarvisBottomNavigation: View {
             }
         }
         .background(alignment: .bottom) {
-            // No bar and no line: the page colour at rising opacity from above the icons to the bottom edge, so the
-            // page scrolls on under the dock and fades out. Glass lets more of the page through.
-            let total = JarvisShellMetrics.navFade + JarvisShellMetrics.navHeight + bottomInset
-            let icons = (JarvisShellMetrics.navFade + JarvisShellMetrics.navHeight / 2) / max(1, total)
-            LinearGradient(stops: [
-                .init(color: palette.page.opacity(JarvisShellMetrics.dockFadeTop), location: 0),
-                .init(color: palette.page.opacity(design.floatingOpacity(JarvisShellMetrics.dockFadeIcons)), location: icons),
-                .init(color: palette.page.opacity(design.floatingOpacity(JarvisShellMetrics.dockFadeBottom)), location: 1),
-            ], startPoint: .top, endPoint: .bottom)
-                .padding(.top, -JarvisShellMetrics.navFade)
-                .padding(.bottom, -bottomInset)
-                .allowsHitTesting(false)
+            // No bar and no line: the shared bottom backdrop. A page with floating bars draws it from above its
+            // topmost bar down through the navigation (`JarvisFloatingFooter`), so here it only continues under the
+            // home indicator at the same strength; otherwise the navigation draws it from above its icons.
+            if shell?.floatingTops.isEmpty == false {
+                JarvisBottomBackdrop(fade: 0, isBottomEdge: true)
+                    .frame(height: bottomInset)
+                    .offset(y: bottomInset)
+            } else {
+                JarvisBottomBackdrop(fade: JarvisShellMetrics.navFade, controlsDepth: JarvisShellMetrics.navHeight / 2)
+                    .padding(.top, -JarvisShellMetrics.navFade)
+                    .padding(.bottom, -bottomInset)
+            }
         }
         .padding(.bottom, bottomInset)
         .contentShape(Rectangle())
@@ -368,11 +386,13 @@ struct JarvisBottomNavigation: View {
 
 // MARK: - More
 
-/// More (ScreenPhoneApp): no card; the page behind blurs and the pages are a wheel of titles that reaches from the
-/// upper part of the screen down under the dock. The title on the selection line is the biggest and carries a soft
-/// light in the accent; its neighbours are a step smaller and the rest smaller still, changing smoothly with the
-/// scroll (`JarvisWheelEmphasis`). It opens on Notes; Settings is the last title. Press More again, tap above the
-/// wheel or drag that area down to close it. Hold a title to lift it and drop it on the navigation to pin it there.
+/// More (ScreenPhoneApp): no card; the page behind is dimmed and blurred (never less than the floors of #2455, so the
+/// titles never meet the page's text) and the pages are a wheel of about seven titles, centred between the status bar
+/// and the navigation with the selection line in its middle. The title on the selection line is the biggest and has a
+/// soft light in the accent behind it; its neighbours are a step smaller and the rest smaller still, changing smoothly
+/// with the scroll (`JarvisWheelEmphasis`). It opens on Notes; Settings is the last title. Press More again, tap
+/// above or below the wheel or drag down above it to close it. Hold a title to lift it and drop it on the navigation
+/// to pin it there.
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
     /// The top of the safe area (the status bar) in this view's coordinates.
@@ -386,33 +406,37 @@ struct JarvisMoreSheet: View {
     /// The title on the selection line once the wheel settles.
     @State private var selected: JarvisDestination? = JarvisMorePages.opensOn
     /// The wheel's top on screen; the selection line is measured from it (`JarvisWheelEmphasis.rows`).
-    @State private var wheelTop: CGFloat = 0
+    @State private var wheelScreenTop: CGFloat = 0
     /// When the last lift ended. A row's tap is ignored while a title is lifted and just after, so releasing a held
     /// title never also opens its page, whichever of the two gestures hears the finger leave first.
     @State private var liftEndedAt = Date.distantPast
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    /// The wheel's frame: from above the dock's row down to the bottom of the navigation row.
-    private var wheelBottom: CGFloat { navigationTop + JarvisShellMetrics.navHeight }
+    /// The room between the status bar and the navigation, less a clearance at each end.
+    private var room: CGFloat {
+        navigationTop - topInset - JarvisShellMetrics.wheelTopClearance * 2
+    }
+    /// About `wheelVisibleRows` titles, fewer only on a screen too short for them.
     private var wheelHeight: CGFloat {
-        let top = max(topInset + JarvisShellMetrics.wheelTopClearance, wheelBottom - JarvisShellMetrics.wheelMaximumHeight)
-        return max(JarvisShellMetrics.wheelRow * 3, wheelBottom - top)
+        let row = JarvisShellMetrics.wheelRow
+        return max(row * 3, min(row * JarvisShellMetrics.wheelVisibleRows, room))
     }
-    /// The selection line, measured from the wheel's top.
-    private var selectionY: CGFloat {
-        max(JarvisShellMetrics.wheelRow,
-            wheelHeight - JarvisShellMetrics.navHeight - JarvisShellMetrics.wheelSelectionLift)
+    /// The wheel's top in this view: centred between the status bar and the navigation.
+    private var wheelTop: CGFloat {
+        topInset + JarvisShellMetrics.wheelTopClearance + max(0, (room - wheelHeight) / 2)
     }
+    /// The selection line, measured from the wheel's top: its middle.
+    private var selectionY: CGFloat { wheelHeight / 2 }
 
     var body: some View {
-        let palette = design.palette
-        VStack(spacing: 0) {
-            // Above the wheel: a tap closes More (the background), a drag down closes it too.
+        ZStack(alignment: .top) {
+            // Around the wheel: a tap closes More, and so does a drag down.
             Color.clear
                 .contentShape(Rectangle())
-                .frame(maxHeight: .infinity)
                 .onTapGesture(perform: onClose)
                 .gesture(DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance)
                     .onChanged { dragDown = max(0, $0.translation.height) }
@@ -424,17 +448,15 @@ struct JarvisMoreSheet: View {
             wheel
                 .frame(height: wheelHeight)
                 .padding(.horizontal, 28)
+                .padding(.top, wheelTop)
         }
-        .frame(height: wheelBottom, alignment: .top)
+        .frame(height: navigationTop, alignment: .top)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .offset(y: dragDown)
         .background {
-            ZStack {
-                JarvisFrostFill(shape: Rectangle())
-                design.floating(palette.page, opacity: 0.8)
-            }
-            .ignoresSafeArea()
-            .onTapGesture(perform: onClose)
+            backing
+                .ignoresSafeArea()
+                .onTapGesture(perform: onClose)
         }
         .ignoresSafeArea()
         .accessibilityElement(children: .contain)
@@ -442,6 +464,21 @@ struct JarvisMoreSheet: View {
         .accessibilityAction(.escape, onClose)
         .accessibilityIdentifier("navigation.moreSheet")
         .onDisappear { resetLift() }
+    }
+
+    /// The page behind, dimmed by the page colour and blurred. Glass and Frost tune both only above their floors;
+    /// Reduce Transparency hides the page.
+    @ViewBuilder private var backing: some View {
+        let palette = design.palette
+        if reduceTransparency {
+            palette.page
+        } else {
+            ZStack {
+                Rectangle().fill(design.legibleFrostMaterial)
+                palette.page.opacity(design.legibleOpacity(JarvisShellMetrics.wheelBacking,
+                                                           floor: JarvisShellMetrics.wheelBackingFloor))
+            }
+        }
     }
 
     private var wheel: some View {
@@ -460,17 +497,18 @@ struct JarvisMoreSheet: View {
                 .scrollTargetLayout()
             }
             .scrollIndicators(.hidden)
-            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { wheelTop = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { wheelScreenTop = $0 }
             .scrollTargetBehavior(.viewAligned)
             .scrollPosition(id: $selected, anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
             .scrollDisabled(shell?.lifted != nil)
             // The first and last titles can reach the selection line.
             .contentMargins(.top, line - row / 2, for: .scrollContent)
             .contentMargins(.bottom, max(0, height - line - row / 2), for: .scrollContent)
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.14),
-                                         .init(color: .black, location: 0.86), .init(color: .clear, location: 1)],
+            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.12),
+                                         .init(color: .black, location: 0.88), .init(color: .clear, location: 1)],
                                  startPoint: .top, endPoint: .bottom))
             .onAppear { reader.scrollTo(JarvisMorePages.opensOn, anchor: UnitPoint(x: 0.5, y: line / max(1, height))) }
+            .accessibilityIdentifier("navigation.wheel")
         }
     }
 
@@ -480,29 +518,16 @@ struct JarvisMoreSheet: View {
         let isEnabled = destination.isNavigable
         let isHeld = shell?.lifted == destination
         let title = JarvisMorePages.title(destination, language: language)
-        let line = wheelTop + selectionY
+        let line = wheelScreenTop + selectionY
         let row = JarvisShellMetrics.wheelRow
         // Reduce Motion: no size or light that moves with the scroll; the settled title is marked, the rest are not.
         let isStatic = reduceMotion
         let isSettled = selected == destination
-        let isNearSelection = isStatic ? isSettled
-            : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: JarvisMorePages.order)
-        let light = isEnabled && isNearSelection ? min(1, max(0, design.glowStrength)) : 0
+        // The accent light is always there on the selected title (#2455); Glow tunes it above a visible floor.
+        let light = JarvisMaterialSettings.glowLevel(design.glowStrength, floor: JarvisWheelEmphasis.lightFloor)
+            * (colorScheme == .dark ? JarvisWheelEmphasis.lightOpacityDark : JarvisWheelEmphasis.lightOpacityLight)
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
             ZStack(alignment: .leading) {
-                if light > 0 {
-                    // The accent light: the title in the accent with a soft shadow behind the ink title, faded in by
-                    // the same closeness as the size. Glow scales it; Glow 0 leaves only size and weight.
-                    wheelTitle(title)
-                        .foregroundStyle(palette.accent)
-                        .shadow(color: palette.accent.opacity(JarvisWheelEmphasis.lightOpacity * light),
-                                radius: JarvisWheelEmphasis.lightRadius)
-                        .visualEffect { content, proxy in
-                            content.opacity(isStatic ? (isSettled ? 1 : 0)
-                                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row))))
-                        }
-                        .accessibilityHidden(true)
-                }
                 wheelTitle(title)
                     .foregroundStyle(isEnabled ? palette.ink : palette.inkFaint)
                 if isEnabled {
@@ -513,6 +538,22 @@ struct JarvisMoreSheet: View {
                             content.opacity(JarvisWheelEmphasis.tint * (isStatic ? (isSettled ? 1 : 0)
                                 : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row)))))
                         }
+                        .accessibilityHidden(true)
+                }
+            }
+            .background {
+                if isEnabled {
+                    // The accent light: a soft blur of the accent behind the title, faded in by the same closeness as
+                    // the size, so it follows each title into and out of the selection line.
+                    Capsule()
+                        .fill(palette.accent.opacity(light))
+                        .padding(.horizontal, -JarvisWheelEmphasis.lightSpread)
+                        .blur(radius: JarvisWheelEmphasis.lightRadius)
+                        .visualEffect { content, proxy in
+                            content.opacity(isStatic ? (isSettled ? 1 : 0)
+                                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row))))
+                        }
+                        .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
             }
@@ -679,6 +720,98 @@ struct JarvisLiftedPage: View {
         .position(location)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Bottom backdrop
+
+/// The one fade behind everything that floats at the bottom of a page (#2455): the dock, a page's tab and action bars,
+/// its search bar and the footer of `jarvisPageFooter`. The page colour, fully clear at the top, rising over `fade` to
+/// `backdropControls` behind the controls and to `backdropBottom` at the bottom edge of the screen. One colour at
+/// changing opacity: no colour gradient, no line along its top and no solid band. Glass tunes it only above the
+/// floors; Reduce Transparency makes it solid behind the controls.
+struct JarvisBottomBackdrop: View {
+    /// The height of the fade from clear to the controls' strength, at the top.
+    var fade: CGFloat
+    /// How far below the fade the controls' strength is reached (the navigation's icons sit half a row down).
+    var controlsDepth: CGFloat = 0
+    /// Only the strength of the bottom edge (the strip under the home indicator, continuing a page's backdrop).
+    var isBottomEdge = false
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let page = design.palette.page
+        let controls = reduceTransparency ? 1 : design.legibleOpacity(
+            JarvisShellMetrics.backdropControls, floor: JarvisShellMetrics.backdropControlsFloor)
+        let bottom = reduceTransparency ? 1 : design.legibleOpacity(
+            JarvisShellMetrics.backdropBottom, floor: JarvisShellMetrics.backdropBottomFloor)
+        GeometryReader { proxy in
+            let height = max(1, proxy.size.height)
+            let lead = min(1, fade / height)
+            let full = min(1, (fade + controlsDepth) / height)
+            if isBottomEdge {
+                page.opacity(bottom)
+            } else {
+                // An eased rise: slow out of the clear top, so no edge shows where the fade starts.
+                LinearGradient(stops: [
+                    .init(color: page.opacity(0), location: 0),
+                    .init(color: page.opacity(controls * 0.18), location: lead * 0.4),
+                    .init(color: page.opacity(controls * 0.6), location: lead * 0.75),
+                    .init(color: page.opacity(controls), location: full),
+                    .init(color: page.opacity(bottom), location: 1),
+                ], startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Puts `footer` at the bottom of the page as floating controls, with the shared `JarvisBottomBackdrop` drawn over the
+/// page's content and under the controls, from `navFade` above the footer down to the bottom of the screen (through
+/// the navigation, which the page reaches under). Of footers stacked on one page (a header's bar inside a page
+/// footer), only the topmost draws it, so stacked bars share one fade; the navigation then only continues it under the
+/// home indicator. A footer that holds nothing draws nothing.
+struct JarvisFloatingFooter<Footer: View>: ViewModifier {
+    let footer: Footer
+    @Environment(\.jarvisShell) private var shell
+    @State private var id = UUID()
+    /// The footer's top on screen while it holds something.
+    @State private var top: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let top, shell?.isTopmostFloating(top) ?? true {
+                    GeometryReader { proxy in
+                        let frame = proxy.frame(in: .global)
+                        let start = max(0, top - JarvisShellMetrics.navFade - frame.minY)
+                        JarvisBottomBackdrop(fade: min(JarvisShellMetrics.navFade, max(0, top - frame.minY)))
+                            .frame(width: frame.width, height: max(0, frame.height - start))
+                            .offset(y: start)
+                    }
+                    .ignoresSafeArea(.container, edges: .bottom)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // The stack is measured even when the footer is empty, so an emptied footer stops drawing.
+                VStack(spacing: 0) { footer }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                        let value: CGFloat? = frame.height > 1 ? frame.minY : nil
+                        top = value
+                        shell?.setFloatingTop(value, for: id)
+                    }
+            }
+            .onAppear { if let top { shell?.setFloatingTop(top, for: id) } }
+            .onDisappear { shell?.setFloatingTop(nil, for: id) }
+    }
+}
+
+extension View {
+    /// Floating controls at the bottom of the page over the shared bottom backdrop; see `JarvisFloatingFooter`.
+    func jarvisFloatingFooter<Footer: View>(@ViewBuilder _ footer: () -> Footer) -> some View {
+        modifier(JarvisFloatingFooter(footer: footer()))
     }
 }
 

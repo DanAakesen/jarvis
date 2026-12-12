@@ -2,10 +2,12 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-/// Week: a gutter of hours and seven day columns on the `JarvisCalendarMetrics.hourHeight` scale. Hold an empty slot
-/// to create, hold an event and drag to move it, tap an event to edit it in a box at the event. The all-day row uses
-/// the same gutter: its label sits where the hour labels sit, and its events span the day columns they cover.
-struct JarvisCalendarWeek: View {
+/// The day view: a gutter of hours and `JarvisCalendarMetrics.spanDays` day columns from the model's first day, on the
+/// `JarvisCalendarMetrics.hourHeight` scale (#2455: five days, so each column is wide enough to read). Hold an empty
+/// slot to create, hold an event and drag to move it, tap an event to edit it in a box at the event. The all-day row
+/// uses the same gutter: its label sits where the hour labels sit, and its events span the day columns they cover.
+/// Every measure follows the number of days; nothing assumes seven.
+struct JarvisCalendarDays: View {
     let model: JarvisCalendarModel
 
     @Environment(\.jarvisDesign) private var design
@@ -31,7 +33,7 @@ struct JarvisCalendarWeek: View {
         var id: String { entry.id }
     }
 
-    /// An all-day event across the week: the first and last day column it covers and its lane in the row.
+    /// An all-day event across the days shown: the first and last day column it covers and its lane in the row.
     private struct AllDaySpan: Identifiable {
         let entry: JarvisTodayCalendarEntry
         let first, last: Int
@@ -41,7 +43,8 @@ struct JarvisCalendarWeek: View {
 
     private var palette: JarvisDesignPalette { design.palette }
     private var format: JarvisCalendarFormat { model.format }
-    private var days: [Date] { format.weekDays(of: model.selectedDay) }
+    private var days: [Date] { model.spanDays }
+    private var dayCount: CGFloat { CGFloat(max(1, days.count)) }
     private var hour: CGFloat { JarvisCalendarMetrics.hourHeight }
     private var gridHeight: CGFloat { 24 * hour }
 
@@ -78,7 +81,7 @@ struct JarvisCalendarWeek: View {
         // Moving an event or holding a slot keeps the sideways paging out of the way.
         .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
         .onDisappear { model.isHandlingEvent = false }
-        .accessibilityIdentifier("calendar.week")
+        .accessibilityIdentifier("calendar.days")
     }
 
     private func hourId(_ value: Int) -> String { "calendar.hour.\(value)" }
@@ -93,7 +96,7 @@ struct JarvisCalendarWeek: View {
                 let isSelected = format.isSameDay(day, model.selectedDay)
                 Button { model.selectedDay = day } label: {
                     VStack(spacing: theme.spacing.xxSmall) {
-                        Text(format.weekdayLetter(day))
+                        Text(format.weekdayShort(day))
                             .font(JarvisFont.font(size: 10.5))
                             .foregroundStyle(palette.inkMuted)
                         Text(format.dayNumber(day))
@@ -108,14 +111,14 @@ struct JarvisCalendarWeek: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(format.fullDay(day))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .accessibilityIdentifier("calendar.week.day.\(format.dayNumber(day))")
+                .accessibilityIdentifier("calendar.days.day.\(format.dayNumber(day))")
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, theme.spacing.xSmall)
     }
 
-    /// Every all-day event of the week once, spanning the columns it covers, packed into as few lanes as fit.
+    /// Every all-day event of the days shown once, spanning the columns it covers, packed into as few lanes as fit.
     private var allDaySpans: [AllDaySpan] {
         var spans: [AllDaySpan] = []
         for (index, day) in days.enumerated() {
@@ -150,7 +153,7 @@ struct JarvisCalendarWeek: View {
                 .minimumScaleFactor(JarvisCalendarMetrics.allDayLabelLeastScale)
                 .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
             GeometryReader { proxy in
-                let column = max(1, proxy.size.width / 7)
+                let column = max(1, proxy.size.width / dayCount)
                 ZStack(alignment: .topLeading) {
                     ForEach(spans) { span in
                         let colour = JarvisCalendarPalette.colour(slot: model.colourSlot(for: span.entry), palette: palette)
@@ -162,7 +165,7 @@ struct JarvisCalendarWeek: View {
                         .offset(x: CGFloat(span.first) * column + JarvisCalendarMetrics.eventInset,
                                 y: CGFloat(span.lane) * (allDayLane + gap))
                         .accessibilityLabel("\(span.entry.title), all day")
-                        .accessibilityIdentifier("calendar.week.event.\(span.entry.id)")
+                        .accessibilityIdentifier("calendar.days.event.\(span.entry.id)")
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
@@ -176,7 +179,7 @@ struct JarvisCalendarWeek: View {
     // MARK: Grid
 
     private func grid(width: CGFloat, viewport: CGFloat) -> some View {
-        let column = max(1, (width - gutter) / 7)
+        let column = max(1, (width - gutter) / dayCount)
         return ZStack(alignment: .topLeading) {
             // The scroll targets start a `gridTop` above their hour line, so the label centred on the first visible
             // line is never cut by the top of the scroll area.
@@ -232,7 +235,7 @@ struct JarvisCalendarWeek: View {
                         .offset(x: gutter + CGFloat(index) * column)
                 }
             }
-            ForEach(0..<7, id: \.self) { index in
+            ForEach(0..<days.count, id: \.self) { index in
                 Rectangle().fill(palette.grid)
                     .frame(width: JarvisCalendarMetrics.eventRing, height: gridHeight)
                     .offset(x: gutter + CGFloat(index) * column)
@@ -332,7 +335,7 @@ struct JarvisCalendarWeek: View {
         .accessibilityLabel("\(entry.title), \(format.time(entry.start))")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { model.open(entry) }
-        .accessibilityIdentifier("calendar.week.event.\(entry.id)")
+        .accessibilityIdentifier("calendar.days.event.\(entry.id)")
     }
 
     private func moveGesture(_ entry: JarvisTodayCalendarEntry, column: CGFloat) -> some Gesture {
@@ -394,7 +397,7 @@ struct JarvisCalendarWeek: View {
                 hold = nil
             }
         }
-        .frame(width: column * 7, height: gridHeight)
+        .frame(width: column * dayCount, height: gridHeight)
         .offset(x: gutter)
         .accessibilityHidden(true)
     }

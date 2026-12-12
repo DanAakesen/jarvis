@@ -145,4 +145,17 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertFalse(JarvisSettingsClientError.httpStatus(503).isRefusal)
         XCTAssertFalse(JarvisSettingsClientError.offline.isRefusal)
     }
+
+    /// #2455: Glass and Glow tune what floats over the page (the bottom backdrop, the bars, the More wheel and its
+    /// light), but never below a legibility floor, whatever the saved value.
+    func testGlassAndGlowTuneFloatingLayersOnlyAboveTheirFloors() {
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 0.48, floor: 0.8), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 1, floor: 0.8), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: 0, floor: 0.8), 1, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.floatingOpacity(0.88, glass: .nan, floor: 0.8), 0.88, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(0, floor: 0.6), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(-2, floor: 0.6), 0.6, accuracy: 0.0001)
+        XCTAssertEqual(JarvisMaterialSettings.glowLevel(1, floor: 0.6), 1, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(JarvisDesignTokens.typeStyle(.event).size, JarvisDesignTokens.minimumReadableSize)
+    }
 }

@@ -57,13 +57,14 @@ enum JarvisCalendarBlockTone {
     case draft
 }
 
-/// The one event block (#2436): Week events and all-day chips, the new-event block and Month's pills. The
-/// text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the
-/// block; the title is the `micro` role (12 pt) and a short block still holds one readable line
-/// (`minimumEventHeight`). `height` nil hugs the text. A block narrower than `narrowBlockWidth` (events side by side)
-/// keeps only `narrowBlockInset` at the sides and shows its title in whole lines (`JarvisNarrowTitle`, #2449): words
-/// stay whole where they fit, a longer word breaks in as few pieces as fit without a lone last letter, and only the
-/// lines that fit the block's height are drawn, so no line is cut in half and none ends in "…".
+/// The one event block (#2436): day-view events and all-day chips, the new-event block and Month's pills. The
+/// text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the block; the title and time
+/// are the `event` role (12 pt on the size floor, lighter and without the added tracking of `micro`, #2455) and a
+/// short block still holds one readable line (`minimumEventHeight`). `height` nil hugs the text. A block narrower than
+/// `narrowBlockWidth` (events side by side) keeps only `narrowBlockInset` at the sides and shows its title in whole
+/// lines (`JarvisNarrowTitle`, #2449): words stay whole where they fit, a longer word breaks in as few pieces as fit
+/// without a lone last letter, and only the lines that fit the block's height are drawn, so no line is cut in half and
+/// none ends in "…".
 struct JarvisCalendarEventBlock: View {
     let title: String
     var detail: String?
@@ -74,8 +75,8 @@ struct JarvisCalendarEventBlock: View {
     @Environment(\.jarvisTheme) private var theme
     @State private var width: CGFloat = .infinity
     /// The title's size at the current text size, to measure the narrow lines with the face it is drawn in.
-    @ScaledMetric(relativeTo: JarvisFont.textStyle(.micro))
-    private var titleSize = CGFloat(JarvisDesignTokens.typeStyle(.micro).size)
+    @ScaledMetric(relativeTo: JarvisFont.textStyle(.event))
+    private var titleSize = CGFloat(JarvisDesignTokens.typeStyle(.event).size)
 
     private var isNarrow: Bool { width < JarvisCalendarMetrics.narrowBlockWidth }
 
@@ -85,7 +86,7 @@ struct JarvisCalendarEventBlock: View {
             if isNarrow {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(narrowLines.enumerated()), id: \.offset) { _, line in
-                        Text(line).jarvisType(.micro).lineLimit(1).fixedSize()
+                        Text(line).jarvisType(.event).lineLimit(1).fixedSize()
                     }
                 }
                 .foregroundStyle(ink)
@@ -93,13 +94,13 @@ struct JarvisCalendarEventBlock: View {
                 .accessibilityLabel(title)
             } else {
                 Text(title)
-                    .jarvisType(.micro)
+                    .jarvisType(.event)
                     .foregroundStyle(ink)
                     .lineLimit(titleLines)
             }
             if let detail, !isNarrow {
                 Text(detail)
-                    .font(JarvisFont.font(size: 11))
+                    .jarvisType(.event)
                     .monospacedDigit()
                     .foregroundStyle(design.palette.inkMuted)
                     .lineLimit(1)
@@ -118,7 +119,7 @@ struct JarvisCalendarEventBlock: View {
     /// The title's lines in a narrow block: as many whole lines as the block's height holds (`titleLines` when it hugs
     /// the text), each measured in the title's face and tracking against the room between the narrow insets.
     private var narrowLines: [String] {
-        let style = JarvisDesignTokens.typeStyle(.micro)
+        let style = JarvisDesignTokens.typeStyle(.event)
         let font = UIFont(name: JarvisFont.name(style.weight, mono: style.isMono), size: titleSize)
             ?? UIFont.systemFont(ofSize: titleSize)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .kern: CGFloat(style.size * style.tracking)]

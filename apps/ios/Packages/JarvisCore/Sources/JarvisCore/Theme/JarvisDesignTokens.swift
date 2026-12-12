@@ -249,7 +249,7 @@ public enum JarvisDesignTokens {
     public static let monoFontFamily = "Geist Mono"
 
     public enum TypeRole: String, CaseIterable, Sendable {
-        case numXL, numLG, numMD, numSM, title, heading, section, subheading, body, bodySmall, caption, tag, micro, code
+        case numXL, numLG, numMD, numSM, title, heading, section, subheading, body, bodySmall, caption, tag, micro, event, code
         case watchNum, watchTitle, watchBody, watchCaption, watchSmall
     }
 
@@ -275,6 +275,9 @@ public enum JarvisDesignTokens {
         // Text in a pill, tag, chip or count.
         case .tag: .init(size: 13, lineHeight: 17, weight: .medium, tracking: 0, isMono: false, isNumeral: false)
         case .micro: .init(size: 12, lineHeight: 15, weight: .medium, tracking: 0.01, isMono: false, isNumeral: false)
+        // The title and time inside a Calendar event block (#2455): one step below `micro` in weight and tracking, so
+        // more of a title fits a narrow block. The size stays on the `minimumReadableSize` floor.
+        case .event: .init(size: 12, lineHeight: 14, weight: .regular, tracking: 0, isMono: false, isNumeral: false)
         case .code: .init(size: 13, lineHeight: 18, weight: .regular, tracking: 0, isMono: true, isNumeral: true)
         case .watchNum: .init(size: 34, lineHeight: 36, weight: .semibold, tracking: -0.02, isMono: false, isNumeral: true)
         case .watchTitle: .init(size: 16, lineHeight: 20, weight: .semibold, tracking: 0, isMono: false, isNumeral: false)
