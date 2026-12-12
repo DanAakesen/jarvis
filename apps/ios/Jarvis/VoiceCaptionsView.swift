@@ -111,7 +111,7 @@ struct VoiceCaptionsView: View {
                         .overlay(alignment: .bottomTrailing) {
                             if media.kind != .photo {
                                 JarvisIcon(media.kind == .video ? .videoFill : .rectangleOnRectangle)
-                                    .font(.caption2)
+                                    .font(JarvisFont.font(.micro))
                                     .foregroundStyle(.white)
                                     .jarvisPadding(.xxSmall)
                             }

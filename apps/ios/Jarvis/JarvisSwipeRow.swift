@@ -202,12 +202,12 @@ private struct JarvisSwipeRow: ViewModifier {
                     Button(role: action.isDestructive ? .destructive : nil) { activate(action) } label: {
                         VStack(spacing: captionSpacing) {
                             Image(systemName: action.systemImage)
-                                .font(.subheadline.weight(.semibold))
+                                .font(JarvisFont.font(.subheading))
                                 .foregroundStyle(action.isDestructive ? JarvisStatusRole.destructive.color : JarvisPalette.shared.primaryColor)
                                 .frame(width: iconDiameter, height: iconDiameter)
                                 .jarvisGlassSurface(in: Circle())
                             Text(action.title)
-                                .font(.caption2.weight(.medium))
+                                .font(JarvisFont.font(.micro, weight: .medium))
                                 .foregroundStyle(JarvisTextTone.primary.style)
                                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                 .minimumScaleFactor(0.8)

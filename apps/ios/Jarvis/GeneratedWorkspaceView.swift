@@ -39,7 +39,7 @@ struct GeneratedWorkspaceSheet: View {
                     )
                     if let actionNotice {
                         Text(actionNotice)
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityAddTraits(.updatesFrequently)
                     }
@@ -193,7 +193,7 @@ private struct TableRenderer: View {
                             ForEach(Array(row.enumerated()), id: \.offset) { column, value in
                                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                     if data.columns.indices.contains(column) {
-                                        Text(data.columns[column]).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                        Text(data.columns[column]).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                     Text(display(value, language: language))
                                 }
@@ -220,7 +220,7 @@ private struct TableRenderer: View {
             GridRow {
                 ForEach(Array(data.columns.enumerated()), id: \.offset) { _, column in
                     Text(column)
-                        .font(.subheadline.weight(.semibold))
+                        .font(JarvisFont.font(.subheading))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
@@ -228,7 +228,7 @@ private struct TableRenderer: View {
                 GridRow {
                     ForEach(Array(row.enumerated()), id: \.offset) { _, value in
                         Text(display(value, language: language))
-                            .font(.body)
+                            .font(JarvisFont.font(.body))
                             .foregroundStyle(JarvisTextTone.primary.style)
                     }
                 }
@@ -295,10 +295,10 @@ private struct LabelValueList: View {
             ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(field.label)
-                        .font(.subheadline)
+                        .font(JarvisFont.font(.bodySmall))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                     Text(field.value)
-                        .font(.body)
+                        .font(JarvisFont.font(.body))
                         .textSelection(.enabled)
                 }
             }
@@ -317,7 +317,7 @@ private struct TextRenderer: View {
                 Text(data.content)
             }
         }
-        .font(.body)
+        .font(JarvisFont.font(.body))
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -338,14 +338,14 @@ private struct TimelineRenderer: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         if let at = event.at ?? event.label {
                             Text(at)
-                                .font(.subheadline)
+                                .font(JarvisFont.font(.bodySmall))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                         Text(event.title)
-                            .font(.body.weight(.semibold))
+                            .font(JarvisFont.font(.body, weight: .semibold))
                         if let description = event.description {
                             Text(description)
-                                .font(.body)
+                                .font(JarvisFont.font(.body))
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
@@ -390,10 +390,10 @@ private struct ChartRenderer: View {
                             ForEach(Array(data.series.enumerated()), id: \.offset) { _, series in
                                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                     Text(series.name)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(JarvisFont.font(.subheading))
                                     ForEach(Array(series.points.enumerated()), id: \.offset) { _, point in
                                         Text("\(label(point.x)) · \(formatNumber(point.y))")
-                                            .font(.caption)
+                                            .font(JarvisFont.font(.caption))
                                             .foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                 }
@@ -621,13 +621,13 @@ private struct TaskCardRenderer: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .large) {
             Text(data.title)
-                .font(.title2.weight(.semibold))
+                .font(JarvisFont.font(.title, weight: .semibold))
             Label(data.state.capitalized, systemImage: "checkmark.circle")
-                .font(.subheadline)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
             if let summary = data.summary {
                 Text(summary)
-                    .font(.body)
+                    .font(JarvisFont.font(.body))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -649,11 +649,11 @@ private struct StatusRenderer: View {
                     .font(JarvisFont.font(.title))
                 if let value = data.value {
                     Text(value)
-                        .font(.body)
+                        .font(JarvisFont.font(.body))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Text(statusTitle)
-                    .font(.subheadline.weight(.medium))
+                    .font(JarvisFont.font(.bodySmall, weight: .medium))
                     .foregroundStyle(color(for: data.state))
             }
         }
@@ -746,9 +746,9 @@ private struct UnsupportedRenderer: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Label(kind, systemImage: "rectangle.slash")
-                .font(.subheadline)
+                .font(JarvisFont.font(.bodySmall))
             Text(text(.nativeUnavailable))
-                .font(.body)
+                .font(JarvisFont.font(.body))
                 .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -770,9 +770,9 @@ private struct KnowledgeGraphRenderer: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Text(JarvisWorkspaceLocalization.formatted(.knowledgeGraphQuery, language: language, arguments: [data.query]))
-                .font(.body)
+                .font(JarvisFont.font(.body))
             Text(JarvisWorkspaceLocalization.formatted(.knowledgeGraphCount, language: language, arguments: [data.highlight.count]))
-                .font(.subheadline)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
             JarvisLabelledButton(
                 title: JarvisWorkspaceLocalization.string(.openNotes, language: language),
@@ -794,7 +794,7 @@ private struct CodeRenderer: View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if !data.location.isEmpty {
                 Text(data.location)
-                    .font(.caption)
+                    .font(JarvisFont.font(.caption))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .textSelection(.enabled)
             }
@@ -812,7 +812,7 @@ private struct CodeRenderer: View {
             ForEach(data.displayLines) { line in
                 JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .medium) {
                     Text(line.isHighlighted ? "›" : " ")
-                        .font(.system(.footnote, design: .monospaced).weight(.bold))
+                        .font(JarvisFont.font(.bodySmall, weight: .semibold, mono: true))
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .accessibilityHidden(true)
                     Text("\(line.number)")
@@ -820,7 +820,7 @@ private struct CodeRenderer: View {
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(minWidth: GeneratedWorkspaceMetrics.codeLineNumberWidth, alignment: .trailing)
                     Text(line.text.isEmpty ? " " : line.text)
-                        .font(.system(.footnote, design: .monospaced))
+                        .font(JarvisFont.font(.bodySmall, mono: true))
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .fixedSize(horizontal: !fitsVoiceWindow, vertical: true)
                 }
@@ -843,7 +843,7 @@ private struct GeneratedActionControl: View {
             JarvisLabelledButton(title: title, systemImage: symbol) { onAction(action) }
         } else {
             Label(title ?? text(.actionUnavailable), systemImage: "xmark.circle")
-                .font(.subheadline)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityLabel(formatted(.actionUnavailableOnPhone, title ?? text(.actionUnavailable)))
         }

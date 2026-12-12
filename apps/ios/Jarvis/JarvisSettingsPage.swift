@@ -154,23 +154,13 @@ struct JarvisSettingsPage<Content: View>: View {
                     .transition(.opacity)
             }
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: title, language: .default,
-                leading: AnyView(JarvisIconButton(
-                    title: JarvisSettingsCopy.back, systemImage: "chevron.left", identifier: "settings.back"
-                ) { dismiss() })
-            ) {
-                if let model, model.undoSteps != nil {
-                    JarvisIconButton(title: JarvisSettingsCopy.undo, systemImage: "arrow.uturn.backward",
-                                     identifier: "settings.undo") { model.undoLast() }
-                }
+        .jarvisPushedPage(title: title, backTitle: JarvisSettingsCopy.back) {
+            if let model, model.undoSteps != nil {
+                JarvisIconButton(title: JarvisSettingsCopy.undo, systemImage: "arrow.uturn.backward",
+                                 identifier: "settings.undo") { model.undoLast() }
             }
         }
         .jarvisPageBackground()
-        .jarvisSwipeBack()
-        .toolbar(.hidden, for: .navigationBar)
-        .navigationBarBackButtonHidden()
         .onDisappear {
             model?.flush()
             onLeave()

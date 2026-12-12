@@ -1,39 +1,27 @@
 import JarvisCore
 import SwiftUI
 
-/// The Chat header (`ScreenPhoneApp`): the title, the "Needs you" bell with its count and the one magnifier. It
-/// draws in the top slot and inline only; the bottom slot stays empty so nothing else floats above the composer.
+/// The Chat header (`ScreenPhoneApp`): the shared transparent page header with the title, the "Needs you" bell with
+/// its count and the one magnifier. The transcript scrolls under it like every other page (#2436: it drew an opaque
+/// page fill). It draws in the top slot and inline only; nothing floats above the composer.
 struct JarvisChatHeader: View {
     let title: String
+    var language: JarvisAppLanguage = .en
     let needsYouCount: Int
     let onNeedsYou: () -> Void
-    @Environment(\.jarvisHeaderSlot) private var slot
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        if slot != .bottom {
-            HStack(alignment: .center, spacing: theme.spacing.small) {
-                Text(title)
-                    .jarvisType(.title)
-                    .foregroundStyle(design.palette.ink)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("page.title")
-                JarvisIconButton(
-                    title: needsYouCount > 0 ? "Needs you, \(needsYouCount)" : "Needs you",
-                    systemImage: "bell",
-                    identifier: "chat.notifications",
-                    badge: needsYouCount,
-                    action: onNeedsYou
-                )
-                JarvisHeaderSearchButton()
-            }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.vertical, theme.spacing.small)
-            .background(design.palette.page, ignoresSafeAreaEdges: .top)
-        }
+        JarvisPageHeader(title: title, language: language, info: AnyView(bell)) { EmptyView() }
+    }
+
+    private var bell: some View {
+        JarvisIconButton(
+            title: needsYouCount > 0 ? "Needs you, \(needsYouCount)" : "Needs you",
+            systemImage: "bell",
+            identifier: "chat.notifications",
+            badge: needsYouCount,
+            action: onNeedsYou
+        )
     }
 }
 

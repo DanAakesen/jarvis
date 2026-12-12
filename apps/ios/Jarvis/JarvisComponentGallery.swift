@@ -128,7 +128,7 @@ struct JarvisComponentGallery: View {
                 ForEach(states, id: \.0) { name, activity in
                     VStack(spacing: 6) {
                         JarvisOrb(activity: activity, size: 96)
-                        Text(name).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text(name).font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
             }
@@ -260,9 +260,9 @@ struct JarvisComponentGallery: View {
                     Button("Reset profile") { themeProfile = .init() }
                         .accessibilityIdentifier("gallery.themeProfile.reset")
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
-                        Text("Sample surface").font(.headline)
+                        Text("Sample surface").font(JarvisFont.font(.heading))
                         Text("Spacing, surface radius and optional motion follow the selected profile.")
-                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                            .font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisStatusPill(title: "Profile preview", systemImage: "slider.horizontal.3",
                                          identifier: "gallery.themeProfile.status")
                     }
@@ -347,7 +347,7 @@ struct JarvisComponentGallery: View {
                 ForEach(0..<2, id: \.self) { index in
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text("Row \(index + 1)").accessibilityIdentifier("gallery.row.\(index).title")
-                        Text("Supporting line").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        Text("Supporting line").font(JarvisFont.font(.caption)).foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityIdentifier("gallery.row.\(index).detail")
                     }
                     .jarvisListRow(separator: index == 0)
@@ -365,7 +365,7 @@ struct JarvisComponentGallery: View {
             JarvisScrollPageScaffold(title: "Scroll page", language: .en, actions: {
                 JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
             }) {
-                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(.body) }
+                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(JarvisFont.font(.body)) }
                     .jarvisPadding(.horizontal, .large)
             }
         } else {

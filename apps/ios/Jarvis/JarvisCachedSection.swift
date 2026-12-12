@@ -49,7 +49,7 @@ struct JarvisCachedSection<Value: Codable & Sendable & Equatable, Content: View>
                 if refreshFailed {
                     VStack(alignment: .leading) {
                         Text(jarvisInsightsText(.refreshFailedShowingSaved, language))
-                            .font(.footnote)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityIdentifier("\(identifier).refreshFailed")
                         JarvisLabelledButton(title: jarvisInsightsText(.retry, language)) {

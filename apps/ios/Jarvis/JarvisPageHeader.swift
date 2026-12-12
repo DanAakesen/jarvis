@@ -316,12 +316,8 @@ struct JarvisSectionHeadline<Accessory: View>: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-            Text(title)
-                .jarvisType(.heading)
-                .foregroundStyle(design.palette.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+        HStack(alignment: .center, spacing: theme.spacing.small) {
+            JarvisSectionTitle(title: title)
             if let count {
                 JarvisCount(count)
             }
@@ -547,7 +543,7 @@ struct JarvisPageStatGrid: View {
                         }
                         Spacer(minLength: theme.spacing.small)
                         Image(systemName: stat.systemImage)
-                            .font(.subheadline)
+                            .font(JarvisFont.font(.bodySmall))
                             .foregroundStyle((stat.value ?? 0) > 0 ? stat.tint : Color.secondary)
                             .accessibilityHidden(true)
                     }
@@ -797,7 +793,7 @@ struct JarvisDashboardDisclosure: View {
         Button(action: action) {
             JarvisThemeHStack(spacing: .compact) {
                 Text(title)
-                JarvisIcon(expanded ? .chevronUp : .chevronDown).font(.caption2)
+                JarvisIcon(expanded ? .chevronUp : .chevronDown).font(JarvisFont.font(.micro))
             }
             .font(JarvisFont.font(size: 12, weight: .medium))
             .foregroundStyle(JarvisDesignPalette.current.inkMuted)
@@ -805,5 +801,47 @@ struct JarvisDashboardDisclosure: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .overlay(alignment: .top) { JarvisDivider().allowsHitTesting(false) }
+    }
+}
+
+/// A pushed page whose body is its own list or form (#2436): the title on the shared page header, and Back plus the
+/// page's own action (Save, Request) in the floating bar at the bottom, as on `JarvisSettingsPage`. The system
+/// navigation bar stays hidden, so nothing to press sits at the top of the page.
+struct JarvisPushedPageChrome<Actions: View>: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let backTitle: String
+    let backIdentifier: String
+    let actions: Actions
+
+    func body(content: Content) -> some View {
+        content
+            .jarvisPageHeader {
+                JarvisPageHeader(
+                    title: title, language: .default,
+                    leading: AnyView(JarvisIconButton(
+                        title: backTitle, systemImage: "chevron.left", identifier: backIdentifier
+                    ) { dismiss() })
+                ) { actions }
+            }
+            .jarvisSwipeBack()
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationBarBackButtonHidden()
+    }
+}
+
+extension View {
+    /// Pushed-page chrome with the page's own actions in the floating bar beside Back.
+    func jarvisPushedPage<Actions: View>(
+        title: String, backTitle: String = "Back", backIdentifier: String = "settings.back",
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        modifier(JarvisPushedPageChrome(title: title, backTitle: backTitle, backIdentifier: backIdentifier,
+                                        actions: actions()))
+    }
+
+    /// Pushed-page chrome with Back only.
+    func jarvisPushedPage(title: String, backTitle: String = "Back", backIdentifier: String = "settings.back") -> some View {
+        jarvisPushedPage(title: title, backTitle: backTitle, backIdentifier: backIdentifier) { EmptyView() }
     }
 }

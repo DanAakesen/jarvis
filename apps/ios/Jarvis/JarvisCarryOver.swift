@@ -25,6 +25,13 @@ enum JarvisCarryOver {
         return from != to && carried.contains(from) && carried.contains(to)
     }
 
+    /// The identity of the root navigation stack for a destination. Home, Chat and Voice share one, so the stack
+    /// survives their carry-over; every other change of page starts a fresh stack, so a page pushed from the page
+    /// that was left (a Settings subpage, a note) never stays on screen over the page that was chosen.
+    static func stackIdentity(_ destination: JarvisDestination) -> String {
+        [.today, .chat, .voice].contains(destination) ? "carried" : destination.rawValue
+    }
+
     static func animation(reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.45)
     }

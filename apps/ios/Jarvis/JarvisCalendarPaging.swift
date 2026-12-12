@@ -1,0 +1,80 @@
+import JarvisCore
+import SwiftUI
+
+/// The one sideways swipe of the Calendar (#2436): Agenda, Week and Month page by their period (`model.shift`, a
+/// week in Agenda and Week, a month in Month). The view follows the finger, then settles on the next or previous
+/// period or springs back. Reduce Motion: nothing follows the finger and the period changes on release.
+///
+/// It decides its direction on the first movement and only a mostly sideways drag pages, so vertical scrolling is left
+/// alone; it stands aside while an event is moved, a slot is held or the editor is open
+/// (`model.isHandlingEvent`, `model.editor`). The navigation wheel and dock sit outside it. The previous and next
+/// controls in the header stay.
+struct JarvisCalendarPaging: ViewModifier {
+    let model: JarvisCalendarModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
+    @State private var offset: CGFloat = 0
+    @State private var width: CGFloat = 0
+    @State private var isSideways: Bool?
+    /// Changes when the view settles, so only the settle is animated and the drag follows the finger exactly.
+    @State private var settle = 0
+
+    private var isBlocked: Bool { model.isHandlingEvent || model.editor != nil }
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: offset)
+            .jarvisMotion(.base, value: settle)
+            .clipped()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .simultaneousGesture(drag, including: isBlocked ? .subviews : .all)
+            .accessibilityIdentifier("calendar.pager")
+    }
+
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: theme.spacing.large)
+            .onChanged { value in
+                let move = value.translation
+                if isSideways == nil {
+                    isSideways = abs(move.width) > abs(move.height) * JarvisCalendarMetrics.pagingAxisRatio
+                }
+                guard isSideways == true, !isBlocked, !reduceMotion else { return }
+                offset = move.width
+            }
+            .onEnded { value in
+                defer { isSideways = nil }
+                guard isSideways == true, !isBlocked else { return settleBack() }
+                let move = value.translation.width
+                let flung = value.predictedEndTranslation.width
+                let reach = max(1, width) * JarvisCalendarMetrics.pagingCommitShare
+                guard abs(move) > reach || abs(flung) > reach * 2 else { return settleBack() }
+                let step = (abs(move) > reach ? move : flung) < 0 ? 1 : -1
+                page(by: step, from: move)
+            }
+    }
+
+    /// Shows the next (`step` 1) or previous period: it enters from the side the finger pushed toward and settles.
+    private func page(by step: Int, from move: CGFloat) {
+        model.shift(by: step)
+        guard !reduceMotion else { return settleBack() }
+        // The new period starts where the neighbour would have been under the finger, then slides into place.
+        offset = move + CGFloat(step) * width
+        Task { @MainActor in
+            // One frame later, so the jump to the side is drawn without animation before the settle.
+            try? await Task.sleep(for: .milliseconds(JarvisCalendarMetrics.pagingEntryDelayMilliseconds))
+            settleBack()
+        }
+    }
+
+    private func settleBack() {
+        settle &+= 1
+        offset = 0
+    }
+}
+
+extension View {
+    /// The Calendar's sideways paging by period; see `JarvisCalendarPaging`.
+    func jarvisCalendarPaging(_ model: JarvisCalendarModel) -> some View {
+        modifier(JarvisCalendarPaging(model: model))
+    }
+}

@@ -330,7 +330,7 @@ private struct VoiceVisualPage: View {
         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let title, !title.isEmpty {
                 Text(title)
-                    .font(.title3.weight(.semibold))
+                    .font(JarvisFont.font(.heading, weight: .semibold))
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -345,7 +345,7 @@ private struct VoiceVisualPage: View {
             )
             if let notice {
                 Text(notice)
-                    .font(.footnote)
+                    .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
@@ -375,11 +375,11 @@ private struct VoiceVisualPage: View {
             JarvisProgressIndicator(title: Text(text(.voicePanelUpdating)), controlSize: .small)
         case .partial:
             Label(source?.reason ?? text(.voicePanelPartial), systemImage: "exclamationmark.triangle")
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
         case .unavailable:
             Label(source?.reason ?? text(.voicePanelUnavailable), systemImage: "exclamationmark.circle")
-                .font(.footnote)
+                .font(JarvisFont.font(.bodySmall))
                 .foregroundStyle(JarvisTextTone.secondary.style)
         default:
             EmptyView()

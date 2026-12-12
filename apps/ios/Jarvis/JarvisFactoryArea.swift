@@ -717,6 +717,7 @@ private struct FactoryHeader: View {
                     identifier: "factory.plus",
                     isDisabled: !canWrite,
                     isPrimary: true,
+                    isFloating: true,
                     action: openNewTask
                 )
                 .padding(.trailing, theme.spacing.large)

@@ -159,9 +159,9 @@ struct JarvisTodayGymSheet: View {
 
     private var workoutFields: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Muscle groups trained").font(.headline)
+            Text("Muscle groups trained").font(JarvisFont.font(.heading))
             Text("Tap every group you trained in this workout. Pick at least one.")
-                .font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
+                .font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), alignment: .leading) {
                 ForEach(JarvisMuscleGroup.allCases) { group in
                     JarvisChip(
@@ -189,7 +189,7 @@ struct JarvisTodayGymSheet: View {
 
     private var liftFields: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(copy(.liftName)).font(.headline)
+            Text(copy(.liftName)).font(JarvisFont.font(.heading))
             TextField(copy(.liftName), text: $liftName)
                 .textFieldStyle(.roundedBorder)
                 .textInputAutocapitalization(.sentences)
@@ -227,7 +227,7 @@ struct JarvisTodayGymSheet: View {
 
     private func problemText(_ message: String, id: String) -> some View {
         Label(message, systemImage: "exclamationmark.triangle")
-            .font(.subheadline)
+            .font(JarvisFont.font(.bodySmall))
             .foregroundStyle(JarvisStatusRole.failure.color)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier(id)
@@ -250,7 +250,7 @@ struct JarvisTodayGymSheet: View {
 
     private func numberField(_ title: String, text: Binding<String>, keyboard: UIKeyboardType, id: String, prefix: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
+            Text(title).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
             TextField("—", text: text)
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(keyboard)
@@ -294,7 +294,7 @@ struct JarvisTodayGymSheet: View {
                 Text(rejected
                     ? "The server did not accept this entry. It stays under Health > Training, where you can discard it."
                     : "Kept on this iPhone. It is sent once when the connection is back.")
-                    .font(.subheadline)
+                    .font(JarvisFont.font(.bodySmall))
             }
             .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
             .padding(.horizontal)
