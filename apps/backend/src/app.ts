@@ -49,6 +49,7 @@ import type { CredentialStatusStore } from './credentials/credential-status.js';
 import { SystemHealthDiagnostics } from './core/system-health.js';
 import type { runCodexRenewalOnce } from './credentials/codex-renewal.js';
 import type { UsageStore } from './core/usage.js';
+import type { UsageBilling } from './core/usage-billing.js';
 import type { BackgroundJobStore } from './database/background-job-store.js';
 import type { SandboxHeartbeat } from './factory/heartbeat.js';
 import type { ContainerAppScaler } from './operations/container-app-scale.js';
@@ -139,6 +140,8 @@ export interface BuildAppOptions {
   readonly credentialStatusStore?: CredentialStatusStore;
   readonly renewCodexCredential?: () => ReturnType<typeof runCodexRenewalOnce>;
   readonly usageStore?: UsageStore;
+  /** Azure bill and GitHub limits for Usage (#2300); absent answers "not connected". */
+  readonly usageBilling?: UsageBilling;
   readonly backgroundJobStore?: BackgroundJobStore;
   readonly onEmbeddingModelChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
   readonly onCalendarWorkMirrorChanged?: (jobs: BackgroundJobRegistry) => Promise<void>;
@@ -421,6 +424,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);
   app.decorate('renewCodexCredential', options.renewCodexCredential ?? null);
   app.decorate('usageStore', options.usageStore ?? null);
+  app.decorate('usageBilling', options.usageBilling ?? null);
+  if (options.usageBilling) app.addHook('onClose', () => options.usageBilling!.close());
   app.decorate('conversationStore', options.conversationStore ?? null);
   app.decorate('chatBlocks', new ChatBlockBuffer());
   app.decorate('proactiveConversationContext', options.proactiveConversationContext ?? null);

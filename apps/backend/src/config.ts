@@ -37,6 +37,8 @@ export interface BackendConfig {
   /** Web search: the Tavily key (absent means the tool reports itself unavailable) and the monthly and daily provider credit caps. */
   webSearch: { tavilyApiKey?: string; monthlyCreditCap: number; dailyCreditCap: number };
   monthlyBudgetResourceId?: string;
+  /** GitHub billing for Usage (#2300): the fine-grained token it reads with (JARVIS_PI_GITHUB_TOKEN) and the included amounts the owner set, which GitHub's API does not report. */
+  githubUsage?: { token?: string; included: { premiumRequests?: number; actionsMinutes?: number; storageGb?: number } };
   pushEnabled: boolean;
   proactiveEnabled: boolean;
   proactiveTodoWritesEnabled: boolean;
@@ -305,6 +307,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     !/^\/subscriptions\/[\da-f-]+\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.Consumption\/budgets\/[a-z\d._()-]+$/iu.test(monthlyBudgetResourceId)) {
     throw new ConfigurationError('JARVIS_MONTHLY_BUDGET_RESOURCE_ID must be an Azure budget resource ID');
   }
+  const githubIncluded = (name: string, setting: string | undefined): number | undefined => {
+    if (setting === undefined || setting === '') return undefined;
+    const value = Number(setting);
+    if (!/^\d+(\.\d+)?$/u.test(setting) || !(value > 0) || value > 1_000_000) {
+      throw new ConfigurationError(`${name} must be a positive number of at most 1000000`);
+    }
+    return value;
+  };
+  const githubUsageIncluded = {
+    premiumRequests: githubIncluded('JARVIS_GITHUB_INCLUDED_PREMIUM_REQUESTS', env.JARVIS_GITHUB_INCLUDED_PREMIUM_REQUESTS),
+    actionsMinutes: githubIncluded('JARVIS_GITHUB_INCLUDED_ACTIONS_MINUTES', env.JARVIS_GITHUB_INCLUDED_ACTIONS_MINUTES),
+    storageGb: githubIncluded('JARVIS_GITHUB_INCLUDED_STORAGE_GB', env.JARVIS_GITHUB_INCLUDED_STORAGE_GB),
+  };
+  const githubUsage = piGithubToken !== undefined || Object.values(githubUsageIncluded).some(value => value !== undefined)
+    ? {
+      ...(piGithubToken ? { token: piGithubToken } : {}),
+      included: Object.fromEntries(Object.entries(githubUsageIncluded).filter(([, value]) => value !== undefined)),
+    } : undefined;
   const healthSetting = env.JARVIS_HEALTH_ENABLED ?? env.JARVIS_DAILY_ENABLED;
   if (healthSetting !== undefined && healthSetting !== 'true' && healthSetting !== 'false') {
     throw new ConfigurationError('JARVIS_HEALTH_ENABLED must be true or false');
@@ -348,6 +368,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(googleTimeZone === undefined ? {} : { googleTimeZone }),
     googleDrive,
     ...(monthlyBudgetResourceId === undefined ? {} : { monthlyBudgetResourceId }),
+    ...(githubUsage === undefined ? {} : { githubUsage }),
     pushEnabled: env.JARVIS_PUSH_ENABLED === 'true',
     proactiveEnabled: env.JARVIS_PROACTIVE_ENABLED === 'true',
     proactiveTodoWritesEnabled: env.JARVIS_PROACTIVE_TODO_WRITES_ENABLED === 'true',
