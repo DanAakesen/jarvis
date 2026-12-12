@@ -62,7 +62,7 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(fields["gradient"], .integer(30))
         let blue = try XCTUnwrap(JarvisThemeLibrary.selectionFields("blue", themes: []))
         XCTAssertEqual(blue, ["theme-id": .string("blue"), "accent": .string("#629DFD"),
-                              "accent-secondary": .string("#FFB45C"), "app-icon": .string("blue")])
+                              "accent-secondary": .string("#FFB45C")])
         XCTAssertNil(JarvisThemeLibrary.selectionFields("missing", themes: themes))
     }
 
@@ -79,11 +79,13 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(JarvisThemeLibrary.selectionFields("red", themes: original)?["accent"], .string("#F66E5D"))
     }
 
-    func testVioletReadsAsBlueAndBlueIsWritten() throws {
-        XCTAssertEqual(JarvisThemeLibrary.normalizedIcon("violet"), "blue")
-        XCTAssertEqual(JarvisThemeLibrary.iconSetting(.blue), "blue")
+    func testSavedThemeIconIsKeptButNeverApplied() throws {
+        // One app icon: a theme saved by an older build keeps its `app-icon` in the list, and selecting it writes none.
         let themes = JarvisThemeLibrary.themes(.array([theme("theme-1", accent: "#334455", extra: ["app-icon": .string("violet")])]))
-        XCTAssertEqual(JarvisThemeLibrary.selectionFields("theme-1", themes: themes)?["app-icon"], .string("blue"))
+        XCTAssertEqual(themes.first?.values["app-icon"], .string("violet"))
+        let fields = try XCTUnwrap(JarvisThemeLibrary.selectionFields("theme-1", themes: themes))
+        XCTAssertNil(fields["app-icon"])
+        XCTAssertEqual(fields["accent"], .string("#334455"))
         for (key, value): (String, JarvisSettingsValue) in [
             ("app-icon", .string("blue")), ("density", .string("spacious")), ("glow", .number(0.4)),
             ("background", .string("daylight-studio")), ("theme-id", .string("orange")), ("theme-id", .null),

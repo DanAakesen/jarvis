@@ -426,6 +426,7 @@ private final class JarvisGateModel: ObservableObject {
             if !Self.isNavigationFixture {
                 CarScheduleActivityAttributes.clearActivities(expiredOnly: true)
                 Task { await JarvisWatchBridge.shared.refreshDictationCredential() }
+                JarvisNativeAppearance.shared.restorePrimaryIconIfNeeded()
             }
             let requiresLock = policy.shouldLock(lastBackgroundedAt: backgroundedAt, now: Date())
             backgroundedAt = nil
