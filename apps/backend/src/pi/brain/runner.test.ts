@@ -20,6 +20,7 @@ import { createPriorityService } from '../../proactive/events/priority/service.j
 import { createFakeScorer, type FakeScorer } from '../../proactive/events/priority/priority.testkit.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { createLiveXContext } from '../../proactive/x-live-context.js';
 import { createPiArea } from '../area.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
@@ -53,6 +54,7 @@ function setup(options: {
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
   readLooseEnds?: BrainOptions['readLooseEnds'];
+  takeLiveSourceContext?: BrainOptions['takeLiveSourceContext'];
   isLiveSourceTextUnavailable?: BrainOptions['isLiveSourceTextUnavailable'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
@@ -95,6 +97,7 @@ function setup(options: {
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
     ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
+    ...(options.takeLiveSourceContext ? { takeLiveSourceContext: options.takeLiveSourceContext } : {}),
     ...(options.isLiveSourceTextUnavailable ? { isLiveSourceTextUnavailable: options.isLiveSourceTextUnavailable } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
@@ -1049,6 +1052,38 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       [ids.get('Held calendar event'), 'background_outreach:held:message_limit:daily_limit'],
       [ids.get('Quiet calendar event'), 'background_outreach:quiet:not_worth_message'],
     ]));
+  });
+
+  it('consumes live X context on a scheduled look so expired text settles quiet:text_unavailable instead of sent or not_worth_message (#2462)', async () => {
+    const liveX = createLiveXContext();
+    const t = setup({
+      start: '2026-11-16T17:00:00Z',
+      takeLiveSourceContext: liveX.take,
+      isLiveSourceTextUnavailable: (item) =>
+        item.source === 'x' && item.kind === 'watch.matched' && typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
+      decide: async ({ run }) => {
+        // Even if the scheduled look sends an uncited message while this expired X candidate is the sole folded event, it must never settle sent.
+        await t.comms.send({ text: 'General evening update unrelated to the expired post.' }, run, signal());
+        return { text: 'Left the textless X candidate quiet.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+      },
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue({
+      ...event(360, 'x', t.now().toISOString()),
+      kind: 'watch.matched',
+      summary: 'Expired X candidate',
+      detail: { postId: '99887766', delivery: 'push', semanticReviewCandidate: true },
+    });
+    const evening = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+    await t.brain.runScheduled(evening!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]!.body).toContain('its source text is unavailable');
+    expect(t.gateway.wakes[0]!.body).toContain('leave this candidate quiet');
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual([
+      'background_outreach:quiet:text_unavailable',
+    ]);
   });
 
   it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {

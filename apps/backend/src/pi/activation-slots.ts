@@ -42,7 +42,8 @@ export function canForceXWatchPromptWake(
   if ((status.xWatchPromptUsed ?? 0) >= MAX_X_WATCH_PROMPT_WAKES_PER_DAY) return false;
   if (status.remaining <= X_WATCH_PROMPT_WAKE_TURN_RESERVE) return false;
   const nextSlot = nextSlotAfter(at);
-  if (nextSlot.key.endsWith('T07:00') && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS) return false;
+  // Keep a 2x wake-gap margin so a tick starting just before the window cannot reserve inside the 10m gap and space out 07:00.
+  if (nextSlot.key.endsWith('T07:00') && nextSlot.at.getTime() - at.getTime() <= MIN_WAKE_GAP_MS * 2) return false;
   return true;
 }
 
@@ -87,7 +88,7 @@ export function createPiBackgroundSlotService(options: {
     const day = copenhagenDayStart(at);
     const [used, xWatchPromptUsed, last, recovery, spent] = await Promise.all([
       options.queue.modelBatchesSince(day),
-      options.queue.xWatchPromptBatchesSince(day),
+      options.queue.xWatchPromptBatchesSince(day).catch(() => MAX_X_WATCH_PROMPT_WAKES_PER_DAY),
       options.queue.lastBatch(),
       options.queue.recovery(at),
       options.proactive.spend?.dayTotals(monthKey(at), day).catch(() => null) ?? null,

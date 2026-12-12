@@ -988,11 +988,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                   AND b.activation_type = 'event'
                   AND EXISTS (
                     SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
                   )
             ) ELSE 0 END;
             DECLARE @lastAt datetime2(7);
@@ -1123,11 +1123,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             AND b.activation_type = 'event'
             AND EXISTS (
               SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
             )
             AND NOT EXISTS (
               SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
+                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${OWNER_EVENT_SQL_PREDICATE}
             );`);
       return recordset[0]?.count ?? 0;
     },

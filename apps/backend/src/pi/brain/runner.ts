@@ -1193,7 +1193,7 @@ export function createBrain(options: BrainOptions) {
         now: current,
         timeZone: options.timeZone,
         events: folded,
-        sections: [...extra.sections, ...context, ...morningHistory, ...(seed ? [seed] : [])],
+        sections: [...extra.sections, ...context, ...(options.takeLiveSourceContext?.(folded) ?? []), ...morningHistory, ...(seed ? [seed] : [])],
         brainInstructions: claim.run.slot?.endsWith('T07:00')
           ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstruction].join('\n')
           : settings.brainInstructions,
