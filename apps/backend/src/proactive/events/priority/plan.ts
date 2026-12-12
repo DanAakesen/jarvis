@@ -1,3 +1,4 @@
+import { MAX_EVENT_ATTEMPTS } from '../rules.js';
 import { nextSlotAfter } from '../../time.js';
 import { returnedHold } from '../event-queue.js';
 import { compareEventsForClaim, isOwnerEvent, isPromptXWatchEvent, type QueuedEvent } from '../types.js';
@@ -107,7 +108,7 @@ export function closeBlock(
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
 ): CloseBlock | undefined {
-  if (event.priorityProtected === true) return 'protected';
+  if (event.priorityProtected === true || isPromptXWatchEvent(event) || (event.kind === 'watch.changed' && event.attempts > 0)) return 'protected';
   if (event.priority?.method !== 'model' || unsaved.has(event.id)) return 'no_model_score';
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
@@ -132,6 +133,7 @@ export function wakeDecision(
   unsaved: ReadonlySet<string> = new Set(),
   allowXWatchPromptWake = false,
 ): WakeDecision {
+  if (event.kind === 'watch.changed' && event.attempts >= MAX_EVENT_ATTEMPTS) return { decision: 'wait' };
   if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore ||
     (allowXWatchPromptWake && isPromptXWatchEvent(event))) {
     return { decision: 'wake' };
@@ -184,7 +186,7 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   if (allowClose) {
     for (const event of survivors) {
       const group = event.signals?.group;
-      if (!group || effective.get(event.id)! >= policy.burstCeilingScore) continue;
+      if (isPromptXWatchEvent(event) || !group || effective.get(event.id)! >= policy.burstCeilingScore) continue;
       const key = `${signatureOf(event)}\u0000${group}`;
       groups.set(key, [...(groups.get(key) ?? []), event]);
     }
