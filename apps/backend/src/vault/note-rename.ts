@@ -392,7 +392,9 @@ export async function renameNote(
           throw new RenameError(409, 'Another rename is finishing.');
         }
       },
-      rejected: (commit: string) => journal.finish(commit, false),
+      // Recovery could have published after the client's rejection check. Verify again under the owner lock.
+      rejected: (commit: string) => journal.finish(commit, intent =>
+        client.recoverRename!(intent.commit, intent.parent, signal, false)),
     };
   }, renameMessage + JSON.stringify({ from, to, createdAt }), signal);
   // A lost SQL reply can never turn a published commit into an invitation to repeat the write.

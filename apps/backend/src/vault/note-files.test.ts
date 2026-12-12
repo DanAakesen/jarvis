@@ -318,6 +318,27 @@ describe('atomic note rename', () => {
     }
   });
 
+  it('rechecks a rejection after recovery published but failed to move the evidence', async () => {
+    const { vault, journal, state, moveEvidence, run } = setup({ [from]: 'Source' });
+    const verify = vi.spyOn(vault, 'recoverRename');
+    const commit = 'a'.repeat(40);
+    const parent = 'b'.repeat(40);
+    vi.spyOn(vault, 'rewriteTree').mockImplementationOnce(async plan => {
+      const change = plan([{ path: from, sha: vault.shaOf(from)!, type: 'blob', mode: '100644' }]);
+      await change.beforePublish!(commit, parent);
+      // The client saw the parent, but a recovery worker wins the owner lock first.
+      moveEvidence.mockRejectedValueOnce(new Error('SQL offline'));
+      await expect(recoverRename(vault, journal, signal)).rejects.toThrow('SQL offline');
+      await change.rejected!(commit);
+      throw new Error('conflict');
+    });
+    await expect(run()).rejects.toThrow('conflict');
+    expect(verify.mock.calls).toEqual([[commit, parent, signal, true], [commit, parent, signal, false]]);
+    expect(moveEvidence).toHaveBeenCalledTimes(2);
+    expect(state.pinnedNotePaths).toEqual([to]);
+    expect(await journal.pending()).toBeUndefined();
+  });
+
   it('keeps an expired published rename through an outage and repairs it without replaying Git', async () => {
     const task = (name: string) => '- [ ] Read [[' + name + ']] 🆔 stable';
     const version = (name: string) => createHash('sha256').update(task(name)).digest('hex');

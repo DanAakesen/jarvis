@@ -84,9 +84,10 @@ export function createRenameJournal(
     async pending() {
       const current = (await load()).pendingRename;
       if (current === undefined || validRenameIntent(current)) return current;
-      // Discard only an incompatible record, never a recognizable but old transaction.
+      // Keep the incompatible record for review outside the slot used to resume Git writes.
       const updated = await modify(state => {
         if (state.pendingRename === undefined || validRenameIntent(state.pendingRename)) return false;
+        state.renameForReview = state.pendingRename;
         delete state.pendingRename;
         return true;
       });
@@ -118,6 +119,7 @@ export function createRenameJournal(
 
 export interface StoredNotesPreferences extends NotesPreferences {
   pendingRename?: PendingRename;
+  renameForReview?: unknown;
   // A legacy import must never restore an item another client explicitly removed.
   unpinnedNotes: string[];
   unpinnedTasks: string[];
@@ -133,12 +135,12 @@ export function emptyNotesPreferences(): StoredNotesPreferences {
 export function publicNotesPreferences(state: StoredNotesPreferences): NotesPreferences {
   const { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort } = state;
   const result: NotesPreferences = { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort };
-  const intent = state.pendingRename;
-  if (intent !== undefined) {
-    result.renameRecovery = validRenameIntent(intent) && canResumeRename(intent) ? 'finishing' : 'needs_review';
-    if (note.safeParse(intent?.from).success && note.safeParse(intent?.to).success) {
-      result.renameRecoveryPaths = { from: intent.from, to: intent.to };
-    }
+  const intent = state.pendingRename === undefined ? state.renameForReview : state.pendingRename;
+  if (intent !== undefined || state.renameRecovery === 'needs_review') {
+    result.renameRecovery = state.pendingRename !== undefined && validRenameIntent(intent) && canResumeRename(intent)
+      ? 'finishing' : 'needs_review';
+    const paths = z.object({ from: note, to: note }).safeParse(intent);
+    if (paths.success) result.renameRecoveryPaths = paths.data;
   }
   return result;
 }
