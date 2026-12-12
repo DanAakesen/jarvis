@@ -393,11 +393,16 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public let codexResearchCalls: Int?
     public let toolCallsAreDaily: Bool
     public let toolCallsAvailable: Bool
+    /// The UTC day (`yyyy-MM-dd`) of each entry, worked out once here. The page asks for the entries of every
+    /// bucket on each redraw, and parsing a thousand dates for each of thirty buckets froze the phone (#2435).
+    private let entryDays: [String?]
 
     public init(report: JarvisUsageReport, period: JarvisUsagePeriod) {
         self.period = period
         asOf = JarvisInsightsDates.parse(report.to)
         entries = report.entries
+        let entryDays = report.entries.map { JarvisInsightsDates.parse($0.at).map(Self.utcDayKey) }
+        self.entryDays = entryDays
         truncated = report.truncated
         totalEntries = report.totalEntries
         let costTotals = period == .all ? report.monthlyCostTotals : report.healthCostTotals
@@ -410,19 +415,22 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         totalValue = pricedTotals?.reduce(0) { $0 + $1.dkk }
             ?? report.entries.reduce(0) { $0 + Self.measure($1, usesCost: usesCost) }
         buckets = Self.makeBuckets(
-            report: report, period: period, usesCost: usesCost, costTotals: pricedTotals, currency: .dkk
+            report: report, entryDays: entryDays, period: period, usesCost: usesCost, costTotals: pricedTotals,
+            currency: .dkk
         )
         if let pricedTotals, pricedTotals.allSatisfy({ $0.usd != nil }) {
             totalUsdCost = pricedTotals.reduce(0) { $0 + ($1.usd ?? 0) }
             usdBuckets = Self.makeBuckets(
-                report: report, period: period, usesCost: true, costTotals: pricedTotals, currency: .usd
+                report: report, entryDays: entryDays, period: period, usesCost: true, costTotals: pricedTotals,
+                currency: .usd
             )
         } else if !report.truncated,
                   report.entries.contains(where: { $0.costUsd != nil }),
                   report.entries.allSatisfy({ $0.costDkk == nil || $0.costUsd != nil }) {
             totalUsdCost = report.entries.reduce(0) { $0 + ($1.costUsd ?? 0) }
             usdBuckets = Self.makeBuckets(
-                report: report, period: period, usesCost: true, costTotals: nil, currency: .usd
+                report: report, entryDays: entryDays, period: period, usesCost: true, costTotals: nil,
+                currency: .usd
             )
         } else {
             totalUsdCost = nil
@@ -643,10 +651,9 @@ public struct JarvisUsageSummary: Equatable, Sendable {
 
     public func entries(in bucket: JarvisUsageBucket?) -> [JarvisUsageEntry] {
         guard let bucket else { return entries }
-        return entries.filter { entry in
-            guard let date = JarvisInsightsDates.parse(entry.at) else { return false }
-            let key = Self.utcDayKey(date)
-            return key >= bucket.startKey && key <= bucket.endKey
+        return zip(entries, entryDays).compactMap { entry, day in
+            guard let day, day >= bucket.startKey, day <= bucket.endKey else { return nil }
+            return entry
         }
     }
 
@@ -776,11 +783,11 @@ public struct JarvisUsageSummary: Equatable, Sendable {
 
     // MARK: Buckets
 
-    private static var utcCalendar: Calendar {
+    private static let utcCalendar: Calendar = {
         var calendar = JarvisInsightsDates.calendar
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         return calendar
-    }
+    }()
 
     private static func utcDayKey(_ date: Date) -> String {
         let parts = utcCalendar.dateComponents([.year, .month, .day], from: date)
@@ -789,6 +796,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
 
     private static func makeBuckets(
         report: JarvisUsageReport,
+        entryDays: [String?],
         period: JarvisUsagePeriod,
         usesCost: Bool,
         costTotals: [JarvisUsageCostTotal]?,
@@ -832,9 +840,8 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 values[total.period, default: 0] += amount
             }
         } else {
-            for entry in report.entries {
-                guard let date = JarvisInsightsDates.parse(entry.at) else { continue }
-                let day = utcDayKey(date)
+            for (entry, day) in zip(report.entries, entryDays) {
+                guard let day else { continue }
                 let key = period == .all ? String(day.prefix(7)) : day
                 let amount = currency == .usd ? (entry.costUsd ?? 0) : measure(entry, usesCost: usesCost)
                 values[key, default: 0] += amount
