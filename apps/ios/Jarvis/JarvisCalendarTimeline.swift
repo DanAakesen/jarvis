@@ -59,6 +59,9 @@ struct JarvisCalendarDays: View {
                         grid(width: viewport.size.width, viewport: viewport.size.height)
                     }
                     .scrollIndicators(.hidden)
+                    // The day view's identifier sits on its scroll view, a container VoiceOver does not stop on, so
+                    // the day heads and events keep their own.
+                    .accessibilityIdentifier("calendar.days")
                     .refreshable { await model.load() }
                     .task(id: model.editor?.occurrence.id) {
                         if let session = model.editor {
@@ -81,7 +84,6 @@ struct JarvisCalendarDays: View {
         // Moving an event or holding a slot keeps the sideways paging out of the way.
         .onChange(of: dragging != nil || hold != nil) { _, handling in model.isHandlingEvent = handling }
         .onDisappear { model.isHandlingEvent = false }
-        .jarvisAccessibilityMarker("calendar.days")
     }
 
     private func hourId(_ value: Int) -> String { "calendar.hour.\(value)" }
@@ -147,7 +149,7 @@ struct JarvisCalendarDays: View {
         let height = max(JarvisCalendarMetrics.allDayRowMinHeight, lanes * allDayLane + max(0, lanes - 1) * gap)
         return HStack(alignment: .top, spacing: theme.spacing.xxSmall) {
             Text("all day")
-                .jarvisType(.event)
+                .jarvisType(.gridLabel)
                 .foregroundStyle(palette.inkFaint)
                 .lineLimit(1)
                 .minimumScaleFactor(JarvisCalendarMetrics.allDayLabelLeastScale)
@@ -202,7 +204,7 @@ struct JarvisCalendarDays: View {
                 ForEach(0..<24, id: \.self) { index in
                     HStack(spacing: theme.spacing.xxSmall) {
                         Text(index == 0 ? "" : String(format: "%02d", index))
-                            .jarvisType(.event)
+                            .jarvisType(.gridLabel)
                             .foregroundStyle(palette.inkFaint)
                             .monospacedDigit()
                             .frame(width: gutter - theme.spacing.xxSmall, alignment: .trailing)
@@ -369,7 +371,7 @@ struct JarvisCalendarDays: View {
             let minutes = Int((shift.height / hour * 4).rounded()) * JarvisCalendarMetrics.snapMinutes
             let start = model.calendar.date(byAdding: .minute, value: minutes, to: entry.start) ?? entry.start
             Text(format.time(start))
-                .font(JarvisFont.font(.event, weight: .semibold))
+                .font(JarvisFont.font(.gridLabel, weight: .semibold))
                 .foregroundStyle(palette.accentInk)
                 .monospacedDigit()
                 .frame(width: gutter, alignment: .trailing)

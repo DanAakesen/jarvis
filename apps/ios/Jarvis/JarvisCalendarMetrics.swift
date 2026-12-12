@@ -4,11 +4,11 @@ import SwiftUI
 /// The Calendar's measures, from the cards ScreenPhoneCalendar, ScreenPhoneCalendarEdit and DayTimeline. Screens
 /// name them here instead of writing numbers in layout calls.
 enum JarvisCalendarMetrics {
-    /// The day view (`JarvisCalendarDays`): one hour is 40 pt, so a half-hour event holds a line of the 12 pt
+    /// The day view (`JarvisCalendarDays`): one hour is 40 pt, so a half-hour event holds a line of the 11 pt
     /// title; the day scrolls.
     static let hourHeight: CGFloat = 40
     static let firstVisibleHour: CGFloat = 7
-    /// The hour gutter: wide enough for the one-line "all day" label at the 12 pt floor; it scales with the text.
+    /// The hour gutter: wide enough for the one-line "all day" label (`gridLabel`); it scales with the text.
     static let gutterWidth: CGFloat = 42
     /// Only a very large text size may shrink "all day" a little to keep it on one line.
     static let allDayLabelLeastScale: CGFloat = 0.85

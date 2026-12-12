@@ -156,6 +156,19 @@ final class JarvisAppearanceStateTests: XCTestCase {
         XCTAssertEqual(JarvisMaterialSettings.glowLevel(0, floor: 0.6), 0.6, accuracy: 0.0001)
         XCTAssertEqual(JarvisMaterialSettings.glowLevel(-2, floor: 0.6), 0.6, accuracy: 0.0001)
         XCTAssertEqual(JarvisMaterialSettings.glowLevel(1, floor: 0.6), 1, accuracy: 0.0001)
-        XCTAssertGreaterThanOrEqual(JarvisDesignTokens.typeStyle(.event).size, JarvisDesignTokens.minimumReadableSize)
+    }
+
+    /// Only the Calendar grid's roles go under the 12 pt floor, and they keep their order (#2455).
+    func testOnlyTheCalendarGridIsUnderTheReadableFloor() {
+        let watch: Set<JarvisDesignTokens.TypeRole> = [.watchNum, .watchTitle, .watchBody, .watchCaption, .watchSmall]
+        for role in JarvisDesignTokens.TypeRole.allCases where !watch.contains(role) {
+            let size = JarvisDesignTokens.typeStyle(role).size
+            if JarvisDesignTokens.denseGridRoles.contains(role) {
+                XCTAssertLessThan(size, JarvisDesignTokens.minimumReadableSize, "\(role)")
+            } else {
+                XCTAssertGreaterThanOrEqual(size, JarvisDesignTokens.minimumReadableSize, "\(role)")
+            }
+        }
+        XCTAssertGreaterThan(JarvisDesignTokens.typeStyle(.event).size, JarvisDesignTokens.typeStyle(.gridLabel).size)
     }
 }

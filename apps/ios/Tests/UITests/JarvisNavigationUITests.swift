@@ -233,6 +233,14 @@ final class JarvisNavigationUITests: XCTestCase {
         let heads = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'calendar.days.day.'"))
         XCTAssertEqual(heads.count, 5, "The day view does not show five days")
+        // Every view tab is whole inside the bar's tabs, none cut at their end (#2455).
+        let tabs = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Calendar view'")).firstMatch
+        XCTAssertTrue(tabs.exists, "The Calendar's view tabs are missing")
+        for mode in ["agenda", "days", "month"] {
+            let tab = element("calendar.mode.\(mode)").frame
+            XCTAssertTrue(tabs.frame.insetBy(dx: -1, dy: -1).contains(tab),
+                          "The \(mode) tab is cut: \(tab) in \(tabs.frame)")
+        }
         let first = heads.firstMatch.identifier
         picture("legibility-device-profile-a-calendar-days")
         // A sideways swipe across the hours moves the five days on by five; Today brings them back.

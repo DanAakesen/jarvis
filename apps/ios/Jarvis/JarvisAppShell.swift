@@ -20,6 +20,8 @@ enum JarvisShellMetrics {
     static let touch: CGFloat = 44
     /// How far above the navigation row, or above the topmost floating bar, the bottom backdrop's fade starts.
     static let navFade: CGFloat = 44
+    /// The side padding the floating bar's tabs close up to, in two steps, before they scroll (#2455).
+    static let tabPaddings = (closer: CGFloat(8), closest: CGFloat(4))
     /// The bottom backdrop (#2455, `JarvisBottomBackdrop`): the page colour, fully clear at the top of the fade, at
     /// `backdropControls` behind the bars and the navigation's icons and at `backdropBottom` at the bottom edge of the
     /// screen; under a page's floating bars it is at `backdropBottom` from the navigation row down. Opacity of one colour only. Glass may let more of the page through, never under the floors, so text and
@@ -68,6 +70,16 @@ enum JarvisWheelEmphasis {
     static let lightFloor: Double = 0.6
     /// How strongly the selected title takes the accent.
     static let tint: Double = 0.36
+    /// How many titles either side of the selected one draw the accent light. Two rows away the light is already
+    /// under 2 %, so titles further out skip its blurred layers (#2436).
+    static let lightReach = 2
+
+    /// Whether `item` is close enough to the selected title in `order` to draw the accent light.
+    static func isWithinLightReach<Item: Equatable>(_ item: Item, of selected: Item?, in order: [Item]) -> Bool {
+        guard let selected, let index = order.firstIndex(of: item),
+              let selectedIndex = order.firstIndex(of: selected) else { return false }
+        return abs(index - selectedIndex) <= lightReach
+    }
 
     /// 1 on the selection line, about 0.38 one row away and nearly 0 two rows away (a bell curve).
     nonisolated static func closeness(rows: CGFloat) -> CGFloat {
@@ -113,18 +125,36 @@ private struct JarvisSearchPlacementKey: EnvironmentKey {
     var liftLocation: CGPoint = .zero
     var liftProgress: CGFloat = 0
     var isOverNavigation = false
-    /// Where each page footer that floats controls at the bottom starts on screen (`JarvisFloatingFooter`). The
-    /// topmost one draws the page's one bottom backdrop; the navigation then only continues it to the screen's edge.
-    private(set) var floatingTops: [UUID: CGFloat] = [:]
+    /// Where each page footer that floats controls at the bottom is on screen (`JarvisFloatingFooter`). The topmost
+    /// one on screen draws the page's one bottom backdrop; the navigation then only continues it to the screen's edge.
+    private var floatingFrames: [UUID: CGRect] = [:]
+    /// The screen's width, from the navigation, which spans it.
+    private var screenWidth: CGFloat = 0
 
-    func setFloatingTop(_ top: CGFloat?, for id: UUID) {
-        guard floatingTops[id] != top else { return }
-        floatingTops[id] = top
+    func setFloatingFrame(_ frame: CGRect?, for id: UUID) {
+        guard floatingFrames[id] != frame else { return }
+        floatingFrames[id] = frame
     }
+
+    func setScreenWidth(_ width: CGFloat) {
+        guard screenWidth != width else { return }
+        screenWidth = width
+    }
+
+    /// The tops of the footers on screen. A footer still alive but off screen (a page pushed or paged aside) does not
+    /// count, so it can never take the fade from the page in view.
+    private var visibleFloatingTops: [CGFloat] {
+        floatingFrames.values.filter { frame in
+            screenWidth <= 0 || (frame.maxX > 1 && frame.minX < screenWidth - 1)
+        }.map(\.minY)
+    }
+
+    /// Whether the page in view floats controls at the bottom.
+    var hasFloatingFooter: Bool { !visibleFloatingTops.isEmpty }
 
     /// True when `top` is the highest floating footer on screen, so its backdrop is the one drawn.
     func isTopmostFloating(_ top: CGFloat) -> Bool {
-        top <= (floatingTops.values.min() ?? top) + 0.5
+        top <= (visibleFloatingTops.min() ?? top) + 0.5
     }
 
     func presentSearch() {
@@ -310,7 +340,7 @@ struct JarvisBottomNavigation: View {
             // No bar and no line: the shared bottom backdrop. A page with floating bars draws it from above its
             // topmost bar down through the navigation (`JarvisFloatingFooter`), so here it only continues under the
             // home indicator at the same strength; otherwise the navigation draws it from above its icons.
-            if shell?.floatingTops.isEmpty == false {
+            if shell?.hasFloatingFooter == true {
                 JarvisBottomBackdrop(fade: 0, isBottomEdge: true)
                     .frame(height: bottomInset)
                     .offset(y: bottomInset)
@@ -321,6 +351,7 @@ struct JarvisBottomNavigation: View {
             }
         }
         .padding(.bottom, bottomInset)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).width } action: { shell?.setScreenWidth($0) }
         .contentShape(Rectangle())
         .onTapGesture { editing = nil }
         .jarvisMotion(.fast, value: editing)
@@ -545,7 +576,8 @@ struct JarvisMoreSheet: View {
                 }
             }
             .background {
-                if isEnabled {
+                if isEnabled && (isStatic ? isSettled
+                    : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: JarvisMorePages.order)) {
                     // The accent light: a halo of the accent behind and around the title, faded in by the same
                     // closeness as the size, so it follows each title into and out of the selection line.
                     ZStack {
@@ -796,6 +828,8 @@ struct JarvisFloatingFooter<Footer: View>: ViewModifier {
     /// The footer's top on screen while it holds something, and its bottom (where the navigation row starts).
     @State private var top: CGFloat?
     @State private var bottom: CGFloat = 0
+    /// The footer's frame on screen while it holds something, as registered with the shell.
+    @State private var placed: CGRect?
 
     func body(content: Content) -> some View {
         content
@@ -816,14 +850,15 @@ struct JarvisFloatingFooter<Footer: View>: ViewModifier {
                 // The stack is measured even when the footer is empty, so an emptied footer stops drawing.
                 VStack(spacing: 0) { footer }
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
-                        let value: CGFloat? = frame.height > 1 ? frame.minY : nil
-                        top = value
+                        let holds = frame.height > 1
+                        top = holds ? frame.minY : nil
                         bottom = frame.maxY
-                        shell?.setFloatingTop(value, for: id)
+                        placed = holds ? frame : nil
+                        shell?.setFloatingFrame(placed, for: id)
                     }
             }
-            .onAppear { if let top { shell?.setFloatingTop(top, for: id) } }
-            .onDisappear { shell?.setFloatingTop(nil, for: id) }
+            .onAppear { if let placed { shell?.setFloatingFrame(placed, for: id) } }
+            .onDisappear { shell?.setFloatingFrame(nil, for: id) }
     }
 }
 
@@ -975,7 +1010,10 @@ struct JarvisFloatingBarMenu<MenuContent: View>: View {
 }
 
 /// A page's sections as tabs in the floating bar (`.jv-pfl__tabs`): 36 pt round-ended tabs, 13 pt medium; the
-/// selected one is fill-selected with a hairline ring and semibold ink. They scroll when they do not fit.
+/// selected one is fill-selected with a hairline ring and semibold ink. Every title is shown whole at any width and
+/// text size the tabs can fit (#2455): when the bar has less room than the designed padding needs, the tabs close up
+/// in steps (`JarvisShellMetrics.tabPaddings`), and only a set that does not fit even then (Health's many sections)
+/// scrolls.
 struct JarvisFloatingBarTabs<Tag: Hashable>: View {
     let title: String
     let items: [JarvisTabItem<Tag>]
@@ -984,39 +1022,51 @@ struct JarvisFloatingBarTabs<Tag: Hashable>: View {
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
-        let palette = design.palette
-        ScrollView(.horizontal) {
-            HStack(spacing: 2) {
-                ForEach(Array(items.enumerated()), id: \.element.tag) { index, item in
-                    let isSelected = item.tag == selection
-                    Button { selection = item.tag } label: {
-                        Text(item.title)
-                            .font(JarvisFont.font(size: 13, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? palette.ink : palette.inkMuted)
-                            .padding(.horizontal, isHug ? 14 : 11)
-                            .frame(height: 36)
-                            .background {
-                                if isSelected {
-                                    Capsule().fill(palette.fillSelected)
-                                        .overlay { Capsule().strokeBorder(palette.line, lineWidth: 1) }
-                                }
-                            }
-                            .frame(minHeight: JarvisShellMetrics.touch)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .accessibilityIdentifier(item.identifier ?? "bar.tab.\(index)")
-                }
-            }
+        let steps = JarvisShellMetrics.tabPaddings
+        ViewThatFits(in: .horizontal) {
+            row(padding: isHug ? 14 : 11)
+            row(padding: steps.closer)
+            row(padding: steps.closest)
+            ScrollView(.horizontal) { row(padding: steps.closest) }
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
-        .scrollIndicators(.hidden)
-        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-        .fixedSize(horizontal: isHug, vertical: false)
+        // In a full-width bar the tabs keep the leading side and the bar's trailing button stays at the end.
+        .frame(maxWidth: isHug ? nil : .infinity, alignment: .leading)
         .clipShape(Capsule())
         .jarvisMotion(.fast, value: selection)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
+    }
+
+    private func row(padding: CGFloat) -> some View {
+        let palette = design.palette
+        return HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.element.tag) { index, item in
+                let isSelected = item.tag == selection
+                Button { selection = item.tag } label: {
+                    Text(item.title)
+                        .font(JarvisFont.font(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? palette.ink : palette.inkMuted)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, padding)
+                        .frame(height: 36)
+                        .background {
+                            if isSelected {
+                                Capsule().fill(palette.fillSelected)
+                                    .overlay { Capsule().strokeBorder(palette.line, lineWidth: 1) }
+                            }
+                        }
+                        .frame(minHeight: JarvisShellMetrics.touch)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier(item.identifier ?? "bar.tab.\(index)")
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

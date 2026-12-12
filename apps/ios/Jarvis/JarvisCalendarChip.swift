@@ -59,12 +59,12 @@ enum JarvisCalendarBlockTone {
 
 /// The one event block (#2436): day-view events and all-day chips, the new-event block and Month's pills. The
 /// text keeps `JarvisCalendarMetrics.blockInset` from every edge, so it never touches the block; the title and time
-/// are the `event` role (12 pt on the size floor, lighter and without the added tracking of `micro`, #2455) and a
+/// are the `event` role (11 pt, the Calendar grid's exception to the size floor, regular, #2455) and a
 /// short block still holds one readable line (`minimumEventHeight`). `height` nil hugs the text. A block narrower than
 /// `narrowBlockWidth` (events side by side) keeps only `narrowBlockInset` at the sides and shows its title in whole
-/// lines (`JarvisNarrowTitle`, #2449): words stay whole where they fit, a longer word breaks in as few pieces as fit
-/// without a lone last letter, and only the lines that fit the block's height are drawn, so no line is cut in half and
-/// none ends in "…".
+/// lines (`JarvisNarrowTitle`, #2449): words stay whole where they fit, a longer word breaks in as few pieces of at
+/// least three letters as fit (the last at least two), and only the lines that fit the block's height are drawn, so
+/// no line is cut in half. A block too narrow for three letters cuts the word with "…" and shows no more (#2455).
 struct JarvisCalendarEventBlock: View {
     let title: String
     var detail: String?

@@ -94,7 +94,6 @@ struct JarvisCalendarPage: View {
         } message: { _ in
             Text("Move only this one, or every event of the series?")
         }
-        .jarvisAccessibilityMarker("calendar.page")
     }
 
     private var pendingMoveBinding: Binding<Bool> {
@@ -293,6 +292,9 @@ private struct JarvisCalendarHeader: View {
                         title: "Search", systemImage: "magnifyingglass", identifier: "calendar.search"
                     ) { model.beginSearch() }
                 }
+                // The page's identifier for UI tests sits on its floating bar, a container VoiceOver does not stop
+                // on: on the page itself it would replace every identifier inside it.
+                .accessibilityIdentifier("calendar.page")
             }
         }
         .padding(.bottom, theme.spacing.small)

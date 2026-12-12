@@ -174,18 +174,6 @@ private struct JarvisDesignRoot: ViewModifier {
 }
 
 extension View {
-    /// Marks this view for UI tests with an invisible element of its own in its top corner. An identifier set on a
-    /// view that holds others replaces the identifiers inside it, so the day heads and buttons of a marked page keep
-    /// theirs only when the page is marked this way.
-    func jarvisAccessibilityMarker(_ identifier: String) -> some View {
-        overlay(alignment: .topLeading) {
-            Color.clear
-                .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible accessibility marker
-                .accessibilityElement()
-                .accessibilityIdentifier(identifier)
-        }
-    }
-
     /// The root of every window: the theme, the appearance, the accent tint and Geist as the default type.
     func jarvisDesignRoot() -> some View {
         modifier(JarvisDesignRoot())
@@ -239,9 +227,9 @@ enum JarvisFont {
         case .numMD, .title: .title3
         case .heading, .section, .watchTitle: .headline
         case .subheading, .numSM: .subheadline
-        // Calendar event text grows with the hour labels and the time beside it, never faster (#2455): `caption2`
-        // grows in larger steps above the default text size, which drew titles a third larger than their time.
-        case .body, .event, .watchBody: .body
+        // Calendar event text and the grid's labels grow on one curve, never apart (#2455): `caption2` grows in
+        // larger steps above the default text size, which drew titles a third larger than their time.
+        case .body, .event, .gridLabel, .watchBody: .body
         case .bodySmall: .callout
         case .caption, .tag, .watchCaption, .code: .caption
         case .micro, .watchSmall: .caption2
