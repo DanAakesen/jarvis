@@ -1369,6 +1369,7 @@ try {
       store: piStore,
       proactive: proactiveStore,
       situation: piSituationService,
+      ...(picture ? { watchesReadable: picture.readable } : {}),
       ...(reflectionCursor ? { lastReflection: reflectionCursor.lastReview } : {}),
       now: () => new Date(),
       brain: () => brainHandle,
