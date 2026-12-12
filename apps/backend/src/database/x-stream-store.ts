@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { parseXStreamCheckpoint, X_STREAM_CHECKPOINT_KEY, type XStreamCheckpoint } from '../proactive/tibo-reset-stream.js';
 
-/** One locked settings row fences both stream access and checkpoint writes. Only startup may ask a live holder to yield. */
+/** One locked settings row fences stream access, checkpoint writes and status publication. */
 export function createXStreamStore(pool: sql.ConnectionPool) {
   const holder = randomUUID();
   const request = () => pool.request()
@@ -10,6 +10,7 @@ export function createXStreamStore(pool: sql.ConnectionPool) {
     .input('holder', sql.NVarChar(36), holder);
 
   return {
+    holder,
     async claim(requestHandover: boolean) {
       // A fresh pre-lease heartbeat belongs to a legacy revision. Wait for its preClose gap or heartbeat expiry.
       const result = await request().input('handover', sql.Bit, requestHandover).query<{ holder: string }>(`
@@ -24,6 +25,9 @@ export function createXStreamStore(pool: sql.ConnectionPool) {
             JSON_MODIFY(N'{"lastConnectedAt":null,"gapStartedAt":null}', '$.holder', @holder));
           SET @current = @holder;
         END
+        ELSE IF @current = @holder AND JSON_VALUE(@value, '$.yield') IS NOT NULL
+          AND @updated >= DATEADD(second, -40, SYSUTCDATETIME())
+          SET @current = NULL;
         ELSE IF @current IN (@holder, N'')
           OR (@current IS NOT NULL AND @updated < DATEADD(second, -40, SYSUTCDATETIME()))
           OR (@current IS NULL AND (JSON_VALUE(@value, '$.gapStartedAt') IS NOT NULL
@@ -33,7 +37,7 @@ export function createXStreamStore(pool: sql.ConnectionPool) {
             updated_at = SYSUTCDATETIME() WHERE scope = N'global' AND [key] = @key;
           SET @current = @holder;
         END
-        ELSE IF @handover = 1 AND @current IS NOT NULL
+        ELSE IF @handover = 1 AND @current IS NOT NULL AND JSON_VALUE(@value, '$.yield') IS NULL
           UPDATE dbo.settings SET value = JSON_MODIFY(@value, '$.yield', 1) WHERE scope = N'global' AND [key] = @key;
         COMMIT TRANSACTION;
         SELECT @current AS holder;`);
