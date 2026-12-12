@@ -112,7 +112,7 @@ jobs:
           xcrun simctl bootstatus "$SIM_ID" -b > /dev/null
           if [[ "$MODE" == release-probe ]]; then
             xcrun simctl install "$SIM_ID" "$RUNNER_TEMP/D/Build/Products/Release-iphonesimulator/Jarvis.app"
-            perl -e 'alarm 300; exec @ARGV' xcrun simctl launch --console "$SIM_ID" com.danaakesen.jarvis --ui-test-view-types --view-types-exit < /dev/null 2>&1 | grep -E "view-types" | head -40 || true
+            perl -e 'alarm 300; exec @ARGV' xcrun simctl launch --console "$SIM_ID" com.danaakesen.jarvis --ui-test-view-types --view-types-exit < /dev/null 2>&1 | grep -E "view-types] (JarvisProactiveArea|JarvisNotesArea|JarvisCalendarEditorBox|JarvisHealthOverviewTab|JarvisUsageArea|JarvisChatScreen|WorkspacesView|JarvisSettingsArea|JarvisStatusArea|JarvisComposerPlusMenu|JarvisSearchResultsOverlay|JarvisActivitySheet|JarvisFactoryTaskDetailView|JarvisHealthTrainingTab|JarvisNotePageView|JarvisTodayGymSheet) " || true
           else
             mkdir -p "$RUNNER_TEMP/crash"; touch "$RUNNER_TEMP/started"
             xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "id=$SIM_ID" -derivedDataPath "$RUNNER_TEMP/D" -only-testing:JarvisUITests/JarvisNavigationUITests/testEveryViewTypeFitsTheMainThreadStack -only-testing:JarvisUITests/JarvisNavigationUITests/testEveryDestinationOpens CODE_SIGNING_ALLOWED=NO test-without-building > "$RUNNER_TEMP/test.log" 2>&1 || true
