@@ -67,13 +67,13 @@ const postSchema = z.object({
 const recentSearchSchema = z.object({
   data: z.array(streamTweetSchema).optional(),
   includes: z.object({ tweets: z.array(includedTweetSchema).optional() }).optional(),
-  meta: z.object({ result_count: z.number() }).optional(),
+  meta: z.object({ result_count: z.number(), next_token: z.string().optional() }).optional(),
 });
 
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
   'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
-  'daily_cap', 'catchup_completed', 'catchup_failed',
+  'daily_cap', 'catchup_completed', 'catchup_failed', 'catchup_aborted', 'catchup_truncated',
 ] as const;
 type State = typeof tiboStreamStates[number];
 type StreamSourceStatus = Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
@@ -86,7 +86,9 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
     case 'access_denied': return { state: 'unavailable', reason: 'not_authorised' };
     case 'rate_limited': return { state: 'unavailable', reason: 'rate_limited' };
     case 'daily_cap': return { state: 'unavailable', reason: 'daily_cap_reached' };
-    case 'delivery_retry': case 'received_reset': case 'received_post': case 'catchup_completed': case 'catchup_failed': return;
+    case 'catchup_failed': return { state: 'stale', reason: 'read_failed' };
+    case 'delivery_retry': case 'received_reset': case 'received_post':
+    case 'catchup_completed': case 'catchup_aborted': case 'catchup_truncated': return;
     default: return { state: 'unavailable', reason: 'read_failed' };
   }
 }
@@ -112,7 +114,7 @@ interface Options {
     limit: () => Promise<number>;
     receivedToday: (utcDay: string, signal: AbortSignal) => Promise<number>;
   };
-  /** Records expanded quoted-post IDs returned by X's referenced_tweets.id expansion toward daily read accounting. */
+  /** Records billed expanded-post and undelivered catch-up post IDs toward daily read accounting. */
   recordExpandedReads?: (postIds: string[], receivedAt: Date, signal: AbortSignal) => Promise<void>;
   /** Returns post IDs already evaluated by X watch since `sinceUtcDay`, so gap catch-up never reports a post twice. */
   alreadyRead?: (postIds: string[], sinceUtcDay: string, signal: AbortSignal) => Promise<Set<string>>;
@@ -212,8 +214,8 @@ interface DailyCount {
   check(signal: AbortSignal): Promise<void>;
   /** Remaining post reads allowed today, or null when uncapped. */
   remaining(): number | null;
-  /** Counts one received post, after it was stored, and refuses to consume more once the cap is reached. */
-  received(postId: string, signal: AbortSignal): Promise<void>;
+  /** Counts all billed post IDs returned by X, updating usage even past the cap, then refuses further consumption once reached. */
+  received(postIds: readonly string[], signal: AbortSignal): Promise<void>;
 }
 
 type StreamTweet = z.infer<typeof streamTweetSchema>;
@@ -244,6 +246,7 @@ async function deliverWatchPost(
   signal: AbortSignal,
   shutdown: AbortSignal,
   now: () => Date,
+  countExpanded = true,
 ): Promise<void> {
   const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
   if (!watchIds.length) return;
@@ -270,25 +273,28 @@ async function deliverWatchPost(
     }
   }
   if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
-  signal.throwIfAborted();
-  await daily.received(data.id, signal);
-  if (quoted) {
-    if (options.recordExpandedReads) {
-      await options.recordExpandedReads([quoted.id], receivedAt, shutdown).catch(() => {});
-    }
-    await daily.received(quoted.id, signal);
+  // referenced_tweets.id also expands replied_to parents; bill every returned included ID even though only quoted text goes to PI.
+  const expandedIds = countExpanded
+    ? [...new Set((includedTweets ?? []).map(tweet => tweet.id).filter(id => id !== data.id))]
+    : [];
+  if (expandedIds.length && options.recordExpandedReads) {
+    await options.recordExpandedReads(expandedIds, receivedAt, shutdown).catch(() => {});
   }
+  signal.throwIfAborted();
+  await daily.received(expandedIds.length ? [data.id, ...expandedIds] : [data.id], signal);
 }
 
 interface CatchupPlan {
   readonly startTime: Date;
-  readonly finish: (abortedByShutdown: boolean) => Promise<void>;
+  readonly windowTruncated: boolean;
+  readonly finish: (keepGap: boolean) => Promise<void>;
 }
 
 async function runGapCatchup(
   options: Options,
   rules: readonly WatchRule[],
   startTime: Date,
+  windowTruncated: boolean,
   fetcher: typeof fetch,
   headers: Record<string, string>,
   daily: DailyCount,
@@ -297,15 +303,18 @@ async function runGapCatchup(
   signal: AbortSignal,
   shutdown: AbortSignal,
   now: () => Date,
-): Promise<{ hitDailyCap?: StreamError }> {
+): Promise<{ hitDailyCap?: StreamError; aborted?: boolean }> {
   const sinceUtcDay = utcDay(new Date(startTime.getTime() - 60 * 60_000));
   const startIso = isoSeconds(startTime);
   let processedPosts = 0;
   let failed = false;
+  let aborted = false;
+  let truncated = windowTruncated || rules.length > X_CATCHUP_MAX_QUERIES;
+  let hitDailyCap: StreamError | undefined;
 
   for (const rule of rules.slice(0, X_CATCHUP_MAX_QUERIES)) {
-    if (signal.aborted || shutdown.aborted) return {};
-    if (processedPosts >= X_CATCHUP_MAX_POSTS) break;
+    if (signal.aborted || shutdown.aborted) { aborted = true; break; }
+    if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
     const remaining = daily.remaining();
     if (remaining !== null && remaining <= 0) break;
 
@@ -335,52 +344,88 @@ async function runGapCatchup(
       }
       parsed = checked.data;
     } catch {
-      if (signal.aborted || shutdown.aborted) return {};
-      failed = true;
+      if (signal.aborted || shutdown.aborted) aborted = true;
+      else failed = true;
       break;
     }
 
     const rows = parsed.data ?? [];
-    if (!rows.length) continue;
+    const included = parsed.includes?.tweets ?? [];
+    if (parsed.meta?.next_token) truncated = true;
+    const allPageIds = [...new Set([...rows.map(row => row.id), ...included.map(tweet => tweet.id)])];
+    if (!allPageIds.length) continue;
+
+    const pageReceivedAt = now();
+    const deliveredPrimaryIds = new Set<string>();
+    let known = new Set<string>();
 
     // X recent search returns newest-first; reverse to deliver chronologically.
     const chronological = [...rows].reverse();
     const candidateIds = chronological
       .map(row => row.id)
       .filter(id => !seenOnStream.has(id) && !seenInCatchup.has(id));
-    if (!candidateIds.length) continue;
 
-    let known = new Set<string>();
-    if (options.alreadyRead) {
+    if (candidateIds.length && options.alreadyRead) {
       try {
         known = await options.alreadyRead(candidateIds, sinceUtcDay, signal);
       } catch {
-        if (signal.aborted || shutdown.aborted) return {};
-        failed = true;
-        break;
+        if (signal.aborted || shutdown.aborted) aborted = true;
+        else failed = true;
       }
     }
 
-    for (const row of chronological) {
-      if (signal.aborted || shutdown.aborted) return {};
-      if (processedPosts >= X_CATCHUP_MAX_POSTS) break;
-      const left = daily.remaining();
-      if (left !== null && left <= 0) break;
-      if (seenOnStream.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
-      seenInCatchup.add(row.id);
-      processedPosts += 1;
-      try {
-        await deliverWatchPost(options, row, parsed.includes?.tweets, [rule], daily, signal, shutdown, now);
-      } catch (cause) {
-        if (cause instanceof StreamError && cause.state === 'daily_cap') return { hitDailyCap: cause };
-        if (signal.aborted || shutdown.aborted) return {};
-        failed = true;
-        break;
+    if (!aborted && !failed && candidateIds.length) {
+      for (const row of chronological) {
+        if (seenOnStream.has(row.id) || seenInCatchup.has(row.id) || known.has(row.id)) continue;
+        if (signal.aborted || shutdown.aborted) { aborted = true; break; }
+        if (processedPosts >= X_CATCHUP_MAX_POSTS) { truncated = true; break; }
+        const left = daily.remaining();
+        if (left !== null && left <= 0) break;
+        seenInCatchup.add(row.id);
+        processedPosts += 1;
+        try {
+          await deliverWatchPost(options, row, included, [rule], daily, signal, shutdown, now, false);
+          deliveredPrimaryIds.add(row.id);
+        } catch (cause) {
+          if (cause instanceof StreamError && cause.state === 'daily_cap') {
+            deliveredPrimaryIds.add(row.id);
+            hitDailyCap = cause;
+            break;
+          }
+          if (signal.aborted || shutdown.aborted) { aborted = true; break; }
+          failed = true;
+          break;
+        }
       }
     }
-    if (failed) break;
+
+    // X billed every post and expanded tweet returned on this page, including posts skipped by caps or aborts.
+    const alreadyCountedToday = sinceUtcDay === utcDay(pageReceivedAt) ? known : undefined;
+    const billedIds = allPageIds.filter(id => !alreadyCountedToday?.has(id));
+    const unrecorded = billedIds.filter(id => !deliveredPrimaryIds.has(id));
+    if (unrecorded.length && options.recordExpandedReads) {
+      await options.recordExpandedReads(unrecorded, pageReceivedAt, shutdown).catch(() => {});
+    }
+    if (billedIds.length) {
+      try {
+        await daily.received(billedIds, shutdown);
+      } catch (cause) {
+        if (cause instanceof StreamError && cause.state === 'daily_cap') hitDailyCap ??= cause;
+      }
+    }
+
+    if (hitDailyCap || aborted || failed) break;
   }
 
+  if (hitDailyCap) {
+    if (truncated) options.log('catchup_truncated');
+    return { hitDailyCap };
+  }
+  if (aborted) {
+    options.log('catchup_aborted');
+    return { aborted: true };
+  }
+  if (truncated) options.log('catchup_truncated');
   options.log(failed ? 'catchup_failed' : 'catchup_completed');
   return {};
 }
@@ -442,6 +487,7 @@ async function readStream(
             options,
             [...rules.values()],
             catchupPlan.startTime,
+            catchupPlan.windowTruncated,
             fetcher,
             headers,
             daily,
@@ -451,7 +497,7 @@ async function readStream(
             shutdown,
             now,
           );
-          await catchupPlan.finish(shutdown.aborted);
+          await catchupPlan.finish(Boolean(result.aborted) || shutdown.aborted);
           if (result.hitDailyCap) {
             catchupCapError = result.hitDailyCap;
             idle.abort();
@@ -572,13 +618,15 @@ export function createTiboResetStream(options: Options) {
         if (cap === undefined || !day) return null;
         return Math.max(0, cap - received);
       },
-      async received(postId, signal) {
-        if (cap === undefined || !day) return;
-        // A new UTC day: the stored count already includes this post.
+      async received(postIds, signal) {
+        if (cap === undefined || !day || !postIds.length) return;
+        // A new UTC day: the stored count already includes these posts.
         if (utcDay(now()) !== day) return count.check(signal);
-        if (seen.has(postId)) return;
-        seen.add(postId);
-        received += 1;
+        for (const postId of postIds) {
+          if (seen.has(postId)) continue;
+          seen.add(postId);
+          received += 1;
+        }
         usage = { utcDay: day, received, cap };
         reached();
       },
@@ -640,11 +688,14 @@ export function createTiboResetStream(options: Options) {
                 const gapMs = Number.isFinite(candidateMs) ? connectedAt.getTime() - candidateMs : 0;
                 hasConnected = true;
                 if (gapMs >= X_CATCHUP_MIN_GAP_MS) {
-                  const startTimeMs = Math.max(candidateMs, connectedAt.getTime() - X_CATCHUP_MAX_WINDOW_MS);
+                  activeGapStartedAt = candidate;
+                  const minStartMs = connectedAt.getTime() - X_CATCHUP_MAX_WINDOW_MS;
+                  const startTimeMs = Math.max(candidateMs, minStartMs);
                   return {
                     startTime: new Date(startTimeMs),
-                    finish: async (abortedByShutdown) => {
-                      if (!abortedByShutdown) {
+                    windowTruncated: candidateMs < minStartMs,
+                    finish: async (keepGap) => {
+                      if (!keepGap) {
                         await saveCheckpoint({ lastConnectedAt: now().toISOString(), gapStartedAt: null }, signal);
                       }
                     },

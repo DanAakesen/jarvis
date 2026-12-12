@@ -323,11 +323,12 @@ describe('direct X reset watch', () => {
     expect(deliver.mock.calls[0]?.[3]).toBe('Quoted regional status bulletin.');
     expect(expanded).toEqual([['900302']]);
     expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 5, cap: 10 });
+    expect(log.mock.calls.filter(([state]) => state === 'catchup_truncated')).toHaveLength(1);
     expect(log).toHaveBeenCalledWith('catchup_completed');
     expect(saved.at(-1)?.gapStartedAt).toBeNull();
   });
 
-  it('stops catch-up immediately when the daily post cap is reached without querying remaining watch rules', async () => {
+  it('stops catch-up at daily and per-pass caps while still recording and counting every billed post returned on the page', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
     const watches = [
@@ -336,6 +337,7 @@ describe('direct X reset watch', () => {
     ];
     const provider = fakeProvider();
     const searchCalls: URL[] = [];
+    const expanded: string[][] = [];
     const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
       if (url.pathname === '/2/tweets/search/recent') {
         searchCalls.push(url);
@@ -344,6 +346,7 @@ describe('direct X reset watch', () => {
             { id: '502', author_id: '55', text: 'Second missed post', created_at: '2026-12-12T11:50:00Z' },
             { id: '501', author_id: '55', text: 'First missed post', created_at: '2026-12-12T11:40:00Z' },
           ],
+          meta: { result_count: 2, next_token: 'page-2' },
         });
       }
       return provider.fetcher(url, init);
@@ -357,6 +360,7 @@ describe('direct X reset watch', () => {
       deliver,
       log,
       dailyCap: { limit: async () => 2, receivedToday: async () => 1 },
+      recordExpandedReads: async (ids) => { expanded.push(ids); },
       checkpoint: {
         read: async () => ({ lastConnectedAt: '2026-12-12T11:00:00.000Z', gapStartedAt: '2026-12-12T11:00:00.000Z' }),
         write: async () => {},
@@ -366,11 +370,54 @@ describe('direct X reset watch', () => {
     expect(searchCalls).toHaveLength(1);
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '501' });
+    // Post 502 was returned on the search page and billed by X even though delivery stopped at the daily cap.
+    expect(expanded).toEqual([['502']]);
+    expect(stream.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 3, cap: 2 });
+    expect(log.mock.calls.filter(([state]) => state === 'catchup_truncated')).toHaveLength(1);
     expect(log).toHaveBeenCalledWith('daily_cap');
     expect(stream.status()).toMatchObject({ state: 'unavailable', reason: 'daily_cap_reached' });
+
+    // Also verify the 20-post per-pass cap records and counts undelivered posts returned on the cutoff page.
+    await stream.stop();
+    const provider2 = fakeProvider();
+    const expanded2: string[][] = [];
+    const deliver2 = vi.fn();
+    const log2 = vi.fn();
+    const fetcher2 = vi.fn(async (url: URL, init?: RequestInit) => {
+      if (url.pathname === '/2/tweets/search/recent') {
+        return Response.json({
+          data: Array.from({ length: 23 }, (_, i) => ({
+            id: String(700 + 23 - i),
+            author_id: '55',
+            text: `Missed post ${23 - i}`,
+            created_at: '2026-12-12T11:45:00Z',
+          })),
+        });
+      }
+      return provider2.fetcher(url, init);
+    });
+    const stream2 = start({
+      getWatchlist: async () => ({ watches: [watches[0]!] }),
+      token: async () => 'test',
+      fetcher: fetcher2 as unknown as typeof fetch,
+      deliver: deliver2,
+      log: log2,
+      dailyCap: { limit: async () => 100, receivedToday: async () => 0 },
+      recordExpandedReads: async (ids) => { expanded2.push(ids); },
+      checkpoint: {
+        read: async () => ({ lastConnectedAt: '2026-12-12T11:00:00.000Z', gapStartedAt: '2026-12-12T11:00:00.000Z' }),
+        write: async () => {},
+      },
+    });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(deliver2).toHaveBeenCalledTimes(20);
+    expect(expanded2).toEqual([['723', '722', '721']]);
+    expect(stream2.dailyPosts()).toEqual({ utcDay: '2026-12-12', received: 23, cap: 100 });
+    expect(log2.mock.calls.filter(([state]) => state === 'catchup_truncated')).toHaveLength(1);
+    expect(log2).toHaveBeenCalledWith('catchup_completed');
   });
 
-  it('does not run catch-up when there was no gap and stops without retry-storming on catch-up failure', async () => {
+  it('does not run catch-up when there was no gap and surfaces catch-up failure in X source status without retry-storming', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-12T10:00:00Z'));
     const watch = { id: 'acct-2', handle: 'sampleacct', interest: 'Service status updates', enabled: true, delivery: 'inbox' as const };
@@ -391,7 +438,7 @@ describe('direct X reset watch', () => {
       return new Response(new ReadableStream({ start(c) { liveController = c; } }));
     });
     const log = vi.fn();
-    start({
+    const stream = start({
       getWatchlist: async () => ({ watches: [watch] }),
       token: async () => 'test',
       fetcher: fetcher as unknown as typeof fetch,
@@ -409,6 +456,7 @@ describe('direct X reset watch', () => {
     await vi.advanceTimersByTimeAsync(130_000);
     expect(searchCalls).toHaveLength(1);
     expect(log).toHaveBeenCalledWith('catchup_failed');
+    expect(stream.status()).toMatchObject({ state: 'stale', reason: 'read_failed' });
     expect(savedCheckpoint?.gapStartedAt).toBeNull();
     // Stay connected with regular X keepalive heartbeats and verify zero retry-storming on recent search.
     const heartbeat = new TextEncoder().encode('\r\n');
@@ -419,14 +467,72 @@ describe('direct X reset watch', () => {
     expect(searchCalls).toHaveLength(1);
   });
 
-  it('attaches quoted post text from stream expansions and counts expanded reads against the daily cap', async () => {
-    const watch = { id: 'acct-3', handle: 'sampleacct', interest: 'Release notes', enabled: true, delivery: 'push' as const };
+  it('keeps the gap checkpoint and retries catch-up on reconnect when the stream drops mid-catch-up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(new Date('2026-12-12T12:00:00Z'));
+    const watch = { id: 'acct-4', handle: 'sampleacct', interest: 'Service status updates', enabled: true, delivery: 'push' as const };
+    const provider = fakeProvider();
+    const searchCalls: URL[] = [];
+    let streamAttempts = 0;
+    let savedCheckpoint: { lastConnectedAt: string | null; gapStartedAt: string | null } = {
+      lastConnectedAt: '2026-12-12T11:30:00.000Z',
+      gapStartedAt: '2026-12-12T11:30:00.000Z',
+    };
+    const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
+      if (url.pathname.endsWith('/rules')) return provider.fetcher(url, init);
+      if (url.pathname === '/2/tweets/search/recent') {
+        searchCalls.push(url);
+        if (searchCalls.length === 1) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+          });
+        }
+        return Response.json({
+          data: [{ id: '601', author_id: '55', text: 'Recovered after abort.', created_at: '2026-12-12T11:45:00Z' }],
+        });
+      }
+      streamAttempts += 1;
+      if (streamAttempts === 1) return new Response(new ReadableStream({ start(c) { c.close(); } }));
+      return new Response(new ReadableStream({ start() {} }));
+    });
+    const deliver = vi.fn();
+    const log = vi.fn();
+    start({
+      getWatchlist: async () => ({ watches: [watch] }),
+      token: async () => 'test',
+      fetcher: fetcher as unknown as typeof fetch,
+      deliver,
+      log,
+      checkpoint: {
+        read: async () => savedCheckpoint,
+        write: async (state) => { savedCheckpoint = state; },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(searchCalls).toHaveLength(1);
+    expect(log).toHaveBeenCalledWith('catchup_aborted');
+    expect(savedCheckpoint.gapStartedAt).toBe('2026-12-12T11:30:00.000Z');
+    // Reconnect after the 5s disconnect backoff retries the same window and clears the gap once complete.
+    await vi.advanceTimersByTimeAsync(5_100);
+    expect(searchCalls).toHaveLength(2);
+    expect(searchCalls[1]?.searchParams.get('start_time')).toBe('2026-12-12T11:30:00Z');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '601' });
+    expect(log).toHaveBeenCalledWith('catchup_completed');
+    expect(savedCheckpoint.gapStartedAt).toBeNull();
+  });
+
+  it('counts every expanded includes.tweets ID against daily reads while passing only quoted post text to PI', async () => {
+    const watches = [
+      { id: 'acct-3', handle: 'sampleacct', interest: 'Release notes', enabled: true, delivery: 'push' as const },
+      { id: 'topic-1', interest: 'release notes outage', enabled: true, delivery: 'inbox' as const },
+    ];
     const provider = fakeProvider();
     const expanded: string[][] = [];
     const deliver = vi.fn();
     const log = vi.fn();
     const stream = start({
-      getWatchlist: async () => ({ watches: [watch] }),
+      getWatchlist: async () => ({ watches }),
       token: async () => 'test',
       fetcher: provider.fetcher,
       deliver,
@@ -435,7 +541,10 @@ describe('direct X reset watch', () => {
       recordExpandedReads: async (ids) => { expanded.push(ids); },
     });
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected'));
-    const quoteLine = JSON.stringify({
+    const rules = provider.remote();
+    const personRule = rules.find(rule => rule.value.startsWith('from:'))!;
+    const topicRule = rules.find(rule => !rule.value.startsWith('from:'))!;
+    const quoteAndReplyLine = JSON.stringify({
       data: {
         id: '401',
         author_id: '77',
@@ -444,16 +553,33 @@ describe('direct X reset watch', () => {
         referenced_tweets: [{ type: 'quoted', id: '900401' }],
       },
       includes: {
-        tweets: [{ id: '900401', text: 'Truncated', note_tweet: { text: 'Full expanded release notes body.' } }],
+        tweets: [
+          { id: '900401', text: 'Truncated', note_tweet: { text: 'Full expanded release notes body.' } },
+        ],
       },
-      matching_rules: provider.remote().map(r => ({ id: r.id })),
+      matching_rules: [{ id: personRule.id }],
     }) + '\n';
-    provider.feeds.at(-1)!.enqueue(new TextEncoder().encode(quoteLine));
-    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+    const replyOnlyTopicLine = JSON.stringify({
+      data: {
+        id: '402',
+        author_id: '88',
+        text: 'Confirmed release notes outage in eu-north.',
+        created_at: '2026-12-12T10:06:00Z',
+        referenced_tweets: [{ type: 'replied_to', id: '888402' }],
+      },
+      includes: {
+        tweets: [{ id: '888402', text: 'Parent thread that should not be passed as quoted text.' }],
+      },
+      matching_rules: [{ id: topicRule.id }],
+    }) + '\n';
+    provider.feeds.at(-1)!.enqueue(new TextEncoder().encode(quoteAndReplyLine + replyOnlyTopicLine));
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(2));
     expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '401', watchIds: ['acct-3'] });
     expect(deliver.mock.calls[0]?.[2]).toBe('Worth reading this changelog.');
     expect(deliver.mock.calls[0]?.[3]).toBe('Full expanded release notes body.');
-    expect(expanded).toEqual([['900401']]);
-    expect(stream.dailyPosts()).toMatchObject({ received: 2, cap: 10 });
+    expect(deliver.mock.calls[1]?.[0]).toMatchObject({ id: '402', watchIds: ['topic-1'] });
+    expect(deliver.mock.calls[1]?.[3]).toBeUndefined();
+    expect(expanded).toEqual([['900401'], ['888402']]);
+    expect(stream.dailyPosts()).toMatchObject({ received: 4, cap: 10 });
   });
 });

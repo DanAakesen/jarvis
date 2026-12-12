@@ -26,7 +26,7 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
     async recordQuotedReads(ids, at) {
       const unique = [...new Set(ids)];
       if (!unique.length) return;
-      // Expanded quoted posts bill as standard post reads; keep matched=0 so a watched author's own post can still match.
+      // Expanded and undelivered catch-up posts bill as standard post reads; keep matched=0 so a watched author's own post can still match.
       await pool.request().input('day', sql.Char(10), at.toISOString().slice(0, 10))
         .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(unique))
         .query(`MERGE dbo.x_watch_reads WITH (HOLDLOCK) AS target
