@@ -1926,7 +1926,7 @@ describe('real SQL Server migration contract', () => {
         await pool.request().batch('DELETE FROM dbo.pi_situational_state;');
         await pool.request().batch(
           'DELETE FROM dbo.proactive_events; DELETE FROM dbo.proactive_event_batches; ' +
-          'DELETE FROM dbo.pi_message; DELETE FROM dbo.proactive_spend; ' +
+          'DELETE FROM dbo.pi_message; DELETE FROM dbo.pi_turn; DELETE FROM dbo.proactive_spend; ' +
           'DELETE FROM dbo.proactive_source_status; DELETE FROM dbo.proactive_settings;',
         );
         const rollback = async (name: string, script: string) => {
