@@ -170,6 +170,7 @@ struct JarvisCalendarEditorBox: View {
                 Group {
                     placeField
                     busyRow
+                    workRow.jarvisTypeBoundary()
                     notesField
                     noteLink
                 }
@@ -553,6 +554,34 @@ struct JarvisCalendarEditorBox: View {
             }
             JarvisCalendarChip(title: "Free", isOn: !session.active.busy, identifier: "calendar.editor.free") {
                 session.update { $0.busy = false }
+            }
+        }
+    }
+
+    /// "Add to work calendar" (#2443), as on the desktop: shown only when the calendar says whether the event goes to
+    /// the work calendar, and off and locked, with one line why, while the event shows as free.
+    @ViewBuilder private var workRow: some View {
+        switch session.workMirrorSwitch {
+        case .hidden:
+            EmptyView()
+        case .lockedFree:
+            fieldRow("Work") {
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    Toggle("Add to work calendar", isOn: .constant(false))
+                        .toggleStyle(JarvisToggleStyle())
+                        .disabled(true)
+                        .accessibilityIdentifier("calendar.editor.work")
+                    Text(JarvisWorkMirrorSwitch.freeExplanation)
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        case .editable(let isOn):
+            fieldRow("Work") {
+                Toggle("Add to work calendar", isOn: Binding(get: { isOn }, set: { session.setWorkMirror($0) }))
+                    .toggleStyle(JarvisToggleStyle())
+                    .accessibilityIdentifier("calendar.editor.work")
             }
         }
     }

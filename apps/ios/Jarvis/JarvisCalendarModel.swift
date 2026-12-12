@@ -445,6 +445,9 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         var draft = CalendarEventDraft(start: start)
         if let endMinutes { draft.end = format.dateSetting(day: day, minutes: endMinutes) }
         draft.calendarId = newEventCalendar?.id
+        // The work calendar mirror is set up when the calendar marks events for it: a new busy event on the main
+        // calendar then goes there unless the owner turns the switch off, as on the desktop.
+        if events.contains(where: { $0.workMirror != nil }) { draft.workMirror = true }
         editor = makeSession(draft, readOnly: false, entry: nil)
     }
 
@@ -500,7 +503,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     private func makeSession(_ draft: CalendarEventDraft, readOnly: Bool,
                              entry: JarvisTodayCalendarEntry?) -> JarvisCalendarEditSession {
-        JarvisCalendarEditSession(
+        let session = JarvisCalendarEditSession(
             draft: draft, source: source, calendar: calendar, readOnly: readOnly,
             calendarName: entry.flatMap { name(of: $0) } ?? newEventCalendar?.name, drafts: JarvisDraftStore.shared,
             onSaved: { [weak self] in await self?.didChange() },
@@ -525,6 +528,8 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
                 await self.didChange()
             }
         )
+        session.primaryCalendarID = calendars.first(where: \.primary)?.id
+        return session
     }
 
     /// Saves what is pending and closes the editor. False means it stays open: the change could not be saved, or it is
