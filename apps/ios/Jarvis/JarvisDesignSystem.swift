@@ -184,7 +184,8 @@ enum JarvisFont {
         CGFloat(JarvisDesignTokens.readableSize(Double(size)))
     }
 
-    private static func textStyle(_ role: Role) -> Font.TextStyle {
+    /// The text style a role scales with under Dynamic Type (for `@ScaledMetric` in code that measures a role).
+    static func textStyle(_ role: Role) -> Font.TextStyle {
         switch role {
         case .numXL, .watchNum: .largeTitle
         case .numLG: .title

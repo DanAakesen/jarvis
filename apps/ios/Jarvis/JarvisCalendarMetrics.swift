@@ -25,8 +25,8 @@ enum JarvisCalendarMetrics {
     static let minimumEventHeight: CGFloat = 21
     /// The text inset of every event block, on all sides (#2436).
     static let blockInset: (horizontal: CGFloat, vertical: CGFloat) = (5, 3)
-    /// A block narrower than this (overlapping events side by side) keeps `narrowBlockInset` at the sides and lets
-    /// its title wrap at any character, so it shows letters, never only an ellipsis (#2436).
+    /// A block narrower than this (overlapping events side by side) keeps `narrowBlockInset` at the sides and shows
+    /// its title in whole lines (`JarvisNarrowTitle`), never only an ellipsis (#2436, #2449).
     static let narrowBlockWidth: CGFloat = 40
     static let narrowBlockInset: CGFloat = 2
 

@@ -40,6 +40,101 @@ final class JarvisNavigationUITests: XCTestCase {
         pinNotes()
     }
 
+    /// Opens every page the navigation reaches (#2435: Usage, Proactive and Notes crashed on open): Home and Chat
+    /// from the bar, each page in the More wheel, and Settings from its wheel row. After each one the app must still be
+    /// running and the page's own content must be on screen. A crash is reported with the page that caused it, and
+    /// the app is launched again so the remaining pages are still checked in the same run.
+    func testEveryDestinationOpens() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        tapNavigation("chat", opens: .chat)
+        tapNavigation("today", opens: .today)
+        for page in Self.morePages { openFromMore(page) }
+        openMore()
+        openSettings("every-destination")
+        XCTAssertEqual(app.state, .runningForeground, "The app stopped after opening Settings")
+    }
+
+    /// As on the owner's phone (#2435): the server's ETags and 304s, a Usage report at the 1,000-entry cap, a long
+    /// Proactive log and 1,000 notes, with the cache on disk. Usage, Proactive and Notes open, and open once more
+    /// after the app is started again with that cache. Each must answer within `answerLimit` of opening.
+    func testPagesOpenFromTheDeviceCache() {
+        launch(["--ui-test-navigation", "--ui-test-today", "--ui-test-device-data", "--ui-test-large-notes"])
+        for round in ["first", "cached"] {
+            if round == "cached" {
+                app.terminate()
+                launch(app.launchArguments)
+            }
+            for page in [Page.proactive, .notes, .usage] {
+                openFromMore(page, step: "\(round)-")
+            }
+        }
+    }
+
+    /// Opens a page from its row in the More wheel and expects it on screen with the app still running.
+    private func openFromMore(_ page: Page, step prefix: String = "") {
+        openMore()
+        let row = element("navigation.\(page.rawValue)")
+        revealInWheel("navigation.\(page.rawValue)")
+        guard row.waitForExistence(timeout: 3) else {
+            attachTree("open-\(prefix)\(page.rawValue)-no-row")
+            XCTFail("[open-\(prefix)\(page.rawValue)] the More wheel has no \(page.rawValue) row")
+            return tapIcon("more")
+        }
+        point(row.frame.minX + 60, row.frame.midY).tap()
+        // A tap while the wheel is still settling only stops it, as on a device: tap the settled row once more.
+        if !screen(page).waitForExistence(timeout: 5), moreSheet.exists, row.exists {
+            attachTree("open-\(prefix)\(page.rawValue)-retry")
+            point(row.frame.minX + 60, row.frame.midY).tap()
+        }
+        expectPageOpened(page, name: "open-\(prefix)\(page.rawValue)")
+    }
+
+    /// The More pages in the wheel's order, and the element each one shows once its own content is on screen.
+    private static let morePages: [Page] = [.status, .proactive, .calendar, .notes, .health, .softwareFactory, .usage]
+
+    private static func rootElement(of page: Page) -> String {
+        switch page {
+        case .calendar: "calendar.page"
+        case .softwareFactory: "factory.page"
+        case .health: "health."
+        default: "\(page.rawValue).scroll"
+        }
+    }
+
+    /// The page's root element; Health has no single root, so any of its own elements counts.
+    private func pageContent(_ page: Page) -> XCUIElement {
+        let id = Self.rootElement(of: page)
+        guard id.hasSuffix(".") else { return element(id) }
+        return app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", id)).firstMatch
+    }
+
+    /// How long the app may take to answer one accessibility query after a page opens. A healthy page answers within
+    /// 2 s even on a slow runner; before #2435's fix, Usage took 18 to 25 s.
+    private static let answerLimit: TimeInterval = 5
+
+    private func expectPageOpened(_ page: Page, name: String) {
+        let started = Date()
+        let opened = screen(page).waitForExistence(timeout: 30) && pageContent(page).waitForExistence(timeout: 30)
+        let openSeconds = Date().timeIntervalSince(started)
+        // A page that loads after it appears can still crash or block: give it two seconds, then time how long the
+        // app takes to answer one accessibility query, which needs its main thread.
+        _ = waitUntil(timeout: 2) { self.app.state != .runningForeground }
+        let running = app.state == .runningForeground
+        let asked = Date()
+        _ = running && navButton("more").exists
+        let busySeconds = Date().timeIntervalSince(asked)
+        print("[timing] \(name): opened \(opened) after \(String(format: "%.1f", openSeconds)) s; answered after \(String(format: "%.1f", busySeconds)) s")
+        XCTAssertTrue(running, "[\(name)] the app stopped running after opening \(page.rawValue) (state \(app.state.rawValue))")
+        XCTAssertTrue(opened || !running, "[\(name)] \(page.rawValue) did not show \(Self.rootElement(of: page)) within 30 s")
+        XCTAssertLessThan(busySeconds, Self.answerLimit, "[\(name)] the app did not answer for \(Int(busySeconds)) s after opening \(page.rawValue): its main thread was blocked")
+        snapshot(name)
+        if !running || !opened || busySeconds >= Self.answerLimit {
+            // A crash or a blocked app: start again on Home so the remaining pages are still opened in this run.
+            app.terminate()
+            launch(app.launchArguments)
+        }
+    }
+
     /// Pictures only, for the design review (#2436): Home, Chat, the open wheel with its light, a Settings subpage with
     /// its floating back button, Role models, Calendar's week and Factory. Nothing is asserted beyond reaching each
     /// page, and a picture the Simulator cannot take is an expected failure, never a failed gate.
@@ -203,11 +298,11 @@ final class JarvisNavigationUITests: XCTestCase {
         record("settings-\(attempt)", page: .settings)
     }
 
-    /// Taps a navigation icon and expects its page. A tap the Simulator drops (the page did not change at all) is tried
-    /// once more, with the tree attached; a page that never opens still fails.
+    /// Taps a navigation icon and expects its page. A tap the Simulator drops (the page did not appear within 5 s) is
+    /// tried once more, with the tree attached; a page that never opens still fails.
     private func tapNavigation(_ id: String, opens page: Page) {
         tapIcon(id)
-        if !screen(page).waitForExistence(timeout: 3) {
+        if !screen(page).waitForExistence(timeout: 5) {
             attachTree("tap-\(id)-retry")
             tapIcon(id)
         }
@@ -268,11 +363,7 @@ final class JarvisNavigationUITests: XCTestCase {
         XCTAssertTrue(row.exists && abs(row.frame.midY - before) < 5,
                       "The More wheel scrolled while a title was lifted (Notes \(before) -> \(row.exists ? row.frame.midY : -1))")
         // A picture only: the pin has moved More, so the icon positions read at launch no longer hold.
-        step += 1
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = String(format: "%02d-", step) + "pin-notes"
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        snapshot("pin-notes")
     }
 
     /// A picture without checks. Taking it can time out on a busy Simulator ("Failed to get screenshot"); that is an
@@ -299,7 +390,16 @@ final class JarvisNavigationUITests: XCTestCase {
     // MARK: Checks
 
     private enum Page: String {
-        case today, chat, settings, notes
+        case today, chat, settings, notes, status, proactive, calendar, health, softwareFactory, usage
+    }
+
+    /// Attaches a picture of the screen without judging the navigation.
+    private func snapshot(_ name: String) {
+        step += 1
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = String(format: "%02d-", step) + name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     /// Asserts the navigation for the page shown, or for the open More menu when `page` is nil, and attaches a picture.

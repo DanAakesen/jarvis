@@ -9,10 +9,17 @@ import SwiftUI
 /// alone; it stands aside while an event is moved, a slot is held or the editor is open
 /// (`model.isHandlingEvent`, `model.editor`). The navigation wheel and dock sit outside it. The previous and next
 /// controls in the header stay.
+///
+/// A swipe that is cut off without ending (an event drag taking over, a call, the app leaving the foreground, a sheet)
+/// never leaves the view shifted: `isDragging` is gesture state, so it falls back by itself when the gesture stops for
+/// any reason, and the view then springs back unless `onEnded` already handled the release (#2449). Becoming blocked
+/// and leaving the active scene phase spring it back as well.
 struct JarvisCalendarPaging: ViewModifier {
     let model: JarvisCalendarModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.scenePhase) private var scenePhase
+    @GestureState private var isDragging = false
     @State private var offset: CGFloat = 0
     @State private var width: CGFloat = 0
     @State private var isSideways: Bool?
@@ -28,11 +35,22 @@ struct JarvisCalendarPaging: ViewModifier {
             .clipped()
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .simultaneousGesture(drag, including: isBlocked ? .subviews : .all)
+            .onChange(of: isDragging) { _, dragging in
+                // On the next turn, so a normal release has certainly run `onEnded` and paged first.
+                if !dragging { Task { @MainActor in cancel() } }
+            }
+            .onChange(of: isBlocked) { _, blocked in
+                if blocked { cancel() }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { cancel() }
+            }
             .accessibilityIdentifier("calendar.pager")
     }
 
     private var drag: some Gesture {
         DragGesture(minimumDistance: theme.spacing.large)
+            .updating($isDragging) { _, dragging, _ in dragging = true }
             .onChanged { value in
                 let move = value.translation
                 if isSideways == nil {
@@ -64,6 +82,14 @@ struct JarvisCalendarPaging: ViewModifier {
             try? await Task.sleep(for: .milliseconds(JarvisCalendarMetrics.pagingEntryDelayMilliseconds))
             settleBack()
         }
+    }
+
+    /// A swipe that stopped without `onEnded` (which clears `isSideways` before this runs): forget its direction and
+    /// spring back, without paging.
+    private func cancel() {
+        guard isSideways != nil else { return }
+        isSideways = nil
+        settleBack()
     }
 
     private func settleBack() {

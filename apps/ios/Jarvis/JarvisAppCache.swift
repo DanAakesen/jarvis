@@ -11,8 +11,10 @@ extension Notification.Name {
 enum JarvisAppCache {
     static let shared: JarvisCache = {
         #if DEBUG
-        // Deterministic UI fixtures must not inherit cached responses from another test's process.
-        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
+        // Deterministic UI fixtures must not inherit cached responses from another test's process. A test of the
+        // device's own state (`--ui-test-device-data`) keeps the cache on disk, as the app does on the phone.
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--ui-test-navigation"), !arguments.contains("--ui-test-device-data") {
             return JarvisCache(storage: JarvisInMemoryCacheStorage())
         }
         #endif
