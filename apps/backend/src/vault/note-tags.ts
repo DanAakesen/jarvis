@@ -3,10 +3,15 @@
  * (letters, digits, `_`, `-` and `/` for nesting; at least one character that is not a digit; outside code) or an entry of
  * the `tags` (or `tag`) frontmatter property. Tags compare without regard to capital letters. The index keeps headings apart
  * from body text, so a tag written only in a heading line is not counted. YAML comments in the frontmatter hold no tags.
+ *
+ * Code detection is this module's own (link extraction is not involved) and works on the index's chunk text. That text trims
+ * the indentation at the start of each section and splits long sections, so code that opens a section right below a heading,
+ * or a code block split across two chunks, can still yield a tag: a known limit.
  */
 
-import { maskMarkdownCode } from './note-links.js';
-
+const fencePattern = /^ {0,3}(`{3,}|~{3,})/u;
+const listItemPattern = /^\s*(?:[-*+]|\d{1,9}[.)])(?:\s|$)/u;
+const quotePattern = /^(?: {0,3}>)+ ?/u;
 const inlineTagPattern = /(?<=^|[\s(,;])#([\p{L}\p{N}_/-]+)/gu;
 const maxTagLength = 100;
 
@@ -18,6 +23,96 @@ function cleanTag(value: string): string | undefined {
 
 /** A YAML value without its comment (a `#` at the start or after a space). */
 const withoutComment = (value: string): string => value.replace(/(?:^|\s)#.*$/u, '').trim();
+
+const blot = (value: string): string => value.replace(/[^\r\n]/g, ' ');
+const isBlank = (line: string): boolean => line.trim() === '';
+const isIndented = (line: string): boolean => /^(?: {4}| {0,3}\t)/u.test(line) && !isBlank(line);
+
+/** Blanks fenced code, indented code and inline code spans (which may run over several lines of one paragraph). */
+function maskMarkdownCode(content: string): string {
+  let out = '';
+  let fence: string | undefined;
+  let indentedCode = false;
+  let previousBlank = true;
+  let listContext = false;
+  for (const line of content.split(/(?<=\n)/u)) {
+    // Block quote markers become spaces for reading the line, so code inside a quote is found too.
+    const view = line.replace(quotePattern, (marker) => ' '.repeat(marker.length));
+    if (fence !== undefined) {
+      const delimiter = fencePattern.exec(view)?.[1];
+      if (delimiter && delimiter[0] === fence[0] && delimiter.length >= fence.length &&
+          view.slice(view.indexOf(delimiter) + delimiter.length).trim() === '') fence = undefined;
+      out += blot(line);
+      previousBlank = false;
+      continue;
+    }
+    if (isBlank(view)) {
+      out += line;
+      previousBlank = true;
+      continue;
+    }
+    // An indented line after a blank line is code, except inside a list, where it is read as list text.
+    if (isIndented(view) && (indentedCode || (previousBlank && !listContext))) {
+      indentedCode = true;
+      out += blot(line);
+      previousBlank = false;
+      continue;
+    }
+    indentedCode = false;
+    const delimiter = fencePattern.exec(view)?.[1];
+    if (delimiter) {
+      fence = delimiter;
+      out += blot(line);
+      previousBlank = false;
+      continue;
+    }
+    if (listItemPattern.test(view)) listContext = true;
+    else if (!isIndented(view) && previousBlank) listContext = false;
+    out += line;
+    previousBlank = false;
+  }
+  return maskInlineCode(out);
+}
+
+/** Blanks `code` spans: a run of backticks up to the next run of the same length, never across a blank line. */
+function maskInlineCode(text: string): string {
+  const parts: string[] = [];
+  let copied = 0;
+  let index = 0;
+  const paragraphEnd = /\n[ \t]*\r?\n/g;
+  while (index < text.length) {
+    if (text[index] !== '`') {
+      index += 1;
+      continue;
+    }
+    let run = 1;
+    while (text[index + run] === '`') run += 1;
+    paragraphEnd.lastIndex = index;
+    const limit = paragraphEnd.exec(text)?.index ?? text.length;
+    const ticks = '`'.repeat(run);
+    let close = -1;
+    for (let search = index + run; ;) {
+      const found = text.indexOf(ticks, search);
+      if (found < 0 || found >= limit) break;
+      let length = run;
+      while (text[found + length] === '`') length += 1;
+      if (length === run) {
+        close = found;
+        break;
+      }
+      search = found + length;
+    }
+    if (close < 0) {
+      index += run;
+      continue;
+    }
+    parts.push(text.slice(copied, index), blot(text.slice(index, close + run)));
+    copied = close + run;
+    index = close + run;
+  }
+  parts.push(text.slice(copied));
+  return parts.join('');
+}
 
 /** The tag entries of a leading YAML frontmatter block, and the line where the body starts. */
 function frontmatter(lines: readonly string[]): { tags: string[]; bodyStart: number } {
@@ -46,8 +141,8 @@ function frontmatter(lines: readonly string[]): { tags: string[]; bodyStart: num
 export function noteTags(text: string): string[] {
   const lines = text.replace(/\r\n?/gu, '\n').split('\n');
   const { tags: found, bodyStart } = frontmatter(lines);
-  // The same code masking the link scanner uses: fenced, indented, quoted and inline code hold no tags.
-  const body = maskMarkdownCode(lines.slice(bodyStart).join('\n')).text;
+  // Fenced, indented, block-quoted and inline code hold no tags.
+  const body = maskMarkdownCode(lines.slice(bodyStart).join('\n'));
   for (const match of body.matchAll(inlineTagPattern)) found.push(match[1]!);
   const tags = new Map<string, string>();
   for (const value of found) {

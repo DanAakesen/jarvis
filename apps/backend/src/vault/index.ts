@@ -65,12 +65,11 @@ import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/mana
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 import { FolderChangeError, isReservedFolderPath, planFolderDelete, planFolderRename, type FolderChangeResult, type FolderRules } from './folder-change.js';
-import { NoteRenameError, planNoteRename, prepareNoteRename, resolveVaultLink, vaultFileSet, type PreparedNoteRename } from './note-rename.js';
-import { scanNoteLinks } from './note-links.js';
 import { createTagIndex, hasTag, tagCounts } from './note-tags.js';
 import {
   AttachmentAlreadyStored, AttachmentError, attachmentFileName, attachmentTypeByName, folderAttachments, isAttachmentName,
-  maxAttachmentReadBytes, maxAttachmentsPerFolder, maxAttachmentUploadBytes, planAttachmentUpload, sniffAttachment,
+  maxAttachmentReadBytes, maxAttachmentsPerFolder, maxAttachmentUploadBytes, planAttachmentUpload, resolveVaultLink,
+  sniffAttachment, vaultFileSet, type PlacedAttachment,
 } from './note-attachments.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
@@ -892,11 +891,35 @@ export const taskWriteHelpers = {
   loggedFolder, validateWritePath, inTaskScope, shouldRedact,
 };
 
-/** The link targets the index stores, read with the same scanner a rename uses (links in code are not links). */
 function extractLinkTargets(content: string): string[] {
   const targets = new Set<string>();
-  for (const { decoded } of scanNoteLinks(content)) {
-    if (decoded.length <= maxPathLength && !decoded.includes('\\') &&!hasControlCharacters(decoded)) targets.add(decoded);
+  const add = (target: string | undefined) => {
+    if (!target) return;
+    const cleaned = target.trim().replace(/^<|>$/gu, '').split(/[|#]/u, 1)[0]?.trim();
+    if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('//')) return;
+    let decoded: string;
+    try {
+      if (/^[a-z][a-z\d+.-]*:/iu.test(cleaned)) {
+        const url = new URL(cleaned);
+        const prefix = `/${VAULT_REPOSITORY}/blob/${VAULT_BRANCH}/`;
+        if (url.protocol !== 'https:' || url.hostname !== 'github.com' || !url.pathname.startsWith(prefix)) return;
+        decoded = decodeURIComponent(url.pathname.slice(prefix.length));
+      } else {
+        decoded = decodeURIComponent(cleaned);
+      }
+    } catch {
+      return;
+    }
+    if (decoded.length <= maxPathLength && !decoded.includes('\\') && !hasControlCharacters(decoded)) {
+      targets.add(decoded);
+    }
+  };
+
+  for (const match of content.matchAll(/\[\[([^\]]+)\]\]/gu)) {
+    add(match[1]);
+  }
+  for (const match of content.matchAll(/\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+["'][^"']*["'])?\)/gu)) {
+    add(match[1] ?? match[2]);
   }
   return [...targets].slice(0, maxLinksPerNote);
 }
@@ -1085,9 +1108,6 @@ export function createVaultModule(options: {
       ? options.indexStore.noteTexts(paths, signal)
       : options.indexStore.graphData(paths, '', signal).then(({ contents }) => contents ?? []),
   });
-  /** A note whose links a rename may rewrite: an indexed Markdown note outside Inbox, PI and hidden folders. */
-  const renameRewritable = (path: string): boolean =>
-    eligibleMarkdown(path) && !isReservedFolderPath(path) && !path.split('/').some((segment) => segment.startsWith('.'));
 
   async function memorySettings() {
     return options.settingsStore
@@ -1946,77 +1966,6 @@ export function createVaultModule(options: {
     }
     log('vault.write', { outcome: 'ok', folder: loggedFolder(path) });
     return commit;
-  }
-
-  /** Every indexed note with its blob and every stored link, read together; a test index without it answers through graphData. */
-  async function indexLinkSnapshot(signal: AbortSignal) {
-    if (options.indexStore.linkSnapshot) return options.indexStore.linkSnapshot(signal);
-    const notes = (await options.indexStore.graphFiles(signal)).map(({ path, blobSha }) => ({ path, blobSha }));
-    return { notes, links: (await options.indexStore.graphData(notes.map(({ path }) => path), '', signal)).links };
-  }
-
-  /**
-   * Renames one note and rewrites the links that point at it in one commit (see note-rename.ts). Afterwards, like a move:
-   * pins, recent visits and pinned task IDs follow the note, and the index learns the new paths and texts straight away,
-   * so the following sync raises no vault change event for the paths this commit wrote.
-   */
-  async function renameNote(from: string, to: string, expectedSha: string, signal: AbortSignal) {
-    if (!options.client.createBlob) throw new NoteRenameError(503, 'Renaming notes is unavailable.');
-    const [tree, index] = await Promise.all([options.client.tree(signal), indexLinkSnapshot(signal)]);
-    const prepared: PreparedNoteRename = await prepareNoteRename(from, to, expectedSha, {
-      tree, index, rewritable: renameRewritable,
-      read: async (path) => {
-        try {
-          const note = await options.client.read(path, signal);
-          return note && { sha: note.sha, content: note.content };
-        } catch (error) {
-          if (error instanceof VaultFileTooLargeError || (error instanceof Error &&
-              (error.message === 'GitHub file content is not a bounded text note' ||
-               error.message === 'GitHub file content is not valid UTF-8'))) return 'unreadable';
-          throw error;
-        }
-      },
-    });
-    const store = (content: string) => options.client.createBlob!(Buffer.from(content, 'utf8'), signal);
-    const moved = prepared.movedContent === prepared.source.content ? prepared.source.sha : await store(prepared.movedContent);
-    const rewritten = new Map<string, string>();
-    for (let index = 0; index < prepared.rewritten.length; index += 8) {
-      const batch = prepared.rewritten.slice(index, index + 8);
-      const shas = await Promise.all(batch.map(({ content }) => store(content)));
-      batch.forEach(({ path }, offset) => rewritten.set(path, shas[offset]!));
-    }
-    const { commit } = await options.client.rewriteTree(
-      (entries) => planNoteRename(entries, prepared, { moved, rewritten }, renameRewritable),
-      'jarvis: rename note\n\nCo-authored-by: Jarvis',
-      signal,
-    );
-    // The commit landed: what follows is auxiliary and never turns the answer into a failure.
-    const follow = AbortSignal.timeout(30_000);
-    try {
-      await reconcilePreferences({ op: 'renameNote', from, to });
-      // A task line whose link changed has a new version; its pin follows (after the note's own pins moved to the new path).
-      for (const move of prepared.taskMoves) await reconcilePreferences({ op: 'replaceTask', ...move });
-      try { await options.indexStore.deleteFiles([from], follow); }
-      catch { log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 }); }
-      await indexWrittenNote(to, prepared.movedContent, follow);
-      for (const note of prepared.rewritten) await indexWrittenNote(note.path, note.content, follow);
-    } finally {
-      graphCache = undefined;
-      indexAfterNoteWrite();
-    }
-    const shown = (paths: readonly string[]) => paths.filter(isVaultNotePath);
-    return {
-      path: to,
-      sha: moved,
-      commit,
-      url: commitUrl(commit),
-      changedLinks: prepared.changedLinks,
-      rewrittenNotes: prepared.rewritten.filter(({ path }) => isVaultNotePath(path))
-        .map(({ path }) => ({ path, sha: rewritten.get(path)! })),
-      ambiguousNotes: shown(prepared.ambiguousNotes),
-      uncheckedNotes: shown(prepared.uncheckedNotes),
-      skippedNotes: prepared.skippedNotes,
-    };
   }
 
   /** Runs after a folder commit succeeded: every step is auxiliary, so a failure is logged and never invites repeating the commit. */
@@ -3512,92 +3461,6 @@ export function createVaultModule(options: {
         }
       });
 
-      const renamedNoteList = { type: 'array', items: { type: 'string', minLength: 1, maxLength: maxPathLength } };
-      app.patch<{ Body: { path: string; destination: string; sha: string } }>('/notes/note', {
-        bodyLimit: 2048,
-        schema: {
-          body: {
-            type: 'object',
-            properties: {
-              path: { type: 'string', minLength: 1, maxLength: maxPathLength },
-              destination: { type: 'string', minLength: 1, maxLength: maxPathLength },
-              sha: { type: 'string', pattern: '^[\\da-fA-F]{40}$' },
-            },
-            required: ['path', 'destination', 'sha'],
-            additionalProperties: false,
-          },
-          response: {
-            200: {
-              type: 'object',
-              properties: {
-                path: { type: 'string' },
-                sha: { type: 'string', pattern: '^[\\da-f]{40}$' },
-                commit: { type: 'string', pattern: '^[\\da-f]{40}$' },
-                url: { type: 'string', format: 'uri' },
-                changedLinks: { type: 'integer', minimum: 0 },
-                rewrittenNotes: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: { path: { type: 'string' }, sha: { type: 'string', pattern: '^[\\da-f]{40}$' } },
-                    required: ['path', 'sha'], additionalProperties: false,
-                  },
-                },
-                ambiguousNotes: renamedNoteList,
-                uncheckedNotes: renamedNoteList,
-                skippedNotes: renamedNoteList,
-              },
-              required: ['path', 'sha', 'commit', 'url', 'changedLinks', 'rewrittenNotes', 'ambiguousNotes', 'uncheckedNotes', 'skippedNotes'],
-              additionalProperties: false,
-            },
-            400: apiError, 403: apiError, 404: apiError, 409: apiError, 422: apiError, 503: apiError,
-          },
-        },
-      }, async (request, reply) => {
-        if (!ownerOnly(request, reply)) return;
-        let from: string;
-        let to: string;
-        try {
-          from = validateWritePath(request.body.path);
-          to = validateWritePath(request.body.destination);
-          if (from !== request.body.path || to !== request.body.destination || !isVaultNotePath(from) || !isVaultNotePath(to) ||
-              !renameRewritable(from) || !renameRewritable(to)) {
-            throw new ToolRefusal('Use exact, safe Markdown paths in the vault.');
-          }
-        } catch (error) {
-          if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
-          throw error;
-        }
-        if (indexStatus !== 'ready') return reply.code(503).send({ error: 'Vault index is not ready' });
-        if (folderChangeActive || pendingVaultDeletions.size > 0) {
-          return reply.code(409).send({ error: 'Another change to the vault is in progress. Refresh before retrying.' });
-        }
-        folderChangeActive = true;
-        const signal = AbortSignal.timeout(60_000);
-        try {
-          // A head that moved before the commit wrote nothing, so the whole rename is prepared again once.
-          for (let attempt = 1; ; attempt += 1) {
-            try {
-              const renamed = await renameNote(from, to, request.body.sha.toLowerCase(), signal);
-              log('vault.write', { outcome: 'ok', folder: loggedFolder(from) });
-              return renamed;
-            } catch (error) {
-              const retry = (error instanceof NoteRenameError && error.retry) || error instanceof VaultWriteConflictError;
-              if (!retry || attempt >= 2) throw error;
-            }
-          }
-        } catch (error) {
-          log('vault.write', { outcome: error instanceof NoteRenameError ? 'refused' : 'error', folder: loggedFolder(from) });
-          if (error instanceof NoteRenameError) return reply.code(error.status).send({ error: error.message });
-          if (error instanceof VaultWriteConflictError) {
-            return reply.code(409).send({ error: 'The vault changed while the rename was saved. Refresh before retrying.' });
-          }
-          return reply.code(503).send({ error: 'The rename could not be verified. Refresh before retrying.' });
-        } finally {
-          folderChangeActive = false;
-        }
-      });
-
       app.get('/notes/tags', {
         schema: {
           response: {
@@ -3647,7 +3510,8 @@ export function createVaultModule(options: {
       /** A note the attachment routes accept: an exact, visible vault note outside Inbox and PI. */
       const attachmentNotePath = (value: string): string => {
         const path = validateWritePath(value);
-        if (path !== value || !isVaultNotePath(path) || !renameRewritable(path) || isReservedFolderPath(path)) {
+        if (path !== value || !isVaultNotePath(path) || !eligibleMarkdown(path) || isReservedFolderPath(path) ||
+            path.split('/').some((segment) => segment.startsWith('.'))) {
           throw new ToolRefusal('Use the exact path of a vault note.');
         }
         return path;
@@ -3716,7 +3580,7 @@ export function createVaultModule(options: {
         if (!options.client.readFileBytes) return reply.code(503).send({ error: 'Vault attachments are unavailable' });
         try {
           const signal = AbortSignal.timeout(30_000);
-          // Resolved like a link in the note (same rule as a rename), so only an existing vault file can come back: the note's own
+          // Resolved like an embed in the note (Obsidian's rule), so only an existing vault file can come back: the note's own
           // folder first, then the one file whose path ends with the target. Only an accepted attachment outside hidden, Inbox and PI
           // folders is served, and only for a note that exists.
           const tree = await options.client.tree(signal);
@@ -3799,9 +3663,8 @@ export function createVaultModule(options: {
         if (!type) return reply.code(415).send({ error: 'Only PNG, JPEG, GIF, WebP and PDF files can be attached. The file content decides, not its name.' });
         const name = attachmentFileName(upload.filename, type.extension);
         const signal = AbortSignal.timeout(60_000);
-        const answer = (path: string, sha: string, commit: string | null) => ({
-          name: posix.basename(path), path, size: upload!.bytes.length, sha, contentType: type.contentType, commit,
-          embed: `![[${posix.basename(path)}]]`,
+        const answer = ({ path, embed }: PlacedAttachment, sha: string, commit: string | null) => ({
+          name: posix.basename(path), path, size: upload!.bytes.length, sha, contentType: type.contentType, commit, embed,
         });
         try {
           const sha = await options.client.createBlob(upload.bytes, signal);
@@ -3813,9 +3676,9 @@ export function createVaultModule(options: {
                 signal,
               );
               log('vault.write', { outcome: 'ok', folder: loggedFolder(note) });
-              return reply.code(201).send(answer(result.path, sha, commit));
+              return reply.code(201).send(answer(result, sha, commit));
             } catch (error) {
-              if (error instanceof AttachmentAlreadyStored) return reply.code(200).send(answer(error.path, sha, null));
+              if (error instanceof AttachmentAlreadyStored) return reply.code(200).send(answer(error.placed, sha, null));
               // The branch moved before the commit landed, so nothing was written; plan again on the new head.
               if (!(error instanceof VaultWriteConflictError) || attempt >= 3) throw error;
             }

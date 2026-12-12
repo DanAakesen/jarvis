@@ -171,14 +171,6 @@ export interface VaultIndexStore {
   /** Points the stored link targets of other notes at the moved notes' new paths, so links keep resolving after a folder rename. */
   renameLinkTargets?(moves: readonly { readonly from: string; readonly to: string }[], signal: AbortSignal): Promise<void>;
   graphFiles(signal: AbortSignal, paths?: readonly string[]): Promise<VaultGraphFile[]>;
-  /**
-   * Every indexed note with the blob it was indexed at, and every stored link target with its source note, read as one
-   * consistent snapshot below maxVaultLinkRows, so a note rename can trust that a note's links belong to that blob.
-   */
-  linkSnapshot?(signal: AbortSignal): Promise<{
-    readonly notes: { readonly path: string; readonly blobSha: string }[];
-    readonly links: { readonly sourcePath: string; readonly targetPath: string }[];
-  }>;
   /** The indexed body text of the given notes, chunk by chunk in order, for the tag index. */
   noteTexts?(paths: readonly string[], signal: AbortSignal): Promise<{ readonly path: string; readonly content: string }[]>;
   /** Bounded metadata-only inventory for generated navigation context. */
@@ -207,8 +199,6 @@ const sqlId = /^[1-9]\d{0,18}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const vectorDimensions = 1536;
 const maxVectorCandidates = 10_000;
-/** 10,000 notes with 20 links each; a vault above it refuses a note rename rather than miss a link. */
-export const maxVaultLinkRows = 200_000;
 const fullTextSetupPath = fileURLToPath(
   new URL('../../../../db/migrations/setup/0016_long_term_memory.sql', import.meta.url),
 );
@@ -1098,36 +1088,6 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
           SELECT 1 FROM dbo.vault_links AS existing
           WHERE existing.source_path_hash = link.source_path_hash AND existing.target_path = move.to_path
         );`));
-    },
-
-    async linkSnapshot(signal) {
-      ensureInitialized();
-      // One statement in a serializable transaction: replaceFile writes a note's row and its links in one transaction, so each
-      // note comes back either with its old blob and old links or with its new blob and new links, never a mix.
-      const transaction = new sql.Transaction(pool);
-      await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-      let rows: { path: string; blob_sha: string; target_path: string | null }[];
-      try {
-        const request = new sql.Request(transaction).input('take', sql.Int, maxVaultLinkRows + 1);
-        const result = await execute(request, signal, () => request.query<{ path: string; blob_sha: string; target_path: string | null }>(
-          `SELECT TOP (@take) note.path, note.blob_sha, link.target_path
-            FROM dbo.vault_notes AS note
-            LEFT JOIN dbo.vault_links AS link ON link.source_path_hash = note.path_hash
-            ORDER BY note.path, link.target_path;`));
-        rows = result.recordset;
-        await transaction.commit();
-      } catch (error) {
-        await transaction.rollback().catch(() => undefined);
-        throw error;
-      }
-      if (rows.length > maxVaultLinkRows) throw new Error('The vault index holds too many links to read at once');
-      const notes = new Map<string, string>();
-      const links: { sourcePath: string; targetPath: string }[] = [];
-      for (const { path, blob_sha, target_path } of rows) {
-        notes.set(path, blob_sha.trim());
-        if (target_path !== null) links.push({ sourcePath: path, targetPath: target_path });
-      }
-      return { notes: [...notes].map(([path, blobSha]) => ({ path, blobSha })), links };
     },
 
     async noteTexts(paths, signal) {

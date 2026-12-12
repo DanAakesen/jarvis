@@ -1,7 +1,6 @@
 import { posix } from 'node:path';
 import { isWindowsCompatiblePath } from './folder-change.js';
 import type { VaultTreeEntry, VaultTreeRewrite } from './github-client.js';
-import { resolveVaultLink, vaultFileSet } from './note-rename.js';
 
 /**
  * Files beside a note: an image or PDF stored in the note's own folder, so `![[name]]` embeds it in Jarvis and Obsidian alike.
@@ -94,31 +93,95 @@ export class AttachmentError extends Error {
   }
 }
 
+/** A stored attachment and the embed that opens it from the note. */
+export interface PlacedAttachment {
+  readonly path: string;
+  /** `![[target]]`, checked to resolve from the note to exactly this file. */
+  readonly embed: string;
+}
+
 /** The same bytes are already beside the note: an upload whose answer was lost and was sent again. */
 export class AttachmentAlreadyStored extends Error {
-  constructor(readonly path: string) {
+  constructor(readonly placed: PlacedAttachment) {
     super('The attachment is already stored');
     this.name = 'AttachmentAlreadyStored';
   }
 }
 
+const schemePattern = /^[a-z][a-z\d+.-]*:/iu;
+const isNote = (path: string): boolean => path.toLowerCase().endsWith('.md');
+
+/** The files an embed can point at, by lower-case file name: every file outside dot-prefixed folders (Obsidian ignores those). */
+export interface VaultFileSet {
+  readonly paths: ReadonlySet<string>;
+  readonly byName: ReadonlyMap<string, readonly string[]>;
+}
+
+export function vaultFileSet(paths: Iterable<string>): VaultFileSet {
+  const kept = [...paths].filter((path) => !path.split('/').some((segment) => segment.startsWith('.'))).sort();
+  const byName = new Map<string, string[]>();
+  for (const path of kept) {
+    const key = posix.basename(path).toLowerCase();
+    byName.set(key, [...(byName.get(key) ?? []), path]);
+  }
+  return { paths: new Set(kept), byName };
+}
+
 /**
- * Plans adding one stored blob beside a note, on the tree at the branch head. The name is made unique across the vault
- * (ignoring capital letters) so `![[name]]` can only mean this file.
+ * Obsidian's rule for an embed target written in a note: the vault path, the path relative to the note (each first with `.md`
+ * added, then as written), then the only file whose path ends with the target. Two or more such files make it ambiguous.
+ */
+export function resolveVaultLink(
+  source: string, rawTarget: string, files: VaultFileSet,
+): { readonly path?: string; readonly ambiguous?: readonly string[] } {
+  const target = rawTarget.replace(/[?#].*$/u, '').replace(/^\/+/u, '');
+  if (!target || target.startsWith('//') || schemePattern.test(target) || target.includes('\\')) return {};
+  const forms = isNote(target) ? [target] : [`${target}.md`, target];
+  for (const form of forms) {
+    const candidates = [form, posix.normalize(posix.join(posix.dirname(source), form))]
+      .filter((candidate) => candidate !== '.' && !candidate.startsWith('../') && !candidate.startsWith('/'));
+    for (const candidate of candidates) if (files.paths.has(candidate)) return { path: candidate };
+  }
+  for (const form of forms) {
+    const lower = form.toLowerCase();
+    const matches = (files.byName.get(posix.basename(lower)) ?? []).filter((path) => {
+      const folded = path.toLowerCase();
+      return folded === lower || folded.endsWith(`/${lower}`);
+    });
+    if (matches.length === 1) return { path: matches[0]! };
+    if (matches.length > 1) return { ambiguous: matches };
+  }
+  return {};
+}
+
+/** The embed that opens a file from the note: its bare name, else its vault path; undefined when neither reaches it. */
+function embedFor(notePath: string, path: string, files: VaultFileSet): string | undefined {
+  const target = [posix.basename(path), path].find((candidate) =>
+    !/[[\]|#^]/u.test(candidate) && resolveVaultLink(notePath, candidate, files).path === path);
+  return target === undefined ? undefined : `![[${target}]]`;
+}
+
+/**
+ * Plans adding one stored blob beside a note, on the tree at the branch head. The same bytes already in the folder are reused
+ * when an embed from the note reaches them; otherwise the name is made unique across the vault (ignoring capital letters) and
+ * the returned embed is checked to open this file, not a note named like it (`photo.png.md`) or a file elsewhere.
  */
 export function planAttachmentUpload(
   entries: readonly VaultTreeEntry[], notePath: string, name: string, sha: string,
-): VaultTreeRewrite<{ readonly path: string }> {
+): VaultTreeRewrite<PlacedAttachment> {
   const blobs = entries.filter((entry) => entry.type === 'blob');
   if (!blobs.some((entry) => entry.path === notePath)) throw new AttachmentError(404, 'Vault note not found');
+  const paths = blobs.map((entry) => entry.path);
+  const files = vaultFileSet(paths);
   const siblings = folderAttachments(blobs, notePath);
-  const same = siblings.find((entry) => entry.sha === sha);
-  if (same) throw new AttachmentAlreadyStored(same.path);
+  for (const same of siblings.filter((entry) => entry.sha === sha)) {
+    const embed = embedFor(notePath, same.path, files);
+    if (embed) throw new AttachmentAlreadyStored({ path: same.path, embed });
+  }
   if (siblings.length >= maxAttachmentsPerFolder) {
     throw new AttachmentError(422, `This folder already holds ${siblings.length} attachments, the limit. Remove one first.`);
   }
   const taken = new Set(entries.map((entry) => posix.basename(entry.path).normalize('NFC').toLowerCase()));
-  const paths = blobs.map((entry) => entry.path);
   const folder = attachmentFolder(notePath);
   const dot = name.lastIndexOf('.');
   for (let number = 1; number <= 1000; number += 1) {
@@ -126,9 +189,9 @@ export function planAttachmentUpload(
     if (taken.has(candidate.toLowerCase())) continue;
     const path = folder ? `${folder}/${candidate}` : candidate;
     if (path.length > maxPathLength) throw new AttachmentError(422, 'The folder path is too long for an attachment.');
-    // The embed the client inserts must open this file, not a note named like it (`photo.png.md`) or a file elsewhere.
-    if (resolveVaultLink(notePath, candidate, vaultFileSet([...paths, path])).path !== path) continue;
-    return { changes: [{ path, sha }], result: { path } };
+    const embed = embedFor(notePath, path, vaultFileSet([...paths, path]));
+    if (embed === `![[${candidate}]]`) return { changes: [{ path, sha }], result: { path, embed } };
   }
   throw new AttachmentError(422, 'Choose a different file name.');
 }
+

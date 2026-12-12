@@ -55,7 +55,7 @@ Usage must show the selected period, its source breakdown and any linked Factory
 
 ### Notes
 
-The Vault owns notes. Chat and Voice find them by title or content. List saved notes on the relevant first page, including title-only notes. Show the same H1 or readable filename once across surfaces. Preserve links, aliases and stale drafts. On iPhone an edit the server has not confirmed is kept on the phone and sent again later, and the list and the note say when a change is waiting; the owner can discard it on purpose. Title edits do not move files; an explicit move saves with the draft. Renaming a note rewrites the links that point at it in the same commit, so no link is lost. Images and PDFs attached to a note are stored beside it in its folder. Tags can be listed with their counts and filter the notes. Pins, their order, recents and list sorting follow the owner across iPhone and Windows. Missing notes can still be unpinned by path.
+The Vault owns notes. Chat and Voice find them by title or content. List saved notes on the relevant first page, including title-only notes. Show the same H1 or readable filename once across surfaces. Preserve links, aliases and stale drafts. On iPhone an edit the server has not confirmed is kept on the phone and sent again later, and the list and the note say when a change is waiting; the owner can discard it on purpose. Title edits do not move files; an explicit move saves with the draft. Images and PDFs attached to a note are stored beside it in its folder. Tags can be listed with their counts and filter the notes. Pins, their order, recents and list sorting follow the owner across iPhone and Windows. Missing notes can still be unpinned by path.
 
 ### Tasks
 
