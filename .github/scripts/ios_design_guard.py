@@ -44,14 +44,6 @@ RULES = {
         r"|(?<![\w.])Font\s*\.\s*(?:largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b"
     ),
 }
-# The Health screens keep their system text styles until the Health rebuild (#2448) replaces them; nothing else may.
-SYSTEM_TEXT_STYLE_ALLOWED = {
-    "apps/ios/Jarvis/JarvisHealthBodyChart.swift",
-    "apps/ios/Jarvis/JarvisHealthCards.swift",
-    "apps/ios/Jarvis/JarvisHealthDashboardSections.swift",
-    "apps/ios/Jarvis/JarvisHealthHero.swift",
-    "apps/ios/Jarvis/JarvisHealthKitSync.swift",
-}
 CENTRAL_COMPONENTS = {
     "apps/ios/Jarvis/JarvisAppShell.swift",
     "apps/ios/Jarvis/JarvisCharts.swift",
@@ -87,9 +79,7 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
                 continue
             if rule == "nativeListForm" and not path.is_relative_to(iphone_screens):
                 continue
-            if rule == "systemTextStyle" and (
-                not path.is_relative_to(iphone_screens) or relative in SYSTEM_TEXT_STYLE_ALLOWED
-            ):
+            if rule == "systemTextStyle" and not path.is_relative_to(iphone_screens):
                 continue
             if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
                 continue

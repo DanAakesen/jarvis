@@ -1537,11 +1537,11 @@ struct JarvisStatusTag: View {
         let palette = design.palette
         HStack(spacing: 5) {
             JarvisStatusDot(tone: tone)
-            Text(title).jarvisType(.subheading).foregroundStyle(palette.ink)
+            Text(title).jarvisType(.tag).foregroundStyle(palette.ink)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 3)
+        .padding(.horizontal, JarvisTagMetrics.horizontal)
+        .padding(.vertical, JarvisTagMetrics.vertical)
         .overlay { Capsule().strokeBorder(palette.line, lineWidth: 1) }
         .accessibilityElement(children: .combine)
     }

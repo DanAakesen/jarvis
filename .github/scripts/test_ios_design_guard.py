@@ -147,7 +147,7 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text('withAnimation(.default) { value.toggle() }\n', encoding="utf-8")
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["withAnimationCall"], 1)
 
-    def test_system_text_styles_are_banned_outside_the_health_allow_list(self):
+    def test_system_text_styles_are_banned_on_every_iphone_screen(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             screens = root / "apps/ios/Jarvis"
@@ -163,7 +163,7 @@ class DesignGuardTests(unittest.TestCase):
             (screens / "JarvisHealthCards.swift").write_text("Text(a).font(.caption)\n", encoding="utf-8")
             counts = guard.scan(root)
             self.assertEqual(counts["apps/ios/Jarvis/Feature.swift"]["systemTextStyle"], 5)
-            self.assertNotIn("apps/ios/Jarvis/JarvisHealthCards.swift", counts)
+            self.assertEqual(counts["apps/ios/Jarvis/JarvisHealthCards.swift"]["systemTextStyle"], 1)
 
     def test_system_text_style_guard_is_zero_in_the_repository(self):
         counts = guard.scan(guard.ROOT)
