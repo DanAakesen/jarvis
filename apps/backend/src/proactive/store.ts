@@ -1,6 +1,7 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { copenhagenDayStart } from './time.js';
+import type { ReleaseFeedStatus } from './release-watch.js';
 import { proactiveSettingsRevision, ProactiveSettingsConflictError } from './preferences.js';
 import {
   findingCategories, sourceIds, type FindingCategory, type Item, type ProactiveSettings,
@@ -118,8 +119,14 @@ export interface ProactiveRunsStore {
   markInterruptedOnStartup(): Promise<number>;
 }
 export interface ProactiveSourceStatusStore {
+  /** The rows of the source switches only; the `releases` status row is read through `releases`. */
   list(): Promise<SourceStatus[]>;
   upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
+  /** The release-feed poller's status row (`source_id = 'releases'`, #2464). It is a status, not a source switch. */
+  releases?: {
+    read(): Promise<ReleaseFeedStatus | null>;
+    write(status: ReleaseFeedStatus): Promise<void>;
+  };
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
 export interface ProactiveSpendStore {
@@ -181,6 +188,7 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
+  let releaseStatus: ReleaseFeedStatus | null = null;
   const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
   const clamped = (): ProactiveSettings => ({
@@ -456,6 +464,10 @@ export function createMemoryProactiveStore(
     },
     sources: {
       async list() { return sourceIds.flatMap((id) => sources.has(id) ? [sources.get(id)!] : []); },
+      releases: {
+        async read() { return releaseStatus; },
+        async write(status) { releaseStatus = { ...status }; },
+      },
       async upsert(status) {
         const previous = sources.get(status.id);
         const verifiedAt = status.verifiedAt ?? status.observedAt ?? current().toISOString();

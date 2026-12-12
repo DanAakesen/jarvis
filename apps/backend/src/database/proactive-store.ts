@@ -791,7 +791,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             invalidated_at: Date | string | null;
           }>(
             `SELECT source_id, state, reason, observed_at, verified_at, invalidated_at
-              FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`);
+              FROM dbo.proactive_source_status WHERE owner_object_id = @owner AND source_id <> N'releases';`);
         return recordset.map((row) => ({
           id: row.source_id,
           label: sourceLabels[row.source_id],
@@ -802,6 +802,31 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           verifiedAt: iso(row.verified_at),
           invalidatedAt: row.invalidated_at ? iso(row.invalidated_at) : null,
         }));
+      },
+      releases: {
+        async read() {
+          const { recordset } = await databaseReadRequest(pool)
+            .input('owner', sql.UniqueIdentifier, owner)
+            .query<{ state: 'ok' | 'unavailable'; reason: string | null; observed_at: Date | string }>(
+              `SELECT state, reason, observed_at FROM dbo.proactive_source_status
+                WHERE owner_object_id = @owner AND source_id = N'releases';`);
+          const row = recordset[0];
+          return row ? { state: row.state, reason: row.reason, observedAt: iso(row.observed_at)! } : null;
+        },
+        async write(status) {
+          await pool.request()
+            .input('owner', sql.UniqueIdentifier, owner)
+            .input('state', sql.NVarChar(16), status.state)
+            .input('reason', sql.NVarChar(64), status.reason)
+            .input('observedAt', sql.DateTime2, new Date(status.observedAt))
+            .query(`MERGE dbo.proactive_source_status WITH (HOLDLOCK) AS target
+              USING (SELECT @owner AS owner_object_id, N'releases' AS source_id) AS source
+              ON target.owner_object_id = source.owner_object_id AND target.source_id = source.source_id
+              WHEN MATCHED AND @observedAt >= target.verified_at THEN UPDATE
+                SET state = @state, reason = @reason, observed_at = @observedAt, verified_at = @observedAt
+              WHEN NOT MATCHED THEN INSERT (owner_object_id, source_id, state, reason, observed_at, verified_at)
+                VALUES (@owner, N'releases', @state, @reason, @observedAt, @observedAt);`);
+        },
       },
       async upsert(status, xStreamHolder) {
         const verifiedAt = status.verifiedAt ?? status.observedAt ?? new Date().toISOString();

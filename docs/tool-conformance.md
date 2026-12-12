@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 176 |
-| Visible to chat and voice | 159 |
+| Registered tools | 177 |
+| Visible to chat and voice | 160 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 9 |
-| Static contract ok | 176 |
-| Discoverable, top 3 | 167 |
+| Static contract ok | 177 |
+| Discoverable, top 3 | 168 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 165 |
+| Callable: ok | 166 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -190,6 +190,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `proactive_message_feedback` | pi | chat and voice | action | ok | "that message was useful" (en, #1) | ok | 52 |  |
 | `proactive_preferences` | notes | chat and voice | unclassified | ok | "Read current proactive preferences or capability-backed help, or chan…" (derived, #1) | ok (9 calls) | 340 |  |
 | `proactive_recent_items` | notes | chat and voice | read | ok | "that finding was not useful" (en, #3) | ok (2 calls) | 49 |  |
+| `proactive_release_watch` | core | chat and voice | unclassified | ok | "watch for new releases of that tool" (en, #1) | ok | 153 |  |
 | `proactive_x_watch` | core | chat and voice | unclassified | ok | "Find the company on X and follow their product launches" (en, #1) | ok (3 calls) | 148 |  |
 | `read_backend_logs` | core | chat and voice | read | ok | "why did you fail yesterday" (en, #1) | ok (2 calls) | 205 |  |
 | `read_html_view` | workspace | chat and voice | unclassified | ok | "Read an existing HTML report or app by artifactId or workspace viewId…" (derived, #1) | ok (3 calls) | 84 |  |
@@ -229,7 +230,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (2 calls) | 252 |  |
 | `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 271 |  |
 | `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 110 |  |
-| `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
+| `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #2) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
 | `watch_list` | pi | chat and voice | read | ok | "what are you watching for me" (en, #1) | ok (2 calls) | 16 |  |
 | `watch_look` | pi | background wake | action | ok | "Record one look at a watch in a background wake: result is what I fou…" (derived, #1) | ok | 112 |  |

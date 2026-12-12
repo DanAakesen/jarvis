@@ -79,6 +79,18 @@ export function isPromptXWatchEvent(
     event.detail?.delivery !== 'inbox_only';
 }
 
+/**
+ * An event that may force a prompt wake under the bounded daily allowance and turn reserve (#2463): a prompt X watch match,
+ * or a new item on a `live` release watch (#2464). Both count against the same allowance, so together they can never starve
+ * mail, calendar or the scheduled looks.
+ */
+export function isPromptWatchEvent(
+  event: Pick<ProactiveEventInput, 'source' | 'kind'> & Partial<Pick<ProactiveEventInput, 'detail'>>,
+): boolean {
+  return isPromptXWatchEvent(event) ||
+    (event.source === 'release' && event.kind === 'item.published' && event.detail?.mode === 'live');
+}
+
 function matchesOwnerRule(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>, rule: OwnerEventRule): boolean {
   return event.source === rule.source &&
     (!rule.kinds || rule.kinds.includes(event.kind)) &&
@@ -122,6 +134,11 @@ export const PROMPT_X_WATCH_EVENT_SQL_PREDICATE =
   `(source = N'x' AND kind = N'watch.matched' AND ` +
   `ISNULL(JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, N'$.delivery'), N'') ` +
   `NOT IN (N'already_notified', N'inbox_only'))`;
+
+/** SQL twin of `isPromptWatchEvent`. */
+export const PROMPT_WATCH_EVENT_SQL_PREDICATE = `(${PROMPT_X_WATCH_EVENT_SQL_PREDICATE} OR ` +
+  `(source = N'release' AND kind = N'item.published' AND ` +
+  `JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, N'$.mode') = N'live'))`;
 
 /** Owner class sorts first. */
 export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, received_at, id`;

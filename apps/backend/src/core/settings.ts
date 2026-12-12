@@ -1,6 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
 import { canMatchXInterest } from '../proactive/x-watch-interest.js';
+import {
+  MAX_DECLINED_RELEASES, MAX_RELEASE_WATCHES, normalizeDeclinedReleases, normalizeReleaseWatches, type ReleaseWatchlist,
+} from '../proactive/release-watch.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
 import { capabilityIndex } from './capability-index.js';
@@ -28,6 +31,11 @@ export interface RoleModelSettings {
 
 export interface Settings {
   xWatchlist: XWatchlist;
+  /**
+   * Product release feeds Jarvis watches (#2464) and the products the owner told it to stop watching. The per-watch last-seen
+   * marker is internal state, not part of this list, so an edit here never rewinds it.
+   */
+  releaseWatchlist: ReleaseWatchlist;
   identity: {
     description: string;
   };
@@ -109,7 +117,9 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange,
+    releaseChange?: ReleaseListChange): Promise<void>;
+  compareInternal?(key: string, expected: string | undefined, value: string): Promise<boolean>;
   readInternal?(key: string): Promise<string | undefined>;
   writeInternal?(key: string, value: string): Promise<void>;
   readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
@@ -119,6 +129,11 @@ export interface SettingsStore {
 export interface ProfileChange { readonly changedBy: 'owner' | 'pi_turn' | 'reflection'; readonly sourceMessageId?: string | null; readonly sourceMessageIds?: readonly string[]; readonly expectedText?: string }
 export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; readonly revision: number; readonly content: string; readonly changedBy: string; readonly sourceMessageId: string | null; readonly sourceMessageIds: readonly string[]; readonly changedAt: string }
 
+export interface ReleaseListChange {
+  readonly expected: ReleaseWatchlist;
+  readonly baseline?: { key: string; value: string };
+}
+export class ReleaseListConflict extends Error {}
 export class XWatchlistConflict extends Error {}
 
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
@@ -133,6 +148,7 @@ export const builtInModeInstructions: Readonly<Record<'present' | 'away' | 'on_t
 
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
+  releaseWatchlist: { watches: [], declined: [] },
   identity: { description: '' },
   aboutMe: { text: '', interview: true },
   presentation: { showWork: true },
@@ -208,9 +224,12 @@ export const settingsOptions = {
 } as const;
 
 export const xWatchlistStoreKey = 'x_watchlist.watches';
+export const releaseWatchlistStoreKey = 'release_watchlist.watches';
+export const declinedReleasesStoreKey = 'release_watchlist.declined';
 
 const settingKeys = {
   xWatchlist: { watches: xWatchlistStoreKey },
+  releaseWatchlist: { watches: releaseWatchlistStoreKey, declined: declinedReleasesStoreKey },
   identity: { description: 'identity.description' },
   aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
@@ -319,6 +338,9 @@ function validSetting(
   if (area === 'identity') return key === 'description' && validProfileText(value);
   if (area === 'aboutMe') return key === 'text' ? validProfileText(value) : key === 'interview' && typeof value === 'boolean';
   if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
+  if (area === 'releaseWatchlist') {
+    return key === 'watches' ? normalizeReleaseWatches(value) !== null : key === 'declined' && normalizeDeclinedReleases(value) !== null;
+  }
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
@@ -481,6 +503,13 @@ const settingsPatchSchema = {
         xWatchlist: {
           type: 'object', minProperties: 1, additionalProperties: false,
           properties: { watches: { type: 'array', maxItems: 50 } },
+        },
+        releaseWatchlist: {
+          type: 'object', minProperties: 1, additionalProperties: false,
+          properties: {
+            watches: { type: 'array', maxItems: MAX_RELEASE_WATCHES },
+            declined: { type: 'array', maxItems: MAX_DECLINED_RELEASES },
+          },
         },
         identity: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -925,6 +954,20 @@ function flattenedKey(area: keyof Settings, key: string, nestedKey?: string): st
   return mapping[nestedKey];
 }
 
+// Unlike display defaults, the poller and the writer must distinguish an absent list from unreadable stored data.
+export async function readReleaseWatchlist(store: SettingsStore): Promise<ReleaseWatchlist | null> {
+  const values = await store.read();
+  const watches = values[releaseWatchlistStoreKey];
+  const declined = values[declinedReleasesStoreKey];
+  try {
+    const list = {
+      watches: watches === undefined ? [] : JSON.parse(String(watches)),
+      declined: declined === undefined ? [] : JSON.parse(String(declined)),
+    };
+    return normalizeReleaseWatches(list.watches) && normalizeDeclinedReleases(list.declined) ? list : null;
+  } catch { return null; }
+}
+
 export async function readSettings(
   settingsStore: SettingsStore,
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
@@ -1018,6 +1061,15 @@ export function validateSettingsPatch(
     const watches = normalizeXWatches(patch.xWatchlist.watches);
     if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
     patch.xWatchlist = { watches };
+  }
+  if (patch.releaseWatchlist) {
+    const { watches, declined } = patch.releaseWatchlist;
+    const normalWatches = watches === undefined ? undefined : normalizeReleaseWatches(watches);
+    const normalDeclined = declined === undefined ? undefined : normalizeDeclinedReleases(declined);
+    if (normalWatches === null || normalDeclined === null) return null;
+    patch.releaseWatchlist = {
+      ...(normalWatches ? { watches: normalWatches } : {}), ...(normalDeclined ? { declined: normalDeclined } : {}),
+    } as typeof patch.releaseWatchlist;
   }
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }
@@ -1371,7 +1423,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     const catalogue = await app.modelCatalogue.read();
     const current = await readSettings(app.settingsStore, catalogue);
     const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
-    if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
+    if (!patch || patch.releaseWatchlist) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
     try {

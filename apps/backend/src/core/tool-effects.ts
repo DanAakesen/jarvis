@@ -77,6 +77,7 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   pc_media: action,
   pc_open: action,
   proactive_item_feedback: action,
+  proactive_release_watch: operations('operation', { list: 'read', add: 'action', remove: 'action' }),
   proactive_x_watch: operations('operation', { list: 'read', add: 'action' }),
   renew_credential: action,
   research: action,

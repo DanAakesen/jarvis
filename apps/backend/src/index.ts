@@ -113,7 +113,7 @@ import { createMemoryModule } from './core/memory.js';
 import { createFoundryMemoryEmbedder, MEMORY_EMBEDDING_DIMENSIONS } from './core/memory-embeddings.js';
 import type { MemoryEmbedder } from './core/memory-embeddings.js';
 import { checkAgentContract } from './core/agent-contract.js';
-import { buildAgentSettingsPayload, publishSettingsChanged, readSettings } from './core/settings.js';
+import { buildAgentSettingsPayload, publishSettingsChanged, readReleaseWatchlist, readSettings } from './core/settings.js';
 import { createGitHubVaultClient, VAULT_REPOSITORY } from './vault/github-client.js';
 import { createVaultModule } from './vault/index.js';
 import { hasLegacyTaskListPreferences } from './vault/task-list-rename.js';
@@ -144,6 +144,7 @@ import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createXStreamStore } from './database/x-stream-store.js';
+import { createReleaseWatchPoller, releaseMarkerKey } from './proactive/release-watch.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
 import { createLiveXContext } from './proactive/x-live-context.js';
 import { createXPostStore } from './database/x-post-store.js';
@@ -2105,6 +2106,17 @@ try {
       if (xStatus) stream.start();
     });
     app.addHook('onClose', async () => { await Promise.all([stopStream(), delivery.stop()]); liveXContext.clear(); });
+  }
+  if (config.proactiveEnabled && settingsStore?.readInternal && settingsStore.compareInternal && proactiveStore?.sources.releases) {
+    // Release watches (#2464): one small poller; double reports are stopped by the stored marker and the queue's identity lock.
+    const releases = createReleaseWatchPoller({ readWatches: async () => (await readReleaseWatchlist(settingsStore))?.watches ?? null,
+      markers: { read: id => settingsStore.readInternal!(releaseMarkerKey(id)),
+        write: (id, marker, expected) => settingsStore.compareInternal!(releaseMarkerKey(id), expected, JSON.stringify(marker)) },
+      sink: { enqueue: async event => { if (!proactiveEventSink) throw new Error('PI event queue unavailable'); await proactiveEventSink.enqueue(event); } },
+      writeStatus: status => proactiveStore.sources.releases!.write(status), now: () => new Date(),
+      log: (reason, count) => logger.info({ source: 'release', reason, ...(count === undefined ? {} : { count }) }, 'proactive.event_source') });
+    app.addHook('onReady', async () => { releases.start(); });
+    app.addHook('onClose', async () => { await releases.stop(); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];

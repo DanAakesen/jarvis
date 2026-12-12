@@ -12,7 +12,7 @@ import {
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
 import {
-  compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, PROMPT_X_WATCH_EVENT_SQL_PREDICATE,
+  compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, PROMPT_WATCH_EVENT_SQL_PREDICATE,
   type QueuedEvent,
 } from '../proactive/events/types.js';
 import { MAX_HALF_LIVES } from '../proactive/events/priority/scoring.js';
@@ -988,7 +988,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
                   AND b.activation_type = 'event'
                   AND EXISTS (
                     SELECT 1 FROM dbo.proactive_events
-                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                      WHERE owner_object_id = @owner AND processed_at >= @dayStart AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
                   )
                   AND NOT EXISTS (
                     SELECT 1 FROM dbo.proactive_events
@@ -1123,7 +1123,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             AND b.activation_type = 'event'
             AND EXISTS (
               SELECT 1 FROM dbo.proactive_events
-                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_X_WATCH_EVENT_SQL_PREDICATE}
+                WHERE owner_object_id = @owner AND processed_at >= @since AND batch_id = b.id AND ${PROMPT_WATCH_EVENT_SQL_PREDICATE}
             )
             AND NOT EXISTS (
               SELECT 1 FROM dbo.proactive_events
