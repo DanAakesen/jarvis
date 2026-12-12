@@ -50,6 +50,8 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
         setWeb(rows=>[...rows,{id:event.id,title:"Opening page",url:event.openUrl!,back:false,forward:false,loading:true}]);
         select(event.id);workspace.showBrowser();return;
       }
+      // No room for the tab Jarvis asked for: say so at once, so the command does not wait for a pane that never comes.
+      if(event.openUrl && !ids.has(event.id)){void api.panelBrowser(event.id,"close").catch(()=>{});return;}
       if(!ids.has(event.id))return;
       if(event.closed){ids.delete(event.id);setWeb(rows=>rows.filter(r=>r.id!==event.id));return;}
       if(event.focused){select(event.id);return;}

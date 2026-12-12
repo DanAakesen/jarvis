@@ -2,7 +2,6 @@ html[data-theme=light] { color-scheme:light;--text:#20252b;--muted:#505a64;--sto
 html[data-theme] .full-chat-app { color:var(--text); }
 html[data-theme=light] :is(.window-titlebar,.chat-prompts button,.chat-message,.chat-welcome p) { color:var(--text); }
 html[data-theme=light] .chat-composer {background:var(--field-fill,var(--surface-raised));color:var(--text);}
-html[data-theme=light] .ui-field {background:var(--field-fill,var(--surface-raised));color:var(--text);}
 
 /* The desktop finish uses the same normalized glass controls as the iPhone. */
 .full-chat-app,.panel-shell {

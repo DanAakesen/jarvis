@@ -5,18 +5,28 @@
   --jv-frost: var(--finish-frost, .6);
   --jv-glass: var(--finish-glass, .48);
   --jv-density: .9;
-  --jv-radius: 1;
+  --jv-radius: var(--finish-radius, 1);
   --jv-motion: 1.1;
   --jv-glow: var(--card-glow, var(--accent));
+  --jv-glowness: var(--finish-glow, 1);
+  /* Parts that still read the names from before the design system get the theme's colours through them. */
+  --amber: var(--accent); --secondary: var(--accent-2);
   --jv-bgmotion: 1;
   --jv-fast: calc(120ms * var(--jv-motion)); --jv-base: calc(200ms * var(--jv-motion)); --jv-slow: calc(420ms * var(--jv-motion));
   --jv-ease: cubic-bezier(.2, .7, .2, 1);
+  /* Three levels of depth: the page, a panel resting on it (depth 1, depth 2 under the pointer) and what floats above (--shadow-float). */
+  --jv-depth-1: inset 0 1px 0 0 #ffffff1f, inset 0 -1px 0 0 #00000047, 0 0 0 1px #00000080, 0 3px 6px 0 #00000073, 0 20px 38px -14px #000000;
+  --jv-depth-2: inset 0 1px 0 0 #ffffff2b, inset 0 -1px 0 0 #00000047, 0 0 0 1px #00000080, 0 6px 12px 0 #00000080, 0 30px 54px -16px #000000;
+  --jv-edge: color-mix(in srgb, var(--ink) 22%, transparent); --jv-sheen: #ffffff12; --jv-vignette: #000000b3; --jv-well: #00000033;
   --jv-r-tiny: calc(var(--radius-tiny) * var(--jv-radius)); --jv-r-control: calc(var(--radius-control) * var(--jv-radius));
   --jv-r-card: calc(var(--radius-card) * var(--jv-radius)); --jv-r-surface: calc(var(--radius-surface) * var(--jv-radius));
   --jv-pad: calc(var(--space-4) * var(--jv-density)); --jv-gap: calc(var(--space-3) * var(--jv-density)); --jv-row: calc(var(--size-row) * var(--jv-density));
   font-family: var(--font-sans); font-size: 13px; line-height: 18px; color: var(--ink); letter-spacing: 0;
 }
 html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
+/* Motion in Appearance. Calm: everything takes longer, and polish.css drops what moves on its own. */
+html[data-motion=calm] .jv { --jv-motion: 1.7; }
+html[data-theme=light] .jv { --jv-depth-1: 0 0 0 1px #1a14100a, 0 2px 4px 0 #1a14101a, 0 18px 34px -18px #1a141066; --jv-depth-2: 0 0 0 1px #1a14100a, 0 4px 8px 0 #1a14101f, 0 28px 48px -18px #1a141080; --jv-sheen: transparent; --jv-vignette: #1a141014; --jv-well: #1a141008; }
 .jv *, .jv *::before, .jv *::after { box-sizing: border-box; }
 /* :where keeps these resets weaker than every component class below. */
 .jv :where(button, input, select, textarea) { font: inherit; color: inherit; }
@@ -39,7 +49,16 @@ html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
 
 .jv-cols { display: grid; gap: var(--jv-gap); min-height: 0; }
 
-.jv-panel { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--jv-r-card); background: radial-gradient(180px 72px at 0 0, color-mix(in srgb, var(--jv-glow) calc(var(--jv-gradient) * 16%), transparent), transparent), var(--jv-tint, var(--surface)); border: 1px solid var(--line); box-shadow: var(--shadow-card); }
+/* A panel rests on the page with a shadow and a lit top edge. Under the pointer it lifts, and a soft light follows the pointer across it
+   (design/pointer.ts writes --mx and --my; --jv-spot fades the light in and out). */
+@property --jv-spot { syntax: "<number>"; inherits: false; initial-value: 0; }
+.jv-panel { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--jv-r-card);
+  background: radial-gradient(300px circle at var(--mx, 50%) var(--my, 0px), color-mix(in srgb, var(--jv-glow) calc(var(--jv-spot) * var(--jv-glowness) * (2.5% + var(--jv-gradient) * 3.5%)), transparent), transparent 72%),
+    radial-gradient(180px 72px at 0 0, color-mix(in srgb, var(--jv-glow) calc(var(--jv-gradient) * var(--jv-glowness) * 16%), transparent), transparent),
+    linear-gradient(180deg, var(--jv-sheen), transparent 150px), var(--jv-tint, var(--surface));
+  border: 1px solid var(--line); box-shadow: var(--jv-depth-1); transition: box-shadow var(--jv-base) var(--jv-ease), border-color var(--jv-base) var(--jv-ease), --jv-spot var(--jv-slow) var(--jv-ease); }
+.jv-panel:where(:hover) { --jv-spot: 1; border-color: var(--jv-edge); box-shadow: var(--jv-depth-2); }
+html[data-motion=reduced] .jv-panel { transition: none; }
 .jv-panel::after { content: ""; position: absolute; left: var(--jv-r-card); top: -1px; width: 120px; height: 1px; pointer-events: none; background: linear-gradient(90deg, var(--jv-glow), transparent); opacity: calc(.25 + var(--jv-gradient) * .6); }
 .jv-panel--plain { background: var(--jv-tint, var(--surface)); } .jv-panel--plain::after { display: none; }
 .jv-panel__head { flex: none; display: flex; align-items: center; gap: var(--space-2); min-height: 40px; padding: 0 var(--space-2) 0 var(--jv-pad); border-bottom: 1px solid var(--line); }
@@ -47,7 +66,7 @@ html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
 .jv-sub { color: var(--ink-faint); font-size: 12px; white-space: nowrap; }
 .jv-panel__body { padding: var(--jv-pad); display: flex; flex-direction: column; gap: var(--jv-gap); min-width: 0; min-height: 0; flex: 1; }
 .jv-panel__body--flush { padding: 0; gap: 0; }
-.jv-panel__foot { flex: none; display: flex; align-items: center; gap: var(--space-3); min-height: 32px; padding: 0 var(--jv-pad); border-top: 1px solid var(--line); color: var(--ink-faint); font-size: 12px; }
+.jv-panel__foot { flex: none; display: flex; align-items: center; gap: var(--space-3); min-height: 32px; padding: 0 var(--jv-pad); border-top: 1px solid var(--line); background: var(--jv-well); color: var(--ink-faint); font-size: 12px; }
 .jv-float { border-radius: var(--jv-r-surface); background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .62) * 100%), transparent); -webkit-backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2); backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))) saturate(1.2); box-shadow: var(--shadow-float); }
 .jv-menu { padding: 6px; min-width: 200px; }
 @media (prefers-reduced-transparency: reduce) { .jv-float, .jv-table th, .jv-tabbar { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; } }
@@ -91,14 +110,30 @@ html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
 .jv-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: var(--ink); white-space: nowrap; }
 .jv-status svg { width: 14px; height: 14px; color: var(--c, var(--ink-faint)); }
 .jv-status--positive { --c: var(--positive); } .jv-status--caution { --c: var(--caution); } .jv-status--critical { --c: var(--critical); } .jv-status--accent { --c: var(--accent-ink); } .jv-status--idle { color: var(--ink-muted); }
-.jv-status--live svg { animation: jv-pulse calc(1.4s / max(var(--jv-motion), .01)) ease-in-out infinite; }
+.jv-status--live svg:not(.jv-live) { animation: jv-pulse calc(1.4s / max(var(--jv-motion), .01)) ease-in-out infinite; }
+/* Icons of something in progress (src/design/LiveIcon.tsx): each changes in a loop of its own. */
+.jv-live { flex: none; color: var(--accent); overflow: visible; --lt: calc(1 / max(var(--jv-motion, 1), .01)); }
+.jv-live * { transform-box: view-box; transform-origin: 8px 8px; }
+.jv-live--wave rect { transform-box: fill-box; transform-origin: center; animation: jv-live-bar calc(var(--t) * var(--lt)) ease-in-out infinite; animation-delay: var(--dl); }
+@keyframes jv-live-bar { 0%, 100% { transform: scaleY(.38); } 28% { transform: scaleY(1); } 52% { transform: scaleY(.55); } 76% { transform: scaleY(.9); } }
+.jv-live__core { animation: jv-live-core calc(1.6s * var(--lt)) ease-in-out infinite; }
+.jv-live__near { animation: jv-live-turn calc(1.6s * var(--lt)) cubic-bezier(.6, .1, .4, .9) infinite; }
+.jv-live__far { opacity: .7; animation: jv-live-turn calc(2.6s * var(--lt)) linear infinite reverse; }
+@keyframes jv-live-core { 50% { transform: scale(.6); } } @keyframes jv-live-turn { to { transform: rotate(360deg); } }
+.jv-live__ring { fill: none; stroke: currentColor; stroke-width: 1.3; opacity: 0; animation: jv-live-ring calc(1.8s * var(--lt)) ease-out infinite; } .jv-live__ring + .jv-live__ring { animation-delay: calc(-.9s * var(--lt)); }
+@keyframes jv-live-ring { from { transform: scale(.28); opacity: .95; } to { transform: scale(1); opacity: 0; } }
+.jv-live__track, .jv-live__arc { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; } .jv-live__track { opacity: .22; }
+.jv-live__arc { stroke-dasharray: 22 78; animation: jv-live-turn calc(1.1s * var(--lt)) linear infinite, jv-live-arc calc(1.7s * var(--lt)) ease-in-out infinite; }
+@keyframes jv-live-arc { 0%, 100% { stroke-dasharray: 8 92; } 50% { stroke-dasharray: 62 38; } }
+html[data-motion=reduced] .jv-live * { animation: none; opacity: 1; } html[data-motion=reduced] .jv-live__ring { opacity: .45; }
+@media (prefers-reduced-motion: reduce) { .jv-live * { animation: none; opacity: 1; } .jv-live__ring { opacity: .45; } }
 @keyframes jv-pulse { 50% { opacity: .35; } }
 .jv-delta { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; font-weight: 500; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .jv-delta.is-up::before { content: "▲"; font-size: 8px; } .jv-delta.is-down::before { content: "▼"; font-size: 8px; }
 .jv-delta.is-good { color: var(--positive); } .jv-delta.is-bad { color: var(--critical); }
 .jv-kbd { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: var(--jv-r-tiny); border: 1px solid var(--line); background: var(--fill-control); color: var(--ink-muted); font-size: 11px; font-weight: 500; }
 
-.jv-check { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: transparent; box-shadow: inset 0 0 0 1.5px var(--line-strong); color: transparent; display: grid; place-items: center; transition: background var(--jv-fast); }
+.jv-check { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: calc(4px * var(--jv-radius, 1)); background: transparent; box-shadow: inset 0 0 0 1.5px var(--line-strong); color: transparent; display: grid; place-items: center; transition: background var(--jv-fast); }
 .jv-check[aria-checked="true"] { background: var(--accent); box-shadow: none; color: var(--on-accent); } .jv-check svg { width: 12px; height: 12px; }
 
 .jv-field { display: flex; align-items: center; gap: 6px; height: var(--size-control); padding: 0 var(--space-2); border-radius: var(--jv-r-control); background: var(--fill-field); border: 1px solid var(--line); color: var(--ink-muted); transition: border-color var(--jv-fast); }
@@ -113,12 +148,63 @@ html[data-background-motion=false] .jv { --jv-bgmotion: 0; }
 .jv-menu-row:hover, .jv-menu-row.is-active { background: var(--fill-selected); }
 .jv-menu-head { padding: 8px var(--space-2) 4px; font-size: 11px; font-weight: 500; color: var(--ink-faint); }
 
+/* A chart's own colour. The theme's chart colours are kept under a second name where the theme sets them, so a chart can
+   trade the slot it is drawn in for another one. The legend beside the chart trades with it. */
+.jv { --jv-data-1: var(--data-1); --jv-data-2: var(--data-2); --jv-data-3: var(--data-3); --jv-data-4: var(--data-4); --jv-data-5: var(--data-5); }
+[data-swap="1-2"], [data-swap="1-2"] + .jv-legend, .jv-legend:has(+ [data-swap="1-2"]) { --data-1: var(--jv-data-2); --data-2: var(--jv-data-1); }
+[data-swap="1-3"], [data-swap="1-3"] + .jv-legend, .jv-legend:has(+ [data-swap="1-3"]) { --data-1: var(--jv-data-3); --data-3: var(--jv-data-1); }
+[data-swap="1-4"], [data-swap="1-4"] + .jv-legend, .jv-legend:has(+ [data-swap="1-4"]) { --data-1: var(--jv-data-4); --data-4: var(--jv-data-1); }
+[data-swap="1-5"], [data-swap="1-5"] + .jv-legend, .jv-legend:has(+ [data-swap="1-5"]) { --data-1: var(--jv-data-5); --data-5: var(--jv-data-1); }
+[data-swap="2-3"], [data-swap="2-3"] + .jv-legend, .jv-legend:has(+ [data-swap="2-3"]) { --data-2: var(--jv-data-3); --data-3: var(--jv-data-2); }
+[data-swap="2-4"], [data-swap="2-4"] + .jv-legend, .jv-legend:has(+ [data-swap="2-4"]) { --data-2: var(--jv-data-4); --data-4: var(--jv-data-2); }
+[data-swap="2-5"], [data-swap="2-5"] + .jv-legend, .jv-legend:has(+ [data-swap="2-5"]) { --data-2: var(--jv-data-5); --data-5: var(--jv-data-2); }
+[data-swap="3-4"], [data-swap="3-4"] + .jv-legend, .jv-legend:has(+ [data-swap="3-4"]) { --data-3: var(--jv-data-4); --data-4: var(--jv-data-3); }
+[data-swap="3-5"], [data-swap="3-5"] + .jv-legend, .jv-legend:has(+ [data-swap="3-5"]) { --data-3: var(--jv-data-5); --data-5: var(--jv-data-3); }
+[data-swap="4-5"], [data-swap="4-5"] + .jv-legend, .jv-legend:has(+ [data-swap="4-5"]) { --data-4: var(--jv-data-5); --data-5: var(--jv-data-4); }
+.jv-pick { display: contents; } .jv-pick.is-pickable { cursor: pointer; }
+.jv-swatches { display: flex; gap: 8px; padding: 4px var(--space-2) 8px; }
+.jv-swatches button { flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: var(--swatch); box-shadow: inset 0 0 0 1.5px var(--line-strong); cursor: pointer; }
+.jv-swatches button[aria-checked=true] { outline: 2px solid var(--ink); outline-offset: 2px; }
+.jv-swatches button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .jv-chart { position: relative; display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 .jv-plot { position: relative; min-width: 0; } .jv-svg { display: block; overflow: visible; }
+/* A chart that takes the height its parent leaves. */
+.jv-chart--fill { flex: 1; min-height: 0; } .jv-chart--fill > .jv-plot { flex: 1; min-height: 0; } .jv-chart--fill > .jv-plot > .jv-svg { position: absolute; inset: 0; }
+/* Marks arrive once: bars rise from the axis, lines and dots fade in. The motion setting scales it and reduced motion removes it. */
+.jv-svg .jv-mark { transform-box: fill-box; transform-origin: 50% 100%; animation: jv-rise var(--jv-slow) var(--jv-ease) both; } .jv-svg .jv-mark.is-down { transform-origin: 50% 0; }
+.jv-svg .jv-stroke { animation: jv-appear var(--jv-slow) var(--jv-ease) both; }
+/* A line is drawn from left to right. When the period or the type changes, a bar that stays moves to its new height in base time. */
+.jv-svg .jv-line { animation: jv-draw calc(var(--jv-slow) * 1.5) var(--jv-ease) both; }
+.jv-svg .jv-mark { transition: y var(--jv-base) var(--jv-ease), height var(--jv-base) var(--jv-ease), x var(--jv-base) var(--jv-ease), width var(--jv-base) var(--jv-ease); }
+@keyframes jv-rise { from { transform: scaleY(0); } } @keyframes jv-appear { from { opacity: 0; } } @keyframes jv-draw { from { clip-path: inset(-8px 100% -8px -8px); } to { clip-path: inset(-8px -8px -8px -8px); } }
+html[data-motion=reduced] .jv-svg :is(.jv-mark, .jv-stroke) { animation: none; transition: none; }
+@media (prefers-reduced-motion: reduce) { .jv-svg :is(.jv-mark, .jv-stroke) { animation: none; transition: none; } }
+/* A meter fills once, and moves to a new value in base time. */
+.jv-split i { transform-origin: 0 50%; animation: jv-fill var(--jv-slow) var(--jv-ease) both; transition: width var(--jv-base) var(--jv-ease), flex-grow var(--jv-base) var(--jv-ease); }
+/* A bar is as wide as its track and slides to its value, so a new value costs no layout. */
+.jv-kpi__bar i { animation: jv-fill-bar var(--jv-slow) var(--jv-ease) both; transition: transform var(--jv-base) var(--jv-ease); }
+@keyframes jv-fill-bar { from { transform: translateX(-100%); } }
+@keyframes jv-fill { from { transform: scaleX(0); } }
+html[data-motion=reduced] :is(.jv-kpi__bar, .jv-split) i { animation: none; transition: none; }
+@media (prefers-reduced-motion: reduce) { :is(.jv-kpi__bar, .jv-split) i { animation: none; transition: none; } }
+/* The choice of chart type: out of the way until the chart is pointed at or focused. */
+.jv-chart__type { position: absolute; right: 0; top: -4px; z-index: 3; opacity: 0; background: var(--surface-raised); box-shadow: 0 0 0 1px var(--line); transition: opacity var(--jv-fast); }
+.jv-chart:hover > .jv-chart__type, .jv-chart:focus-within > .jv-chart__type, .jv-chart__type[aria-expanded=true] { opacity: 1; }
+/* Heatmap: one hue from track to full, a hatched cell for a missing reading, and a scale with its end values. */
+.jv-heat { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.jv-heatgrid { flex: 1; min-height: 0; display: grid; grid-auto-rows: minmax(8px, 1fr); gap: 2px; }
+.jv-heatgrid i { min-height: 8px; border-radius: 2px; background: color-mix(in oklab, var(--data-1) calc(var(--v) * 100%), var(--track)); }
+.jv-heatgrid i.is-miss { background: repeating-linear-gradient(135deg, var(--track) 0 2px, transparent 2px 4px); }
+.jv-heatgrid i:hover { outline: 1.5px solid var(--ink); outline-offset: 0; }
+.jv-scale { flex: none; display: flex; align-items: center; gap: 2px; justify-content: flex-end; min-height: 16px; font-size: 11px; color: var(--ink-faint); font-variant-numeric: tabular-nums; white-space: nowrap; } .jv-scale span { margin: 0 4px; } .jv-scale b { font-weight: 600; color: var(--ink); }
+.jv-scale i { width: 12px; height: 8px; border-radius: 1px; background: color-mix(in oklab, var(--data-1) calc(var(--k) * 100%), var(--track)); } .jv-scale i:nth-of-type(1) { --k: .18; } .jv-scale i:nth-of-type(2) { --k: .38; } .jv-scale i:nth-of-type(3) { --k: .59; } .jv-scale i:nth-of-type(4) { --k: .8; } .jv-scale i:nth-of-type(5) { --k: 1; }
 line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
 .jv-base { stroke: var(--line-strong); stroke-width: 1; shape-rendering: crispEdges; }
 .jv-tick { fill: var(--ink-faint); font-size: 11px; font-family: var(--font-sans); font-variant-numeric: tabular-nums; }
+.jv-chart.is-small .jv-tick { font-size: 10px; }
 .jv-goal { stroke: var(--ink-muted); stroke-width: 1; stroke-dasharray: 2 3; }
+/* The words of a goal line stay readable over the marks behind them. */
+.jv-svg .jv-hl-goaltext { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; fill: var(--ink-muted); }
 .jv-mark-line { stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 1 3; }
 .jv-cross { stroke: var(--line-strong); stroke-width: 1; pointer-events: none; }
 .jv-dot-mark { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
@@ -137,7 +223,9 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-kpi__value { display: flex; align-items: baseline; gap: var(--space-2); white-space: nowrap; }
 .jv-kpi__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: 4px; color: var(--ink-faint); font-size: 12px; white-space: nowrap; }
 .jv-widget .jv-kpi { overflow: hidden; } .jv-menu[hidden] { display: none !important; }
-.jv-kpi__bar { height: 4px; margin: 5px 0 0; border-radius: 2px; background: var(--track); overflow: hidden; } .jv-kpi__bar i { display: block; width: calc(var(--v) * 1%); height: 100%; border-radius: 2px; background: var(--c, var(--data-1)); }
+.jv-kpi__bar { height: 4px; margin: 5px 0 0; border-radius: 2px; background: var(--track); overflow: hidden; } .jv-kpi__bar i { display: block; width: 100%; transform: translateX(calc(var(--v) * 1% - 100%)); height: 100%; border-radius: 2px; background: var(--c, var(--data-1)); }
+/* A bar against a target says where the figure stands: green on target, amber close, red behind. Status colours, never chart colours. */
+.jv-kpi__bar.is-positive { --c: var(--positive); } .jv-kpi__bar.is-caution { --c: var(--caution); } .jv-kpi__bar.is-critical { --c: var(--critical); }
 .jv-kpis { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); } .jv-kpis > * + * { border-left: 1px solid var(--line); }
 
 .jv-split { display: flex; gap: 2px; height: 10px; } .jv-split i { flex: var(--v); min-width: 2px; border-radius: 2px; background: var(--c); }
@@ -156,12 +244,16 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-day { position: relative; height: calc(var(--lanes, 1) * 26px + 4px); background: linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / calc(100% / var(--hours, 12)) 100%; border-bottom: 1px solid var(--line-strong); }
 .jv-day__event { position: absolute; top: calc(var(--lane, 0) * 26px + 3px); height: 22px; left: calc(var(--from) * 1%); width: calc(var(--len) * 1% - 2px); min-width: 4px; display: flex; align-items: center; padding: 0 6px; border-radius: var(--jv-r-tiny); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); color: var(--ink); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; } .jv-day__event span { min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* A name stays inside its block: with events back to back, names that spill run into each other. The agenda below has every name. */
-.jv-day__event.is-task { background: var(--fill-selected); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink-muted) 45%, transparent); } .jv-day__event.is-past { opacity: .5; }
+.jv-day__event.is-task { background: var(--fill-selected); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink-muted) 45%, transparent); } .jv-day__event.is-past { background: color-mix(in srgb, var(--accent) 7%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent); color: var(--ink-muted); }
 .jv-day__now { position: absolute; top: -3px; bottom: -3px; left: calc(var(--at) * 1%); width: 1.5px; background: var(--critical); } .jv-day__now::before { content: ""; position: absolute; top: -2px; left: -2.5px; width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--critical); }
 .jv-day__hours { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 
 .jv-task { display: flex; align-items: center; gap: var(--space-2); min-height: var(--jv-row); padding: 0 var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-task:last-child { border-bottom: 0; } .jv-task:hover { background: var(--fill-control); }
 .jv-task__title { font-weight: 500; } .jv-task[data-done="true"] .jv-task__title { color: var(--ink-faint); text-decoration: line-through; }
+/* A list of tasks in groups: each group under its own heading (.jv-ghead), and a quiet line where a group has nothing. */
+.jv-ghead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: var(--space-2); height: 30px; padding: 0 var(--jv-pad); background: var(--surface-raised); border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; color: var(--ink-muted); }
+.jv-task--none { margin: 0; color: var(--ink-faint); font-size: 12px; } .jv-task--none:hover { background: transparent; }
+.jv-tasks > [role=group] ~ * > .jv-ghead, .jv-tasks > [role=group] ~ p { border-top: 1px solid var(--line); }
 .jv-task__meta { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; white-space: nowrap; } .jv-task__meta.is-late { color: var(--critical); }
 .jv-prio { flex: none; width: 3px; height: 14px; border-radius: 1.5px; background: var(--track); } .jv-prio.is-high { background: var(--critical); } .jv-prio.is-medium { background: var(--caution); }
 
@@ -170,7 +262,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-toast { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: 2px 4px 2px var(--space-3); border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: var(--shadow-float); font-size: 13px; }
 .jv-empty { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); padding: var(--space-7) var(--space-5); text-align: center; color: var(--ink-muted); } .jv-empty > svg { width: 24px; height: 24px; color: var(--ink-faint); }
-.jv-skel { border-radius: var(--jv-r-tiny); background: linear-gradient(90deg, var(--track) 30%, var(--fill-selected) 50%, var(--track) 70%) 0 / 200% 100%; animation: jv-shimmer calc(1.4s / max(var(--jv-motion), .01)) linear infinite; }
 
 .jv-widgets { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: var(--jv-gap); align-items: start; }
 .jv-widget { grid-column: span var(--w, 4); height: var(--h, auto); }
@@ -196,16 +287,53 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-home { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; margin: 0 calc(var(--space-5) * -1) calc(var(--space-4) * -1); padding: 4px var(--space-5) 132px; } .jv-home::-webkit-scrollbar { display: none; }
 .jv-dock { position: absolute !important; left: 50%; bottom: 16px; background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .58) * 100%), transparent); z-index: 5 !important; transform: translateX(-50%); display: flex; flex-direction: column; gap: 2px; width: min(600px, calc(100% - 48px)); padding: 6px; border: 1px solid var(--line-strong); box-shadow: 0 12px 32px -12px #00000073, 0 2px 6px #0000001f; }
 
-@property --jv-lx { syntax: "<percentage>"; inherits: true; initial-value: 50%; }
-.jv-dock { --jv-la: .38; background-image: radial-gradient(170px 44px at var(--jv-lx) 118%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 20%), transparent), transparent 70%); animation: jv-light-drift calc(16s / max(var(--jv-motion), .01)) ease-in-out infinite alternate; }
-/* Focused and empty, the light keeps drifting, a little faster. Once there is text it sits under the caret. */
-.jv-dock.is-focus { --jv-la: 1; animation-duration: calc(9s / max(var(--jv-motion), .01)); }
-.jv-dock.is-focus.has-text { animation: none; transition: --jv-lx var(--jv-slow) cubic-bezier(.2, .8, .2, 1); }
-.jv-dock.is-busy { --jv-la: .85; animation: jv-light-sweep calc(2.6s / max(var(--jv-motion), .01)) linear infinite; transition: none; }
-/* The glow under the edge stays inside the dock's width. */
-.jv-dock::before { content: ""; position: absolute; z-index: -1; left: clamp(12px, calc(var(--jv-lx) - 60px), calc(100% - 132px)); bottom: -5px; width: 120px; height: 12px; border-radius: 50%; background: var(--accent); opacity: calc(var(--jv-la) * .3); filter: blur(10px); pointer-events: none; }
-.jv-dock::after { content: ""; position: absolute; inset: -1px; padding: 1.5px; border-radius: inherit; pointer-events: none; background: radial-gradient(210px 60px at var(--jv-lx) 100%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 100%), transparent), transparent 75%), radial-gradient(130px 40px at calc(100% - var(--jv-lx)) 0%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 45%), transparent), transparent 75%); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
-@keyframes jv-light-drift { from { --jv-lx: 14%; } to { --jv-lx: 86%; } } @keyframes jv-light-sweep { from { --jv-lx: -12%; } to { --jv-lx: 112%; } }
+/* The composer's lights: two dashes on one line that runs around its edge, the accent and the second accent of the theme.
+   pathLength is 100, so every place and length is in percent of the edge; 0 is the top left and the line runs clockwise.
+   ComposerDock writes where each light is (--pa, --pb), how long it is (--la, --lb) and how bright the layer is (--o). */
+.jv-dock { --jv-mix: color-mix(in oklab, var(--ink) 34%, var(--accent)); }
+html[data-theme=light] .jv-dock { --jv-mix: color-mix(in oklab, var(--ink) 26%, var(--accent)); }
+.jv-dock__fx { position: absolute; z-index: -1; inset: -1px; border-radius: var(--jv-r-surface); pointer-events: none; }
+.jv-dock__trace { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; opacity: var(--o, .5); }
+.jv-dock__trace rect { x: .75px; y: .75px; width: calc(100% - 1.5px); height: calc(100% - 1.5px); rx: calc(var(--jv-r-surface) - .75px); fill: none; stroke: currentColor; stroke-width: 1.5px; stroke-linecap: round; }
+.jv-dock__trace g rect { --L: calc(var(--len) * var(--k)); stroke-dasharray: var(--L) calc(100 - var(--L)); stroke-dashoffset: calc(var(--L) / 2 - var(--p)); opacity: var(--op); }
+.jv-dock__trace.is-glow { filter: blur(4px); opacity: calc(var(--o, .5) * .55); } .jv-dock__trace.is-glow rect { stroke-width: 5px; }
+html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .32); }
+.jv-dock__la { color: var(--accent); --p: var(--pa, 70); --len: var(--la, 15); }
+/* The second light is the owner's secondary colour from Appearance; the theme's own second colour only when none is set. */
+.jv-dock__lb { color: var(--secondary, var(--accent-2)); --p: var(--pb, 20); --len: var(--lb, 15); }
+/* Where the two lights overlap. One pale tint of the accent covers the overlap, so the two colours are never drawn
+   through each other (red through blue would read purple). It is kept short and only a little lighter than the accent. */
+.jv-dock__lm { color: var(--jv-mix); --p: var(--pm, 0); opacity: calc(var(--om, 0) * .85); }
+.jv-dock__trace .jv-dock__lm rect { --L: calc(var(--lm, 0) + var(--x)); stroke-linecap: butt; }
+/* Keys send short ripples out along the top and bottom edges. */
+.jv-dock__rps { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
+.jv-dock__rp { position: absolute; display: block; width: 30px; height: 1.5px; margin-left: -15px; opacity: 0; }
+.jv-dock__rp.is-b { bottom: 0; background: linear-gradient(90deg, transparent, var(--accent), transparent); }
+.jv-dock__rp.is-t { top: 0; background: linear-gradient(90deg, transparent, var(--secondary, var(--accent-2)), transparent); }
+.jv-dock__rp.is-wide { width: 64px; margin-left: -32px; }
+/* The trailing button: always an outlined ring, never filled. Voice and Send wear the accent; Stop wears the stop red,
+   which is the same in every theme, with the square in the ink colour. */
+.jv-dock .jv-dock__go { --ring: var(--accent-ink); --halo: 0px; --hc: var(--accent-soft); background: transparent; color: var(--accent-ink); transition: color var(--jv-base), transform var(--jv-fast); }
+.jv-dock .jv-dock__go:hover { background: transparent; color: var(--accent-ink); --halo: 4px; }
+.jv-dock .jv-dock__go:active { transform: scale(.94); }
+.jv-dock__go::before, .jv-dock__go::after { content: ""; position: absolute; left: 4px; top: 4px; width: 28px; height: 28px; border-radius: 50%; pointer-events: none; }
+.jv-dock__go::before { box-shadow: inset 0 0 0 1.5px var(--ring), 0 0 0 var(--halo) var(--hc); transition: box-shadow var(--jv-base); }
+.jv-dock__go::after { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0; }
+.jv-dock.is-focus .jv-dock__go { --halo: 3px; }
+.jv-dock .jv-dock__go[data-slot=stop], .jv-dock .jv-dock__go[data-slot=stop]:hover { --ring: var(--critical); --hc: color-mix(in srgb, var(--critical) 16%, transparent); color: var(--ink); --halo: 0px; }
+.jv-dock .jv-dock__go[data-slot=stop]:hover { --halo: 4px; }
+.jv-dock.is-sending .jv-dock__go::after { animation: jv-dock-burst calc(.6s * var(--jv-motion, 1)) cubic-bezier(.2, .8, .2, 1) 1; }
+@keyframes jv-dock-burst { from { transform: scale(1); opacity: .9; } to { transform: scale(1.7); opacity: 0; } }
+/* Voice to Send to Stop and back: the old icon leaves upward as the new one rises into place, and the ring changes colour. */
+.jv-dock__ic { position: relative; display: inline-grid; place-items: center; }
+.jv-dock__ic svg { grid-area: 1 / 1; opacity: 0; transition: opacity var(--jv-fast), transform var(--jv-base) cubic-bezier(.2, .8, .2, 1); }
+.jv-dock__go[data-slot=voice] .i-voice, .jv-dock__go[data-slot=send] .i-send, .jv-dock__go[data-slot=stop] .i-stop { opacity: 1; }
+.jv-dock__go[data-slot=voice] .i-send, .jv-dock__go[data-slot=voice] .i-stop, .jv-dock__go[data-slot=send] .i-stop { transform: translateY(10px) scale(.7); }
+.jv-dock__go[data-slot=send] .i-voice, .jv-dock__go[data-slot=stop] .i-voice, .jv-dock__go[data-slot=stop] .i-send { transform: translateY(-10px) scale(.7); }
+/* The idle Voice icon is a quiet level meter: each bar breathes at its own slow pace. */
+.jv-dock__ic .i-voice rect { transform-box: fill-box; transform-origin: center; animation: jv-dock-bar calc(var(--t) * var(--jv-motion, 1)) ease-in-out infinite alternate; animation-delay: var(--dl); }
+.jv-dock__go:not([data-slot=voice]) .i-voice rect { animation-play-state: paused; }
+@keyframes jv-dock-bar { to { transform: scaleY(var(--m)); } }
 .jv-dock__row { display: flex; align-items: center; gap: var(--space-1); }
 .jv-dock__row input { flex: 1; min-width: 0; height: 36px; padding: 0 var(--space-1); border: 0; outline: 0; background: transparent; font-size: 15px; color: var(--ink); } .jv-dock__row input::placeholder { color: var(--ink-faint); }
 
@@ -216,7 +344,7 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-week__hours, .jv-week__day { position: relative; min-height: 0; }
 .jv-week__hours span { position: absolute; right: 6px; top: calc(var(--s) / 12 * 100%); transform: translateY(-50%); font-size: 10px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .jv-week__day { border-left: 1px solid var(--line); border-bottom: 1px solid var(--grid); background: linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 100% calc(100% / 12); }
-.jv-week__day span { position: absolute; left: 2px; right: 2px; top: calc(var(--s) / 12 * 100% + 1px); height: max(calc(var(--d) / 12 * 100% - 2px), 13px); padding: 0 3px; border-radius: 2px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--data-1) 55%, transparent); background: color-mix(in srgb, var(--data-1) 24%, var(--surface)); color: var(--ink); font-size: 10px; line-height: 13px; font-weight: 500; overflow: hidden; white-space: nowrap; } .jv-week__day span.is-past { opacity: .5; }
+.jv-week__day span { position: absolute; left: 2px; right: 2px; top: calc(var(--s) / 12 * 100% + 1px); height: max(calc(var(--d) / 12 * 100% - 2px), 13px); padding: 0 3px; border-radius: 2px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--data-1) 55%, transparent); background: color-mix(in srgb, var(--data-1) 24%, var(--surface)); color: var(--ink); font-size: 10px; line-height: 13px; font-weight: 500; overflow: hidden; white-space: nowrap; } .jv-week__day span.is-past { background: color-mix(in srgb, var(--data-1) 10%, var(--surface)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--data-1) 30%, transparent); color: var(--ink-muted); }
 .jv-week__day u { position: absolute; left: 0; right: 0; top: calc(var(--s) / 12 * 100%); height: 1px; background: var(--critical); } .jv-week__day u::before { content: ""; position: absolute; left: -3px; top: -2px; width: 5px; height: 5px; border-radius: 50%; background: var(--critical); }
 
 .jv-note { display: flex; flex-direction: column; gap: 1px; padding: 7px var(--jv-pad); border-bottom: 1px solid var(--line); min-width: 0; } .jv-note:last-child { border-bottom: 0; } .jv-note:hover { background: var(--fill-control); }
@@ -237,9 +365,44 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-menu--placed { position: absolute; z-index: 20; }
 .jv-menu-row:disabled { opacity: .45; cursor: not-allowed; }
 .jv-dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--positive); vertical-align: 1px; }
+.jv-dot.is-caution { background: var(--caution); } .jv-dot.is-critical { background: var(--critical); }
 .jv-link { padding: 0; border: 0; background: none; color: inherit; text-align: left; } .jv-link:hover { color: var(--accent-ink); }
+.jv-selectfield { display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; font-size: 12px; color: var(--ink-muted); white-space: nowrap; }
 .jv-select { height: var(--size-control-sm); max-width: 220px; padding: 0 var(--space-2); border: 1px solid var(--line); border-radius: var(--jv-r-control); background: var(--fill-field); font-size: 12px; }
-.jv-loading { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--jv-pad); }
+/* Loading, one rule for every page (src/design/Loading.tsx). First time: the outline of what is coming, breathing.
+   Later reads: what is on screen stays, dimmed (.jv-stale), and a line runs under the card's title (.jv-refresh).
+   No "Loading…" rows; words only after five seconds or on failure. Reduced motion: no pulse and no running line. */
+.jv-loading { flex: 1; display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; min-height: 0; padding: var(--jv-pad); }
+.jv-loading.is-bare { padding: 0; }
+.jv-loading__shape { flex: 1; display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; min-height: 0; overflow: hidden; animation: jv-ph-pulse 1.5s ease-in-out infinite; }
+.jv-loading__slow { flex: none; margin: 0; font-size: 12px; color: var(--ink-muted); }
+@keyframes jv-ph-pulse { 50% { opacity: .45; } }
+.jv-ph { display: block; flex: none; height: 10px; max-width: 100%; border-radius: var(--jv-r-tiny); background: var(--track); }
+.jv-ph--sm { height: 8px; } .jv-ph--lg { height: 22px; } .jv-ph--dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 1px; }
+.jv-ph--control { width: 132px; height: 26px; border-radius: var(--jv-r-control); }
+.jv-loading--chart .jv-loading__shape { min-height: 72px; }
+.jv-loading--chart svg { flex: 1; display: block; width: 100%; height: 100%; min-height: 72px; }
+.jv-loading--chart line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.jv-loading--chart polyline { fill: none; stroke: var(--track); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.jv-loading--graph { align-items: center; justify-content: center; } .jv-loading--graph .jv-loading__shape { flex: none; width: min(420px, 70%); }
+.jv-loading--graph svg { display: block; width: 100%; height: auto; overflow: visible; } .jv-loading--graph line { stroke: var(--line-strong, var(--line)); stroke-width: 1; vector-effect: non-scaling-stroke; } .jv-loading--graph circle { fill: var(--track); }
+.jv-loading--tiles .jv-loading__shape { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); align-content: start; }
+.jv-ph-tile { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) 0; min-width: 0; }
+.jv-loading--rows .jv-loading__shape, .jv-loading--table .jv-loading__shape, .jv-loading--form .jv-loading__shape { gap: 0; }
+.jv-ph-row { display: flex; align-items: flex-start; gap: var(--space-3); padding: 11px 0; border-bottom: 1px solid var(--line); } .jv-ph-row:last-child { border-bottom: 0; }
+.jv-ph-row > span { flex: 1; display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.jv-ph-cells { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: var(--space-4); align-items: center; height: 34px; border-bottom: 1px solid var(--line); } .jv-ph-cells:last-child { border-bottom: 0; }
+.jv-ph-field { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); min-height: 44px; border-bottom: 1px solid var(--line); } .jv-ph-field:last-child { border-bottom: 0; }
+.jv-ph--wait { display: inline-block; width: 72px; animation: jv-ph-pulse 1.5s ease-in-out infinite; }
+.jv-kpi:has(.jv-ph--wait) .jv-kpi__value .num-lg { min-width: 56px; border-radius: var(--jv-r-tiny); background: var(--track); color: transparent; animation: jv-ph-pulse 1.5s ease-in-out infinite; }
+.jv-refresh { position: relative; }
+.jv-refresh::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; pointer-events: none; background: linear-gradient(90deg, transparent, var(--accent) 50%, transparent) no-repeat -60% 0 / 36% 100%; animation: jv-refresh-run 1.2s cubic-bezier(.45, 0, .55, 1) infinite; }
+.jv-refresh--top::after { top: 0; bottom: auto; z-index: 3; }
+@keyframes jv-refresh-run { to { background-position: 160% 0; } }
+/* The dimming waits half a second, so the re-reads a page does on its own every 30 to 60 seconds do not make its cards blink. */
+.jv-stale { opacity: .5; transition: opacity .25s ease .5s; } .jv-panel__body { transition: opacity .2s ease; }
+html[data-motion=reduced] :is(.jv-loading__shape, .jv-ph--wait, .jv-kpi:has(.jv-ph--wait) .num-lg) { animation: none; } html[data-motion=reduced] .jv-refresh::after { display: none; } html[data-motion=reduced] .jv-stale { transition: none; }
+@media (prefers-reduced-motion: reduce) { :is(.jv-loading__shape, .jv-ph--wait, .jv-kpi:has(.jv-ph--wait) .num-lg) { animation: none; } .jv-refresh::after { display: none; } .jv-stale { transition: none; } }
 .jv-empty { flex: 1; justify-content: center; padding: var(--space-5); font-size: 13px; } .jv-empty strong { color: var(--ink); font-weight: 600; }
 .jv-empty > svg.is-critical { color: var(--critical); }
 /* The composer dock */
@@ -254,9 +417,11 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-dock__menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 6; border: 1px solid var(--line); }
 .jv-dock__extras { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-1); font-size: 12px; color: var(--ink-muted); }
 .jv-dock__extras:empty { display: none; }
-html[data-motion=reduced] .jv-dock, html[data-motion=reduced] .jv-wait, html[data-motion=reduced] .jv-skel, html[data-motion=reduced] .jv-status--live svg { animation: none; }
-html[data-motion=reduced] .jv-widgets, html[data-motion=reduced] .jv-dock.is-focus { transition: none; }
-@media (prefers-reduced-motion: reduce) { .jv-dock, .jv-wait, .jv-skel, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
+html[data-motion=reduced] .jv-dock *, html[data-motion=reduced] .jv-dock *::after, html[data-motion=reduced] .jv-wait, html[data-motion=reduced] .jv-status--live svg { animation: none; }
+html[data-motion=reduced] .jv-widgets, html[data-motion=reduced] .jv-dock * , html[data-motion=reduced] .jv-dock *::before { transition: none; }
+/* With motion off nothing on the composer moves, so the focused composer takes the focus colour on its border. */
+html[data-motion=reduced] .jv-dock.is-focus { border-color: var(--focus); }
+@media (prefers-reduced-motion: reduce) { .jv-dock *, .jv-dock *::before, .jv-dock *::after { animation: none; transition: none; } .jv-dock.is-focus { border-color: var(--focus); } .jv-wait, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
 html[data-motion=reduced] .jv-wait { color: var(--ink-muted); background: none; }
 html[data-transparency=solid] .jv-float, html[data-transparency=solid] .jv-table th { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
 html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); }
@@ -267,22 +432,21 @@ html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); 
 .full-chat-main[data-own=true]:has(> .full-heading-actions .sync-state) .jv-page > .jv-pagehead { padding-right: 190px; }
 .jv-page__body { flex: 1; min-width: 0; min-height: 0; overflow: auto; scrollbar-width: thin; }
 
-/* Every dropdown of the design system draws its own list, so the choices look like the app and not like Windows.
-   `.ui-select` (the older control) has its own list in ui/controls.css and is left out. */
-.jv select:not(.ui-select) { appearance: base-select; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); cursor: pointer; white-space: nowrap; }
-.jv select:not(.ui-select)::picker-icon { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 auto; border: solid var(--ink-muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
-.jv select:not(.ui-select):disabled { cursor: default; opacity: .5; }
+/* Every dropdown of the design system draws its own list, so the choices look like the app and not like Windows. */
+.jv select { appearance: base-select; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); cursor: pointer; white-space: nowrap; }
+.jv select::picker-icon { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 auto; border: solid var(--ink-muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.jv select:disabled { cursor: default; opacity: .5; }
 /* Keep this on the picker rule itself: the CSS optimizer can drop the pseudo-element from a grouped appearance declaration. */
-.jv select:not(.ui-select)::picker(select) { appearance: base-select; box-sizing: border-box; min-inline-size: anchor-size(width); max-block-size: min(320px, 60vh); margin: 4px 0; padding: 4px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-float); font: 13px/18px var(--font-sans); }
-.jv select:not(.ui-select) option { display: flex; align-items: center; gap: var(--space-3); min-height: 28px; padding: 4px var(--space-2); border-radius: calc(var(--jv-r-control) - 3px); background: transparent; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
-.jv select:not(.ui-select) option:is(:hover, :focus-visible) { background: var(--fill-selected); outline: 0; }
-.jv select:not(.ui-select) option:checked { font-weight: 600; }
-.jv select:not(.ui-select) option::checkmark { order: 1; margin-inline-start: auto; color: var(--accent-ink); font-size: 11px; }
-.jv select:not(.ui-select) option:disabled { color: var(--ink-faint); cursor: default; }
-.jv select:not(.ui-select) optgroup { padding-top: 4px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }
-@media (forced-colors: active) { .jv select:not(.ui-select)::picker(select) { border: 1px solid CanvasText; } }
+.jv select::picker(select) { appearance: base-select; box-sizing: border-box; min-inline-size: anchor-size(width); max-block-size: min(320px, 60vh); margin: 4px 0; padding: 4px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-float); font: 13px/18px var(--font-sans); }
+.jv select option { display: flex; align-items: center; gap: var(--space-3); min-height: 28px; padding: 4px var(--space-2); border-radius: calc(var(--jv-r-control) - 3px); background: transparent; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
+.jv select option:is(:hover, :focus-visible) { background: var(--fill-selected); outline: 0; }
+.jv select option:checked { font-weight: 600; }
+.jv select option::checkmark { order: 1; margin-inline-start: auto; color: var(--accent-ink); font-size: 11px; }
+.jv select option:disabled { color: var(--ink-faint); cursor: default; }
+.jv select optgroup { padding-top: 4px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }
+@media (forced-colors: active) { .jv select::picker(select) { border: 1px solid CanvasText; } }
 
-/* Dates and times: the built-in Windows pickers are not used. A date opens the app's own month (DateInput); a time is typed. */
+/* Dates and times: the built-in Windows pickers are not used. A date opens the app's own month (DateInput) and a time the app's own hours and minutes (TimeInput); both can also be typed. */
 .jv input:is([type=date], [type=time], [type=datetime-local])::-webkit-calendar-picker-indicator { display: none; }
 .jv-datebtn { flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; margin-left: -4px; padding: 0; border: 0; border-radius: var(--jv-r-tiny); background: transparent; color: var(--ink-muted); cursor: pointer; }
 .jv-datebtn:hover:not(:disabled), .jv-datebtn:focus-visible { background: var(--fill-control); color: var(--ink); }
@@ -297,4 +461,31 @@ html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); 
 .jv-datepop__grid button.is-today { color: var(--accent-ink); font-weight: 700; box-shadow: inset 0 0 0 1px var(--line-strong); }
 .jv-datepop__grid button[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
 .jv-datepop > footer { display: flex; align-items: center; padding-top: 6px; }
+/* The time picker is the same surface with the same cells: 24 hours, then the minutes in steps of five. */
+.jv-timepop { width: 236px; } .jv-timepop > header b { font-variant-numeric: tabular-nums; }
+.jv-timepop__grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; font-variant-numeric: tabular-nums; } .jv-timepop__grid + .jv-timepop__grid { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+.jv-timepop__grid b { grid-column: 1 / -1; padding: 0 6px 2px; font-size: 11px; font-weight: 500; color: var(--ink-faint); }
+.jv-timepop__grid button { height: 28px; padding: 0; border: 0; border-radius: var(--jv-r-tiny); background: transparent; color: var(--ink); font-size: 12px; cursor: pointer; }
+.jv-timepop__grid button:hover { background: var(--fill-control); }
+.jv-timepop__grid button[aria-pressed="true"] { background: var(--accent-soft); font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+/* A date and a time typed in a field: the app's font and figures, and the part being typed in the accent, not the system blue. */
+.jv input:is([type=date], [type=time]) { font-family: inherit; font-variant-numeric: tabular-nums; color-scheme: inherit; }
+.jv input:is([type=date], [type=time])::-webkit-datetime-edit-fields-wrapper { padding: 0; }
+.jv input:is([type=date], [type=time]):disabled { color: var(--ink-faint); }
+.jv input:is([type=date], [type=time])::-webkit-datetime-edit-text { color: var(--ink-faint); padding: 0 1px; }
+.jv input:is([type=date], [type=time])::-webkit-datetime-edit-day-field:focus, .jv input:is([type=date], [type=time])::-webkit-datetime-edit-month-field:focus, .jv input:is([type=date], [type=time])::-webkit-datetime-edit-year-field:focus, .jv input:is([type=date], [type=time])::-webkit-datetime-edit-hour-field:focus, .jv input:is([type=date], [type=time])::-webkit-datetime-edit-minute-field:focus, .jv input:is([type=date], [type=time])::-webkit-datetime-edit-ampm-field:focus { background: var(--accent-soft); color: var(--ink); border-radius: 3px; outline: 0; }
 @media (forced-colors: active) { .jv-datepop { border: 1px solid CanvasText; } }
+
+/* Tables the owner arranges (Columns.tsx): a grip on each header's right edge, the columns menu on the last header, a mark where a dragged column lands. */
+.jv-coltable th { cursor: grab; user-select: none; } .jv-coltable th[data-sort] { cursor: pointer; }
+.jv-col__grip { position: absolute; top: 0; right: 0; z-index: 2; width: 8px; height: 100%; cursor: col-resize; touch-action: none; }
+.jv-col__grip::after { content: ""; position: absolute; top: 6px; bottom: 6px; right: 0; width: 1px; background: transparent; transition: background var(--jv-fast); }
+.jv-coltable thead:hover .jv-col__grip::after { background: var(--line-strong, var(--line)); } .jv-col__grip:hover::after, .jv-col__grip:active::after { background: var(--accent); width: 2px; }
+.jv-coltable th[data-over] { box-shadow: inset 2px 0 0 var(--accent); }
+.jv-col__menu { position: absolute; top: 3px; right: 6px; z-index: 3; display: grid; place-items: center; width: 22px; height: 22px; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); color: var(--ink-muted); box-shadow: 0 0 0 1px var(--line); cursor: pointer; }
+.jv-coltable th:last-child, .jv-coltable td:last-child { padding-right: calc(var(--jv-pad) + 28px); } .jv-coltable td[colspan]:last-child { padding-right: var(--jv-pad); } .jv-col__menu:hover { color: var(--ink); }
+.jv-coltable.is-sized td, .jv-coltable.is-sized th { overflow: hidden; text-overflow: ellipsis; } .jv-coltable.is-sized td.is-main { max-width: none; width: auto; }
+/* Density: row height and padding in the four steps of the design. Cosy is the default above. */
+html[data-density=compact] .jv { --jv-density: .8; } html[data-density=standard] .jv { --jv-density: 1; } html[data-density=spacious] .jv { --jv-density: 1.12; }
+/* A name typed inside a menu, such as the name of a layout. */
+.jv-menu-form { display: flex; align-items: center; gap: var(--space-2); padding: 2px var(--space-2) 6px; } .jv-menu-form .jv-field { flex: 1; min-width: 0; height: 28px; }

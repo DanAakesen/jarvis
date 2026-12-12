@@ -14,6 +14,30 @@ export function rolling(values, size) {
   });
 }
 
+/** A slowly changing measure without its implausible readings. A reading is implausible when it stands further than
+ * `share` from the middle of the readings around it: up to `reach` on each side, none more than `span` days away. The
+ * worst one goes first and the rest are judged again, so one stray reading never takes its neighbours with it. A reading
+ * with fewer than two neighbours stays, since nothing can be said about it. Nothing is deleted: the caller leaves the
+ * readings in `out` undrawn and uncounted.
+ * @param {(number|null)[]} values one per day @param {number} [share] @param {number} [reach] @param {number} [span]
+ * @returns {{values:(number|null)[], out:number[]}} `out` holds the days left out, oldest first */
+export function withoutOutliers(values, share = .12, reach = 3, span = 60) {
+  const kept = values.slice(), out = [];
+  for (;;) {
+    const days = kept.flatMap((v, i) => v === null ? [] : [i]);
+    let worst = -1, most = share;
+    days.forEach((day, at) => {
+      const around = [...days.slice(Math.max(0, at - reach), at), ...days.slice(at + 1, at + 1 + reach)].filter(other => Math.abs(other - day) <= span).map(other => kept[other]).sort((a, b) => a - b);
+      if (around.length < 2) return;
+      const middle = around.length % 2 ? around[(around.length - 1) / 2] : (around[around.length / 2 - 1] + around[around.length / 2]) / 2;
+      const off = middle ? Math.abs(kept[day] - middle) / Math.abs(middle) : 0;
+      if (off > most) { most = off; worst = day; }
+    });
+    if (worst < 0) return { values: kept, out: out.sort((a, b) => a - b) };
+    kept[worst] = null; out.push(worst);
+  }
+}
+
 /** The current and the longest unbroken run of true. @param {boolean[]} flags */
 export function streaks(flags) {
   let longest = 0, current = 0;
@@ -111,4 +135,41 @@ export function liftsByExercise(lifts, today) {
     const best = top(entries), before = top(entries.filter(e => e.day < ago(90)));
     return { name: best.exerciseName, best, entries, year: entries.filter(e => e.day >= ago(365)), last: entries.at(-1), change90: before ? best.max - before.max : null };
   }).sort((a, b) => b.best.max - a.best.max);
+}
+
+const activityNames = { walk: "walking", run: "running", cycle: "cycling", ride: "cycling", "strength training": "strength training" };
+/** One name for an Apple Health activity however it was written: old imports say "Outdoor Walk" or "Traditional Strength
+ *  Training", new syncs "walking" or "traditional_strength_training". Indoor and outdoor are the same activity. */
+export function activityName(raw) {
+  const plain = String(raw ?? "").replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").trim().toLowerCase().replace(/^(indoor|outdoor|traditional|functional)\s+/, "");
+  const name = activityNames[plain] ?? plain;
+  return name ? name[0].toUpperCase() + name.slice(1) : "";
+}
+/** Sessions from `from` on, counted two ways. `split` is the muscle groups tapped when a workout is logged: a workout
+ *  counts once for each of its groups, and one logged before groups existed counts under "No muscle group". `activity`
+ *  is the kind of activity: every Apple Health workout under one name, plus a logged workout on a day Apple Health has
+ *  no workout of its kind, so a workout logged by hand and measured by the watch is one session. */
+export function workoutTypes({ logged, synced, from }) {
+  const groups = { split: new Map(), activity: new Map() }, measured = new Set(), seen = new Set();
+  const add = (group, name, day) => { const rows = groups[group], row = rows.get(name) ?? { group, name, count: 0, last: "" }; row.count++; if (day > row.last) row.last = day; rows.set(name, row); };
+  const kindOf = name => /strength/i.test(name) ? "gym" : /^(running|cycling|rowing|cardio)$/i.test(name) ? "cardio" : "";
+  for (const row of synced) {
+    const day = String(row.workout_date ?? "").slice(0, 10), name = activityName(row.workout_type ?? row.activity_identifier);
+    if (!day || day < from || !name) continue;
+    add("activity", name, day);
+    if (kindOf(name)) measured.add(day + "|" + kindOf(name));
+  }
+  for (const row of logged) {
+    const at = new Date(row.startedAt), day = Number.isNaN(at.getTime()) ? "" : dayKey(at);
+    if (row.deletedAt || !day || day < from) continue;
+    const parts = Array.isArray(row.muscleGroups) ? row.muscleGroups : [];
+    for (const part of parts.length ? parts : ["No muscle group"]) add("split", part, day);
+    const kinds = parts.length ? [...new Set(parts.map(part => part === "Cardio" ? "cardio" : "gym"))] : row.sessionType === "cardio" ? ["cardio"] : row.sessionType === "other" ? [""] : ["gym"];
+    for (const kind of kinds) {
+      if (kind && (measured.has(day + "|" + kind) || seen.has(day + "|" + kind))) continue;
+      seen.add(day + "|" + kind);
+      add("activity", kind === "cardio" ? "Cardio" : kind === "gym" ? "Strength training" : row.title?.trim() || "Other", day);
+    }
+  }  const sorted = rows => [...rows.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  return [...sorted(groups.split), ...sorted(groups.activity)];
 }

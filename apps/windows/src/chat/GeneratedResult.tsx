@@ -4,7 +4,7 @@ import {ImageViewer} from "./ImageViewer";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ResultChart } from "./ResultChart";
 import {MapResult} from "./MapResult";
-import { Button } from "../ui/Controls";
+import { Button } from "../design/Buttons";
 import { useEffect, useState } from "react";
 
 import { DesktopGraph } from "./DesktopGraph";

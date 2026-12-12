@@ -3,4 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import './styles.css';
 import './ui/appearance.css';
+import { applyDensity } from './design/density.mjs';
+import { followPointer } from './design/motion';
+applyDensity();
+followPointer();
 createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);

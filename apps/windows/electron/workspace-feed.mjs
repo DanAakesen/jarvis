@@ -1,5 +1,6 @@
 import { isWorkspaceCommand, isWorkspaceSnapshot } from "@jarvis/contracts";
 import { readEvents } from "./chat-transport.mjs";
+import { browserReason } from "./browser-reasons.mjs";
 
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const validId=id=>typeof id==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(id);
@@ -24,17 +25,19 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab,pc) {
     if(c.seenBrowser.has(frame.id)||c.seenBrowser.size>=128)return;
     const sessionId=c.session;
     const controller=new AbortController();
-    const timeout=setTimeout(()=>controller.abort(),frame.expiresAt-Date.now());
+    const timeout=setTimeout(()=>controller.abort("expired"),frame.expiresAt-Date.now());
     c.seenBrowser.set(frame.id,frame.expiresAt);c.browserCalls.set(frame.id,controller);
-    let result,success=false;
+    let result,success=false,reason="failed";
     try {
       result=await runBrowser(frame,controller.signal);
       success=!controller.signal.aborted;
-    } catch { /* The website never supplies the receipt status or error text. */ }
+      if(!success)reason=browserReason(undefined,controller.signal);
+    } catch(error) { reason=browserReason(error,controller.signal); /* A fixed code: the website never supplies the receipt status or error text. */ }
     finally {clearTimeout(timeout);c.browserCalls.delete(frame.id);}
-    if(connection!==c||c.session!==sessionId||controller.signal.aborted)return;
+    if(connection!==c||c.session!==sessionId)return;
+    // Every command gets a receipt, an expired or cancelled one too. The reason travels inside `result`, the one free field of the route; a server that already gave up answers 409.
     await request("POST","/now/windows/browser/"+frame.id+"/receipt",
-      {sessionId,tabId:frame.tabId,success,...(success?{result}:{})},{},[409],false,c.abort.signal);
+      {sessionId,tabId:frame.tabId,success,result:success?result:{reason}},{},[409],false,c.abort.signal);
   }
   async function listen(c){
     let ready=false;
@@ -59,7 +62,7 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab,pc) {
         }else if(name==="pc-voice-state"&&c.pc){
           pc.voiceState(data?.active===true);
         }else if(name==="windows-browser-cancel"){
-          c.browserCalls.get(data?.id)?.abort();
+          c.browserCalls.get(data?.id)?.abort("cancelled");
         }else if(name==="workspace-command"&&c.session){
           const cmd=data?.command, until=data?.expiresAt;
           if(!validId(cmd?.commandId)||!Number.isSafeInteger(until)||until<=Date.now())continue;

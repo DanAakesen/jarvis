@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from "react";
 import { DownloadSimple, Image as ImageIcon, FileText, Check } from "@phosphor-icons/react";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { photoTypes } from "../../shared/attachments.mjs";
 
 const HostedAsset=lazy(()=>import("./GeneratedResult").then(m=>({default:m.HostedAsset})));

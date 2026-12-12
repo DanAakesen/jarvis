@@ -1,3 +1,4 @@
+import { Loading } from "../design/Loading";
 import { useEffect, useState } from "react";
 import type { ConversationSearchHit, ConversationSearchPage } from "@jarvis/contracts";
 import { ChatCircleText, Microphone, Phone } from "@phosphor-icons/react";
@@ -28,7 +29,7 @@ export function Context({hit}:{hit:ConversationSearchHit}) {
   return <div className="search-context">
     {lines?lines.map(line=><article key={line.id} data-hit={line.id===hit.messageId}>
       <small>{line.role==="dan"?"You":"Jarvis"}</small><MarkdownText source={line.text}/>
-    </article>):<p role="status">Loading context…</p>}
+    </article>):<Loading shape="text" rows={3} bare/>}
   </div>;
 }
 export const sources={chat:"Chat",voice:"Voice",phone:"Phone"};

@@ -7,23 +7,32 @@ import { ToolActivity, placeTools, type ActivityMessage } from "./ToolActivity";
 import { lazy, Suspense, type UIEvent, useContext, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  ArrowUp, ArrowDown,
+  ArrowUp, ArrowDown, ClosedCaptioning,
   Microphone,
   MicrophoneSlash,
   Waveform,
   Stop,
   ArrowsOutSimple,
   X,
-  ArrowCounterClockwise, ChatCircle, Copy, Check,
+  ArrowCounterClockwise, ChatCircle, Copy, Check, CalendarCheck, Lightbulb, ListChecks, ClockCounterClockwise,
 } from "@phosphor-icons/react";
 import { ChatOrbStage } from "../orb/ChatOrbStage";
 import type { PreviewChat } from "./usePreviewChat";
 import { ChatComposer } from "./ChatComposer";
-import { Button, IconButton } from "../ui/Controls";
+import { Button, IconButton } from "../design/Buttons";
 import { ChatSearch } from "./ChatSearch";
 import "../design/chat.css";
+import { LiveIcon, liveKind } from "../design/LiveIcon";
 import type { GeneratedView } from "@jarvis/contracts";
 const InlineResults=lazy(()=>import("./InlineResults"));
+/** Ways to start an empty conversation: a name, and the words it puts in the composer. Nothing is sent until the owner sends it. */
+const starters=[
+  [CalendarCheck,"Plan my day","Help me plan my day"],
+  [Lightbulb,"Think it through","Talk an idea through"],
+  [ListChecks,"What needs me","What needs my attention today?"],
+  [ClockCounterClockwise,"Catch me up","Catch me up on what changed since yesterday"],
+] as const;
+const greeting=()=>{const hour=new Date().getHours();return hour<5?"Still up?":hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";};
 
 export function Activity({ chat }: { chat: PreviewChat }) {
   return (
@@ -31,11 +40,11 @@ export function Activity({ chat }: { chat: PreviewChat }) {
       className={`chat-activity ${chat.busy ? "is-busy" : ""}`}
       role="status"
     >
-      <span className="activity-mark" aria-hidden="true">
+      {chat.busy ? <LiveIcon kind={liveKind(chat.status)} /> : <span className="activity-mark" aria-hidden="true">
         <i />
         <i />
         <i />
-      </span>
+      </span>}
       <span className={chat.busy ? "state-shimmer" : ""}>{chat.status}</span>
     </span>
   );
@@ -88,6 +97,10 @@ export function ChatView({
     .reverse()
     .find((message: { role: string }) => message.role === "assistant");
   const [follow,setFollow]=useState(true);
+  // Captions (CC) stay as chosen on this PC. The share buttons of a live session are drawn by VoiceSharing into the row of voice controls.
+  const [captions,setCaptions]=useState(()=>{try{return localStorage.getItem("jarvis.windows.voice.captions")!=="off";}catch{return true;}});
+  const [shareSlot,setShareSlot]=useState<HTMLElement|null>(null);
+  function toggleCaptions(){const next=!captions;setCaptions(next);try{localStorage.setItem("jarvis.windows.voice.captions",next?"on":"off");}catch{/* The choice then lasts for this visit only. */}}
   const anchor=useRef<{row:Element;top:number}|null>(null);
   // Only mount the recent tail on open. Keep its first ID stable while
   // reading so incoming turns cannot push the reader out of the window.
@@ -176,7 +189,16 @@ export function ChatView({
   const liveTools=[...placement.values()].some(group=>group.active);
   // The thread and composer of the Jarvis design system, in the full window and in the widget. The page header belongs to
   // the full window. Voice keeps its own view until the new orb is built.
-  const thread=<div className={"jv jv-chat"+(full?"":" jv-chat--widget")} inert={state.voice} aria-hidden={state.voice}>
+  // The empty conversation keeps a slot as tall as the composer, so the composer can rest in it whatever it holds.
+  const frame=useRef<HTMLDivElement>(null), hello=full&&ready&&!all.length;
+  useEffect(()=>{
+    const root=frame.current, dock=root?.querySelector<HTMLElement>(":scope > .jv-dock");
+    if(!hello||!root||!dock)return;
+    const fit=new ResizeObserver(()=>root.style.setProperty("--jv-dock-h",dock.offsetHeight+"px"));
+    fit.observe(dock);
+    return ()=>fit.disconnect();
+  },[hello]);
+  const thread=<div ref={frame} className={"jv jv-chat"+(full?"":" jv-chat--widget")} inert={state.voice} aria-hidden={state.voice}>
     {full&&<header className="jv-pagehead">
       <h1>Chat</h1><span className="jv-sub">{sub}</span>
       {chat.live?<span className={"jv-fresh"+(chat.error?" is-failed":"")} title={chat.error||undefined}>{chat.error?"Connection problem":"Connected"}</span>:<span className="jv-fresh is-stale">Preview</span>}
@@ -186,8 +208,12 @@ export function ChatView({
     <div className="jv-chatscroll" ref={messages} onScroll={scrolled} role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions">
       <div className="jv-thread">
         {ready&&(start>0||chat.more)&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={earlier}><ArrowUp size={14} aria-hidden="true"/>Earlier messages</button>}
-        {ready&&!all.length&&<div className="jv-empty"><ChatCircle aria-hidden="true"/><h2>What’s on your mind?</h2><span>A thought, a plan, a little clarity. Start wherever you are.</span>
-          <div className="jv-row">{["Help me plan my day","Talk an idea through"].map(text=><button type="button" key={text} className="jv-btn jv-btn--sm" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}>{text}</button>)}</div></div>}
+        {/* An empty conversation in the full window greets, holds the composer in the middle of the page (the slot is where it rests) and offers a few ways to start. */}
+        {ready&&!all.length&&(full?<div className="jv-empty jv-hello"><h2>{greeting()}</h2><span>What’s on your mind? A thought, a plan, a little clarity.</span>
+          <div className="jv-hello__slot" aria-hidden="true"/>
+          <div className="jv-hello__starts">{starters.map(([Icon,name,text])=><button type="button" key={name} className="jv-hello__start" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}><Icon aria-hidden="true"/><b>{name}</b><span>{text}</span></button>)}</div></div>
+        :<div className="jv-empty"><ChatCircle aria-hidden="true"/><h2>What’s on your mind?</h2><span>A thought, a plan, a little clarity. Start wherever you are.</span>
+          <div className="jv-row">{starters.slice(0,2).map(([,,text])=><button type="button" key={text} className="jv-btn jv-btn--sm" onClick={()=>{dispatch({type:"draft",text});composer.current?.focus();}}>{text}</button>)}</div></div>)}
         {rows.map((message,index)=>{
           const before=rows[index-1], user=message.role==="user", group=placement.get(message.id);
           const day=dayOf(message.at), newDay=!!day&&(!before||dayOf(before.at)!==day), newSession=!!message.sessionId&&(!before||before.sessionId!==message.sessionId);
@@ -209,7 +235,7 @@ export function ChatView({
               <MarkdownText source={message.text}/>
               {Array.isArray(message.blocks)&&message.blocks.length>0&&<Suspense fallback={null}><InlineResults blocks={message.blocks} open={openResult} onNote={onNote} account={account}/></Suspense>}
               <div className="jv-msgmeta">
-                {live?<span className="jv-status jv-status--accent jv-status--live" role="status"><Waveform aria-hidden="true"/><span className="jv-wait">Replying</span></span>:<>
+                {live?<span className="jv-status jv-status--accent jv-status--live" role="status"><LiveIcon kind="wave" size={14}/><span className="jv-wait">Replying</span></span>:<>
                   {clock(message.at)&&<span>{clock(message.at)}</span>}
                   {!!message.text&&<button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" aria-label="Copy reply" title={copied===message.id?"Copied":copied===message.id+"!"?"Copy failed. Select the text and press Ctrl+C.":"Copy reply"}
                     onClick={()=>{void write(message.text).then(()=>message.id,()=>message.id+"!").then(mark=>{setCopied(mark);window.setTimeout(()=>setCopied(""),2400);});}}>
@@ -222,7 +248,7 @@ export function ChatView({
           </div>;
         })}
         {results}
-        {busy&&!streaming&&!liveTools&&<div className="jv-reply" role="status"><div className="jv-thinking"><span className="jv-thinking__dots" aria-hidden="true"><i/><i/><i/></span><span className="jv-wait">{chat.status}</span></div></div>}
+        {busy&&!streaming&&!liveTools&&<div className="jv-reply" role="status"><div className="jv-thinking"><LiveIcon kind={liveKind(chat.status)}/><span className="jv-wait">{chat.status}</span></div></div>}
         {state.phase==="stopped"&&<div className="jv-msgmeta"><span>Reply stopped.</span><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={()=>dispatch({type:"retry"})}><ArrowCounterClockwise size={14} aria-hidden="true"/>Try again</button></div>}
       </div>
     </div>
@@ -258,7 +284,7 @@ export function ChatView({
             exit={{ opacity: 0 }}
             transition={{ duration: reduced ? 0 : .25, ease:[.16,1,.3,1] }}
           >
-            {chat.live&&<VoiceSharing/>}
+            {chat.live&&<VoiceSharing slot={shareSlot}/>}
             <div className="voice-orb-space" aria-hidden="true"/>
             <Activity chat={chat} />
             <div
@@ -268,6 +294,7 @@ export function ChatView({
                 followVoice.current=view.scrollHeight-view.scrollTop-view.clientHeight<36;
               }}
               className="voice-transcript"
+              style={captions?undefined:{display:"none"}}
               role="log"
               aria-label="Voice transcript"
               aria-live="polite"
@@ -293,6 +320,7 @@ export function ChatView({
               <Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button>
             </div>}
             <div className="voice-controls">
+              <IconButton label={captions?"Hide captions":"Show captions"} aria-pressed={captions} onClick={toggleCaptions}><ClosedCaptioning size={20} /></IconButton>
               <IconButton
                 autoFocus
                 label={
@@ -307,6 +335,7 @@ export function ChatView({
                   <Microphone size={20} />
                 )}
               </IconButton>
+              <span ref={setShareSlot} style={{display:"contents"}}/>
               {chat.live ? null : busy ? (
                 <Button onClick={() => dispatch({ type: "stop" })}>
                   <Stop size={17} />

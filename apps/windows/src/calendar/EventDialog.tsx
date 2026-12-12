@@ -1,5 +1,5 @@
 import { ArrowsClockwise, Check, CopySimple, MapPin, X } from "@phosphor-icons/react";
-import { DateInput } from "../design/DateInput";
+import { DateInput, TimeInput } from "../design/DateInput";
 import type { Draft } from "../chat/EventDraft";
 import { fieldTime } from "../../shared/event-time.mjs";
 import { addDays, daysBetween, length } from "../home/home-data.mjs";
@@ -48,11 +48,11 @@ export function EventDialog({ draft, initial, change, busy, error, review, confi
         <label htmlFor="event-start">When</label>
         <div className="jv-row">
           <span className="jv-field"><DateInput id="event-start" required aria-label="Start date" value={startDay} onChange={day => { if (day) setStart(day + draft.start.slice(10)); }} /></span>
-          {!draft.allDay && <span className="jv-field"><input type="time" required aria-label="Start time" value={draft.start.slice(11, 16)} onChange={e => { if (e.target.value) setStart(startDay + "T" + e.target.value); }} /></span>}
+          {!draft.allDay && <span className="jv-field"><TimeInput required aria-label="Start time" value={draft.start.slice(11, 16)} onChange={time => { if (time) setStart(startDay + "T" + time); }} /></span>}
           <span className="jv-faint">to</span>
           <span className="jv-field"><DateInput required aria-label={draft.allDay ? "Last day" : "End date"} min={startDay} value={lastDay}
             onChange={day => { if (day) change({ ...draft, end: draft.allDay ? addDays(day, 1) : day + draft.end.slice(10) }); }} /></span>
-          {!draft.allDay && <span className="jv-field"><input type="time" required aria-label="End time" value={draft.end.slice(11, 16)} onChange={e => { if (e.target.value) change({ ...draft, end: endDay + "T" + e.target.value }); }} /></span>}
+          {!draft.allDay && <span className="jv-field"><TimeInput required aria-label="End time" value={draft.end.slice(11, 16)} onChange={time => { if (time) change({ ...draft, end: endDay + "T" + time }); }} /></span>}
           <span className="jv-faint jv-num">{draft.allDay ? (days > 0 ? days + (days === 1 ? " day" : " days") : "") : minutes > 0 ? length(minutes) : ""}</span>
           <span className="jv-evform__allday"><span className="jv-faint" id="event-all-day">All day</span>
             <button type="button" className="jv-toggle" role="switch" aria-checked={draft.allDay} aria-labelledby="event-all-day" onClick={() => setAllDay(!draft.allDay)} /></span>
@@ -64,6 +64,11 @@ export function EventDialog({ draft, initial, change, busy, error, review, confi
               onChange={e => change({ ...draft, recurrence: e.target.value ? [e.target.value] : undefined })}>
               {repeats.map(([rule, name]) => <option key={rule} value={rule}>{name}</option>)}
             </select></div>}
+        {typeof draft.workMirror === "boolean" && (!draft.calendarId || draft.calendarId === "primary") && <>
+          <label>Work</label>
+          <span className="jv-evform__work"><button type="button" className="jv-toggle" role="switch" aria-checked={draft.workMirror} aria-labelledby="event-work"
+            onClick={() => change({ ...draft, workMirror: !draft.workMirror })} /><span id="event-work">Add to work calendar</span></span>
+        </>}
         <label htmlFor="event-place">Where</label>
         <span className="jv-field jv-evform__wide"><MapPin size={15} aria-hidden="true" /><input id="event-place" maxLength={500} placeholder="Add a place" value={draft.location ?? ""} onChange={e => change({ ...draft, location: e.target.value })} /></span>
         {error && <p className="jv-evform__error" role="alert">{error}</p>}

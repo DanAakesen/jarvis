@@ -1,31 +1,46 @@
-import { useMemo, type CSSProperties, type ReactNode } from "react";
+import { rolled } from "../design/Roll";
+import { useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { sizeOf, usePanelPlace } from "./HealthLayout";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
-import { Failed, Fresh, Loading } from "../design/Widget";
+import { Failed, Fresh } from "../design/Widget";
+import { Loading, refreshDim, refreshLine, type LoadShape } from "../design/Loading";
 import { addDays, daysBetween, weekStart } from "../home/home-data.mjs";
-import { sessionsOf } from "./health-math.mjs";
+import { sessionsOf, withoutOutliers } from "./health-math.mjs";
+import { standingWord, type Tone } from "../design/standing.mjs";
 import { useHealth, useMetric, useRows, useTrainingTargets, useWorkoutLog, valuesOf, yearOf, type Read } from "./health-read";
 
 type Reading = Read<unknown> & { refresh: () => void };
 
 /** One block of the Health page: a titled panel that owns the loading and error states of the reads it needs. */
-export function Panel({ title, sub, w, controls, fresh, foot, flush, reads = [], children }: {
-  title: string; sub?: ReactNode; w: number; controls?: ReactNode; fresh?: ReactNode; foot?: ReactNode; flush?: boolean; reads?: Reading[]; children: () => ReactNode;
+export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, loading, reads = [], children }: {
+  /** `title` names the panel in the arrangement; `heading` is shown instead when the text changes with the period. */
+  title: string; heading?: string; sub?: ReactNode; w: number; controls?: ReactNode; fresh?: ReactNode; foot?: ReactNode; flush?: boolean; reads?: Reading[]; children: () => ReactNode;
+  /** The outline drawn the first time the panel waits: a table when the panel is flush, a chart otherwise. */ loading?: LoadShape;
 }) {
   const waiting = reads.some(read => read.loading && read.data === undefined), failed = reads.find(read => read.error && read.data === undefined);
   const stale = !failed && reads.some(read => read.error);
-  return <section className="jv-panel jv-hl-panel" data-size={w >= 12 ? "xl" : w >= 8 ? "l" : w >= 5 ? "m" : "s"} style={{ "--w": w } as CSSProperties} aria-label={title}>
-    <header className="jv-panel__head"><h3>{title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
-      {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}</header>
-    <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "")}>
-      {failed ? <Failed what={title.toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} /> : waiting ? <Loading /> : children()}
+  // Read again with something on screen: it stays, dimmed, under a running line.
+  const again = !failed && !waiting && reads.some(read => read.loading);
+  const place = usePanelPlace(title, w);
+  if (place.hidden) return null;
+  return <section className={"jv-panel jv-hl-panel" + (place.moving ? " is-moving" : "")} data-hl-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={title}>
+    <header className={"jv-panel__head" + (again ? refreshLine : "")}>{place.grip}<h3>{heading ?? title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
+      {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}{place.tools}</header>
+    <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (again ? refreshDim : "")}>
+      {failed ? <Failed what={title.toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} />
+        : waiting ? <Loading shape={loading ?? (flush ? "table" : "chart")} rows={flush ? 5 : 4} bare={!flush} /> : children()}
     </div>
     {foot && <footer className="jv-panel__foot">{foot}</footer>}
+    {place.corners}
   </section>;
 }
 
 /** A labelled figure. A figure that is not known shows a dash, never a zero. */
-export function Stat({ label, value, unit, note }: { label: string; value: ReactNode | null; unit?: string; note?: ReactNode }) {
-  return <div className="jv-hl-stat"><span>{label}</span><b className="num-md">{value ?? "–"}{unit && value !== null && <small className="jv-unit">{unit}</small>}</b>{note && <em>{note}</em>}</div>;
+export function Stat({ label, value, unit, note, tone, lower }: {
+  /** Where the figure stands against its target: a status mark before the label. `lower` when the target is a limit. */ tone?: Tone | null; lower?: boolean;
+  label: ReactNode; value: ReactNode | null; unit?: string; note?: ReactNode;
+}) {
+  return <div className="jv-hl-stat"><span>{tone && value !== null && <i className={"jv-dot is-" + tone} role="img" aria-label={standingWord(tone, lower)} title={standingWord(tone, lower)} />}{label}</span><b className="num-md">{rolled(value ?? "–")}{unit && value !== null && <small className="jv-unit">{unit}</small>}</b>{note && <em>{note}</em>}</div>;
 }
 export const Stats = ({ children }: { children: ReactNode }) => <div className="jv-hl-stats">{children}</div>;
 
@@ -63,10 +78,22 @@ export function useWindow() {
       fold: (values: (number | null)[]) => groups.map(group => average(group.map(i => values[i]))),
       /** The period's part of a year of daily values. */
       cut: <T,>(values: T[]) => values.slice(first),
+      /** The same number of days just before the period, for a comparison; null when the year that is loaded does not reach that far back. */
+      before: (values: (number | null)[]) => !weekly && first >= days.length ? { name: "The " + span + " days before", values: values.slice(first - days.length, first) } : null,
       text: span === 365 ? "year" : span + " days",
     };
   }, [today, span]);
 }
+
+// The muscle group tapped in Workout types, which the Workout log then shows alone. It lasts while the app is open.
+let muscle = "", muscleFresh = false;
+const muscleWatchers = new Set<() => void>();
+export function useMusclePick() {
+  const value = useSyncExternalStore(change => { muscleWatchers.add(change); return () => { muscleWatchers.delete(change); }; }, () => muscle);
+  return [value, (next: string) => { muscle = next; muscleFresh = !!next; muscleWatchers.forEach(change => change()); }] as const;
+}
+/** True once after a group was tapped, so the log comes into view for that tap and not on every visit. */
+export const takeMusclePick = () => { const fresh = muscleFresh; muscleFresh = false; return fresh; };
 
 /** Synced workouts and logged sessions as one list, with the weekly targets. */
 export function useTraining() {
@@ -91,13 +118,17 @@ export function useBody() {
   const mass = useMetric("body_mass"), legacy = useMetric("weight_body_mass"), fat = useMetric("body_fat_percentage"), lean = useMetric("lean_body_mass");
   const model = useMemo(() => {
     const year = yearOf(today), kg = (rows?: { items: Record<string, unknown>[] }) => valuesOf(rows?.items.filter(row => row.unit === "kg") as never, "metric_date", year);
-    const first = kg(mass.data), second = kg(legacy.data), weight = first.map((v, i) => v ?? second[i]);
-    const share = valuesOf(fat.data?.items, "metric_date", year), synced = kg(lean.data);
-    const calculated = !known(synced).length;
+    const first = kg(mass.data), second = kg(legacy.data), weighed = withoutOutliers(first.map((v, i) => v ?? second[i])), weight = weighed.values;
+    // A weigh-in that is left out takes its body fat and lean mass with it: they are one reading of the same scale.
+    const same = (values: (number | null)[]) => values.map((v, i) => weighed.out.includes(i) ? null : v);
+    const fats = withoutOutliers(same(valuesOf(fat.data?.items, "metric_date", year)), .3), share = fats.values, leans = withoutOutliers(same(kg(lean.data)));
+    const calculated = !known(leans.values).length;
     return {
       year, weight, fat: share, calculated,
-      lean: calculated ? weight.map((v, i) => v === null || share[i] === null ? null : v * (1 - share[i]! / 100)) : synced,
+      lean: calculated ? weight.map((v, i) => v === null || share[i] === null ? null : v * (1 - share[i]! / 100)) : leans.values,
       latest: known(weight).at(-1) ?? null,
+      /** The days whose reading is left out of each figure as implausible, as places in `year`. */
+      out: { weight: weighed.out, fat: [...new Set([...weighed.out, ...fats.out])].sort((a, b) => a - b), lean: [...new Set([...weighed.out, ...(calculated ? fats.out : leans.out)])].sort((a, b) => a - b) },
     };
   }, [today, mass.data, legacy.data, fat.data, lean.data]);
   return { ...model, reads: [mass, legacy, fat, lean] };

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Camera, Monitor, X } from "@phosphor-icons/react";
-import { Button, IconButton, SelectField } from "../ui/Controls";
+import { Button, IconButton, SelectField } from "../design/Buttons";
 import { devicePreferences } from "../ui/device-preferences";
 
 type Choice = {id:string;name:string};
@@ -111,7 +112,7 @@ export function useVisualFeed(voice=false) {
   return {actions,controls,stop,sample,setError,starting,source:feed?.source};
 }
 
-export function VoiceSharing() {
+export function VoiceSharing({slot}:{slot:HTMLElement|null}) {
   const feed=useVisualFeed(true);
   const api=window.jarvisWindow;
   const ref=useRef(feed);ref.current=feed;
@@ -128,6 +129,8 @@ export function VoiceSharing() {
     api.voiceFrame({type:"jarvis.voice.visual.source",source:feed.source});
     return ()=>{off();api.voiceFrame({type:"jarvis.voice.visual.source",source:null});};
   },[feed.source,api]);
-  return <div className="voice-visual">{!feed.source&&!feed.starting&&feed.actions.map(({Icon,label,run})=>
-    <IconButton key={label} label={label} onClick={()=>void run()}><Icon size={19}/></IconButton>)}{feed.controls}</div>;
+  // The two share buttons sit with the other voice controls; the picker and the preview stay at the top of the stage.
+  return <>{slot&&createPortal(feed.actions.map(({Icon,label,run})=>
+    <IconButton key={label} label={label} aria-pressed={feed.source===(label==="Live camera"?"camera":"screen")} disabled={feed.starting||!!feed.source} onClick={()=>void run()}><Icon size={19}/></IconButton>),slot)}
+    <div className="voice-visual">{feed.controls}</div></>;
 }
