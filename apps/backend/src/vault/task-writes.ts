@@ -264,7 +264,8 @@ export interface TaskWriteResult {
 const changedMessage = 'This task changed in the vault. Refresh the list.';
 const unknownMessage = 'The task save outcome is unknown. Refresh the task list and read the note before trying again; do not blindly retry.';
 
-/** The source of a task a background wake adds itself (no owner message): its identity is its wording and dates. */
+// The marker identifies an ordinal, not what the owner meant. Only PI can reconcile different wording.
+export const WAKE_TASK_CONFLICT = 'This item number already belongs to a differently worded task. Read the stored task and compare it with the original. For the same obligation retry with its saved wording and item. Only for a separate obligation use the next unused item number.';
 export const WAKE_TASK_SOURCE = 'pi-wake';
 
 export function createTaskWriter(options: TaskWriterOptions) {
@@ -454,7 +455,13 @@ export function createTaskWriter(options: TaskWriterOptions) {
           const current = await options.client.read(path, signal);
           if (stableId && current) {
             const existing = current.content.split(/\r?\n/u).findIndex((line) => new RegExp(`🆔\\s*${stableId}(?![a-z\\d-])`, 'iu').test(line));
-            if (existing >= 0) return persisted(current.content, path, existing + 1, null);
+            if (existing >= 0) {
+              const prior = persisted(current.content, path, existing + 1, null);
+              if (submissionId && sourceMessageId === WAKE_TASK_SOURCE && prior.text !== text) {
+                throw new TaskWriteError(409, WAKE_TASK_CONFLICT);
+              }
+              return prior;
+            }
           }
           const next = options.appendVaultTask(current?.content ?? null, taskLine, vaultTaskListLabel(input.scope));
           if (!next) throw new TaskWriteError(400, `The ${vaultTaskListLabel(input.scope)} note ends inside a code block, so nothing was added.`);

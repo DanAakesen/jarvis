@@ -259,10 +259,18 @@ export function createBrainTools(options: {
       const submittedEvidence = isRecord(input) && Array.isArray(input.evidence)
         ? input.evidence
         : [];
-      const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? [...input.eventIds] : [];
       // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
       const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
+      // Supply a missing citation only for a single ordinary event with its one matching declared source.
+      // Never infer an outside read, a scheduled finding, or attribution for a different record.
+      if (!eventIds.length && !submittedEvidence.length && wakeEventIds.size === 1 && evidenceSources.length === 1 &&
+          !brain.watchChanges?.length && grant.activation?.type !== 'scheduled' && !pendingActions.length) {
+        const [only] = wakeEventIds;
+        const offered = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === only);
+        if (offered?.length === 1 && offered[0]!.source === evidenceSources[0] && offered[0]!.source !== 'x') eventIds.push(only);
+      }
       // A refusal of the named IDs themselves still holds the wake's events among them.
       concerned = [...new Set(eventIds.filter((id): id is string => typeof id === 'string' && wakeEventIds.has(id)))];
       if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
@@ -492,11 +500,12 @@ export function createBrainTools(options: {
           body = item.text;
           deliveryTitle = item.title;
         } else {
-          // A doubt is one question about a verified source, never a vehicle for an unrelated write receipt.
+          // A doubt concerns one revision. Do not mix it with unrelated action receipts.
           if (needs === 'unsure') {
             for (const entry of canonicalEvidence) {
               const basis = entry.ref ? brain.basis?.get(entry.ref) : undefined;
-              if (basis) (brain.uncertain ??= new Set()).add(basis.source + ':' + basis.identity);
+              const identity = basis?.identity ?? entry.identity ?? entry.ref;
+              if (identity) (brain.uncertain ??= new Set()).add(entry.source + ':' + identity);
             }
           }
           let activePending = needs === 'unsure' ? [] : pendingActions;

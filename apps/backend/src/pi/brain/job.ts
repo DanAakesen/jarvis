@@ -15,9 +15,16 @@ export function jobFor(run: PiBrainRun, tool: string, args: Record<string, unkno
   const task = tool === 'vault_task_create' && args.ownerMessageId === undefined;
   const calendar = tool === 'calendar_create_event';
   const booking = calendar && args.mailThreadId !== undefined;
-  if (calendar && !booking && run.evidence?.some(e => e.origin === 'event' && e.source === 'mail') &&
-      !run.evidence.some(e => e.origin === 'event' && e.source !== 'mail')) {
-    return 'For a mail confirmation read the thread and supply mailThreadId with both journey decisions.';
+  if (tool === 'calendar_add_travel_buffer' && run.uncertain?.size) {
+    // A standalone leg carries no original thread. Never infer that it is unrelated to a doubt already raised.
+    return 'Leave travel unchanged after raising a doubt in this wake.';
+  }
+  if (calendar && !booking && (run.mailContext || run.uncertain?.size || run.evidence?.some(e => e.source === 'mail'))) {
+    const original = typeof args.sourceRef === 'string' ? run.basis?.get(args.sourceRef) : undefined;
+    if (!original || original.source === 'mail' || run.watchChanges?.some(e => e.id === args.sourceRef)) {
+      return 'Read the original thread and supply mailThreadId with both journey decisions. For a non-mail commitment cite its verified sourceRef.';
+    }
+    if (run.uncertain?.has(original.source + ':' + original.identity)) return 'Leave the doubtful record unchanged.';
   }
   if (!task && !booking) return undefined;
   const ref = booking ? 'thread:' + String(args.mailThreadId) : args.sourceRef;
@@ -54,6 +61,6 @@ export function jobQueue(queue: EventQueueStore, now: () => Date) {
         ref: identity, tool: job.tool, item: job.item },
       signals: { ownerDirect: true },
     }, at);
-    return async () => { await queue.settle([{ id, outcome: 'action reconciled' }], now()); };
+    return async () => { await queue.settle([{ id, outcome: 'action reconciled', reopenable: true }], now()); };
   };
 }

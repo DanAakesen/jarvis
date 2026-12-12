@@ -554,7 +554,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
           INNER JOIN dbo.proactive_events AS e ON e.owner_object_id = receipt.owner_object_id AND e.id = receipt.source_event_id
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id = @message
-            AND receipt.certainty = 'confirmed' AND e.processed_at IS NULL;
+            AND receipt.certainty = 'confirmed' AND (e.processed_at IS NULL OR e.outcome = N'report pending');
           -- A recovery write must end with every id inside this message: newly covered, or covered by an earlier write of the same message.
           IF @claim IS NOT NULL AND @expected <> (
             SELECT COUNT(*) FROM dbo.pi_action_receipts AS receipt

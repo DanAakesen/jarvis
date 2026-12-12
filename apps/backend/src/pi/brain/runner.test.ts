@@ -29,7 +29,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
+import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
@@ -111,9 +111,9 @@ function setup(options: {
         runId: randomUUID(), month: '2026-11', inputTokens: 0, outputTokens: 0, estimatedDkk: options.spentTodayDkk, createdAt: now(),
       });
     }
-    if (options.budgetDkk !== undefined || options.paused) await proactive.settings.patch({ ...(options.budgetDkk !== undefined ? { monthlyBudgetDkk: options.budgetDkk } : {}), ...(options.paused ? { paused: true } : {}) });
+    if (options.budgetDkk !==  || options.paused) await proactive.settings.patch({ ...(options.budgetDkk !==  ? { monthlyBudgetDkk: options.budgetDkk } : {}), ...(options.paused ? { paused: true } : {}) });
   })();
-  const enqueue = async (event: ProactiveEventInput | undefined) => { if (event) { await queue.enqueue(event, now()); brain.wake(); } };
+  const enqueue = async (event: ProactiveEventInput | ) => { if (event) { await queue.enqueue(event, now()); brain.wake(); } };
   const advance = (ms: number) => { clock.t = new Date(clock.t.getTime() + ms); };
   const tick = async () => { await ready; return brain.tick(signal()); };
   const log = () => [...vault.files].filter(([path]) => path.startsWith('PI/Log/')).map(([, content]) => content).join('\n');
@@ -152,12 +152,12 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
     execution: { defaultEffect: 'action' },
     receipt: {
       intent: input => `rename ${about('meeting', input.text)}`,
-      changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : undefined),
+      changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : ),
     },
     execute: async () => { externalWrite(); return { saved: true }; },
   };
   const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
-  const app = buildApp(config, createLogger(config, undefined, sink), {
+  const app = buildApp(config, createLogger(config, , sink), {
     modules: [coreModule, { id: 'meetings', tools: [rename], registerRoutes: async () => {} },
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({
         gateway: { stream: async function* () {}, status: async () => ({ enabled: true }) } as never,
@@ -188,6 +188,13 @@ async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => 
     },
   };
 }
+
+it('keeps morning prose even with an opening brace, and never delivers a private decision object', () => {
+  for (const text of ['Good morning.', '{Today} Two items are ready.']) {
+    expect(parseMorningCheckIn(text)).toEqual({ text });
+  }
+  expect(parseMorningCheckIn('{"log":"Private decision"}')).toEqual({ text: '' });
+});
 
 describe('autonomous durable action receipts', () => {
   it('recovers a successful external write after a restart: nothing runs the action again and no model turn starts', async () => {
@@ -324,7 +331,7 @@ describe('autonomous durable action receipts', () => {
     await t.enqueue(event(907));
     await t.tick();
     // A model's quiet code cannot wipe out a confirmed action's undelivered report.
-    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: null, outcome: 'report pending' });
+    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: expect.any(Date), outcome: 'report pending' });
     expect(t.log()).toContain('Reports pending: 2.');
     // The message, its outbox row and the coverage are one write: nothing is half done.
     expect(sentToDan(t)).toHaveLength(0);
@@ -635,6 +642,23 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]?.body).not.toMatch(/archived posts|previously saved watched posts/i);
   });
 
+  it('ends a missed decision after four looks and sends one server notice for interrupted work, even after a delivery failure', async () => {
+    let down = true;
+    const t = setup({ failBeforeCommit: () => down, decide: async () => ({ text: 'Just prose.', fail: t.gateway.wakes.length % 2 === 0 }) });
+    await t.enqueue(event(83));
+    await t.enqueue({ source: 'action', kind: 'action.resume', dedupeKey: 'action:example', summary: 'Check the destination',
+      detail: { evidenceSources: ['mail', 'calendar'], tool: 'calendar_create_event' }, occurredAt: t.now() });
+    for (let hour = 0; hour < 144; hour++) {
+      if (hour === 2) down = false;
+      await t.tick();
+      t.advance(60 * 60_000);
+    }
+    expect(t.gateway.wakes).toHaveLength(4);
+    expect(t.gateway.wakes.filter(w => w.body.includes('action.resume'))).toHaveLength(2);
+    expect((await t.queue.explain({ limit: 2 })).map(row => row.outcome).sort()).toEqual(['action unfinished:owner notified', 'review exhausted']);
+    expect(sentToDan(t).map(m => m.text)).toEqual([expect.stringContaining('calendar entry and travel')]);
+  });
+
   it('keeps an unread watched change for scheduled reviews after four tries without forcing further wakes', async () => {
     const t = setup();
     await t.ready;
@@ -646,6 +670,10 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     }
     expect((await t.tick()).outcome).toBe('waiting');
     expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ attempts: 4, processedAt: null, outcome: 'watch unread' });
+    t.advance(48 * 60 * 60_000);
+    await t.tick();
+    expect((await t.queue.explain({ limit: 1 }))[0]).toMatchObject({ processedAt: expect.any(Date), outcome: 'watch unread expired' });
+    expect(t.gateway.wakes).toHaveLength(4);
   });
 
   it('coalesces explicitly digest-marked changes and defers overflow to the next window', async () => {
@@ -2056,7 +2084,7 @@ describe('priority screening before a wake', () => {
     it('starts no wake while every due event only waits, looks again at the first forced wake, then takes the waiting events along', async () => {
       const t = setup({ scorer: byClass({ mail: 35, news: 30 }) });
       await t.enqueue(news(1, t.now()));
-      expect(await t.tick()).toEqual({ outcome: 'waiting', claimed: 0, runId: undefined });
+      expect(await t.tick()).toEqual({ outcome: 'waiting', claimed: 0, runId:  });
       // 11:00 in Copenhagen: with only background events waiting, the next look is the 18:00 one.
       expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
 
@@ -2317,7 +2345,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
         };
       },
     };
-    const t = setup({ readWakeSources: (context, record) => readWakeSources([], context, undefined, record, google) });
+    const t = setup({ readWakeSources: (context, record) => readWakeSources([], context, , record, google) });
     await t.ready;
     await t.piStore.recordMessage({ ownerObjectId: owner, runId: 'earlier', sessionId: 's', messageId: '1', textHash: 'h', text: 'Invented earlier message' }, t.now(), signal());
     await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
@@ -2456,6 +2484,7 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);
     expect(t.gateway.wakes).toHaveLength(batch + 1);
+    if (batchSize === 10) process.stdout.write('REPLAY ' + input.source + ' ' + t.gateway.wakes[batch]!.estimatedInputTokens + '\n');
     // A wake with a mail event also carries the mail rule (#2412); everything else in it must fit the same envelope.
     expect(t.gateway.wakes[batch]!.estimatedInputTokens).toBeLessThanOrEqual(
       ESTIMATED_PROMPT_TOKENS + Math.ceil(Buffer.byteLength(defaultBrainInstructions) / 3) +

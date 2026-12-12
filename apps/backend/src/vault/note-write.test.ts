@@ -446,9 +446,9 @@ describe('natural-language Vault export intent', () => {
     const at = new Date('2026-11-27T09:00:00Z');
     const queue = createMemoryEventQueueStore();
     const prepare = jobQueue(queue, () => at);
-    const add = async (id: string, text: string) => {
+    const add = async (id: string, text: string, item = 1) => {
       const run: PiBrainRun = { runId: id, sent: [], wrote: [], looked: [] };
-      const args = { text, sourceRef: 'gmail-message:' + id };
+      const args = { text, item, sourceRef: 'gmail-message:' + id };
       expect(typeof jobFor(run, 'vault_task_create', args)).toBe('string');
       withWakeReadEvidence(run, 'mail_search', { messages: [{ id, threadId: 'source-1', receivedDateTime: at.toISOString() }] }, at);
       const job = jobFor(run, 'vault_task_create', args);
@@ -464,11 +464,18 @@ describe('natural-language Vault export intent', () => {
     const pending = await queue.peekDue(due, 2);
     expect(pending).toHaveLength(1);
     expect(JSON.stringify(pending)).not.toContain('Return the sample');
-    const retry = await add('second', 'Send the sample back');
+    await expect(add('second', 'Send the sample back')).rejects.toThrow(/same obligation/u);
+    expect(await queue.peekDue(due, 2)).toHaveLength(1);
+    // Compare against the actual saved wording before reconciling an equivalent request.
+    const retry = await add('second', 'Return the sample');
     expect(retry.result).toMatchObject({ commit: null });
     await retry.finish();
     expect(await queue.peekDue(due, 2)).toEqual([]);
     expect(write).toHaveBeenCalledOnce();
+    await expect(add('third', 'Complete the survey')).rejects.toThrow(/next unused item/u);
+    expect(await queue.peekDue(due, 2)).toHaveLength(1);
+    expect((await add('third', 'Complete the survey', 2)).result).toMatchObject({ commit: expect.any(String) });
+    expect(write).toHaveBeenCalledTimes(2);
   });
 
   it('lets a wake add its own task once, without an owner request or a reminder time, and only as a new task', async () => {

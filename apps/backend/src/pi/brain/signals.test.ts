@@ -23,6 +23,7 @@ import { memoryConversations, memoryVault, scriptedGateway, type ScriptedWake } 
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { createBrain } from './runner.js';
+import { jobFor } from './job.js';
 import { createBrainTools } from './tools.js';
 import { readWakeSources } from './wake-sources.js';
 
@@ -435,20 +436,34 @@ describe('a mail wake that cites its own mail, as the Gmail poll queues it', () 
     expect(t.pushes).toHaveLength(0);
   });
 
-  it('requires an explicit citation even alone and sends a doubtful question once across reworded retries', async () => {
+  it('cites a single matching event, deduplicates doubts about one message and leaves travel untouched', async () => {
     const answers: Array<{ outcome: string; result: Record<string, unknown> }> = [];
     const t = setup(async (wake, tell) => {
       answers.push(await tell({ ...message, evidenceSources: ['mail', 'calendar'] }));
       const eventIds = [printedEvent(wake.body, 'message.new').id];
-      for (const text of ['Does this require a reply?', 'Do you need to reply?']) {
-        answers.push(await tell({ ...message, text, eventIds, needs: 'unsure' }));
-      }
+      answers.push(await tell({ ...message, text: 'Does this require a reply?', needs: 'unsure' }));
+      answers.push(await tell({ ...message, text: 'Do you need to reply?', eventIds, needs: 'unsure' }));
+      expect(jobFor(wake.run, 'calendar_add_travel_buffer', {})).toMatch(/doubt/u);
     });
     await t.offer(mailEvent('message.new'));
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
     expect(answers).toMatchObject([{ outcome: 'refused' }, { outcome: 'ok' }, { outcome: 'ok', result: { push: 'existing' } }]);
     expect(t.conversations.proactiveReceipts.size).toBe(1);
     expect(t.pushes).toHaveLength(1);
+  });
+
+  it('can ask again about a different message in the same thread', async () => {
+    const t = setup(async (wake, tell) => {
+      for (const record of wake.run.evidence!.filter(e => e.origin === 'event')) {
+        await tell({ ...message, text: 'Is this date confirmed?', eventIds: [record.ref], needs: 'unsure' });
+      }
+    });
+    const first = mailEvent('message.new');
+    await t.offer(first);
+    await t.offer({ ...first, dedupeKey: 'gmail:later', material: 'later',
+      detail: { ...first.detail, messageId: 'later', ref: 'gmail-message:later' } });
+    await t.tick();
+    expect(t.conversations.proactiveReceipts.size).toBe(2);
   });
 
   it.each([

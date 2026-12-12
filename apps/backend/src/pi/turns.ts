@@ -23,6 +23,8 @@ export type MessageNeed = (typeof messageNeeds)[number];
 export interface PiBrainRun {
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   readonly reviewWatches?: boolean;
+  readonly mailContext?: boolean;
+  taskConflicts?: Map<string, () => Promise<void>>;
   readonly watchChanges?: readonly import('../proactive/events/types.js').QueuedEvent[];
   basis?: Map<string, import('./watch/picture.js').Basis>;
   readChanges?: Map<string, string>;

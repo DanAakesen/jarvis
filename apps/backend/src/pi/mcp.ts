@@ -10,6 +10,7 @@ import {
   type RegisteredTool, type ToolRegistry,
 } from '../core/tool-registry.js';
 import { azureToolPrefix, githubToolPrefix, type RemoteMcpBridge } from './remote-mcp.js';
+import { WAKE_TASK_CONFLICT } from '../vault/task-writes.js';
 import { compactLargeSchema } from './compact-schema.js';
 import { asksToReadRepositoryFile, providersNamedBy, searchJarvisTools, shortenToolDescription } from './tool-search.js';
 import {
@@ -302,10 +303,12 @@ async function runAction(
 }
 
 /** Chat never shows the capability-discovery operation selector; every channel uses this catalogue shape. A very large schema is sent with its repeated parts written once (compact-schema.ts). */
-function shapeSchema(tool: RegisteredTool): Readonly<Record<string, unknown>> {
-  if (tool.name !== 'get_system_health') return compactLargeSchema(tool.inputSchema);
+function shapeSchema(tool: RegisteredTool, wake: boolean): Readonly<Record<string, unknown>> {
+  const hidden = tool.name === 'get_system_health' ? ['operation']
+    : !wake && tool.name === 'calendar_create_event' ? ['journey', 'sourceRef'] : [];
+  if (!hidden.length) return compactLargeSchema(tool.inputSchema);
   const { properties, ...rest } = tool.inputSchema as { properties?: Record<string, unknown> };
-  return { ...rest, properties: Object.fromEntries(Object.entries(properties ?? {}).filter(([name]) => name !== 'operation')) };
+  return { ...rest, properties: Object.fromEntries(Object.entries(properties ?? {}).filter(([name]) => !hidden.includes(name))) };
 }
 
 /**
@@ -678,7 +681,7 @@ export function createPiMcpRoutes(options: {
       for (const tool of [...full, ...other]) grant.discovered.add(tool.name);
       return say({
         tool: 'find_tools', outcome: 'ok', result: {
-          tools: full.map(tool => ({ name: tool.name, description: tool.description, parameters: shapeSchema(tool) })),
+          tools: full.map(tool => ({ name: tool.name, description: tool.description, parameters: shapeSchema(tool, Boolean(grant.brain)) })),
           otherMatches: other.map(tool => ({ name: tool.name, description: shortenToolDescription(tool.description) })),
           ...notes(matches.length === 0),
         },
@@ -857,11 +860,23 @@ export function createPiMcpRoutes(options: {
               if (ahead.reused) actionReceiptId = ahead.id;
             }
           }
-          if (job && complete && outcome === 'ok' && isRecord(parsed.result) &&
-              (tool.name === 'vault_task_create' ? parsed.result.commit === null || typeof parsed.result.commit === 'string'
-                : parsed.result.status === 'completed' && !parsed.result.retryJourney)) {
-            await complete().catch(() => undefined);
-            if (job.eventRef) grant.brain?.incomplete?.delete(job.eventRef);
+          if (job && complete && grant.brain && isRecord(parsed.result)) {
+            const task = tool.name === 'vault_task_create';
+            const source = JSON.stringify([job.basis.source, job.basis.identity, job.basis.version]);
+            const reconciled = outcome === 'ok' && (task
+              ? parsed.result.commit === null || typeof parsed.result.commit === 'string'
+              : parsed.result.status === 'completed' && !parsed.result.retryJourney);
+            if (task && outcome === 'refused' && parsed.result.refused === WAKE_TASK_CONFLICT) {
+              // Keep the original handle until the same record is reconciled, even if it needs another ordinal.
+              (grant.brain.taskConflicts ??= new Map()).set(source, complete);
+            } else if (reconciled || outcome === 'refused') {
+              await complete().catch(() => undefined);
+              if (task && reconciled) {
+                await grant.brain.taskConflicts?.get(source)?.().catch(() => undefined);
+                grant.brain.taskConflicts?.delete(source);
+              }
+              if (job.eventRef) grant.brain.incomplete?.delete(job.eventRef);
+            }
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if ((outcome === 'ok' || outcome === 'refused' || (outcome === 'error' && !outcomeUnknown)) &&

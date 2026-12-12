@@ -85,6 +85,7 @@ const legSchema = {
   ],
 };
 const journeySchema = {
+  description: 'For a mail confirmation in a wake, supply both directions. Label estimates in summary. One call saves the entry and both missing legs. Retry with original evidence after interruption.',
   type: 'object', properties: { there: legSchema, back: legSchema }, required: ['there', 'back'], additionalProperties: false,
 };
 const createEventSchema = {
@@ -1156,10 +1157,12 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId. In a wake supply journey.there and journey.back too. Each is a missing leg with both places and times (label estimates in summary), or covered, not_needed, unknown_home or unknown_place. One call saves the entry and both missing legs. Retry with original evidence after interruption.',
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId.',
       inputSchema: {
         ...createEventSchema,
-        properties: { ...createEventSchema.properties, journey: journeySchema, mailThreadId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' } },
+        properties: { ...createEventSchema.properties, journey: journeySchema,
+          sourceRef: { type: 'string', description: 'For a non-mail commitment in a wake only, cite its verified record instead of mailThreadId.' },
+          mailThreadId: { type: 'string', pattern: '^[0-9A-Za-z_-]{1,128}$' } },
       },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
@@ -1204,10 +1207,12 @@ export function createGoogleModule(
         const checkOriginal = (prior: Record<string, unknown>) => {
           const when = eventTimes(prior, timeZone);
           if (prior.status === 'cancelled' || declinedByDan(prior) ||
-              object(object(prior.extendedProperties)?.private)?.[mailThreadProperty] !== threadId ||
-              when?.start.getTime() !== event.window.start.getTime() || when.end.getTime() !== event.window.end.getTime() ||
+              object(object(prior.extendedProperties)?.private)?.[mailThreadProperty] !== threadId) {
+            throw new ToolRefusal('Leave the removed or changed entry intact. If this mail is a new booking in the same thread, tell Dan in one line.');
+          }
+          if (when?.start.getTime() !== event.window.start.getTime() || when.end.getTime() !== event.window.end.getTime() ||
               prior.location !== event.body.location) {
-            throw new ToolRefusal('This entry was removed or changed. Recheck it and leave owner changes intact.');
+            throw new ToolRefusal('This thread already has a different time or place. Leave owner edits intact. If this mail is a new booking in the same thread, tell Dan in one line.');
           }
         };
         const result = await pendingActions.executeRequested({
@@ -1271,7 +1276,7 @@ export function createGoogleModule(
           try {
             const prior = await getCalendarEvent(google, ids[direction], signal);
             if (prior) {
-              journey[direction] = prior.status === 'cancelled' || declinedByDan(prior) ? 'conflict' : 'covered';
+              journey[direction] = prior.status === 'cancelled' || declinedByDan(prior) ? 'removed' : 'covered';
               continue;
             }
             const written = object(await addTravel.execute({

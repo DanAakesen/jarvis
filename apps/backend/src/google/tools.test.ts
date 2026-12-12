@@ -255,13 +255,23 @@ describe('repeating a write', () => {
     });
     const primary = String(events[0]!.id);
     const legs = travelLegIds(primary);
+    if (interrupted) events.find(e => e.id === legs.back)!.status = 'cancelled';
     const retry = await create(interrupted ? 1 : 2);
     expect(retry).toMatchObject({ outcome: 'ok', result: { eventId: primary, resumed: true, retryJourney: false,
-      journey: { there: interrupted ? 'added' : 'covered', back: 'covered' } } });
+      journey: { there: interrupted ? 'added' : 'covered', back: interrupted ? 'removed' : 'covered' } } });
+    if (interrupted) {
+      expect(receiptOutcome(declared('calendar_create_event'), booking, retry.result)).toMatchObject({
+        kind: 'changed', confirmation: expect.not.stringMatching(/return|conflict/u),
+      });
+    }
     expect(events.map(e => e.id).sort()).toEqual([primary, legs.there, legs.back].sort());
     expect(writes(calls).filter(c => c.method === 'PATCH')).toEqual([]);
     const again = await create(3);
     expect(receiptOutcome(declared('calendar_create_event'), booking, again.result)).toEqual({ kind: 'unchanged' });
+    const later = await call('calendar_create_event', { ...booking, startDateTime: '2026-12-27T09:00:00Z',
+      endDateTime: '2026-12-27T11:00:00Z', journey: { there: 'not_needed', back: 'not_needed' } },
+    null, '00000000-0000-4000-8000-000000000704');
+    expect(later).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('tell Dan in one line') } });
     expect(writes(calls)).toHaveLength(interrupted ? 4 : 3);
   });
 

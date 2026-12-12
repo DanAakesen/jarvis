@@ -183,7 +183,8 @@ export function createBrainComms(options: BrainCommsOptions) {
     // Use the ordinary atomic run/hash receipt. A paraphrase next week still refers to the same uncertainty.
     const subjects = evidence.map(entry => {
       const basis = entry.ref ? run.basis?.get(entry.ref) : undefined;
-      return [entry.source, basis?.identity ?? entry.identity ?? entry.ref] as const;
+      return [entry.source, basis?.identity ?? entry.identity ?? entry.ref,
+        basis?.version ?? entry.materialHash ?? entry.ref] as const;
     });
     const main = subjects.find(([source]) => source === 'mail') ?? subjects[0];
     const doubt = input.needs === 'unsure' && main?.[1] && !watchFinding && !input.actionIds?.length

@@ -103,15 +103,13 @@ export function wakeDecisions(text: string) {
 export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
   const trimmed = text.trim();
   const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(trimmed)?.[1] ?? trimmed;
-  if (!json.startsWith('{')) return { text: trimmed };
-
   try {
     const result = JSON.parse(json) as { title?: unknown; message?: unknown };
-    if (typeof result.message !== 'string') return { text: '' };
+    if (typeof result?.message !== 'string') return { text: '' };
     const notificationTitle = typeof result.title === 'string' ? result.title.trim() : '';
     return { text: result.message.trim(), ...(notificationTitle ? { notificationTitle } : {}) };
   } catch {
-    return { text: '' };
+    return { text: trimmed };
   }
 }
 
