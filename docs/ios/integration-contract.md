@@ -482,7 +482,7 @@ The Watch reads and writes through the paired iPhone, except dictation: it uploa
 
 ## 18. Dictate
 
-Dictate files one thing the owner said as a task, a note or an order to Jarvis, without asking which; the client shows the `summary` and offers Undo. The client transcribes first (on device, or with the transcribe routes in [section 17](#17-apple-watch)) and sends the text. Both routes take the normal owner bearer like `/vault/watch-tasks`: the Watch goes through the paired iPhone, and widgets and controls use the app's session. The Watch `jw.` credential is not accepted here. See the [Dictate service](../../apps/backend/src/vault/dictate-capture.ts) and the [Vault routes](../../apps/backend/src/vault/index.ts).
+Dictate files one thing the owner said as a task, a note or an order to Jarvis, without asking which; the client shows the `summary` and offers Undo. The client transcribes first (on device, or with the transcribe routes in [section 17](#17-apple-watch)) and sends the text. Both routes take the normal owner bearer like `/vault/watch-tasks`: the Watch goes through the paired iPhone, and widgets and controls use the app's session. The Watch `jw.` credential is not accepted here. The iPhone sends from Home (`JarvisCaptureClient` in JarvisCore): the Dictate widget, Lock Screen circle and Control Centre control open the app with `jarvis-widget://dictate`, and the app captures with its own session. See the [Dictate service](../../apps/backend/src/vault/dictate-capture.ts) and the [Vault routes](../../apps/backend/src/vault/index.ts).
 
 | Screen action | Existing route and contract |
 |---|---|

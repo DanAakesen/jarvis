@@ -3,7 +3,7 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-/// The Lock Screen widgets: the next entry, the tasks left today, the Factory and Talk. They draw in the system's
+/// The Lock Screen widgets: the next entry, the tasks left today, the Factory, Talk and Dictate. They draw in the system's
 /// vibrant style, so colour carries no meaning here; every line reads on its own.
 private enum JarvisLockCopy {
     /// "Planning · 13:00".
@@ -155,6 +155,30 @@ struct JarvisLockTalkWidgetView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(JarvisWidgetCopy.talk.text(language: .default))
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
+    }
+}
+
+/// Dictate: one glyph; a tap opens Home already listening for one capture.
+struct JarvisLockDictateWidgetView: View {
+    var body: some View {
+        JarvisIcon(.waveformBadgePlus)
+            .font(JarvisWidgetType.text(22, .semibold))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(JarvisWidgetCopy.dictate.text(language: .default))
+            .containerBackground(for: .widget) { AccessoryWidgetBackground() }
+    }
+}
+
+/// The Control Centre control that opens Home already listening for one Dictate capture (#2301).
+struct JarvisDictateControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "jarvis.control.dictate") {
+            ControlWidgetButton(action: OpenURLIntent(JarvisWidgetLink.url(for: .dictate))) {
+                Label(JarvisWidgetCopy.dictate.text(language: .default),
+                      systemImage: JarvisIconName.waveformBadgePlus.rawValue)
+            }
+        }
+        .displayName(LocalizedStringResource(stringLiteral: JarvisWidgetCopy.dictate.text(language: .default)))
     }
 }
 

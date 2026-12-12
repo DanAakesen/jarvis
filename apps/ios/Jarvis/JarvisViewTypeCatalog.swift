@@ -78,6 +78,8 @@ enum JarvisViewTypeCatalog {
         ("JarvisDelta", { JarvisDelta.Body.self }),
         ("JarvisDeploymentsSettingsView", { JarvisDeploymentsSettingsView.Body.self }),
         ("JarvisDetailRow", { JarvisDetailRow.Body.self }),
+        ("JarvisDictateButton", { JarvisDictateButton.Body.self }),
+        ("JarvisDictateStatus", { JarvisDictateStatus.Body.self }),
         ("JarvisDivider", { JarvisDivider.Body.self }),
         ("JarvisDotGrid", { JarvisDotGrid.Body.self }),
         ("JarvisDotWeek", { JarvisDotWeek.Body.self }),

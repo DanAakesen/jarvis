@@ -32,6 +32,29 @@ struct JarvisHomeSmallWidgetView: View {
     }
 }
 
+/// Dictate (small): one button. A tap opens Home already listening; Jarvis files what was said as a task, a note or
+/// an order (#2301). It draws nothing from the snapshot.
+struct JarvisDictateWidgetView: View {
+    var body: some View {
+        let language = JarvisAppLanguage.default
+        VStack(alignment: .leading, spacing: 0) {
+            JarvisWidgetHeader(title: "Jarvis")
+            Spacer(minLength: 0)
+            Text(JarvisWidgetCopy.dictateHint.text(language: language))
+                .font(JarvisWidgetType.text(12))
+                .foregroundStyle(JarvisWidgetTone.inkMuted)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+            JarvisWidgetOpenButton(topic: .dictate) {
+                JarvisWidgetPill(icon: .waveformBadgePlus, title: JarvisWidgetCopy.dictate.text(language: language),
+                                 isPrimary: true)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .jarvisWidgetSurface()
+    }
+}
+
 /// The agenda part of Today and Day: the entries, or one line that says why there are none. The tasks, approvals and
 /// health line around it show from what is cached and never wait on the calendar.
 private struct JarvisAgendaSection<Content: View>: View {
