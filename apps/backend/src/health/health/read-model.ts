@@ -143,7 +143,7 @@ export class HealthReadModel {
     const result = await healthSqlQuery<{ id: string; occurredAt: string }>(request, `
       SELECT TOP (@limit) id, meal_name AS name, meal_type AS mealType, occurred_at AS occurredAt,
         energy_kcal AS kcal, protein_grams AS protein, carbohydrates_grams AS carbs,
-        fat_grams AS fat, fiber_grams AS fiber, confidence
+        fat_grams AS fat, fiber_grams AS fiber, confidence, capture_method AS captureMethod
       FROM daily.nutrition_meals
       CROSS APPLY (VALUES (CONVERT(datetimeoffset, occurred_at))) t(occurred)
       WHERE owner_object_id=@owner AND deleted_at IS NULL
