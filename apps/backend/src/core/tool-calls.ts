@@ -14,11 +14,6 @@ export interface ToolCallRecord {
   readonly outcome: ToolCallOutcome;
 }
 
-export interface CodexToolUsageCount {
-  readonly tool: 'web_research';
-  readonly count: string;
-}
-
 export interface HealthMcpAuditRecord {
   readonly requestId: string;
   readonly tool: 'read_nutrition' | 'lookup_food' | 'log_food' | 'correct_food' | 'delete_food' | 'read_food_preferences' | 'manage_saved_food';
@@ -29,7 +24,6 @@ export interface HealthMcpAuditRecord {
 export interface ToolCallStore {
   record(call: ToolCallRecord): Promise<void>;
   recordHealthMcp?(call: HealthMcpAuditRecord): Promise<void>;
-  listCodexToolCalls?(from: Date, to: Date): Promise<CodexToolUsageCount[]>;
 }
 
 /** Only facts the iPhone can return in the lookup receipt, independent of presenting the card. */
@@ -212,7 +206,7 @@ export function confirmToolCall(
       if (action?.status === 'cancelled') return 'Cancelled. No Gmail change was made.';
     }
     if (tool.startsWith('calendar_')) {
-      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown } | null;
+      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown; replayed?: unknown; travel?: unknown } | null;
       if (change?.replayed === true) return 'Already handled; nothing was changed.';
       if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
       if (change?.status === 'completed' && change.changed === false &&
@@ -220,6 +214,11 @@ export function confirmToolCall(
         return change.detail;
       }
       if (change?.status === 'completed') {
+        // The place can be saved even when travel conflicts or is unverified. Keep both outcomes.
+        if (tool === 'calendar_update_event' && change.travel && context?.receipt) {
+          const settled = receiptOutcome(context.receipt, context.input, result);
+          if (settled.kind !== 'unchanged') return settled.confirmation;
+        }
         return Array.isArray(change.items) && change.items.length > 1
           ? change.items.length === 2
             ? 'Both are in your calendar.'

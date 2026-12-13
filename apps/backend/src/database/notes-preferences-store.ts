@@ -1,8 +1,9 @@
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
+import { renameTaskEvidence } from './proactive-store.js';
 import {
   applyNotesPreferences, applyPreferenceOperations, emptyNotesPreferences, publicNotesPreferences,
-  type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
+  createRenameJournal, type RenameJournal, type NotesPreferencesStore, type StoredNotesPreferences, type VaultPreferenceChange,
 } from '../vault/notes-preferences.js';
 
 function decode(row?: { state_json: string }): StoredNotesPreferences {
@@ -10,9 +11,10 @@ function decode(row?: { state_json: string }): StoredNotesPreferences {
 }
 
 export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPreferencesStore & {
+  renameJournal(owner: string): RenameJournal;
   reconcile(owner: string, operation: VaultPreferenceChange): Promise<void>;
 } {
-  async function modify(owner: string, apply: (state: StoredNotesPreferences) => boolean) {
+  async function modify(owner: string, apply: (state: StoredNotesPreferences, transaction: sql.Transaction) => boolean | Promise<boolean>) {
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
     try {
@@ -21,7 +23,7 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
         'SELECT state_json FROM dbo.notes_preferences WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id = @owner',
       );
       const state = decode(existing.recordset[0]);
-      if (apply(state)) {
+      if (await apply(state, transaction)) {
         await transaction.request().input('owner', sql.UniqueIdentifier, owner).input('state', sql.NVarChar(sql.MAX), JSON.stringify(state))
           .query(existing.recordset.length
             ? 'UPDATE dbo.notes_preferences SET state_json = @state WHERE owner_object_id = @owner'
@@ -34,11 +36,22 @@ export function createNotesPreferencesStore(pool: sql.ConnectionPool): NotesPref
       throw error;
     }
   }
+  async function load(owner: string) {
+    const row = await databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner)
+      .query<{ state_json: string }>('SELECT state_json FROM dbo.notes_preferences WHERE owner_object_id = @owner');
+    return decode(row.recordset[0]);
+  }
   return {
+    renameJournal(owner) {
+      return createRenameJournal(
+        () => load(owner),
+        apply => modify(owner, (state, transaction) => apply(state, async intent => {
+          await renameTaskEvidence(transaction, owner, [intent], intent.versions);
+        })),
+      );
+    },
     async read(owner) {
-      const row = await databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner)
-        .query<{ state_json: string }>('SELECT state_json FROM dbo.notes_preferences WHERE owner_object_id = @owner');
-      return publicNotesPreferences(decode(row.recordset[0]));
+      return publicNotesPreferences(await load(owner));
     },
     async apply(owner, change) {
       const state = await modify(owner, current => applyNotesPreferences(current, change));

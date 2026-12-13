@@ -11,6 +11,9 @@ import { createConversationModule } from '../core/conversation.js';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
+import { createGoogleModule, travelLegIds } from '../google/tools.js';
+import { createFakeGoogle } from './conformance/groups/google-fake.testkit.js';
+import { NOW, TIME_ZONE, googleSeed } from './conformance/groups/google-seed.testkit.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const secret = 'A'.repeat(43);
@@ -20,13 +23,15 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
 
-function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsServer) {
+function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsServer, calendar?: ReturnType<typeof createGoogleModule>) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
   const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
-  const store = { saveVoiceWindow, getMessageSessionId: async () => '7', getSession: async () => ({ channel }) } as unknown as ConversationStore;
+  const store = { saveVoiceWindow, getMessageSessionId: async () => '7', getSession: async () => ({ channel }),
+    getHistory: async () => ({ messages: [{ id: '42', sessionId: '7', role: 'dan', text: 'At the Invented Hall.', at: NOW }] }),
+  } as unknown as ConversationStore;
   const app = buildApp(config, undefined, {
-    modules: [coreModule, createConversationModule(),
+    modules: [coreModule, createConversationModule(), ...(calendar ? [calendar] : []),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250 }) }],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store,
@@ -111,6 +116,54 @@ describe('show_in_chat through the PI door', () => {
 });
 
 describe('Apple Maps through the shared PI door', () => {
+  it('uses the phone route after a place search to add the missing drive and keeps only that map', async () => {
+    const arriveBy = '2026-11-24T10:00:00+01:00';
+    const seed = googleSeed();
+    seed.events = [{ id: 'visit', summary: 'Visit', status: 'confirmed', start: { dateTime: arriveBy },
+      end: { dateTime: '2026-11-24T11:00:00+01:00' } }];
+    const google = createFakeGoogle({ seed, down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
+      owner: { name: 'Owner', email: 'owner@example.test' } });
+    const { app, registry, tool } = setup('chat', undefined, createGoogleModule(google.client, { timeZone: TIME_ZONE, now: () => NOW }));
+    const owner = config.auth.ownerObjectId;
+    const { turn } = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    const call = async (name: string, args: Json) => {
+      await tool('find_tools', { turn, query: name });
+      return tool('call_tool', { turn, name, arguments: args });
+    };
+    const headers = { authorization: 'Bearer a.b.c' };
+    let routeId: string | undefined;
+    const phone = app.workspaceCommands.connect(owner, (event, data) => {
+      if (event !== 'workspace-command' || data.command.operation !== 'apple-maps') return true;
+      const { commandId } = data.command;
+      const route = 'arriveBy' in data.command;
+      queueMicrotask(async () => {
+        app.workspaceCommands.acknowledge(owner, phone.sessionId, commandId, true, undefined, undefined, { matches: 1 });
+        if (!route) return;
+        routeId = commandId;
+        await app.inject({ method: 'PUT', url: '/now/workspace/maps/' + commandId, headers,
+          payload: { sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
+            places: [{ name: 'Invented Hall', address: 'Example Way 3', latitude: 55, longitude: 9, travelSeconds: 600 }] } });
+      });
+      return true;
+    });
+    await app.inject({ method: 'POST', url: '/now/workspace/state', headers, payload: { sessionId: phone.sessionId,
+      windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } } });
+    expect(await call('apple_maps', { query: 'Invented Town', searchOnly: true })).toMatchObject({ result: { cardDisplay: 'attached' } });
+    const location = 'Invented Hall';
+    const route = await call('apple_maps', { query: location, arriveBy, bufferMinutes: 2 });
+    expect(route.result.route).toMatchObject({ mode: 'driving', durationSeconds: 600, leaveBy: '2026-11-24T08:48:00.000Z' });
+    expect(JSON.stringify(route)).not.toMatch(/Example Way|latitude|jpeg/);
+    const update = await call('calendar_update_event', { eventId: 'visit', location });
+    expect(update).toMatchObject({ result: { status: 'completed', travel: { status: 'completed' } },
+      confirmation: expect.stringContaining('added travel') });
+    expect(google.event('visit')?.location).toBe(location);
+    expect(google.event(travelLegIds('visit').there)).toMatchObject({
+      start: { dateTime: '2026-11-24T08:48:00.000Z' }, end: { dateTime: '2026-11-24T09:00:00.000Z' },
+    });
+    expect(app.chatBlocks.take('7')).toMatchObject([{ data: { view: { data: { lookupId: routeId } } } }]);
+    google.assertServed();
+  });
+
   // The server is configured but never asked: every lookup here needs the iPhone, so the device path is unchanged.
   const unusedServer: AppleMapsServer = { route: () => { throw new Error('server called'); }, search: () => { throw new Error('server called'); } };
 
@@ -255,7 +308,12 @@ describe('Apple Maps through the shared PI door', () => {
     const phone = app.workspaceCommands.connect(owner, (event, data) => {
       if (!isNowSseEvent({ event, data }) || event !== 'workspace-command') return true;
       commands.push(data.command);
-      queueMicrotask(() => { void post('/now/workspace/commands/' + data.command.commandId + '/ack', { sessionId: phone.sessionId, applied: true, mapReceipt: { matches: 1 } }); });
+      queueMicrotask(async () => {
+        await post('/now/workspace/commands/' + data.command.commandId + '/ack', { sessionId: phone.sessionId, applied: true, mapReceipt: { matches: 1 } });
+        await app.inject({ method: 'PUT', url: '/now/workspace/maps/' + data.command.commandId, headers: { authorization: 'Bearer a.b.c' },
+          payload: { sessionId: phone.sessionId, jpeg: '/9j/AAAAAAAAAAAA/9k=', expiresAt: Date.now() + 60_000,
+            places: [{ name: 'Invented Office', address: '', latitude: 55, longitude: 9 }] } });
+      });
       return true;
     });
     await post('/now/workspace/state', { sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } });
@@ -265,6 +323,7 @@ describe('Apple Maps through the shared PI door', () => {
 
     const fromPhone = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: lookup });
     expect(fromPhone).toMatchObject({ outcome: 'ok', result: { source: 'iphone', matches: 1, cardDisplay: 'attached' } });
+    expect(fromPhone.result.route).toBeUndefined();
     expect(commands[0]).toMatchObject({ ...lookup, operation: 'apple-maps', target: 'phone' });
     expect(app.chatBlocks.take('7')).toMatchObject([{ type: 'view', data: { view: { renderer: 'map' } } }]);
     expect(server.route).not.toHaveBeenCalled();

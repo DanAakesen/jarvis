@@ -42,6 +42,8 @@ export type Item = {
   dueAt: string | null;
   evidence: { source: SourceId; label: string; observedAt: string; task?: {path:string; version:string} }[];
   state: 'new' | 'seen' | 'dismissed' | 'snoozed';
+  /** Independent of Inbox disposition. Older clients have a closed enum for state. */
+  conversationState?: 'asked_in_chat';
   snoozedUntil: string | null;
   feedback: 'useful' | 'wrong' | null;
   fewerLikeThis?: boolean;

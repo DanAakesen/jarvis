@@ -242,7 +242,7 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
         try {
           await request.server.workspaceCommands.execute(ownerId, command, signal);
         } catch (error) {
-          // The page refuses an update for a window that is not open: open the app the way weather and research do.
+          // The page refuses an update for a window that is not open: open the app the way weather does.
           if (!(error instanceof ToolRefusal) || !request.server.workspaceCommands.isConnected(ownerId)) throw error;
           await request.server.workspaceCommands.execute(ownerId, { ...command, commandId: randomUUID(), operation: 'create' }, signal);
           opened = true;

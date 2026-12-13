@@ -4,6 +4,7 @@ import {
 } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
 import { finalizeChatBlock, VoiceWindowArchiveFailure } from './chat-blocks.js';
+import { chatTravel, leaveBy } from './chat-travel.js';
 import { appleMapsMatchSummary } from './tool-calls.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { windowsTurn } from './windows-origin.js';
@@ -64,6 +65,9 @@ async function serverLookup(input: AppleMapsSearch, request: FastifyRequest, sig
     ...(input.bufferMinutes !== undefined ? { bufferMinutes: input.bufferMinutes } : {}),
   }, signal);
   if (!found) return { source: 'server' as const, matches: 0, reason: 'no_matches' as const, presentation: 'No route to show.' };
+  chatTravel.getStore()?.lookups.set(randomUUID(), { search: input, seconds: found.route.durationSeconds,
+    ...(found.route.to.address ? { address: found.route.to.address } : {}),
+    ...(found.route.leaveBy ? { departure: found.route.leaveBy } : {}) });
   return { source: 'server' as const, matches: 1, ...found, presentation: 'Open the route in Apple Maps with mapsUrl.' };
 }
 
@@ -77,7 +81,7 @@ export const appleMapsTool: JarvisTool = {
     'Use searchOnly for an unrestricted place lookup. For directions send a destination, driving or walking mode, and optional arriveBy and bufferMinutes. For a choice send lookupId and one-based ordinal.',
     'Report the origin source only when returned. For needs_origin on a current-location request, suggest enabling Precise Location for Jarvis or using a starting address. For a manual origin, ask for the full starting address.',
     'A route with an origin, or a searchOnly lookup without one, can be answered by the Jarvis server without an iPhone when it has an Apple Maps key (source server): it returns the route distance, duration and leaveBy, or up to three places, with mapsUrl. Give those facts and always the mapsUrl link that opens Apple Maps.',
-    'For source iphone, the iPhone renders the map and speaks Voice results locally. Report only the receipt.',
+    'For source iphone, use Chat route times when returned. The phone shows the map and speaks Voice results.',
   ].join(' '),
   inputSchema: appleMapsQuerySchema,
   sensitive: true,
@@ -104,7 +108,21 @@ export const appleMapsTool: JarvisTool = {
       throw new ToolRefusal('The iPhone could not verify which matching business was closest.');
     }
     let display: MapPresentation = { presentation: 'No places to show.' };
+    const turn = chatTravel.getStore();
+    const search = 'query' in input ? input : turn?.lookups.get(input.lookupId)?.search;
+    const routes: { ordinal: number; mode: string; durationSeconds: number; arriveBy?: string; leaveBy?: string }[] = [];
+    let timingUnconfirmed = false;
     if (receipt.matches > 0) {
+      if (turn && search && !search.nearby && !search.nearest) {
+        const times = search.searchOnly ? undefined : await request.server.mapTravelSeconds(lookupId, signal);
+        timingUnconfirmed = !search.searchOnly && !times;
+        for (const [index, durationSeconds] of times?.entries() ?? []) {
+          if (durationSeconds === undefined) continue;
+          routes.push({ ordinal: index + 1, mode: search.mode ?? 'driving', durationSeconds,
+            ...(search.arriveBy ? { arriveBy: search.arriveBy, leaveBy: leaveBy(Date.parse(search.arriveBy), durationSeconds, search.bufferMinutes) } : {}) });
+        }
+        turn.lookups.set(lookupId, { search, ...(receipt.matches === 1 && routes[0] ? { seconds: routes[0].durationSeconds } : {}) });
+      }
       try {
         display = await present({ lookupId, ...('query' in input ? { request: input } : {}) }, receipt, voice, request, signal);
       } catch (error) {
@@ -113,6 +131,8 @@ export const appleMapsTool: JarvisTool = {
         else display = { presentation: 'The map could not be shown.' };
       }
     }
-    return { source: 'iphone', ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), ...display };
+    return { source: 'iphone', ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), ...display,
+      ...(routes.length ? receipt.matches === 1 ? { route: routes[0] } : { routes } : {}),
+      ...(timingUnconfirmed ? { timing: 'Phone has not shared timing yet.' } : {}) };
   },
 };

@@ -197,9 +197,8 @@ export function createRemoteMcpBridge(options: {
       name: `${options.prefix}${tool.name}`,
       description: `${options.label}: ${tool.description ?? tool.name}`,
       inputSchema: tool.inputSchema ?? { type: 'object' },
-      ...(tool.annotations?.readOnlyHint === true ? { execution: { defaultEffect: 'read' as const } }
-        : tool.annotations?.readOnlyHint === false || tool.annotations?.destructiveHint === true
-          ? { execution: { defaultEffect: 'action' as const } } : {}),
+      execution: { defaultEffect: tool.annotations?.readOnlyHint === true && tool.annotations.destructiveHint !== true
+        ? 'read' as const : 'action' as const },
       moduleId: 'github',
       execute: async () => { throw new Error('Remote tools run through the bridge'); },
     }));

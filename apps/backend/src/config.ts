@@ -29,7 +29,6 @@ export interface BackendConfig {
   pi?: { agentName: string; mcpSecret: string; monthlyCapDkk: number; githubToken?: string; azureMcp?: { url: string; clientId: string } };
   foundryProjectEndpoint?: string;
   foundryMemoryEmbeddingDeploymentName?: string;
-  codexToolModel: string;
   githubAppId?: string;
   googleTimeZone?: string;
   /** Google Drive caps (#2414): largest file read or filed, PDF pages read per file and bytes downloaded per UTC day. */
@@ -37,6 +36,8 @@ export interface BackendConfig {
   /** Web search: the Tavily key (absent means the tool reports itself unavailable) and the monthly and daily provider credit caps. */
   webSearch: { tavilyApiKey?: string; monthlyCreditCap: number; dailyCreditCap: number };
   monthlyBudgetResourceId?: string;
+  /** GitHub billing for Usage (#2300): the fine-grained token it reads with (JARVIS_PI_GITHUB_TOKEN) and optional overrides of the published plan allowances; nothing requires them. */
+  githubUsage?: { token?: string; included: { premiumRequests?: number; actionsComputeUsd?: number; storageGb?: number } };
   pushEnabled: boolean;
   proactiveEnabled: boolean;
   proactiveTodoWritesEnabled: boolean;
@@ -226,10 +227,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (foundryRunnerAgentName !== undefined && !/^[A-Za-z0-9._-]{1,128}$/u.test(foundryRunnerAgentName)) {
     throw new ConfigurationError('FOUNDRY_RUNNER_AGENT_NAME must be a valid agent name');
   }
-  const codexToolModel = env.JARVIS_CODEX_TOOL_MODEL ?? 'gpt-6.2-sol';
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/u.test(codexToolModel) || codexToolModel === 'gpt-6.1-sol') {
-    throw new ConfigurationError('JARVIS_CODEX_TOOL_MODEL must be a supported ChatGPT Codex model');
-  }
   const githubAppId = env.GITHUB_APP_ID;
   if (githubAppId !== undefined && !/^[1-9][0-9]{0,19}$/u.test(githubAppId)) {
     throw new ConfigurationError('GITHUB_APP_ID must be a positive decimal identifier');
@@ -305,6 +302,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     !/^\/subscriptions\/[\da-f-]+\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.Consumption\/budgets\/[a-z\d._()-]+$/iu.test(monthlyBudgetResourceId)) {
     throw new ConfigurationError('JARVIS_MONTHLY_BUDGET_RESOURCE_ID must be an Azure budget resource ID');
   }
+  const githubIncluded = (name: string, setting: string | undefined): number | undefined => {
+    if (setting === undefined || setting === '') return undefined;
+    const value = Number(setting);
+    if (!/^\d+(\.\d+)?$/u.test(setting) || !(value > 0) || value > 1_000_000) {
+      throw new ConfigurationError(`${name} must be a positive number of at most 1000000`);
+    }
+    return value;
+  };
+  const githubUsageIncluded = {
+    premiumRequests: githubIncluded('JARVIS_GITHUB_INCLUDED_PREMIUM_REQUESTS', env.JARVIS_GITHUB_INCLUDED_PREMIUM_REQUESTS),
+    actionsComputeUsd: githubIncluded('JARVIS_GITHUB_INCLUDED_ACTIONS_COMPUTE_USD', env.JARVIS_GITHUB_INCLUDED_ACTIONS_COMPUTE_USD),
+    storageGb: githubIncluded('JARVIS_GITHUB_INCLUDED_STORAGE_GB', env.JARVIS_GITHUB_INCLUDED_STORAGE_GB),
+  };
+  const githubUsage = piGithubToken !== undefined || Object.values(githubUsageIncluded).some(value => value !== undefined)
+    ? {
+      ...(piGithubToken ? { token: piGithubToken } : {}),
+      included: Object.fromEntries(Object.entries(githubUsageIncluded).filter(([, value]) => value !== undefined)),
+    } : undefined;
   const healthSetting = env.JARVIS_HEALTH_ENABLED ?? env.JARVIS_DAILY_ENABLED;
   if (healthSetting !== undefined && healthSetting !== 'true' && healthSetting !== 'false') {
     throw new ConfigurationError('JARVIS_HEALTH_ENABLED must be true or false');
@@ -342,12 +357,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(pi === undefined ? {} : { pi }),
     ...(foundryProjectEndpoint === undefined ? {} : { foundryProjectEndpoint }),
     ...(foundryMemoryEmbeddingDeploymentName === undefined ? {} : { foundryMemoryEmbeddingDeploymentName }),
-    codexToolModel,
     ...(githubAppId === undefined ? {} : { githubAppId }),
     webSearch: { ...(tavilyApiKey ? { tavilyApiKey } : {}), monthlyCreditCap: webSearchMonthlyCreditCap, dailyCreditCap: webSearchDailyCreditCap },
     ...(googleTimeZone === undefined ? {} : { googleTimeZone }),
     googleDrive,
     ...(monthlyBudgetResourceId === undefined ? {} : { monthlyBudgetResourceId }),
+    ...(githubUsage === undefined ? {} : { githubUsage }),
     pushEnabled: env.JARVIS_PUSH_ENABLED === 'true',
     proactiveEnabled: env.JARVIS_PROACTIVE_ENABLED === 'true',
     proactiveTodoWritesEnabled: env.JARVIS_PROACTIVE_TODO_WRITES_ENABLED === 'true',

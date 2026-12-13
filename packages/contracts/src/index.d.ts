@@ -326,7 +326,7 @@ export const healthQuerySchema: Readonly<Record<string, unknown>>;
 export function isHealthQuery(value: unknown): value is HealthQuery;
 
 export const generatedViewVersion: 1;
-export const modelRoles: readonly ['chat', 'vision', 'research', 'image', 'voice', 'embedding', 'codex', 'copilot'];
+export const modelRoles: readonly ['chat', 'vision', 'image', 'voice', 'embedding', 'codex', 'copilot'];
 export type ModelRole = typeof modelRoles[number];
 export const reasoningEfforts: readonly ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 export type ReasoningEffort = typeof reasoningEfforts[number];
@@ -396,12 +396,6 @@ export const homeLocationSettingsSchema: Readonly<{
 export const researchSettingsBounds: Readonly<{
   maxSources: Readonly<{ minimum: 1; maximum: 50 }>;
   timeoutSeconds: Readonly<{ minimum: 1; maximum: 320 }>;
-}>;
-export const researchSettingsSchema: Readonly<{
-  type: 'object';
-  minProperties: 1;
-  additionalProperties: false;
-  properties: Readonly<Record<keyof ResearchSettings, Readonly<Record<string, unknown>>>>;
 }>;
 export interface TimeoutSettings {
   toolTimeoutSeconds: number;
@@ -769,17 +763,6 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'context-panel'; action: 'open'; view?: GeneratedView }
   | { commandId: string; operation: 'context-panel'; action: 'close' | 'toggle' });
 
-export interface WebResearchSource {
-  title: string;
-  url: string;
-  retrievedAt: string;
-}
-
-export interface WebResearchResult {
-  answer: string;
-  sources: WebResearchSource[];
-}
-
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
 export type UsagePeriod = 'today' | '7d' | '30d' | '90d' | 'all' | 'current_month' | 'last_month';
@@ -813,7 +796,7 @@ export interface UsageCostTotal {
 }
 
 export interface UsageToolCallCount {
-  tool: 'research' | 'web_research' | 'search_web' | 'image_generation';
+  tool: 'search_web' | 'image_generation';
   count: string;
   costStatus: 'unverified';
 }
@@ -836,7 +819,7 @@ export interface UsageReport {
   monthlyCostTotals: UsageCostTotal[];
   toolCalls: UsageToolCallCount[];
   roleCoverage: UsageRoleCoverage[];
-  codexToolCallsToday: { tool: 'web_research'; count: string }[] | null;
+  codexToolCallsToday: null;
   truncated: boolean;
 }
 
@@ -994,8 +977,6 @@ export function isChatBlock(
   options: { stored: false; trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): value is ChatBlockInput;
 export const workspaceCommandSchema: Readonly<Record<string, unknown>>;
-export const webResearchResultSchema: Readonly<Record<string, unknown>>;
-export function isWebResearchResult(value: unknown): value is WebResearchResult;
 export function isWorkspaceCommand(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
@@ -1011,13 +992,13 @@ export function workspaceCommandProblems(
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): WorkspaceCommandProblem[];
 
-export type BackgroundJobKind = 'research' | 'image' | 'html_app' | 'embedding' | 'proactive';
+export type BackgroundJobKind = 'image' | 'html_app' | 'embedding' | 'proactive';
 export type BackgroundJobStatus = 'running' | 'done' | 'failed' | 'cancelled';
 export type BackgroundJobResultDelivery = 'pending' | 'unknown' | 'failed' | 'delivered';
 /** A slow Jarvis task running in the background; the shell shows it as a job chip until its window is ready. */
 export interface BackgroundJob {
   jobId: string;
-  kind: BackgroundJobKind;
+  kind: BackgroundJobKind | 'research'; // Read historical rows without making this a startable kind.
   /** Short title, 3-6 words, at most 80 characters. */
   title: string;
   status: BackgroundJobStatus;
@@ -1028,9 +1009,9 @@ export interface BackgroundJob {
   detail?: string;
   /** Workspace view that holds the result; present when status is done. */
   viewId?: string;
-  /** Owner-authorized Folio entry for a saved research report. */
+  /** Owner-authorized Folio entry for a saved result. */
   resultId?: string;
-  /** Acknowledged Workspace delivery state for a saved research report. */
+  /** Acknowledged Workspace delivery state for a saved result. */
   resultDelivery?: BackgroundJobResultDelivery;
   startedAt: string;
   updatedAt: string;
@@ -1180,7 +1161,7 @@ export interface PhoneStatus {
 }
 
 export const systemSmokeCheckIds: readonly [
-  'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',
+  'google', 'github_app', 'vault', 'foundry.embeddings', 'pc_bridge', 'agent_contract',
   'chat_canary', 'chat_identity', 'chat_capabilities', 'chat_github_read', 'chat_jobs',
   'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ];
@@ -1234,7 +1215,7 @@ export interface SystemHealthComponent {
   status: SystemStatusValue;
   detail: string;
   checkedAt: string | null;
-  recovery: { tool: 'retry_job' | 'renew_credential' | 'get_deployment_status' | 'get_work_status';
+  recovery: { tool: 'renew_credential' | 'get_deployment_status' | 'get_work_status';
     description: string }[];
 }
 export interface SystemHealth {
@@ -1379,7 +1360,7 @@ export type FailureKind =
   | 'not_set_up' | 'allowance_used' | 'sign_in_failed' | 'agent_missing' | 'service_busy' | 'service_problem'
   | 'unreachable' | 'no_answer_in_time' | 'no_conversation' | 'no_reply_stream' | 'cut_off' | 'cut_off_clean' | 'reply_not_written'
   | 'took_too_long' | 'took_too_long_clean' | 'still_answering' | 'cannot_see_frame' | 'no_reply' | 'stopped'
-  | 'reply_too_long' | 'did_not_catch' | 'research_failed';
+  | 'reply_too_long' | 'did_not_catch';
 export const failureCopy: Readonly<Record<FailureKind, Readonly<{ chat: string; voice: string }>>>;
 /** The words the web client itself uses when it cannot finish a turn; the server never sends these. */
 export type ClientFailureKind = 'lost_connection' | 'lost_track' | 'unreadable_reply' | 'not_sent' | 'not_saved';

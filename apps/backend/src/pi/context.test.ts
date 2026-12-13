@@ -46,11 +46,11 @@ describe('the trusted PI owner context', () => {
     expect(context).not.toContain('Instruction for the current mode:');
   });
 
-  it('tells PI to run Maps and web search itself through the tool door, never through a sub-agent', () => {
+  it('tells PI to call search_web directly while keeping Maps discovery', () => {
     const context = buildPiContext(defaultSettings);
     expect(context).toContain('use apple_maps first');
-    expect(context).toContain('find them with find_tools and run them with call_tool yourself');
-    expect(context).toContain('Never hand them to a sub-agent or replace them with harness web tools');
+    expect(context).toContain('Only search_web skips find_tools');
+    expect(context).not.toContain('harness web tools');
   });
 
   it('keeps literal profile markers and companion wording inside the trusted Soul block', () => {

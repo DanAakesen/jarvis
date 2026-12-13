@@ -33,7 +33,6 @@ export const failureCopy = Object.freeze({
   stopped: said(`Stopped, ${mayBeDone}.`),
   reply_too_long: said(`That got too long, so I stopped, ${mayBeDone}.`),
   did_not_catch: said("Sorry, I didn't catch that, so please say it again."),
-  research_failed: said('Sorry, the research failed, so check the research window for details.'),
 });
 
 /** The words the web client itself uses when it cannot finish a turn; the server never sends these. Chat only. */

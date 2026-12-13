@@ -837,6 +837,8 @@ describe('GPT-Live authoritative client events', () => {
         content: 'The build is green.',
       })]);
       expect(runs).toHaveLength(1);
+      // A turn that uses no tool sends nothing new.
+      expect(relay.received.some(event => String(event.type).startsWith('jarvis.voice.tool.'))).toBe(false);
     }, 15_000);
 
     it('lets a new delegation take over the running PI turn, as a steering message does in Chat', async () => {
@@ -908,6 +910,42 @@ describe('GPT-Live authoritative client events', () => {
         delegation_id: 'delegate-correction',
         content: 'The deploy is fine.',
       })]);
+    }, 15_000);
+
+    it('tells the app when tools start and finish, and finishes the running ones when Dan ends the call', async () => {
+      const reports: Array<(state: 'started' | 'finished', id: string) => void> = [];
+      const agent: PiVoiceAgent = {
+        async *stream(input, _authorization, signal) {
+          reports.push((state, id) => input.onToolActivity?.({ state, id }));
+          await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+          yield '';
+        },
+      };
+      const relay = await startRelay(storeFor('79'), agent);
+      const tools = () => relay.received.filter(event => String(event.type).startsWith('jarvis.voice.tool.'));
+      relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+      say(relay, 'tool-input', 'Put lunch in my calendar', 0, 100);
+      delegate(relay, 'delegate-tool', 100);
+      await until(() => reports.length === 1, 'PI turn start');
+
+      reports[0]!('started', 'calendar');
+      reports[0]!('started', 'weather');
+      reports[0]!('finished', 'calendar');
+      await until(() => tools().length === 3, 'two starts and one finish');
+      relay.browser.send(JSON.stringify({ type: 'jarvis.session.end' }));
+      await until(() => tools().length === 4, 'the running tool finished by the end of the call');
+
+      const [first, second] = tools().map(event => event.toolCallId);
+      expect(first).toMatch(/^tool_[a-f0-9]{32}$/u);
+      // Only an opaque id and how many are still running: no tool name, arguments or results.
+      expect(tools()).toEqual([
+        { type: 'jarvis.voice.tool.started', toolCallId: first, running: 1 },
+        { type: 'jarvis.voice.tool.started', toolCallId: second, running: 2 },
+        { type: 'jarvis.voice.tool.finished', toolCallId: first, running: 1 },
+        { type: 'jarvis.voice.tool.finished', toolCallId: second, running: 0 },
+      ]);
+      expect(relay.received.some(event => event.type === 'jarvis.session.ended' || event.type === 'jarvis.session.failed'))
+        .toBe(false);
     }, 15_000);
 
     it('still stops the running PI turn when Dan ends the session', async () => {

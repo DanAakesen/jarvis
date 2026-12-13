@@ -7,6 +7,7 @@ import type {
 import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
 import { ownerReminderApnsFixtures } from './owner-reminder-apns.testkit.js';
 import { createMemoryOwnerReminderStore } from './owner-reminder-store.js';
+import type { ReminderActions } from './reminder-actions.js';
 import { createNativeProactiveDelivery } from './native-delivery.js';
 import type { SystemPushRequest } from './push-delivery.js';
 
@@ -22,6 +23,7 @@ const now = new Date('2026-11-20T10:00:00.000Z');
 async function setup(
   sender: ApprovalNotificationSender,
   extraRecipients: readonly { registrationId: string; deviceToken: string }[] = [],
+  actions?: Pick<ReminderActions, 'prepare'>,
 ) {
   let clock = new Date(now);
   const store = createMemoryOwnerReminderStore({
@@ -53,7 +55,7 @@ async function setup(
     owner,
     { store: registrations, sender },
     () => new Date(clock),
-    store,
+    store, undefined, actions,
   );
   const request: SystemPushRequest = {
     kind: 'owner_reminder',
@@ -111,9 +113,35 @@ describe('durable native owner reminder delivery', () => {
       proactiveItemID: string;
       ownerReminderID: string;
     };
+    expect(payload).not.toHaveProperty('reminderActionID');
+    expect(payload).not.toHaveProperty('aps.interruption-level');
     expect(payload).toMatchObject({
+      aps: { category: 'jarvis.proactive', 'thread-id': 'jarvis.reminder', sound: 'default' },
       proactiveItemID: request.itemId,
       ownerReminderID: request.ownerReminderDelivery!.scheduleId,
+    });
+  });
+
+  it('only offers the delivered task occurrence to capable registrations with previews', async () => {
+    const send = vi.fn<ApprovalNotificationSender['send']>(async () => ({ accepted: true, invalidToken: false }));
+    const id = randomUUID();
+    const prepare = vi.fn(async () => id);
+    const { store, delivery, request } = await setup({ send }, [
+      { registrationId: randomUUID(), deviceToken: 'cd'.repeat(32) },
+    ], { prepare });
+    const claim = store.claimNativeDeliveries;
+    store.claimNativeDeliveries = async input => (await claim(input)).map((row, i) =>
+      ({ ...row, reminderActions: true, showActions: i === 0 }));
+    const claimed = request.ownerReminderDelivery!;
+    const targetHash = 'f'.repeat(64);
+    await delivery.send({ ...request, ownerReminderDelivery: { ...claimed, targetHash } }, AbortSignal.timeout(1000));
+    expect(prepare).toHaveBeenCalledWith(claimed.scheduleId, request.itemId, targetHash, now);
+    const hidden = JSON.parse(send.mock.calls[1]![1].toString());
+    expect(hidden.aps.category).toBe('jarvis.proactive');
+    expect(hidden).not.toHaveProperty('reminderActionID');
+    expect(JSON.parse(send.mock.calls[0]![1].toString())).toMatchObject({
+      reminderActionID: id, proactiveItemID: request.itemId,
+      aps: { category: 'jarvis.reminder', 'thread-id': 'jarvis.reminder', 'interruption-level': 'time-sensitive' },
     });
   });
 

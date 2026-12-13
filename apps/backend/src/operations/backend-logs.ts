@@ -224,6 +224,8 @@ function decode(body: unknown, result: BackendLogsResult, config: BackendLogsCon
       result.partial = true;
       continue;
     }
+    // Cancellation confirmations are for operators only, even the event name gives away the outcome.
+    if (log.msg === 'pi.stream_cancelled') continue;
     const record: BackendLogRecord = { timestamp, ingestedAt,
       ...(isBackendRequestId(log.reqId) ? { requestId: log.reqId.toLowerCase() } : {}),
       ingestionDelayMs: ingestedAt ? Math.max(0, Date.parse(ingestedAt) - Date.parse(timestamp)) : null,

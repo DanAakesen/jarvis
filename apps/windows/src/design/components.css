@@ -311,17 +311,17 @@ html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .3
 .jv-dock__rp.is-b { bottom: 0; background: linear-gradient(90deg, transparent, var(--accent), transparent); }
 .jv-dock__rp.is-t { top: 0; background: linear-gradient(90deg, transparent, var(--secondary, var(--accent-2)), transparent); }
 .jv-dock__rp.is-wide { width: 64px; margin-left: -32px; }
-/* The trailing button: always an outlined ring, never filled. Voice and Send wear the accent; Stop wears the stop red,
-   which is the same in every theme, with the square in the ink colour. */
-.jv-dock .jv-dock__go { --ring: var(--accent-ink); --halo: 0px; --hc: var(--accent-soft); background: transparent; color: var(--accent-ink); transition: color var(--jv-base), transform var(--jv-fast); }
-.jv-dock .jv-dock__go:hover { background: transparent; color: var(--accent-ink); --halo: 4px; }
-.jv-dock .jv-dock__go:active { transform: scale(.94); }
-.jv-dock__go::before, .jv-dock__go::after { content: ""; position: absolute; left: 4px; top: 4px; width: 28px; height: 28px; border-radius: 50%; pointer-events: none; }
+/* The trailing button of every composer (the dock and the widget's mini bar): always an outlined ring, never filled.
+   Voice and Send wear the accent; Stop wears the stop red, which is the same in every theme, with the square in the ink colour. */
+.jv-icon-btn.jv-dock__go { --ring: var(--accent-ink); --halo: 0px; --hc: var(--accent-soft); background: transparent; color: var(--accent-ink); transition: color var(--jv-base), transform var(--jv-fast); }
+.jv-icon-btn.jv-dock__go:hover { background: transparent; color: var(--accent-ink); --halo: 4px; }
+.jv-icon-btn.jv-dock__go:active { transform: scale(.94); }
+.jv-dock__go::before, .jv-dock__go::after { content: ""; position: absolute; left: 50%; top: 50%; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%; pointer-events: none; }
 .jv-dock__go::before { box-shadow: inset 0 0 0 1.5px var(--ring), 0 0 0 var(--halo) var(--hc); transition: box-shadow var(--jv-base); }
 .jv-dock__go::after { box-shadow: 0 0 0 1.5px var(--accent); opacity: 0; }
 .jv-dock.is-focus .jv-dock__go { --halo: 3px; }
-.jv-dock .jv-dock__go[data-slot=stop], .jv-dock .jv-dock__go[data-slot=stop]:hover { --ring: var(--critical); --hc: color-mix(in srgb, var(--critical) 16%, transparent); color: var(--ink); --halo: 0px; }
-.jv-dock .jv-dock__go[data-slot=stop]:hover { --halo: 4px; }
+.jv-icon-btn.jv-dock__go[data-slot=stop], .jv-icon-btn.jv-dock__go[data-slot=stop]:hover { --ring: var(--critical); --hc: color-mix(in srgb, var(--critical) 16%, transparent); color: var(--ink); --halo: 0px; }
+.jv-icon-btn.jv-dock__go[data-slot=stop]:hover { --halo: 4px; }
 .jv-dock.is-sending .jv-dock__go::after { animation: jv-dock-burst calc(.6s * var(--jv-motion, 1)) cubic-bezier(.2, .8, .2, 1) 1; }
 @keyframes jv-dock-burst { from { transform: scale(1); opacity: .9; } to { transform: scale(1.7); opacity: 0; } }
 /* Voice to Send to Stop and back: the old icon leaves upward as the new one rises into place, and the ring changes colour. */
@@ -331,7 +331,7 @@ html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .3
 .jv-dock__go[data-slot=voice] .i-send, .jv-dock__go[data-slot=voice] .i-stop, .jv-dock__go[data-slot=send] .i-stop { transform: translateY(10px) scale(.7); }
 .jv-dock__go[data-slot=send] .i-voice, .jv-dock__go[data-slot=stop] .i-voice, .jv-dock__go[data-slot=stop] .i-send { transform: translateY(-10px) scale(.7); }
 /* The idle Voice icon is a quiet level meter: each bar breathes at its own slow pace. */
-.jv-dock__ic .i-voice rect { transform-box: fill-box; transform-origin: center; animation: jv-dock-bar calc(var(--t) * var(--jv-motion, 1)) ease-in-out infinite alternate; animation-delay: var(--dl); }
+.jv-dock__ic .i-voice rect, .jv-vbar__mark .i-voice rect { transform-box: fill-box; transform-origin: center; animation: jv-dock-bar calc(var(--t) * var(--jv-motion, 1)) ease-in-out infinite alternate; animation-delay: var(--dl); }
 .jv-dock__go:not([data-slot=voice]) .i-voice rect { animation-play-state: paused; }
 @keyframes jv-dock-bar { to { transform: scaleY(var(--m)); } }
 .jv-dock__row { display: flex; align-items: center; gap: var(--space-1); }
@@ -423,6 +423,34 @@ html[data-motion=reduced] .jv-widgets, html[data-motion=reduced] .jv-dock * , ht
 html[data-motion=reduced] .jv-dock.is-focus { border-color: var(--focus); }
 @media (prefers-reduced-motion: reduce) { .jv-dock *, .jv-dock *::before, .jv-dock *::after { animation: none; transition: none; } .jv-dock.is-focus { border-color: var(--focus); } .jv-wait, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
 html[data-motion=reduced] .jv-wait { color: var(--ink-muted); background: none; }
+/* A voice call away from its voice screen, in the composer's place (#2335): the composer's float and width, one row with
+   the voice mark in the composer's ring, the state and time over the last line said, then Mute and End. No text field. */
+.jv-vbar { position: absolute; left: 50%; bottom: 16px; z-index: 5; transform: translateX(-50%); display: flex; align-items: center; gap: var(--space-1); width: min(600px, calc(100% - 48px)); min-height: 50px; padding: 6px 8px 6px 6px; border: 1px solid var(--line-strong); box-shadow: 0 12px 32px -12px #00000073, 0 2px 6px #0000001f; }
+.jv-vbar__open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 0; border: 0; border-radius: calc(var(--jv-r-surface) - 6px); background: none; color: var(--ink); text-align: left; }
+button.jv-vbar__open:hover .jv-vbar__mark::before { box-shadow: inset 0 0 0 1.5px var(--accent-ink), 0 0 0 4px var(--accent-soft); }
+.jv-vbar__mark { position: relative; flex: none; display: grid; place-items: center; width: 36px; height: 36px; color: var(--accent-ink); }
+.jv-vbar__mark::before { content: ""; position: absolute; inset: 4px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--accent-ink); transition: box-shadow var(--jv-base); }
+.jv-vbar__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.jv-vbar__text b { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; line-height: 18px; font-weight: 600; white-space: nowrap; }
+.jv-vbar__text b > i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ink-faint); }
+.jv-vbar__text b > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; } .jv-vbar__text b > :not(span) { flex: none; }
+.jv-vbar__text b .is-caution { color: var(--caution); }
+.jv-vbar__text time { font-weight: 400; font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.jv-vbar__text small { overflow: hidden; font-size: 12px; line-height: 16px; color: var(--ink-muted); white-space: nowrap; text-overflow: ellipsis; }
+.jv-vbar__btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 36px; height: 36px; padding: 0; border: 0; border-radius: 18px; background: var(--fill-control); box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--ink); font-size: 13px; font-weight: 500; transition: background var(--jv-fast); }
+.jv-vbar__btn:hover { background: var(--fill-selected); }
+.jv-vbar__btn[aria-pressed=true] { color: var(--caution); }
+.jv-vbar__btn.is-end { padding: 0 12px 0 10px; } .jv-vbar__btn.is-end svg { color: var(--critical); }
+/* In the widget's mini bar the call is one row high and fills the room of the ask field. */
+.jv-vbar.is-compact { position: static; transform: none; flex: 1; min-width: 0; width: auto; min-height: 0; padding: 0; border: 0; background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; gap: 2px; }
+.jv-vbar.is-compact .jv-vbar__mark { width: 32px; height: 32px; } .jv-vbar.is-compact .jv-vbar__mark::before { inset: 2px; }
+.jv-vbar.is-compact .jv-vbar__open { gap: 6px; }
+.jv-vbar.is-compact .jv-vbar__text b { font-size: 12.5px; line-height: 16px; } .jv-vbar.is-compact .jv-vbar__text small { font-size: 11.5px; line-height: 15px; }
+.jv-vbar.is-compact .jv-vbar__btn { min-width: 32px; height: 32px; border-radius: 16px; }
+.jv-vbar.is-compact .jv-vbar__btn.is-end { padding: 0 10px 0 8px; }
+.jv-wg[data-compact=true] .jv-vbar__btn.is-end { padding: 0; } .jv-wg[data-compact=true] .jv-vbar__btn.is-end span { display: none; }
+html[data-motion=reduced] :is(.jv-vbar, .jv-wbar) :is(*, *::before, *::after) { animation: none; transition: none; }
+@media (prefers-reduced-motion: reduce) { :is(.jv-vbar, .jv-wbar) :is(*, *::before, *::after) { animation: none; transition: none; } }
 html[data-transparency=solid] .jv-float, html[data-transparency=solid] .jv-table th { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
 html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); }
 
