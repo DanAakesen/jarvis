@@ -155,7 +155,7 @@ describe('reminder answers', () => {
   });
 
   it('keeps the first snooze across retries, including quiet hours and the spring clock change', async () => {
-    for (const [decision, at] of [['in_one_hour', '2026-03-29T05:00:00.000Z'], ['tomorrow', '2026-03-29T07:00:00.000Z']] as const) {
+    for (const [decision, at] of [['in_one_hour', '2026-03-29T05:00:00.000Z'], ['tomorrow', '2026-03-29T05:00:00.000Z']] as const) {
       const { options, complete, id, wake } = await fixture(true);
       const result = await answerReminder(options, id, decision);
       expect(result).toEqual({ status: 'moved', fireAt: at });
@@ -187,7 +187,7 @@ describe('reminder answers', () => {
       await ticker.start();
       await ticker.tick();
       const answer = await answerReminder({ ...options, now: () => new Date('2026-03-28T23:30:00Z') }, id, 'tomorrow');
-      expect(answer.fireAt).toBe('2026-03-29T07:00:00.000Z');
+      expect(answer.fireAt).toBe('2026-03-29T05:00:00.000Z');
       at = new Date(answer.fireAt!);
       const snooze = { ...original, reminderKey: 'a'.repeat(32), originalKey, snoozeTarget: target, fireAt: at };
       await reminders.plan([snooze], at);

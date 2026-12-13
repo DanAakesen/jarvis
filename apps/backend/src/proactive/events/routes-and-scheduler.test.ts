@@ -78,6 +78,34 @@ describe('finding dismissal', () => {
       expect(earlier.json().items).toMatchObject([{ id: item.id, state: 'dismissed' }]);
     } finally { await app.close(); }
   });
+
+  it('resolves a tomorrow snooze preset on the server to next-day 07:00 Copenhagen time', async () => {
+    const { app, item } = await build();
+    try {
+      // NOW is 2026-11-15T02:00:00Z (03:00 CET, before 05:00); finding snooze still targets the next day at 07:00 CET.
+      const preset = await app.inject({
+        method: 'POST', url: '/proactive/items/' + item.id + '/feedback',
+        payload: { action: 'snooze', preset: 'tomorrow' },
+      });
+      expect(preset.statusCode).toBe(200);
+      expect(preset.json()).toMatchObject({ id: item.id, state: 'snoozed', snoozedUntil: '2026-11-16T06:00:00.000Z' });
+      const explicit = await app.inject({
+        method: 'POST', url: '/proactive/items/' + item.id + '/feedback',
+        payload: { action: 'snooze', snoozeUntil: '2026-11-16T08:00:00.000Z' },
+      });
+      expect(explicit.statusCode).toBe(200);
+      expect(explicit.json()).toMatchObject({ id: item.id, state: 'snoozed', snoozedUntil: '2026-11-16T08:00:00.000Z' });
+      for (const payload of [
+        { action: 'snooze' },
+        { action: 'snooze', preset: 'next_week' },
+        { action: 'snooze', preset: 'tomorrow', snoozeUntil: '2026-11-16T06:00:00.000Z' },
+        { action: 'dismiss', preset: 'tomorrow' },
+      ]) {
+        const rejected = await app.inject({ method: 'POST', url: '/proactive/items/' + item.id + '/feedback', payload });
+        expect(rejected.statusCode).toBe(400);
+      }
+    } finally { await app.close(); }
+  });
 });
 
 describe('X source status', () => {
