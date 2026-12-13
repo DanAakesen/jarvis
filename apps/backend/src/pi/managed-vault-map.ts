@@ -14,15 +14,32 @@ export function createManagedVaultMapStore(vault: PiVault) {
     async readCurrent(signal: AbortSignal) {
       return (await area.read(MANAGED_VAULT_MAP_PATH, signal))?.content ?? null;
     },
-    update(expected: string, existed: boolean, sourceHash: string, links: string, signal: AbortSignal) {
-      return area.transform(MANAGED_VAULT_MAP_PATH, signal, 'PI: curate Vault map', current =>
-        updateManagedVaultMap(current, expected, existed, sourceHash, links));
+    async update(expected: string, existed: boolean, sourceHash: string, links: string, signal: AbortSignal) {
+      let refused = false;
+      const result = await area.transform(MANAGED_VAULT_MAP_PATH, signal, 'PI: curate Vault map', current => {
+        const next = updateManagedVaultMap(current, expected, existed, sourceHash, links);
+        refused = next === null;
+        return next;
+      });
+      return { ...result, refused };
     },
   };
 }
 
 const startMarker = '<!-- jarvis-managed-vault-map:start -->';
 const endMarker = '<!-- jarvis-managed-vault-map:end -->';
+
+function mapTarget(path: string) {
+  return '../../' + path.split('/').map(part => encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
+}
+
+/** Only generated destinations inside the single managed block may change during note rename. */
+export function isManagedMapDestination(content: string, start: number, end: number, path: string): boolean {
+  if (parseManagedVaultMap(content) === undefined || start < content.indexOf(startMarker) + startMarker.length ||
+      end > content.indexOf(endMarker)) return false;
+  return content.slice(start, end) === mapTarget(path);
+}
+
 const maxSources = 80;
 const maxSourceCharacters = 8_000;
 
@@ -59,9 +76,9 @@ export function renderVaultMapSelection(sources: readonly VaultMapSource[], sele
   for (const index of new Set(selected)) {
     const source = sources[index];
     if (!source || hasSensitiveMarker(source.path) || hasSensitiveMarker(source.title)) continue;
-    const path = source.path.split('/').map(part => encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
+    const path = mapTarget(source.path);
     const label = source.title.replace(/[\r\n]/gu, ' ').replace(/[\\[\]<>]/gu, '\\$&');
-    const line = `- [${label}](../../${path})`;
+    const line = `- [${label}](${path})`;
     if (line.length > remaining) continue;
     remaining -= line.length + 1;
     links.push(line);

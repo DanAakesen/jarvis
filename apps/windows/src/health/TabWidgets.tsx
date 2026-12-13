@@ -1,3 +1,4 @@
+import { usePageState } from "../design/PageMemory";
 import { Columns } from "../design/Columns";
 import { useEffect, useState, type ReactNode } from "react";
 import { Barbell, BowlFood, CaretRight, Footprints, Moon, NotePencil, PencilSimple, Scales, X } from "@phosphor-icons/react";
@@ -13,7 +14,7 @@ import { rolling, streaks, weeksOf } from "./health-math.mjs";
 import { useHealth, useLifts, useMetric, useReport, useRows, valuesOf } from "./health-read";
 import { Chart, DayGrid, Legend, Split, fixed, tone, whole } from "./health-charts";
 import { Panel, Stat, Stats, Stepper, average, dayText, known, lastKnown, mondays, signed, sum, takeMusclePick, useBody, useMusclePick, useTraining, useWindow, type Session } from "./HealthParts";
-import { sizeOf, usePanelPlace } from "./HealthLayout";
+import { sizeOf, usePanelPlace } from "../design/PanelLayout";
 import { EarlierWeeks, bodyParts, leftOut, lineOf, setText, useCatchUp, useEnergy, useStrength, type LiftEntry } from "./OverviewWidgets";
 
 const one = fixed(1), two = fixed(2);
@@ -57,7 +58,7 @@ export function WeeksTarget() {
 }
 
 export function SessionsTable({ selected, onSelect, edit }: { selected?: string; onSelect: (id: string) => void; /** Opens a lift, or a workout logged by hand, to change it. */ edit: (entry: Workout | Lift) => void }) {
-  const training = useTraining(), lifts = useLifts(), view = useWindow(), [filter, setFilter] = useState<"all" | "gym" | "run">("all");
+  const training = useTraining(), lifts = useLifts(), view = useWindow(), [filter, setFilter] = usePageState<"all" | "gym" | "run">("workouts", "all");
   const rows = training.sessions.filter(s => s.day >= view.days[0] && (filter === "all" || s.kind === filter)).reverse();
   const record = (session: Session) => (lifts.data?.items ?? []).filter(lift => dayOf(lift.performedAt) === session.day);
   const show = (value: number | null, digits = 0) => value === null ? <span className="jv-faint">–</span> : fixed(digits)(value);
@@ -117,7 +118,7 @@ export function WorkoutLog({ edit, w }: { edit: (workout: Workout) => void; w: n
   const { log } = useTraining(), [muscle, setMuscle] = useMusclePick();
   const items = (log.data?.items ?? []).filter(workout => !muscle || (muscle === "No muscle group" ? !workout.muscleGroups?.length : workout.muscleGroups?.includes(muscle)));
   // A group tapped in Workout types brings this list into view.
-  useEffect(() => { if (muscle && takeMusclePick()) document.querySelector("[data-hl-panel=\"Workout log\"]")?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [muscle]);
+  useEffect(() => { if (muscle && takeMusclePick()) document.querySelector("[data-layout-panel=\"Workout log\"]")?.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, [muscle]);
   return <Panel title="Workout log" sub={muscle ? items.length + (items.length === 1 ? " workout" : " workouts") + " you logged" : "sessions you logged by hand"} w={w} flush reads={[log]}
     controls={muscle ? <button type="button" className="jv-chip jv-hl-filter" title="Show every workout" onClick={() => setMuscle("")}>{muscle}<X size={11} weight="bold" aria-hidden="true" /><span className="jv-sr">, remove the filter</span></button> : undefined}>{() => !items.length
     ? <Empty icon={<NotePencil aria-hidden="true" />} title={muscle ? "No logged workout for " + muscle.toLowerCase() : "No workouts logged"} />
@@ -127,12 +128,14 @@ export function WorkoutLog({ edit, w }: { edit: (workout: Workout) => void; w: n
 }
 
 export function GymNotes({ notes, open }: { notes: Note[]; open: (path: string, directory: string) => void }) {
-  const [limit, setLimit] = useState(16), place = usePanelPlace("Gym notes", 3);
+  const [limit, setLimit] = usePageState("gymNotes", 16);
   const logs = notes.filter(note => mobileLog.test(note.id)).sort((a, b) => b.id.localeCompare(a.id));
+  const place = usePanelPlace("Gym notes", 3, !!logs.length);
   if (!logs.length || place.hidden) return null;
   // The heading is a direct child so the live read check finds the first note under it.
-  return <section className={"jv-panel jv-hl-panel" + (place.moving ? " is-moving" : "")} data-hl-panel="Gym notes" data-w={3} data-size={sizeOf(place.w)} style={place.style} aria-label="Gym notes">
-    <h2 className="jv-hl-head">{place.grip}Gym notes{place.tools && <span className="jv-grow" />}{place.tools}</h2>{place.corners}
+  return <section className="jv-panel jv-hl-panel" data-layout-panel="Gym notes" data-w={3} data-size={sizeOf(place.w)} style={place.style} aria-label="Gym notes">
+    {place.handles}
+    <h2 className="jv-hl-head">Gym notes</h2>
     <div className="jv-panel__body jv-panel__body--flush"><div className="jv-scroll jv-hl-tall">{logs.slice(0, limit).map(note => {
       const [, date, hour, minute, kind] = note.id.match(mobileLog)!;
       return <button type="button" key={note.id} className="jv-hl-rowbtn" onClick={() => open(note.id, note.folder)}>
@@ -187,7 +190,7 @@ export function Distance() {
 
 /** Every synced month of one measure. Selecting a month lists its entries. */
 export function History({ metric, w = 12 }: { metric: Metric; w?: number }) {
-  const { account } = useHealth(), [picked, setPicked] = useState<string | null>(null), info = metrics[metric];
+  const { account } = useHealth(), [picked, setPicked] = usePageState<string | null>("history." + metric, null), info = metrics[metric];
   const report = useReport<HealthHistory>("healthHistory", { metric }, () => sampleHistory(metric), monthReport);
   const months = report.data?.months ?? [], at = months.findIndex(m => m.month === picked), selected = months[at];
   const per = metric === "training" ? "" : metric === "sleep" ? " a night" : " a day";
@@ -208,7 +211,7 @@ export function History({ metric, w = 12 }: { metric: Metric; w?: number }) {
 export function Night() {
   const sleep = useRows("daily.health.sleep"), goal = useChartGoal("Sleep");
   const nights = (sleep.data?.items ?? []).filter(row => typeof sleepHours(row) === "number").sort((a, b) => String(a.sleep_date).localeCompare(String(b.sleep_date)));
-  const [picked, setPicked] = useState<string | null>(null), found = nights.findIndex(row => row.sleep_date === picked), at = found < 0 ? nights.length - 1 : found, night = nights[at];
+  const [picked, setPicked] = usePageState<string | null>("night", null), found = nights.findIndex(row => row.sleep_date === picked), at = found < 0 ? nights.length - 1 : found, night = nights[at];
   const hours = (v: unknown) => typeof v === "number" ? v : null, time = (v: unknown) => typeof v === "string" && !Number.isNaN(Date.parse(v)) ? new Date(v).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : null;
   const asleep = night ? sleepHours(night) as number : 0, day = night ? String(night.sleep_date).slice(0, 10) : "";
   return <Panel title="Night" sub={night ? "woke on " + dayText(day, true) : undefined} w={5} reads={[sleep]}

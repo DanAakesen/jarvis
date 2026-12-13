@@ -358,7 +358,7 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     proactiveConversationContext: createProactiveConversationContext(
       parityOwner, { get: async () => undefined },
-      { read: async () => undefined, select: async () => {} }, piStore, () => fixedNow,
+      { read: async () => undefined, select: async () => true }, piStore, () => fixedNow,
     ),
     notifyReply: (reply) => { replyPushes.push({ sessionId: reply.sessionId, messageId: reply.messageId }); },
     awaitReplyNotificationApproval: async () => {},

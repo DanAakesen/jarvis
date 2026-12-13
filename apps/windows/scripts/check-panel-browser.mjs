@@ -15,9 +15,14 @@ const timeout=setTimeout(()=>{console.error("Native panel smoke timed out.");app
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 void app.whenReady().then(async()=>{
 const fixture=createServer((req,res)=>{
+  if(req.url==="/icon.svg"){
+    res.writeHead(200,{"content-type":"image/svg+xml"});
+    res.end('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7"/></svg>');
+    return;
+  }
   res.writeHead(200,{"content-type":"text/html"});
   res.end(req.url==="/escape"?`<title>Escape</title><script>location.href="jarvis-custom:open"</script>`:
-    `<title>Panel ${req.url.slice(1)}</title><p>Local browser fixture</p><a href="/forecast">Open forecast</a><form><input type="password" value="hidden-example"></form>`);
+    `<title>Panel ${req.url.slice(1)}</title><link rel="icon" href="/icon.svg"><p>Local browser fixture</p><a href="/forecast">Open forecast</a><form><input type="password" value="hidden-example"></form>`);
 });
 fixture.listen(0,"127.0.0.1");
 await once(fixture,"listening");
@@ -43,6 +48,7 @@ try{
   await call(owner,two,"bounds",{x:450,y:65,width:440,height:500});
   await until(one,e=>e.url===url+"/first"&&e.title==="Panel first"&&!e.loading,"first page");
   await until(two,e=>e.url===url+"/second"&&!e.loading,"second page");
+  await until(one,()=>events.some(e=>e.id===one&&e.favicon?.startsWith("iVBORw0KGgo")),"Edge site icon");
   await call(owner,one,"navigate",url+"/second");
   await until(one,e=>e.url===url+"/second"&&e.back&&!e.loading,"history");
   await call(owner,one,"back");
@@ -54,6 +60,9 @@ try{
   const signal=new AbortController().signal;
   const decision=(kind,tabId,input)=>panel.runDecision({kind,tabId,input,expiresAt:Date.now()+10000},signal);
   const seen=await decision("inspect",one);
+  const activity=id=>events.filter(e=>e.id===id&&"operation" in e).map(e=>e.operation);
+  assert.deepEqual(activity(one),["Reading",""]);
+  assert.deepEqual(activity(two),[]);
   assert.equal(seen.url,url+"/first");
   assert.doesNotMatch(JSON.stringify(seen),/hidden-example/);
   const link=seen.elements.find(e=>e.role==="link"&&e.name==="Open forecast");
@@ -64,6 +73,7 @@ try{
   assert.equal((await decision("inspect",one)).url,url+"/forecast");
   assert.equal((await decision("inspect",two)).url,url+"/escape");
   await assert.rejects(decision("act",one,follow));
+  assert.deepEqual(activity(one).slice(-2),["Interacting",""],"failed actions also clear the working indicator");
   await call(owner,one,"share",true);
   assert.equal(panel.sharedContext(one).windowsTab.id,one);
   await call(owner,one,"hide");

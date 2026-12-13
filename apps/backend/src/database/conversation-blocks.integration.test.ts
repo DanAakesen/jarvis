@@ -13,10 +13,15 @@ import { createStatusEvidenceStore } from './status-evidence-store.js';
 import { createPiStore } from './pi-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { createProactiveStore } from './proactive-store.js';
+import { createPiActionReceiptStore } from './pi-action-receipts.js';
+import { createProactiveEventStore } from './proactive-event-store.js';
+import { createSqlConversationSelectionStore } from './proactive-conversation-context.js';
+import { createProactiveConversationContext } from '../proactive/conversation-context.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { sourceIds } from '../proactive/types.js';
 import { parsePiSituationState } from '../pi/situation.js';
 import { finalizeChatBlock } from '../core/chat-blocks.js';
+import { createBrainComms } from '../pi/brain/comms.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -190,6 +195,79 @@ it('recovers a displayed food offer at its original SQL timestamp and persists t
     expectedMeal: { ...latest, energyKcal: 849 }, scheduledMeal: latest,
   })).rejects.toThrow();
   expect(await store.intake(latest.idempotencyKey, signal)).toBeNull();
+});
+
+it('links a wake to its own changes and Chat receipt even when a question has its own delivery key', async () => {
+  const owner = randomUUID(), other = randomUUID(), runId = randomUUID();
+  const at = new Date('2026-11-10T09:00:00Z');
+  const chat = createConversationStore(pool);
+  const session = await chat.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const store = createProactiveStore(pool, owner);
+  const events = createProactiveEventStore(pool, owner);
+  const event = await events.enqueue({ source: 'mail', kind: 'message.new', occurredAt: at,
+    dedupeKey: randomUUID(), summary: 'Private description' }, at);
+  await events.startBatch(randomUUID(), new Date(at.getTime() - 1000), 0);
+  await events.startBatch(runId, at, 1);
+  await events.settle([{ id: event.id, outcome: 'digest chose silence:covered', batchId: runId }], at);
+  for (const id of [owner, other]) await createPiActionReceiptStore(pool, id).record({
+    id: randomUUID(), runId, tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'Private details',
+  });
+  const sent = await chat.addProactiveMessage!({
+    sessionId: session.id, text: 'Which day?', model: 'pi', language: 'en', ownerObjectId: owner,
+    runId: 'doubt:' + 'b'.repeat(30), textHash: 'b'.repeat(64), evidence: [], followUpIds: [],
+    at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 8,
+  });
+  expect(sent.status).toBe('stored');
+  const id = sent.message!.id;
+  await store.spend.record({ runId, month: '2026-11', createdAt: at, estimatedDkk: 0, inputTokens: 0, outputTokens: 0,
+    wake: { trigger: 'mail', ok: true, messages: [{ id, asked: true }] } });
+  const rows = await store.recentWakes(2);
+  expect(rows).toMatchObject([{ id: runId, trigger: 'mail', messages: [{ id, text: 'Which day?' }],
+    outcomes: [{ code: 'calendar', count: 1 }, { code: 'quiet', reason: 'covered' }, { code: 'asked' }] },
+  { trigger: 'event', messages: [], outcomes: [{ code: 'unknown' }] }]);
+  expect(JSON.stringify(rows)).not.toContain('Private');
+  expect(await createProactiveStore(pool, other).recentWakes(1)).toEqual([]);
+});
+
+it('keeps a delayed server notice in the wake log without charging it to X prompt admission', async () => {
+  const owner = randomUUID(), runId = randomUUID(), at = new Date(Date.now() - 10_000);
+  const store = createProactiveStore(pool, owner);
+  const events = createProactiveEventStore(pool, owner);
+  const match = () => events.enqueue({ source: 'x', kind: 'watch.matched', occurredAt: at,
+    dedupeKey: randomUUID(), summary: 'Watch match', detail: { delivery: 'push' } }, at);
+  const held = await match();
+  await events.startBatch(runId, at, 1);
+  await events.retryLater([held.id], at, undefined, 'background_outreach:held:missing_evidence', runId);
+  await events.settle([{ id: held.id, outcome: 'held_notice_sent:missing_evidence' }], at);
+  expect(await events.xWatchPromptBatchesSince(at)).toBe(0);
+  expect((await store.recentWakes(1))[0]?.outcomes.map(item => item.code)).toEqual(['running', 'held']);
+  await store.spend.record({ runId, month: at.toISOString().slice(0, 7), createdAt: at, estimatedDkk: 0,
+    inputTokens: 0, outputTokens: 0, wake: { trigger: 'x', ok: true } });
+  expect((await store.recentWakes(1))[0]?.outcomes.map(item => item.code)).toEqual(['held']);
+  await events.settle([{ id: (await match()).id, outcome: 'background_outreach:quiet:covered', batchId: runId }], at);
+  expect(await events.xWatchPromptBatchesSince(at)).toBe(1);
+});
+
+it('marks only a selected finding as asked in Chat and keeps that fact separate from Inbox feedback', async () => {
+  const owner = randomUUID();
+  const { items } = createProactiveStore(pool, owner);
+  const selections = createSqlConversationSelectionStore(pool, owner);
+  const handoff = createProactiveConversationContext(owner, items, selections);
+  const input = { dedupeKey: randomUUID(), title: 'Check the date', body: 'Tomorrow', category: 'status' as const,
+    urgency: 'normal' as const, dueAt: null, runId: null, evidence: [] };
+  const item = await items.upsertFinding(input);
+  expect(await handoff.select(randomUUID(), item.id)).toBe(false);
+  expect((await items.get(item.id, true))?.conversationState).toBeUndefined();
+  expect(await handoff.select(owner, item.id)).toBe(true);
+  expect(await items.get(item.id)).toMatchObject({ state: 'new', conversationState: 'asked_in_chat' });
+  expect(await selections.select({ itemId: randomUUID(), selectedAt: new Date() })).toBe(false);
+  expect((await selections.read())?.itemId).toBe(item.id);
+  await items.applyFeedback(item.id, 'dismiss');
+  expect(await items.list('asked_in_chat', 1, new Date())).toMatchObject([
+    { id: item.id, state: 'dismissed', conversationState: 'asked_in_chat' },
+  ]);
+  await items.upsertFinding({ ...input, dueAt: '2026-11-11T09:00:00.000Z' });
+  expect(await items.list('asked_in_chat', 1, new Date())).toEqual([]);
 });
 
 describe('persisted Inbox nudge keys', () => {
@@ -377,6 +455,29 @@ describe('conversation blocks in the message store', () => {
       messageId: first.message!.id, text: input.text, rating: 'useful',
     });
     expect(await piStore.latestProactiveMessageFeedback(stranger, signal)).toBeUndefined();
+  });
+
+  it('stores an X watch finding through the brain comms once, under a run id the receipt column holds (#2527)', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const comms = createBrainComms({
+      conversations, ownerObjectId: owner, pushEnabled: false, push: async () => undefined, announce: () => {}, now: () => new Date(),
+    });
+    const findingId = randomUUID().replaceAll('-', '');
+    const finding = { runId: 'x-watch-finding:' + findingId, sent: [], wrote: [], looked: [] };
+    const signal = AbortSignal.timeout(60_000);
+    const first = await comms.send({ text: 'A watched account posted.' }, finding, signal);
+    const replay = await comms.send({ text: 'The same finding, reworded on a retry.' }, { ...finding, sent: [] }, signal);
+    expect(replay).toEqual({ ...first, delivery: 'existing' });
+    const receipts = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+      .query<{ run_id: string }>('SELECT run_id FROM dbo.pi_message WHERE owner_object_id = @owner;');
+    expect(receipts.recordset).toEqual([{ run_id: 'xwf:' + findingId }]);
+    await expect(conversations.addProactiveMessage!({
+      sessionId: first.sessionId, text: 'Too long a run.', model: 'pi', language: 'en', ownerObjectId: owner,
+      runId: 'x-watch-finding:' + findingId, textHash: 'c'.repeat(64), evidence: [], followUpIds: [],
+      at: new Date(), dayStart: new Date(Date.now() - 60_000), maxMessages: 8,
+    })).rejects.toThrow('Invalid proactive run id');
   });
 
   it('delivers direct provider evidence outside the situation sample and rejects it after the source is disabled', async () => {

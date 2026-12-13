@@ -225,8 +225,19 @@ export function createSourceChangePoller(options: {
       if (contextOnlyReason({ source: source.id, kind, detail: { reason: result.reason } })) return;
       const previousFacts = factSnapshots.get(source.id);
       if (result.state === 'ok') factSnapshots.set(source.id, snapshotOf(result.facts));
-      if (observation?.changed && !observation.baseline &&
-          (result.state !== 'ok' || observationEventSources.has(source.id))) {
+      // A full projection can lose the last successful status on failure. An empty success has no
+      // authority receipts either. Keep a processed marker, distinct from other events such as watch changes.
+      const tracked = observationEventSources.has(source.id);
+      if (observation && tracked && result.state === 'ok' && !result.facts.length && !baselined.has(source.id)) {
+        await options.sink.enqueue({
+          source: source.id, kind: 'observation.baseline', dedupeKey: `${source.id}:source-baseline`, material: 'empty',
+          summary: `${source.label} change tracking initialised.`, occurredAt: now, baseline: true,
+        });
+        baselined.add(source.id);
+      }
+      const recovered = observation?.changed && observation.baseline && tracked && result.state === 'ok' &&
+        result.facts.length > 0 && (baselined.has(source.id) || await options.queue.hasSource(source.id, 'observation.baseline'));
+      if (observation?.changed && (!observation.baseline || recovered) && (result.state !== 'ok' || tracked)) {
         const material = {
           state: result.state,
           reason: result.reason,

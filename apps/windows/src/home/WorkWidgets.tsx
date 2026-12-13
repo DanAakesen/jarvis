@@ -1,3 +1,5 @@
+import { CopyAction } from "../ui/CopyAction";
+import { copyIssues, IssueLabels } from "../factory/FactoryIssues";
 import { Roll } from "../design/Roll";
 import { Columns } from "../design/Columns";
 import { useCallback, useContext, useState } from "react";
@@ -54,7 +56,8 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
   const summary = counts.map(lane => lane.count + " " + lane.name.toLowerCase()).join(", ");
   return <Widget flush busy={read.loading && !!board} sub={board ? rows.length + " open" + (projects.data && projects.data.length > 1 ? " · " + project!.name : "") : undefined}
     fresh={board ? <Fresh state={board.stale || read.error ? "stale" : undefined}>{(board.stale ? "Last available · " : "Fetched ") + clock(board.fetchedAt)}</Fresh> : undefined}
-    controls={projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}>
+    controls={<>{projects.data && projects.data.length > 1 ? <select className="jv-select" aria-label="Project" value={project?.id} onChange={e => setChosen(e.target.value)}>{projects.data.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : undefined}
+      {rows.length > 0 && <CopyAction label="open Factory issues" value={() => copyIssues(rows)} />}</>}>
     {error && !board ? <Failed what="the Factory board" error={error} retry={() => { projects.refresh(); read.refresh(); }} />
       : projects.data && !project ? <Empty icon={<Kanban size={24} aria-hidden="true" />} title="No Factory project yet" action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => open()}>Open Factory</button>} />
       : !board ? <Loading rows={4} />
@@ -64,10 +67,11 @@ export function FactoryWidget({ account, open }: { account: string | null; open:
           {widget.chart === "bars" && <div className="jv-split" role="img" aria-label={"Board: " + summary}>{counts.filter(lane => lane.count).map(lane => <i key={lane.id} style={{ "--v": lane.count, "--c": lane.colour } as React.CSSProperties} />)}</div>}
           <div className="jv-legend">{counts.map(lane => <span key={lane.id}><i className="jv-key" style={{ "--c": lane.colour } as React.CSSProperties} />{lane.name} <b>{lane.count}</b></span>)}</div>
         </div>
-        {widget.chart !== "numbers" && <div className="jv-scroll jv-ruled"><Columns id="workwidgets.1"><table className="jv-table"><thead><tr><th>Task</th><th>State</th><th>Agent</th><th>Checks</th><th className="is-num">Updated</th></tr></thead><tbody>
+        {widget.chart !== "numbers" && <div className="jv-scroll jv-ruled"><Columns id="workwidgets.1"><table className="jv-table"><thead><tr><th>Task</th><th>Labels</th><th>State</th><th>Agent</th><th>Checks</th><th className="is-num">Updated</th></tr></thead><tbody>
           {rows.map(({ card, lane }) => <tr key={card.issue.number} title={card.task?.activity || "Open in Factory"}
             onClick={() => open({ projectId: project!.id, commandId: crypto.randomUUID(), ...(card.task ? { taskId: card.task.id } : { issueNumber: card.issue.number }) })}>
-            <td className="is-main"><span className="is-dim jv-mono">#{card.issue.number}</span> {card.issue.title}</td><td><State card={card} lane={lane} /></td>
+            <td className="is-main" title={card.issue.title}><span className="is-dim jv-mono">#{card.issue.number}</span> {card.issue.title}</td>
+            <td><IssueLabels labels={card.issue.labels} compact /></td><td><State card={card} lane={lane} /></td>
             <td className={card.task ? "" : "is-dim"}>{card.task?.agent ?? "–"}</td><td><Checks value={card.pr?.checks} /></td><td className="is-num is-dim">{ago(card.issue.updatedAt)}</td></tr>)}
         </tbody></table></Columns></div>}
       </>}

@@ -10,8 +10,6 @@ import type { NotesPreferences } from './notes-preferences.js';
 import { VAULT_TASK_LIST_RENAMES, type VaultTaskListRename } from './task-paths.js';
 
 const taskLinePattern = /^\s*[-*]\s+\[[ xX]\]\s*(.*)$/u;
-const stableIdPattern = /🆔\s*([a-z\d-]{1,80})/iu;
-const proactiveMarkerPattern = /<!--\s*jarvis:p:([a-f\d]{16})\s*-->/iu;
 const legacyHeadingPattern = /^\s*#\s+(?:Task inbox|Inbox)\s*#*\s*$/iu;
 const fencePattern = /^ {0,3}(`{3,}|~{3,})/u;
 const maxAttempts = 3;
@@ -38,8 +36,6 @@ function lineEnding(content: string): string {
 
 function collectTargetTaskState(content: string) {
   const lineCounts = new Map<string, number>();
-  const stableIdLines = new Map<string, Set<string>>();
-  const proactiveMarkerLines = new Map<string, Set<string>>();
   let fence: string | undefined;
   for (const line of content.replace(/^\uFEFF/u, '').split(/\r?\n/u)) {
     const delimiter = fencePattern.exec(line)?.[1];
@@ -51,27 +47,11 @@ function collectTargetTaskState(content: string) {
     if (fence) continue;
     if (!taskLinePattern.test(line)) continue;
     lineCounts.set(line, (lineCounts.get(line) ?? 0) + 1);
-    const stableId = stableIdPattern.exec(line)?.[1]?.toLocaleLowerCase('en');
-    if (stableId) {
-      const existing = stableIdLines.get(stableId) ?? new Set<string>();
-      existing.add(line);
-      stableIdLines.set(stableId, existing);
-    }
-    const marker = proactiveMarkerPattern.exec(line)?.[1]?.toLocaleLowerCase('en');
-    if (marker) {
-      const existing = proactiveMarkerLines.get(marker) ?? new Set<string>();
-      existing.add(line);
-      proactiveMarkerLines.set(marker, existing);
-    }
   }
-  return { lineCounts, stableIdLines, proactiveMarkerLines };
+  return lineCounts;
 }
 
-/**
- * Appends lines from the legacy note onto targetContent without dropping edits or repeats.
- * Drops a source task line only when targetContent still holds an unmatched byte-identical line (indentation included).
- * Refuses with status 'conflict' when a 🆔 or proactive marker matches a differing line in targetContent.
- */
+/** Without a common base a legacy-only task may have been completed, edited or deleted in the current list. */
 export function mergeTaskListNotes(targetContent: string, sourceContent: string): TaskListMergeResult {
   if (!isTodoFileWritable(targetContent)) return { status: 'unwritable' };
   const target = collectTargetTaskState(targetContent);
@@ -97,23 +77,12 @@ export function mergeTaskListNotes(targetContent: string, sourceContent: string)
       continue;
     }
     if (taskLinePattern.test(line)) {
-      const remaining = target.lineCounts.get(line) ?? 0;
+      const remaining = target.get(line) ?? 0;
       if (remaining > 0) {
-        target.lineCounts.set(line, remaining - 1);
+        target.set(line, remaining - 1);
         continue;
       }
-      const stableId = stableIdPattern.exec(line)?.[1]?.toLocaleLowerCase('en');
-      const targetById = stableId === undefined ? undefined : target.stableIdLines.get(stableId);
-      if (targetById && [...targetById].some((entry) => entry !== line)) {
-        return { status: 'conflict' };
-      }
-      const marker = proactiveMarkerPattern.exec(line)?.[1]?.toLocaleLowerCase('en');
-      const targetByMarker = marker === undefined ? undefined : target.proactiveMarkerLines.get(marker);
-      if (targetByMarker && [...targetByMarker].some((entry) => entry !== line)) {
-        return { status: 'conflict' };
-      }
-      kept.push(line);
-      continue;
+      return { status: 'conflict' };
     }
     kept.push(line);
   }
@@ -151,6 +120,8 @@ export async function renameLegacyTaskListNotes(options: {
   readonly log?: (event: string, data: Record<string, unknown>) => void;
   readonly pairs?: readonly VaultTaskListRename[];
   readonly skipped?: Map<string, string>;
+  readonly noticeFailures?: Map<string, number>;
+  readonly onConflict?: (from: string, to: string, signal: AbortSignal) => Promise<void>;
 }): Promise<{ readonly moves: readonly TaskListMove[] }> {
   const pairs = options.pairs ?? VAULT_TASK_LIST_RENAMES;
   const treeSha = new Map(options.tree.map(({ path, sha }) => [path, sha]));
@@ -159,6 +130,7 @@ export async function renameLegacyTaskListNotes(options: {
     const sourceSha = treeSha.get(pair.from);
     if (!sourceSha) {
       options.skipped?.delete(pair.from);
+      options.noticeFailures?.delete(pair.from);
       continue;
     }
     const pairKey = `${sourceSha}:${treeSha.get(pair.to) ?? ''}`;
@@ -196,8 +168,20 @@ export async function renameLegacyTaskListNotes(options: {
         }
         const merged = mergeTaskListNotes(target.content, source.content);
         if (merged.status === 'conflict') {
+          options.log?.('vault.task_list_rename', { outcome: 'refused', scope, reason: 'unmatched_legacy_task' });
+          // Limit attempts per old path, even if the current note changes on every sync.
+          const failures = options.noticeFailures?.get(from) ?? 0;
+          if (options.onConflict && failures < maxAttempts) {
+            try {
+              await options.onConflict(from, to, options.signal);
+            } catch (error) {
+              if (options.signal.aborted) throw error;
+              options.log?.('vault.task_list_rename', { outcome: 'error', scope, reason: 'notice_failed' });
+              options.noticeFailures?.set(from, failures + 1);
+              if (failures + 1 < maxAttempts) break;
+            }
+          }
           options.skipped?.set(from, `${source.sha}:${target.sha}`);
-          options.log?.('vault.task_list_rename', { outcome: 'refused', scope, reason: 'task_id_conflict' });
           break;
         }
         if (merged.status === 'unwritable') {

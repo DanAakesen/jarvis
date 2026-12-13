@@ -1,3 +1,4 @@
+import { Feedback } from "../design/Feedback";
 import type { HealthRoute } from "./health-data";
 import { AccountAccess } from "../ui/AccountAccess";
 import { Activity, type useActivity } from "../ui/Activity";
@@ -5,14 +6,15 @@ import "./desktop-insights.css";
 import { OpenPanelLink } from "../ui/OpenPanelLink";
 import type { PanelTabs } from "./usePanelTabs";
 
-import { ChatResultSlot } from "./ChatResultSlot";
+import { ChatReading, ChatResultSlot } from "./ChatResultSlot";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
 import { DesktopNavigation, navigationLabel, type Destination, type DesktopPage, type Section } from "./DesktopNavigation";
 import type { AppearanceController } from "../ui/useAppearance";
 import type { PreviewChat } from "./usePreviewChat";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { enterInOrder } from "../design/enter";
-import { motion } from "motion/react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { PageView, usePageHistory } from "../design/PageMemory";
+import { PageChat } from "./PageChat";
+import { AnimatePresence, motion } from "motion/react";
 import { SidebarSimple, ArrowUpRight } from "@phosphor-icons/react";
 import { DesktopCommands } from "./DesktopCommands";
 import "@fontsource-variable/geist";
@@ -83,9 +85,7 @@ export default function FullChatApp({
     const timers=[[1,1150],[2,2500],[3,3900]].map(([next,after])=>window.setTimeout(()=>setBeat(next!),after));
     return ()=>timers.forEach(timer=>window.clearTimeout(timer));
   },[]);
-  // The panels of a page arrive in reading order (design/enter.ts).
-  const pageRef=useRef<HTMLDivElement>(null);
-  useLayoutEffect(()=>pageRef.current&&!reduced?enterInOrder(pageRef.current):undefined,[desktopPage??section,reduced]);
+
   const hello=useState(()=>{const hour=new Date().getHours();return hour<5?"Good night":hour<12?"Good morning":hour<18?"Good afternoon":"Good evening";})[0];
   const [healthRoute,setHealthRoute]=useState<HealthRoute>();
   useEffect(()=>{if(desktopPage!=="health")setHealthRoute(undefined);},[desktopPage]);
@@ -98,8 +98,15 @@ export default function FullChatApp({
   }, []);
 
   const account=appearance.account?.name??null;
+  const page=desktopPage??section, history=usePageHistory(account);
+  const reading=useMemo(()=>({}),[account]);
+  const [topic,describe]=useState(""), [sideChat,setSideChat]=useState(false), [searchDetail,setSearchDetail]=useState(false);
+  const [chatWidth,setChatWidth]=useState(36);
   const [record,setRecord]=useState<Detail>();
   useEffect(()=>{setRecord(undefined);},[desktopPage,account]);
+  const available=page!=="chat"&&(!window.jarvisWindow||!!account)&&!record&&!searchDetail;
+  const beside=available&&sideChat;
+  useLayoutEffect(()=>{setSideChat(false);setSearchDetail(false);},[page,account]);
   const host=record?document.querySelector<HTMLElement>(".desktop-columns"):null;
   function inspectNote(id:string,parent?:Detail){
     library.notes.close();void library.notes.open(id);
@@ -159,12 +166,12 @@ export default function FullChatApp({
       case "status": return <DesktopStatus account={account}/>;
       case "proactive": return <DesktopProactive key={account??"preview"} account={account} openSettings={()=>openDestination("settings")}/>;
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
-      case "home": return <HomeView key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced} 
+      case "home": return <HomeView beside={beside} key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced}
         records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
         openHealth={route=>{setHealthRoute(route);openDestination("health");}}
         openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;
       case "knowledge":
-      case "search": return <SearchView key={account??"preview"} pane={panelTabs} account={account} library={library} reduced={reduced} navigate={openDestination}/>;
+      case "search": return <SearchView onDetail={setSearchDetail} key={account??"preview"} pane={panelTabs} account={account} library={library} reduced={reduced} navigate={openDestination}/>;
     }
   }
   return (
@@ -179,7 +186,7 @@ export default function FullChatApp({
       transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
     >
       <WindowTitleBar
-        commands={<DesktopCommands wide={navWide} setWide={setNavWide} page={desktopPage??section} go={openDestination} library={library} browse={()=>{openDestination("chat");panelTabs.newTab();workspace.setPanel(true);}}/>}
+        commands={<DesktopCommands key={account} sideChat={beside} toggleChat={available?()=>setSideChat(open=>!open):undefined} wide={navWide} setWide={setNavWide} page={desktopPage??section} go={openDestination} library={library} browse={()=>{openDestination("chat");panelTabs.newTab();workspace.setPanel(true);}}/>}
         maximized={maximized}
         onMaximized={setMaximized}
         onReturn={onReturn}
@@ -189,6 +196,7 @@ export default function FullChatApp({
         <div className="desktop-columns">
         {/* The page colour and the slow dot grid of the design system, behind every page. It holds no content, so its tokens reach nothing else. */}
         <div className="jv jv-window-backdrop" aria-hidden="true"/>
+        <ChatReading.Provider value={reading}>
         <OpenPanelLink.Provider value={!desktopPage && section==="chat" ? openLink : null}>
         <main className="full-chat-main" data-home={home} data-chat={chatPage} data-search={searchPage} data-own={own}>
           {/* Home and Chat draw their own page header; the shell lays the same actions over its right end. */}
@@ -196,22 +204,30 @@ export default function FullChatApp({
             <h1>{navigationLabel(desktopPage??section)}</h1>
             {headingActions}
           </header>}
-          <motion.div key={desktopPage??section} ref={pageRef} className="desktop-page-content" data-destination={desktopPage??section}
-            initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}}
-            transition={{duration:reduced?0:.28,ease:[.16,1,.3,1]}}>
+          <PageView key={JSON.stringify([account,page])} name={page} history={history} describe={describe} reduced={reduced}
+            linked={!!(page==="health"&&healthRoute||page==="factory"&&attention.factory)}>
             <Suspense fallback={null}>{pageContent()}</Suspense>
-          </motion.div>
+          </PageView>
         </main>
+        {beside&&<PageChat chat={chat} reduced={reduced} account={account} backgroundMotion={appearance.profile?.effective["background-motion"]!==false}
+          context={[navigationLabel(page),topic].filter(Boolean).join(" · ")} width={chatWidth} setWidth={setChatWidth}
+          close={()=>setSideChat(false)} expand={()=>openDestination("chat")} onNote={openGraphNote}
+          openReminder={id=>attention.setTarget("reminder:"+id)} openResult={workspace.openView}
+          onLink={url=>{if(!openLink(url))return false;openDestination("chat");return true;}}/>}
         {record&&host&&desktopPage&&["calendar","home","health"].includes(desktopPage)&&<Suspense fallback={null}>
           <RecordPane pane={panelTabs} host={host} reduced={reduced} library={library} detail={record}
             origin={navigationLabel(desktopPage)} close={()=>setRecord(undefined)}
             back={()=>setRecord(record.kind==="Note"?record.parent:undefined)}
             source={id=>inspectNote(id,record.kind==="Task"?record:undefined)}>{null}</RecordPane>
         </Suspense>}
-        {!desktopPage&&section==="chat"&&workspace.display.panelOpen&&<Suspense fallback={null}><ChatSidePanel tabs={panelTabs} workspace={workspace} account={account} onNote={openGraphNote} reduced={reduced}/></Suspense>}
+        {!desktopPage&&section==="chat"&&<Suspense fallback={null}><AnimatePresence>
+          {workspace.display.panelOpen&&<ChatSidePanel key="browser" tabs={panelTabs} workspace={workspace} account={account} onNote={openGraphNote} reduced={reduced}/>}
+        </AnimatePresence></Suspense>}
         </OpenPanelLink.Provider>
+        </ChatReading.Provider>
         </div>
       </div>
+      <Feedback key={account} library={library}/>
       {beat<3&&<div className={"jv jv-opening"+(beat===2?" is-leaving":"")} aria-hidden="true">
         <span className="jv-opening__orb"><JarvisOrb reduced={false} activity={beat===0?"connecting":beat===1?"thinking":"idle"}/></span>
         <b>{[..."Jarvis"].map((letter,i)=><i key={i} style={{animationDelay:.55+i*.07+"s"}}>{letter}</i>)}</b>

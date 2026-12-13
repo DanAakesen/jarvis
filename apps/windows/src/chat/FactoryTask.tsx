@@ -1,3 +1,5 @@
+import { CopyAction } from "../ui/CopyAction";
+import { copyTasks, IssueLabels, useTaskLabels } from "../factory/FactoryIssues";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChatCircle } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
@@ -123,6 +125,7 @@ export function FactoryDetail({ account, id, onOpen, ask }: { account: string | 
   // The client's own words are used only when the delivery report could not be read.
   const stuck = task && status === null ? advice(task, null) : null;
   useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [task?.id, task?.issueNumber]);
+  const { labels, loading } = useTaskLabels(account, task?.projectId ?? "", task ? [task] : undefined);
   if (!task) return <section className="jv-panel jv-ftask" aria-label="Task"><FactoryState read={read} what="the task" /></section>;
   const usage = task.usageSummary, tokens = usage ? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) : 0;
   const facts = [["Agent", titleCase(task.agent)], timing(task), ["Branch", task.branch], ["Pull request", task.pullRequest ? "#" + task.pullRequest.number : ""], ["Attempts", String(task.attemptCount)],
@@ -131,8 +134,10 @@ export function FactoryDetail({ account, id, onOpen, ask }: { account: string | 
   return <article className="jv-panel jv-ftask" aria-label={"Task " + task.title} data-factory-task={task.id} data-focused-issue={task.issueNumber}>
     <header className="jv-panel__head">{task.issueNumber ? <span className="jv-sub jv-num">#{task.issueNumber}</span> : null}<h2 className="jv-trunc" title={task.title}>{task.title}</h2><span className="jv-grow" />
       <span className={"jv-status jv-status--" + stateTone(task.state) + (task.state === "Running" ? " jv-status--live" : "")}><i className="jv-led" />{stateName(task.state)}</span>
+      <CopyAction label="Factory task" disabled={loading} value={() => copyTasks([task], labels)} />
       {onOpen && <button type="button" className="jv-btn jv-btn--sm" aria-label="Open the task in full" onClick={onOpen}>Open</button>}</header>
-    <div className="jv-fac-facts">{facts.map(([name, value]) => <div key={name}><span>{name}</span><b className={name === "Branch" ? "jv-mono" : undefined}>{value}</b></div>)}</div>
+    <div className="jv-fac-facts">{facts.map(([name, value]) => <div key={name}><span>{name}</span><b className={name === "Branch" ? "jv-mono" : undefined}>{value}</b></div>)}
+      {task.issueNumber && <div><span>Labels</span>{loading ? "…" : <IssueLabels labels={labels(task)} />}</div>}</div>
     <div className="jv-ftask__body jv-scroll">
       {read.error && <FactoryState read={read} what="the task" />}
       {stuck && <section className="jv-ftask__part jv-ftask__stuck" aria-label="What happened"><h3>{stuck.headline}</h3><p className="jv-muted">{stuck.text}</p>

@@ -85,8 +85,8 @@ same way (`context_unavailable`) rather than answering with missing or stale tas
 status.
 
 A tool call waits for the backend's answer for the Jarvis setting
-`toolTimeoutSeconds` (default 30, 1 to 120). `web_research` and `image_generation`
-use `longToolTimeoutSeconds` (default 320, 30 to 320). `health_food_review`,
+`toolTimeoutSeconds` (default 30, 1 to 120). `image_generation`
+uses `longToolTimeoutSeconds` (default 320, 30 to 320). `health_food_review`,
 `health_saved_food`, `health_nutrition_targets`, `health_nutrition_history` and
 `health_coach_status` have a fixed 210-second read deadline (three minutes plus the
 30-second request timeout). Connect, write and pool timeouts stay at 30 seconds for

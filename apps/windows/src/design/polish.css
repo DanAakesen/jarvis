@@ -105,3 +105,12 @@ html[data-motion=reduced] .jv-kpi__bar.is-positive::after { display: none; }
   .jv-window-backdrop::after { animation: none; } .jv-kpi__bar.is-positive::after { display: none; }
   .jv-rail__item svg, .jv-task__pin, .jv-note__meta svg, .jv-pickup__card small svg { animation: none; } .jv-toggle::after { transition: none; }
 }
+
+/* The first visit gets the full entrance. Returning to a page restores the content in one short fade. */
+.desktop-page-content[data-arrived] :is(.jv-panel, .jv-task, .jv-note, .jv-res, .jv-table tbody tr),
+.desktop-page-content[data-returning=true] :is(.jv-panel, .jv-task, .jv-note, .jv-res, .jv-table tbody tr, .jv-hello__start, .jv-mark, .jv-stroke, .jv-split i, .jv-kpi__bar i) { animation: none; }
+
+.jv-feedback { position: absolute; z-index: 45; bottom: var(--space-5); left: 50%; translate: -50% 0; border: 1px solid var(--line); white-space: nowrap; animation: jv-appear var(--jv-fast) ease-out; }
+.jv-feedback > svg { color: var(--accent); }
+html[data-motion=reduced] .jv-feedback { animation: none; }
+@media (prefers-reduced-motion: reduce) { .jv-feedback { animation: none; } }

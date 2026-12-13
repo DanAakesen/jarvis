@@ -69,6 +69,10 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, createdAt: at, updated: at,
         messageId: null, leaseOwner: null, leaseUntil: null, attempts: 0, retryAfter: null, abandoned: false });
     },
+    async wasTaskAdded(jobKey, digest) {
+      return [...rows.values()].some(row => row.tool === 'vault_task_create' && row.certainty === 'confirmed' &&
+        (row.jobKey === jobKey || (digest !== undefined && row.taskDigest === digest)));
+    },
     async settle(ownerInput, id, outcome) {
       own(ownerInput);
       const row = rows.get(lower(id));
@@ -160,7 +164,13 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
  * one: the message, the reply outbox input and the coverage of `receipts` are all stored, or (a refused claim, `failBeforeCommit`)
  * none of them is.
  */
-export function memoryConversations(options: { empty?: boolean; receipts?: MemoryActionReceipts; failBeforeCommit?: () => boolean; pushDeliveries?: number } = {}) {
+export function memoryConversations(options: {
+  empty?: boolean;
+  receipts?: MemoryActionReceipts;
+  /** True, or the error to throw, rolls the whole write back. */
+  failBeforeCommit?: () => boolean | Error;
+  pushDeliveries?: number;
+} = {}) {
   const messages: ConversationMessage[] = [];
   const addMessageInputs: Parameters<ConversationStore['addMessage']>[0][] = [];
   const proactiveReceipts = new Map<string, {
@@ -219,7 +229,8 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
-    if (today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
+    if (today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')
+      && !receipt.runId.startsWith('legacy-tasks:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
     const inputsBefore = addMessageInputs.length;
@@ -257,7 +268,8 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
         actionReceipt: input.actionReceipt === true,
         at: input.at,
       });
-      if (options.failBeforeCommit?.()) throw new Error('chat store unavailable');
+      const failure = options.failBeforeCommit?.();
+      if (failure) throw failure instanceof Error ? failure : new Error('chat store unavailable');
       cover(message.id);
       return {
         status: 'stored' as const,

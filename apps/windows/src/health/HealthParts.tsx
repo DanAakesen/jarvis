@@ -1,6 +1,6 @@
 import { rolled } from "../design/Roll";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
-import { sizeOf, usePanelPlace } from "./HealthLayout";
+import { sizeOf, usePanelPlace } from "../design/PanelLayout";
 import { CaretLeft, CaretRight } from "@phosphor-icons/react";
 import { Failed, Fresh } from "../design/Widget";
 import { Loading, refreshDim, refreshLine, type LoadShape } from "../design/Loading";
@@ -23,15 +23,15 @@ export function Panel({ title, heading, sub, w, controls, fresh, foot, flush, lo
   const again = !failed && !waiting && reads.some(read => read.loading);
   const place = usePanelPlace(title, w);
   if (place.hidden) return null;
-  return <section className={"jv-panel jv-hl-panel" + (place.moving ? " is-moving" : "")} data-hl-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={title}>
-    <header className={"jv-panel__head" + (again ? refreshLine : "")}>{place.grip}<h3>{heading ?? title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
-      {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}{place.tools}</header>
+  return <section className="jv-panel jv-hl-panel" data-layout-panel={title} data-w={w} data-size={sizeOf(place.w)} style={place.style} aria-label={title}>
+    {place.handles}
+    <header className={"jv-panel__head" + (again ? refreshLine : "")}><h3>{heading ?? title}</h3>{sub && <span className="jv-sub jv-trunc">{sub}</span>}<span className="jv-grow" />
+      {stale && <Fresh state="stale">Not refreshed</Fresh>}{fresh}{controls}</header>
     <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "") + (again ? refreshDim : "")}>
       {failed ? <Failed what={title.toLowerCase()} error={failed.error!} retry={() => reads.forEach(read => { if (read.error) read.refresh(); })} />
         : waiting ? <Loading shape={loading ?? (flush ? "table" : "chart")} rows={flush ? 5 : 4} bare={!flush} /> : children()}
     </div>
     {foot && <footer className="jv-panel__foot">{foot}</footer>}
-    {place.corners}
   </section>;
 }
 

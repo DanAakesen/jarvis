@@ -1,4 +1,5 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { usePageState, usePageTopic } from "../design/PageMemory";
+import { Fragment, type ReactNode } from "react";
 import { ArrowClockwise, CheckCircle } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { Empty, Failed, Fresh, Loading, clock } from "../design/Widget";
@@ -80,7 +81,7 @@ type Row = { id: string; title: string; tone: Tone; label?: string; line: ReactN
 
 /** Service status: one line per check in groups, and everything the chosen check reports beside the list. The count is in the page header. */
 export function DesktopStatus({ account }: { account: string | null }) {
-  const [issues, setIssues] = useState(false), [picked, setPicked] = useState("");
+  const [issues, setIssues] = usePageState("issues", false), [picked, setPicked] = usePageState("picked", "");
   const read = useWorkspaceRead(account, "status", {}, sample, valid);
   const report = read.data, m = report?.vaultMirror, smoke = report?.smoke;
   const mirror = m ? m.state === "healthy" && m.lastSuccessAt && Date.now() - Date.parse(m.lastSuccessAt) > 1800000 ? "stale" : m.state : "";
@@ -119,6 +120,7 @@ export function DesktopStatus({ account }: { account: string | null }) {
   const grouped = [...groups, ["Other", rows.map(row => row.id).filter(id => !groups.some(([, ids]) => ids.includes(id)))] as [string, string[]]]
     .map(([title, ids]) => [title, ids.flatMap(id => shown.filter(row => row.id === id))] as const).filter(([, list]) => list.length);
   const open = shown.find(row => row.id === picked) ?? attention[0] ?? shown[0];
+  usePageTopic(open ? open.title + " · " + labels[open.tone] : "");
   return <div className="jv jv-page jv-status-page">
     <header className={"jv-pagehead" + (read.loading && report ? refreshLine : "")}><h1>Service status</h1>
       {report && <Fresh state={read.error ? "failed" : attention.length ? "partial" : undefined}>{read.error ? "Couldn't refresh · showing " + clock(report.checkedAt) : "Checked " + clock(report.checkedAt) + " · " + (rows.length - attention.length) + " of " + rows.length + " healthy"}</Fresh>}

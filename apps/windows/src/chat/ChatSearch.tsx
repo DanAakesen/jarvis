@@ -1,3 +1,4 @@
+import { usePageState } from "../design/PageMemory";
 import { Loading } from "../design/Loading";
 import { useEffect, useRef, useState } from "react";
 import { ArrowBendDownRight, MagnifyingGlass, X } from "@phosphor-icons/react";
@@ -8,7 +9,7 @@ import type { PreviewChat } from "./usePreviewChat";
 /** The header search of Chat: it searches the whole conversation, with source and date filters.
  *  A hit that is loaded in the thread is shown there; an older one opens in place with the lines around it. */
 export function ChatSearch({ chat, account, jump }: { chat: PreviewChat; account: string | null; jump: (id: string) => void }) {
-  const [query, setQuery] = useState(""), [source, setSource] = useState(""), [range, setRange] = useState("");
+  const [query, setQuery] = usePageState("search", ""), [source, setSource] = usePageState("source", ""), [range, setRange] = usePageState("range", "");
   const [open, setOpen] = useState(false), [expanded, setExpanded] = useState(""), [limit, setLimit] = useState(8);
   const { report, error, retry } = useConversationHits(open ? query : "", chat, account, source, range);
   const host = useRef<HTMLDivElement>(null), field = useRef<HTMLInputElement>(null);

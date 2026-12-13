@@ -4,6 +4,8 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
+import { calendarDiscovery } from '../proactive/sources/calendar-reader.js';
+import { ChatTravel, chatTravel } from '../core/chat-travel.js';
 import { readOnlyTools } from '../core/tool-effects.js';
 import {
   effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
@@ -40,7 +42,7 @@ const maxDoorBodyBytes = 2 * 1024 * 1024 + 16 * 1024;
 const notFound = 'Unknown tool, or not looked up yet. Call find_tools first, then call_tool. Nothing was done.';
 const unknownTurn = 'This turn is not active, so nothing was done. Use the exact turn reference from the current message.';
 /** Where the reference is, said by the tools themselves on every request, not only by the Foundry-owned instructions. */
-const turnWhere = 'Pass as turn the jt- value of the [Turn jt-... | local time] line that opens the latest message, also when context and notes follow that line.';
+const turnWhere = 'Pass the jt- token from the latest message’s first line as turn.';
 
 const turn = z.string().regex(piTurnPattern, 'The turn reference is the jt- value of the [Turn jt-... | local time] line that opens the latest message.');
 const findSchema = z.object({ turn, query: z.string().min(2).max(100) }).strict();
@@ -345,6 +347,12 @@ export function createPiMcpRoutes(options: {
     const store = options.actionReceipts;
     const line = (certainty: PiActionCertainty, confirmation: string) =>
       boundedConfirmation(safeActionConfirmation({ certainty, confirmation }));
+    // Both attempts target the same unclaimed row. A lost DELETE response is safe to retry.
+    const withdraw = async (id: string) => {
+      if (!store) return;
+      try { await store.discard(owner, id); }
+      catch { await store.discard(owner, id).catch(() => undefined); }
+    };
     const dropRecoveredFailures = async (settledId: string): Promise<void> => {
       const stillCovered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
       const superseded: string[] = [];
@@ -357,7 +365,7 @@ export function createPiMcpRoutes(options: {
         }
       }
       if (superseded.length) {
-        await Promise.all(superseded.map(oldId => store!.discard(owner, oldId).catch(() => undefined)));
+        await Promise.all(superseded.map(withdraw));
       }
     };
     const covered = new Set((brain.sent ?? []).flatMap(message => message.actionIds ?? []));
@@ -387,6 +395,7 @@ export function createPiMcpRoutes(options: {
     const id = randomUUID();
     const action = {
       id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
+      ...(job?.taskDigest ? { taskDigest: job.taskDigest } : {}),
       ...(job ? { jobKey: job.key, ...(job.eventRef ? { eventRef: job.eventRef } : {}) } : {}),
       confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
     };
@@ -421,7 +430,7 @@ export function createPiMcpRoutes(options: {
       /** The tool did not change anything, so there is nothing to tell the owner. */
       async discard(): Promise<void> {
         replace(undefined);
-        if (persisted) await store!.discard(owner, id).catch(() => undefined);
+        if (persisted) await withdraw(id);
       },
     };
   }
@@ -486,9 +495,13 @@ export function createPiMcpRoutes(options: {
     const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
     // A rehearsal runs a remote tool only when its server marks it read-only.
     if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
+    // Only the catalogue operation, never arguments, service descriptions, payloads or error text.
+    const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
+    const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
+    const reported = `${bridge.label} reported success for ${operation}, but I could not verify the result. Please check.`;
     const remoteReceipt: ToolReceipt = {
-      intent: () => `make a change in ${bridge.label}`,
-      changed: () => `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`,
+      intent: () => `send ${operation} to ${bridge.label}`,
+      changed: () => reported,
     };
     const attachReceiptId = (value: unknown, actionReceiptId: string | undefined): unknown => {
       if (!actionReceiptId) return value;
@@ -497,9 +510,15 @@ export function createPiMcpRoutes(options: {
         : { data: value, actionReceiptId };
     };
     const run = async (): Promise<PiToolAnswer> => {
-      const ahead = grant.brain && remoteEffect === 'action'
+      const ahead = grant.brain && remoteEffect !== 'read'
         ? await writeAhead(grant.brain, grant.ownerObjectId, name, remoteReceipt, args, door.asked)
         : undefined;
+      if (signal.aborted) {
+        await ahead?.discard();
+        grant.results.push({ tool: name, outcome: 'error' });
+        return { outcome: 'error', isError: true, truncated: false,
+          text: JSON.stringify({ tool: name, outcome: 'error', result: { error: 'The request was cancelled before dispatch.' } }) };
+      }
       grant.remote.unverified += 1;
       let done;
       try {
@@ -522,13 +541,16 @@ export function createPiMcpRoutes(options: {
       if (done.outcome === 'ok' && isRemoteAction) grant.actions.count += 1;
       let actionReceiptId: string | undefined;
       if (ahead) {
-        if (done.outcome === 'ok') {
-          await ahead.settle('reported', `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`);
+        if (done.readOnly) {
+          // A catalogue refresh may have established read-only status after discovery.
+          await ahead.discard();
+        } else if (done.outcome === 'ok') {
+          await ahead.settle('reported', reported);
           actionReceiptId = ahead.id;
         } else if (done.outcomeUnknown) {
           actionReceiptId = ahead.id;
         } else if (!ahead.reused) {
-          await ahead.settle('failed', failedText(intentOf(remoteReceipt, args), errorReason(done.result)));
+          await ahead.settle('failed', failedText(intentOf(remoteReceipt, args)));
           actionReceiptId = ahead.id;
         } else {
           actionReceiptId = ahead.id;
@@ -589,6 +611,7 @@ export function createPiMcpRoutes(options: {
         const identity = requestIdentity(ctx.mcpReq._meta);
         door = { grant, asked, identity, replayCheck: grant ? noteRequest(grant, identity, asked) : undefined };
         settled = await run(input, ctx, door);
+        if (grant) grant.requests.completed += 1;
         return settled.reply;
       } finally {
         try {
@@ -688,7 +711,9 @@ export function createPiMcpRoutes(options: {
     }));
     server.registerTool('call_tool', {
       title: 'Run a Jarvis tool',
-      description: 'Run a tool from find_tools (in tools or otherMatches) using its exact name and schema. ' + turnWhere + ' Report what the result says, never more.',
+      description: 'Call search_web directly with {query: "public terms"}. Optional news=true, recent=day|week|month|year, language=2 lowercase letters. ' +
+        'One query, up to 2 distinct follow-ups only if needed. Cite returned links only. ' +
+        'Other tools need find_tools first. ' + turnWhere + ' Report only supported results.',
       inputSchema: callSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, ledgered<z.infer<typeof callSchema>>((input) => ({ tool: input.name, question: input.arguments }), async (input, ctx, door) => {
@@ -729,7 +754,7 @@ export function createPiMcpRoutes(options: {
       const visible = tool && (grant.brain
         ? isWakeTool(tool.name)
         : isCurrentAssistantTool(tool.name) || isSituationActivationTool(tool.name));
-      if (!tool || !visible || !grant.discovered.has(tool.name)) {
+      if (!tool || !visible || (tool.name !== 'search_web' && !grant.discovered.has(tool.name))) {
         if (azureRequested) grant.azure.undiscoveredRefusals += 1;
         return say({ tool: input.name, outcome: 'refused', result: { refused: notFound } });
       }
@@ -794,14 +819,21 @@ export function createPiMcpRoutes(options: {
             ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments, door.asked, job)
             : undefined;
         } catch { return failed(false); }
+        // Cancellation during the write-ahead is still before dispatch. After inject starts, keep the uncertainty.
+        if (abort.aborted) {
+          await ahead?.discard();
+          return failed(false, ahead?.reused ? ahead.id : undefined);
+        }
         try {
-          const response = await app.inject({
+          const travel = channelOf(grant) === 'chat' ? (grant.chatTravel ??= new ChatTravel()) : undefined;
+          const response = await calendarDiscovery.run(grant.calendarDiscovery, () => chatTravel.run(travel, async () => app.inject({
             method: 'POST',
             url: `/tools/${tool.name}`,
             headers: {
               authorization: `Bearer ${auth.dispatch.token}`,
               'content-type': 'application/json',
-              ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key.slice(0, 36) } : {}),
+              ...(job?.tool === 'vault_task_create' ? { 'x-jarvis-task-key': job.key } : {}),
+              ...(job?.taskDigest ? { 'x-jarvis-task-digest': job.taskDigest } : {}),
               // The stored owner message of this turn, from the grant. A brain wake has no owner message: it carries its run id.
               ...(grant.smoke === true ? { 'x-jarvis-smoke': 'true' }
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }
@@ -811,7 +843,7 @@ export function createPiMcpRoutes(options: {
             },
             payload: JSON.stringify(input.arguments),
             signal: abort,
-          });
+          })));
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
           if (response.statusCode !== 200) {
             const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;

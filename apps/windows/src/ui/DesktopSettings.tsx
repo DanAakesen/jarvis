@@ -1,3 +1,4 @@
+import { usePageState, usePageTopic } from "../design/PageMemory";
 import { Loading } from "../design/Loading";
 import { useSyncExternalStore, useEffect, useState, type FormEvent } from "react";
 import { ArrowClockwise, ArrowUpRight, ArrowsClockwise, Check, MagnifyingGlass, WarningCircle } from "@phosphor-icons/react";
@@ -77,7 +78,8 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   const remote=useWorkspaceRead(account,"settings",{},previewReport,valid);
   const history=useWorkspaceRead(account,"profileHistory",{},emptyProfileHistory,validProfileHistory);
   const [targetRefresh,setTargetRefresh]=useState(0);
-  const [group,setGroup]=useState("Instructions"),[query,setQuery]=useState("");
+  const [group,setGroup]=usePageState("group","Instructions"),[query,setQuery]=usePageState("query","");
+  usePageTopic(group);
   useEffect(()=>{
     const open=(event:Event)=>{
       setQuery("");

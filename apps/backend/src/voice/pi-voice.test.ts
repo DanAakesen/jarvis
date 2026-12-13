@@ -4,7 +4,9 @@ import { failureCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
 import { PiGatewayError } from '../pi/errors.js';
-import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS, type PiVoiceAgent, type PiVoiceTurnLog } from './pi-voice.js';
+import {
+  createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS, type PiVoiceAgent, type PiVoiceToolActivity, type PiVoiceTurnLog,
+} from './pi-voice.js';
 
 const turn = { text: 'what is next', messageId: '42', sessionId: '7', startedAt: 0 };
 
@@ -206,6 +208,77 @@ describe('PI voice turns', () => {
     await settled();
     expect(spoken).toEqual([]);
     expect(logs[0]).toMatchObject({ outcome: 'cancelled' });
+  });
+
+  it('pairs every tool start with one finish when a turn succeeds, fails, is interrupted or the call ends', async () => {
+    const tools: PiVoiceToolActivity[] = [];
+    const outcomes: string[] = [];
+    let reached!: () => void;
+    let allLogged!: () => void;
+    const logged = new Promise<void>(resolve => { allLogged = resolve; });
+    const agent: PiVoiceAgent = {
+      async *stream(input, _authorization, signal) {
+        const tool = (state: 'started' | 'finished', id: string) => input.onToolActivity?.({ state, id });
+        if (input.text === 'success') {
+          // Two calls at once: the gateway finishes one (a repeat is ignored), the turn's end finishes the other.
+          tool('started', 'a'); tool('started', 'b'); tool('started', 'a'); tool('finished', 'a'); tool('finished', 'a');
+          yield 'Done.';
+          return;
+        }
+        tool('started', input.text);
+        if (input.text === 'failure') throw new Error('stream broke');
+        reached();
+        // A stream that reports a call after its turn was stopped is not believed.
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        tool('started', 'late');
+      },
+    };
+    const turnsFor = (signal: AbortSignal) => createPiVoiceTurns({
+      agent, signal, speak: () => undefined, busy: () => undefined, now: () => 100,
+      tool: activity => tools.push(activity),
+      log: entry => { outcomes.push(entry.outcome); if (outcomes.length === 4) allLogged(); },
+    });
+    const session = new AbortController();
+    const turns = turnsFor(session.signal);
+    const run = async (text: string) => {
+      const waiting = new Promise<void>(resolve => { reached = resolve; });
+      turns.start({ ...turn, text });
+      await waiting;
+    };
+    const openIds = () => {
+      const open = new Set<string>();
+      for (const { state, toolCallId } of tools) {
+        if (state === 'started') open.add(toolCallId);
+        else open.delete(toolCallId);
+      }
+      return open;
+    };
+
+    await run('interrupted');
+    const [interrupted] = openIds();
+    // Dan's newer request supersedes the turn: its tool finishes at once, not when its stream unwinds.
+    const superseding = run('call end');
+    expect(openIds().has(interrupted!)).toBe(false);
+    await superseding;
+    expect(openIds().size).toBe(1);
+    // The call ends with a tool running: it finishes at once too.
+    session.abort();
+    expect(openIds().size).toBe(0);
+
+    turnsFor(new AbortController().signal).start({ ...turn, text: 'success' });
+    turnsFor(new AbortController().signal).start({ ...turn, text: 'failure' });
+    await logged;
+
+    expect(outcomes.sort()).toEqual(['cancelled', 'failed', 'ok', 'superseded']);
+    expect(openIds().size).toBe(0);
+    const started = tools.filter(activity => activity.state === 'started').map(activity => activity.toolCallId);
+    const finished = tools.filter(activity => activity.state === 'finished').map(activity => activity.toolCallId);
+    // interrupted, call end, a, b, failure: each once, each finished once, and nothing after a turn closed.
+    expect(started).toHaveLength(5);
+    expect(new Set(started).size).toBe(5);
+    expect(finished.sort()).toEqual([...started].sort());
+    for (const id of started) expect(id).toMatch(/^tool_[a-f0-9]{32}$/u);
+    expect(tools.every(activity => Object.keys(activity).sort().join() === 'state,toolCallId')).toBe(true);
   });
 
   it('warms the shared conversation when the agent can, and ignores a warm-up failure', async () => {

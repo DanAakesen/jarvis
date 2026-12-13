@@ -40,13 +40,86 @@ export type FolderPreferenceChange =
   | { readonly op: 'removeNotes'; readonly paths: readonly string[] }
   | { readonly op: 'removeUnder'; readonly folder: string };
 export interface NotesPreferences {
+  renameRecovery?: 'finishing' | 'needs_review';
+  renameRecoveryPaths?: { from: string; to: string };
   pinnedNotePaths: string[];
   pinnedTaskIds: string[];
   recentVisits: z.infer<typeof visit>[];
   noteSort: z.infer<typeof noteSort>;
   taskSort: z.infer<typeof taskSort>;
 }
+const version = z.string().regex(/^[a-f0-9]{64}$/u);
+const gitSha = z.string().regex(/^[a-f0-9]{40}$/u);
+const taskVersionChange = z.strictObject({ path: note, before: version, after: version });
+export type TaskVersionChange = z.infer<typeof taskVersionChange>;
+const renameIntent = z.strictObject({
+  from: note, to: note, commit: gitSha, parent: gitSha, preparedAt: z.number().int().positive(),
+  versions: z.array(taskVersionChange),
+});
+export type PendingRename = z.infer<typeof renameIntent>;
+
+// Age only limits a new Git write. Published changes always need their matching SQL moves.
+function validRenameIntent(value: unknown): value is PendingRename {
+  const parsed = renameIntent.safeParse(value);
+  return parsed.success && parsed.data.from !== parsed.data.to && parsed.data.commit !== parsed.data.parent;
+}
+
+export function canResumeRename(intent: PendingRename): boolean {
+  const age = Date.now() - intent.preparedAt;
+  return age >= -60_000 && age < 24 * 60 * 60_000;
+}
+
+export interface RenameJournal {
+  pending(): Promise<PendingRename | undefined>;
+  prepare(intent: PendingRename): Promise<boolean>;
+  finish(commit: string, outcome: boolean | ((intent: PendingRename) => Promise<boolean>)): Promise<void>;
+}
+
+export function createRenameJournal(
+  load: () => Promise<StoredNotesPreferences>,
+  modify: (apply: (state: StoredNotesPreferences, moveEvidence: (intent: PendingRename) => Promise<void>) =>
+    boolean | Promise<boolean>) => Promise<StoredNotesPreferences>,
+): RenameJournal {
+  return {
+    async pending() {
+      const current = (await load()).pendingRename;
+      if (current === undefined || validRenameIntent(current)) return current;
+      // Keep the incompatible record for review outside the slot used to resume Git writes.
+      const updated = await modify(state => {
+        if (state.pendingRename === undefined || validRenameIntent(state.pendingRename)) return false;
+        state.renameForReview = state.pendingRename;
+        delete state.pendingRename;
+        return true;
+      });
+      return updated.pendingRename;
+    },
+    async prepare(intent) {
+      let saved = false;
+      await modify(state => {
+        if (state.pendingRename || !validRenameIntent(intent)) return false;
+        state.pendingRename = intent;
+        saved = true;
+        return true;
+      });
+      return saved;
+    },
+    async finish(commit, outcome) {
+      await modify(async (state, moveEvidence) => {
+        const intent = state.pendingRename;
+        if (!intent || intent.commit !== commit || !validRenameIntent(intent)) return false;
+        // Serialize recovery attempts across expiry. A read-only check must not clear
+        // the record while another worker is still completing the fast-forward.
+        const published = typeof outcome === 'boolean' ? outcome : await outcome(intent);
+        if (published) await moveEvidence(intent);
+        return finishRename(state, commit, published);
+      });
+    },
+  };
+}
+
 export interface StoredNotesPreferences extends NotesPreferences {
+  pendingRename?: PendingRename;
+  renameForReview?: unknown;
   // A legacy import must never restore an item another client explicitly removed.
   unpinnedNotes: string[];
   unpinnedTasks: string[];
@@ -61,7 +134,15 @@ export function emptyNotesPreferences(): StoredNotesPreferences {
 }
 export function publicNotesPreferences(state: StoredNotesPreferences): NotesPreferences {
   const { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort } = state;
-  return { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort };
+  const result: NotesPreferences = { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort };
+  const intent = state.pendingRename === undefined ? state.renameForReview : state.pendingRename;
+  if (intent !== undefined || state.renameRecovery === 'needs_review') {
+    result.renameRecovery = state.pendingRename !== undefined && validRenameIntent(intent) && canResumeRename(intent)
+      ? 'finishing' : 'needs_review';
+    const paths = z.object({ from: note, to: note }).safeParse(intent);
+    if (paths.success) result.renameRecoveryPaths = paths.data;
+  }
+  return result;
 }
 export class SequenceGap extends Error {
   constructor(readonly expectedSequence: number) { super('Send the earlier Notes changes first.'); }
@@ -172,6 +253,23 @@ export function applyPreferenceOperations(
     }
   }
 }
+// The journal lives in the same locked row as pins and visits. A stale worker cannot replay
+// an old move over a new pin, or clear a newer worker's intent.
+function finishRename(state: StoredNotesPreferences, commit: string, published: boolean): boolean {
+  const intent = state.pendingRename;
+  if (!intent || intent.commit !== commit) return false;
+  if (published) {
+    // Replace versions in one pass so a renamed task cannot be mistaken for a second old ID.
+    const changes = new Map(intent.versions.map(v => [v.path + '#' + v.before, v.path + '#' + v.after]));
+    state.pinnedTaskIds = state.pinnedTaskIds.map(id => changes.get(id) ?? id);
+    for (const id of changes.keys()) remember(state.unpinnedTasks, id);
+    applyPreferenceOperations(state, [{ op: 'renameNote', from: intent.from, to: intent.to }]);
+  }
+  delete state.renameRecovery;
+  delete state.pendingRename;
+  return true;
+}
+
 export interface NotesPreferencesStore {
   read(owner: string): Promise<NotesPreferences>;
   apply(owner: string, change: NotesPreferenceBatch): Promise<NotesPreferences & { appliedSequence: number }>;

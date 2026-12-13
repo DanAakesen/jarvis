@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Windows component checks</title>
+<!-- Only the component under test should see the partial Electron bridge. -->
+<script type="module">
+  import React from "react";
+  import { createRoot } from "react-dom/client";
+  window.testRenderer = { React, createRoot };
+</script>
