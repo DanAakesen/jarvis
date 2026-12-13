@@ -10,9 +10,7 @@ export interface ProductionModules {
   readonly vault: BackendModule | undefined;
   readonly inbox?: BackendModule | undefined;
   readonly pi?: BackendModule | undefined;
-  readonly webResearch: BackendModule | undefined;
   readonly webSearch?: BackendModule | undefined;
-  readonly htmlResearch: BackendModule | undefined;
   readonly google: BackendModule | undefined;
   readonly googleDrive?: BackendModule | undefined;
   readonly githubWebhook: BackendModule;
@@ -46,9 +44,7 @@ export function createProductionModules(modules: ProductionModules): BackendModu
     ...(modules.vault ? [modules.vault] : []),
     ...(modules.inbox ? [modules.inbox] : []),
     ...(modules.pi ? [modules.pi] : []),
-    ...(modules.webResearch ? [modules.webResearch] : []),
     ...(modules.webSearch ? [modules.webSearch] : []),
-    ...(modules.htmlResearch ? [modules.htmlResearch] : []),
     ...(modules.google ? [modules.google] : []),
     ...(modules.googleDrive ? [modules.googleDrive] : []),
     modules.githubWebhook,

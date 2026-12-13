@@ -192,8 +192,8 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'a window with a selection only', arguments: { viewId: tabWindows.notes } },
     ],
     get_job: [
-      { label: 'a finished research job', arguments: { jobId: seededJobIds.done }, check: (result) => { if (!isObject(result) || !isObject(result.job)) throw new Error('expected the job'); } },
-      { label: 'a failed job that can be retried', arguments: { jobId: seededJobIds.failed }, check: (result) => expectFields(result, { retryable: true }) },
+      { label: 'a finished HTML job', arguments: { jobId: seededJobIds.done }, check: (result) => { if (!isObject(result) || !isObject(result.job)) throw new Error('expected the job'); } },
+      { label: 'a failed job without a retry', arguments: { jobId: seededJobIds.failed }, check: (result) => expectFields(result, { retryable: false }) },
     ],
     cancel_job: [
       { label: 'by words from the title', arguments: { query: 'Cheap flights' }, check: (result) => expectFields(result, { cancelled: 'Cheap flights to Lisbon' }) },

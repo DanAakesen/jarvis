@@ -192,9 +192,9 @@ def _model_settings(value: Any) -> ModelSettings:
     roles = value.get("roles")
     if roles is not None:
         names = {
-            "chat", "vision", "research", "voice", "embedding", "codex", "copilot"
+            "chat", "vision", "voice", "embedding", "codex", "copilot"
         }
-        optional_roles = {"transcription", "image"}
+        optional_roles = {"transcription", "image", "research"}  # Older backends during a roll.
         if not isinstance(roles, dict) or not names <= roles.keys() <= names | optional_roles:
             raise ValueError("invalid Jarvis settings")
         for role_settings in roles.values():
@@ -236,12 +236,6 @@ def _model_settings(value: Any) -> ModelSettings:
         if type(timeout) is not int or not minimum <= timeout <= maximum:
             raise ValueError("invalid Jarvis settings")
         timeout_values[key] = (timeout, minimum, maximum)
-    research = value.get("research", {})
-    if not isinstance(research, dict) or any(key != "timeoutSeconds" for key in research):
-        raise ValueError("invalid Jarvis settings")
-    research_timeout = research.get("timeoutSeconds", 305)
-    if type(research_timeout) is not int or not 1 <= research_timeout <= 320:
-        raise ValueError("invalid Jarvis settings")
     capability_instructions = value.get("capabilityInstructions", "")
     if (
         isinstance(capability_instructions, str)
@@ -302,7 +296,6 @@ def _model_settings(value: Any) -> ModelSettings:
         tool_timeout_seconds=timeout_values["toolTimeoutSeconds"][0],
         long_tool_timeout_seconds=timeout_values["longToolTimeoutSeconds"][0],
         backend_http_timeout_seconds=timeout_values["backendHttpTimeoutSeconds"][0],
-        research_timeout_seconds=research_timeout,
         capability_instructions=capability_instructions,
         identity_description=identity_description,
         identity_contract_version=identity_contract_version,
@@ -752,7 +745,7 @@ class BackendToolClient:
                 "health_nutrition_history", "health_coach_status",
             }:
                 read_timeout = FOOD_REVIEW_TIMEOUT_SECONDS
-            elif name in {"web_research", "image_generation"}:
+            elif name == "image_generation":
                 read_timeout = self._settings.long_tool_timeout_seconds
             else:
                 read_timeout = self._settings.tool_timeout_seconds

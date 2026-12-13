@@ -271,7 +271,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
   const app = request.server;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
-  const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'search_web' || tool === 'web_research';
+  const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'search_web';
   if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId)) || signal.aborted) return { finish: () => {} };
   const publish = (event: Parameters<typeof app.jarvisActivityHub.publish>[0]) => {
     try { app.jarvisActivityHub.publish(event); } catch { /* Presentation is best effort. */ }

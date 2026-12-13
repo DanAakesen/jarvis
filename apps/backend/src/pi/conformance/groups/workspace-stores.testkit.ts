@@ -53,7 +53,6 @@ interface HtmlRow {
   readonly history: { version: number; title: string; html: string; sources: HtmlArtifactSource[] }[];
 }
 
-/** Serves both `WorkspaceHtmlArtifactStore` and the research module's `HtmlArtifactStore`, which share one SQL table. */
 export class InMemoryHtmlArtifacts {
   private readonly rows = new Map<string, HtmlRow>();
 
@@ -166,13 +165,15 @@ const mapItem = (row: ItemRow): WorkspaceItem => ({
   id: row.id as WorkspaceItem['id'], kind: row.kind, title: row.title, promptSummary: row.promptSummary, createdAt: row.createdAt, pinned: row.pinned,
 });
 
+type StoredItem = Omit<WorkspaceItemRecord, 'kind'> & { kind: WorkspaceItemKind };
+
 export class InMemoryWorkspaceItems {
   private readonly rows = new Map<string, ItemRow>();
 
   constructor(private readonly html: Pick<InMemoryHtmlArtifacts, 'titlesOf'>) {}
 
   /** Saves an item the way `record` does, without a signal (used to seed). */
-  seed(owner: string, input: WorkspaceItemRecord): WorkspaceItem {
+  seed(owner: string, input: StoredItem): WorkspaceItem {
     return this.upsert(owner, input);
   }
 
@@ -181,7 +182,7 @@ export class InMemoryWorkspaceItems {
     return this.upsert(owner, input);
   }
 
-  private upsert(owner: string, input: WorkspaceItemRecord): WorkspaceItem {
+  private upsert(owner: string, input: StoredItem): WorkspaceItem {
     const id = input.id.toLowerCase();
     const sourceId = input.sourceId.toLowerCase();
     const parts = itemParts(id);

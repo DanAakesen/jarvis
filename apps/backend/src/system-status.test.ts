@@ -108,16 +108,19 @@ describe('system status evidence', () => {
     });
   });
 
-  it('maps active embedding and runner smoke checks into their main rows', async () => {
+  it('maps the embedding smoke check without claiming a runner check', async () => {
     const reader = createSystemStatusReader({
       'foundry.embeddings': async () => ({ status: 'unknown', details: { configured: true } }),
       runner: async () => ({ status: 'unknown', details: { configured: true, healthProbe: 'not_run' } }),
-    }, undefined, () => Date.parse(checkAt));
+    }, undefined, () => Date.parse(checkAt), {
+      read: async () => [{ id: 'runner', status: 'down', checkedAt: checkAt, details: { smokeCheck: 'research' } }],
+      write: async () => {},
+    });
     const smoke: SystemSmokeStatus = {
       checkedAt: checkAt,
       entries: systemSmokeCheckIds.map(id => ({
         id,
-        status: id === 'foundry.embeddings' ? 'ok' : id === 'research' ? 'down' : 'unknown',
+        status: id === 'foundry.embeddings' ? 'ok' : 'unknown',
         checkedAt: checkAt,
       })),
     };
@@ -127,10 +130,7 @@ describe('system status evidence', () => {
       status: 'ok',
       details: { evidence: 'smoke', smokeCheck: 'foundry.embeddings' },
     });
-    expect(snapshot.entries.find(entry => entry.id === 'runner')).toMatchObject({
-      status: 'down',
-      details: { evidence: 'smoke', smokeCheck: 'research' },
-    });
+    expect(snapshot.entries.find(entry => entry.id === 'runner')?.status).toBe('unknown');
   });
 
   it('does not convert a configuration read into a successful embedding invocation', async () => {
@@ -205,7 +205,7 @@ describe('system status evidence', () => {
     reader.recordEvidence('runner', {
       status: 'ok',
       checkedAt: checkAt,
-      details: { configured: true, evidence: 'smoke', smokeCheck: 'research' },
+      details: { configured: true, evidence: 'smoke' },
     });
     expect((await reader.read()).entries.find(entry => entry.id === 'runner')).toMatchObject({
       status: 'down',
