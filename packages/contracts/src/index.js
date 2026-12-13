@@ -456,8 +456,8 @@ export const htmlArtifactSchema = Object.freeze(object({
   createdAt: dateTime,
   pinned: { type: 'boolean' },
 }));
-export const workspaceItemKinds = Object.freeze(['html_app', 'image', 'knowledge_graph']);
-const workspaceItemIdPattern = '^(?:html_app|image|knowledge_graph):[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$';
+export const workspaceItemKinds = Object.freeze(['research', 'html_app', 'image', 'knowledge_graph']);
+const workspaceItemIdPattern = '^(?:research|html_app|image|knowledge_graph):[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$';
 const workspaceItemIdRegex = new RegExp(workspaceItemIdPattern, 'u');
 export const workspaceItemSchema = Object.freeze(object({
   id: { type: 'string', pattern: workspaceItemIdPattern },
@@ -469,7 +469,7 @@ export const workspaceItemSchema = Object.freeze(object({
 }));
 export const workspaceItemsSearchSchema = Object.freeze(object({
   q: string(120, 1),
-  kind: { enum: [...workspaceItemKinds, 'research'] }, // Retired filter for older HTTP clients only.
+  kind: { enum: workspaceItemKinds },
   before: dateTime,
 }, []));
 export const workspaceItemsSearchResponseSchema = Object.freeze(object({

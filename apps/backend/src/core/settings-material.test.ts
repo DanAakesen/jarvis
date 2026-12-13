@@ -1,9 +1,28 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
 import { fallbackModelCatalogue } from './model-catalog.js';
 import { defaultSettings, flattenSettings, readSettings, settingsFieldsForCatalogue, validateSettingsPatch } from './settings.js';
+
+it('returns current settings without writing when an installed client saves only retired research preferences', async () => {
+  const config = loadConfig({});
+  const write = vi.fn(async () => {});
+  const app = buildApp(config, createLogger({ logLevel: 'fatal' }), {
+    auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    settingsStore: { read: async () => ({ 'appearance.theme': '"dark"' }), write },
+  });
+  const headers = { authorization: 'Bearer a.b.c' };
+  try {
+    const current = (await app.inject({ url: '/settings', headers })).json().settings;
+    expect(current.appearance.theme).toBe('dark');
+    const saved = await app.inject({ method: 'PATCH', url: '/settings', headers,
+      payload: { settings: { research: { depth: 'deep' } } } });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().settings).toEqual(current);
+    expect(write).not.toHaveBeenCalled();
+  } finally { await app.close(); }
+});
 
 describe('native surface appearance', () => {
   it('round-trips independent percentages without replacing existing colours', async () => {

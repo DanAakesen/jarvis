@@ -615,7 +615,7 @@ export interface HtmlArtifact {
   pinned: boolean;
 }
 
-export type WorkspaceItemKind = 'html_app' | 'image' | 'knowledge_graph';
+export type WorkspaceItemKind = 'research' | 'html_app' | 'image' | 'knowledge_graph';
 export interface WorkspaceItem {
   id: `${WorkspaceItemKind}:${string}`;
   title: string;

@@ -97,7 +97,7 @@ export const intentAliases: readonly IntentAlias[] = [
     also: ['meal*', 'food*', 'måltid*', 'madlog*', 'maddagbog*', 'breakfast', 'lunch', 'dinner', 'frokost*', 'morgenmad*', 'aftensmad*'],
     light: true, terms: ['food', 'review'] },
   { stems: ['favourite*', 'favorite*', 'favorit*'], phrases: ['saved food', 'saved meal', 'gemt mad', 'gemte måltid'], terms: ['saved', 'food'] },
-  { stems: [], phrases: ['saved report', 'saved html', 'gemte rapport', 'gemt rapport'], terms: ['workspaces', 'folio'] },
+  { stems: [], phrases: ['saved report', 'saved research', 'saved html', 'gemte research', 'gemt research', 'gemte rapport', 'gemt rapport'], terms: ['workspaces', 'folio'] },
   { stems: ['target*', 'goal*', '*mål', 'mål'], terms: ['targets'] },
   { stems: ['github*', 'git', 'gh', 'repo', 'repos', 'repoet', 'repoer', 'repoerne', 'repositor*'], terms: ['github'], provider: 'gh_' },
   { stems: ['issue*'], terms: ['github', 'issue'], provider: 'gh_' },

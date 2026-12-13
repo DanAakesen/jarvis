@@ -16,9 +16,9 @@ import { WorkspacePinLimitExceeded } from '../../../database/workspace-pin-store
 
 const anyUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const artifactUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const itemIdPattern = /^(html_app|image|knowledge_graph):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/u;
+const itemIdPattern = /^(research|html_app|image|knowledge_graph):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/u;
 const viewIdPattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u;
-const searchStopWords = new Set(['a', 'again', 'an', 'and', 'find', 'for', 'get', 'jarvis', 'open', 'pull', 'report', 'the', 'up']);
+const searchStopWords = new Set(['a', 'again', 'an', 'and', 'find', 'for', 'get', 'jarvis', 'open', 'pull', 'report', 'research', 'the', 'up']);
 
 const oneLine = (value: string) => Array.from(value, (character) => {
   const code = character.charCodeAt(0);
@@ -165,13 +165,15 @@ const mapItem = (row: ItemRow): WorkspaceItem => ({
   id: row.id as WorkspaceItem['id'], kind: row.kind, title: row.title, promptSummary: row.promptSummary, createdAt: row.createdAt, pinned: row.pinned,
 });
 
+type StoredItem = Omit<WorkspaceItemRecord, 'kind'> & { kind: WorkspaceItemKind };
+
 export class InMemoryWorkspaceItems {
   private readonly rows = new Map<string, ItemRow>();
 
   constructor(private readonly html: Pick<InMemoryHtmlArtifacts, 'titlesOf'>) {}
 
   /** Saves an item the way `record` does, without a signal (used to seed). */
-  seed(owner: string, input: WorkspaceItemRecord): WorkspaceItem {
+  seed(owner: string, input: StoredItem): WorkspaceItem {
     return this.upsert(owner, input);
   }
 
@@ -180,7 +182,7 @@ export class InMemoryWorkspaceItems {
     return this.upsert(owner, input);
   }
 
-  private upsert(owner: string, input: WorkspaceItemRecord): WorkspaceItem {
+  private upsert(owner: string, input: StoredItem): WorkspaceItem {
     const id = input.id.toLowerCase();
     const sourceId = input.sourceId.toLowerCase();
     const parts = itemParts(id);
@@ -215,7 +217,7 @@ export class InMemoryWorkspaceItems {
     const matches = (row: ItemRow, term: string) => {
       const needle = term.toLowerCase();
       return row.title.toLowerCase().includes(needle) || row.promptSummary.toLowerCase().includes(needle) ||
-        (row.kind === 'html_app' && this.html.titlesOf(row.sourceId).some((title) => title.toLowerCase().includes(needle)));
+        ((row.kind === 'research' || row.kind === 'html_app') && this.html.titlesOf(row.sourceId).some((title) => title.toLowerCase().includes(needle)));
     };
     return [...this.rows.values()]
       .filter((row) => row.owner === owner.toLowerCase() && (filters.kind === undefined || row.kind === filters.kind) &&

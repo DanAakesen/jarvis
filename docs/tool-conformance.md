@@ -107,9 +107,9 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `drive_read` | google-drive | chat and voice | read | ok | "what does the contract in my Drive say about notice" (en, #1) | ok | 51 |  |
 | `drive_save_attachment` | google-drive | chat and voice | action | ok | "save the attachment from the mail to Drive" (en, #1) | ok | 87 |  |
 | `drive_search` | google-drive | chat and voice | read | ok | "find my insurance policy in Google Drive" (en, #1) | ok | 136 |  |
-| `folio_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #1) | ok (4 calls) | 103 |  |
-| `folio_open` | workspace | chat and voice | unclassified | ok | "reopen the report from last week" (en, #1) | ok (4 calls) | 75 |  |
-| `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved report" (en, #1) | ok (3 calls) | 50 |  |
+| `folio_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #1) | ok (4 calls) | 105 |  |
+| `folio_open` | workspace | chat and voice | unclassified | ok | "reopen the report from last week" (en, #1) | ok (4 calls) | 77 |  |
+| `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #1) | ok (3 calls) | 53 |  |
 | `get_current_location` | core | chat and voice | read | ok | "where am I" (en, #1) | ok | 16 |  |
 | `get_deployment_status` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #1) | ok | 41 |  |
 | `get_job` | core | chat and voice | unclassified | ok | "how is the background job going" (en, #2) | ok (2 calls) | 50 |  |
@@ -235,6 +235,6 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
 | `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 61 |  |
 | `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12597 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
-| `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 103 |  |
-| `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 75 |  |
-| `workspaces_search` | workspace | chat and voice | unclassified | ok | "find my saved report" (en, #3) | ok (3 calls) | 50 |  |
+| `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 105 |  |
+| `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 77 |  |
+| `workspaces_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #2) | ok (3 calls) | 53 |  |
