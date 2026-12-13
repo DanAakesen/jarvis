@@ -3,6 +3,22 @@
  * (`logging.ts`) reads these lists, so the loop and the export boundary cannot drift apart.
  */
 
+export const brainGatewayStages = [
+  'conversation', 'context', 'activation', 'prepare', 'credentials', 'response_headers', 'response_body',
+  'stream', 'client_calls', 'continuation', 'retry_wait', 'complete',
+] as const;
+export type BrainGatewayStage = (typeof brainGatewayStages)[number];
+
+// A provider can put arbitrary text in its error code, including something that looks like a short label.
+const brainFailureDetails = new Set([
+  'token_unavailable', 'connect_timeout', 'connect_failed', 'no_conversation', 'no_stream', 'stream_broke',
+  'stream_ended_without_completed', 'background_budget_reservation', 'client_call_without_id', 'too_many_client_calls',
+  'client_tool_round_limit', 'brain_deadline', 'brain_wake_failed', 'server_error', 'temporarily_unavailable',
+  'timeout', 'rate_limit', 'rate_limit_exceeded', 'too_many_requests', 'content_filter', 'other',
+]);
+export const isBrainFailureDetail = (value: unknown): value is string =>
+  typeof value === 'string' && (brainFailureDetails.has(value) || /^http_[1-5]\d\d$/u.test(value));
+
 /** What one pass of the ticker decided. `idle` and `active_activation` are not here: they never looked at the queue. */
 export const brainTickOutcomes = [
   'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'budget_exhausted', 'quiet_hours',

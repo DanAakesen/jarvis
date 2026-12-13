@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
+import { brainGatewayStages, brainLogReasons, brainTickOutcomes, isBrainFailureDetail, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -124,7 +124,7 @@ const events = new Set([
   'vision.watch', 'visual.path', 'health.meal_estimate',
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
-  'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
+  'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
@@ -165,7 +165,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
     'errorClass', 'surface', 'model', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification', 'holdCode', 'refusalCodes',
   ]);
-  return Object.fromEntries(Object.entries(safeFields(input)).filter(([key, value]) =>
+  return Object.fromEntries(Object.entries(safeFields(input, true)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
     (typeof value === 'string' && categories.has(key))));
 }
@@ -240,6 +240,7 @@ const piStreamReasons = new Set([
 ]);
 const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_owned', 'approved']);
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
+const piBrainStages = new Set<string>(brainGatewayStages);
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
 const piWakeRefusals = new Set<string>(Object.values(wakeRefusals));
@@ -298,7 +299,7 @@ function safeBoardDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 60_000;
 }
 
-function safeFields(input: Record<string, unknown>): Record<string, unknown> {
+function safeFields(input: Record<string, unknown>, historical = false): Record<string, unknown> {
   if (input.msg === 'reply_notification.delivery_outcome') {
     const fields: Record<string, unknown> = {};
     if (['accepted', 'retry', 'failed', 'expired', 'invalid_token'].includes(String(input.outcome))) {
@@ -724,6 +725,16 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (typeof input.holdCode === 'string' && piOutreachRefusalCodes.has(input.holdCode)) fields.holdCode = input.holdCode;
     } else {
       if (['ok', 'failed', 'cancelled', 'timeout'].includes(String(input.outcome))) fields.outcome = input.outcome;
+      // Wake diagnostics stay in telemetry. They never enter the historical logs tool.
+      if (!historical) {
+        if (typeof input.stage === 'string' && piBrainStages.has(input.stage)) fields.stage = input.stage;
+        if (isBrainFailureDetail(input.errorDetail)) fields.errorDetail = input.errorDetail;
+        for (const key of ['headersReceived', 'sawModelActivity', 'cancelConfirmed']) if (typeof input[key] === 'boolean') fields[key] = input[key];
+        if (count(input.firstEventMs, 3_600_000)) fields.firstEventMs = input.firstEventMs;
+        for (const key of ['mcpRequests', 'mcpCompleted']) if (count(input[key], 10_000)) fields[key] = input[key];
+        if (count(input.round, 8)) fields.round = input.round;
+        if (count(input.attempt, 3)) fields.attempt = input.attempt;
+      }
       for (const key of ['firstTextMs', 'totalMs']) if (amount(input[key], 3_600_000)) fields[key] = input[key];
       for (const key of ['inputTokens', 'cachedTokens', 'outputTokens']) if (count(input[key], 100_000_000)) fields[key] = input[key];
       for (const key of ['tools', 'staleSourceCount', 'actionCount', 'pushCount']) if (count(input[key], 10_000)) fields[key] = input[key];
@@ -824,6 +835,13 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       fields.resultBytes = input.resultBytes;
     }
     for (const key of ['truncated', 'duplicate', 'sameArgsRepeat']) if (typeof input[key] === 'boolean') fields[key] = input[key];
+    return fields;
+  }
+  if (input.msg === 'pi.stream_cancelled') {
+    const fields: Record<string, unknown> = {};
+    if (isBackendRequestId(input.reqId)) fields.reqId = input.reqId;
+    if (Number.isInteger(input.round) && Number(input.round) >= 1 && Number(input.round) <= 8) fields.round = input.round;
+    if (Number.isInteger(input.attempt) && Number(input.attempt) >= 1 && Number(input.attempt) <= 3) fields.attempt = input.attempt;
     return fields;
   }
   if (input.msg === 'pi.stream_failed' || input.msg === 'pi.stream_retry' ||

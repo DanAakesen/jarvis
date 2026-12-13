@@ -339,10 +339,11 @@ describe('PI MCP server', () => {
     expect(grant.requests.count).toBe(1);
     const pending = tool('call_tool', { turn: grant.turn, name: 'probe_slow', arguments: {} });
     await started;
-    expect(grant.requests.count).toBe(2);
+    expect(grant.requests).toEqual({ count: 2, completed: 1 });
     expect(grant.results).toEqual([]);
     release();
     await pending;
+    expect(grant.requests.completed).toBe(2);
     expect(grant.results).toEqual([{ tool: 'probe_slow', outcome: 'ok' }]);
   });
 
