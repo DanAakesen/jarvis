@@ -2625,7 +2625,8 @@ describe('iCloud in the owner Calendar API', () => {
       ['daily', hold('daily', 'DTSTART;TZID=Europe/Copenhagen:20260328T090000\nDTEND;TZID=Europe/Copenhagen:20260328T100000\nRRULE:FREQ=DAILY;COUNT=3')],
       ['holiday', hold('holiday', 'DTSTART;VALUE=DATE:20260329\nDTEND;VALUE=DATE:20260331')],
     ]);
-    const state = { stored: undefined as Account | undefined, down: false, slow: false, revoked: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0 };
+    const state = { stored: undefined as Account | undefined, password: pair.appPassword, missingStatus: 404,
+      down: false, slow: false, race: false, discoveryDelay: 0, discoveries: 0, elapsed: 0 };
     const writes: string[] = [];
     let version = 1;
     const multi = (rows: string) => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}</d:multistatus>`, { status: 207 });
@@ -2636,7 +2637,7 @@ describe('iCloud in the owner Calendar API', () => {
       const url = new URL(request.url);
       if (state.slow) return new Promise<Response>(() => {});
       if (state.down) throw new Error(pair.appPassword);
-      if (request.headers.get('authorization') !== 'Basic ' + Buffer.from(pair.account + ':' + pair.appPassword).toString('base64') || state.revoked) {
+      if (request.headers.get('authorization') !== 'Basic ' + Buffer.from(pair.account + ':' + state.password).toString('base64')) {
         return new Response(pair.appPassword, { status: 401 });
       }
       if (request.method === 'PROPFIND') {
@@ -2659,7 +2660,7 @@ describe('iCloud in the owner Calendar API', () => {
           `<d:getetag>${etag}</d:getetag><c:calendar-data content-type="text/calendar" version="2.0"><![CDATA[${text}]]></c:calendar-data>`)).join(''));
       }
       const name = url.pathname.split('/').at(-1)!.slice(0, -4);
-      if (request.method === 'GET') return files.has(name) ? new Response(files.get(name), { headers: { etag } }) : new Response(null, { status: 404 });
+      if (request.method === 'GET') return files.has(name) ? new Response(files.get(name), { headers: { etag } }) : new Response(null, { status: state.missingStatus });
       writes.push(request.method);
       if (state.race || (files.has(name) ? request.headers.get('if-match') !== etag : request.headers.get('if-none-match') !== '*')) {
         return new Response(null, { status: 412 });
@@ -2693,6 +2694,38 @@ describe('iCloud in the owner Calendar API', () => {
     expect((await app.inject({ method: 'PUT', url: connect, headers: { ...owner, 'content-type': 'application/json' }, payload: '{' })).statusCode).toBe(501);
     expect(state.discoveries).toBe(0);
     expect((await app.inject({ method: 'DELETE', url: connect, headers: owner })).statusCode).toBe(501);
+  });
+
+  it('uses a replacement on the same read and cools down only when Apple rejects the stored pair', async ({ onTestFinished }) => {
+    let reads = 0;
+    let stored = pair;
+    const { app, state, files, iCloud, get } = fixture({ read: async () => { reads++; return stored; } });
+    onTestFinished(() => app.close());
+    files.set('visit', hold('Visit', 'DTSTART:20261123T090000Z\nDTEND:20261123T110000Z'));
+    const { call } = tools({ calendarProviders: [iCloud] });
+    const agenda = () => call('calendar_today_agenda', {});
+    await calendarDiscovery.run({}, async () => {
+      expect(await agenda()).toMatchObject({ result: { events: [{ subject: 'Visit' }] } });
+      expect(reads).toBe(1);
+      stored = { ...pair, appPassword: 'fake-next-only-pass' };
+      state.password = stored.appPassword;
+      state.elapsed += 14 * 60_000;
+      // Both calendars reject the cached password. They share one check and one rediscovery.
+      expect(await agenda()).toMatchObject({ result: { events: [{ subject: 'Visit' }] } });
+      expect(reads).toBe(2);
+      expect(state.discoveries).toBe(2);
+      state.password = pair.appPassword;
+      expect(await agenda()).toMatchObject({ result: { events: [] } });
+      expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
+      stored = pair;
+      state.elapsed += 14 * 60_000;
+      expect(await agenda()).toMatchObject({ result: { events: [] } });
+      expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
+      expect(reads).toBe(3);
+      state.elapsed += 61_000;
+      expect(await get(connect)).toEqual({ state: 'connected' });
+      expect(reads).toBe(4);
+    });
   });
 
   it('keeps Google wake text byte-identical within budget on absent, failed or stalled iCloud discovery', async ({ onTestFinished }) => {
@@ -2747,7 +2780,7 @@ describe('iCloud in the owner Calendar API', () => {
     expect(writes(calls)).toEqual([]);
   }, 8_000);
 
-  it('retries travel when its iCloud source is unavailable and settles a real 404 as missing', async ({ onTestFinished }) => {
+  it('retries travel when its iCloud source is unavailable and treats 404 and 410 as missing', async ({ onTestFinished }) => {
     const { app, state, files, iCloud } = fixture();
     onTestFinished(() => app.close());
     state.stored = pair;
@@ -2763,6 +2796,8 @@ describe('iCloud in the owner Calendar API', () => {
     expect(await travel()).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
     state.down = false;
     files.delete('visit');
+    expect(await travel()).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('missing') } });
+    state.missingStatus = 410;
     expect(await travel()).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('missing') } });
     expect(writes(calls)).toEqual([]);
   });
@@ -2828,15 +2863,6 @@ describe('iCloud in the owner Calendar API', () => {
     state.elapsed += 16 * 60_000;
     expect(await get('/calendar/calendars')).toMatchObject({ iCloud: 'unavailable', calendars: [{ source: 'google' }] });
     expect(await get(url)).toMatchObject({ events: [{ id: 'g' }], failedCalendarIds: [family.id, shared.id], iCloud: 'unavailable' });
-    state.down = false;
-    state.revoked = true;
-    state.elapsed += 10_000;
-    expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
-    state.revoked = false;
-    state.elapsed += 14 * 60_000;
-    expect(await get(connect)).toEqual({ state: 'needs_sign_in' });
-    state.elapsed += 61_000;
-    expect(await get(connect)).toEqual({ state: 'connected' });
   });
 
   it('edits an untitled Apple event without rewriting its embedded zone, folded location or other properties', async ({ onTestFinished }) => {

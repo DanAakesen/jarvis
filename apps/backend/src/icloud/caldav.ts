@@ -91,6 +91,10 @@ export class CalDav {
     return this.account.account.toLowerCase() === address.toLowerCase();
   }
 
+  uses(account: Account) {
+    return this.account.account === account.account && this.account.appPassword === account.appPassword;
+  }
+
   private async request(url: URL, method: string, signal: AbortSignal, headers: Record<string, string>, body?: string) {
     const { account, appPassword } = this.account;
     const response = await this.fetcher(url, {

@@ -16,6 +16,8 @@ export function calendarFailure(error: unknown, reply: FastifyReply) {
 const discoveryTtl = 15 * 60_000;
 
 type Session = { client: CalDav; calendars: Collection[] };
+type Rejection = { client: CalDav; error: CalendarError };
+type Access = 'owner' | 'write' | 'personal';
 type Window = { from: Date; to: Date; query?: string | undefined };
 type Page = { events: Record<string, unknown>[]; truncated: boolean; incomplete: boolean; accessRole?: string };
 type Stage = 'discovery' | 'query' | 'read' | 'write';
@@ -51,8 +53,7 @@ export class ICloudCalendar implements CalendarProvider {
     try { return await action(); }
     catch (error) {
       const safe = error instanceof CalendarError ? error : unavailable();
-      if (safe.state === 'needs_sign_in') this.cache = { result: safe, until: this.now().getTime() + discoveryTtl };
-      else if (safe.appleStatus === 403) this.cache = undefined;
+      if (safe.appleStatus === 403 && !(this.cache?.result instanceof CalendarError)) this.cache = undefined;
       if (report && safe.state !== 'not_connected') {
         this.logger?.warn({ stage, appleStatus: safe.appleStatus ?? null }, 'calendar.icloud_failed');
       }
@@ -61,31 +62,40 @@ export class ICloudCalendar implements CalendarProvider {
   }
 
   // Cache absence as well as successful discovery. Writes always recheck privileges.
-  private async session(fresh = false, report = true) {
+  private async session(access: Access = 'owner', rejected?: Rejection) {
+    const fresh = access === 'write' && !rejected;
     if (this.cache && this.cache.until > this.now().getTime()) {
       if (this.cache.result instanceof CalendarError) {
         if (!fresh || this.cache.result.state === 'needs_sign_in') throw this.cache.result;
-      } else if (!fresh) return this.cache.result;
+      } else if (!fresh && this.cache.result.client !== rejected?.client) return this.cache.result;
     }
     if (this.discovery) return this.discovery;
     this.cache = undefined;
     const pending: Promise<Session> = this.observe('discovery', async () => {
       const signal = AbortSignal.timeout(4500);
-      const account = await this.store?.read(signal);
-      if (!account) throw disconnected();
-      const client = new CalDav(account, this.fetcher);
-      const calendars = await client.discover(signal);
-      return { client, calendars };
-    }, report);
+      // Share the vault recheck across concurrent 401s. Never probe Apple again with a refused pair.
+      for (;;) {
+        signal.throwIfAborted();
+        const account = await this.store?.read(signal);
+        if (!account) throw disconnected();
+        if (rejected?.client.uses(account)) throw rejected.error;
+        const client = new CalDav(account, this.fetcher);
+        try { return { client, calendars: await client.discover(signal) }; }
+        catch (error) {
+          if (!(error instanceof CalendarError) || error.appleStatus !== 401) throw error;
+          rejected = { client, error };
+        }
+      }
+    }, access !== 'personal');
     this.discovery = pending;
     try {
       const result = await pending;
       this.cache = { result, until: this.now().getTime() + discoveryTtl };
       return result;
     } catch (error) {
-      if (error instanceof CalendarError && error.state !== 'needs_sign_in') {
+      if (error instanceof CalendarError) {
         // Avoid hammering the vault during a transient outage, including on cold start.
-        const ttl = error.state === 'not_connected' ? 60_000 : 5000;
+        const ttl = error.state === 'needs_sign_in' ? discoveryTtl : error.state === 'not_connected' ? 60_000 : 5000;
         this.cache = { result: error, until: this.now().getTime() + ttl };
       }
       throw error;
@@ -119,18 +129,28 @@ export class ICloudCalendar implements CalendarProvider {
     app.route({ method: ['PUT', 'DELETE'], url: path, preParsing: refuse, handler: refuse });
   }
 
-  private async collection(id: string, fresh = false) {
-    const { client, calendars } = await this.session(fresh);
-    const calendar = calendars.find((item) => item.id === id);
-    if (!calendar) throw new CalendarError(404, 'iCloud calendar not found.');
-    return { client, calendar };
+  private async withCalendar<T>(id: string, access: Access, signal: AbortSignal,
+    action: (client: CalDav, calendar: Collection) => Promise<T>) {
+    let session = await this.session(access);
+    for (;;) {
+      signal.throwIfAborted();
+      const { client, calendars } = session;
+      const calendar = calendars.find((item) => item.id === id);
+      if (!calendar) throw new CalendarError(404, 'iCloud calendar not found.');
+      try { return await action(client, calendar); }
+      catch (error) {
+        if (!(error instanceof CalendarError) || error.appleStatus !== 401) throw error;
+        // A replacement may change the account, collection URL or privileges. Resolve the ID again.
+        session = await this.session(access, { client, error });
+      }
+    }
   }
 
   async discover(signal: AbortSignal, work: readonly string[]) {
     const started = performance.now();
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
     let session: Session;
-    try { session = await bounded(deadline, () => this.session(false, false)); }
+    try { session = await bounded(deadline, () => this.session('personal')); }
     catch (error) {
       if (error instanceof CalendarError && error.state === 'not_connected') return { state: 'not_connected' as const };
       throw error;
@@ -145,20 +165,19 @@ export class ICloudCalendar implements CalendarProvider {
         const budget = remaining;
         remaining = 1000;
         let limit: AbortSignal | undefined;
-        const run = <T>(stage: 'read' | 'query', action: (signal: AbortSignal) => Promise<T>) => {
-          // A turn may still hold a successful discovery after another read saw a 401.
-          if (this.cache?.result instanceof CalendarError && this.cache.result.state === 'needs_sign_in' &&
-              this.cache.until > this.now().getTime()) return Promise.reject<T>(this.cache.result);
+        const run = <T>(id: string, stage: 'read' | 'query',
+          action: (client: CalDav, calendar: Collection, signal: AbortSignal) => Promise<T>) => {
           const signal = limit ??= AbortSignal.any([read, AbortSignal.timeout(budget)]);
-          return bounded(signal, () => this.observe(stage, () => action(signal), false));
+          return bounded(signal, () => this.withCalendar(id, 'personal', signal, (client, calendar) =>
+            this.observe(stage, () => action(client, calendar, signal), false)));
         };
-        return calendars.map(calendar => ({
-          key: calendar.id,
-          range: (window: Window) => run('query', signal => this.query(client, calendar, window, signal, true)),
-          exact: (id: string) => run('read', async signal => {
+        return calendars.map(({ id: key }) => ({
+          key,
+          range: (window: Window) => run(key, 'query', (client, calendar, signal) => this.query(client, calendar, window, signal, true)),
+          exact: (id: string) => run(key, 'read', async (client, calendar, signal) => {
             const { file, occurrence } = resourceParts(id);
             const resource = await client.get(new URL(file + '.ics', calendar.url), signal).catch(error => {
-              if (error instanceof CalendarError && error.appleStatus === 404) return undefined;
+              if (error instanceof CalendarError && error.status === 404) return undefined;
               throw error;
             });
             if (!resource) return undefined;
@@ -177,11 +196,10 @@ export class ICloudCalendar implements CalendarProvider {
       this.logger?.warn({ stage: 'query', appleStatus: null }, 'calendar.icloud_busy');
       return Promise.reject(unavailable());
     }
-    const promise = (async () => {
-      const signal = AbortSignal.timeout(6500);
-      const { client, calendar } = await this.collection(id);
-      return this.observe('query', () => this.query(client, calendar, window, signal));
-    })().catch((error) => { throw error instanceof CalendarError ? error : unavailable(); })
+    const signal = AbortSignal.timeout(6500);
+    const promise = this.withCalendar(id, 'owner', signal, (client, calendar) =>
+      this.observe('query', () => this.query(client, calendar, window, signal)))
+      .catch((error) => { throw error instanceof CalendarError ? error : unavailable(); })
       .finally(() => { if (this.reads.get(key) === promise) this.reads.delete(key); });
     this.reads.set(key, promise);
     return promise;
@@ -203,21 +221,20 @@ export class ICloudCalendar implements CalendarProvider {
     return { events: events.slice(0, 200), truncated: incomplete || events.length > 200, incomplete };
   }
 
-  private async target(calendarId: string | undefined, id: string, fresh = false) {
+  private target(calendarId: string | undefined, id: string) {
     const parts = eventParts(id);
     if (parts.calendarId !== calendarId) {
       throw new CalendarError(400, 'Send the matching iCloud calendar and event IDs.');
     }
-    const { client, calendar } = await this.collection(calendarId, fresh);
-    return { client, calendar, url: new URL(parts.file + '.ics', calendar.url), ...parts };
+    return parts;
   }
 
   async detail(calendarId: string | undefined, id: string, signal = AbortSignal.timeout(4500)) {
-    const { client, calendar, url, occurrence, file } = await this.target(calendarId, id);
-    const [event] = await this.observe('read', async () => {
-      const resource = await client.get(url, signal);
+    const { calendarId: key, occurrence, file } = this.target(calendarId, id);
+    const [event] = await this.withCalendar(key, 'owner', signal, (client, calendar) => this.observe('read', async () => {
+      const resource = await client.get(new URL(file + '.ics', calendar.url), signal);
       return readEvents({ ...resource, file }, calendar, this.timeZone, undefined, occurrence);
-    });
+    }));
     if (!event) throw new CalendarError(404, 'iCloud event not found.');
     const { timeZone, ...detail } = event;
     return { event: detail, timeZone };
@@ -225,7 +242,14 @@ export class ICloudCalendar implements CalendarProvider {
 
   async write(calendarId: string | undefined, id: string, input: Change | undefined, tag?: string, following = false) {
     const signal = AbortSignal.timeout(9000);
-    const { client, calendar, url, occurrence, file } = await this.target(calendarId, id, true);
+    const { calendarId: key, occurrence, file } = this.target(calendarId, id);
+    return this.withCalendar(key, 'write', signal, (client, calendar) =>
+      this.writeEvent(client, calendar, file, occurrence, input, tag, following, signal));
+  }
+
+  private async writeEvent(client: CalDav, calendar: Collection, file: string, occurrence: string | undefined,
+    input: Change | undefined, tag: string | undefined, following: boolean, signal: AbortSignal) {
+    const url = new URL(file + '.ics', calendar.url);
     if (calendar.readOnly) throw new CalendarError(403, 'This iCloud calendar is read-only.');
     if (following || occurrence || input?.scope || input?.recurrence !== undefined) {
       throw new CalendarError(400, 'Repeating iCloud events are read-only, including this and later occurrences.');

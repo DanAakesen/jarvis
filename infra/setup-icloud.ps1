@@ -142,8 +142,11 @@ try {
         throw 'Vault request failed'
     }
     if ($Remove) { Write-Host 'Connection removed. Revoke the app-specific password at Apple too.' }
-    elseif ($recovered) { Write-Host 'Recovered the deleted secret and saved the verified replacement. Allow up to 15 minutes for refresh.' }
-    else { Write-Host 'Saved icloud-calendar. Allow up to 15 minutes for refresh.' }
+    else {
+        if ($recovered) { Write-Host 'Recovered the deleted secret and saved the verified replacement.' }
+        else { Write-Host 'Saved icloud-calendar.' }
+        Write-Host 'If Apple rejects the old password, Jarvis checks for a replacement immediately. If sign-in was already paused, allow up to 15 minutes.'
+    }
 } catch {
     if ($script:failedStatus) { throw "HTTP $script:failedStatus. $stage" }
     throw $stage
