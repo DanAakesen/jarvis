@@ -181,7 +181,10 @@ struct JarvisNoteAttachSheet: View {
             show("The photo could not be prepared. Nothing was attached.", retry: false)
             return
         }
-        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
+        // The phone's own clock time: the ISO 8601 style is in UTC unless it is given a time zone (build 188).
+        let stamp = Date().formatted(
+            Date.ISO8601FormatStyle(timeZone: .current).year().month().day().time(includingFractionalSeconds: false)
+        )
             .replacingOccurrences(of: ":", with: "")
         pending = Pending(data: jpeg, name: "Photo \(stamp).jpg", mimeType: "image/jpeg")
         await upload()
