@@ -754,7 +754,10 @@ try {
       },
       memoryStore,
       apiMemoryStore: memoryStore,
-      ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
+      ...(notesPreferencesStore ? {
+        onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation),
+        renameJournal: notesPreferencesStore.renameJournal(config.auth.ownerObjectId),
+      } : {}),
       ...(notesPreferencesStore || proactiveStore ? {
         onTaskListRenamed: async moves => {
           if (notesPreferencesStore) {
