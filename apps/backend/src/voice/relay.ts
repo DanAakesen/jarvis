@@ -13,6 +13,7 @@ import { createVoiceCredentialCache } from './credential-cache.js';
 import { createSessionLimits, SESSION_LIMIT_CHECK_MS, type SessionEndReason } from './session-limits.js';
 import { createVoiceStatusAnnouncer } from './status-updates.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
+import { startWindowsVoiceFastPath } from '../core/reflex.js';
 import {
   commentaryParts, dataSize, FOUNDRY_VOICE_SCOPE, GPT_LIVE_DEPLOYMENT, isCompatibleLiveSessionFormat,
   endLateVoiceSession, LiveVoiceUsageTracker, parseVoiceEvent,
@@ -755,6 +756,10 @@ function registerVoiceRoute(
       }, 'voice.pi_turn_started');
       const captureSignal = AbortSignal.any([signal, controller.signal]);
       if (group.windowsOrigin || iphoneVision?.willCapture(group.id)) piTurns.cancel();
+      // Windows: Decision may act at once, alongside the screen capture, instead of after PI's start-up.
+      const fastPath = group.windowsOrigin && app.reflexClassifier
+        ? startWindowsVoiceFastPath(request, app.reflexClassifier, turnText, message.id, group.windowsOrigin, captureSignal)
+        : undefined;
       const iphoneCapture = !group.windowsOrigin && iphoneVision
         ? await iphoneVision.capture(group.id, turnText, captureSignal)
         : undefined;
@@ -772,6 +777,7 @@ function registerVoiceRoute(
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
+        ...(fastPath ? { fastPath } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         startedAt: clock.now(),
       });

@@ -35,17 +35,11 @@ import {
 } from './attachment-files.js';
 import type { ConversationAttachmentContext } from '../database/conversation-attachment-store.js';
 import {
-  executeReflexAction,
+  reflexTurnNote,
   registerChatReflex,
-  reflexTargets,
-  logReflexDecision,
-  type ReflexClassifier,
-  type ReflexActionResult,
-  type ReflexClassification,
-  type ReflexTarget,
+  runReflexTurn,
+  windowsReflexBudgetMs,
 } from './reflex.js';
-import { isJevFailure } from './jev.js';
-import type { DecisionProviderId } from './decision-provider.js';
 import { normalizeVisualContext, visualContextSchema, persistedVisualContextSchema,
   persistedVisualContext, type VisualContext } from './visual-context.js';
 import type { FrameStore } from '../vision/frame-store.js';
@@ -336,77 +330,6 @@ function logChatLatency(
     phase,
     durationMs: Math.max(0, performance.now() - startedAt),
   }, 'chat.latency');
-}
-
-async function raceWithAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-  if (signal.aborted) return undefined;
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<undefined>((resolve) => {
-    onAbort = () => resolve(undefined);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([operation, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
-
-async function runChatReflex(
-  request: FastifyRequest,
-  classifier: ReflexClassifier,
-  text: string,
-  messageId: string,
-  signal: AbortSignal,
-): Promise<ReflexActionResult | null> {
-  const budgetController = new AbortController();
-  const timeout = setTimeout(() => budgetController.abort(), chatReflexBudgetMs);
-  const classificationSignal = AbortSignal.any([signal, budgetController.signal]);
-  const startedAt = performance.now();
-  let attempted = false;
-  let classification: ReflexClassification | null = null;
-  let action: ReflexActionResult | null = null;
-  let failureReason: string | undefined;
-  let failedProvider: DecisionProviderId | undefined;
-  try {
-    const targetsStartedAt = performance.now();
-    let targets: ReflexTarget[];
-    try {
-      const resolvedTargets = await raceWithAbort(reflexTargets(request, text), classificationSignal);
-      if (resolvedTargets === undefined) return null;
-      targets = resolvedTargets;
-    } finally {
-      logChatLatency(request, 'reflex_targets', targetsStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
-
-    const jevStartedAt = performance.now();
-    attempted = true;
-    try {
-      const result = await raceWithAbort(
-        classifier.classify(text, targets, classificationSignal),
-        classificationSignal,
-      );
-      if (result === undefined) return null;
-      if (isJevFailure(result)) {
-        failureReason = result.failure;
-        failedProvider = result.provider;
-      } else classification = result;
-    } finally {
-      logChatLatency(request, 'jev', jevStartedAt);
-    }
-    if (classificationSignal.aborted) return null;
-    action = await executeReflexAction(classification, request, messageId, signal);
-    return action;
-  } catch {
-    // Reflex is best effort; the agent stream owns the chat response.
-    return null;
-  } finally {
-    if (attempted) {
-      logReflexDecision(request, classification, 'chat', startedAt, classificationSignal, action, failureReason, failedProvider);
-    }
-    clearTimeout(timeout);
-  }
 }
 
 export function createConversationModule(frameStore?: FrameStore): BackendModule {
@@ -822,16 +745,20 @@ return {
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
         try {
-          const classifier = request.requireSharedScreenContext ? undefined : app.reflexClassifier;
+          // A shared Windows tab keeps the fast path; other shared screens leave the whole turn to PI.
+          const classifier = request.requireSharedScreenContext && !(origin && sharedTab)
+            ? undefined : app.reflexClassifier;
           const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
+          let fastPathNote: string | undefined;
           if (classifier && finishReflex) {
-            void windowsTurn.run(origin, () => runChatReflex(
-              request,
-              classifier,
-              text,
-              userMessage.id,
-              controller.signal,
-            )).then(finishReflex, () => finishReflex(null));
+            const reflex = windowsTurn.run(origin, () => runReflexTurn(request, classifier, text, userMessage.id, controller.signal, {
+              source: 'chat',
+              budgetMs: origin ? windowsReflexBudgetMs : chatReflexBudgetMs,
+              onLatency: (phase, startedAt) => logChatLatency(request, phase, startedAt),
+            }));
+            void reflex.then(finishReflex, () => finishReflex(null));
+            // On Windows PI starts after the fast path and is told what it did, so it never opens the same thing twice.
+            if (origin) fastPathNote = reflexTurnNote(await reflex.catch(() => null));
           }
           let turnMessageId = userMessage.id;
           let turnText = text;
@@ -887,6 +814,7 @@ return {
               agentIterator = agent.stream({
                 messageId: turnMessageId,
                 ...(origin ? { windowsSurface: origin.surface } : {}),
+                ...(fastPathNote && turnMessageId === userMessage.id ? { fastPathNote } : {}),
                 ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
                 requestId: request.id,
                 agentSessionId,

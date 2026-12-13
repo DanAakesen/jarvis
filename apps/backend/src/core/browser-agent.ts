@@ -1229,10 +1229,14 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
           const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal);
           if (progress) progress.inFlight = undefined;
           if (!isRecord(opened) || opened.tabId !== tabId) {
-            throw new ToolFailure(
-              'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
-              { outcomeUnknown: true },
-            );
+            // A receipt that names another tab is not proof that the requested tab opened; neither is a bare one.
+            const mismatched = isRecord(opened) && typeof opened.tabId === 'string';
+            request.log.warn({ receipt: mismatched ? 'mismatched' : 'unconfirmed', surface: origin.grant ? 'shared_internal_browser' : 'internal_browser' },
+              'browser_do.open_receipt');
+            throw new ToolFailure(mismatched
+              ? 'The internal browser reported navigation in a different tab than the one requested, so the requested page is not confirmed open. Check the tabs before repeating it.'
+              : 'The internal browser did not confirm navigation; the page may have loaded. Check the tab before repeating it.',
+            { outcomeUnknown: true });
           }
           if (creating) panel!.createdTabId = tabId;
           panel!.navigated = true;
@@ -1525,6 +1529,9 @@ function validateSharedTask(input: SharedBrowserTaskInput): void {
   }
 }
 
+/** Decision gave no usable next step. After a confirmed open this does not undo the open. */
+class BrowserDecisionUnavailable extends ToolRefusal {}
+
 function operationLabel(decision: BrowserDecision): string {
   switch (decision.operation) {
     case 'scroll_up': return 'scroll up';
@@ -1647,12 +1654,12 @@ export function createBrowserAgent(
       }, signal);
       if (isJevFailure(result)) {
         logJevFailure(request, reflexSourceForRequest(request), jevStartedAt, result.failure, result.provider);
-        throw new ToolRefusal('The decision provider could not return a valid browser decision. Please try again.');
+        throw new BrowserDecisionUnavailable('The decision provider could not return a valid browser decision. Please try again.');
       }
       const decision = result;
       if (!decision || !validProbability(decision.confidence) ||
           decision.confidence < jevChoiceConfidenceThreshold) {
-        throw new ToolRefusal('The decision provider is not confident enough to choose the next browser action. Please clarify the goal or ask Jarvis to continue.');
+        throw new BrowserDecisionUnavailable('The decision provider is not confident enough to choose the next browser action. Please clarify the goal or ask Jarvis to continue.');
       }
       if (decision.operation === 'blocked') {
         throw new ToolRefusal('BLOCKED: This browser action is unsafe or unclear. Please tell Jarvis what to do next.');
@@ -1855,17 +1862,28 @@ export function createBrowserAgent(
     };
     let stepLimitError: ToolFailure | undefined;
     let formattedOutcomeError: ToolFailure | undefined;
+    /** Where the page was last seen, when that differs from what was asked for: evidence, never a claim of success. */
+    const lastSeen = (): string => {
+      const seen = runState.lastSnapshot;
+      if (!seen || !progress.navigatedUrl) return '';
+      const seenUrl = cleanObservedText(redactObservedUrl(seen.url), 160);
+      const kind = detectBrowserInterstitial(seen);
+      if (kind) return ` (last seen on ${kind === 'login' ? 'a sign-in' : kind === 'consent' ? 'a consent' : 'an error'} page at ${seenUrl})`;
+      return navigationMatchesSnapshot(progress.navigatedUrl, seen.url) ? '' : ` (last seen at ${seenUrl})`;
+    };
     const postSideEffectMessage = (error: unknown): string | undefined => {
       if (!progress.navigatedUrl && !runState.acted) return undefined;
-      if (error instanceof ToolRefusal || error === stepLimitError || error === formattedOutcomeError) return undefined;
+      // A refusal after only a navigation stays a refusal; after a real page action it must carry what already happened.
+      if (error instanceof ToolRefusal && !runState.acted) return undefined;
+      if (error === stepLimitError || error === formattedOutcomeError) return undefined;
       const displayUrl = progress.navigatedUrl
         ? cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)
         : undefined;
-      const donePart = displayUrl && runState.acted
+      const donePart = (displayUrl && runState.acted
         ? `Opened ${displayUrl} in ${target.phrase} and already ran page actions`
         : displayUrl
           ? `Opened ${displayUrl} in ${target.phrase}`
-          : `Already ran page actions in ${target.phrase}`;
+          : `Already ran page actions in ${target.phrase}`) + lastSeen();
       if (signal.aborted) {
         return cleanObservedText(`${donePart}, then stopped by Dan before later steps finished. Check the page before repeating.`, 490);
       }
@@ -1883,7 +1901,7 @@ export function createBrowserAgent(
               : progress.phase === 'acting'
                 ? 'a follow-up page action failed'
                 : 'a follow-up step failed';
-      const detail = error instanceof ToolFailure
+      const detail = error instanceof ToolFailure || error instanceof ToolRefusal
         ? error.message
         : 'it did not complete.';
       const repeatNote = /check the (?:page|tab) before repeating/iu.test(detail)
@@ -2098,6 +2116,43 @@ export function createBrowserAgent(
       }
       throw new ToolRefusal(`The browser task in ${target.phrase} stopped after ${stepLimit} steps without verified completion.`);
     } catch (error) {
+      // Decision could not choose the first step on a page that was opened and observed: the open stands, unverified, with
+      // what was actually seen. A failed first read stays the outcome-unknown failure below, which already says it opened.
+      const seen = runState.lastSnapshot;
+      if (progress.navigatedUrl && !runState.acted && previousActions.length === 0 && tab && seen &&
+          !signal.aborted && !deadline.aborted && progress.phase === 'deciding' && error instanceof BrowserDecisionUnavailable) {
+        const displayUrl = cleanObservedText(redactObservedUrl(seen.url), 160);
+        const interstitial = detectBrowserInterstitial(seen);
+        const lead = interstitial === 'login'
+          ? `Reached a sign-in page at ${displayUrl} in ${target.phrase} instead`
+          : interstitial === 'consent'
+            ? `Reached a consent page at ${displayUrl} in ${target.phrase} instead`
+            : interstitial === 'error'
+              ? `Reached an error page at ${displayUrl} in ${target.phrase} instead`
+              : `Opened ${displayUrl} in ${target.phrase}`;
+        const rest = isNavigationOnlyGoal(input.goal) ? '' : ' The rest of the request was not done.';
+        const message = cleanObservedText(`${lead}, but the next step could not be decided, so completion was not checked; nothing was clicked or changed.${rest} Check the page before repeating.`, 490);
+        request.log.warn({
+          reason: 'decision_unavailable',
+          surface: panelTask.getStore() ? (windowsTurn.getStore()?.grant ? 'shared_internal_browser' : 'internal_browser') : 'chrome',
+        }, 'browser_do.opened_unverified');
+        last = { ...last, detail: message };
+        if (created.value) {
+          await publishProgress(request, viewId, { ...last, final: true }, AbortSignal.timeout(1_000), created).catch(() => {});
+        }
+        return {
+          status: 'unverified',
+          verification: 'unavailable',
+          acted: false,
+          navigated: true,
+          ...(interstitial ? { interstitial } : {}),
+          browser: target.label,
+          tabId: tab.id,
+          steps: 1,
+          observed: formatObservedSnapshot(seen),
+          result: message,
+        };
+      }
       const partial = postSideEffectMessage(error);
       const inFlightAbort = !partial
         && !(error instanceof ToolFailure && error.outcomeUnknown)

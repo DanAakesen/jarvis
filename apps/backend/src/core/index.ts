@@ -258,7 +258,7 @@ export const coreModule: BackendModule = {
         }
         if (validMessageId && !app.toolCallStore) return reply.code(503).send({ error: 'Tool execution unavailable' });
         if (validMessageId && phoneSessionId === undefined && voiceItemHeader === undefined &&
-            (tool.reflexSafe || tool.name === 'workspace_command')) {
+            (tool.reflexSafe || tool.name === 'workspace_command' || tool.name === 'browser_do_shared')) {
           const reflex = await findChatReflexReplay(messageId!, tool.name, request.body);
           if (reflex) {
             return {
