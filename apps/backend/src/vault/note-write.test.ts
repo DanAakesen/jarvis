@@ -714,6 +714,8 @@ describe('vault_search straight after vault_write', () => {
       '# Mail\n\nOpret en app-adgangskode til iCloud mail på den nye computer.\n',
       '# Laptop\n\n- [ ] Generate an app password!\n- [ ] Pick up the cable at the shop\n\n![[IMG_0002.png]]\n',
       '# Mail\n\nHusk at lave en app-adgangskode.\nKøb mælk på vejen hjem.\n',
+      '# Setup\n\n**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
+      '# Opsætning\n\n12. Opsætning: app-adgangskode, kør `scripts\\demo2.ps1`, forbind derefter\n',
     ];
     const refused: [string, string][] = [
       ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
@@ -743,6 +745,16 @@ describe('vault_search straight after vault_write', () => {
       ['Danish groups on the next line', 'Brug app-kodeord\nabcd efgh ijkl mnop\n'],
       ['Danish bare word after the phrase', 'Opret en app-adgangskode sommer\n'],
       ['spaced groups after a photo', 'Create an app password for Mail.\n\n![[IMG_0001.jpg]]\nabcd efgh ijkl mnop\n'],
+      ['list item followed by a bare word', '**82.** Setup: app password, hunter, then connect\n'],
+      ['list item followed by spaced groups', '**82.** Setup: app password, abcd efgh ijkl mnop, then connect\n'],
+      ['list item followed by hyphen groups', '**82.** Setup: app password; abcd-efgh-ijkl-mnop\n'],
+      ['list item with a colon value', '**82.** Setup: app password: hunter, run `scripts\\demo2.ps1`\n'],
+      ['list item with a bracketed value', '**82.** Setup: app password (abcd efgh ijkl mnop), then connect\n'],
+      ['list item with a quoted value', '**82.** Setup: app password, use `Hunter2x`, then connect\n'],
+      ['list item with groups on the next line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nabcd efgh ijkl mnop\n'],
+      ['list item last, bare word on the next line', '**82.** Setup: app password\nhunter\n'],
+      ['list item with a second mention', '**82.** Setup: app password, password hunter, then connect\n'],
+      ['Danish list item followed by a bare word', '12. Opsætning: app-adgangskode, sommer, forbind derefter\n'],
     ];
 
     it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {

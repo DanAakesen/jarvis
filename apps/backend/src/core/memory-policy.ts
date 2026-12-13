@@ -32,6 +32,34 @@ const harmlessAppPasswordSetupLine = new RegExp(
   String.raw`^\s*${setupLinePrefix}${setupVerbs}\s+(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}${purposeTail}\s*[.!]?\s*$`,
   'iu',
 );
+// The second exempt form is a labelled list line that names the app password as one item among instructions, such as
+// "**4.** Setup: app password, run `scripts\setup.ps1`, then connect". Every item must be plain words or a backtick
+// path or file name; exactly one item is the term; the item after it needs at least two words. Only the term is
+// left out of the check, so the rest of the line is still checked.
+const listLineStart = new RegExp(
+  String.raw`^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d{1,4}[.)]\s+|\*\*\d{1,4}[.)]\*\*\s+)?(?:\*\*)?[\p{L}\p{M}][\p{L}\p{M} ]{0,24}:(?:\*\*)?\s+`,
+  'u',
+);
+const termItem = new RegExp(String.raw`^(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}$`, 'iu');
+const termAnywhere = new RegExp(appPasswordTerm, 'giu');
+const plainListWord = /^[\p{L}\p{M}'’-]{1,14}$/u;
+/** A backtick span without spaces that is a path or a file name, such as `scripts\setup.ps1`. */
+const pathSpan = /^`[^`\s]*(?:[\\/][^`\s]*|\.[A-Za-z0-9]{1,5})`$/u;
+
+function isHarmlessAppPasswordListLine(line: string): boolean {
+  const start = listLineStart.exec(line);
+  if (!start) return false;
+  const items = line.slice(start[0].length).trim().replace(/\s*[.!]$/u, '').split(/\s*[,;]\s*/u);
+  const terms = items.flatMap((item, index) => termItem.test(item) ? [index] : []);
+  if (terms.length !== 1) return false;
+  const at = terms[0]!;
+  return items.every((item, index) => {
+    if (index === at) return true;
+    const words = item.split(/\s+/u).filter(Boolean);
+    return words.length >= (index === at + 1 ? 2 : 1) && words.every(word => plainListWord.test(word) || pathSpan.test(word));
+  });
+}
+
 /** Four groups of four letters or digits, the shape Apple and Google give app passwords. */
 const spacedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
 const joinedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]*[.\-_·][ \t]*[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
@@ -54,16 +82,31 @@ export function ownerNoteHasCredential(value: string): boolean {
   if (secretValuePattern.test(value)) return true;
   const lines = value.normalize('NFKC').split(/\r?\n/u);
   const checked: string[] = [];
+  let exemptions = 0;
   for (const [index, line] of lines.entries()) {
-    if (!harmlessAppPasswordSetupLine.test(line) || spacedGroups.test(line)) {
+    const reminder = harmlessAppPasswordSetupLine.test(line);
+    if ((!reminder && !isHarmlessAppPasswordListLine(line)) || spacedGroups.test(line)) {
       checked.push(line);
       continue;
     }
     // The next line with words in it: blank lines and photo or file embeds are skipped.
-    const next = lines.find((candidate, at) => at > index && candidate.trim() !== '' && !embedLine.test(candidate)) ?? '';
-    if (spacedGroups.test(next) || joinedGroups.test(next) || bareTokenLine(next)) checked.push(line);
+    let next = '';
+    for (let at = index + 1; at < lines.length; at += 1) {
+      const candidate = lines[at]!;
+      if (candidate.trim() !== '' && !embedLine.test(candidate)) {
+        next = candidate;
+        break;
+      }
+    }
+    if (spacedGroups.test(next) || joinedGroups.test(next) || bareTokenLine(next)) {
+      checked.push(line);
+      continue;
+    }
+    exemptions += 1;
+    // A reminder line is left out whole; a list line keeps every item but the term.
+    if (!reminder) checked.push(line.replace(termAnywhere, ' '));
   }
-  if (checked.length < lines.length && joinedGroups.test(lines.join('\n'))) return true;
+  if (exemptions > 0 && joinedGroups.test(lines.join('\n'))) return true;
   const rest = checked.join('\n');
   return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest);
 }
