@@ -63,6 +63,14 @@ function isHarmlessAppPasswordListLine(line: string): boolean {
 /** Four groups of four letters or digits, the shape Apple and Google give app passwords. */
 const spacedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
 const joinedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]*[.\-_·][ \t]*[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
+/**
+ * A line that is only four space-separated groups of four characters, after an optional list or task marker or a
+ * short label and colon: a stand-alone app password anywhere in a note with an exempt line.
+ */
+const standaloneSpacedGroups = new RegExp(
+  String.raw`^[ \t]*(?:[-*+][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,4}[.)][ \t]+)?(?:[\p{L}\p{M} ]{1,24}:[ \t]*)?[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}[ \t]*[.!]?[ \t]*$`,
+  'u',
+);
 /** A line that is only an Obsidian or Markdown embed. */
 const embedLine = /^\s*(?:!\[\[[^\]\n]*\]\]|!\[[^\]\n]*\]\([^)\n]*\))\s*$/u;
 /** A line that is one token and not a Markdown embed, link or heading: possibly a bare value. */
@@ -106,7 +114,8 @@ export function ownerNoteHasCredential(value: string): boolean {
     // A reminder line is left out whole; a list line keeps every item but the term.
     if (!reminder) checked.push(line.replace(termAnywhere, ' '));
   }
-  if (exemptions > 0 && joinedGroups.test(lines.join('\n'))) return true;
+  if (exemptions > 0 && lines.some(line =>
+    joinedGroups.test(line) || (spacedGroups.test(line) && standaloneSpacedGroups.test(line)))) return true;
   const rest = checked.join('\n');
   return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest);
 }

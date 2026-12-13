@@ -716,6 +716,7 @@ describe('vault_search straight after vault_write', () => {
       '# Mail\n\nHusk at lave en app-adgangskode.\nKøb mælk på vejen hjem.\n',
       '# Setup\n\n**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
       '# Opsætning\n\n12. Opsætning: app-adgangskode, kør `scripts\\demo2.ps1`, forbind derefter\n',
+      '# Mail\n\nCreate an app password for Mail.\nCall mom this week.\n\n- [ ] Call mom this week\n',
     ];
     const refused: [string, string][] = [
       ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
@@ -755,6 +756,10 @@ describe('vault_search straight after vault_write', () => {
       ['list item last, bare word on the next line', '**82.** Setup: app password\nhunter\n'],
       ['list item with a second mention', '**82.** Setup: app password, password hunter, then connect\n'],
       ['Danish list item followed by a bare word', '12. Opsætning: app-adgangskode, sommer, forbind derefter\n'],
+      ['groups after a neutral line', 'Create an app password for Mail.\nCall mom this week.\nabcd efgh ijkl mnop\n'],
+      ['Danish bulleted groups lines later', 'Opret en app-adgangskode til iCloud.\n\nKøb mælk.\n\n- abcd efgh ijkl mnop\n'],
+      ['labelled groups after a list line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nCall mom this week.\nCode: abcd efgh ijkl mnop\n'],
+      ['task groups after a task reminder', '- [ ] Generate an app password!\n- [ ] Call mom this week\n- [ ] wxyz 1234 abcd efgh\n'],
     ];
 
     it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {
