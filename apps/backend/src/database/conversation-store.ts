@@ -505,6 +505,9 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       if (Array.isArray(input.evidence) && input.evidence.some(entry => entry.label.length > 400)) {
         throw new TypeError('Invalid proactive evidence label');
       }
+      // pi_message.run_id is char(36). SQL Server refuses a longer parameter as a malformed request, which says nothing about the
+      // cause (#2527), so the store names it before any SQL runs.
+      if (input.runId.length < 1 || input.runId.length > 36) throw new TypeError('Invalid proactive run id');
       const delivery = input.replyNotification;
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||

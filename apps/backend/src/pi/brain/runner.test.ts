@@ -15,7 +15,7 @@ import { createPiTurnRegistry } from '../turns.js';
 import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
-import type { ProactiveEventInput } from '../../proactive/events/types.js';
+import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
 import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createFakeScorer, type FakeScorer } from '../../proactive/events/priority/priority.testkit.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
@@ -28,7 +28,7 @@ import { createMemoryPiStore } from '../store.js';
 import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway, type MemoryActionReceipts } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
-import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
+import { MIN_WAKE_GAP_MS, createBrain, heldEventNotice, type BrainOptions } from './runner.js';
 import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
 import { readWakeSources } from './wake-sources.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
@@ -864,6 +864,93 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     }]);
     const [receipt] = [...t.conversations.proactiveReceipts.values()];
     expect(receipt?.evidence).toMatchObject([{ source: 'mail', origin: 'event' }]);
+  });
+
+  it('keeps an event whose message could not be saved open when later wakes judge it quiet, and tells the owner after the last try (#2527)', async () => {
+    let down = true;
+    const t = setup({ failBeforeCommit: () => down, decide: async ({ run }) => {
+      if (t.gateway.wakes.length === 1) {
+        // PI chose to tell the owner and the save failed, as message_dan records it.
+        await t.comms.send({ text: 'Dan, meeting 112 moved.', evidence: run.evidence ?? [] }, run, signal()).catch(() => {
+          run.outreachHeld = 'delivery_error';
+          run.holdCode = 'delivery_failed';
+        });
+        return { text: 'Tried.', tools: [{ tool: 'message_dan', outcome: 'error' }] };
+      }
+      down = false;
+      return { text: JSON.stringify({ quiet: { [run.evidence![0]!.ref!]: 'irrelevant' } }) };
+    } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue(event(112));
+    for (let wake = 0; wake < 6; wake += 1) {
+      await t.tick();
+      t.advance(MIN_WAKE_GAP_MS);
+    }
+    expect(t.gateway.wakes).toHaveLength(4);
+    expect(sentToDan(t).map(message => message.text)).toEqual([expect.stringMatching(/^I could not complete my message to you about /u)]);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['held_notice_sent:delivery_error:delivery_failed']);
+  });
+
+  it('keeps a failed save through a later daily limit and expired post text, and still tells the owner with the post link (#2527)', async () => {
+    let tries = 0;
+    let down = true;
+    const t = setup({
+      failBeforeCommit: () => down,
+      isLiveSourceTextUnavailable: () => tries >= 3,
+      decide: async ({ run }) => {
+        const mine = (run.evidence ?? []).filter(entry => entry.label === 'Watched account post');
+        if (!mine.length) return { text: 'Nothing new.' };
+        tries += 1;
+        if (tries === 1) {
+          await t.comms.send({ text: 'Dan, the post you watch for is out.', evidence: mine }, run, signal()).catch(() => {
+            run.outreachHeld = 'delivery_error';
+            run.holdCode = 'delivery_failed';
+          });
+          return { text: 'Tried.', tools: [{ tool: 'message_dan', outcome: 'error' }] };
+        }
+        down = false;
+        if (tries === 2) {
+          run.outreachHeld = 'message_limit';
+          run.holdCode = 'daily_limit';
+          return { text: 'Limit reached.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+        }
+        return { text: JSON.stringify({ quiet: { [mine[0]!.ref!]: 'irrelevant' } }) };
+      },
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await t.enqueue({ ...event(113, 'x', t.now().toISOString()), kind: 'watch.matched', summary: 'Watched account post',
+      detail: { postId: '1000000001', delivery: 'push' } });
+    for (let wake = 0; wake < 8 && tries < 4; wake += 1) {
+      await t.tick();
+      t.advance(tries === 2 ? 24 * 60 * 60_000 : MIN_WAKE_GAP_MS);
+    }
+    await t.tick();
+    expect(tries).toBe(4);
+    const outcomes = settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
+    expect(outcomes).toEqual(['held_notice_sent:delivery_error:delivery_failed']);
+    expect(sentToDan(t).map(message => message.text)).toEqual([
+      expect.stringMatching(/^I could not complete my message to you about this x item.*\(https:\/\/x\.com\/i\/web\/status\/1000000001\)$/u),
+    ]);
+  });
+
+  it('gives two lost posts with the same summary two notices, each with its own link, under a generic push (#2527)', async () => {
+    const t = setup();
+    const lost = (postId: string): QueuedEvent => ({
+      id: randomUUID(), source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + postId, summary: 'Watched account post',
+      detail: { postId, delivery: 'push' }, occurredAt: t.now(), receivedAt: t.now(), attempts: 4,
+    });
+    // Each notice goes through the ordinary repeat check: the same text twice in a day would be refused as a duplicate.
+    for (const item of [lost('1000000002'), lost('1000000003')]) {
+      await t.comms.send(heldEventNotice([item]), { runId: item.id, sent: [], wrote: [], looked: [] }, signal());
+    }
+    expect(sentToDan(t).map(message => message.text.match(/\(https:\/\/x\.com\/i\/web\/status\/(\d+)\)$/u)?.[1]))
+      .toEqual(['1000000002', '1000000003']);
+    expect(t.pushes).toHaveLength(2);
+    for (const input of t.conversations.addMessageInputs.slice(-2)) {
+      expect(input.replyNotification?.evidence).toMatchObject({ notificationTitle: 'Please check this yourself', notificationBody: 'Open Chat for details.' });
+    }
   });
 
   it('sends one notice for a whole batch when the held message named no event, listing three summaries and the rest as a count', async () => {

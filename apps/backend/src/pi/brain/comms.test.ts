@@ -24,12 +24,15 @@ function setup(options: {
   pushEnabled?: boolean;
   pushDeliveries?: number;
   pushResult?: BrainPushState;
+  failBeforeCommit?: () => boolean | Error;
 } = {}) {
   const now = () => new Date('2026-11-16T10:00:00Z');
   const conversations = memoryConversations({
     ...(options.empty === true ? { empty: true } : {}),
     ...(options.pushDeliveries !== undefined ? { pushDeliveries: options.pushDeliveries } : {}),
+    ...(options.failBeforeCommit ? { failBeforeCommit: options.failBeforeCommit } : {}),
   });
+  const pauses: number[] = [];
   const pushes: unknown[] = [];
   const comms = createBrainComms({
     conversations: conversations.store, ownerObjectId: 'o',
@@ -39,8 +42,9 @@ function setup(options: {
       return options.pushResult;
     },
     announce: options.announce ?? (() => {}), now,
+    pause: async (ms) => { pauses.push(ms); },
   });
-  return { comms, conversations, pushes };
+  return { comms, conversations, pushes, pauses };
 }
 
 describe('the brain\'s chat message', () => {
@@ -204,11 +208,55 @@ describe('the brain\'s chat message', () => {
     expect(pushes).toEqual([]);
   });
 
-  it('leaves every other chat store error, SQL or not, as it was thrown', async () => {
+  it('leaves every other chat store error, SQL or not, as it was thrown, without running the save again', async () => {
     const { comms, conversations } = setup();
-    const deadlock = Object.assign(new Error('Transaction was deadlocked'), { number: 1205 });
-    (conversations.store as { addProactiveMessage: unknown }).addProactiveMessage = async () => { throw deadlock; };
-    await expect(comms.send({ text: 'Deadlocked.' }, run(), signal)).rejects.toBe(deadlock);
+    const malformed = Object.assign(new Error('The incoming request has an invalid parameter length'), { number: 8016, class: 16 });
+    let saves = 0;
+    (conversations.store as { addProactiveMessage: unknown }).addProactiveMessage = async () => { saves += 1; throw malformed; };
+    await expect(comms.send({ text: 'Refused.' }, run(), signal)).rejects.toBe(malformed);
+    expect(saves).toBe(1);
+  });
+
+  it.each([
+    { what: 'a deadlock victim, rolled back', error: Object.assign(new Error('deadlocked'), { name: 'RequestError', number: 1205, class: 13 }), committed: false },
+    { what: 'a dropped connection after the commit', error: Object.assign(new Error('closed'), { name: 'ConnectionError', code: 'ECONNCLOSED' }), committed: true },
+  ])('runs the save again after $what and keeps exactly one message (#2527)', async ({ error, committed }) => {
+    let saves = 0;
+    const { comms, conversations, pushes, pauses } = setup({ failBeforeCommit: () => !committed && ++saves === 1 && error });
+    if (committed) {
+      const save = conversations.store.addProactiveMessage;
+      (conversations.store as { addProactiveMessage: unknown }).addProactiveMessage = async (input: Parameters<typeof save>[0]) => {
+        const result = await save(input);
+        if (++saves === 1) throw error;
+        return result;
+      };
+    }
+    const sent = await comms.send({ text: 'The post you watch for is out.' }, run(), signal);
+    expect(saves).toBe(2);
+    expect(pauses).toEqual([100]);
+    expect(conversations.messages.filter(({ role }) => role === 'jarvis')).toHaveLength(1);
+    expect(conversations.proactiveReceipts.size).toBe(1);
+    // A commit hidden by the dropped connection is found by its receipt: stored once, and this call does not push it again.
+    expect(sent.delivery).toBe(committed ? 'existing' : 'queued');
+    expect(pushes).toHaveLength(committed ? 0 : 1);
+  });
+
+  it('stops after three runs of the save when the database keeps refusing it', async () => {
+    const deadlock = Object.assign(new Error('deadlocked'), { number: 1205 });
+    const { comms, conversations, pauses } = setup({ failBeforeCommit: () => deadlock });
+    await expect(comms.send({ text: 'Still deadlocked.' }, run(), signal)).rejects.toBe(deadlock);
+    expect(pauses).toEqual([100, 400]);
+    expect(conversations.messages.filter(({ role }) => role === 'jarvis')).toHaveLength(0);
+  });
+
+  it('stores an X watch finding under a run id that fits the 36-character receipt column, once per finding', async () => {
+    const { comms, conversations, pushes } = setup();
+    const finding = run('x-watch-finding:' + '0123456789abcdef'.repeat(2));
+    const first = await comms.send({ text: 'A watched account posted.' }, finding, signal);
+    const replay = await comms.send({ text: 'Reworded on the retry.' }, { ...finding, sent: [] }, signal);
+    expect([...conversations.proactiveReceipts.values()].map(receipt => receipt.runId)).toEqual(['xwf:' + '0123456789abcdef'.repeat(2)]);
+    expect(replay).toEqual({ ...first, delivery: 'existing' });
+    expect(pushes).toHaveLength(1);
   });
 
   it.each(['sent', 'refused', 'failed'] as const)('reports the push worker outcome %s truthfully', async (pushResult) => {

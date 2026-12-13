@@ -21,6 +21,7 @@ import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { sourceIds } from '../proactive/types.js';
 import { parsePiSituationState } from '../pi/situation.js';
 import { finalizeChatBlock } from '../core/chat-blocks.js';
+import { createBrainComms } from '../pi/brain/comms.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -454,6 +455,29 @@ describe('conversation blocks in the message store', () => {
       messageId: first.message!.id, text: input.text, rating: 'useful',
     });
     expect(await piStore.latestProactiveMessageFeedback(stranger, signal)).toBeUndefined();
+  });
+
+  it('stores an X watch finding through the brain comms once, under a run id the receipt column holds (#2527)', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const comms = createBrainComms({
+      conversations, ownerObjectId: owner, pushEnabled: false, push: async () => undefined, announce: () => {}, now: () => new Date(),
+    });
+    const findingId = randomUUID().replaceAll('-', '');
+    const finding = { runId: 'x-watch-finding:' + findingId, sent: [], wrote: [], looked: [] };
+    const signal = AbortSignal.timeout(60_000);
+    const first = await comms.send({ text: 'A watched account posted.' }, finding, signal);
+    const replay = await comms.send({ text: 'The same finding, reworded on a retry.' }, { ...finding, sent: [] }, signal);
+    expect(replay).toEqual({ ...first, delivery: 'existing' });
+    const receipts = await pool.request().input('owner', sql.UniqueIdentifier, owner)
+      .query<{ run_id: string }>('SELECT run_id FROM dbo.pi_message WHERE owner_object_id = @owner;');
+    expect(receipts.recordset).toEqual([{ run_id: 'xwf:' + findingId }]);
+    await expect(conversations.addProactiveMessage!({
+      sessionId: first.sessionId, text: 'Too long a run.', model: 'pi', language: 'en', ownerObjectId: owner,
+      runId: 'x-watch-finding:' + findingId, textHash: 'c'.repeat(64), evidence: [], followUpIds: [],
+      at: new Date(), dayStart: new Date(Date.now() - 60_000), maxMessages: 8,
+    })).rejects.toThrow('Invalid proactive run id');
   });
 
   it('delivers direct provider evidence outside the situation sample and rejects it after the source is disabled', async () => {
