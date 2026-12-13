@@ -19,6 +19,20 @@ const core = [[2, .3], [1, .6], [0, 1]];
 const bars = [[40, 88, 80, 1.45, 2.3, -.4], [80, 24, 208, .62, 2.9, -1.6], [120, 56, 144, .7, 2.1, -.9], [160, 88, 80, 1.6, 2.6, -2.2], [200, 72, 112, .68, 3.2, -.2]];
 const ease = "cubic-bezier(.2,.6,.3,1)";
 
+/** The composer's voice mark: five bars that breathe at their own pace. The trailing button and the bar of a minimised
+ *  call draw the same mark, so the two read as one control. */
+export function WaveMark() {
+  return <svg className="i-voice" width={16} height={16} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true" focusable="false">
+    {bars.map(([x, y, height, to, seconds, delay]) => <rect key={x} x={x} y={y} width={16} height={height} rx={8} style={{ "--m": to, "--t": seconds + "s", "--dl": delay + "s" } as CSSProperties} />)}</svg>;
+}
+
+/** The trailing button of every composer (the dock and the widget's mini bar). Always an outlined ring, never filled:
+ *  the accent for Voice and Send, the fixed stop red for Stop. The three icons share one cell. */
+export function ComposerGo({ slot, label, title, disabled, onClick }: { slot: "stop" | "send" | "voice"; label: string; title: string; disabled?: boolean; onClick?: () => void }) {
+  return <button type={slot === "send" ? "submit" : "button"} className="jv-icon-btn jv-dock__go" data-slot={slot} aria-label={label} title={title} disabled={disabled} onClick={onClick}>
+    <span className="jv-dock__ic" aria-hidden="true"><WaveMark /><ArrowUp className="i-send" size={15} weight="bold" /><Stop className="i-stop" size={10} weight="fill" /></span></button>;
+}
+
 function Trace({ glow }: { glow?: boolean }) {
   const dashes = (list: number[][], name: string) => list.map(([k, op]) => <rect key={k} pathLength={100} style={{ [name]: k, "--op": op } as CSSProperties} />);
   return <svg className={"jv-dock__trace" + (glow ? " is-glow" : "")} focusable="false">
@@ -166,14 +180,8 @@ export function ComposerDock(p: Props) {
         aria-label={p.dictating ? "Use dictation text" : p.live ? "Start dictation" : "Start dictation preview"}
         title={p.busy ? "Stop the reply before dictating" : p.dictating ? "Finish dictation" : "Dictate a message"} onClick={p.toggleDictation}>
         {p.dictating ? <StopCircle size={18} aria-hidden="true" /> : <Microphone size={18} aria-hidden="true" />}</button>
-      {/* Always an outlined ring, never filled: the accent for Voice and Send, the fixed stop red for Stop. The three icons share one cell. */}
-      <button type={p.slot === "send" ? "submit" : "button"} className="jv-icon-btn jv-dock__go" data-slot={p.slot} aria-label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : label}
-        disabled={p.dictating && p.slot !== "stop"} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined}>
-        <span className="jv-dock__ic" aria-hidden="true">
-          <svg className="i-voice" width={16} height={16} viewBox="0 0 256 256" fill="currentColor" focusable="false">
-            {bars.map(([x, y, height, to, seconds, delay]) => <rect key={x} x={x} y={y} width={16} height={height} rx={8} style={{ "--m": to, "--t": seconds + "s", "--dl": delay + "s" } as CSSProperties} />)}</svg>
-          <ArrowUp className="i-send" size={15} weight="bold" /><Stop className="i-stop" size={10} weight="fill" />
-        </span></button>
+      <ComposerGo slot={p.slot} label={label} title={p.slot === "voice" ? (p.live ? "Start voice" : "Start voice preview") : label}
+        disabled={p.dictating && p.slot !== "stop"} onClick={p.slot === "stop" ? p.stop : p.slot === "voice" ? p.voice : undefined} />
     </div>
   </form>;
 }
