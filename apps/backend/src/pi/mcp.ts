@@ -4,6 +4,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { piMcpPath, type PiAuth } from '../auth/pi-credential.js';
+import { ChatTravel, chatTravel } from '../core/chat-travel.js';
 import { readOnlyTools } from '../core/tool-effects.js';
 import {
   effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
@@ -823,7 +824,8 @@ export function createPiMcpRoutes(options: {
           return failed(false, ahead?.reused ? ahead.id : undefined);
         }
         try {
-          const response = await app.inject({
+          const travel = channelOf(grant) === 'chat' ? (grant.chatTravel ??= new ChatTravel()) : undefined;
+          const response = await chatTravel.run(travel, async () => app.inject({
             method: 'POST',
             url: `/tools/${tool.name}`,
             headers: {
@@ -840,7 +842,7 @@ export function createPiMcpRoutes(options: {
             },
             payload: JSON.stringify(input.arguments),
             signal: abort,
-          });
+          }));
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
           if (response.statusCode !== 200) {
             const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;

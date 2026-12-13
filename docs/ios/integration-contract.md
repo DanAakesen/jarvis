@@ -83,6 +83,8 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 
 The conversation retains the map lookup ID. After a successful MapKit acknowledgement, its originating iPhone can PUT a MapKit JPEG and up to three ranked places to `/now/workspace/maps/{lookupId}` with its live workspace session ID and the phone cache expiry in Unix milliseconds. The owner can GET the card there. A 204 means the temporary result is unavailable. The server keeps at most eight cards in memory for up to five minutes. Clients evict expired cards and keep them out of offline history. Older iPhone builds continue to send the original acknowledgement.
 
+For direct Chat routes the backend waits up to three seconds after acknowledgement for this upload. The PI receipt includes `route` for one match or `routes` for multiple matches with available timings. Each timing has the original one-based ordinal, mode and `durationSeconds` from the phone's `travelSeconds`. With `arriveBy` it includes that time and `leaveBy`, subtracting the duration and requested buffer just as the phone does. A missing upload gives no timing. Place searches, nearby and nearest lookups and Voice keep the original receipt.
+
 ### Apple Maps from the server
 
 The `apple_maps` tool can answer some lookups on the backend with the Apple Maps Server API, so they work with no iPhone open: in Chat from any client, in a Windows turn and in a background wake ([#2277](https://github.com/DanAakesen/jarvis/issues/2277)). Tool name, input schema and the iPhone flow are unchanged.

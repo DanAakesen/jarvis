@@ -135,6 +135,7 @@ export interface PiActionRun {
 export type PiReplayCheck = 'on' | 'no_id' | 'id_reused';
 
 export interface PiTurnGrant {
+  chatTravel?: import('../core/chat-travel.js').ChatTravel;
   readonly turn: string;
   readonly ownerObjectId: string;
   readonly sessionId: string;
