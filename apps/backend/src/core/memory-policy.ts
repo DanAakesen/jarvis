@@ -33,9 +33,9 @@ const harmlessAppPasswordSetupLine = new RegExp(
   'iu',
 );
 // The second exempt form is a labelled list line that names the app password as one item among instructions, such as
-// "**4.** Setup: app password, run `scripts\setup.ps1`, then connect". Every item must be plain words or a backtick
-// path or file name; exactly one item is the term; the item after it needs at least two words. Only the term is
-// left out of the check, so the rest of the line is still checked.
+// "**4.** Setup: app password, `scripts\setup.ps1`, then connect". Every item must be plain words or a backtick path
+// or file name; exactly one item is the term; the item after it is either at least two words or one backtick path or
+// file name, never one bare word. Only the term is left out of the check, so the rest of the line is still checked.
 const listLineStart = new RegExp(
   String.raw`^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d{1,4}[.)]\s+|\*\*\d{1,4}[.)]\*\*\s+)?(?:\*\*)?[\p{L}\p{M}][\p{L}\p{M} ]{0,24}:(?:\*\*)?\s+`,
   'u',
@@ -56,7 +56,9 @@ function isHarmlessAppPasswordListLine(line: string): boolean {
   return items.every((item, index) => {
     if (index === at) return true;
     const words = item.split(/\s+/u).filter(Boolean);
-    return words.length >= (index === at + 1 ? 2 : 1) && words.every(word => plainListWord.test(word) || pathSpan.test(word));
+    if (!words.length || !words.every(word => plainListWord.test(word) || pathSpan.test(word))) return false;
+    // Right after the term, one bare word could be the value itself; one path or file name cannot.
+    return index !== at + 1 || words.length >= 2 || pathSpan.test(words[0]!);
   });
 }
 
@@ -64,13 +66,25 @@ function isHarmlessAppPasswordListLine(line: string): boolean {
 const spacedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
 const joinedGroups = /(?<![\p{L}\p{N}])[\p{L}\p{N}]{4}(?:[ \t]*[.\-_·][ \t]*[\p{L}\p{N}]{4}){3}(?![\p{L}\p{N}])/u;
 /**
- * A line that is only four space-separated groups of four characters, after an optional list or task marker or a
- * short label and colon: a stand-alone app password anywhere in a note with an exempt line.
+ * A line that is only four space-separated groups of four characters, after an optional list or task marker, number
+ * or short label and colon: a stand-alone app password anywhere in a note with an exempt line. It is tested on the
+ * line with its structural Markdown (see `withoutMarkdownStructure`) taken out.
  */
 const standaloneSpacedGroups = new RegExp(
-  String.raw`^[ \t]*(?:[-*+][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,4}[.)][ \t]+)?(?:[\p{L}\p{M} ]{1,24}:[ \t]*)?[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}[ \t]*[.!]?[ \t]*$`,
+  String.raw`^[ \t]*(?:[-*+][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,4}[.)][ \t]+)?(?:[\p{L}\p{M}\p{N} ]{1,24}:[ \t]*)?[\p{L}\p{N}]{4}(?:[ \t]+[\p{L}\p{N}]{4}){3}[ \t]*[.!]?[ \t]*$`,
   'u',
 );
+/**
+ * One line without the Markdown that only shapes it: block quote and heading markers at the start, and emphasis,
+ * strike and code marks anywhere, so "**84.** abcd efgh…", "**Mail:** …" or "> `…`" read as their words.
+ */
+function withoutMarkdownStructure(line: string): string {
+  return line.replace(/^[ \t]*(?:>[ \t]*)+/u, '').replace(/^[ \t]*#{1,6}[ \t]+/u, '').replace(/[*_`~]+/gu, ' ');
+}
+function standaloneGroupsLine(line: string): boolean {
+  const plain = withoutMarkdownStructure(line);
+  return spacedGroups.test(plain) && standaloneSpacedGroups.test(plain);
+}
 /** A line that is only an Obsidian or Markdown embed. */
 const embedLine = /^\s*(?:!\[\[[^\]\n]*\]\]|!\[[^\]\n]*\]\([^)\n]*\))\s*$/u;
 /** A line that is one token and not a Markdown embed, link or heading: possibly a bare value. */
@@ -106,7 +120,9 @@ export function ownerNoteHasCredential(value: string): boolean {
         break;
       }
     }
-    if (spacedGroups.test(next) || joinedGroups.test(next) || bareTokenLine(next)) {
+    const plainNext = withoutMarkdownStructure(next);
+    if (spacedGroups.test(plainNext) || joinedGroups.test(next) || bareTokenLine(next) ||
+        (!/^\s*#/u.test(next) && bareTokenLine(plainNext))) {
       checked.push(line);
       continue;
     }
@@ -115,7 +131,7 @@ export function ownerNoteHasCredential(value: string): boolean {
     if (!reminder) checked.push(line.replace(termAnywhere, ' '));
   }
   if (exemptions > 0 && lines.some(line =>
-    joinedGroups.test(line) || (spacedGroups.test(line) && standaloneSpacedGroups.test(line)))) return true;
+    joinedGroups.test(line) || standaloneGroupsLine(line))) return true;
   const rest = checked.join('\n');
   return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest);
 }

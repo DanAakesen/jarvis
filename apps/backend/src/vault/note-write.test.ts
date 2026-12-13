@@ -717,6 +717,8 @@ describe('vault_search straight after vault_write', () => {
       '# Setup\n\n**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
       '# Opsætning\n\n12. Opsætning: app-adgangskode, kør `scripts\\demo2.ps1`, forbind derefter\n',
       '# Mail\n\nCreate an app password for Mail.\nCall mom this week.\n\n- [ ] Call mom this week\n',
+      '# Setup\n\n**82.** Setup: app password, `scripts\\demo2.ps1`, then connect\n\n![[IMG_0003.jpg]]\n',
+      '# Setup\n\n**82.** Setup: app password, `scripts\\demo2.ps1`\n\n![[IMG_0003.jpg]]\n\n## Next\n\n**83.** Call mom this week.\n',
     ];
     const refused: [string, string][] = [
       ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
@@ -760,6 +762,14 @@ describe('vault_search straight after vault_write', () => {
       ['Danish bulleted groups lines later', 'Opret en app-adgangskode til iCloud.\n\nKøb mælk.\n\n- abcd efgh ijkl mnop\n'],
       ['labelled groups after a list line', '**82.** Setup: app password, run `scripts\\demo2.ps1`, then connect\nCall mom this week.\nCode: abcd efgh ijkl mnop\n'],
       ['task groups after a task reminder', '- [ ] Generate an app password!\n- [ ] Call mom this week\n- [ ] wxyz 1234 abcd efgh\n'],
+      ['path item followed by a bare word', '**82.** Setup: app password, `scripts\\demo2.ps1`\nhunter\n'],
+      ['bare word in place of the path', '**82.** Setup: app password, hunter\n'],
+      ['non-path backtick value in place of the path', '**82.** Setup: app password, `Hunter2x`\n'],
+      ['token in place of the path', `**82.** Setup: app password, \`${token}\`\n`],
+      ['bold-numbered groups after a neutral line', '**82.** Setup: app password, `scripts\\demo2.ps1`\nCall mom this week.\n**84.** abcd efgh ijkl mnop\n'],
+      ['bold-labelled groups after a neutral line', 'Create an app password for Mail.\nCall mom this week.\n**Mail:** abcd efgh ijkl mnop\n'],
+      ['groups in code under a quote', 'Create an app password for Mail.\nCall mom this week.\n> `abcd efgh ijkl mnop`\n'],
+      ['emphasised groups on the next line', 'Create an app password for Mail.\n**abcd** efgh ijkl mnop\n'],
     ];
 
     it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {
