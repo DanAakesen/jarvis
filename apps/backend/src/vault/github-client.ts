@@ -32,6 +32,9 @@ export interface VaultTreeChange {
 
 export interface VaultTreeRewrite<T> {
   readonly changes: readonly VaultTreeChange[];
+  /** Durable intent must exist before a multi-store change can become visible. */
+  readonly beforePublish?: (commit: string, parent: string) => Promise<void>;
+  readonly rejected?: (commit: string) => Promise<void>;
   readonly result: T;
 }
 
@@ -61,14 +64,16 @@ export function gitBlobSha(bytes: Uint8Array): string {
  * before it still type-check; the GitHub client always has both.
  */
 export interface VaultBlobAccess {
+  recoverRename(commit: string, parent: string, signal: AbortSignal, resume?: boolean): Promise<boolean>;
   /** Stores bytes as a Git blob and returns its sha, checked against the bytes. No branch changes until a rewriteTree names it. */
   createBlob(bytes: Uint8Array, signal: AbortSignal): Promise<string>;
-  /** Reads one regular file at the branch head, checked against its blob sha and size; null when absent. */
-  readFileBytes(path: string, maxBytes: number, signal: AbortSignal): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
+  /** Reads one regular file at a revision (default head), checked against its blob SHA and size. */
+  readFileBytes(path: string, maxBytes: number, signal: AbortSignal, ref?: string, beforeExtraRead?: () => void): Promise<{ readonly sha: string; readonly bytes: Buffer } | null>;
 }
 
 export interface VaultCommit {
   readonly sha: string;
+  readonly parent?: string;
   readonly updatedAt: Date;
   readonly message: string;
 }
@@ -250,6 +255,29 @@ export function createGitHubVaultClient(options: {
   }
 
   const blobAccess: VaultBlobAccess = {
+    async recoverRename(commit, parent, signal, resume = true) {
+      if (![commit, parent].every(id => /^[\da-f]{40}$/u.test(id))) throw new Error('Invalid rename commit');
+      const repo = '/repos/' + VAULT_REPOSITORY;
+      const ref = await request(repo + '/git/ref/heads/' + VAULT_BRANCH, signal);
+      const head = object(object(ref.value)?.object)?.sha;
+      if (!ref.response.ok || typeof head !== 'string' || !/^[\da-f]{40}$/u.test(head)) throw new Error('Unknown vault head');
+      if (head === commit) return true;
+      if (head === parent) {
+        if (!resume) return false;
+        // Interrupted before publishing (or no reply). Retry only the very same fast-forward.
+        const update = await request(repo + '/git/refs/heads/' + VAULT_BRANCH, signal,
+          { sha: commit, force: false }, maxContentsResponseBytes, 'PATCH');
+        if (!update.response.ok) throw new Error('Could not finish the pending rename');
+        return true;
+      }
+      // A later edit may have changed either path. Only ancestry proves whether the rename landed.
+      // Page two avoids downloading file patches, which GitHub includes on the first page.
+      const comparison = await request(repo + '/compare/' + commit + '...' + head + '?per_page=1&page=2', signal);
+      const status = object(comparison.value)?.status;
+      if (comparison.response.ok && status === 'ahead') return true;
+      if (comparison.response.ok && status === 'diverged') return false;
+      throw new Error('Could not establish rename ancestry');
+    },
     async createBlob(bytes, signal) {
       const expected = gitBlobSha(bytes);
       const { response, value } = await request(`/repos/${VAULT_REPOSITORY}/git/blobs`, signal, {
@@ -261,11 +289,11 @@ export function createGitHubVaultClient(options: {
       return expected;
     },
 
-    async readFileBytes(path, maxBytes, signal) {
+    async readFileBytes(path, maxBytes, signal, ref = VAULT_BRANCH, beforeExtraRead) {
       // Base64 grows the bytes by a third, and GitHub wraps it in lines.
       const limit = Math.ceil(maxBytes * 1.4) + 64 * 1024;
       const { response, value } = await request(
-        `/repos/${VAULT_REPOSITORY}/contents/${encodedPath(path)}?ref=${encodeURIComponent(VAULT_BRANCH)}`, signal, undefined, limit,
+        `/repos/${VAULT_REPOSITORY}/contents/${encodedPath(path)}?ref=${encodeURIComponent(ref)}`, signal, undefined, limit,
       ).catch((error: unknown) => {
         throw error instanceof ResponseTooLargeError ? new VaultFileTooLargeError() : error;
       });
@@ -281,6 +309,7 @@ export function createGitHubVaultClient(options: {
       if (size > maxBytes) throw new VaultFileTooLargeError();
       if (file.encoding === 'base64') return { sha, bytes: decodeBytes(file.content, size, sha) };
       // Above 1 MB the contents answer carries no content; the blob does.
+      beforeExtraRead?.();
       const blob = await request(`/repos/${VAULT_REPOSITORY}/git/blobs/${sha}`, signal, undefined, limit)
         .catch((error: unknown) => {
           throw error instanceof ResponseTooLargeError ? new VaultFileTooLargeError() : error;
@@ -347,7 +376,9 @@ export function createGitHubVaultClient(options: {
         if (typeof sha !== 'string' || !/^[\da-f]{40}$/iu.test(sha) ||
             typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt)) ||
             typeof message !== 'string') return [];
-        return [{ sha: sha.toLowerCase(), updatedAt: new Date(updatedAt), message: message.slice(0, 500) }];
+        const parent = Array.isArray(commit?.parents) && commit.parents.length === 1 ? object(commit.parents[0])?.sha : undefined;
+        return [{ sha: sha.toLowerCase(), updatedAt: new Date(updatedAt), message: message.slice(0, 500),
+          ...(typeof parent === 'string' && /^[\da-f]{40}$/u.test(parent) ? { parent } : {}) }];
       });
     },
 
@@ -476,7 +507,7 @@ export function createGitHubVaultClient(options: {
           : [];
       });
       if (entries.length !== listed.tree.length) throw new Error('The vault Git tree has an unreadable entry');
-      const { changes, result } = plan(entries);
+      const { changes, result, beforePublish, rejected } = plan(entries);
       if (changes.length === 0) throw new Error('A vault rewrite needs at least one change');
       const tree = await request(`${repository}/trees`, signal, {
         base_tree: baseTree,
@@ -488,9 +519,17 @@ export function createGitHubVaultClient(options: {
       }, maxContentsResponseBytes, 'POST');
       if (!commit.response.ok) throw new Error('Could not prepare the vault rewrite');
       const commitSha = sha(commit.value);
+      await beforePublish?.(commitSha, head);
       const update = await request(`${repository}/refs/heads/${VAULT_BRANCH}`, signal,
         { sha: commitSha, force: false }, maxContentsResponseBytes, 'PATCH');
-      if (update.response.status === 409 || update.response.status === 422) throw new VaultWriteConflictError();
+      if (update.response.status === 409 || update.response.status === 422) {
+        if (rejected) {
+          // A recovery worker may already have published this exact commit before a later edit.
+          if (await blobAccess.recoverRename(commitSha, head, signal, false)) return { commit: commitSha, result };
+          await rejected(commitSha);
+        }
+        throw new VaultWriteConflictError();
+      }
       if (!update.response.ok) throw new Error('Could not commit the vault rewrite');
       return { commit: commitSha, result };
     },
