@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { isMirrorAttendee, mirrorEmailList, type MirrorEmails } from '../../google/calendar-mirror.js';
 import { ToolFailure } from '../../core/tool-registry.js';
@@ -43,13 +44,13 @@ export interface PersonalCalendar {
 }
 
 export interface CalendarProvider {
-  /** Adapters must verify ownership before returning collections. No event reads in discovery. */
+  /** Verify ownership without reading events. Bind the read signal when the collections are used. */
   discover(signal: AbortSignal, work: readonly string[]): Promise<
-    { state: 'connected'; calendars: PersonalCalendar[] } | { state: 'not_connected' | 'needs_sign_in' | 'unavailable' }
+    { state: 'connected'; calendars: (signal: AbortSignal) => PersonalCalendar[] } | { state: 'not_connected' | 'needs_sign_in' | 'unavailable' }
   >;
 }
 
-export type CalendarCounts = Partial<Record<'calendarsTried' | 'incompleteReads' | 'duplicatesRefused' | 'legsSkipped' | 'retries', number>>;
+export type CalendarCounts = Partial<Record<'primaryOnly' | 'calendarsSkipped' | 'calendarsTried' | 'incompleteReads' | 'duplicatesRefused' | 'legsSkipped' | 'retries', number>>;
 
 export function incompleteCalendar(google: GoogleApiClient): never {
   google.calendarCounts?.({ incompleteReads: 1 });
@@ -72,30 +73,33 @@ function token(page: Row) {
 async function googleCalendars(get: Get, work: readonly string[]) {
   const params = new URLSearchParams({ showHidden: 'true', maxResults: '250',
     fields: 'nextPageToken,items(id,primary,accessRole,dataOwner,deleted)' });
-  const ids = new Set<string>();
+  let primary: string | undefined;
+  const owners = new Map<string, string>();
   const canonical = (address: string) => address.toLowerCase().replace(/@googlemail\.com$/u, '@gmail.com')
     .replace(/\+[^@]*@/u, '@').replace(/\.(?=[^@]*@)/gu, '');
   const consumer = (id: unknown) => typeof id === 'string' && /^[a-z0-9._+-]+@(?:gmail|googlemail)\.com$/iu.test(id) &&
     !work.some(address => canonical(address) === canonical(id));
   for (let page = 0; page < 10; page++) {
-    const result = await get('/users/me/calendarList?' + params);
+    let result: Row;
+    try { result = await get('/users/me/calendarList?' + params); }
+    catch (error) {
+      // A grant without list access (or an unsupported metadata field) still permits primary reads.
+      if (error instanceof GoogleApiError && (error.kind === 'forbidden' || (error.kind === 'rejected' && error.statusCode === 400))) return undefined;
+      throw error;
+    }
     if (!Array.isArray(result.items)) throw new Error('Invalid calendar list');
     for (const raw of result.items) {
       const row = record(raw);
       if (!row || typeof row.id !== 'string' || !row.id) throw new Error('Invalid calendar');
       if (row.deleted || !['owner', 'writer', 'reader', 'writerWithoutPrivateAccess'].includes(String(row.accessRole))) continue;
       if (row.primary === true) {
-        if (row.accessRole === 'owner' && consumer(row.id)) ids.add('primary');
-      } else if ((consumer(row.id) && row.dataOwner === undefined) ||
-        /^[a-z0-9_-]+@group\.calendar\.google\.com$/iu.test(row.id) && consumer(row.dataOwner)) {
-        ids.add(row.id);
+        if (row.accessRole === 'owner' && consumer(row.id)) primary = canonical(row.id);
+      } else if (/^[a-z0-9_-]+@group\.calendar\.google\.com$/iu.test(row.id) && typeof row.dataOwner === 'string' && consumer(row.dataOwner)) {
+        owners.set(row.id, canonical(row.dataOwner));
       }
     }
     const next = token(result);
-    if (!next) {
-      if (!ids.delete('primary')) throw new Error('Unverified primary calendar');
-      return ['primary', ...ids].map(id => googleCollection(get, id));
-    }
+    if (!next) return primary ? [...owners].filter(([, owner]) => owner === primary).map(([id]) => id) : undefined;
     params.set('pageToken', next);
   }
   throw new Error('Incomplete calendar discovery');
@@ -139,24 +143,62 @@ function googleCollection(get: Get, id: string): PersonalCalendar {
   };
 }
 
-export async function discoverCalendars(google: GoogleApiClient, signal: AbortSignal, work: readonly string[], pinned?: Get) {
-  try {
-    const get = pinned ?? (await google.openReadSession?.('calendar', signal))?.get ??
-      ((path: string) => google.request('calendar', path, { method: 'GET', signal }));
-    const calendars = await googleCalendars(get, work);
-    for (const provider of google.calendarProviders ?? []) {
-      const result = await provider.discover(signal, work);
-      if (result.state === 'not_connected') continue;
-      if (result.state !== 'connected') throw new Error('Calendar unavailable');
-      calendars.push(...result.calendars);
-    }
-    if (new Set(calendars.map(c => c.key)).size !== calendars.length) throw new Error('Ambiguous calendar');
-    return calendars;
-  } catch { return incompleteCalendar(google); }
+function readFailure(google: GoogleApiClient, error: unknown): never {
+  if (error instanceof GoogleApiError && error.kind !== 'unavailable' && error.kind !== 'throttled') throw error;
+  return incompleteCalendar(google);
 }
 
+export function isStaleCalendar(calendar: PersonalCalendar, error: unknown) {
+  return calendar.key !== 'primary' && error instanceof GoogleApiError &&
+    (error.kind === 'forbidden' || error.kind === 'not-found');
+}
+
+async function discover(google: GoogleApiClient, get: Get, signal: AbortSignal, work: readonly string[]) {
+  const secondary = await googleCalendars(get, work);
+  if (!secondary) google.calendarCounts?.({ primaryOnly: 1 });
+  const providers = [];
+  for (const provider of google.calendarProviders ?? []) {
+    const result = await provider.discover(signal, work);
+    if (result.state === 'not_connected') continue;
+    if (result.state !== 'connected') throw new Error('Calendar unavailable');
+    providers.push(result.calendars);
+  }
+  return { secondary, providers };
+}
+
+// Only metadata lives for the wake or tool chain. Each read binds a fresh session and signal,
+// so the short wake preparation timeout cannot cancel the final checks before a write.
+export interface CalendarDiscovery {
+  current?: { google: GoogleApiClient; key: string; result: ReturnType<typeof discover> };
+}
+export const calendarDiscovery = new AsyncLocalStorage<CalendarDiscovery>();
+
+export async function discoverCalendars(google: GoogleApiClient, signal: AbortSignal, work: readonly string[], pinned?: Get) {
+  try {
+    const session = pinned ? undefined : await google.openReadSession?.('calendar', signal);
+    const get = pinned ?? session?.get ?? ((path: string) => google.request('calendar', path, { method: 'GET', signal }));
+    const scope = pinned ? undefined : calendarDiscovery.getStore();
+    const key = JSON.stringify([session?.grantKey ?? session?.cacheKey, work]);
+    let entry = scope?.current;
+    if (!entry || entry.google !== google || entry.key !== key) {
+      entry = { google, key, result: discover(google, get, signal, work) };
+      if (scope) scope.current = entry;
+    }
+    const { secondary, providers } = await entry.result.catch(error => {
+      if (scope?.current === entry) delete scope.current;
+      throw error;
+    });
+    const calendars = ['primary', ...(secondary ?? [])].map(id => googleCollection(get, id));
+    for (const bind of providers) calendars.push(...bind(signal));
+    if (new Set(calendars.map(c => c.key)).size !== calendars.length) throw new Error('Ambiguous calendar');
+    return { calendars, coverage: secondary ? {} : { coverageNote: 'Secondary Google calendars were not read.' } };
+  } catch (error) { return readFailure(google, error); }
+}
+
+type Selection = Awaited<ReturnType<typeof discoverCalendars>>;
+
 // Preserve existing primary IDs (and the travel IDs derived from them). A secondary ID is only
-// resolved against fresh discovery, never taken from the caller as a provider path.
+// resolved against this wake or turn's discovery, never taken from the caller as a provider path.
 function prefix(key: string) {
   return key === 'primary' ? '' : 'pc_' + createHash('sha256').update(key).digest('hex').slice(0, 20) + '_';
 }
@@ -171,7 +213,7 @@ function qualify(key: string, event: Row): Row {
     ...(typeof event.recurringEventId === 'string' ? { recurringEventId: calendarRef(key, event.recurringEventId) } : {}) };
 }
 
-export async function personalEvent(google: GoogleApiClient, calendars: PersonalCalendar[], ref: string) {
+export async function personalEvent(google: GoogleApiClient, { calendars }: Selection, ref: string) {
   const source = /^pc_[a-f0-9]{20}_/u.exec(ref)?.[0] ?? '';
   const calendar = calendars.find(c => prefix(c.key) === source);
   const id = ref.slice(source.length);
@@ -180,7 +222,7 @@ export async function personalEvent(google: GoogleApiClient, calendars: Personal
     const event = await calendar.exact(id);
     if (event && event.id !== id) throw new Error('Invalid event');
     return event && qualify(calendar.key, event);
-  } catch { return incompleteCalendar(google); }
+  } catch (error) { return readFailure(google, error); }
 }
 
 export function occurrenceKey(event: Row) {
@@ -190,7 +232,7 @@ export function occurrenceKey(event: Row) {
   return JSON.stringify([event.iCalUID, occurrence]);
 }
 
-export async function personalRange(google: GoogleApiClient, calendars: PersonalCalendar[], window: Window, thread?: string) {
+export async function personalRange(google: GoogleApiClient, { calendars, coverage }: Selection, window: Window, thread?: string) {
   const copies: Row[] = [];
   const starts = new Map<Row, number>();
   let threadFound = false;
@@ -199,16 +241,25 @@ export async function personalRange(google: GoogleApiClient, calendars: Personal
       const batch = calendars.slice(i, i + 4);
       google.calendarCounts?.({ calendarsTried: batch.length });
       const pages = await Promise.all(batch.map(async calendar => {
-        const [matched, page] = await Promise.all([thread && calendar.hasThread?.(thread), calendar.range(window)]);
-        if (matched) threadFound = true;
+        const [match, range] = await Promise.allSettled([thread && calendar.hasThread?.(thread), calendar.range(window)]);
+        if (match.status === 'fulfilled' && match.value) threadFound = true;
+        for (const result of [range, match]) {
+          if (result.status === 'rejected' && !isStaleCalendar(calendar, result.reason)) throw result.reason;
+        }
+        if (range.status === 'rejected') {
+          google.calendarCounts?.({ calendarsSkipped: 1 });
+          return [];
+        }
+        const page = range.value;
         if (page.incomplete || page.truncated) throw new Error('Incomplete calendar');
-        return page.events.filter(e => e.status !== 'cancelled').map(e => {
+        return page.events.filter(e => e.status !== 'cancelled').flatMap(e => {
           const start = eventInstant(e.start);
           const end = eventInstant(e.end);
-          if (!start || !end || start.allDay !== end.allDay || start.date >= end.date) throw new Error('Invalid event time');
+          if (!start || !end || start.allDay !== end.allDay || start.date > end.date) throw new Error('Invalid event time');
+          if (+start.date === +end.date) return [];
           const event = qualify(calendar.key, e);
           starts.set(event, start.date.getTime());
-          return event;
+          return [event];
         });
       }));
       for (const page of pages) copies.push(...page);
@@ -220,8 +271,8 @@ export async function personalRange(google: GoogleApiClient, calendars: Personal
       seen.add(key);
       return true;
     }).sort((a, b) => starts.get(a)! - starts.get(b)!);
-    return { events, copies, threadFound };
-  } catch { return incompleteCalendar(google); }
+    return { events, copies, threadFound, coverage };
+  } catch (error) { return readFailure(google, error); }
 }
 
 export interface CalendarEvent {
@@ -311,14 +362,15 @@ export async function readCalendarEvents(
     /** Optional active or retiring work mirror email(s) excluded from attendee counts. */
     mirrorEmail?: MirrorEmails;
   },
-): Promise<CalendarEvent[]> {
+) {
   if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from >= to) {
     throw new RangeError('Invalid calendar range');
   }
   const calendars = await discoverCalendars(google, signal, mirrorEmailList(mirrorEmail));
   const { events } = await personalRange(google, calendars, { from, to });
-  return events.flatMap(item => {
+  const normalized = events.flatMap(item => {
     const event = normalizeEvent(item, includeFree, mirrorEmail);
     return event && event.startsAt < to && event.endsAt > from ? [event] : [];
   });
+  return { events: normalized, ...calendars.coverage };
 }

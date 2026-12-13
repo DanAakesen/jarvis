@@ -125,7 +125,7 @@ describe('Apple Maps through the shared PI door', () => {
       owner: { name: 'Owner', email: 'owner@example.test' } });
     const drive = { id: 'drive', summary: 'Drive to Invented Hall', transparency: 'transparent',
       start: { dateTime: '2026-11-24T08:45:00Z' }, end: { dateTime: arriveBy } };
-    const client = { ...google.client, calendarProviders: [{ discover: async () => ({ state: 'connected' as const, calendars: [{
+    const client = { ...google.client, calendarProviders: [{ discover: async () => ({ state: 'connected' as const, calendars: () => [{
       key: 'other:personal', exact: async () => drive, range: async () => ({ events: covered ? [drive] : [], incomplete: false, truncated: false }),
     }] }) }] };
     const { app, registry, tool } = setup('chat', undefined, createGoogleModule(client, { timeZone: TIME_ZONE, now: () => NOW }));

@@ -18,7 +18,7 @@ export function createCalendarSource(google?: GoogleApiClient, settingsStore?: S
       const signal = sourceSignal(context.signal);
       try {
         const mirror = await readWorkMirrorSettings(settingsStore);
-        const events = await readCalendarEvents(google, {
+        const { events, coverageNote } = await readCalendarEvents(google, {
           from: context.now,
           to: new Date(context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000),
           signal,
@@ -27,7 +27,7 @@ export function createCalendarSource(google?: GoogleApiClient, settingsStore?: S
         return {
           source: 'calendar',
           state: 'ok',
-          reason: null,
+          reason: coverageNote ?? null,
           facts: events.slice(0, CALENDAR_MAX_FACTS)
             .map((event) => calendarFact(event, 'Calendar', observedAt)),
           observedAt,

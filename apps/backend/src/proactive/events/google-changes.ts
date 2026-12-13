@@ -26,7 +26,7 @@ import {
   type MirrorEmails,
 } from '../../google/calendar-mirror.js';
 import { gmailHeaders } from '../../google/tools.js';
-import { calendarRef, discoverCalendars, occurrenceKey, type PersonalCalendar } from '../sources/calendar-reader.js';
+import { calendarRef, discoverCalendars, isStaleCalendar, occurrenceKey, type PersonalCalendar } from '../sources/calendar-reader.js';
 import { cleanSourceText } from '../sources/shared.js';
 import { decodeHeaderWords } from '../sources/mail.js';
 import { contentField, EVENT_CONTENT_KEY, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
@@ -390,7 +390,7 @@ export function createGoogleChanges(options: {
     const account = session.grantKey;
     if (!account) throw new Error('Missing Google Calendar grant identity');
     const mirror = await readWorkMirrorSettings(options.settingsStore);
-    const calendars = await discoverCalendars(options.google, signal, mirror.guardEmails, session.get);
+    const { calendars } = await discoverCalendars(options.google, signal, mirror.guardEmails, session.get);
     options.google.calendarCounts?.({ calendarsTried: calendars.length });
     const emitted = new Set<string>();
     let failures = 0;
@@ -399,6 +399,10 @@ export function createGoogleChanges(options: {
       try {
         await calendar(collection, account, generation, signal, mirror, emitted);
       } catch (error) {
+        if (isStaleCalendar(collection, error)) {
+          options.google.calendarCounts?.({ calendarsSkipped: 1 });
+          continue;
+        }
         if (error instanceof GoogleApiError) failure ??= error;
         failures++;
         if (signal.aborted) break;

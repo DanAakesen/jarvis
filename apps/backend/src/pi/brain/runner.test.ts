@@ -2502,9 +2502,16 @@ describe('seeing the brain: what it logs and reports about itself', () => {
 
   it('carries Coming up in mail, its comparison, the travel check, the action rule and what Dan was already told in an event wake, a scheduled look and a manual look alike', async () => {
     const after: number[] = [];
+    let lists = 0;
     const google: GoogleApiClient = {
       async request(api, path) {
-        if (path.startsWith('/users/me/calendarList?')) return { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }, { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.shared@gmail.com', accessRole: 'reader' }] };
+        if (path.startsWith('/users/me/calendarList?')) {
+          lists++;
+          return { items: [
+            { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+            { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+          ] };
+        }
         if (path.includes('/calendars/primary/')) return { items: [] };
         if (api === 'calendar') return { items: [{ id: 'e1', summary: 'Invented stay', start: { date: '2026-11-01' }, end: { date: '2026-12-31' } }] };
         const since = /after:(\d+)/u.exec(decodeURIComponent(path))?.[1];
@@ -2530,6 +2537,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() }))!, signal());
     t.advance(60 * 60_000);
     await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() }))!, signal());
+    expect(lists).toBe(3);
     expect(t.gateway.wakes.map(({ body }) => /Activation: type=(\w+) source=(\w+)/u.exec(body)?.slice(1).join(' ')))
       .toEqual(['event calendar', 'scheduled timer', 'scheduled manual']);
     for (const { body } of t.gateway.wakes) {
@@ -2550,18 +2558,25 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(after).toEqual([(lookStart - 24 * 60 * 60_000) / 1_000, lookStart / 1_000]);
   });
 
-  it.each(['event', 'scheduled', 'manual'] as const)('adds a missing confirmed visit and travel once in a %s wake', async trigger => {
+  it.each([
+    ['event', true], ['scheduled', true], ['manual', true], ['event', false],
+  ] as const)('adds a missing confirmed visit and travel once in a %s wake (list permission %s)', async (trigger, permitted) => {
     const saved: Record<string, unknown>[] = [];
+    let lists = 0;
     const google: GoogleApiClient = {
       async request(api, path, { method, body }) {
         if (api === 'gmail') return path.startsWith('/users/me/messages?')
           ? { messages: [{ id: 'm', threadId: 'confirmation' }] }
           : { id: 'm', internalDate: '1794800000000', snippet: 'Visit confirmed for November 17 at the venue',
             payload: { headers: [{ name: 'Subject', value: 'Visit confirmed' }] } };
-        if (path.startsWith('/users/me/calendarList?')) return { items: [
-          { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
-          { id: 'other@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
-        ] };
+        if (path.startsWith('/users/me/calendarList?')) {
+          lists++;
+          if (!permitted) throw new GoogleApiError('forbidden', 403, 'insufficient-scope');
+          return { items: [
+            { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
+            { id: 'other@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
+          ] };
+        }
         if (method === 'POST' && path.startsWith('/calendars/primary/events?')) {
           const event = { ...body as object, etag: 'version' };
           saved.push(event);
@@ -2584,6 +2599,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
       decide: async ({ body, run }) => {
         // Script only the model's decision. Exercise the real primary writer, both legs, replay and receipt delivery.
         expect(body).toContain('Visit confirmed');
+        expect(body.includes('Secondary Google calendars were not read.')).toBe(!permitted);
         expect(body).toContain(mailCalendarCheck);
         for (const id of [run.runId, 'retry']) {
           const request = { agentPrincipal: {}, jarvisPi: 'wake', headers: { 'x-jarvis-brain': id } } as unknown as FastifyRequest;
@@ -2602,6 +2618,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
       await t.brain.runScheduled((await t.proactive.runs.claim({ trigger,
         slot: trigger === 'manual' ? null : '2026-11-16T18:00', now: t.now() }))!, signal());
     }
+    expect(lists).toBe(1);
     expect(saved.map(event => event.summary)).toEqual(['Visit', 'Outbound estimate', 'Return estimate']);
     expect(sentToDan(t).map(m => m.text)).toEqual([expect.stringContaining('outbound travel added, return travel added')]);
     expect(t.pushes).toHaveLength(1);

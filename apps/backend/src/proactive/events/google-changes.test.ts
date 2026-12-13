@@ -48,7 +48,7 @@ describe('Google proactive synchronization', () => {
         { id: cursor, iCalUID: 'copied', etag: cursor, summary: 'Shared appointment' },
         ...(secondary ? [{ id: 'same', etag: 'v1', summary: 'Visit' }] : []),
       ] : [] };
-    }, [primary, { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.shared@gmail.com', accessRole: 'reader' }]);
+    }, [primary, { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' }]);
     await f.poll('calendar');
     await f.poll('calendar');
     expect(f.positions.size).toBe(2);
@@ -367,7 +367,7 @@ describe('Google proactive synchronization', () => {
           cacheKey: 'fixture',
           grantKey: 'fixture-grant',
           get: async (path: string) => {
-            if (path.startsWith('/users/me/calendarList?')) return { items: [primary] };
+            if (path.startsWith('/users/me/calendarList?')) throw new GoogleApiError('forbidden', 403);
             syncFields = new URL('https://g.test' + path).searchParams.get('fields') ?? '';
             return syncResponses[step++]!;
           },

@@ -122,7 +122,9 @@ function calendarPages(pages: Json[][]) {
 describe('personal calendar coverage', () => {
   const calendars = [
     { id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' },
-    { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.shared@gmail.com', accessRole: 'reader' },
+    { id: 'fixture@group.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'reader' },
+    { id: 'fixture.shared@gmail.com', accessRole: 'reader' },
+    { id: 'shared@group.calendar.google.com', dataOwner: 'fixture.shared@gmail.com', accessRole: 'owner' },
     { id: 'work@example.test', accessRole: 'owner' },
     { id: 'feed@import.calendar.google.com', dataOwner: 'fixture.owner@gmail.com', accessRole: 'owner' },
     { id: 'unknown@group.calendar.google.com', accessRole: 'writer' },
@@ -131,7 +133,7 @@ describe('personal calendar coverage', () => {
   const booking = { subject: 'Workshop', startDateTime: '2026-11-23T09:00:00Z', endDateTime: '2026-11-23T11:00:00Z' };
   const slot = { startDateTime: booking.startDateTime, endDateTime: booking.endDateTime, durationMinutes: 30 };
 
-  it('checks a shared booking before creating, opens its exact copy and never queries work, feeds or unverified calendars', async () => {
+  it('checks an owned secondary booking but never queries another person’s primary or group, work, feeds or unverified calendars', async () => {
     const secondary = [event('visit', booking.subject, '10:00', '12:00')];
     const { call, calls } = tools({ calendars, secondary });
     expect(await call('calendar_create_event', booking, null, 'wake')).toMatchObject({ outcome: 'refused',
@@ -146,12 +148,33 @@ describe('personal calendar coverage', () => {
     expect(writes(calls)).toEqual([]);
   });
 
+  it.each([403, 404])('skips a stale secondary calendar (%i) and still writes the missing event to primary', async status => {
+    const failure = new GoogleApiError(status === 403 ? 'forbidden' : 'not-found', status);
+    const { call, calls } = tools({ calendars, fail: c => c.path.includes('fixture%40') ? failure : undefined });
+    expect(await call('calendar_create_event', booking, null, 'wake')).toMatchObject({ result: { status: 'completed' } });
+    expect(calls.some(c => c.path.includes('fixture%40'))).toBe(true);
+    expect(writes(calls).map(c => c.path)).toEqual(['/calendars/primary/events']);
+  });
+
+  it('skips a zero-length event without losing the rest of the agenda', async () => {
+    const { call } = tools({ events: [event('point', 'Marker', '09:00', '09:00'), event('visit', 'Visit', '10:00', '12:00')] });
+    expect(await call('calendar_today_agenda', {})).toMatchObject({ result: { events: [{ id: 'visit' }] } });
+  });
+
+  it('reports primary-only coverage when ownership cannot be verified, but a temporary list failure cannot establish free time', async () => {
+    const { call, calls } = tools({ calendars: [{ ...calendars[0], id: 'owner@example.test' }, ...calendars.slice(1)],
+      fail: (c, nth) => c.path === '/users/me/calendarList' && nth === 2 ? throttled() : undefined });
+    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ result: { coverageNote: 'Secondary Google calendars were not read.' } });
+    expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error', result: { error: expect.stringContaining('incomplete') } });
+    expect(calls.filter(c => c.path.includes('/events')).map(c => c.path)).toEqual(['/calendars/primary/events']);
+  });
+
   it('leaves a failed read retryable and adds only the missing leg beside a free drive on a second provider', async () => {
     let incomplete = true;
     const drive = event('owner-leg', 'Drive Origin → Destination', '09:15', '10:00', { transparency: 'transparent' });
     const { call, calls } = tools({ calendarProviders: [
       { discover: async () => ({ state: 'not_connected' }) },
-      { discover: async () => ({ state: 'connected', calendars: [{
+      { discover: async () => ({ state: 'connected', calendars: () => [{
         key: 'other:shared', exact: async id => id === drive.id ? drive : undefined,
         range: async () => ({ events: [drive], incomplete, truncated: false }),
       }] }) },
@@ -166,7 +189,10 @@ describe('personal calendar coverage', () => {
     expect(await call('calendar_find_free_slots', slot)).toMatchObject({ outcome: 'error' });
     expect(writes(calls)).toEqual([]);
     incomplete = false;
+    const lists = () => calls.filter(c => c.path === '/users/me/calendarList').length;
+    const before = lists();
     const added = await create('wake-1');
+    expect(lists() - before).toBe(1);
     expect(added).toMatchObject({ result: { journey: { there: 'covered', back: 'added' }, retryJourney: false } });
     expect(receiptOutcome(declared('calendar_create_event'), plan, added.result)).toMatchObject({
       kind: 'changed', confirmation: expect.stringContaining('return travel added'),

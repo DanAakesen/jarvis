@@ -7,7 +7,7 @@ import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import {
-  calendarViewPath, discoverCalendars, incompleteCalendar, occurrenceKey, personalEvent, personalRange,
+  calendarDiscovery, calendarViewPath, discoverCalendars, incompleteCalendar, occurrenceKey, personalEvent, personalRange,
 } from '../proactive/sources/calendar-reader.js';
 import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
@@ -981,8 +981,8 @@ export function createGoogleModule(
         const nextDate = new Date(Date.UTC(today.year, today.month - 1, today.day + 1));
         const end = zonedMidnightUtc(nextDate.getUTCFullYear(), nextDate.getUTCMonth() + 1, nextDate.getUTCDate(), timeZone);
         try {
-          const { events } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
-          return { timeZone, events: events.slice(0, 50).map(e => eventSummary(requiredEvent(e), timeZone)), truncated: events.length > 50 };
+          const { events, coverage } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
+          return { ...coverage, timeZone, events: events.slice(0, 50).map(e => eventSummary(requiredEvent(e), timeZone)), truncated: events.length > 50 };
         } catch (error) { googleFailure(error); }
       },
     },
@@ -1016,9 +1016,9 @@ export function createGoogleModule(
             const found = await personalEvent(google, calendars, eventId);
             if (!found) throw new GoogleApiError('not-found', 404);
             const event = requiredEvent(found);
-            if (event.status === 'cancelled') return { event: { id: event.id, status: 'cancelled' } };
+            if (event.status === 'cancelled') return { ...calendars.coverage, event: { id: event.id, status: 'cancelled' } };
             const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
-            return { event: { ...eventSummary(event, timeZone), status: event.status,
+            return { ...calendars.coverage, event: { ...eventSummary(event, timeZone), status: event.status,
               description: event.description, recurrence: event.recurrence, organizer: event.organizer, attendees: event.attendees,
               ...(workMirror !== undefined ? { workMirror } : {}) } };
           } catch (error) { googleFailure(error, 'Calendar event'); }
@@ -1037,6 +1037,7 @@ export function createGoogleModule(
           const result = await personalRange(google, calendars, { from: start, to: end, query });
           return {
             timeZone,
+            ...result.coverage,
             events: result.events.slice(0, maxResults).map(requiredEvent).map((event) => {
               const workMirror = String(event.id).startsWith('pc_') ? undefined : workMirrorReadValue(event, mirror.email, now(), timeZone);
               return { ...eventSummary(event, timeZone), ...(workMirror !== undefined ? { workMirror } : {}) };
@@ -1063,9 +1064,9 @@ export function createGoogleModule(
         if (!Number.isFinite(after.getTime())) throw new ToolFailure('The current time is invalid.');
         const until = new Date(after.getTime() + 60 * 86_400_000);
         try {
-          const { events } = await personalRange(google, await calendarsFor(_request, signal), { from: after, to: until });
+          const { events, coverage } = await personalRange(google, await calendarsFor(_request, signal), { from: after, to: until });
           const next = events.slice(0, 100).find(event => !declinedByDan(event) && googleDateTime(event.start, timeZone)! > after);
-          return { timeZone, event: next ? eventSummary(requiredEvent(next), timeZone) : null, truncated: !next && events.length > 100 };
+          return { ...coverage, timeZone, event: next ? eventSummary(requiredEvent(next), timeZone) : null, truncated: !next && events.length > 100 };
         } catch (error) { googleFailure(error); }
       },
     },
@@ -1095,7 +1096,7 @@ export function createGoogleModule(
         }
         validateWindow(start, end, 31);
         try {
-          const { copies: listed } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
+          const { copies: listed, coverage } = await personalRange(google, await calendarsFor(_request, signal), { from: start, to: end });
           const events = listed
             .filter((event) => event.transparency !== 'transparent' && event.status !== 'cancelled' && !declinedByDan(event))
             .map((event) => ({
@@ -1119,6 +1120,7 @@ export function createGoogleModule(
           if (end.getTime() - cursor >= durationMinutes * 60_000) free.push({ start: new Date(cursor), end });
           return {
             timeZone,
+            ...coverage,
             durationMinutes,
             slots: free.map(({ start: slotStart, end: slotEnd }) => ({
               start: slotStart.toISOString(),
@@ -1148,7 +1150,7 @@ export function createGoogleModule(
           ? result.journey ? journeyReceipt(result, input, timeZone) : `I added ${about('event', input.subject)} to your calendar${requestedWhen(input, timeZone)}${result.workCalendarMirrored === true ? ' and invited your work calendar' : result.workCalendarOptedOut === true ? ' and kept it out of your work calendar' : ''}.`
           : undefined,
       },
-      execute: async (raw, request, signal) => {
+      execute: async (raw, request, signal) => calendarDiscovery.run(calendarDiscovery.getStore() ?? {}, async () => {
         const event = createEvent(raw, timeZone);
         const wake = isPiWake(request);
         const mirror = wake ? await readScope(request) : await mirrorSettingsFor(request);
@@ -1290,7 +1292,7 @@ export function createGoogleModule(
         return { ...saved, ...(saved.replayed ? { replayed: false, resumed: true } : {}), journey, retryJourney: states.includes('retry'),
           ...(mirrored ? { workCalendarMirrored: true } : {}),
           ...(resumed && !states.includes('added') ? { changed: false } : {}) };
-      },
+      }),
     },
     {
       name: 'calendar_add_travel_buffer',
