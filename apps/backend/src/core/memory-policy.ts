@@ -15,24 +15,32 @@ const secretValuePattern = new RegExp(
   'iu',
 );
 
-// A credential word followed by "is"/"er" and a value that looks like a secret: grouped like an app password
-// ("abcd efgh ijkl mnop"), at least 8 characters with a digit or symbol, or at least 16 letters run together.
-// "The app password is required for Mail" names no value and does not match.
-const statedSecretValue = String.raw`["']?(?:(?:[A-Za-z0-9]{4}[ -]){3}[A-Za-z0-9]{4}\b|(?=[^\s"']*[0-9!#$%&*+/<>?@\\^_|~])[^\s"']{8,}|[A-Za-z]{16,}\b)`;
-const statedCredentialPattern = new RegExp(
-  String.raw`\b${credentialTerms}\b(?:\s*[:=]\s*|\s+(?:is|er)\s+)${statedSecretValue}`,
-  'iu',
+// Owner Notes only (#2546). A reminder to set up an app password, such as "Create an app password for Mail" or
+// "Opret en app-adgangskode til iCloud", is the one mention exempted from the credential check. The exemption covers
+// only the verb and the term, and only when the rest of the line is plain words: a colon, equals sign, quote, digit or
+// any other credential word after it keeps the line refused. Everything else in the note still goes through
+// `hasCredentialMarker` plus the Danish password words below.
+const setupVerbs = String.raw`(?:create|generate|make|set\s+up|setup|get|add|use|need|needs|requires?|revoke|delete|remove|regenerate|renew|opret|oprette|lav|lave|generer|generere|tilføj|tilføje|brug|bruge|slet|slette|kræver|skal\s+bruge)`;
+const setupDeterminers = String.raw`(?:a|an|the|new|another|separate|my|your|one|en|et|ny|nyt|min|mit|din|dit)`;
+const appPasswordTerm = String.raw`(?:app[\s-]?specific[\s-]+password|app[\s-]?password|app[\s-]?adgangskode|app[\s-]?kodeord)`;
+const harmlessAppPasswordSetup = new RegExp(
+  String.raw`\b${setupVerbs}\s+(?:${setupDeterminers}\s+){0,2}${appPasswordTerm}\b(?=[\p{L}\p{M} \t.,;!?()&/'’-]*$)`,
+  'gimu',
 );
+/**
+ * Words the shared marker does not name, refused in owner Notes too: Danish words for a password or PIN code, and a
+ * PIN stated with a value ("PIN: 4821", "the PIN is 4821", "PIN-koden er 4821").
+ */
+const noteOnlyCredentialPattern = /(?:^|[^\p{L}])(?:adgangskode(?:n|r|rne)?|kodeord(?:et|ene)?|pin[\s-]?kode(?:n|r|rne)?)(?![\p{L}])|(?:^|[^\p{L}])pin(?:[\s-]?(?:code|kode)n?)?(?:\s*[:=]|\s+(?:is|er)\s)\s*\S/iu;
 
 /**
- * Whether owner-written note text holds a credential value, not just the word. The Notes editor saves the owner's own
- * text, so "create an app password" is ordinary wording; "app password: abcd-efgh-ijkl-mnop", a labelled value of
- * 8 or more characters, a private key block or a known token format is refused. Memory, agent writes and every other
- * caller keep `hasCredentialMarker`, which refuses the word itself.
+ * Whether owner-written Notes text must be refused as a credential. It is `hasCredentialMarker` on the whole note,
+ * except that a harmless app password setup reminder (see above) is taken out first. A harmless phrase never hides
+ * anything else in the note: each other mention, value, token format or Danish password word is still refused.
  */
-export function hasCredentialValue(value: string): boolean {
-  const normalized = value.normalize('NFKC');
-  return [value, normalized].some(text => secretValuePattern.test(text) || statedCredentialPattern.test(text));
+export function ownerNoteHasCredential(value: string): boolean {
+  const rest = value.normalize('NFKC').replace(harmlessAppPasswordSetup, ' ');
+  return hasCredentialMarker(rest) || noteOnlyCredentialPattern.test(rest) || secretValuePattern.test(value);
 }
 
 export function normalizeMemoryCategory(value: unknown): string | undefined {

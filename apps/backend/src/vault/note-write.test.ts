@@ -693,35 +693,88 @@ describe('vault_search straight after vault_write', () => {
     }
   });
 
-  it('saves an owner edit that names an app password beside a photo, never a password value (#2546)', async () => {
+  describe('owner Notes saves and credentials (#2546)', () => {
     const path = 'Setup reminders.md';
     const before = '# Setup reminders\n\nCreate an app password for Mail on the new laptop.\n';
-    const { ownerApp, vault, releaseReindex, module, call } = await fixture((seeded) => seeded.seed(path, before));
-    const app = ownerApp();
-    const save = async (content: string) => app.inject({
-      method: 'PUT', url: '/notes/note', headers, payload: { path, content, sha: (await vault.read(path, signal))!.sha },
-    });
-    try {
-      const edited = `${before}The app password is required for iCloud Mail.\n\n![[IMG_0001.jpg]]\n`;
-      expect((await save(edited)).statusCode).toBe(200);
-      expect(vault.files.get(path)).toBe(edited);
-      for (const value of ['App password: abcd-efgh-ijkl-mnop', 'the app password is abcd efgh ijkl mnop', 'Password = Hunter2!x']) {
-        const refused = await save(`${edited}${value}\n`);
-        expect(refused.statusCode).toBe(400);
-        expect(refused.json().error).toContain('password, key or code');
-        expect(refused.body).not.toMatch(/abcd|Hunter2|iCloud/u);
-        expect(vault.files.get(path)).toBe(edited);
+    // Synthetic values only; the token is assembled so no scanner reads it as real.
+    const token = ['ghp', 'x'.repeat(36)].join('_');
+    type Fixture = Awaited<ReturnType<typeof fixture>>;
+    /** Saves through one owner route; returns the response and the path it targeted. */
+    const save = async (route: 'edit' | 'create', app: ReturnType<Fixture['ownerApp']>, vault: Fixture['vault'],
+      content: string, index: number) => {
+      const target = route === 'edit' ? path : `General/New setup ${index}.md`;
+      const response = await app.inject(route === 'edit'
+        ? { method: 'PUT', url: '/notes/note', headers, payload: { path, content, sha: (await vault.read(path, signal))!.sha } }
+        : { method: 'POST', url: '/notes', headers, payload: { path: target, content } });
+      return { response, target };
+    };
+    const harmless = [
+      `${before}\n![[IMG_0001.jpg]]\n`,
+      '# Mail\n\nRemember to set up an app-specific password for iCloud Mail, then sign in again.\n\n![[IMG_0001.jpg]]\n',
+      '# Mail\n\nOpret en app-adgangskode til iCloud mail på den nye computer.\n',
+    ];
+    const refused: [string, string][] = [
+      ['labelled value', `${before}App password: abcd-efgh-ijkl-mnop\n`],
+      ['short plain assignment', `${before}password=hunter\n`],
+      ['plain disclosure', `${before}My app password is hunter\n`],
+      ['Danish disclosure', `${before}Min adgangskode er sommer\n`],
+      ['Danish code', `${before}Engangskode 482913\n`],
+      ['PIN with a value', `${before}The PIN is 4821\n`],
+      ['API key mention', `${before}API key for the weather service\n`],
+      ['token format', `${before}${token}\n`],
+      ['value after the setup phrase', 'Create an app password: hunter\n'],
+      ['digits after the setup phrase', 'Create an app password for Mail 4821\n'],
+      ['second mention on the setup line', 'Create an app password and keep the password hunter\n'],
+      ['harmless line beside a real one', `${before}\n![[IMG_0001.jpg]]\nPassword: hunter\n`],
+    ];
+
+    it.each(['edit', 'create'] as const)('saves harmless app password setup reminders through %s', async (route) => {
+      const { ownerApp, vault, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      const app = ownerApp();
+      try {
+        for (const [index, content] of harmless.entries()) {
+          const { response, target } = await save(route, app, vault, content, index);
+          expect(response.statusCode).toBe(200);
+          expect(vault.files.get(target)).toBe(content);
+        }
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+        await app.close();
       }
-      // An agent write still refuses the word itself.
-      await expect(call('vault_write', {
-        path, content: `${edited}More.\n`, expectedSha: (await vault.read(path, signal))!.sha, reason: 'Dan asked', automaticCapture: false,
-      })).rejects.toThrow('Secrets and credentials');
-      expect(vault.files.get(path)).toBe(edited);
-    } finally {
-      releaseReindex();
-      await module.synchronize(signal);
-      await app.close();
-    }
+    });
+
+    it.each(['edit', 'create'] as const)('refuses every real credential through %s without echoing the note', async (route) => {
+      const { ownerApp, vault, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      const app = ownerApp();
+      try {
+        for (const [index, [label, content]] of refused.entries()) {
+          const { response, target } = await save(route, app, vault, content, index);
+          expect(response.statusCode, label).toBe(400);
+          expect(response.json().error, label).toContain('password, key or code');
+          expect(response.body, label).not.toMatch(/hunter|sommer|abcd|4821|482913|ghp_|weather/u);
+          expect(vault.files.get(path), label).toBe(before);
+          if (route === 'create') expect(vault.files.has(target), label).toBe(false);
+        }
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+        await app.close();
+      }
+    });
+
+    it('keeps the word check for an agent write of the same harmless reminder', async () => {
+      const { vault, call, releaseReindex, module } = await fixture((seeded) => seeded.seed(path, before));
+      try {
+        await expect(call('vault_write', {
+          path, content: `${before}More.\n`, expectedSha: (await vault.read(path, signal))!.sha, reason: 'Dan asked', automaticCapture: false,
+        })).rejects.toThrow('Secrets and credentials');
+        expect(vault.files.get(path)).toBe(before);
+      } finally {
+        releaseReindex();
+        await module.synchronize(signal);
+      }
+    });
   });
 
 });
