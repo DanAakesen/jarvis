@@ -167,10 +167,14 @@ function fingerprint(command: unknown): string {
   return createHash('sha256').update(serialized).digest('hex');
 }
 
-/** Adapt renamed page values only for tabs whose snapshot does not advertise the new name. */
-function wireCommand(command: WorkspaceCommand, snapshot?: WorkspaceSnapshot): WorkspaceCommand {
+/**
+ * Adapt renamed page values only for tabs whose snapshot does not advertise the new name. The Windows app draws Health
+ * and Calendar (`daily`) as two pages, so only other clients get Health under its legacy name `daily`.
+ */
+function wireCommand(command: WorkspaceCommand, connection: Pick<WorkspaceConnection, 'snapshot' | 'windowsClientId'>): WorkspaceCommand {
   if (command.operation !== 'navigate') return command;
-  if (command.page === 'health') return { ...command, page: 'daily' };
+  const snapshot = connection.snapshot;
+  if (command.page === 'health') return connection.windowsClientId ? command : { ...command, page: 'daily' };
   return command.page === 'workspaces' && snapshot?.view?.workspacesOpen === undefined
     ? { ...command, page: 'folio' }
     : command;
@@ -486,7 +490,7 @@ export class WorkspaceCommandBroker {
       return this.waitFor(promise, signal);
     }
     for (const connection of recipients) {
-      const delivered = wireCommand(command, connection.snapshot);
+      const delivered = wireCommand(command, connection);
       if (!connection.send('workspace-command', { command: delivered, expiresAt })) {
         this.decline(record, connection.sessionId, 'error', 'The workspace could not accept the command for delivery.');
       } else if (command.operation === 'create' || command.operation === 'update') {
@@ -829,7 +833,11 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         'the workspace command or generated view does not match the contract. Nothing was changed or shown by this call.',
       ));
     }
-    if (input.operation === 'navigate' && (input.page === 'daily' || input.page === 'health') &&
+    // On a Windows turn the command goes to the originating Windows app, where `daily` is Calendar, not Health.
+    const windowsCalendar = input.operation === 'navigate' && input.page === 'daily' &&
+      windowsTurn.getStore()?.ownerId === request.server.ownerObjectId &&
+      (input.target === undefined || input.target === 'active' || input.target === 'desktop');
+    if (input.operation === 'navigate' && (input.page === 'daily' || input.page === 'health') && !windowsCalendar &&
         request.server.jarvisTools.get('health_query')?.moduleId !== 'health') {
       throw new ToolRefusal('Health services are not enabled. No page was opened.');
     }

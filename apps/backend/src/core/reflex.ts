@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { workspaceSettingsSections, type WorkspaceSnapshot } from '@jarvis/contracts';
+import { workspaceSettingsSections, type JarvisToolCallStatus, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceFastPathOperation } from './workspace-commands.js';
 import { runFastPathToolCall } from './tool-origin.js';
 import { startWorkPresentation } from './work-presentation.js';
+import { explicitNavigationAddress, isOpenedUnverifiedBrowserResult } from './browser-agent.js';
 import {
   isJevFailure,
   jevChoiceConfidenceThreshold,
@@ -275,7 +276,7 @@ export function createJevReflexClassifier(
         },
         needs_confirmation: {
           type: 'noul',
-          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, and opening, selecting or resuming an item its screen lists are reversible UI state and need no confirmation.',
+          instructions: 'Would the requested action have an external effect or require explicit confirmation? Controlling Jarvis workspace windows and its context panel, moving the Jarvis app to one of its pages, opening, selecting or resuming an item its screen lists, and opening a web address Dan wrote in a browser without doing anything on the page are reversible and need no confirmation.',
         },
       };
       if (context) {
@@ -483,12 +484,19 @@ export async function executeReflexAction(
     if (outcome === 'error') request.server.systemHealthDiagnostics.record('failed');
     presentation.finish(result, outcome === 'ok');
   }
+  const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
+    (target.tool.name === 'browser_do' || target.tool.name === 'browser_do_shared') &&
+    isOpenedUnverifiedBrowserResult(result)
+    ? 'opened_unverified'
+    : undefined;
   try {
     await request.server.toolCallStore!.record({
       messageId,
       tool: target.tool.name,
       arguments: target.tool.sensitive ? { redacted: true } : target.arguments,
-      result: target.tool.sensitive ? { redacted: true } : result,
+      result: target.tool.sensitive
+        ? (toolCallStatus ? { redacted: true, status: toolCallStatus } : { redacted: true })
+        : result,
       outcome,
     });
   } catch {
@@ -509,6 +517,7 @@ export async function executeReflexAction(
     type: 'tool-call-finished', activityId,
     source: request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
     toolName: target.tool.name, outcome, ...activityMessage,
+    ...(toolCallStatus === undefined ? {} : { status: toolCallStatus }),
   });
   const confirmation = confirmToolCall(target.tool.name, outcome, result, {
     effect: declaredEffectOf(target.tool, target.arguments),
@@ -653,12 +662,21 @@ export async function reflexTargets(request: FastifyRequest, browserGoal?: strin
   }
   const origin = windowsTurn.getStore();
   const windows = origin !== undefined && origin.ownerId === request.principal?.objectId;
-  // On Windows the internal browser can only act without a url in a tab shared with this turn; anything else needs PI.
-  const browserTarget = !windows || request.sharedScreenContext?.windowsTab !== undefined;
+  // On Windows the internal browser can only act without a url in a tab shared with this turn. Without a shared tab
+  // the fast path may only open a web address when the whole message asks for nothing else, and only in the internal
+  // browser: the compact widget has none, and Chrome, a compound request or anything unclear needs PI.
+  const sharedTab = request.sharedScreenContext?.windowsTab !== undefined;
+  const browserTarget = !windows || sharedTab;
+  const webAddress = windows && !sharedTab && !request.requireSharedScreenContext && origin?.surface !== 'widget' &&
+    browserGoal !== undefined ? explicitNavigationAddress(browserGoal) : undefined;
   return createReflexTargets(
     request.server.jarvisTools.list(), taskIds, browserTarget ? browserGoal : undefined, workspace,
     requestedAppName(browserGoal),
-    windows ? { windows: true, health: request.server.jarvisTools.get('health_query')?.moduleId === 'health' } : undefined,
+    windows ? {
+      windows: true,
+      health: request.server.jarvisTools.get('health_query')?.moduleId === 'health',
+      ...(webAddress ? { webAddress } : {}),
+    } : undefined,
   );
 }
 
@@ -670,9 +688,31 @@ export interface WindowsReflexOptions {
   readonly windows: true;
   /** Health is a page only when its module is enabled. */
   readonly health?: boolean;
+  /** The web address of a navigation-only message, on a desktop turn with no shared tab (#2553). */
+  readonly webAddress?: string;
 }
 
-const windowsNavigationPages = ['home', 'factory', 'settings', 'usage', 'notes', 'knowledge', 'workspaces', 'status'] as const;
+/**
+ * Opening the web address of a navigation-only message in the internal browser, through the normal browser_do tool.
+ * The goal is navigation only and the call runs inside the fast path, so the tool opens and reads the page and stops.
+ */
+function createWebAddressTargets(tool: RegisteredTool, windows: WindowsReflexOptions): ReflexTarget[] {
+  const url = windows.webAddress;
+  if (!url) return [];
+  return [{
+    choice: 'open_web_address', tool, arguments: { goal: `Open ${url}`, url },
+    description: `open the web address ${url} in the Jarvis internal browser and do nothing else`,
+  }];
+}
+
+/**
+ * The pages the Windows app draws, by the name Dan sees: Calendar is the `daily` page. Workspaces is not a Windows page,
+ * and Tasks is not a page either: the Tasks screen advertises its rail destination as a `select` entry in controlContext.
+ */
+const windowsNavigationPages: ReadonlyArray<readonly [name: string, page: string]> = [
+  ['home', 'home'], ['calendar', 'daily'], ['factory', 'factory'], ['settings', 'settings'], ['usage', 'usage'],
+  ['notes', 'notes'], ['knowledge', 'knowledge'], ['status', 'status'],
+];
 
 export function createWorkspaceReflexTargets(
   tool: RegisteredTool,
@@ -703,8 +743,8 @@ export function createWorkspaceReflexTargets(
   }
   if (!windows) return targets;
   // App page navigation and the items the focused Windows surface advertises (#2553). Decision may only pick one of these.
-  for (const page of [...windowsNavigationPages, ...(windows.health ? ['health'] : [])]) {
-    add(`go to the Jarvis ${page} page`, { operation: 'navigate', page });
+  for (const [name, page] of [...windowsNavigationPages, ...(windows.health ? [['health', 'health'] as const] : [])]) {
+    add(`go to the Jarvis ${name} page`, { operation: 'navigate', page });
   }
   for (const section of workspaceSettingsSections) {
     add(`go to the ${section} section of Jarvis settings`, { operation: 'navigate', page: 'settings', section });
@@ -764,6 +804,10 @@ export function createReflexTargets(
       continue;
     }
     if (!tool.reflexSafe) continue;
+    if (tool.name === 'browser_do' && windows?.webAddress) {
+      targets.push(...createWebAddressTargets(tool, windows));
+      continue;
+    }
     const required = Array.isArray(tool.inputSchema.required) ? tool.inputSchema.required : [];
     if (tool.name === 'browser_do' && typeof browserGoal === 'string' &&
         browserGoal.trim().length > 0 && browserGoal.length <= 4_000) {

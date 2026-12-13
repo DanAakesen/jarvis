@@ -275,16 +275,30 @@ export function confirmToolCall(
         const target = `the ${browser}`;
         if (browserResult?.status === 'unverified') {
           const noActionNote = browserResult.acted === false ? '; nothing was clicked or changed' : '';
-          const interstitialLead = browserResult.interstitial === 'login'
-            ? `Reached a sign-in page in ${target} instead, and`
+          if (browserResult.verification === 'unavailable') {
+            const interstitialLead = browserResult.interstitial === 'login'
+              ? `Reached a sign-in page in ${target} instead, and`
+              : browserResult.interstitial === 'consent'
+                ? `Reached a consent page in ${target} instead, and`
+                : browserResult.interstitial === 'error'
+                  ? `Reached an error page in ${target} instead, and`
+                  : `Opened the page in ${target}, but`;
+            return `${interstitialLead} completion verification was unavailable${noActionNote}. Check the page before repeating.`;
+          }
+          const page = typeof browserResult.observed?.url === 'string' && browserResult.observed.url.trim()
+            ? safeDetail(browserResult.observed.url, 160)
+            : undefined;
+          const atPage = page ? ` at ${page}` : '';
+          const lead = browserResult.interstitial === 'login'
+            ? `Reached a sign-in page${atPage} in ${target} instead, so`
             : browserResult.interstitial === 'consent'
-              ? `Reached a consent page in ${target} instead, and`
+              ? `Reached a consent page${atPage} in ${target} instead, so`
               : browserResult.interstitial === 'error'
-                ? `Reached an error page in ${target} instead, and`
-                : `Opened the page in ${target}, but`;
-          return browserResult.verification === 'unavailable'
-            ? `${interstitialLead} completion verification was unavailable${noActionNote}. Check the page before repeating.`
-            : `${interstitialLead} completion could not be verified${noActionNote}. Check the page before repeating.`;
+                ? `Reached an error page${atPage} in ${target} instead, so`
+                : page
+                  ? `Opened the page in ${target} (observed ${page}), but`
+                  : `Opened the page in ${target}, but`;
+          return `${lead} completion could not be verified${noActionNote}. Check the page before repeating.`;
         }
         if (browserResult?.status === 'not_completed') {
           return `Not done. Could not complete the browser task in ${target}; nothing was clicked or changed.`;
