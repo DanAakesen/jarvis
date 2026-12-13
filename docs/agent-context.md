@@ -167,7 +167,7 @@ Report confirmed availability and the [plan’s](../PLAN.md) daily-core checks s
 ## Cost and safety
 
 - **Local only.** Do not create a GitHub cloud sandbox without explicit approval; those sandboxes are billed. Using GitHub for an authorised issue, fetch or PR is not cloud-agent work.
-- **Offline by default.** `measure_pi`, a live model/provider smoke, Foundry readback/probes, real APNs sends, and paid benchmarks require Dan's explicit approval of the **exact command**. No change that adds cost without approval. Do not start release or live acceptance workflows just to validate docs.
+- **Offline by default.** `measure_pi`, a live model/provider smoke, Foundry readback/probes, real APNs sends, and paid benchmarks require Dan's explicit approval of the **exact command**, except the Orchestrator's standing permissions in [Orchestration requirement 12](../.github/copilot-instructions.md#orchestration-requirements). No change that adds cost without approval. Do not start release or live acceptance workflows just to validate docs.
 - **Product rules.** Keep PI model-driven. Use deterministic checks for facts, provenance and exact outcomes, not to add a second decision-maker. No new PI confirmation or approval except delete; preserve auth and sensible retry safety. Build the replacement, test it, then delete the old path explicitly. No new fallback, dual path or compatibility shim. Note any deliberately accepted cutover gap.
 - **Public repository.** Use secret names, never values. Keep live logs, captures, tokens, account details and real personal data out of docs, test evidence, cards and PRs. Use synthetic fixtures, not real examples.
 
