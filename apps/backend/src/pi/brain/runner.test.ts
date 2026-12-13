@@ -1168,6 +1168,64 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     ]);
   });
 
+  /** A relevant post as the X stream hands it over: its text to the live context, its event (IDs only) to the queue. */
+  function liveCandidate(t: ReturnType<typeof setup>, liveX: ReturnType<typeof createLiveXContext>, postId: string, text: string) {
+    liveX.offer(postId, text);
+    return t.enqueue({
+      source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + postId, material: postId, occurredAt: t.now(),
+      summary: 'Post candidate', detail: { postId, url: 'https://x.com/i/web/status/' + postId, watchIds: ['w1'], delivery: 'push', semanticReviewCandidate: true },
+    });
+  }
+
+  it('gives the X post of a failed wake to the retry with its text, reports it once and never presents it again (#2226)', async () => {
+    let failFirst = true;
+    const liveX = createLiveXContext(() => t.now().getTime());
+    const t = setup({
+      takeLiveSourceContext: liveX.take,
+      isLiveSourceTextUnavailable: (item) => typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
+      decide: async ({ run }) => {
+        if (failFirst) { failFirst = false; return { text: '', fail: true }; }
+        await t.comms.send({ text: 'A post you follow announced a major change.', evidence: run.evidence ?? [] }, run, signal());
+        return { text: 'Reported.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+      },
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await liveCandidate(t, liveX, '1200000000000000001', 'Major announcement text.');
+    expect((await t.tick()).outcome).toBe('failed');
+    expect(t.gateway.wakes[0]!.body).toContain('Major announcement text.');
+    t.advance(MIN_WAKE_GAP_MS);
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes[1]!.body).toContain('Major announcement text.');
+    expect(t.gateway.wakes[1]!.body).not.toContain('source text is unavailable');
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['background_outreach:sent']);
+    // A replay of the same post while its text is still held finds the settled event and wakes nothing.
+    await liveCandidate(t, liveX, '1200000000000000001', 'Major announcement text.');
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('ends an X post whose retries outlive its text in a recorded outcome, never silence (#2226)', async () => {
+    const liveX = createLiveXContext(() => t.now().getTime());
+    const t = setup({
+      takeLiveSourceContext: liveX.take,
+      isLiveSourceTextUnavailable: (item) => typeof item.detail.postId === 'string' && liveX.textUnavailable(item.detail.postId),
+      decide: async () => ({ text: '', fail: true }),
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const settles = vi.spyOn(t.queue, 'settle');
+    await liveCandidate(t, liveX, '1200000000000000002', 'Another announcement text.');
+    for (let wake = 0; wake < 6 && t.gateway.wakes.length < 4; wake += 1) { await t.tick(); t.advance(MIN_WAKE_GAP_MS); }
+    // The 10-minute wake gap fits two looks in the 15-minute lifetime: both carry the text, the third finds it gone.
+    expect(t.gateway.wakes.map(wake => wake.body.includes('Another announcement text.'))).toEqual([true, true, false]);
+    expect(t.gateway.wakes[2]!.body).toContain('leave this candidate quiet');
+    expect(settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome))).toEqual(['unread:text_unavailable']);
+    expect(sentToDan(t)).toEqual([]);
+  });
+
   it('never pushes a held X watch match the owner kept in the inbox: it settles with its hold and no notice', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';

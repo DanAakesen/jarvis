@@ -1,32 +1,44 @@
 import { expect, it, vi } from 'vitest';
-import { createLiveXContext, MAX_QUOTED_X_POST_CHARS, trimQuotedPostText } from './x-live-context.js';
+import { createLiveXContext, LIVE_X_TEXT_LIFETIME_MS, MAX_QUOTED_X_POST_CHARS, trimQuotedPostText } from './x-live-context.js';
 
-it('makes live text available only for its matched event until first use or expiry', () => {
+it('keeps live text for its matched event through repeated reads until its lifetime ends, then frees it', () => {
   vi.useFakeTimers();
   const context = createLiveXContext();
   const event = { source: 'x', kind: 'watch.matched', detail: { postId: '23' } };
   try {
-    context.offer('23', 'One-time source wording');
+    context.offer('23', 'Source wording');
     expect(context.take([{ ...event, source: 'mail' }])).toEqual([]);
-    expect(context.take([event]).join(' ')).toContain('One-time source wording');
-    expect(context.take([event]).join(' ')).not.toContain('One-time source wording');
+    // A wake that read the text and then failed leaves it for the retry (#2226).
+    expect(context.take([event]).join(' ')).toContain('Source wording');
+    expect(context.take([event]).join(' ')).toContain('Source wording');
+    // A replay inside the lifetime neither replaces the text nor extends it.
+    vi.advanceTimersByTime(LIVE_X_TEXT_LIFETIME_MS - 1);
     context.offer('23', 'A different wording');
-    vi.advanceTimersByTime(15 * 60_000);
+    expect(context.take([event]).join(' ')).toContain('Source wording');
+    vi.advanceTimersByTime(1);
+    expect(context.scoringText('23')).toBeUndefined();
     expect(context.take([event]).join(' ')).toContain('contents are unverified');
   } finally { context.clear(); vi.useRealTimers(); }
 });
 
-it('keeps semantic candidates transient and refuses a paid refetch when candidate text is unavailable', () => {
-  const context = createLiveXContext();
+it('measures the lifetime on the injected clock, keeps a semantic candidate for its retry and refuses a paid refetch once the text is gone', () => {
+  let at = 0;
+  const context = createLiveXContext(() => at);
   const candidate = { source: 'x', kind: 'watch.matched', detail: { postId: '42', semanticReviewCandidate: true } };
   try {
     context.offer('42', 'A cafe changed its winter opening hours.');
     const text = context.take([candidate]).join(' ');
     expect(text).toContain('A cafe changed its winter opening hours.');
     expect(text).toContain('do not call search_x to retrieve it again');
+    at += LIVE_X_TEXT_LIFETIME_MS - 1;
+    expect(context.take([candidate]).join(' ')).toContain('A cafe changed its winter opening hours.');
+    expect(context.textUnavailable('42')).toBe(false);
+    at += 1;
     const unavailable = context.take([candidate]).join(' ');
     expect(unavailable).toContain('source text is unavailable');
     expect(unavailable).toContain('Do not call search_x to fetch it');
+    expect(context.textUnavailable('42')).toBe(true);
+    // Text is held in memory only: a restarted process has none, by design.
     const restarted = createLiveXContext();
     try {
       expect(restarted.take([candidate]).join(' ')).toContain('leave this candidate quiet');
@@ -34,11 +46,13 @@ it('keeps semantic candidates transient and refuses a paid refetch when candidat
   } finally { context.clear(); }
 });
 
-it('marks a semantic candidate as unreviewable only while its latest review had no text', () => {
+it('marks a semantic candidate as unreviewable only while its latest review had no text, and never from a rehearsal', () => {
   const context = createLiveXContext();
   const candidate = { source: 'x', kind: 'watch.matched', detail: { postId: '77', semanticReviewCandidate: true } };
   const ordinary = { source: 'x', kind: 'watch.matched', detail: { postId: '78' } };
   try {
+    expect(context.textUnavailable('77')).toBe(false);
+    context.peek([candidate]);
     expect(context.textUnavailable('77')).toBe(false);
     context.take([candidate, ordinary]);
     expect(context.textUnavailable('77')).toBe(true);
@@ -47,8 +61,6 @@ it('marks a semantic candidate as unreviewable only while its latest review had 
     expect(context.textUnavailable('77')).toBe(false);
     context.take([candidate]);
     expect(context.textUnavailable('77')).toBe(false);
-    context.take([candidate]);
-    expect(context.textUnavailable('77')).toBe(true);
     context.clear();
     expect(context.textUnavailable('77')).toBe(false);
   } finally { context.clear(); }
