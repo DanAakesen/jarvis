@@ -173,7 +173,7 @@ struct JarvisLockDictateWidgetView: View {
 struct JarvisDictateControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "jarvis.control.dictate") {
-            ControlWidgetButton(action: OpenURLIntent(JarvisWidgetLink.url(for: .dictate))) {
+            ControlWidgetButton(action: OpenJarvisPageIntent(.dictate)) {
                 Label(JarvisWidgetCopy.dictate.text(language: .default),
                       systemImage: JarvisIconName.waveformBadgePlus.rawValue)
             }
@@ -186,7 +186,7 @@ struct JarvisDictateControl: ControlWidget {
 struct JarvisTalkControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "jarvis.control.talk") {
-            ControlWidgetButton(action: OpenURLIntent(JarvisWidgetLink.url(for: .voice))) {
+            ControlWidgetButton(action: OpenJarvisPageIntent(.voice)) {
                 Label(JarvisWidgetCopy.talk.text(language: .default), systemImage: "mic.fill")
             }
         }

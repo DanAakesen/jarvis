@@ -252,6 +252,10 @@ private final class JarvisGateModel: ObservableObject {
         JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] target, receivedAt in
             self?.receive(target, at: receivedAt)
         }
+        // A Control Centre control opens the app through an intent, not a URL; its link takes the same way in.
+        JarvisWidgetLinkInbox.shared.handler = { [weak self] url in
+            self?.receive(url)
+        }
     }
 
     private func linkAccessMayHaveChanged() {

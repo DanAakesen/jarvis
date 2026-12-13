@@ -170,6 +170,8 @@ targets:
       - path: Shared/FactoryTaskActivitySurface.swift
       - path: Shared/JarvisWidgetDesign.swift
       - path: Shared/FactoryWidgetIntents.swift
+      # The controls' open intent must belong to the app and the extension, or the system cannot open the app.
+      - path: Shared/JarvisOpenPageIntent.swift
       - path: Jarvis/Fonts
     dependencies:
       - package: JarvisCore
