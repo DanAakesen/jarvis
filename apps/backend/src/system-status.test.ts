@@ -111,7 +111,7 @@ describe('system status evidence', () => {
   it('maps the embedding smoke check without claiming a runner check', async () => {
     const reader = createSystemStatusReader({
       'foundry.embeddings': async () => ({ status: 'unknown', details: { configured: true } }),
-      runner: async () => ({ status: 'unknown', details: { configured: true, healthProbe: 'not_run' } }),
+      runner: async () => ({ status: 'ok', details: { configured: true } }),
     }, undefined, () => Date.parse(checkAt), {
       read: async () => [{ id: 'runner', status: 'down', checkedAt: checkAt, details: { smokeCheck: 'research' } }],
       write: async () => {},
@@ -130,7 +130,10 @@ describe('system status evidence', () => {
       status: 'ok',
       details: { evidence: 'smoke', smokeCheck: 'foundry.embeddings' },
     });
-    expect(snapshot.entries.find(entry => entry.id === 'runner')?.status).toBe('unknown');
+    const runner = snapshot.entries.find(entry => entry.id === 'runner');
+    expect(runner).toMatchObject({ status: 'ok', details: { configured: true } });
+    expect(runner?.details).not.toHaveProperty('smokeCheck');
+    expect(runner?.details).not.toHaveProperty('evidence');
   });
 
   it('does not convert a configuration read into a successful embedding invocation', async () => {
